@@ -1,0 +1,1 @@
+{"v":1,"t":"register_ack","ts_us":1764633600123456,"id":1,"p":{"session_id":"a-7f2c0001","link_epoch":7,"instance_gen":3,"codec":"json","last_aseq":1789,"hb_interval_ms":1000,"hb_timeout_ms":5000,"max_frame_bytes":33554432,"server_us":1764633600123456,"node_id":"1"}}

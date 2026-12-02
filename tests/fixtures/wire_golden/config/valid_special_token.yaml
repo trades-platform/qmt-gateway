@@ -1,0 +1,12 @@
+node_id: "1"
+timezone: Asia/Shanghai
+database:
+  path: /tmp/golden.db
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:GOLDEN_SPECIAL_TOKEN}"}
+accounts:
+  htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+quotes:
+  source_agents: [htsc-01]
