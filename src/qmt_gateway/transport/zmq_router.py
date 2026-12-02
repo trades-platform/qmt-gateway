@@ -14,7 +14,6 @@ from typing import Any
 
 import zmq
 import zmq.asyncio
-from zmq.auth.asyncio import AsyncioAuthenticator
 from zmq.utils.monitor import parse_monitor_message
 
 from qmt_gateway.clock import Clock, SystemClock
@@ -221,7 +220,8 @@ class ZmqRouterServerTransport(ServerTransport):
         self._ctx: zmq.asyncio.Context | None = None
         self._sock: zmq.asyncio.Socket | None = None
         self._monitor_sock: zmq.asyncio.Socket | None = None
-        self._auth: AsyncioAuthenticator | None = None
+        self._zap_sock: zmq.asyncio.Socket | None = None
+        self._allowed_ips: frozenset[str] = frozenset(opts.zmq_allow_ips)
         self._sessions: dict[bytes, ZmqPeerSession] = {}
         self._tombstones: dict[bytes, float] = {}
         self._ready: set[ZmqPeerSession] = set()
@@ -231,6 +231,7 @@ class ZmqRouterServerTransport(ServerTransport):
         self._reader_task: asyncio.Task[None] | None = None
         self._writer_task: asyncio.Task[None] | None = None
         self._monitor_task: asyncio.Task[None] | None = None
+        self._zap_task: asyncio.Task[None] | None = None
         self._bound_address: str = ep.raw
         self._log = log
         self.monitor_accepted_total: int = 0
@@ -241,18 +242,21 @@ class ZmqRouterServerTransport(ServerTransport):
         ctx = zmq.asyncio.Context()
         ctx.setsockopt(zmq.LINGER, 0)
         self._ctx = ctx
+        loop = asyncio.get_running_loop()
+        self._running = True
 
-        if self.opts.zmq_allow_ips:
-            auth = AsyncioAuthenticator(ctx)
-            auth.start()
-            auth.allow(*self.opts.zmq_allow_ips)
-            self._auth = auth
+        if self._allowed_ips:
+            zap_sock = ctx.socket(zmq.REP)
+            zap_sock.setsockopt(zmq.LINGER, 0)
+            zap_sock.bind("inproc://zeromq.zap.01")
+            self._zap_sock = zap_sock
+            self._zap_task = loop.create_task(self._zap_loop(), name="zmq-router-zap")
 
         sock = ctx.socket(zmq.ROUTER)
         _apply_common_zmq_opts(sock, self.opts)
         sock.setsockopt(zmq.ROUTER_MANDATORY, 1)
         # Note: ROUTER_HANDOVER intentionally NOT set (§3.8.1).
-        if self._auth is not None:
+        if self._zap_sock is not None:
             sock.setsockopt(zmq.ZAP_DOMAIN, b"global")
 
         bind_target = f"tcp://{self.ep.host}:{self.ep.port}"
@@ -264,8 +268,6 @@ class ZmqRouterServerTransport(ServerTransport):
             self._bound_address = f"zmq+tcp://{self.ep.host}:{self.ep.port}"
 
         self._sock = sock
-        self._running = True
-        loop = asyncio.get_running_loop()
 
         # Socket monitor for underlying TCP connection counts (§3.6, Carbon P1-1)
         ev_acc = getattr(zmq, "EVENT_ACCEPTED", 0)
@@ -279,6 +281,34 @@ class ZmqRouterServerTransport(ServerTransport):
 
         self._reader_task = loop.create_task(self._router_reader(), name="zmq-router-rd")
         self._writer_task = loop.create_task(self._router_writer(), name="zmq-router-wr")
+
+    async def _zap_loop(self) -> None:
+        zap_sock = self._zap_sock
+        if zap_sock is None:
+            return
+        try:
+            while self._running:
+                msg = await zap_sock.recv_multipart()
+                if len(msg) < 6:
+                    if len(msg) >= 2:
+                        await zap_sock.send_multipart([b"1.0", msg[1], b"400", b"Not enough frames", b"", b""])
+                    continue
+                version, req_id, _domain, address_b, _ident, _mech = msg[:6]
+                if version != b"1.0":
+                    await zap_sock.send_multipart([b"1.0", req_id, b"400", b"Invalid version", b"", b""])
+                    continue
+                addr = address_b.decode("utf-8", "replace")
+                if addr in self._allowed_ips:
+                    await zap_sock.send_multipart([b"1.0", req_id, b"200", b"OK", b"anonymous", b""])
+                else:
+                    await zap_sock.send_multipart([b"1.0", req_id, b"400", b"Address not allowed", b"", b""])
+        except asyncio.CancelledError:
+            pass
+        except zmq.ZMQError:
+            pass
+        except Exception:
+            if self._running:
+                self._log.exception("zmq zap loop error")
 
     async def _monitor_loop(self) -> None:
         msock = self._monitor_sock
@@ -314,7 +344,11 @@ class ZmqRouterServerTransport(ServerTransport):
             self._timer_handle.cancel()
             self._timer_handle = None
 
-        tasks = [t for t in (self._reader_task, self._writer_task, self._monitor_task) if t is not None]
+        tasks = [
+            t
+            for t in (self._reader_task, self._writer_task, self._monitor_task, self._zap_task)
+            if t is not None
+        ]
         for t in tasks:
             t.cancel()
         if tasks:
@@ -322,6 +356,7 @@ class ZmqRouterServerTransport(ServerTransport):
         self._reader_task = None
         self._writer_task = None
         self._monitor_task = None
+        self._zap_task = None
 
         if self._sock is not None:
             try:
@@ -340,13 +375,12 @@ class ZmqRouterServerTransport(ServerTransport):
             except Exception:
                 pass
             self._sock = None
-        if self._auth is not None:
+        if self._zap_sock is not None:
             try:
-                self._auth.stop()
+                self._zap_sock.close(linger=0)
             except Exception:
                 pass
-            self._auth = None
-            await asyncio.sleep(0)
+            self._zap_sock = None
         if self._ctx is not None:
             try:
                 self._ctx.destroy(linger=0)

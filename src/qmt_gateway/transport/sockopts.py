@@ -37,10 +37,11 @@ def apply_tcp_sockopts(
 
     if sys.platform == "win32":
         sio = getattr(socket, "SIO_KEEPALIVE_VALS", None)
-        if sio is not None:
+        raw_sock = getattr(sock, "_sock", sock)
+        if sio is not None and hasattr(raw_sock, "ioctl"):
             try:
-                sock.ioctl(sio, (1, keepalive_idle_s * 1000, keepalive_intvl_s * 1000))
-            except OSError as exc:
+                raw_sock.ioctl(sio, (1, keepalive_idle_s * 1000, keepalive_intvl_s * 1000))
+            except (OSError, AttributeError, ValueError) as exc:
                 log.debug("failed SIO_KEEPALIVE_VALS: %s", exc)
     else:
         for attr, val in (
