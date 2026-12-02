@@ -1,0 +1,20 @@
+[Unit]
+Description=QMT Multi-Broker Trading Gateway (Phase 1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qgw
+Group=qgw
+WorkingDirectory=/opt/qmt-gateway
+EnvironmentFile=/etc/qgw/gateway.env
+ExecStart=/opt/qmt-gateway/.venv/bin/python -m qmt_gateway -c /etc/qgw/gateway.yaml
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

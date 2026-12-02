@@ -1,0 +1,74 @@
+node_id: "1"                              # broker_tag 节点段，[0-9A-Z]
+timezone: Asia/Shanghai
+database:
+  path: /var/lib/qgw/gateway.db
+  event_retention_days: 5
+agent_listen:
+  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"
+  zmq_allow_ips: ["192.168.1.21", "192.168.1.22"]   # 使用 zmq+ 端点时必填
+  codec_preference: [json, msgpack]
+  max_frame_bytes: 33554432
+  hb_interval_ms: 1000
+  hb_timeout_ms: 5000
+  auth_timeout_ms: 3000
+  limits: {max_total_connections: 256, max_preauth_connections: 32, max_connections_per_ip: 16}
+  auth_fail_ban: {max_failures: 5, window_s: 60, ban_s: 300}
+  duplicate_probe_timeout_ms: 500
+  flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
+  rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
+                    query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
+  gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}
+accounts:                                  # 逻辑 account_id -> 四元组（provider 继承自 agent）
+  htsc_stock_01:  {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+  htsc_credit_01: {agent_id: htsc-01, broker_account_id: "8880002", account_type: CREDIT, direct_repay_symbol: ""}
+  gj_stock_01:    {agent_id: gj-01,   broker_account_id: "8880001", account_type: STOCK}
+orders:
+  qmt_strategy_name: QGW
+  broker_tag_prefix: Q
+  remark_max_len: 24
+  agent_place_ttl_ms: 5000
+  credit_alias_plain_buy_sell: true
+  allow_latest_price: false
+  direct_repay_encoding: amount_float_1102
+  price_types: {sh_best_enabled: false, market_requires_protect_price: [STAR]}
+  max_order_qty: 1000000
+  cancel_resend_ms: 2000
+  publish_external: false
+recon:
+  grace_ms: 30000
+  requery_ms: 5000
+  confirm_queries: 3
+  periodic_s: 300
+  trading_hours: ["09:15-11:30", "13:00-15:30"]
+  eod_time: "15:40"
+  day_rollover_time: "06:00"
+risk:
+  global: {orders_per_sec: 200, burst: 400, blacklist: []}
+  count_buy_to_return_in_daily_buy: false
+  accounts:
+    htsc_stock_01:
+      max_order_qty: 100000
+      max_order_notional_yuan: "500000"
+      max_daily_buy_notional_yuan: "5000000"
+      max_gross_exposure_yuan: "10000000"
+      max_open_orders: 500
+      orders_per_sec: 20
+      burst: 40
+      cancels_per_sec: 40
+      max_price_deviation_bp: 500
+      market_slippage_bp: 200
+      require_position_snapshot: true
+    htsc_credit_01:
+      max_order_notional_yuan: "300000"
+      max_daily_buy_notional_yuan: "3000000"
+      max_gross_exposure_yuan: "6000000"
+      min_maintenance_ratio: "1.6"
+quotes:
+  source_agents: [htsc-01, gj-01]
+  sub_mode: per_symbol
+  static_symbols: []
+  unsubscribe_linger_s: 60
+  stale_after_ms: 10000
+logging: {dir: /var/log/qgw, level: INFO, json: true}

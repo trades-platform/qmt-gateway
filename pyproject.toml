@@ -1,0 +1,91 @@
+[project]
+name = "qmt-gateway"
+version = "0.1.0"
+description = "Multi-broker multi-account QMT trading gateway (Phase 1)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "msgspec>=0.18.6",
+  "pyyaml>=6.0.1",
+]
+
+[project.optional-dependencies]
+zmq = ["pyzmq>=26.0"]
+uvloop = ["uvloop>=0.19; sys_platform != 'win32'"]
+
+[project.scripts]
+qmt-gateway = "qmt_gateway.__main__:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.2",
+  "pytest-asyncio>=0.23",
+  "pytest-timeout>=2.3",
+  "hypothesis>=6.100",
+  "ruff>=0.5",
+  "mypy>=1.10",
+  "types-PyYAML>=6.0.12",
+  "vermin>=1.6",
+  "import-linter>=2.0",
+  "coverage[toml]>=7.5",
+]
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qmt_gateway"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+timeout = 60
+markers = ["e2e", "zmq", "perf", "py36", "contract"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["qmt_agent"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["qmt_gateway"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["zmq", "zmq.*", "uvloop", "uvloop.*"]
+ignore_missing_imports = true
+
+[tool.importlinter]
+root_packages = ["qmt_gateway"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "layers"
+type = "layers"
+layers = [
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol | qmt_gateway.domain",
+  "qmt_gateway.transport",
+]
+
+[[tool.importlinter.contracts]]
+name = "no-zmq-above-transport"
+type = "forbidden"
+source_modules = [
+  "qmt_gateway.core",
+  "qmt_gateway.domain",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol",
+  "qmt_gateway.service",
+]
+forbidden_modules = ["zmq"]
