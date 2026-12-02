@@ -1,0 +1,31 @@
+{
+  "agent_id": "htsc-01",
+  "provider": "htsc",
+  "gateway_url": "tcp://192.168.1.10:7101",
+  "auth_token": "REPLACE_WITH_AT_LEAST_32_CHARS_SECRET_TOKEN",
+  "accounts": [
+    {"broker_account_id": "8880001", "account_type": "STOCK"},
+    {"broker_account_id": "8880002", "account_type": "CREDIT"}
+  ],
+  "codecs": ["json", "msgpack"],
+  "dispatch_mode": "bridge",
+  "subscribe_thread": "main",
+  "gil_switch_interval_s": 0.0005,
+  "bridge_timer_period": "1nSecond",
+  "bridge_drain_budget_ms": 20,
+  "bridge_pump_symbols": [],
+  "dispatch_slow_ms": 500,
+  "dispatch_hang_ms": 10000,
+  "journal_capacity": 65536,
+  "hi_max_bytes": 33554432,
+  "max_frame_bytes": 33554432,
+  "max_cells": 2000000,
+  "io_timeout_s": 5.0,
+  "sysid_placeholders": ["", "0"],
+  "normalize_include_raw": false,
+  "debug_tracebacks": false,
+  "reconnect": {"base_s": 0.2, "cap_s": 5.0, "stable_reset_s": 10.0},
+  "keepalive": {"idle_ms": 10000, "interval_ms": 3000},
+  "log_dir": "C:\\qgw\\agent\\logs",
+  "log_level": "INFO"
+}
