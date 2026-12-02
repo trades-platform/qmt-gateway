@@ -1,0 +1,16 @@
+/* 设计 token —— 规格书 §7.8 逐字对齐。所有自研组件只允许引用这些变量。 */
+:root {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --line: #2b3138;
+  --fg: #e6edf3;
+  --fg2: #8b949e;
+  --up: #f0334b; /* 红涨 —— 仅行情涨跌 / 买卖方向 */
+  --down: #09bb60; /* 绿跌 —— 仅行情涨跌 / 买卖方向 */
+  --ok: #3fb950;
+  --warn: #d29922;
+  --danger: #f85149;
+  --unknown: #c084fc;
+  --accent: #58a6ff;
+  --mono: ui-monospace, "JetBrains Mono", "SF Mono", Consolas, monospace;
+}
