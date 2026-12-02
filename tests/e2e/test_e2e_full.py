@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from pathlib import Path
+import sys
 import time
 from typing import Any
 
@@ -24,6 +25,8 @@ from qmt_agent.constants import (
     ORDER_TYPE_AMOUNT,
 )
 from qmt_agent.mock_backend import MockQmtBackend
+from qmt_agent.mock_host import MockQmtHost
+from tests.agent.host_harness import load_entry_strategy
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import (
@@ -143,30 +146,40 @@ def _start_agent(
     dispatch_hang_ms: int = 10000,
     max_frame_bytes: int = 33554432,
     hi_max_bytes: int = 33554432,
+    backend_mode: str = "mock_backend",
 ) -> tuple[AgentRuntime, MockQmtBackend]:
     accts = accounts or [
         {"broker_account_id": "8880001", "account_type": "STOCK"},
         {"broker_account_id": "8880002", "account_type": "CREDIT"},
     ]
-    cfg = AgentConfig(
-        {
-            "agent_id": agent_id,
-            "provider": provider,
-            "gateway_url": gw_url,
-            "auth_token": token,
-            "accounts": accts,
-            "codecs": ["json", "msgpack"],
-            "dispatch_mode": dispatch_mode,
-            "subscribe_thread": subscribe_thread,
-            "gil_switch_interval_s": None,
-            "dispatch_hang_ms": dispatch_hang_ms,
-            "max_frame_bytes": max_frame_bytes,
-            "hi_max_bytes": hi_max_bytes,
-            "io_timeout_s": 0.5,
-            "reconnect": {"base_s": 0.05, "cap_s": 0.3, "stable_reset_s": 2.0},
-        }
-    )
+    cfg_dict: dict[str, Any] = {
+        "agent_id": agent_id,
+        "provider": provider,
+        "gateway_url": gw_url,
+        "auth_token": token,
+        "accounts": accts,
+        "codecs": ["json", "msgpack"],
+        "dispatch_mode": dispatch_mode,
+        "subscribe_thread": subscribe_thread,
+        "gil_switch_interval_s": None,
+        "dispatch_hang_ms": dispatch_hang_ms,
+        "max_frame_bytes": max_frame_bytes,
+        "hi_max_bytes": hi_max_bytes,
+        "io_timeout_s": 0.5,
+        "log_console_level": "OFF",
+        "reconnect": {"base_s": 0.05, "cap_s": 0.3, "stable_reset_s": 2.0},
+    }
     tick_iv = 0.01 if (dispatch_mode == "bridge" or subscribe_thread == "main") else 0.05
+    if backend_mode == "real_on_mock_host":
+        be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=tick_iv, pybind_objects=True)
+        host = MockQmtHost(be)
+        load_entry_strategy(host, cfg_dict)
+        host.run_init(timeout_s=5.0)
+        rt = getattr(sys, "_qgw_agents")[agent_id]
+        rt._test_host = host
+        return rt, be
+
+    cfg = AgentConfig(cfg_dict)
     be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=tick_iv)
     rt = AgentRuntime(cfg, be)
     be.attach_runtime(rt)
@@ -175,7 +188,19 @@ def _start_agent(
 
 
 def _stop_agent(rt: AgentRuntime, be: MockQmtBackend) -> None:
+    host = getattr(rt, "_test_host", None)
+    if host is not None:
+        try:
+            host.run_stop(timeout_s=3.0)
+        except Exception:
+            pass
     rt.stop_sync("test_done", timeout_s=3.0)
+    reg = getattr(sys, "_qgw_agents", None)
+    if isinstance(reg, dict) and reg.get(rt.config.agent_id) is rt:
+        reg.pop(rt.config.agent_id, None)
+    ledger = getattr(sys, "_qgw_orphan_subs", None)
+    if isinstance(ledger, dict):
+        ledger.pop(rt.config.agent_id, None)
     be.stop()
 
 
@@ -200,10 +225,11 @@ def _assert_risk_zero_drift(svc: GatewayService) -> None:
 
 
 @pytest.mark.e2e
-async def test_e2e_01_stock_full_lifecycle(tmp_path: Path) -> None:
-    svc = await GatewayService.start(_gw_cfg(tmp_path / "e2e1.db"), auth_fail_delay_range=(0.0, 0.01))
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+async def test_e2e_01_stock_full_lifecycle(tmp_path: Path, backend_mode: str) -> None:
+    svc = await GatewayService.start(_gw_cfg(tmp_path / f"e2e1_{backend_mode}.db"), auth_fail_delay_range=(0.0, 0.01))
     ctx = CallerContext.internal("e2e1")
-    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
+    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct", backend_mode=backend_mode)
     be.set_price("600000.SH", 10.20, bid=10.19, ask=10.20)
     be.set_fill_slices(2)
     try:
@@ -255,10 +281,11 @@ async def test_e2e_01_stock_full_lifecycle(tmp_path: Path) -> None:
 
 
 @pytest.mark.e2e
-async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path) -> None:
-    svc = await GatewayService.start(_gw_cfg(tmp_path / "e2e2.db"), auth_fail_delay_range=(0.0, 0.01))
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path, backend_mode: str) -> None:
+    svc = await GatewayService.start(_gw_cfg(tmp_path / f"e2e2_{backend_mode}.db"), auth_fail_delay_range=(0.0, 0.01))
     ctx = CallerContext.internal("e2e2")
-    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
+    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct", backend_mode=backend_mode)
     be.set_price("600000.SH", 10.00, bid=10.00, ask=10.00)
     be.set_position("8880002", "CREDIT", "600000.SH", 2000, 2000, 10.0)
     try:
@@ -455,16 +482,17 @@ async def test_e2e_04_05_08_multi_broker_isolation_market_orders_and_duplicate_a
 
 
 @pytest.mark.e2e
-async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Path, backend_mode: str) -> None:
     clock = FakeClock()
-    db_path = tmp_path / "rec.db"
+    db_path = tmp_path / f"rec_{backend_mode}.db"
     svc = await GatewayService.start(
         _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=3, hb_timeout_ms=600000),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
     )
     ctx = CallerContext.internal("rec")
-    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
+    rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct", backend_mode=backend_mode)
     be.set_auto_match(False)
     try:
         await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
@@ -536,7 +564,7 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
 
         # Next trading day: agent reconnects -> full recon expires prior-day order!
         clock.set_dt(datetime(2026, 12, 3, 9, 15, 0))
-        rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
+        rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct", backend_mode=backend_mode)
         await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
         o_prev = await svc.get_order(ctx, r_off.order.order_uid)
         assert o_prev.state is OrderState.EXPIRED and o_prev.reject_code == E_EOD_EXPIRED
@@ -556,7 +584,7 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
             clock=clock,
             auth_fail_delay_range=(0.0, 0.01),
         )
-        rt, be = _start_agent(svc2.bound_addresses[0], dispatch_mode="direct", backend=be)
+        rt, be = _start_agent(svc2.bound_addresses[0], dispatch_mode="direct", backend=be, backend_mode=backend_mode)
         try:
             await _wait_until(lambda: svc2._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
             r_new = await svc2.place_order(
@@ -580,13 +608,18 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
 
 
 @pytest.mark.e2e
-async def test_rec_d1_d4_resurrect_remark_truncation_and_quote_failover_diffsync(tmp_path: Path) -> None:
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+async def test_rec_d1_d4_resurrect_remark_truncation_and_quote_failover_diffsync(
+    tmp_path: Path, backend_mode: str
+) -> None:
     svc = await GatewayService.start(
-        _gw_cfg(tmp_path / "failover.db", two_agents=True, linger_s=0.05),
+        _gw_cfg(tmp_path / f"failover_{backend_mode}.db", two_agents=True, linger_s=0.05),
         auth_fail_delay_range=(0.0, 0.01),
     )
     ctx = CallerContext.internal("fo")
-    rt1, be1 = _start_agent(svc.bound_addresses[0], agent_id="htsc-01", provider="htsc", token=TOK1)
+    rt1, be1 = _start_agent(
+        svc.bound_addresses[0], agent_id="htsc-01", provider="htsc", token=TOK1, backend_mode=backend_mode
+    )
     rt2 = None
     be2 = None
     try:
@@ -598,6 +631,7 @@ async def test_rec_d1_d4_resurrect_remark_truncation_and_quote_failover_diffsync
             provider="gjzq",
             token=TOK2,
             accounts=[{"broker_account_id": "8880001", "account_type": "STOCK"}],
+            backend_mode=backend_mode,
         )
         await _wait_until(lambda: svc._app.agents.account_state("gj_stock_01") is AccountReadiness.READY)
 

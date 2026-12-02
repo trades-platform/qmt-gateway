@@ -41,8 +41,10 @@ jobs:
       - name: Import-linter architecture contracts
         run: uv run lint-imports
 
-      - name: Vermin Python 3.6 compatibility gate
-        run: uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/agent
+      - name: Build single-file agent and verify Python 3.6 compatibility (vermin)
+        run: |
+          uv run python tools/package_agent.py --single-file
+          uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/agent dist/qmt_agent_singlefile.py
 
       - name: Build Gateway wheel and bundle qmt_agent zip
         run: |

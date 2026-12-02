@@ -17,10 +17,17 @@ pytest.importorskip("fastapi")
 
 import httpx  # noqa: E402
 
-from qmt_gateway.constants import E_FORBIDDEN, E_METHOD_NOT_FOUND, E_RISK_CANCEL_RATE  # noqa: E402
+from qmt_gateway.constants import (  # noqa: E402
+    E_FORBIDDEN,
+    E_METHOD_NOT_FOUND,
+    E_QMT_API_UNAVAILABLE,
+    E_QMT_EXCEPTION,
+    E_RISK_CANCEL_RATE,
+)
 from qmt_gateway.core.caller import CallerContext  # noqa: E402
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType  # noqa: E402
 from qmt_gateway.domain.mapping import PlaceOrderCmd  # noqa: E402
+from qmt_gateway.domain.money import conv_value_e4  # noqa: E402
 from qmt_gateway.errors import GatewayError  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
@@ -211,7 +218,7 @@ async def test_web_02_health_agents_accounts_and_key_parity(wb_env: WorkbenchEnv
     assert by_id["htsc_credit_01"]["broker_account_mask"] == "****0002"
 
 
-# ---- T-WEB-03: All 12 Probes, Cache Penetration (-1), and diag_rpc Security ----
+# ---- T-WEB-03 & T-P2B-17: 23 Probes (17 Selftest + 6 Manual), Cache Penetration (-1), and diag_rpc Security ----
 
 
 async def test_web_03_all_12_probes_cache_penetration_and_diag_rpc_guard(wb_env: WorkbenchEnv) -> None:
@@ -221,8 +228,8 @@ async def test_web_03_all_12_probes_cache_penetration_and_diag_rpc_guard(wb_env:
     r_list = await c.get("/api/v1/workbench/probes", headers=hdrs)
     assert r_list.status_code == 200
     probes = r_list.json()["probes"]
-    assert len(probes) == 12
-    expected_ids = [
+    assert len(probes) == 23
+    expected_23_ids = [
         "sys.ping",
         "sys.info",
         "sys.dispatch_status",
@@ -235,8 +242,21 @@ async def test_web_03_all_12_probes_cache_penetration_and_diag_rpc_guard(wb_env:
         "get_market_data",
         "quote_snapshot",
         "reconcile",
+        "sys.logs",
+        "get_full_tick",
+        "etf_valuation",
+        "etf_info",
+        "sector_list",
+        "sector_stocks",
+        "divid_factors",
+        "trading_dates",
+        "bond_info",
+        "can_cancel_order",
+        "download_history",
     ]
-    assert [p["id"] for p in probes] == expected_ids
+    assert [p["id"] for p in probes] == expected_23_ids
+    selftest_ids = [p["id"] for p in probes if p["selftest"]]
+    assert len(selftest_ids) == 17
 
     # Spy get_credit_debts on Mock backend to prove max_age_ms=-1 penetrates cache on #4 -> #6
     debt_calls = 0
@@ -249,9 +269,9 @@ async def test_web_03_all_12_probes_cache_penetration_and_diag_rpc_guard(wb_env:
 
     wb_env.be.get_credit_debts = _spy_get_debts  # type: ignore[method-assign]
 
-    # Run all 12 probes on CREDIT account -> all 12 OK
+    # Run all 17 selftest probes on CREDIT account -> all 17 OK
     debt_calls_after_account = 0
-    for pid in expected_ids:
+    for pid in selftest_ids:
         payload = {
             "probe": pid,
             "agent_id": "htsc-01",
@@ -319,6 +339,221 @@ async def test_web_03_all_12_probes_cache_penetration_and_diag_rpc_guard(wb_env:
     with pytest.raises(GatewayError) as exc_forb:
         await wb_env.svc.diag_rpc(strat_ctx, "sys.ping", agent_id="htsc-01")
     assert exc_forb.value.code == E_FORBIDDEN
+
+
+# ---- T-P2B-17 & T-P2B-19: 23-Probe Contract, 6 Manual Fixtures, and SKIP vs FAIL ----
+
+
+async def test_p2b_17_workbench_contract_and_6_manual_probes(wb_env: WorkbenchEnv) -> None:
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+
+    # 口径 C: Contract verification
+    r_list = await c.get("/api/v1/workbench/probes", headers=hdrs)
+    assert r_list.status_code == 200
+    probes = r_list.json()["probes"]
+    assert len(probes) == 23
+    assert sum(1 for p in probes if p["selftest"]) == 17
+    non_selftest = {p["id"] for p in probes if not p["selftest"]}
+    assert non_selftest == {
+        "etf_valuation",
+        "etf_info",
+        "sector_stocks",
+        "bond_info",
+        "can_cancel_order",
+        "download_history",
+    }
+    expected_keys = {"id", "label", "scope", "credit_only", "needs_symbol", "selftest", "params_hint"}
+    for p in probes:
+        assert set(p.keys()) == expected_keys
+
+    # sector_stocks with params=None -> HTTP 422
+    r_422 = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "sector_stocks", "agent_id": "htsc-01", "account_id": None, "symbol": None, "params": None},
+    )
+    assert r_422.status_code == 422
+    assert r_422.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    # 口径 B: 6 manual probes with exact fixed inputs (§5.4.6)
+    # 1) etf_valuation
+    r_ev = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={
+            "probe": "etf_valuation",
+            "agent_id": "htsc-01",
+            "account_id": None,
+            "symbol": "510300.SH",
+            "params": None,
+        },
+    )
+    assert r_ev.status_code == 200
+    b_ev = r_ev.json()
+    assert b_ev["status"] == "OK", b_ev
+    assert b_ev["result"]["iopv_e4"] == 39876
+    assert b_ev["result"]["nav_e4"] == 39810
+
+    # 2) etf_info
+    r_ei = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={
+            "probe": "etf_info",
+            "agent_id": "htsc-01",
+            "account_id": None,
+            "symbol": "510300.SH",
+            "params": {"include_stocks": False},
+        },
+    )
+    assert r_ei.status_code == 200
+    b_ei = r_ei.json()
+    assert b_ei["status"] == "OK", b_ei
+    assert b_ei["result"]["stocks_count"] == 10
+    assert "constituents_raw" not in b_ei["result"]
+
+    # 3) sector_stocks
+    r_ss = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={
+            "probe": "sector_stocks",
+            "agent_id": "htsc-01",
+            "account_id": None,
+            "symbol": None,
+            "params": {"sector": "QGW测试"},
+        },
+    )
+    assert r_ss.status_code == 200
+    b_ss = r_ss.json()
+    assert b_ss["status"] == "OK", b_ss
+    assert b_ss["result"]["symbols"] == ["510300.SH", "600000.SH", "000001.SZ"]
+
+    # 4) bond_info
+    r_bi = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "bond_info", "agent_id": "htsc-01", "account_id": None, "symbol": "113050.SH", "params": None},
+    )
+    assert r_bi.status_code == 200
+    b_bi = r_bi.json()
+    assert b_bi["status"] == "OK", b_bi
+    res_bi = b_bi["result"]
+    assert res_bi["cb_state"] == "OK"
+    assert res_bi["underlying_symbol"] == "600000.SH"
+    assert res_bi["conv_value_e4"] == conv_value_e4(
+        res_bi["face_value_e4"],
+        res_bi["underlying_last_e4"],
+        res_bi["conv_price_e4"],
+    )
+
+    # 5) can_cancel_order: place resting STOCK limit order -> wait sysid -> probe -> cancel
+    wb_env.be.set_auto_match(False)
+    order_uid: int | None = None
+    try:
+        placed = await wb_env.svc.place_order(
+            WORKBENCH_CALLER,
+            PlaceOrderCmd(
+                strategy_id="wb_p2b17",
+                client_order_id="cid-p2b17-cco",
+                account_id="htsc_stock_01",
+                symbol="510300.SH",
+                biz=OrderBiz.BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=35_850,
+                qty=100,
+            ),
+        )
+        order_uid = placed.order.order_uid
+        await wait_until(
+            lambda: (o := wb_env.svc._app.oms.get_or_load(order_uid)) is not None and o.broker_order_id is not None,
+            timeout=5.0,
+        )
+        o_snap = await wb_env.svc.get_order(WORKBENCH_CALLER, order_uid)
+        sysid = o_snap.broker_order_id
+        assert sysid is not None
+
+        r_cco = await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={
+                "probe": "can_cancel_order",
+                "agent_id": "htsc-01",
+                "account_id": "htsc_stock_01",
+                "symbol": None,
+                "params": {"broker_order_id": sysid},
+            },
+        )
+        assert r_cco.status_code == 200
+        b_cco = r_cco.json()
+        assert b_cco["status"] == "OK", b_cco
+        assert b_cco["result"]["cancellable"] is True
+    finally:
+        if order_uid is not None:
+            try:
+                await wb_env.svc.cancel_order(WORKBENCH_CALLER, "htsc_stock_01", order_uid=order_uid)
+                await wait_until(
+                    lambda: (o := wb_env.svc._app.oms.get_or_load(order_uid)) is not None and o.is_terminal,
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
+        wb_env.be.set_auto_match(True)
+
+    # 6) download_history
+    r_dl = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={
+            "probe": "download_history",
+            "agent_id": "htsc-01",
+            "account_id": None,
+            "symbol": "510300.SH",
+            "params": {"period": "1d", "start_date": "20261101", "end_date": "20261130"},
+        },
+    )
+    assert r_dl.status_code == 200
+    b_dl = r_dl.json()
+    assert b_dl["status"] == "OK", b_dl
+    assert b_dl["result"]["state"] == "SUCCEEDED"
+
+
+async def test_p2b_19_workbench_skip_on_3108_vs_fail_on_3103(wb_env: WorkbenchEnv) -> None:
+    """T-P2B-19 Workbench half: E_QMT_API_UNAVAILABLE(3108) -> SKIP; E_QMT_EXCEPTION(3103) -> FAIL."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+    orig_get_sector_list = wb_env.be.get_sector_list
+    try:
+        from qmt_agent.methods import RpcError
+
+        def _raise_3108(_cat: str) -> Any:
+            raise RpcError(E_QMT_API_UNAVAILABLE, "not resolved")
+
+        def _raise_3103(_cat: str) -> Any:
+            raise RpcError(E_QMT_EXCEPTION, "no matching signature")
+
+        wb_env.be.get_sector_list = _raise_3108  # type: ignore[method-assign]
+        r_skip = await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={"probe": "sector_list", "agent_id": "htsc-01", "account_id": None, "symbol": None, "params": None},
+        )
+        assert r_skip.status_code == 200
+        assert r_skip.json()["status"] == "SKIP"
+        assert r_skip.json()["error"]["code"] == E_QMT_API_UNAVAILABLE
+
+        wb_env.be.get_sector_list = _raise_3103  # type: ignore[method-assign]
+        r_fail = await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={"probe": "sector_list", "agent_id": "htsc-01", "account_id": None, "symbol": None, "params": None},
+        )
+        assert r_fail.status_code == 200
+        assert r_fail.json()["status"] == "FAIL"
+        assert r_fail.json()["error"]["code"] == E_QMT_EXCEPTION
+    finally:
+        wb_env.be.get_sector_list = orig_get_sector_list  # type: ignore[method-assign]
 
 
 # ---- T-WEB-04 & T-WEB-08: Order Loop Passed (STOCK, STAR=200, CREDIT MARGIN_BUY) + SSE ----
@@ -1562,4 +1797,73 @@ async def test_post_eod_startup_does_not_expire_fresh_order_loop(tmp_path: Path)
     finally:
         await asyncio.to_thread(stop_demo_agent, rt, be)
         await svc.stop()
+
+
+async def test_p2b_review_stale_quote_probe_old_agent_skip_and_date_range_422(
+    wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carbon P1-3, Opus P2-15, Carbon P2-5.5b: stale LVC prefill, old-agent 2B SKIP, >3660d 422."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+
+    # 1) Carbon P1-3: 2nd quote_snapshot run with stale LVC & no push ticks succeeds immediately via prefill
+    r1 = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "quote_snapshot", "agent_id": "htsc-01", "symbol": "510300.SH"},
+    )
+    assert r1.status_code == 200 and r1.json()["status"] == "OK"
+    assert "510300.SH" in wb_env.svc._app.quotes.lvc
+    wb_env.svc._app.quotes.lvc["510300.SH"].stale = True
+
+    t0 = time.perf_counter()
+    r2 = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "quote_snapshot", "agent_id": "htsc-01", "symbol": "510300.SH"},
+    )
+    elapsed_s = time.perf_counter() - t0
+    assert r2.status_code == 200 and r2.json()["status"] == "OK"
+    assert elapsed_s < 2.0
+    assert any(s["name"] == "prefill" for s in r2.json()["steps"])
+
+    # 2) Carbon P2-5.5b: >3660-day range returns HTTP 422 on divid_factors, trading_dates, download_history
+    for probe_id, extra in (
+        ("divid_factors", {"symbol": "510300.SH", "params": {"start_date": "20100101", "end_date": "20261202"}}),
+        ("trading_dates", {"params": {"market": "SH", "start_date": "20100101", "end_date": "20261202"}}),
+        (
+            "download_history",
+            {"symbol": "510300.SH", "params": {"period": "1d", "start_date": "20100101", "end_date": "20261202"}},
+        ),
+    ):
+        resp_422 = await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={"probe": probe_id, "agent_id": "htsc-01", **extra},
+        )
+        assert resp_422.status_code == 422, f"{probe_id} expected 422, got {resp_422.status_code}"
+        assert resp_422.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    # 3) Opus P2-15: E_METHOD_NOT_FOUND from older Agent maps to SKIP for 2B probes (not FAIL)
+    async def _raise_not_found(*args: Any, **kwargs: Any) -> Any:
+        raise GatewayError(E_METHOD_NOT_FOUND, "old agent method not found")
+
+    monkeypatch.setattr(wb_env.svc, "diag_rpc", _raise_not_found)
+    r_skip = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "sys.logs", "agent_id": "htsc-01"},
+    )
+    assert r_skip.status_code == 200
+    assert r_skip.json()["status"] == "SKIP"
+    assert r_skip.json()["error"]["code"] == E_METHOD_NOT_FOUND
+
+    # Phase 1 probe still maps E_METHOD_NOT_FOUND to FAIL
+    r_fail = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "sys.ping", "agent_id": "htsc-01"},
+    )
+    assert r_fail.status_code == 200
+    assert r_fail.json()["status"] == "FAIL"
 

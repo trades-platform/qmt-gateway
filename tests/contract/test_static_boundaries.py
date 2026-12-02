@@ -58,10 +58,15 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
                     attr_arg = node.args[1]
                     if not isinstance(attr_arg, ast.Constant):
                         # Only permitted in normalize.py constant table iteration, compat/sockopts constant tuples,
-                        # transport_zmq constant option tuples, and __init__.py collect_api(builtins, names)
-                        assert p.name in ("normalize.py", "sockopts.py", "transport_zmq.py", "__init__.py"), (
-                            f"non-constant getattr in {p}:{node.lineno}"
-                        )
+                        # transport_zmq constant option tuples, __init__.py collect_api, resolver.py, and mock_host.py
+                        assert p.name in (
+                            "normalize.py",
+                            "sockopts.py",
+                            "transport_zmq.py",
+                            "__init__.py",
+                            "resolver.py",
+                            "mock_host.py",
+                        ), f"non-constant getattr in {p}:{node.lineno}"
 
 
 @pytest.mark.contract
@@ -214,3 +219,128 @@ assert rc == 2, f"expected exit code 2 without web extra, got {rc}"
         check=False,
     )
     assert proc.returncode == 0, f"T-STA-06 failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def _is_ctx_expr(node: ast.expr) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id in {"C", "ContextInfo", "context_info", "_C"}
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in {"_C", "context_info"}:
+            return True
+        if node.attr == "context" and _is_ctx_expr(node.value):
+            return True
+    return False
+
+
+@pytest.mark.contract
+def test_sta_07_zero_contextinfo_mutation() -> None:
+    """T-STA-07: qmt_agent/** must never mutate any attribute on ContextInfo or ContextInfo.context."""
+    for p in _py_files(AGENT_DIR):
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+                assert not _is_ctx_expr(node.value), f"ContextInfo mutation {p}:{node.lineno}"
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if node.args:
+                    assert not _is_ctx_expr(node.args[0]), f"setattr on ContextInfo {p}:{node.lineno}"
+
+
+_HOST_FILES = ("backend.py", "downloader.py", "resolver.py")
+_HOST_FN_NAME_RE = re.compile(r"^fn(_[a-z0-9]+)?[0-9]*$")
+
+
+def _is_host_callee(func: ast.expr) -> bool:
+    if isinstance(func, ast.Attribute):
+        return func.attr == "fn" or _is_ctx_expr(func.value)
+    if isinstance(func, ast.Name):
+        return bool(_HOST_FN_NAME_RE.match(func.id))
+    return False
+
+
+def _host_kw_violations(tree: ast.AST) -> list[int]:
+    out: list[int] = []
+
+    def visit(node: ast.AST, fn_name: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn_name
+            if (
+                isinstance(child, ast.Call)
+                and child.keywords
+                and _is_host_callee(child.func)
+                and name != "get_market_data"
+            ):
+                out.append(child.lineno)
+            visit(child, name)
+
+    visit(tree, None)
+    return out
+
+
+@pytest.mark.contract
+def test_sta_08_positional_only_host_calls() -> None:
+    """T-STA-08: Host callables must be invoked positionally only (except RealQmtBackend.get_market_data)."""
+    for fname in _HOST_FILES:
+        p = AGENT_DIR / fname
+        if not p.exists():
+            continue
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        violations = _host_kw_violations(tree)
+        assert violations == [], f"host keyword argument violations in {p}: lines {violations}"
+
+    # Verify RealQmtBackend._invoke signature has no **kwargs and no kwonlyargs
+    be_tree = ast.parse((AGENT_DIR / "backend.py").read_text(encoding="utf-8"), filename="backend.py")
+    invoke_defs = [
+        n for n in ast.walk(be_tree) if isinstance(n, ast.FunctionDef) and n.name == "_invoke"
+    ]
+    assert len(invoke_defs) == 1
+    assert invoke_defs[0].args.kwarg is None and not invoke_defs[0].args.kwonlyargs
+
+    # Gate self-check on synthetic code snippets (P1-2)
+    clean_ok = ast.parse(
+        "self._invoke('x', f, layer=None)\n"
+        "RpcError(c, m, data={})\n"
+        "threading.Thread(target=t, name='n')\n"
+        "def get_market_data(self):\n"
+        "    return api.fn(a, b=1)\n"
+    )
+    assert _host_kw_violations(clean_ok) == []
+
+    for bad_snippet in (
+        "api.fn(1, period='tick')",
+        "self._C.subscribe_quote(s, period='tick')",
+        "fn(x, **kw)",
+        "C.context.get_full_tick(codes=[1])",
+    ):
+        assert len(_host_kw_violations(ast.parse(bad_snippet))) == 1, f"expected violation for {bad_snippet!r}"
+
+
+def _is_str_or_str_tuple_literal(node: ast.expr) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return True
+    if isinstance(node, ast.Tuple):
+        return all(_is_str_or_str_tuple_literal(el) for el in node.elts)
+    return False
+
+
+@pytest.mark.contract
+def test_sta_09_resolver_api_specs_literal_and_unique() -> None:
+    """T-STA-09: resolver._API_SPECS must be a pure literal tuple of strings/tuples with unique canonicals."""
+    p = AGENT_DIR / "resolver.py"
+    tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+    found = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "_API_SPECS":
+                    found = stmt.value
+                    break
+    assert isinstance(found, ast.Tuple), "_API_SPECS must be a top-level tuple literal"
+    assert len(found.elts) > 0
+    seen: set[str] = set()
+    for entry in found.elts:
+        assert isinstance(entry, ast.Tuple) and len(entry.elts) == 3
+        assert _is_str_or_str_tuple_literal(entry)
+        canon_node = entry.elts[0]
+        assert isinstance(canon_node, ast.Constant) and isinstance(canon_node.value, str)
+        assert canon_node.value not in seen, f"duplicate canonical in _API_SPECS: {canon_node.value}"
+        seen.add(canon_node.value)
