@@ -1037,17 +1037,26 @@ QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type,
 
 | 方法 | prio / affinity | 参数 | QMT 调用 | 返回 |
 |---|---|---|---|---|
-| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_order_id, broker_account_id, account_type, C)` | `{accepted: bool, aseq_at}` |
-| `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
-| `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
-| `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
-| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`【VERIFY-10】；负债：`get_unclosed_compacts(acc,"CREDIT")` 或 `get_debt_contract(acc)`【VERIFY-11】 | `{account: BrokerAccount, debts?:[BrokerDebt], aseq_at}` |
-| `subscribe_quote` | 3 / main | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | `C.subscribe_quote(code, period="tick", dividend_type="none", result_type="dict", callback=cb)`【VERIFY-13】 | `{subscribed:{code:sub_id}, already:[...]}` |
-| `unsubscribe_quote` | 3 / main | `symbols:[str]` | `C.unsubscribe_quote(sub_id)` | `{unsubscribed:[...]}` |
-| `subscribe_whole_quote` | 3 / main | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | `C.subscribe_whole_quote(codes, callback=whole_cb)` | `{sub_id}` |
-| `get_instrument_detail` | 3 / any | `symbol` | `C.get_instrumentdetail(symbol)`【VERIFY-14】 | `{detail: InstrumentDetail(raw 透传)}` |
-| `get_market_data` | 4 / any | `symbols:[str]≤50`、`period`、`start_time`、`end_time`、`count`、`fields`、`dividend_type`、`fill_data` | 优先 `C.get_market_data_ex(...)`，缺失回退 `C.get_market_data(...)` | `{data:{code:{columns, index, rows}}, aseq_at}`；单元格 > `max_cells` → `E_PAYLOAD_TOO_LARGE` |
-| `sys.ping` / `sys.info` / `sys.dispatch_status` | inline | — | — | §5.5 |
+| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_account_id, account_type, broker_order_id, C)`（失败且 `cancel_precheck="on_fail"` 时调用 `can_cancel_order(acc, type, sysid)` 复核） | `{accepted: bool, cancellable?: bool, aseq_at}` |
+| `can_cancel_order` | 2 / any | P_ACC + `broker_order_id` | `can_cancel_order(broker_account_id, account_type, broker_order_id)` | `{cancellable: bool, aseq_at}` |
+| `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER", C)`（回退 3 参）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
+| `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL", C)` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
+| `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION", C)` | `{positions:[BrokerPosition], aseq_at}` |
+| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT", C)`；CREDIT 负债走 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind, C)`（默认 `"COMPACT"`，剔除已了结合约，状态未知保留） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
+| `subscribe_quote` | 3 / main | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | 位置参数：`subscribe_quote(code, "tick", "none", "dict", cb)` 或 4 参回退（C/CTX 自动探测） | `{subscribed:{code:sub_id}, already:[...], failed?:{code:err}, aseq_at}` |
+| `unsubscribe_quote` | 3 / main | `symbols:[str]` | 同层 `unsubscribe_quote(sub_id)` | `{unsubscribed:[...], aseq_at}` |
+| `subscribe_whole_quote` | 3 / main | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | 位置参数：`subscribe_whole_quote(codes, whole_cb)`；`codes==[]` 表示释放 | `{sub_id, released?:bool, aseq_at}` |
+| `get_full_tick` | 2 / any | `symbols:[str] 1..500` | `get_full_tick(symbols)`（C/CTX/X） | `{f:1, rows:[f1 行], missing:[str], aseq_at}` |
+| `get_instrument_detail` | 3 / any | `symbol` | `get_instrument_detail` / `get_instrumentdetail(symbol)`（C/CTX/X，经 `sanitize_tree`） | `{detail: object, aseq_at}` |
+| `get_market_data` | 4 / any | `symbols:[str]≤50`、`period`、`start_time`、`end_time`、`count`、`fields`、`dividend_type`、`fill_data` | 优先 `C.get_market_data_ex(...)`，缺失回退 `C.get_market_data(...)`（唯一允许 kwargs 的包装调用） | `{data:{code:{columns, index, rows}}, aseq_at}`；单元格 > `max_cells` → `E_PAYLOAD_TOO_LARGE` |
+| `get_etf_iopv` | 2 / any | `symbols:1..200`、`with_tick=true`、`with_nav=true` | G 层 `get_etf_iopv(sym)` + 单次 `get_full_tick` + 进程内 300s 缓存 `get_etf_info(sym)` | `{items:{sym:{iopv, tick, nav, nav_trading_day}}, missing, errors?, nav_errors?, aseq_at}` |
+| `get_etf_info` | 3 / any | `symbol`、`include_stocks=false` | G/X 层单参 `get_etf_info(sym)` | `{info:{…}, aseq_at}` |
+| `get_sector_list` / `get_sector_stocks` | 3 / any | `category=""` / `sector` | G 层 `get_sector_list(cat)` / G,X 层 `get_stock_list_in_sector(sec)` | `{sectors}` / `{sector, symbols}` |
+| `get_divid_factors` | 3 / any | `symbol`、`start_date?`、`end_date?` | C/CTX/X 层严格单参 `get_divid_factors(sym)`，Python 端区间裁剪 | `{symbol, columns:[9], rows, aseq_at}` |
+| `get_trading_dates` | 3 / any | `market`、`start_date`、`end_date`、`count=-1` | CTX/C 层 5 参或 X 层 4 参 | `{market, dates:[YYYYMMDD], aseq_at}` |
+| `get_bond_info` | 3 / any | `symbol`、`include_cb=true`、`strict_cb=false` | G 层 12 个 `get_bond_*`（形态缓存）+ 可选 X 层 `get_cb_info` | `{bond, errors, cb, cb_state, aseq_at}` |
+| `download_history_data` / `download_status` | 4 / inline | `symbols, period, start_date, end_date, client_job_id?` / `job_id` | 异步 `DownloadWorker`（`qgw-dl-*` 线程，不持 `api_lock`、不计入看门狗） | `{job_id, state, total, deduped, aseq_at}` / 状态快照 |
+| `sys.ping` / `sys.info` / `sys.dispatch_status` / `sys.logs` | 0 / inline | — | — | §5.5 与内存环形日志分页 |
 
 DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()`、`obj.values.tolist()`（鸭子类型），日期类对象由 `_json_default` 处理（§5.9）。
 
@@ -1132,70 +1141,99 @@ def _json_default(o):
 
 ### 5.10 入口模板、启动与进程注册表
 
+支持两种部署形态（零文件 I/O 沙箱优先使用单文件粘贴模式）：
+1. **单文件模式（推荐）**：运行 `python tools/package_agent.py --single-file [-o dist/qmt_agent_singlefile.py] [--inline-config agent.json]`，生成内嵌 `_QGW_SOURCES` 与 `_QgwFinder`（带 `_qgw_bundle_sha` 去重标记）的单文件策略；零文件读写、零 `sys.path` 改动，直接粘贴进大 QMT 策略编辑器运行。
+2. **包模式**：运行 `python tools/package_agent.py -o dist/qmt_agent-1.0.0.zip`，解压后按 `entry_template.py` 前导代码引入 `qmt_agent`。
+
 ```python
 # -*- coding: utf-8 -*-
 # qgw_agent_strategy.py —— 大 QMT「策略编辑器」新建 Python 策略并粘贴；以"实盘"运行
-import sys
-QGW_HOME = r"C:\qgw\agent"
-if QGW_HOME not in sys.path:
-    sys.path.insert(0, QGW_HOME)
-import qmt_agent
-
-CONFIG_PATH = r"C:\qgw\agent\agent.json"
-API_NAMES = ("passorder", "cancel", "get_trade_detail_data", "get_unclosed_compacts", "get_debt_contract")
+INLINE_CONFIG = { ... }  # 含 auth_token（≥32 字符）；也可改用 CONFIG_PATH 指向外部 agent.json
+CONFIG_PATH = None
+X_MODULE = None          # 可选外部行情扩展模块句柄，需同时设置 x_layer_enabled=True
+_AGENT_ID = None
 
 def init(ContextInfo):
-    qmt_agent.boot(ContextInfo, CONFIG_PATH, qmt_agent.collect_api(globals(), API_NAMES))
-def handlebar(ContextInfo):                         qmt_agent.on_tick_main(ContextInfo)
-def account_callback(ContextInfo, accountInfo):     qmt_agent.on_account(ContextInfo, accountInfo)
-def order_callback(ContextInfo, orderInfo):         qmt_agent.on_order(ContextInfo, orderInfo)
-def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInfo, dealInfo)
-def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo)
+    global _AGENT_ID
+    rt = qmt_agent.boot(
+        ContextInfo,
+        INLINE_CONFIG if CONFIG_PATH is None else CONFIG_PATH,
+        globals(),
+        owner_tag=__name__,
+        x_module=X_MODULE,
+    )
+    _AGENT_ID = rt.config.agent_id
+def handlebar(ContextInfo):                         qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
+def account_callback(ContextInfo, accountInfo):     qmt_agent.on_account(ContextInfo, accountInfo, agent_id=_AGENT_ID)
+def order_callback(ContextInfo, orderInfo):         qmt_agent.on_order(ContextInfo, orderInfo, agent_id=_AGENT_ID)
+def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInfo, dealInfo, agent_id=_AGENT_ID)
+def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID)
 def orderError_callback(ContextInfo, orderArgs, errMsg):
-    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg)
-def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_tick_main(ContextInfo)
-def stop(ContextInfo):                              qmt_agent.shutdown_all("qmt_stop")
+    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID)
+def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
+def stop(ContextInfo):
+    qmt_agent.shutdown(_AGENT_ID, "qmt_stop") if _AGENT_ID is not None else qmt_agent.shutdown_all("qmt_stop", owner_tag=__name__)
 ```
 
-`boot(C, path, api)`（M 线程，**必须 <5ms 返回**）：
-1. 读取配置，得到 `agent_id`；`reg = getattr(sys, "_qgw_agents", None)`，不存在则 `sys._qgw_agents = reg = {}`。
-2. `old = reg.get(agent_id)`：存在则 `old.begin_shutdown("reboot")` —— 只置停止标志、`shutdown+close` 其 transport、唤醒所有 Condition（全部非阻塞），随后启动 `qgw-reaper` 线程在后台 join 旧线程（≤5s，超时仅记录）。**不同 `agent_id` 的运行时互不影响**（同一 QMT 进程可并存多个 Agent 策略）。
-3. 生成 `instance_id = uuid.uuid4().hex`；`sys.setswitchinterval(...)`；逐账户 `C.set_account(broker_account_id)`；保存 `C`。
-4. 按 §5.3 规则注册 `run_time("qgw_bridge_tick", ...)`。
-5. 启动 `qgw-log/qgw-dispatch/qgw-hb/qgw-link`；`reg[agent_id] = runtime`。
+`boot(C, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None)`（M 线程，**必须 <5ms 返回**）：
+1. **回测拦截（fail-closed）**：第一步检测 `C.do_back_test`；判定为回测或读取失败立即返回 `_BacktestBlockedRuntime`，不碰 `sys._qgw_agents` 与孤儿账本、不建线程、不建连。模块级回调钩子首行同样按 fail-open 兜底过滤回测上下文。
+2. 解析配置（`dict` / `AgentConfig` / JSON 文件路径）与 G 命名空间；为内联订阅释放与孤儿回收设置共享的 **2ms 截止时间**（`BOOT_INLINE_UNSUB_BUDGET_MS=2`）。
+3. `old = reg.get(agent_id)`：存在则同步释放旧日志句柄并 `old.begin_shutdown("reboot", release_deadline=deadline)` —— 在 M 线程上按 2ms 截止时间释放活跃行情订阅，未完成的同 `C` seq 记入进程级孤儿账本 `sys._qgw_orphan_subs`，后台由 `qgw-reaper` join 旧线程。`stop()` 路径使用 `quote_release_budget_ms`（默认 20ms）预算。
+4. 通过 `ApiResolver(C, g_ns, x_module=x_module, x_enabled=cfg.x_layer_enabled)` 在 G / C / CTX / X 三层四点静态解析全部白名单 API（只做 `getattr`，不调用任何函数，不遍历 `globals()`/`dir(C)`），构造 `RealQmtBackend`（不写入 `ContextInfo` 任何属性）。
+5. 创建 `AgentRuntime`、记录 `main_thread_ident`、写入 `reg[agent_id]`，并在同一 2ms 截止时间内内联回收同 `C` 孤儿订阅（不同 `C` 的条目直接丢弃计数）。
+6. `start()`：初始化沙箱安全日志栈（始终创建 `MemoryRingHandler`，文件日志失败时自动降级为 `memory` 模式并排入 `SANDBOX_FILEIO_DISABLED` 告警）；满足 6 条件之一（`dispatch_mode=="bridge"`、`subscribe_thread=="main"`、`log_console_level!="OFF"`、`trade_callback_mode=="hybrid"`、`download_thread=="main"`、仍有待回收孤儿）时注册 `run_time("qgw_bridge_tick", ...)`；启动 `qgw-dispatch`、`qgw-hb`、`qgw-link`（以及惰性 `qgw-dl-*` 下载线程）。
+7. 核对宿主注入的 `account`/`accountType` 面板账户与 `config.accounts`，不一致时排入 `ACCOUNT_PANEL_MISMATCH` 告警。
 
-`collect_api(g, names)`：`g.get(n)`，缺失再查 `builtins`；缺失函数记入 `missing_api`，对应方法返回 `E_QMT_API_UNAVAILABLE`。`shutdown_all(reason)`：对 `reg` 中属于本策略模块的运行时执行 `begin_shutdown`（非阻塞）。
-
-### 5.11 `QmtBackend` 抽象与 `MockQmtBackend`
+### 5.11 `QmtBackend` 抽象与 `MockQmtBackend` / `MockQmtHost`
 
 ```python
 class QmtBackend(object):                          # qmt_agent/backend.py
+    # 交易
     def set_account(self, broker_account_id): raise NotImplementedError
     def passorder(self, op_type, order_type, broker_account_id, symbol, pr_type, price, volume,
                   strategy_name, quick_trade, user_order_id): raise NotImplementedError
-    def cancel(self, order_sys_id, broker_account_id, account_type): raise NotImplementedError        # -> bool
-    def get_trade_detail_data(self, broker_account_id, account_type, data_type): raise NotImplementedError  # -> list
-    def get_credit_debts(self, broker_account_id): raise NotImplementedError
-    def subscribe_quote(self, symbol, period, callback): raise NotImplementedError                     # -> int
+    def cancel(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError        # -> bool（与宿主参数顺序一致）
+    def can_cancel_order(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError
+    def get_trade_detail_data(self, broker_account_id, account_type, data_type): raise NotImplementedError
+    def get_credit_debts(self, broker_account_id, account_type="CREDIT"): raise NotImplementedError   # 返回原始 COMPACT 行
+    # 行情
+    def subscribe_quote(self, symbol, period, callback): raise NotImplementedError                     # -> int seq
+    def subscribe_whole_quote(self, codes, callback): raise NotImplementedError                        # -> int seq
     def unsubscribe_quote(self, sub_id): raise NotImplementedError
-    def subscribe_whole_quote(self, codes, callback): raise NotImplementedError                        # -> int
-    def get_instrument_detail(self, symbol): raise NotImplementedError                                  # -> dict
+    def unsubscribe_seq(self, seq, layer): raise NotImplementedError
+    def seq_layer(self, seq): raise NotImplementedError
+    def context_ref(self): raise NotImplementedError
+    def get_full_tick(self, symbols): raise NotImplementedError
+    def get_instrument_detail(self, symbol): raise NotImplementedError
     def get_market_data(self, fields, symbols, period, start_time, end_time, count,
                         dividend_type, fill_data): raise NotImplementedError
     def register_timer(self, func_name, period): raise NotImplementedError
+    # 参考数据与异步下载
+    def has_api(self, canonical): raise NotImplementedError
+    def get_etf_iopv(self, symbol): raise NotImplementedError
+    def get_etf_info(self, symbol): raise NotImplementedError
+    def get_sector_list(self, category): raise NotImplementedError
+    def get_sector_stocks(self, sector): raise NotImplementedError
+    def get_divid_factors(self, symbol): raise NotImplementedError
+    def get_trading_dates(self, market, start, end, count): raise NotImplementedError
+    def get_bond_field(self, canonical, symbol): raise NotImplementedError
+    def get_cb_info(self, symbol): raise NotImplementedError
+    def download_history_data(self, symbol, period, start, end): raise NotImplementedError
+    # hybrid 回调缓存
+    def set_auto_trade_callback(self, enabled): raise NotImplementedError
+    def drain_callback_cache(self, kind): raise NotImplementedError
     def capabilities(self): raise NotImplementedError
 ```
-`RealQmtBackend` 持有 `C` 与 `collect_api` 得到的函数表，纯转发。
+`RealQmtBackend(context_info, resolver, g_ns, cfg)` 通过唯一通道 `_invoke()` 以纯位置参数调用宿主函数并缓存已确认形态（唯一例外是 `get_market_data` 调用 Python 包装层 kwargs）：仅当 `resolver.all(canonical)` 为空时抛 `E_QMT_API_UNAVAILABLE`(3108)；已解析但所有形态签名不匹配时抛 `E_QMT_EXCEPTION`(3103)；缓存命中后只调用一次且异常原样上抛。`passorder` 在 `sync_strategy_remark=True` 且宿主已注入 `strategyRemark` 时同步设置并在 `finally` 恢复。
 
-`MockQmtBackend`（Linux 端到端测试核心）：
-* **M 线程仿真**：`mock-main` 单线程串行投递全部回调（复刻 F3），按节拍调用 `qgw_bridge_tick`。
-* **撮合**：每标的 `mock_px`；限价买 `price ≥ ask` 成交、卖 `price ≤ bid` 成交；`fill_slices` 分笔；对象字段名与 §5.8 首选候选一致（另有"候选名变体"模式验证容错）。
-* **生命周期**：`passorder` → `order(48/49, m_strOrderSysID="0")` → `order(50, 真实合同号)` → `deal` + `order(55/56)`；`cancel` → `51/52` → `54/53`；已全成再撤 → `56`。
-* **两融**：27/28 生成负债；29/30/31/32 归还；`DIRECT_REPAY` 按配置的金额编码解析 `volume`；信用资产字段按公式计算。
-* **故障注入 API**（线程安全）：`drop_next(kind,n)`、`delay(kind,ms)`、`duplicate(kind,p)`、`reorder_deal_before_order()`、`passorder_raises(exc)`、`passorder_hang(s)`、`order_error_next(msg)`、`junk_next()`、`set_remark_max_len(n)`、`hide_from_query(tag,s)`、`lose_after_passorder(tag)`、`cancel_returns(False)`、`cancel_rejected_by_exchange()`（51 后回 50）、`trade_amount_zero()`（`m_dTradeAmount=0`）、`same_sysid_cross_exchange()`、`disconnect_link()`、`half_open_link()`（对端停止读取）、`crash_agent()`、`timestamp_index_market_data()`。
-* 可进程内运行或经 `tools/run_mock_agent.py` 独立进程运行（kill -9、重复 `agent_id` 双实例测试）。
+`MockQmtBackend` 与 `MockQmtHost`（离线高保真双模式验证核心）：
+* **M 线程仿真与宿主钩子注入**：`mock-main` 单线程串行投递全部回调与 `qgw_bridge_tick`。通过 `set_host_cb_sink` 绑定 `MockQmtHost` 后，引擎事件全部在 `mock-main` 线程上以只读 `__slots__=()` 的 `MockContextInfo` 调用策略命名空间真实钩子（`order_callback` 等），驱动真实 `RealQmtBackend`；未绑定时保持直连模式。
+* **pybind 仿真原语（`qmt_agent/mock_host.py`）**：`PybindFunc`（拒 kwargs、严格检查位置参个数）、`make_pybind_class`（无 `__dict__`）、`PybindEnum`（非 `int` 子类）、`PoisonAttr`（读属性抛 `UnicodeDecodeError`）。
+* **撮合、两融与参考数据**：限价/市价撮合、分笔成交、`force_fill`、两融 8 业务及已了结合约保留（`m_eCompactStatus=50`）、`can_cancel_order`、ETF/板块/复权/日历/债券/转债/下载夹具与 hybrid 回调缓存。
+* **故障注入 API**（线程安全）：`drop_next`、`delay`、`duplicate`、`reorder_deal_before_order`、`passorder_raises`、`passorder_hang`、`order_error_next`、`junk_next`、`set_remark_max_len`、`hide_from_query`、`lose_after_passorder`、`cancel_returns`、`cancellable_returns`、`cancel_rejected_by_exchange`、`trade_amount_zero`、`same_sysid_cross_exchange`、`poison_attr`、`disconnect_link`、`crash_agent`、`timestamp_index_market_data`。
+* 可进程内运行，或经 `tools/run_mock_agent.py --host-mode {backend,pybind}` 及 `tools/run_sandbox_agent.py --mode {S1,S2}` 独立进程运行。
 
-### 5.12 Agent 配置（`agent.json`，标准库 json 解析）
+### 5.12 Agent 配置（`agent.json` 或 `INLINE_CONFIG`，标准库 json 解析）
 
 ```json
 {
@@ -1225,10 +1263,20 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "reconnect": {"base_s": 0.2, "cap_s": 5.0, "stable_reset_s": 10.0},
   "keepalive": {"idle_ms": 10000, "interval_ms": 3000},
   "log_dir": "C:\\qgw\\agent\\logs",
-  "log_level": "INFO"
+  "log_level": "INFO",
+  "log_ring_capacity": 1000,
+  "log_console_level": "WARNING",
+  "x_layer_enabled": false,
+  "credit_compact_kind": "COMPACT",
+  "sync_strategy_remark": true,
+  "cancel_precheck": "on_fail",
+  "trade_callback_mode": "hooks",
+  "download_thread": "worker",
+  "download_queue_max": 8,
+  "quote_release_budget_ms": 20
 }
 ```
-`RetxBuffer` 容量固定 4096（常量，不可配置）。`gateway_url` 为 `zmq+tcp://` 而 pyzmq 不可用时启动失败并给出明确错误（不静默改用 TCP）。同一资金号在一个 Agent 内只能配置一种类型，除非探针确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
+新增配置项均可选：`log_ring_capacity`(100..10000)、`log_console_level`(DEBUG/INFO/WARNING/ERROR/OFF)、`x_layer_enabled`(bool)、`credit_compact_kind`(非空 ≤32 字符)、`sync_strategy_remark`(bool)、`cancel_precheck`(`off`/`on_fail`)、`trade_callback_mode`(`hooks`/`hybrid`)、`download_thread`(`worker`/`main`，其中 `main` 会阻塞 M 线程，仅作跨线程不安全时的回退)、`download_queue_max`(1..64)、`quote_release_budget_ms`(1..200，仅 `stop()` 路径；`boot()` 路径固定 2ms)。`RetxBuffer` 容量固定 4096。`gateway_url` 为 `zmq+tcp://` 而 pyzmq 不可用时启动失败。同一资金号在一个 Agent 内只能配置一种类型，除非确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
 
 ---
 
@@ -2602,9 +2650,9 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | 下标 | 字段 | 类型 | 来源（QMT tick 字典） |
 |:-:|---|---|---|
 | 0 | symbol | str | 键 |
-| 1 | exch_ts_ms | int | `time` |
+| 1 | exch_ts_ms | int | `time`（缺失时按固定 +08:00 解析 `timetag` `"YYYYMMDD HH:MM:SS[.fff]"`） |
 | 2–6 | last, open, high, low, pre_close | float\|null | `lastPrice, open, high, low, lastClose` |
-| 7 | volume | int\|null | `volume`（单位【VERIFY-24】） |
+| 7 | volume | int\|null | `volume`（缺失时置 `null`，**不**回退 `pvolume`；单位【VERIFY-24 / V-11】） |
 | 8 | amount | float\|null | `amount` |
 | 9 | bid_px | [float×5] | `bidPrice` |
 | 10 | bid_vol | [int×5] | `bidVol` |
@@ -2612,17 +2660,19 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | 12 | ask_vol | [int×5] | `askVol` |
 | 13 | status | int\|null | `stockStatus` |
 
-未知 `f` → 丢弃并告警；新增字段只能以 `f=2` 追加在末尾，Gateway 同时解析 1 与 2。
+`get_full_tick` 响应复用上述 `f=1` 的 14 列行布局，本期不引入 `f=2`。未知 `f` → 丢弃并告警；未来新增字段只能以 `f=2` 追加在末尾，Gateway 同时解析 1 与 2。
 
 **QuoteSnapshot（Gateway DTO，map 编码，不使用位置数组）**：`symbol`、`level`（`"LEVEL_1"`）、`exch_ts_ms`、`recv_us`、`last_e4?`、`open_e4?`、`high_e4?`、`low_e4?`、`pre_close_e4?`、`volume?`、`amount_e4?`、`bid_px_e4:[int×5]`、`bid_vol:[int×5]`、`ask_px_e4:[int×5]`、`ask_vol:[int×5]`、`status?`、`stale:bool`、`l2?:object`（Level-2 预留，本期恒为空）。
 
 **InstrumentDetail**：`symbol`、`name?`、`exchange`、`instrument_class?`、`price_tick_e4?`、`up_limit_e4?`、`down_limit_e4?`（未通过 §6.5 合理性校验则为空）、`pre_close_e4?`、`float_volume?`、`total_volume?`、`open_date?`、`expire_date?`、`suspended?:bool`、`raw:object`。
 
-### 12.7 时间与金额命名
+**Phase 2B 参考数据与作业 DTO（map 编码）**：`EtfValuation`（`last_e4`/`iopv_e4`/`nav_e4`/`iopv_premium_ratio_bp`/`nav_premium_ratio_bp`/`nav_trading_day`）、`EtfInfo`（PCF 与 `max_cash_ratio_bp`/`*_qty`）、`DividendFactor`（`interest_e4`/`allot_price_e4`/`*_bp`/`dr_e8: int | None`/`gugai_e8`）、`BondDetail`（静态属性与 `cb_state`/`conv_price_e4`/`conv_value_e4`/`conv_premium_ratio_bp`）、`DownloadJob`。
 
-* 所有时间戳字段名必须以 `_us`（网关 Unix 微秒）或 `_ms`（交易所原生毫秒）结尾；日期为 8 位字符串 `YYYYMMDD`（`trading_day`、`open_date` 等）；时长/超时配置以 `_ms` 或 `_s` 结尾。
-* 所有金额/价格字段名以 `_e4` 结尾（Agent 链路的 float 观测字段除外，它们只存在于 `Broker*` DTO 与 `place_order` 参数）；比例用 `_bp`（万分比整数）。
-* 契约测试 `tests/contract/test_naming.py` 反射全部 DTO 与 DDL，违反命名即失败。
+### 12.7 时间、金额与因子命名
+
+* 所有时间戳字段名必须以 `_us`（网关 Unix 微秒）或 `_ms`（交易所原生毫秒）结尾；日期为 8 位字符串 `YYYYMMDD`（`trading_day`、`open_date`、`ex_date` 等）；时长/超时配置以 `_ms` 或 `_s` 结尾。
+* 所有金额/价格字段名以 `_e4` 结尾（1 元 = 10⁴，Agent 链路的 float 观测字段除外，它们只存在于 `Broker*` DTO 与 `place_order` 参数）；比例用 `_bp`（万分比整数，= 比例 × 10⁴）；高精度无量纲因子（如复权因子 `dr_e8`、`gugai_e8`）以 `_e8` 结尾（= 值 × 10⁸，缺失/NaN/≤0 时 `dr_e8` 置 `None` 绝不归零）。
+* 契约测试 `tests/contract/test_naming.py` 反射全部 DTO 与 DDL（含 `_e8` 后缀豁免），违反命名即失败。
 
 ### 12.8 黄金测试向量（`tests/fixtures/wire_golden/`）
 
@@ -2807,9 +2857,13 @@ nssm start qmt-gateway
 | T-STA-03 | S | `core/domain/storage` 无 `threading` | 0 |
 | T-STA-04 | S | Phase 1 边界：`pyproject` 无 `fastapi/uvicorn/pydantic`；`qmt_gateway` 无对应 import；无 `strategy_hub/sdk/uds/zmq_pubsub` 模块 | 0 |
 | T-STA-05 | S | 代码标识符中无 `QuoteL1` 等 `L<n>` 分层/行情缩写；`doc/design.md` 中不出现 `L<n> 传输层/协议层/执行层` 形式（§0.2 术语表与本条的否定性说明除外） | 0 |
-| T-CON-01 | K | 黄金帧往返（JSON 与 msgpack） | 与夹具一致 |
+| T-STA-06 | S | 未安装 `[web]` extra 时核心包可导入且 `qmt_gateway.web.__main__` 返回退出码 2 | 通过 |
+| T-STA-07 | S | `qmt_agent/**` 零 `ContextInfo`/`ContextInfo.context` 属性写入与 `setattr` 写入 | 0 |
+| T-STA-08 | S | `backend.py`/`downloader.py`/`resolver.py` 中宿主可调用对象一律位置传参（`get_market_data` 除外），`_invoke` 无 `**kwargs`/kwonlyargs（含合成片段门禁自检） | 0 |
+| T-STA-09 | S | `resolver._API_SPECS` 为纯字面量元组且 canonical 名唯一 | 通过 |
+| T-CON-01 | K | 黄金帧往返（JSON 与 msgpack，含 Phase 2B 13 对增量且原 14 对零改动） | 与夹具一致 |
 | T-CON-02 | K | `payload_json` 可被 `json_extract()` 读取并按 §12.3 DTO 解码 | 通过 |
-| T-CON-03 | K | 命名规则（`_us/_ms/_e4/_bp`）反射检查全部 DTO 与 DDL | 0 违例 |
+| T-CON-03 | K | 命名规则（`_us/_ms/_e4/_bp/_e8`）反射检查全部 DTO 与 DDL | 0 违例 |
 | T-CON-04 | K | `req_fingerprint` 黄金向量 | 逐字节一致 |
 | T-CON-05 | K | e4 转换黄金向量 | 一致 |
 | T-CON-06 | K | `sample.db` 与 DDL 一致；Gateway 打开样本库可完整恢复 | 通过 |
@@ -3020,6 +3074,31 @@ nssm start qmt-gateway
 | T-PERF-04 | P | Py3.6 Agent：M 回调耗时、JSON 编码吞吐 | 回调 ≤50µs |
 | T-PERF-05 | P | 万单账户对账增量短路 | 每批 <5ms |
 
+### 17.7.1 Phase 2B 真机协议与沙箱对齐测试矩阵（`T-P2B-01..20`）
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-P2B-01 | U | `MockQmtHost` 上 `cancel(acc, type, sysid, C)` 实参顺序；旧错误顺序返回 False | 通过 |
+| T-P2B-02 | U | C 4 参 / CTX 5 参位置订阅、无效 seq 拒绝、部分失败回报 `failed`、全推更换 codes 与释放 | 通过 |
+| T-P2B-03 | U | 订阅释放、跨线程入孤儿账本、跨 `C` 丢弃、boot 2ms / stop 20ms 预算与 `on_tick_main` 渐进回收 | 通过 |
+| T-P2B-04 | U | 两融负债 `"COMPACT"` 4 参查询、已了结合约过滤、未知状态保留、STOCK 不调宿主、`get_credit_debts` 单参契约 | 通过 |
+| T-P2B-05 | U | pybind 对象无 `__dict__` 时 `_raw_dict`、`PybindEnum`、`PoisonAttr`、NaN 归空、`timetag` 回退 | 通过 |
+| T-P2B-06 | U | 经 sink 真实钩子的回测 fail-closed 拦截与回调过滤，不影响同名实盘运行时 | 通过 |
+| T-P2B-07 | U | `passorder` 期间 `strategyRemark` 同步与恢复、未注入时不新建、MockContextInfo 只读 | 通过 |
+| T-P2B-08 | U | `ApiResolver` 别名/层优先序、X 层默认关闭、枚举垃圾键过滤、未登记 canonical 抛 `ValueError` | 通过 |
+| T-P2B-09 | U | 日志目录不可写降级 `memory` 模式、含异常栈三重脱敏、运行期 rollover 降级、`sys.logs` 分页 | 通过 |
+| T-P2B-10 | U | ETF `with_nav` 300s 缓存、板块、单参复权、交易日历、债券形态缓存与转债守卫、异步下载不阻塞下单与状态机 | 通过 |
+| T-P2B-11 | U | `ratio_bp`/`float_to_e8`/`conv_value_e4`、200 只 ETF 仅 1 次 `get_etf_iopv` RPC 零 N+1、`dr_e8: int\|None`、Gateway 二次守卫 | 通过 |
+| T-P2B-12 | C | `get_full_tick` 五档回退与 caps 降级、订阅预填 LVC、降级源 `whole_quote_release` 门控 | 通过 |
+| T-P2B-13 | C | 撤单返回 `cancellable=False` 触发 `Reconciler._probe_order_at_broker` 收敛终态（零 `sys.dispatch_status`）、`cancel_precheck="off"` 反例、HTTP 403/503/501 映射 | 通过 |
+| T-P2B-14 | E | `test_e2e_full` 关键用例按 `{mock_backend, real_on_mock_host}` 双模式参数化全通 | 通过 |
+| T-P2B-15 | E | 沙箱子进程（S1 受限 `__builtins__` / S2 补丁 file I/O）加载单文件包完成下单成交、`log_mode=="memory"`、`SANDBOX_FILEIO_DISABLED`、零 token 泄漏 | 通过 |
+| T-P2B-16 | U | 单文件包可复现、Py3.6 AST 合法、无 `sys.path`/mock、无函数体内 `qmt_agent` 导入、子进程 Finder 去重 | 通过 |
+| T-P2B-17 | C | Workbench 23 项探针契约（17 selftest + 6 手动固定夹具）与前端 vitest | 通过 |
+| T-P2B-18 | U | `_needs_main_timer()` 6 条件全覆盖、direct+any+WARNING 在 M 线程打印 stdout、`download_thread="main"` 在 M 线程执行 | 通过 |
+| T-P2B-19 | U/C | `_invoke` 空解析 3108 / 签名全不匹配 3103 / 缓存命中零重试 / 语义 TypeError 上抛 / accept 回退；Workbench 3108→SKIP vs 3103→FAIL | 通过 |
+| T-P2B-20 | U | `trade_callback_mode="hybrid"` 钩子+缓存双路 LRU 去重、>200 条 backlog 跨 tick 排空无丢失 | 通过 |
+
 ### 17.8 需求追溯（RB → 设计 → 验收）
 
 | RB 条目 | 设计章节 | 验收 |
@@ -3070,6 +3149,25 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-22 | `m_nOrderStatus` 码集合是否有额外值 | 长期观测 | 未知码告警已覆盖 |
 | VERIFY-23 | 回调对象是否携带 `m_nAccountType`（取值 2/3） | 探针 | 同 Agent 内资金号保持唯一类型 |
 | VERIFY-24 | tick 字典 `volume` 单位（股/手） | 探针对照柜台 | 行布局升级或单位换算配置 |
+
+### 18.1 Phase 2B 真机只读核验清单（`V-01..V-14`，`probe_strategy.py` `PROBE_P2B` 段）
+
+| ID | 待确认内容 | 未通过时的回退开关 |
+|---|---|---|
+| V-01 | C 与 `C.context` 上 `subscribe_quote` 的实际参数个数；回调 `datas` 的键是否带市场后缀 | `_invoke` 自动适配形态；裸代码键映射 |
+| V-02 | `get_trade_detail_data` 第 4 参是否接受 `C`；`"COMPACT"` 返回类型与 `dir()`；`EXTCompactStatus` 取值 | `credit_compact_kind`；回退 3 参形态 |
+| V-03 | `EBrokerPriceType` 全部成员 | 市价单 `pr_type` 维持现状，只发告警 |
+| V-04 | `get_bond_*` 的参数形态；coupon/paymentdate 首参语义 | `_bond2_idx` 形态缓存；本期不接入异形首参函数 |
+| V-05 | 回调缓存与顶层钩子是否重复投递 | 保持 `trade_callback_mode="hooks"` |
+| V-06 | 沙箱 fileIO 屏蔽机制；`exec/compile/importlib` 是否可用；策略编辑器单文件体积上限 | 改用包模式（zip + `sys.path`） |
+| V-07 | G 层 `download_history_data` 跨线程调用是否安全及耗时 | `download_thread="main"`（阻塞 M 线程） |
+| V-08 | `get_trading_dates` 的日期格式与锚点代码 | 改走 X 层（需 `x_layer_enabled`） |
+| V-09 | `maxCashRatio` 单位；`nav` 更新时点；`get_etf_info` 单次耗时（决定 NAV 缓存 TTL） | §5.3.3 换算规则；Agent 端 NAV 缓存 300s |
+| V-10 | `do_back_test` 在模拟、实盘、回测三种状态下的类型与取值 | fail-closed |
+| V-11 | `get_full_tick` 的完整键集（含 `pvolume/stockStatus/time/volume`） | `timetag` 兜底；`volume` 缺失置 null |
+| V-12 | X 层外部行情扩展 IPC 在沙箱内的稳定性 | 保持 `x_layer_enabled=False` |
+| V-13 | `get_cb_info` 的 `stockCode` 格式（裸 6 位 / 带后缀 / `SH600000`）；未转股期与 VIP 受限时 `bondConvPrice` 取值 | `_cb_underlying` 三种形态全覆盖；`LOCKED_OR_EMPTY` |
+| V-14 | `can_cancel_order` 对已终态单、已报待撤单的返回值；`run_time` 重复注册是否叠加 | 撤单探测最多 2 次；以 `sys.info.main_timer` 观测 |
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
