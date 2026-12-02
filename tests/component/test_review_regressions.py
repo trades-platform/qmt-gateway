@@ -68,7 +68,7 @@ def _cfg(
 node_id: "1"
 timezone: Asia/Shanghai
 database:
-  path: "{db_path}"
+  path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["{ep}"]
 {zmq_line}  hb_interval_ms: 1000

@@ -95,7 +95,7 @@ async def test_rec_16_and_perf_02_incremental_short_circuit_and_place_throughput
         f"""
 node_id: "1"
 database:
-  path: "{tmp_path / "perf.db"}"
+  path: "{(tmp_path / "perf.db").as_posix()}"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:0"]
 agents:

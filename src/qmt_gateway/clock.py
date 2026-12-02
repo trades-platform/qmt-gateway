@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from datetime import date, datetime
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+def _resolve_tz(tz_name: str) -> tzinfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        if tz_name in ("Asia/Shanghai", "PRC"):
+            return timezone(timedelta(hours=8), name=tz_name)
+        if tz_name in ("UTC", "Etc/UTC"):
+            return timezone.utc
+        raise
 
 
 class Clock(ABC):
     """Abstract wall/monotonic clock with timezone-aware trading day helper."""
 
     def __init__(self, tz_name: str = "Asia/Shanghai") -> None:
-        self.tz = ZoneInfo(tz_name)
+        self.tz: tzinfo = _resolve_tz(tz_name)
 
     @abstractmethod
     def now_us(self) -> int:

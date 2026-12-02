@@ -86,7 +86,7 @@ def _gw_cfg(
         f"""
 node_id: "1"
 database:
-  path: "{db_path}"
+  path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["{ep}"]
   zmq_allow_ips: {allow}

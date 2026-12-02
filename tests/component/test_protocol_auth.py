@@ -48,7 +48,7 @@ def _make_gw_config(db_path: Path, scheme: str = "tcp", **overrides: Any) -> Any
         f"""
 node_id: "1"
 database:
-  path: "{db_path}"
+  path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["{ep}"]
 {zmq_block}  codec_preference: {codec_pref}

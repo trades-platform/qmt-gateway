@@ -38,7 +38,7 @@ def _cfg(db_path: Path, broker_account_id: str = "8880001", include_second: bool
         f"""
 node_id: "1"
 database:
-  path: "{db_path}"
+  path: "{db_path.as_posix()}"
   event_retention_days: 5
 agent_listen:
   endpoints: ["tcp://127.0.0.1:0"]

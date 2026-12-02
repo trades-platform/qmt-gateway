@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "users/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static-gates:
+    name: Lint, Typecheck & Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Ruff lint
+        run: uv run ruff check src qmt_agent tests tools
+
+      - name: Mypy strict typecheck
+        run: uv run mypy src
+
+      - name: Import-linter architecture contracts
+        run: uv run lint-imports
+
+      - name: Vermin Python 3.6 compatibility gate
+        run: uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/agent
+
+      - name: Build Gateway wheel and bundle qmt_agent zip
+        run: |
+          uv build
+          uv run python tools/package_agent.py -o dist/qmt_agent.zip
+
+      - name: Verify minimal wheel import (without pyzmq)
+        run: |
+          WHEEL_PATH=$(ls dist/qmt_gateway-*.whl)
+          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import qmt_gateway; from qmt_gateway.service import GatewayService"
+
+  agent-py36:
+    name: Big-QMT Agent (CPython 3.6 Zero-Dep)
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.6-slim
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify CPython 3.6 runtime and zero-dep unittest suite
+        run: |
+          python3 --version
+          python3 -m py_compile qmt_agent/*.py tools/qmt_probe/probe_strategy.py tests/agent/test_agent_core.py
+          PYTHONPATH=. python3 -m unittest discover -s tests/agent -v
+
+  test:
+    name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Run pytest suite (Linux)
+        if: runner.os != 'Windows'
+        run: uv run pytest -v
+
+      - name: Run pytest suite (Windows)
+        if: runner.os == 'Windows'
+        run: uv run pytest -v -m "not perf"
+
+      - name: Run qmt_agent stdlib unittest suite
+        run: uv run python -m unittest discover -s tests/agent -v
