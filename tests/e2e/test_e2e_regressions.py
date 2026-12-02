@@ -91,7 +91,7 @@ async def test_e2e_opus_p1_3_eod_expired_restart_no_resurrect_then_terminal_resu
             _assert_risk_zero_drift(svc2)
 
             # Now broker cancels it (true terminal status 54) -> MUST update/resurrect to CANCELLED/BROKER!
-            assert be2.cancel(o_eod.broker_order_id or "S_EOD", "8880001", "STOCK") is True
+            assert be2.cancel("8880001", "STOCK", o_eod.broker_order_id or "S_EOD") is True
             await _wait_until(
                 lambda: svc2._app.oms.get_or_load(uid).state is OrderState.CANCELLED  # type: ignore[union-attr]
             )

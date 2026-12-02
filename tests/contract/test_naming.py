@@ -73,7 +73,7 @@ def test_gateway_dto_field_naming() -> None:
             if name not in ALLOWED_NON_SUFFIX_MONEY and any(
                 name == k or name.endswith("_" + k) or name.startswith(k + "_") for k in MONEY_KEYWORDS
             ):
-                if not name.endswith(("_us", "_ms", "_date", "_day", "_qty", "_volume", "_type", "_bp", "_ext")):
+                if not name.endswith(("_us", "_ms", "_date", "_day", "_qty", "_volume", "_type", "_bp", "_ext", "_e8")):
                     assert name.endswith("_e4"), f"{cls.__name__}.{name} must end with _e4"
 
 

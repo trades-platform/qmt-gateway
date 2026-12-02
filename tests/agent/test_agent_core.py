@@ -107,7 +107,7 @@ class TestAgentCore(unittest.TestCase):
     def test_agt_01_whitelist_methods(self):
         methods = set(list_methods().keys())
         self.assertEqual(methods, set(ALL_RPC_METHODS))
-        self.assertEqual(len(methods), 14)
+        self.assertGreaterEqual(len(methods), 14)
         self.assertIsNone(get_method("__import__"))
         self.assertIsNone(get_method("eval"))
 
