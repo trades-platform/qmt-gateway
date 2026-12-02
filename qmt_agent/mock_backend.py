@@ -232,8 +232,9 @@ class MockQmtBackend(QmtBackend):
         while not self._m_stop:
             now_m = mono()
             ready = []
-            next_due = next_tick
             with self._m_cv:
+                has_timers = bool(self.registered_timers)
+                next_due = next_tick if has_timers else (now_m + 0.05)
                 kept = deque()
                 while self._m_queue:
                     due, fn = self._m_queue.popleft()
@@ -244,7 +245,7 @@ class MockQmtBackend(QmtBackend):
                         if due < next_due:
                             next_due = due
                 self._m_queue = kept
-                if not ready and now_m < next_tick:
+                if not ready and (not has_timers or now_m < next_tick):
                     wait_s = max(0.001, min(0.05, next_due - now_m))
                     self._m_cv.wait(wait_s)
                     continue
@@ -255,14 +256,17 @@ class MockQmtBackend(QmtBackend):
                 except Exception:
                     pass
 
-            now_m = mono()
-            if now_m >= next_tick:
-                next_tick = now_m + self._bridge_tick_interval_s
-                if self._runtime is not None and self.registered_timers:
-                    try:
-                        self._runtime.on_tick_main(None)
-                    except Exception:
-                        pass
+            if self.registered_timers:
+                now_m = mono()
+                if now_m >= next_tick:
+                    next_tick = now_m + self._bridge_tick_interval_s
+                    if self._runtime is not None:
+                        try:
+                            self._runtime.on_tick_main(None)
+                        except Exception:
+                            pass
+            else:
+                next_tick = mono() + self._bridge_tick_interval_s
 
     # ---- Market & configuration helpers ----
 
@@ -928,6 +932,8 @@ class MockQmtBackend(QmtBackend):
     def register_timer(self, func_name, period):
         with self._lock:
             self.registered_timers.append((func_name, period))
+        with self._m_cv:
+            self._m_cv.notify()
 
     def capabilities(self):
         return ["get_market_data_ex", "get_unclosed_compacts"]

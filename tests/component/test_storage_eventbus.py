@@ -55,63 +55,77 @@ quotes:
 def test_db_01_02_05_pragmas_rollback_and_safe_mode(tmp_path: Path) -> None:
     clock = FakeClock()
     db = Database(tmp_path / "t.db")
-    migrate(db, node_id="1")
-    ps = db.pragma_snapshot()
-    assert ps["journal_mode"] == "wal"
-    assert ps["synchronous"] == 1
-    assert ps["busy_timeout"] == 5000
-    assert ps["foreign_keys"] == 1
+    try:
+        migrate(db, node_id="1")
+        ps = db.pragma_snapshot()
+        assert ps["journal_mode"] == "wal"
+        assert ps["synchronous"] == 1
+        assert ps["busy_timeout"] == 5000
+        assert ps["foreign_keys"] == 1
 
-    # T-DB-02: UoW rollback restores EventBus seq counter without holes
-    from qmt_gateway.core.event_bus import EventBus
-    from qmt_gateway.domain.accounts import AccountRef
-    from qmt_gateway.domain.enums import AccountType
+        # Verify cross-platform RFC 3986 read-only URI works cleanly
+        ro = db.open_readonly()
+        try:
+            assert int(ro.execute("PRAGMA query_only").fetchone()[0]) == 1
+        finally:
+            ro.close()
 
-    repo = GatewayRepo(db)
-    repo.sync_agents_and_accounts(
-        {"htsc-01": "htsc"},
-        [AccountRef("htsc_stock_01", "htsc", "htsc-01", "8880001", AccountType.STOCK)],
-        now_us=clock.now_us(),
-    )
-    bus = EventBus(db, repo, clock=clock)
-    # Build dummy snapshot via helper
-    from tests.unit.test_state_machine import _order
+        # T-DB-02: UoW rollback restores EventBus seq counter without holes
+        from qmt_gateway.core.event_bus import EventBus
+        from qmt_gateway.domain.accounts import AccountRef
+        from qmt_gateway.domain.enums import AccountType
 
-    snap = _order().snapshot()
-    with UnitOfWork(db) as uow:
-        ev1 = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
-    assert ev1.seq == 1
+        repo = GatewayRepo(db)
+        repo.sync_agents_and_accounts(
+            {"htsc-01": "htsc"},
+            [AccountRef("htsc_stock_01", "htsc", "htsc-01", "8880001", AccountType.STOCK)],
+            now_us=clock.now_us(),
+        )
+        bus = EventBus(db, repo, clock=clock)
+        # Build dummy snapshot via helper
+        from tests.unit.test_state_machine import _order
 
-    with pytest.raises(RuntimeError):
+        snap = _order().snapshot()
         with UnitOfWork(db) as uow:
-            ev_bad = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
-            assert ev_bad.seq == 2
-            raise RuntimeError("injected failure")
-    assert bus.head["htsc_stock_01"] == 1
+            ev1 = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
+        assert ev1.seq == 1
 
-    with UnitOfWork(db) as uow:
-        ev2 = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
-    assert ev2.seq == 2
+        with pytest.raises(RuntimeError):
+            with UnitOfWork(db) as uow:
+                ev_bad = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
+                assert ev_bad.seq == 2
+                raise RuntimeError("injected failure")
+        assert bus.head["htsc_stock_01"] == 1
 
-    # T-DB-05: COMMIT failure enters SAFE_MODE
-    db._inject_commit_error = sqlite3.OperationalError("disk full")
-    with pytest.raises(sqlite3.OperationalError):
         with UnitOfWork(db) as uow:
-            uow.execute("SELECT 1")
-    assert db.safe_mode is True
-    db.close()
+            ev2 = bus.emit(uow, "htsc_stock_01", "s1", "order_update", None, snap)
+        assert ev2.seq == 2
+
+        # T-DB-05: COMMIT failure enters SAFE_MODE
+        db._inject_commit_error = sqlite3.OperationalError("disk full")
+        with pytest.raises(sqlite3.OperationalError):
+            with UnitOfWork(db) as uow:
+                uow.execute("SELECT 1")
+        assert db.safe_mode is True
+    finally:
+        db.close()
 
 
 def test_acc_03_account_remap_guard_and_disabled_retention(tmp_path: Path) -> None:
     db_path = tmp_path / "remap.db"
     app1 = GatewayApp(_cfg(db_path, broker_account_id="8880001", include_second=True))
-    app1.db.close()
+    try:
+        pass
+    finally:
+        app1.db.close()
 
     # Removing htsc_credit_01 marks it enabled=0 while preserving row
     app2 = GatewayApp(_cfg(db_path, broker_account_id="8880001", include_second=False))
-    row = app2.db.conn.execute("SELECT enabled FROM accounts WHERE account_id='htsc_credit_01'").fetchone()
-    assert int(row["enabled"]) == 0
-    app2.db.close()
+    try:
+        row = app2.db.conn.execute("SELECT enabled FROM accounts WHERE account_id='htsc_credit_01'").fetchone()
+        assert int(row["enabled"]) == 0
+    finally:
+        app2.db.close()
 
     # Changing 4-tuple for htsc_stock_01 refuses startup without --allow-account-remap
     with pytest.raises(ConfigError):
@@ -119,15 +133,17 @@ def test_acc_03_account_remap_guard_and_disabled_retention(tmp_path: Path) -> No
 
     # Allowed with allow_account_remap=True and writes audit_log
     app3 = GatewayApp(_cfg(db_path, broker_account_id="9999999", include_second=False), allow_account_remap=True)
-    audits = app3.repo.list_audit_logs()
-    assert any(a["action"] == "ACCOUNT_REMAP" for a in audits)
-    app3.db.close()
+    try:
+        audits = app3.repo.list_audit_logs()
+        assert any(a["action"] == "ACCOUNT_REMAP" for a in audits)
+    finally:
+        app3.db.close()
 
 
 async def test_db_04_06_07_and_osm_12_13_14_and_tag_02(tmp_path: Path) -> None:
     clock = FakeClock()
     db_path = tmp_path / "oms.db"
-    svc = await GatewayService.start(_cfg(db_path), clock=clock)
+    svc = await GatewayService.start(_cfg(db_path), clock=clock, run_ticker=False)
     app = svc._app
     ctx = CallerContext.internal("test")
 
@@ -328,7 +344,7 @@ async def test_db_04_06_07_and_osm_12_13_14_and_tag_02(tmp_path: Path) -> None:
         saved_head = app.bus.head["htsc_stock_01"]
         await svc.stop()
 
-        svc2 = await GatewayService.start(_cfg(db_path), clock=clock)
+        svc2 = await GatewayService.start(_cfg(db_path), clock=clock, run_ticker=False)
         try:
             assert svc2._app.bus.head["htsc_stock_01"] == saved_head
             assert svc2._app.risk.is_paused("htsc_stock_01", "s1")[0] is True
@@ -354,7 +370,7 @@ async def test_db_04_06_07_and_osm_12_13_14_and_tag_02(tmp_path: Path) -> None:
 
 async def test_seq_01_02_03_04_05_06_07_event_bus_streaming(tmp_path: Path) -> None:
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "seq.db"), clock=clock)
+    svc = await GatewayService.start(_cfg(tmp_path / "seq.db"), clock=clock, run_ticker=False)
     app = svc._app
     from tests.unit.test_state_machine import _order
 

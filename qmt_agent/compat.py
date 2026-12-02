@@ -13,7 +13,7 @@ def now_us():
 
 
 def mono():
-    return time.monotonic()
+    return time.perf_counter()
 
 
 def py_version_str():

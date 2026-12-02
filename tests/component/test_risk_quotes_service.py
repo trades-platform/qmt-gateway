@@ -84,7 +84,7 @@ quotes:
 
 async def test_rsk_01_to_15_all_rules_buy_to_return_exempt_and_short_mv_fallback(tmp_path: Path) -> None:
     clock = FakeClock()
-    svc = await GatewayService.start(_risk_cfg(tmp_path / "rsk.db"), clock=clock)
+    svc = await GatewayService.start(_risk_cfg(tmp_path / "rsk.db"), clock=clock, run_ticker=False)
     app = svc._app
     ctx = CallerContext.internal("risk-test")
     stock_acct = app.router.get("htsc_stock_01")
@@ -273,7 +273,7 @@ async def test_rsk_01_to_15_all_rules_buy_to_return_exempt_and_short_mv_fallback
 
 async def test_qte_01_04_08_and_svc_02_04_05(tmp_path: Path) -> None:
     clock = FakeClock()
-    svc = await GatewayService.start(_risk_cfg(tmp_path / "qte.db"), clock=clock)
+    svc = await GatewayService.start(_risk_cfg(tmp_path / "qte.db"), clock=clock, run_ticker=False)
     app = svc._app
     ctx = CallerContext.internal("qte-test")
     agent_calls: list[str] = []

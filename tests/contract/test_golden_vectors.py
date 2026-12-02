@@ -83,7 +83,7 @@ def test_con_01_golden_frames_roundtrip() -> None:
 
 
 @pytest.mark.contract
-def test_con_02_event_payload_json_extract_and_dto() -> None:
+def test_con_02_event_payload_json_extract_and_dto(tmp_path: Path) -> None:
     events_dir = GOLDEN_DIR / "events"
     snap = msgspec.json.decode((events_dir / "order_snapshot.json").read_bytes(), type=OrderSnapshot)
     trade = msgspec.json.decode((events_dir / "trade_report.json").read_bytes(), type=TradeReport)
@@ -92,7 +92,9 @@ def test_con_02_event_payload_json_extract_and_dto() -> None:
     assert trade.price_e4 == 102300
     assert ack.accepted is True and ack.kind == "PLACE"
 
-    conn = sqlite3.connect(str(GOLDEN_DIR / "sample.db"))
+    db_copy = tmp_path / "sample.db"
+    shutil.copy2(GOLDEN_DIR / "sample.db", db_copy)
+    conn = sqlite3.connect(f"{db_copy.resolve().as_uri()}?mode=ro", uri=True)
     try:
         rows = conn.execute(
             "SELECT seq, type, json_extract(payload_json, '$.order.broker_tag'), "

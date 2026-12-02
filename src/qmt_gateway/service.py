@@ -72,6 +72,7 @@ class GatewayService:
         clock: Clock | None = None,
         allow_account_remap: bool = False,
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
+        run_ticker: bool = True,
     ) -> GatewayService:
         app = GatewayApp(
             config,
@@ -79,7 +80,7 @@ class GatewayService:
             allow_account_remap=allow_account_remap,
             auth_fail_delay_range=auth_fail_delay_range,
         )
-        await app.start()
+        await app.start(run_ticker=run_ticker)
         return cls(app)
 
     async def stop(self, grace_s: float = 5.0) -> None:

@@ -71,6 +71,9 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -96,11 +99,11 @@ jobs:
 
       - name: Run pytest suite (Linux)
         if: runner.os != 'Windows'
-        run: uv run pytest -v
+        run: uv run pytest -v --durations=20
 
       - name: Run pytest suite (Windows)
         if: runner.os == 'Windows'
-        run: uv run pytest -v -m "not perf"
+        run: uv run pytest -v -m "not perf" --durations=20
 
       - name: Run qmt_agent stdlib unittest suite
         run: uv run python -m unittest discover -s tests/agent -v

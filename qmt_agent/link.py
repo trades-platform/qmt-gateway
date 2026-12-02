@@ -122,6 +122,8 @@ class AgentLink(object):
         self.acked_aseq = 0
         self.retx_overflow = False
         self.current = None
+        self._active_transport = None
+        self._active_conn = None
 
         self._gen_seq = 0
         self._stop_ev = threading.Event()
@@ -165,14 +167,26 @@ class AgentLink(object):
         self._hb_wake.set()
         with self.emit_lock:
             conn = self.current
+            active_conn = self._active_conn
+            active_transport = self._active_transport
             self.current = None
-            if conn is not None:
-                conn.live = False
-                conn.sid = 0
-        if conn is not None:
-            conn.closed = True
-            conn.transport.close(reason)
-            conn.sched.close()
+            self._active_conn = None
+            self._active_transport = None
+            for c in (conn, active_conn):
+                if c is not None:
+                    c.live = False
+                    c.sid = 0
+        seen_conns = set()
+        seen_transports = set()
+        for c in (conn, active_conn):
+            if c is not None and id(c) not in seen_conns:
+                seen_conns.add(id(c))
+                c.closed = True
+                seen_transports.add(id(c.transport))
+                c.transport.close(reason)
+                c.sched.close()
+        if active_transport is not None and id(active_transport) not in seen_transports:
+            active_transport.close(reason)
 
     def ensure_link_thread_alive(self):
         """Called by qgw-hb to respawn qgw-link if it ever exited unexpectedly (Carbon P1-5)."""
@@ -351,18 +365,39 @@ class AgentLink(object):
         while not self._stop_ev.is_set():
             with self.emit_lock:
                 self.current = None
+                self._active_conn = None
+                self._active_transport = None
             self._auth_fail_code = None
             self._auth_fail_data = None
 
+            transport = None
             try:
                 transport = self._make_transport()
+                with self.emit_lock:
+                    if self._stop_ev.is_set():
+                        break
+                    self._active_transport = transport
                 transport.connect(timeout_s=min(5.0, self.config.io_timeout_s))
             except ConnectError as exc:
+                with self.emit_lock:
+                    if self._active_transport is transport:
+                        self._active_transport = None
+                if transport is not None:
+                    transport.close("connect_failed")
+                    if self._stop_ev.is_set() and hasattr(transport, "join_io"):
+                        transport.join_io(0.5)
                 log.warning("connect failed: %s", exc)
                 if self._stop_ev.wait(self._backoff.next_delay()):
                     break
                 continue
             except Exception as exc:
+                with self.emit_lock:
+                    if self._active_transport is transport:
+                        self._active_transport = None
+                if transport is not None:
+                    transport.close("connect_error")
+                    if self._stop_ev.is_set() and hasattr(transport, "join_io"):
+                        transport.join_io(0.5)
                 log.exception("unexpected connect error: %s", exc)
                 if self._stop_ev.wait(self._backoff.next_delay()):
                     break
@@ -375,6 +410,22 @@ class AgentLink(object):
                 lo_max_keys=10000,
             )
             conn = Conn(gen, transport, sched, PREAUTH_MAX_FRAME_BYTES)
+
+            stopping = False
+            with self.emit_lock:
+                if self._stop_ev.is_set():
+                    stopping = True
+                    if self._active_transport is transport:
+                        self._active_transport = None
+                else:
+                    self._active_conn = conn
+            if stopping:
+                conn.closed = True
+                transport.close("shutdown")
+                sched.close()
+                if hasattr(transport, "join_io"):
+                    transport.join_io(0.5)
+                break
 
             # Entire post-connect lifecycle inside try/finally so transport is always closed
             # and qgw-link never dies on unexpected errors (Carbon P1-5).
@@ -436,9 +487,17 @@ class AgentLink(object):
                     conn.sid = 0
                     if self.current is conn:
                         self.current = None
+                    if self._active_conn is conn:
+                        self._active_conn = None
+                    if self._active_transport is transport:
+                        self._active_transport = None
                 conn.closed = True
                 transport.close("link_lost")
                 sched.close()
+                if self._stop_ev.is_set() and conn.writer is not None and conn.writer.is_alive():
+                    conn.writer.join(1.0)
+                if hasattr(transport, "join_io"):
+                    transport.join_io(0.5)
                 self.rt.dispatcher.on_conn_lost(gen)
                 self._backoff.on_disconnect()
 

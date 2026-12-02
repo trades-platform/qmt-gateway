@@ -47,13 +47,13 @@ class Clock(ABC):
 
 
 class SystemClock(Clock):
-    """Production clock backed by time.time_ns and time.monotonic."""
+    """Production clock backed by time.time_ns and time.perf_counter."""
 
     def now_us(self) -> int:
         return time.time_ns() // 1_000
 
     def mono(self) -> float:
-        return time.monotonic()
+        return time.perf_counter()
 
 
 class FakeClock(Clock):

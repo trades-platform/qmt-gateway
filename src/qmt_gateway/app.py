@@ -95,92 +95,96 @@ class GatewayApp:
             on_safe_mode=self._on_safe_mode,
             on_index_rebuild=self._rebuild_indices_safe,
         )
-        self.db_uuid = migrate(self.db, node_id=config.node_id)
-        self.repo = GatewayRepo(self.db)
-        self.repo.sync_agents_and_accounts(
-            {aid: acfg.provider for aid, acfg in config.agents.items()},
-            self.router.all_accounts(),
-            now_us=self.clock.now_us(),
-            allow_account_remap=allow_account_remap,
-        )
+        try:
+            self.db_uuid = migrate(self.db, node_id=config.node_id)
+            self.repo = GatewayRepo(self.db)
+            self.repo.sync_agents_and_accounts(
+                {aid: acfg.provider for aid, acfg in config.agents.items()},
+                self.router.all_accounts(),
+                now_us=self.clock.now_us(),
+                allow_account_remap=allow_account_remap,
+            )
 
-        self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
-        self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
-        self.bus = EventBus(self.db, self.repo, clock=self.clock)
-        self.risk = RiskEngine(config.risk, self.db, self.repo, self.cache, clock=self.clock)
+            self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
+            self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
+            self.bus = EventBus(self.db, self.repo, clock=self.clock)
+            self.risk = RiskEngine(config.risk, self.db, self.repo, self.cache, clock=self.clock)
 
-        self.limiter = ConnectionLimiter(
-            max_total=config.agent_listen.limits.max_total_connections,
-            max_preauth=config.agent_listen.limits.max_preauth_connections,
-            max_per_ip=config.agent_listen.limits.max_connections_per_ip,
-            ban_max_failures=config.agent_listen.auth_fail_ban.max_failures,
-            ban_window_s=float(config.agent_listen.auth_fail_ban.window_s),
-            ban_duration_s=float(config.agent_listen.auth_fail_ban.ban_s),
-            clock=self.clock,
-        )
-        self.agents = AgentManager(
-            config,
-            self.router,
-            self.db,
-            self.repo,
-            self.cache,
-            self.quotes,
-            self.alerts,
-            self.limiter,
-            clock=self.clock,
-            auth_fail_delay_range=auth_fail_delay_range,
-        )
-        self.oms = OMS(
-            config,
-            self.router,
-            self.db,
-            self.repo,
-            self.bus,
-            self.risk,
-            self.agents,
-            self.quotes,
-            self.alerts,
-            clock=self.clock,
-        )
-        self.reconciler = Reconciler(
-            config,
-            self.router,
-            self.db,
-            self.repo,
-            self.bus,
-            self.oms,
-            self.agents,
-            self.cache,
-            self.quotes,
-            self.alerts,
-            clock=self.clock,
-        )
+            self.limiter = ConnectionLimiter(
+                max_total=config.agent_listen.limits.max_total_connections,
+                max_preauth=config.agent_listen.limits.max_preauth_connections,
+                max_per_ip=config.agent_listen.limits.max_connections_per_ip,
+                ban_max_failures=config.agent_listen.auth_fail_ban.max_failures,
+                ban_window_s=float(config.agent_listen.auth_fail_ban.window_s),
+                ban_duration_s=float(config.agent_listen.auth_fail_ban.ban_s),
+                clock=self.clock,
+            )
+            self.agents = AgentManager(
+                config,
+                self.router,
+                self.db,
+                self.repo,
+                self.cache,
+                self.quotes,
+                self.alerts,
+                self.limiter,
+                clock=self.clock,
+                auth_fail_delay_range=auth_fail_delay_range,
+            )
+            self.oms = OMS(
+                config,
+                self.router,
+                self.db,
+                self.repo,
+                self.bus,
+                self.risk,
+                self.agents,
+                self.quotes,
+                self.alerts,
+                clock=self.clock,
+            )
+            self.reconciler = Reconciler(
+                config,
+                self.router,
+                self.db,
+                self.repo,
+                self.bus,
+                self.oms,
+                self.agents,
+                self.cache,
+                self.quotes,
+                self.alerts,
+                clock=self.clock,
+            )
 
-        # Cross-wire callbacks
-        self.cache.set_rpc_caller(self.agents.call_account)
-        self.quotes.bind_agent_bridge(
-            rpc_caller=self.agents.call_agent,
-            is_agent_ready=self.agents.is_agent_ready,
-            agent_subs_getter=self.agents.agent_quote_subs,
-            agent_subs_updater=self.agents.update_agent_quote_subs,
-        )
-        self.agents.bind_handlers(
-            on_reliable_event=self.oms.on_agent_event,
-            on_registered=self.reconciler.on_agent_registered,
-            on_late_rpc=self.oms.on_late_rpc_response,
-            on_account_ready=lambda acct: self.oms.flush_deferred_cancels_for_account(acct.account_id),
-            on_need_recon=self.reconciler.request_agent_recon,
-        )
-        self.oms.bind_reconciler_hooks(
-            on_need_recon=self.reconciler.request_agent_recon,
-            on_place_timeout=self.reconciler.request_place_timeout_probe,
-        )
+            # Cross-wire callbacks
+            self.cache.set_rpc_caller(self.agents.call_account)
+            self.quotes.bind_agent_bridge(
+                rpc_caller=self.agents.call_agent,
+                is_agent_ready=self.agents.is_agent_ready,
+                agent_subs_getter=self.agents.agent_quote_subs,
+                agent_subs_updater=self.agents.update_agent_quote_subs,
+            )
+            self.agents.bind_handlers(
+                on_reliable_event=self.oms.on_agent_event,
+                on_registered=self.reconciler.on_agent_registered,
+                on_late_rpc=self.oms.on_late_rpc_response,
+                on_account_ready=lambda acct: self.oms.flush_deferred_cancels_for_account(acct.account_id),
+                on_need_recon=self.reconciler.request_agent_recon,
+            )
+            self.oms.bind_reconciler_hooks(
+                on_need_recon=self.reconciler.request_agent_recon,
+                on_place_timeout=self.reconciler.request_place_timeout_probe,
+            )
 
-        # Startup DB recovery (§7.10)
-        self.risk.load_switches_from_db()
-        self.bus.load_from_db()
-        self.oms.load_from_db()
-        self.reconciler.load_from_db()
+            # Startup DB recovery (§7.10)
+            self.risk.load_switches_from_db()
+            self.bus.load_from_db()
+            self.oms.load_from_db()
+            self.reconciler.load_from_db()
+        except BaseException:
+            self.db.close()
+            raise
 
         self.servers: list[ServerTransport] = []
         self._ticker_task: asyncio.Task[None] | None = None
@@ -227,7 +231,7 @@ class GatewayApp:
         self._log_handler = qh
         self._log_file_handler = fh
 
-    async def start(self) -> None:
+    async def start(self, *, run_ticker: bool = True) -> None:
         if self._running:
             return
         self._setup_logging()
@@ -248,7 +252,8 @@ class GatewayApp:
             self.servers.append(srv)
 
         self._running = True
-        self._ticker_task = asyncio.get_running_loop().create_task(self._ticker_loop(), name="qgw-ticker")
+        if run_ticker:
+            self._ticker_task = asyncio.get_running_loop().create_task(self._ticker_loop(), name="qgw-ticker")
 
     async def _ticker_loop(self) -> None:
         """Single 100ms maintenance ticker (§1.3): non-blocking with per-step isolation (Opus P0-2)."""

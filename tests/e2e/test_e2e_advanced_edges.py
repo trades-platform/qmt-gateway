@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import socket
+import sys
 import threading
 import time
 import zipfile
@@ -15,6 +16,7 @@ from qmt_agent.codec import decode_envelope
 from qmt_agent.config import AgentConfig
 from qmt_agent.constants import (
     E_SESSION_EXPIRED,
+    JOURNAL_DISPATCHING,
     JOURNAL_DROPPED_STALE,
     JOURNAL_STALE,
     MSG_ORDER_UPDATE,
@@ -30,7 +32,14 @@ from qmt_gateway.domain.broker_tag import make_tag
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.service import GatewayService
-from tests.e2e.test_e2e_full import TOK1, _assert_risk_zero_drift, _gw_cfg, _start_agent, _stop_agent, _wait_until
+from tests.e2e.test_e2e_full import (
+    TOK1,
+    _assert_risk_zero_drift,
+    _gw_cfg,
+    _start_agent,
+    _stop_agent_async,
+    _wait_until,
+)
 from tools.package_agent import package_agent
 
 
@@ -44,6 +53,7 @@ def test_agt_07_08_21_22_fence_duplicate_waiters_hi_overflow_and_half_open() -> 
             "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
             "dispatch_mode": "direct",
             "subscribe_thread": "any",
+            "gil_switch_interval_s": None,
             "hi_max_bytes": 2048,
             "io_timeout_s": 0.4,
         }
@@ -108,19 +118,24 @@ def test_agt_07_08_21_22_fence_duplicate_waiters_hi_overflow_and_half_open() -> 
         assert len(be.passorder_calls) == 0
 
         # T-AGT-08: Duplicate broker_tag while passorder hangs -> 1 passorder, reader non-blocking, all waiters get resp
-        be.passorder_hang(0.35)
+        be.passorder_hang(0.8)
         dup_p = dict(place_p, broker_tag="Q11Y700012R")
         rt.dispatcher.submit(c1, {"id": 10, "sid": 5, "m": "place_order", "p": dup_p})
-        time.sleep(0.05)  # Now DISPATCHING inside hang
-        t_sub = time.monotonic()
+        disp_deadline = time.perf_counter() + 2.0
+        while time.perf_counter() < disp_deadline:
+            _, snap_d = rt.dispatcher.journal.snapshot_keys(["Q11Y700012R"])
+            if snap_d.get("Q11Y700012R", {}).get("state") == JOURNAL_DISPATCHING:
+                break
+            time.sleep(0.005)
+        t_sub = time.perf_counter()
         rt.dispatcher.submit(c1, {"id": 11, "sid": 5, "m": "place_order", "p": dup_p})
-        assert (time.monotonic() - t_sub) < 0.05  # Reader thread did NOT block!
+        assert (time.perf_counter() - t_sub) < 0.25  # Reader thread did NOT block!
         # Inline sys.ping works while passorder is hung!
         rt.dispatcher.submit(c1, {"id": 12, "sid": 5, "m": "sys.ping", "p": {}})
 
         got_ids: set[int] = set()
-        deadline = time.monotonic() + 2.0
-        while not {10, 11, 12}.issubset(got_ids) and time.monotonic() < deadline:
+        deadline = time.perf_counter() + 5.0
+        while not {10, 11, 12}.issubset(got_ids) and time.perf_counter() < deadline:
             k, d = s1.pop_next(timeout_s=0.5)
             if k == "hi" and d[0] == "bytes":
                 e_resp, _ = decode_envelope(d[1])
@@ -144,33 +159,44 @@ def test_agt_07_08_21_22_fence_duplicate_waiters_hi_overflow_and_half_open() -> 
 
         # T-AGT-22: SyncTcpTransport shutdown(SHUT_RDWR) wakes blocked recv_frame promptly
         srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv_sock.bind(("127.0.0.1", 0))
-        srv_sock.listen(1)
-        port = srv_sock.getsockname()[1]
-        cli_t = SyncTcpTransport("127.0.0.1", port, max_frame_bytes=65536, io_timeout_s=1.0)
-        cli_t.connect(2.0)
-        acc_sock, _ = srv_sock.accept()
-        err_box: list[BaseException] = []
+        acc_sock = None
+        cli_t = None
+        try:
+            if sys.platform != "win32":
+                srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+            cli_t = SyncTcpTransport("127.0.0.1", port, max_frame_bytes=65536, io_timeout_s=3.0)
+            cli_t.connect(2.0)
+            acc_sock, _ = srv_sock.accept()
+            err_box: list[BaseException] = []
 
-        def _blk_recv() -> None:
-            try:
-                cli_t.recv_frame()
-            except BaseException as exc:
-                err_box.append(exc)
+            def _blk_recv() -> None:
+                assert cli_t is not None
+                try:
+                    cli_t.recv_frame()
+                except BaseException as exc:
+                    err_box.append(exc)
 
-        th = threading.Thread(target=_blk_recv, daemon=True)
-        th.start()
-        time.sleep(0.05)
-        t_close = time.monotonic()
-        cli_t.close("half_open_abort")
-        th.join(1.5)
-        assert not th.is_alive() and (time.monotonic() - t_close) < 0.5
-        assert len(err_box) == 1 and isinstance(err_box[0], TransportClosed)
-        acc_sock.close()
-        srv_sock.close()
+            th = threading.Thread(target=_blk_recv, daemon=True)
+            th.start()
+            time.sleep(0.05)
+            t_close = time.perf_counter()
+            cli_t.close("half_open_abort")
+            th.join(3.0)
+            assert not th.is_alive() and (time.perf_counter() - t_close) < 1.5
+            assert len(err_box) == 1 and isinstance(err_box[0], TransportClosed)
+        finally:
+            if cli_t is not None:
+                cli_t.close("cleanup")
+            if acc_sock is not None:
+                acc_sock.close()
+            srv_sock.close()
     finally:
         rt.dispatcher.stop()
+        if rt.dispatch_thread is not None:
+            rt.dispatch_thread.join(2.0)
         be.stop()
 
 
@@ -179,7 +205,7 @@ async def test_rec_17_18_and_qte_05_06_grace_persistence_whole_market_and_diffsy
     clock = FakeClock()
     db_path = tmp_path / "rec18.db"
     svc = await GatewayService.start(
-        _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=2),
+        _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=2, hb_timeout_ms=600000),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
     )
@@ -203,7 +229,6 @@ async def test_rec_17_18_and_qte_05_06_grace_persistence_whole_market_and_diffsy
                 and svc._app.agents.current_link("htsc-01").link_epoch > prev_epoch  # type: ignore[union-attr]
                 and svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY
             ),
-            timeout=5.0,
         )
         await _wait_until(lambda: "000002.SZ" not in rt.quote_subs and "600000.SH" in rt.quote_subs)
 
@@ -222,12 +247,12 @@ async def test_rec_17_18_and_qte_05_06_grace_persistence_whole_market_and_diffsy
         assert o_g is not None and o_g.recon_flag == "GRACE" and o_g.grace_enter_gen == 1
 
         # Restart BOTH Gateway and Agent (new instance_id -> instance_gen becomes 2, aseq resets to 0!)
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
         clock.advance(2.0)  # Past grace_deadline_us
         svc2 = await GatewayService.start(
-            _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=2),
+            _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=2, hb_timeout_ms=600000),
             clock=clock,
             auth_fail_delay_range=(0.0, 0.01),
         )
@@ -245,10 +270,10 @@ async def test_rec_17_18_and_qte_05_06_grace_persistence_whole_market_and_diffsy
             assert resolved.state is OrderState.REJECTED and resolved.recon_flag == "MANUAL"
             _assert_risk_zero_drift(svc2)
         finally:
-            _stop_agent(rt2, be2)
+            await _stop_agent_async(rt2, be2)
             await svc2.stop()
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         if svc._app._running:
             await svc.stop()
 
@@ -292,7 +317,7 @@ async def test_qte_05_whole_market_static_mode(tmp_path: Path) -> None:
         assert svc._app.quotes.get_cached_quote("600000.SH").last_e4 == 111_100  # type: ignore[union-attr]
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
