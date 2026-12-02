@@ -992,7 +992,7 @@ def normalize_divid_factors(raw, start_date=None, end_date=None):
 
 
 def normalize_trading_dates(raw):
-    """Normalize trading dates sequence (str/int YYYYMMDD, 14-digit, Timestamp, or ms) into deduplicated YYYYMMDD list."""
+    """Normalize trading dates (str/int YYYYMMDD, 14-digit, Timestamp, or ms) into deduplicated YYYYMMDD list."""
     out = []
     seen = set()
     if raw is None:

@@ -4,6 +4,7 @@
 import io
 import logging
 import logging.handlers
+import os
 import queue
 import shutil
 import sys
@@ -476,8 +477,12 @@ class TestPhase2BCore(unittest.TestCase):
 
     def test_p2b_09_logsink_memory_fallback_redaction_rollover_and_pagination(self):
         secret = "top_secret_agent_token_0123456789_abcdef"
-        # 1) Unwritable log_dir -> memory mode, INFO visible, token redacted even in tracebacks
-        bad_dir = "/proc/nonexistent_qgw_dir_cannot_write"
+        # 1) Unwritable log_dir (child path under a regular file fails on both POSIX and Windows) -> memory mode
+        tmp_blk = tempfile.mkdtemp(prefix="qgw_p2b09_blk_")
+        blocker_file = os.path.join(tmp_blk, "not_a_dir")
+        with open(blocker_file, "w") as bf:
+            bf.write("x")
+        bad_dir = os.path.join(blocker_file, "sub_cannot_mkdir")
         cfg = AgentConfig(_cfg_dict("p2b-09-mem", auth_token=secret, log_dir=bad_dir, log_level="INFO"))
         eng = MockQmtBackend(accounts=cfg.accounts)
         rt = qmt_agent.AgentRuntime(cfg, eng)
@@ -511,6 +516,7 @@ class TestPhase2BCore(unittest.TestCase):
         finally:
             rt._close_logging()
             eng.stop()
+            shutil.rmtree(tmp_blk, ignore_errors=True)
 
         # 2) Runtime rollover failure degrades automatically to memory mode
         tmp_dir = tempfile.mkdtemp(prefix="qgw_p2b09_")
