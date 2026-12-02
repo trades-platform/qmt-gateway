@@ -1,0 +1,3096 @@
+# QMT 多券商多账户交易网关 — 设计文档（doc/design.md）
+
+> **版本**：v1.0（架构评审定稿版）
+> 标记 **【VERIFY-n】** 的条目是对迅投大 QMT 内置 Python 行为的设计假设，须在 Stage 2 用目标券商终端实测（§18），代码中必须做成可配置项或容错分支。
+> 标记 **〔P2+〕** 的内容属于后续阶段（Phase 2+）架构设计预留（策略接入层与 FastAPI 管理面）：本期只做设计，**不建任何代码文件、不引入任何 Web 依赖**。
+
+---
+
+## 0. 文档导读
+
+### 0.1 交付范围：Phase 1 实现 vs Phase 2+ 预留（RB §1.0）
+
+| 能力 | Phase 1（本期编码） | Phase 2+（仅设计预留，§13） |
+|---|:-:|:-:|
+| 传输层 SPI + `TcpTransport`（Gateway 服务端 / Agent 同步客户端） | ✔ | |
+| `ZmqTransport`（ROUTER/DEALER，可选插件） | ✔ | |
+| `UdsTransport`、行情 `ZmqXPubQuotePublisher`、策略侧 `multiplexed/split` 监听器 | | ✔ |
+| 协议层：`register` 鉴权、心跳、RPC、Agent 事件（`order_update/trade/order_error/quote`） | ✔ | |
+| 协议层：策略 `hello`、网络重放会话、策略心跳 | | ✔ |
+| 执行调度层 `qmt_agent/`（Py3.6 零依赖）+ `MockQmtBackend` | ✔ | |
+| 领域与核心层：AgentManager（账户四元组路由）、OMS、RiskEngine、EventBus、Reconciler、QuoteHub(Level-1 LVC)、SQLite WAL | ✔ | |
+| 管理与接入层：`GatewayService` Python async 服务接口（下单、撤单、行情订阅/快照/流、合约、K 线、账户事件查询与流、风控开关、对账） | ✔ | |
+| FastAPI / uvicorn 管理与调试 HTTP 接口、管理页 | | ✔ |
+| `StrategyHub`、`StrategyClient` SDK、策略断线撤单 | | ✔ |
+| 正式设计文档 `doc/design.md`（本文） | ✔ | |
+
+Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/ZMQ) → qmt_agent → MockQmtBackend / 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。
+
+### 0.2 术语表（消歧约定）
+
+| 术语 | 含义 | 禁止的写法 |
+|---|---|---|
+| 传输层 / 协议层 / 执行调度层 / 领域与核心层 / 管理与接入层 | 本系统五个软件分层（§1.2） | **禁止** 缩写为 L1/L2/L3/L4/L5（RB §1.7） |
+| Level-1 行情（`LEVEL_1`） | 五档 Tick 快照，本期实现 | 不写作 "L1 快照" |
+| Level-2 行情（`LEVEL_2`） | 十档/逐笔，仅做枚举与错误码预留，请求即返回 `E_UNSUPPORTED_QUOTE_LEVEL` | |
+| `account_id` | Gateway 全局 **逻辑** 账户 ID（如 `htsc_credit_01`） | 不得直接使用柜台资金号作主键 |
+| `broker_account_id` | 柜台 **物理** 资金账号（如 `8880002`），只在 Agent 边界出现 | |
+| 账户四元组 | `account_id ↔ {provider, agent_id, broker_account_id, account_type}`（§6.3） | |
+| `broker_tag` | Gateway 为每笔委托分配的 11 字符投资备注（`userOrderId → m_strRemark`，§6.6） | |
+| `broker_order_id` | 柜台合同编号 `m_strOrderSysID`（`""`、`"0"` 一律视为空） | |
+| `seq` / `pseq` | 账户事件日志序号 / 同一 owner 的上一条序号（§7.6） | |
+| `aseq` | Agent 实例内可靠事件序号（§4.8） | |
+| `instance_gen` / `link_epoch` / `query_seq` | Agent 新实例代数 / 会话纪元 / 对账查询序号；`ObsKey=(instance_gen, aseq, query_seq)`（§7.3） | |
+| `*_e4` | int64 定点金额/价格，`1 元 = 10_000`（§6.2） | 核心与 DB 中禁止 float 金额 |
+| `*_us` / `*_ms` | int64 Unix 时间戳：微秒 / 毫秒（交易所原生时间用 `_ms`） | 禁止无后缀的 `ts` |
+| `CallerContext` | 领域服务的去会话化调用方身份（§7.4） | 核心服务禁止引用任何会话对象 |
+
+### 0.3 全局不变量
+
+| ID | 不变量 | 保障机制 |
+|---|---|---|
+| INV-1 | 领域与核心层、协议层不得 import `zmq`/`socket`/具体传输类，只依赖传输层 SPI | import-linter 契约 |
+| INV-2 | Gateway 单进程单 asyncio 事件循环；领域状态只在 loop 线程变更；领域处理函数为同步 `def`，UoW 内禁止 `await` | 同步 `UnitOfWork` |
+| INV-3 | 先落库（`SUBMITTING`）再发 Agent；先提交再扇出；`after_commit_state` 先于 `after_commit_io` | UoW 双钩子（§7.1） |
+| INV-4 | 每个 `account_id` 的 `seq` 严格 +1、无空洞、提交后可见；扇出顺序 == seq 顺序 | 单线程分配 + 回滚恢复 |
+| INV-5 | HI 帧永不静默丢弃；慢消费者超过硬上限即断开（由重传/对账/补发恢复） | `DualPriorityScheduler` + `staged_frame` |
+| INV-6 | 同一 `(strategy_id, client_order_id)` 最多一次 `passorder` | UNIQUE + 会话纪元栅栏 + 投递日志 + 从不自动重发 |
+| INV-7 | 对账认领只用 `broker_tag` 全等或 `(account_id, trading_day, exchange, broker_order_id)`，并按业务类别做一致性校验；禁止启发式自动认领 | §6.6–6.7、§7.8 |
+| INV-8 | 网关推断的状态永远可被柜台事实覆盖；柜台事实之间按 `ObsKey` 裁决；非单调转移必须观测更新 | §7.3 |
+| INV-9 | Agent 只执行 `@rpc_method` 白名单；无 `eval/exec/getattr(外部字符串)` | 注册表 + AST 检查 |
+| INV-10 | `qmt_agent/` 仅依赖 Python 3.6 标准库即可运行；pyzmq/msgpack 为可选插件 | vermin + python:3.6 容器 |
+| INV-11 | 未鉴权连接不得触达业务处理器；预鉴权连接数受限 | 握手状态门 + 连接上限 |
+| INV-12 | 金额/价格/敞口在核心与 SQLite 中一律 int64 `_e4`；float 只出现在 Agent 边界一跳 | §6.2 |
+| INV-13 | 线协议、配置与 SQLite 语言中立（JSON 数据模型子集、显式单位后缀、`payload_json TEXT`），Gateway 可被 Rust 零侵入替换 | §12 + 黄金向量测试 |
+| INV-14 | OMS/RiskEngine/QuoteHub/EventBus 只接收 `CallerContext` 与纯数据命令 | §7.4 |
+| INV-15 | 每个主体（Agent；〔P2+〕管理面令牌与策略）独立口令且互不相同；无共享口令 | 配置校验 |
+
+### 0.4 v1 → v2 主要变化
+
+* 严格切分 Phase 1 / Phase 2+；核心服务去会话化（`CallerContext`）；Phase 1 以 `GatewayService` Python async 接口补齐下单、行情、合约、K 线、事件查询/流；FastAPI 管理面与策略接入层一并归入 Phase 2+（Phase 1 不引入 Web 依赖）。
+* 账户四元组与 `UNIQUE(provider, broker_account_id, account_type)`；`orders` 唯一键纳入 `exchange`；取消共享口令；重复 Agent 实例探测 + 翻动熔断。
+* 全面 int64 `_e4` 定点；确定性 `req_fingerprint v1`；`DIRECT_REPAY` 全链路打通；风控 `REDUCE` 集合与纯函数差值更新。
+* ZMQ：每连接唯一 `ROUTING_ID`、`RECONNECT_IVL=-1`、`MAXMSGSIZE`、`SNDHWM=64/RCVHWM=256`、`staged_frame`；Agent 端 ZMQ 严格实现同步传输 SPI。
+* Agent：锁序固定、连接代际隔离、`shutdown(SHUT_RDWR)` + 写超时、重复 tag 等待者、按 `agent_id` 的进程注册表、`RetxBuffer` 4096 条、只保留显式 `bridge|direct`。
+* 状态机：`ObsKey` 三元组、`CANCEL_PENDING` 守卫、`order_sys_id` 清洗、`TagConflict` 不回滚、宽限期持久化进入点、T4 离线守卫。
+* 语言中立契约章节：全部 DTO 字段表、`payload_json`、时间戳后缀、YAML AST 后展开环境变量、〔P2+〕REST 统一错误包络预留、黄金测试向量。
+* 精简：移除 `auto` 自检、`parallel_readonly_worker`、`PENDING_SUBMIT` 离线囤单、行情全推双向切换、资金/持仓事件的 aseq 刷盘、20ms 确认定时器。
+
+---
+
+## 1. 总体架构
+
+### 1.1 部署拓扑（图 1）
+
+```mermaid
+flowchart LR
+  subgraph P2["策略集群（Phase 2+ 预留）"]
+    S1["策略进程 A<br/>StrategyClient SDK"]
+    S2["策略进程 B<br/>StrategyClient SDK"]
+  end
+  OPS["运维人员 / 浏览器<br/>（Phase 2+）"]
+  TEST["集成测试 / 同进程嵌入脚本<br/>（Phase 1）"]
+  subgraph HOST["Linux 主机（或单机 Windows）"]
+    subgraph GW["qmt-gateway：单进程、单 asyncio 事件循环"]
+      SVC["GatewayService<br/>Python async 服务接口（Phase 1）"]
+      ADM["FastAPI 管理控制面<br/>Phase 2+ 预留"]
+      SH["StrategyHub<br/>Phase 2+ 预留"]
+      CORE["领域与核心层<br/>OMS / RiskEngine / EventBus<br/>QuoteHub / Reconciler"]
+      AM["AgentManager<br/>账户四元组路由"]
+      DB[("SQLite WAL<br/>gateway.db")]
+    end
+  end
+  subgraph W1["Windows VM：券商 HTSC"]
+    Q1["大 QMT 终端<br/>内置 Python 3.6"] --- A1["qmt_agent<br/>agent_id = htsc-01<br/>8880001 STOCK / 8880002 CREDIT"]
+  end
+  subgraph W2["Windows 物理机：券商 GJ"]
+    Q2["大 QMT 终端<br/>内置 Python 3.6"] --- A2["qmt_agent<br/>agent_id = gj-01<br/>8880001 STOCK"]
+  end
+  TEST -->|"进程内 async 调用 + CallerContext"| SVC
+  SVC --> CORE
+  CORE --> AM
+  CORE --> DB
+  A1 -->|"tcp:// 7101 或 zmq+tcp:// 7111<br/>register / RPC / 事件"| AM
+  A2 -->|"tcp:// 7101"| AM
+  OPS -.->|"Phase 2+：REST + Bearer"| ADM
+  ADM -.-> SVC
+  S1 -.->|"Phase 2+：tcp / unix / zmq<br/>multiplexed 或 split"| SH
+  S2 -.-> SH
+  SH -.-> SVC
+```
+
+* 图中两家券商使用了相同的柜台资金号 `8880001`：通过逻辑账户 `htsc_stock_01` 与 `gj_stock_01` 隔离（§6.3）。
+* 一个大 QMT 终端运行一个 Agent（一个 `agent_id`），可承载该终端已登录的多个资金账号（普通 + 信用）。
+* 纯单机部署：Gateway 以 NSSM 服务运行，Agent 连 `tcp://127.0.0.1:7101`（§15）。
+
+### 1.2 五层解耦架构（图 2）
+
+```mermaid
+flowchart LR
+  subgraph GWS["中心 Gateway（Python 3.11+；可被 Rust 零侵入替换）"]
+    direction TB
+    G5["管理与接入层<br/>GatewayService Python async 接口（Phase 1）<br/>FastAPI 管理面 / StrategyHub / SDK（Phase 2+ 预留）"]
+    G4["领域与核心层<br/>OMS · RiskEngine · EventBus · QuoteHub<br/>Reconciler · AgentManager · SQLite WAL"]
+    G2["协议层<br/>信封 · 编解码协商 · register 鉴权<br/>RPC 关联 · 心跳 · aseq 去重"]
+    G1["传输层<br/>Transport SPI · TcpTransport · ZmqTransport<br/>双优先级发送调度"]
+    G5 --> G4 --> G2 --> G1
+  end
+  subgraph AGS["大 QMT 内 qmt_agent（Python 3.6，零第三方依赖）"]
+    direction TB
+    A1["传输层<br/>SyncTcpTransport · SyncZmqDealerTransport"]
+    A2["协议层<br/>register · 心跳 · RPC 响应 · RetxBuffer"]
+    A3["执行调度层<br/>@rpc_method 白名单 · direct / bridge<br/>投递日志 · 会话纪元栅栏"]
+    A4["大 QMT 内置 API 与回调<br/>passorder · cancel · get_trade_detail_data"]
+    A1 --> A2 --> A3 --> A4
+  end
+  G1 <-->|"uint32_be 长度前缀帧<br/>JSON 或 MessagePack"| A1
+```
+
+| 层 | Gateway 侧模块 | Agent 侧模块 | 职责 |
+|---|---|---|---|
+| 传输层 | `qmt_gateway.transport` | `qmt_agent.transport_*`、`sched` | 连接生命周期、成帧、收发、背压、双优先级调度 |
+| 协议层 | `qmt_gateway.protocol` | `qmt_agent.codec`、`link`、`retx` | 信封、编解码、握手鉴权、RPC 关联、心跳、aseq 可靠事件 |
+| 执行调度层 | —（不在 Gateway） | `qmt_agent.dispatcher`、`methods`、`journal`、`normalize` | 白名单调度、线程桥接、异常隔离、对象规范化 |
+| 领域与核心层 | `qmt_gateway.domain`、`core`、`storage` | — | 账户路由、状态机、seq、对账、风控、LVC、持久化 |
+| 管理与接入层 | `qmt_gateway.service`（〔P2+〕`admin`、`strategy_hub`、`sdk`） | — | Python async 服务门面；〔P2+〕REST 管理面与策略接入 |
+
+### 1.3 Gateway 并发模型
+
+* 单 `asyncio` loop（Linux 可选 uvloop）。SQLite 写连接在 loop 线程同步调用（WAL + NORMAL 单次提交约 20–150µs）。
+* 只读大查询（历史订单/成交/事件分页导出 >10k 行）经 `asyncio.to_thread` 在只读连接执行，不触碰领域内存对象。
+* 日志：`QueueHandler` → 后台 `QueueListener` 落盘。
+* 定时：单个 `Ticker` 协程（100ms）负责 RPC 超时扫描、心跳判活、宽限期跟进、日切；令牌桶惰性补充无需定时器。
+
+---
+
+## 2. 仓库目录与模块划分（Phase 1）
+
+### 2.1 目录树（只含 Phase 1 文件）
+
+```
+qmt-gateway/
+├── pyproject.toml / uv.lock / README.md
+├── doc/
+│   └── design.md                  # 本文（APPROVED 后发布）
+├── config/
+│   ├── gateway.example.yaml       # §11
+│   └── agent.example.json         # §5.12
+├── src/qmt_gateway/
+│   ├── __init__.py / __main__.py  # `python -m qmt_gateway -c gateway.yaml`
+│   ├── app.py                     # GatewayApp 组合根：装配、启动/停止顺序、信号
+│   ├── config.py                  # YAML 安全解析 → AST 环境变量展开 → msgspec 严格转换 → 交叉校验
+│   ├── clock.py                   # Clock 接口（可注入假时钟）、now_us()、trading_day()
+│   ├── constants.py               # 协议常量（与 qmt_agent/constants.py 一致性测试）
+│   ├── transport/
+│   │   ├── spi.py                 # Endpoint, Prio, PeerSession, ServerTransport, ServerHandler, ClientTransport
+│   │   ├── framing.py             # encode_frame / FrameDecoder（uint32_be 长度前缀）
+│   │   ├── sched.py               # DualPriorityScheduler（drop_lo、lo_max_keys、单一唤醒事件）
+│   │   ├── tcp.py                 # TcpServerTransport / TcpClientTransport（客户端供测试）
+│   │   ├── zmq_router.py          # ZmqRouterServerTransport / ZmqDealerClientTransport（可选依赖）
+│   │   ├── limits.py              # 连接总数 / 预鉴权 / 单 IP 上限与封禁表
+│   │   ├── sockopts.py / backoff.py / registry.py
+│   ├── protocol/
+│   │   ├── envelope.py / codec.py / errors.py / rpc.py / handshake.py
+│   │   └── dto.py                 # §12 全部线上 DTO（msgspec.Struct，map 编码）
+│   ├── domain/                    # 纯逻辑，零 I/O
+│   │   ├── enums.py               # AccountType, OrderBiz, RiskClass, Side, PriceType, OrderState, CancelState, QuoteLevel
+│   │   ├── money.py               # _e4 定点转换、tick 校验、均价
+│   │   ├── accounts.py            # AccountRef 四元组与双向映射
+│   │   ├── mapping.py             # passorder 映射与合法性矩阵
+│   │   ├── symbols.py             # 代码、品种类别、申报单位、价格合理性
+│   │   ├── broker_tag.py          # 生成/解析/校验
+│   │   ├── fingerprint.py         # req_fingerprint v1
+│   │   ├── models.py              # Order, Trade, Position, StockAsset, CreditAsset, CreditDebt
+│   │   └── state_machine.py       # ObsKey、apply_order_obs、apply_trade（纯函数）
+│   ├── storage/
+│   │   ├── db.py                  # Database、PRAGMA、UnitOfWork（after_commit_state / after_commit_io）
+│   │   ├── schema.sql / migrate.py / repos.py
+│   ├── core/
+│   │   ├── caller.py              # CallerContext
+│   │   ├── agent_manager.py       # AgentLink、注册与重复实例探测、账户就绪状态机、四元组翻译
+│   │   ├── oms.py                 # 下单/撤单/回报应用/幂等
+│   │   ├── event_bus.py           # seq、payload_json、EventSubscriber、追赶式重放
+│   │   ├── reconciler.py          # 对账、宽限期、增量短路、EOD
+│   │   ├── risk.py                # RiskEngine（_e4、纯函数差值）
+│   │   ├── quotes.py              # QuoteHub（Level-1 LVC、订阅聚合、重连差量同步）
+│   │   └── account_cache.py       # 资金/持仓/负债缓存
+│   ├── service.py                 # GatewayService：Python async 服务门面（管理与接入层，§10）
+│   └── errors.py                  # GatewayError(code, msg, data)
+├── qmt_agent/                     # ★ 可整目录拷入大 QMT（Py3.6 + 零依赖）
+│   ├── __init__.py                # boot(), shutdown(), on_* 钩子, collect_api()
+│   ├── constants.py / compat.py / config.py
+│   ├── framing.py / codec.py / sockopts.py
+│   ├── transport_tcp.py           # SyncTcpTransport
+│   ├── transport_zmq.py           # SyncZmqDealerTransport（仅 import zmq 成功时可用）
+│   ├── sched.py                   # 线程版 DualPriorityScheduler
+│   ├── link.py                    # 连接代际、register、心跳、RetxBuffer、emit_lock
+│   ├── journal.py / dispatcher.py / methods.py / normalize.py
+│   ├── backend.py / mock_backend.py
+│   └── entry_template.py          # 粘贴进 QMT 策略编辑器的入口
+├── tests/
+│   ├── unit/ component/ agent/ e2e/ contract/ perf/
+│   └── fixtures/wire_golden/      # 语言中立黄金向量（§12.8）
+├── tools/
+│   ├── run_mock_agent.py / package_agent.py / gen_token.py
+│   └── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
+└── deploy/
+    ├── windows/README_NSSM.md, install_gateway_service.ps1
+    └── linux/qmt-gateway.service
+```
+
+〔P2+〕不在本期目录中的模块：`admin/`（FastAPI 管理面）、`core/strategy_hub.py`、`core/policies.py`（策略断线撤单）、`transport/uds.py`、`transport/zmq_pubsub.py`、`sdk/`。
+
+### 2.2 `pyproject.toml`
+
+```toml
+[project]
+name = "qmt-gateway"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [                        # Phase 1 只有两个运行时依赖；不引入 fastapi/uvicorn/pydantic
+  "msgspec>=0.18.6",                    # 线协议编解码、DTO、配置严格转换
+  "pyyaml>=6.0.1",                      # YAML 解析（safe_load）
+]
+
+[project.optional-dependencies]
+zmq = ["pyzmq>=26.0"]
+uvloop = ["uvloop>=0.19; sys_platform != 'win32'"]
+
+[project.scripts]
+qmt-gateway = "qmt_gateway.__main__:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.2", "pytest-asyncio>=0.23", "pytest-timeout>=2.3",
+  "hypothesis>=6.100",
+  "ruff>=0.5", "mypy>=1.10", "vermin>=1.6", "import-linter>=2.0",
+  "coverage[toml]>=7.5",
+]
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qmt_gateway"]          # qmt_agent 由 tools/package_agent.py 单独打包
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+timeout = 60
+markers = ["e2e", "zmq", "perf", "py36", "contract"]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["qmt_agent"]          # qmt_agent 由 vermin 以 3.6 规则把关
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["qmt_gateway"]
+
+[tool.importlinter]
+root_packages = ["qmt_gateway"]
+[[tool.importlinter.contracts]]
+name = "layers"
+type = "layers"
+layers = [
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol | qmt_gateway.domain",
+  "qmt_gateway.transport",
+]
+[[tool.importlinter.contracts]]
+name = "no-zmq-above-transport"
+type = "forbidden"
+source_modules = ["qmt_gateway.core", "qmt_gateway.domain", "qmt_gateway.storage", "qmt_gateway.protocol", "qmt_gateway.service"]
+forbidden_modules = ["zmq"]
+```
+
+常用命令：`uv sync [--extra zmq]`；`uv run pytest -m "not perf"`；`uv run vermin -t=3.6- --no-tips --violations qmt_agent/`；`docker run --rm -v $PWD:/w -w /w python:3.6-slim python -m unittest discover -s tests/agent`。
+
+### 2.3 依赖规则
+
+* `qmt_gateway` 不 import `qmt_agent`（仅 `tests/`、`tools/` 可以），反之亦然；两侧协议常量各自定义，`tests/contract/test_protocol_parity.py` 逐项比对。
+* `domain` 无 I/O；`storage` 只依赖 `domain`；`core` 组合一切；`service` 只调用 `core` 的公开服务。
+
+### 2.4 `qmt_agent` 的 Python 3.6 兼容硬规则
+
+| 禁用（3.7+） | 替代 |
+|---|---|
+| `dataclasses`、`from __future__ import annotations`、`typing.Protocol/Literal/TypedDict` | 普通类 + `__slots__` |
+| `time.time_ns()`、`time.monotonic_ns()` | `int(time.time() * 1e6)`、`time.monotonic()` |
+| `queue.SimpleQueue`、`contextvars`、`asyncio.run` | `collections.deque` + `threading.Condition`；Agent 不用 asyncio |
+| 海象运算符、仅位置参数 `/`、`f"{x=}"`、dict `\|` 合并 | 常规写法 |
+| Windows 上的 `socket.TCP_KEEPIDLE` | `sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, intvl_ms))` |
+
+可选插件 `msgpack`、`pyzmq` 须有 cp36-win_amd64 wheel（版本在 Stage 2 核对后锁定【VERIFY-12】）；`import` 失败时 `json`/TCP 照常工作，并在 `register.caps` 如实上报。
+
+---
+
+## 3. 传输层（Transport Layer）
+
+### 3.1 端点与插件
+
+| URL | 插件 | 阶段 | 说明 |
+|---|---|:-:|---|
+| `tcp://0.0.0.0:7101` | `TcpServerTransport` / Agent `SyncTcpTransport` | P1 | 原生 TCP + 4B 帧，零依赖 |
+| `zmq+tcp://0.0.0.0:7111` | `ZmqRouterServerTransport` / Agent `SyncZmqDealerTransport` | P1 | 可选 pyzmq；**必须** 配置 `allow_ips` |
+| `unix:///run/qgw/s.sock` | `UdsServerTransport` | 〔P2+〕 | 策略同机接入 |
+| `zmqpub+tcp://…` / `zmqpub+ipc://…` | `ZmqXPubQuotePublisher` | 〔P2+〕 | split 行情通道 |
+
+`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler)`。`zmq+*` 仅在 `import zmq` 成功时注册；未安装却配置 → 启动失败（`ConfigError("pyzmq not installed")`）。
+
+### 3.2 异步 SPI（Gateway，Python 3.11+）
+
+```python
+# qmt_gateway/transport/spi.py
+class Prio(IntEnum):
+    HI = 0      # 可靠 FIFO：rpc_req/rpc_resp/register_ack/ev_ack/hb/可靠事件
+    LO = 1      # 可合并：quote、account_update、position_update（必须带 coalesce_key）
+
+@dataclass(frozen=True, slots=True)
+class TransportOptions:
+    max_frame_bytes: int = 32 << 20           # 认证后单帧上限（Agent 链路）
+    preauth_max_frame_bytes: int = 64 << 10
+    hi_queue_max_bytes: int = 64 << 20        # 超过 → SlowConsumer → 关闭会话（INV-5）
+    lo_max_keys: int = 10_000                 # LO 合并表键数上限
+    lo_write_watermark: int = 64 << 10        # 用户态写缓冲 ≥ 此值不写 LO
+    hi_write_watermark: int = 1 << 20         # 用户态写缓冲 ≥ 此值连 HI 也等待
+    sndbuf: int | None = 256 << 10
+    keepalive_idle_s: int = 10; keepalive_intvl_s: int = 3; keepalive_cnt: int = 3
+    tcp_user_timeout_ms: int = 15_000         # 仅 Linux
+    max_total_connections: int = 256          # §3.6
+    max_preauth_connections: int = 32
+    max_connections_per_ip: int = 16
+
+class PeerSession(abc.ABC):
+    """一条逻辑连接（TCP 连接或 ZMQ 单次连接身份）。仅在 loop 线程使用。"""
+    peer_id: str; remote_ip: str; transport_name: str
+    @abc.abstractmethod
+    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None:
+        """非阻塞入队（frame 为不含 4B 头的 payload）。已关闭 → 丢弃并计数；HI 超限 → 内部 close('slow_consumer')。"""
+    @abc.abstractmethod
+    def drop_lo(self, keys: Iterable[str]) -> int: """退订时清理尚未写出的 LO 残留"""
+    @abc.abstractmethod
+    def pause_reading(self) -> None: """入站背压：协议层在途请求超限时调用"""
+    @abc.abstractmethod
+    def resume_reading(self) -> None: ...
+    @abc.abstractmethod
+    def set_max_frame_bytes(self, n: int) -> None: """握手成功后放宽"""
+    @abc.abstractmethod
+    def close(self, reason: str) -> None: """幂等；最终恰好触发一次 handler.on_disconnect"""
+    @property
+    @abc.abstractmethod
+    def closed(self) -> bool: ...
+    @abc.abstractmethod
+    def hi_backlog_bytes(self) -> int: ...
+    @abc.abstractmethod
+    async def wait_hi_below(self, nbytes: int) -> None: """流控；会话关闭抛 SessionClosed"""
+    def stats(self) -> SessionStats: ...
+
+class ServerHandler(Protocol):
+    def on_connect(self, s: PeerSession) -> None: ...
+    def on_frame(self, s: PeerSession, frame: bytes) -> None: ...      # 同步、不得阻塞
+    def on_disconnect(self, s: PeerSession, reason: str) -> None: ...  # 每会话恰好一次
+
+class ServerTransport(abc.ABC):
+    def __init__(self, ep: Endpoint, opts: TransportOptions, handler: ServerHandler): ...
+    async def start(self) -> None: ...
+    async def stop(self, grace_s: float = 1.0) -> None: ...
+    @property
+    def bound_address(self) -> str: ...
+
+class ClientTransport(abc.ABC):          # Phase 1 仅供测试与工具；〔P2+〕SDK 复用
+    async def connect(self, timeout_s: float) -> None: ...
+    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None: ...
+    def close(self, reason: str) -> None: ...
+```
+重连不在传输插件内部实现：每次重连都是 **新会话**，必须重新 `register`（TCP 与 ZMQ 语义一致，§3.8）。
+
+### 3.3 同步线程 SPI（大 QMT Agent，Python 3.6）
+
+```python
+class SyncTransport(object):
+    """单连接、一次性对象（断开后不可复用，重连须新建实例）。
+    线程约定：recv_frame 只由该连接的 reader（qgw-link）调用；send_frame 只由该连接专属 writer 调用；
+    close 可由任意线程调用（幂等），必须使阻塞中的 recv_frame/send_frame 在有限时间内抛 TransportClosed。"""
+    def connect(self, timeout_s): raise NotImplementedError       # 失败抛 ConnectError
+    def send_frame(self, payload): raise NotImplementedError      # bytes；阻塞直至交给内核/ZMQ；超时抛 TransportClosed
+    def recv_frame(self): raise NotImplementedError               # 阻塞返回 bytes；断开抛 TransportClosed
+    def close(self, reason): raise NotImplementedError
+    def set_max_frame_bytes(self, n): raise NotImplementedError
+```
+`SyncTcpTransport` 与 `SyncZmqDealerTransport`（§3.8.4）都 **严格** 只实现这五个方法，不触碰调度器或分派器，二者可互换（INV-1）。
+
+### 3.4 成帧
+
+```
++----------------------+-------------------------------+
+| length: uint32 BE    | payload（length 字节）          |
++----------------------+-------------------------------+
+length ∈ [1, max_frame_bytes]，不含 4B 头
+payload 首字节：0x7B '{' → JSON（禁止前导空白）；0x80–0x8F / 0xDE / 0xDF → MessagePack map（顶层必须是 map）
+```
+* `length == 0` 或超过上限（握手前 64 KiB，握手后 32 MiB 可配）→ 立即关闭，**不分配** payload 缓冲。ZMQ 链路的同等保护由 `ZMQ_MAXMSGSIZE` 在 libzmq 层完成（§3.8）。
+* Gateway 解码器基于 `asyncio.Protocol.data_received` + `bytearray` 读偏移，摊还 O(1) 压缩；Agent 侧 `_recv_exact()` 用预分配 `bytearray` + `memoryview` + `recv_into`，长度校验通过后才分配。
+
+### 3.5 Socket 选项与阻塞 Socket 规则
+
+| 选项 | Linux | Windows（Agent / 单机 Gateway） |
+|---|---|---|
+| `TCP_NODELAY` | 1 | 1 |
+| keepalive | `SO_KEEPALIVE=1`，`TCP_KEEPIDLE=10`、`TCP_KEEPINTVL=3`、`TCP_KEEPCNT=3` | `sock.ioctl(SIO_KEEPALIVE_VALS, (1, 10000, 3000))` |
+| `TCP_USER_TIMEOUT` | 15000 ms | 不支持（由下列阻塞规则与应用心跳兜底） |
+| 监听端口复用 | `SO_REUSEADDR=1` | 不设 `SO_REUSEADDR`，改设 `SO_EXCLUSIVEADDRUSE` |
+
+**Agent `SyncTcpTransport` 阻塞 socket 规则**（解决 Windows 半开连接下 `sendall` 长时间阻塞与跨线程 `close` 竞态）：
+1. `sock.settimeout(io_timeout_s)`（默认 5.0s）。`recv_frame` 遇 `socket.timeout`：若 `_closed` 为真抛 `TransportClosed`，否则继续累积读取（已读字节不丢）。
+2. `send_frame` 中 `sendall` 遇 `socket.timeout` → **连接致命**（可能已部分写出，帧边界不可信）→ `close("send_timeout")` 并抛 `TransportClosed`。
+3. `close(reason)`：在 `_close_lock` 下置 `_closed=True`；`sock.shutdown(socket.SHUT_RDWR)`（忽略 `OSError`）；`sock.close()`；把 `self._sock` 置 `None`，阻断句柄复用串扰。`shutdown` 能可靠唤醒另一线程中阻塞的 `recv/sendall`。
+4. 每个 `SyncTcpTransport` 实例只服务一个连接（一次性对象），重连必建新实例（与 §5.2 连接代际配合）。
+
+### 3.6 连接上限与预鉴权防洪
+
+| 参数 | 默认 | 超限处理 |
+|---|---|---|
+| `max_total_connections` | 256 | accept 后立即关闭，计数 `conn_rejected_total` |
+| `max_preauth_connections` | 32 | 同上（防 Slowloris 空连接耗尽） |
+| `max_connections_per_ip` | 16 | 同上 |
+| `auth_timeout_ms` | 3000 | 断开，并 **计入** `auth_fail_ban` 失败次数 |
+| `auth_fail_ban` | 60s 内 5 次 → 封禁 300s | 封禁期 accept 即关 |
+
+ZMQ 监听端：libzmq 不暴露单对端连接控制，故强制 `allow_ips`（ZAP IP 白名单，`zmq.auth.asyncio.AsyncioAuthenticator`），并以 socket monitor 的 `EVENT_ACCEPTED/EVENT_DISCONNECTED` 统计连接数用于告警；预鉴权身份数仍由协议层按上表限制。
+
+### 3.7 重连退避（指数 + Full Jitter）
+
+```python
+class Backoff:
+    def __init__(self, base=0.2, cap=5.0, floor=0.05, stable_reset_s=10.0, rng=random.random): ...
+    def next_delay(self) -> float:
+        d = min(self.cap, self.base * (2 ** self.attempt)); self.attempt += 1
+        return max(self.floor, rng() * d)
+    def on_handshake_ok(self, now): self._ok_at = now        # 成功 = register_ack，而非 TCP connect
+    def maybe_reset(self, now):
+        if self._ok_at is not None and now - self._ok_at >= self.stable_reset_s: self.attempt = 0
+```
+Agent：base 0.2s、cap 5s、永不放弃。收到 `E_AUTH_FAILED` → 退避直接置 cap；收到 `E_DUPLICATE_AGENT_INSTANCE` → 固定 30s 重试并 CRITICAL 日志；收到 `E_AGENT_QUARANTINED` → 按 `data.retry_after_ms` 等待。
+
+### 3.8 ZmqTransport（可选插件）
+
+#### 3.8.1 Socket 选项
+
+| 选项 | Gateway `ROUTER` | Agent `DEALER` | 理由 |
+|---|---|---|---|
+| `ROUTING_ID` | — | `A:<agent_id>:<conn_id>`，`conn_id = uuid4().hex[:16]` **每次连接新生成** | 新旧连接身份永不碰撞；旧管道残留帧查无此身份即丢弃 |
+| `RECONNECT_IVL` | — | **-1**（禁用 libzmq 隐式重连） | 重连交给协议层 Backoff 重建 socket，与 TCP 生命周期同构 |
+| `ROUTER_MANDATORY` | 1 | — | 不可达身份发送立即 `EHOSTUNREACH` |
+| `ROUTER_HANDOVER` | **不设** | — | 身份已按连接唯一，无需接管语义 |
+| `MAXMSGSIZE` | `max_frame_bytes`（32 MiB） | 同 | libzmq 层拒绝巨帧，防未鉴权 OOM |
+| `SNDHWM` / `RCVHWM` | **64 / 256** | **64 / 256** | 小窗口迫使背压回到应用调度器，LO 留在合并表中覆盖 |
+| `LINGER` | 0 | 0 | |
+| `IMMEDIATE` | — | 1 | |
+| `HEARTBEAT_IVL/TIMEOUT/TTL` | 1000/5000/10000 ms | 同 | 传输级判活（libzmq ≥4.2） |
+| `TCP_KEEPALIVE*` | 1/10/3/3 | 同 | |
+
+#### 3.8.2 Gateway 侧身份映射与生命周期
+
+* `sessions: dict[bytes, ZmqPeerSession]`；首帧必须是 `register`（否则回 `E_UNAUTHENTICATED` 并把身份加入墓碑表）。
+* **on_disconnect** 触发条件：应用心跳超时；发送遇 `EHOSTUNREACH`；协议层 `close()`。
+* `close()`：先发一帧 `bye`（HI，尽力而为），删除映射，把身份写入 **墓碑表**（TTL 60s，期间该身份任何入站帧静默丢弃）。Agent 收到 `bye` 或判活失败后关闭 DEALER，从而释放底层 TCP 连接。
+* 由于身份按连接唯一，**不存在** "同身份新连接接管旧会话" 的情形；重连 = 新身份 + 新 `register`。
+
+#### 3.8.3 Gateway `router_writer`（staged_frame，HI 零丢失）
+
+```python
+async def _router_writer(self) -> None:
+    sock = self._sock
+    while self._running:
+        progressed = False
+        now = self._clock.mono()
+        for s in list(self._ready):                      # 有待发数据的会话
+            if s.closed: self._ready.discard(s); continue
+            if s.blocked_until > now: continue
+            f = s.staged
+            if f is None:
+                allow_lo = now >= s.lo_cooldown_until    # 刚遇 Again 的冷却期内不取 LO，让行情继续合并
+                f = s.sched.pop_hi() or (s.sched.pop_lo() if allow_lo else None)
+                if f is None: self._ready.discard(s); continue
+            try:
+                sock.send_multipart((s.ident, f), flags=zmq.NOBLOCK, copy=False)
+                s.staged = None; s.backoff.reset(); progressed = True
+            except zmq.Again:                            # 必须先于 ZMQError 捕获（Again 是其子类）
+                s.staged = f                             # 已弹出的帧保存在 staged，绝不丢失
+                s.blocked_until = now + s.backoff.next() # 0.5ms → 10ms
+                s.lo_cooldown_until = s.blocked_until + 0.005
+            except zmq.ZMQError as e:
+                if e.errno == zmq.EHOSTUNREACH:
+                    s.staged = None; self._close_session(s, "unreachable")
+                else:
+                    self._log.exception("router send failed"); self._close_session(s, "zmq_error")
+        if not progressed:
+            await self._wake_or_sleep(self._earliest_blocked(now))   # 单一 Event + call_later 定时唤醒
+```
+* 每会话最多 1 个 `staged` 帧；HI 帧最坏排在 1 个 staged 帧 + ≤64 帧管道之后（有界）。
+* 单个 writer 协程服务全部 ZMQ 会话；某对端阻塞不影响其他对端（跨对端无队头阻塞）。
+
+#### 3.8.4 Agent `SyncZmqDealerTransport`（严格实现 §3.3 SPI）
+
+```
+           send_frame(bytes)                    recv_frame()
+ writer 线程 ──▶ tx_slot(容量 1) ──┐      ┌──▶ rx_queue(≤4096) ──▶ qgw-link 读线程
+                 + inproc PAIR 唤醒 │      │
+                                   ▼      │
+              ┌──────── qgw-zmq-io 线程（唯一拥有全部 ZMQ socket）────────┐
+              │ Poller: DEALER(POLLIN [+POLLOUT]) · monitor socket · wake_rx │
+              └─────────────────────────────────────────────────────────────┘
+```
+* `connect(timeout_s)`：新建 DEALER（新 `conn_id`）、monitor socket、`inproc://qgw-wake-<conn_id>` PAIR 对；启动 `qgw-zmq-io`；等待 monitor `EVENT_HANDSHAKE_SUCCEEDED`（或 `EVENT_CONNECTED`，按 libzmq 版本【VERIFY-12】）至超时，否则关闭并抛 `ConnectError`。
+* `send_frame(payload)`：在 `slot_cv` 上等待 `tx_slot` 为空（超时 `io_timeout_s` → `close("send_timeout")` 抛 `TransportClosed`）；放入后在 `wake_lock` 保护下向 wake_tx 发 1 字节。`zmq-io` 以 `NOBLOCK` 发送：成功清槽并 `notify`；`zmq.Again` 保留槽位并加挂 `POLLOUT`。由此 writer 线程得到与 `sendall` 完全一致的阻塞背压，Agent 调度器中的 LO 行情继续合并。
+* `recv_frame()`：在 `rx_cv` 上等待 `rx_queue` 非空或关闭；`rx_queue` 达 4096 时 `zmq-io` 暂停 `POLLIN`（背压交给 `RCVHWM`）。
+* monitor 收到 `EVENT_DISCONNECTED/EVENT_CLOSED/EVENT_HANDSHAKE_FAILED_*` → 置关闭，唤醒所有等待者抛 `TransportClosed`。
+* `close(reason)`：置标志并唤醒 `zmq-io`；**socket 只由 `zmq-io` 线程关闭**（LINGER=0），保证 ZMQ socket 单线程所有权；`wake_tx` 的跨线程使用由 `wake_lock` 提供内存屏障。
+
+### 3.9 双优先级发送调度与通道模式（图 3）
+
+```mermaid
+flowchart LR
+  subgraph MUX["multiplexed：单连接复用（Phase 1 用于 Agent 链路，Phase 2+ 用于策略链路）"]
+    direction LR
+    PH["生产者：回报 / RPC 响应 / 心跳"] -->|"push_hi"| HI["HI 可靠 FIFO<br/>deque，永不丢弃<br/>超过 hi_queue_max_bytes 即断开"]
+    PL["生产者：Level-1 行情 / 资金持仓通知"] -->|"push_lo，key = symbol"| LO["LO 合并表<br/>OrderedDict：key → 最新帧<br/>原位 O(1) 覆盖，lo_max_keys 上限"]
+    UNSUB["退订"] -->|"drop_lo(keys)"| LO
+    HI -->|"永远优先"| WR["写出者<br/>staged_frame + 写缓冲水位"]
+    LO -->|"仅当 HI 为空且缓冲浅"| WR
+    WR --> CONN["单条 TCP 或 ZMQ 连接"]
+  end
+  subgraph SPLIT["split：双通道物理隔离（Phase 2+ 预留）"]
+    direction LR
+    TX["交易 / 控制 / 回报"] --> MAIN["主通道<br/>TCP 或 ZMQ DEALER-ROUTER<br/>只有 HI"]
+    QX["Level-1 行情"] --> QCH["行情通道<br/>独立 TCP 订阅流 或 ZMQ XPUB-SUB<br/>主题 q.代码#124; 与 q.__hb__#124;"]
+  end
+```
+
+| 维度 | multiplexed | split〔P2+〕 |
+|---|---|---|
+| 连接数 | 1 | 2（主通道 + 行情通道） |
+| 队头阻塞防护 | 应用层双优先级：HI 先行，LO 合并 | 物理隔离；行情通道内部仍用 LO 合并 |
+| 慢消费者行情 | 同 symbol 只保留最新帧 | TCP 流：同左；XPUB：超 HWM 丢弃 + 消费侧合并 |
+| 适用 | Agent 上行链路（Phase 1）；同机/低带宽策略 | 跨机、大量行情的策略 |
+
+```python
+# qmt_gateway/transport/sched.py（Agent 线程版接口相同，以 threading.Condition 代替唤醒回调）
+class DualPriorityScheduler:
+    __slots__ = ("hi", "hi_bytes", "hi_max", "lo", "lo_max_keys", "coalesced", "lo_evicted", "_wake")
+    def __init__(self, hi_max_bytes: int, lo_max_keys: int, wake: Callable[[], None]):
+        self.hi: deque[bytes] = deque(); self.hi_bytes = 0; self.hi_max = hi_max_bytes
+        self.lo: OrderedDict[str, bytes] = OrderedDict(); self.lo_max_keys = lo_max_keys
+        self.coalesced = 0; self.lo_evicted = 0; self._wake = wake
+    def push_hi(self, frame: bytes) -> bool:            # 返回 False = 超限（调用方在锁外断开）
+        self.hi.append(frame); self.hi_bytes += len(frame); self._wake()
+        return self.hi_bytes <= self.hi_max
+    def push_lo(self, key: str, frame: bytes) -> None:
+        if key in self.lo: self.coalesced += 1          # 原位覆盖，保持排队位置
+        elif len(self.lo) >= self.lo_max_keys:
+            self.lo.popitem(last=False); self.lo_evicted += 1   # 淘汰最老键并计数告警
+        self.lo[key] = frame; self._wake()
+    def drop_lo(self, keys: Iterable[str]) -> int:
+        n = 0
+        for k in keys:
+            if self.lo.pop(k, None) is not None: n += 1
+        return n
+    def clear_lo(self) -> None: self.lo.clear()
+    def pop_hi(self) -> bytes | None:
+        if not self.hi: return None
+        f = self.hi.popleft(); self.hi_bytes -= len(f); return f
+    def pop_lo(self) -> bytes | None:
+        return self.lo.popitem(last=False)[1] if self.lo else None    # OrderedDict 队首弹出 O(1)
+    def has_hi(self) -> bool: return bool(self.hi)
+    def has_lo(self) -> bool: return bool(self.lo)
+```
+* **复杂度陷阱**：不得用普通 `dict` + `next(iter(d))` + `del` 做队首弹出（CPython 删除首元素留空洞，连续弹出退化为 O(n²)）；`OrderedDict.popitem(last=False)` 与已存在键赋值均 O(1)。
+* **原位覆盖保持位置**：热点标的不会被挤到队尾饿死，每个 key 每轮最多发送一次且总是最新值。
+* `push_hi` **不在内部关闭连接**，只返回超限标志，由调用方在释放所有锁后断开（避免 §5.9 所述锁重入死锁）。
+
+**TCP 写出协程（Gateway，单一唤醒事件，零 `create_task`/`asyncio.wait`）**：
+
+```python
+class TcpPeerSession(PeerSession, asyncio.Protocol):
+    # pause_writing/resume_writing/push_*/close 都只调用 self._writer_wake.set()
+    async def _writer_loop(self) -> None:
+        t, s, o = self._transport, self._sched, self._opts
+        t.set_write_buffer_limits(high=o.lo_write_watermark, low=o.lo_write_watermark // 4)
+        while not self._closed:
+            f = self._next_frame(t.get_write_buffer_size())
+            if f is None:
+                self._writer_wake.clear()
+                if self._closed or self._next_ready(t.get_write_buffer_size()):
+                    continue                              # clear 之后二次检查，防丢唤醒
+                await self._writer_wake.wait()
+                continue
+            t.writelines((_LEN.pack(len(f)), f))
+    def _next_frame(self, buffered: int) -> bytes | None:
+        s, o = self._sched, self._opts
+        if s.has_hi():
+            return s.pop_hi() if buffered < o.hi_write_watermark else None
+        if s.has_lo() and buffered < o.lo_write_watermark:
+            return s.pop_lo()
+        return None
+```
+* **HOL 消除论证**：HI 帧入队后，前方最多只有 `lo_write_watermark`（64 KiB）用户态缓冲 + `SO_SNDBUF`（256 KiB）内核缓冲；其余行情全部留在合并表中，HI 永远插到它们之前。ZMQ 链路的等价界为 1 个 staged 帧 + `SNDHWM=64` 帧。
+* 指标：`hi_backlog_bytes`、`lo_keys`、`coalesced_total`、`lo_evicted_total`、`hi_queue_delay_p99`。
+
+---
+
+## 4. 协议层（Protocol Layer）
+
+### 4.1 统一信封与线协议硬规则
+
+| 键 | 类型 | 出现条件 | 语义 |
+|---|---|---|---|
+| `v` | int | 必填 | 协议主版本 `1` |
+| `t` | string | 必填 | 消息类型（§4.3） |
+| `ts_us` | int64 | 必填 | 发送方 Unix 微秒 |
+| `id` | int64 | 握手、`rpc_req`、`rpc_resp` | `req_id`，每连接每方向从 1 单调递增 |
+| `sid` | int64 | Gateway→Agent 的 `rpc_req` | 会话纪元 `link_epoch`（§5.5 栅栏） |
+| `m` | string | `rpc_req` | 白名单方法名 |
+| `aseq` | int64 | Agent→Gateway 可靠事件 | Agent 实例内严格递增 |
+| `acc` / `seq` / `pseq` | string / int64 / int64 | 〔P2+〕面向策略的持久化事件 | 逻辑账户、账户序号、owner 前序号 |
+| `p` | object | 可选 | payload |
+| `e` | `{code, msg, data}` | 失败的 `rpc_resp`、`auth_fail` | 错误体 |
+
+```python
+class ErrorBody(msgspec.Struct, omit_defaults=True):
+    code: str; msg: str = ""; data: Any = None
+
+class Envelope(msgspec.Struct, omit_defaults=True):   # map 编码；未知字段忽略（前向兼容）
+    v: int; t: str; ts_us: int
+    id: int | None = None; sid: int | None = None; m: str | None = None
+    aseq: int | None = None
+    acc: str | None = None; seq: int | None = None; pseq: int | None = None   # 〔P2+〕
+    p: msgspec.Raw | None = None          # 延迟解码：先看 t/m，再用对应 DTO Decoder 解 p
+    e: ErrorBody | None = None
+```
+
+**线协议硬规则（语言中立，Rust 实现必须逐条遵守，§12）**：
+1. 帧 = `uint32_be` 长度 + payload；禁止 pickle、Python repr 或任何语言私有格式。
+2. JSON payload：UTF-8、无 BOM、**首字节必须为 `{`（无前导空白）**；MessagePack payload：**顶层必须是 map**，键只能是 str，禁止 ext/bin 类型。
+3. 只使用 JSON 数据模型子集：对象（字符串键）、数组、字符串、int64、有限 float64、bool、null；**禁止 NaN/±Inf**。
+4. 枚举为大写下划线字符串；错误码为 `E_*` 字符串（数值码见 §4.7）。
+5. 时间戳全部 int64 且字段名带单位后缀：网关时间 `*_us`（Unix 微秒），交易所原生时间 `*_ms`。
+6. 金额/价格在 Gateway DTO 中全部为 int64 `*_e4`；**仅** Gateway↔Agent 链路上 `place_order.price/volume` 与柜台观测（`Broker*` DTO）中出现 float，由 Gateway 在入口/出口一跳完成转换（§6.2）。
+7. 接收方忽略未知字段；缺失必填字段 → `E_BAD_FRAME`（帧级）或 `E_INVALID_PARAM`（方法级）。
+
+### 4.2 编解码协商
+
+* Gateway↔Agent 默认 `json`（Agent 纯标准库），兼容 `msgpack`（Agent 能 `import msgpack` 时）。〔P2+〕Gateway↔策略默认 `msgpack`。
+* 握手帧（`register`、`register_ack`、`auth_fail`）固定 JSON；`register.codecs` 给出偏好序，Gateway 取"服务端偏好 ∩ 客户端支持"的第一个写入 `register_ack.codec`，此后发送方使用协商编码。
+* 接收方对每帧按首字节嗅探（`0x7B` → JSON；`0x80–0x8F/0xDE/0xDF` → msgpack；其他 → `E_BAD_FRAME` 断开），编码切换无竞态窗口。
+* Agent JSON 编码：`json.dumps(obj, separators=(',',':'), ensure_ascii=False, allow_nan=False, default=_json_default).encode('utf-8')`；`_json_default` 见 §5.9。
+
+### 4.3 消息目录（Phase 1：Gateway↔Agent 链路）
+
+| `t` | 方向 | 优先级 | aseq | 说明 |
+|---|---|---|:-:|---|
+| `register` / `register_ack` | Agent→GW / GW→Agent | HI | | §4.4 |
+| `auth_fail` | GW→Agent | HI | | 带 `e`，随后断开 |
+| `bye` | 双向 | HI | | 优雅关闭 |
+| `hb` | 双向 | HI | | §4.6 |
+| `rpc_req` / `rpc_resp` | GW→Agent / Agent→GW | HI | | §4.5（`sys.ping` 双向可用） |
+| `order_update` | Agent→GW | HI | ✔ | 柜台委托观测 `BrokerOrder` |
+| `trade` | Agent→GW | HI | ✔ | 柜台成交观测 `BrokerTrade` |
+| `order_error` | Agent→GW | HI | ✔ | `orderError_callback` → `BrokerOrderError` |
+| `account_update` | Agent→GW | LO，key=`acct:<broker_account_id>:<type>` | | 状态型通知，只更新内存缓存 |
+| `position_update` | Agent→GW | LO，key=`pos:<broker_account_id>:<type>:<symbol>` | | 同上 |
+| `quote` | Agent→GW | LO（按 symbol 合并，批量成帧） | | Level-1 行情行（§12.6） |
+| `ev_ack` | GW→Agent | HI | | `p:{aseq}` 累计确认 |
+| `alert` | Agent→GW | HI | | 运维告警 |
+
+〔P2+〕面向策略的消息（`hello`、`ack`、事件推送、`replay_done` 等）见 §13.3.3。
+
+### 4.4 握手与鉴权
+
+#### 4.4.1 连接状态门
+
+```
+PREAUTH ──合法 register 且校验全部通过──▶ ACTIVE ──close / 心跳超时──▶ CLOSED
+PREAUTH ──重复实例探测中──▶ PREAUTH_PENDING（≤500ms）──▶ ACTIVE 或 CLOSED
+PREAUTH ──auth_timeout_ms 到期 / 非 register 帧 / 校验失败 / 第二次握手──▶ CLOSED
+```
+PREAUTH 期间最大帧 64 KiB；只接受 `register`；其他 `t` → `E_UNAUTHENTICATED` 后断开；**业务处理器从未被调用**（INV-11）。每连接只允许一次握手。
+
+#### 4.4.2 口令（每主体独立，无共享口令）
+
+```python
+class Authenticator:
+    def __init__(self, tokens: Mapping[tuple[str, str], str]):   # (kind, principal_id) → token
+        self._tokens = dict(tokens); self._dummy = secrets.token_bytes(32)
+    def verify(self, kind: str, pid: str, presented: str) -> bool:
+        expected = self._tokens.get((kind, pid))
+        exp = expected.encode() if expected is not None else self._dummy
+        got = presented.encode("utf-8", "surrogatepass")[:1024]
+        ok = hmac.compare_digest(exp, got)        # 未知主体也执行一次常量时间比较
+        return ok and expected is not None
+```
+* 主体：Phase 1 为 `("agent", agent_id)`；〔P2+〕`("admin", token_name)`、`("strategy", strategy_id)`。配置校验：每个 token ≥32 字符且全局互不相同；不存在 `shared_token` 配置项（`forbid_unknown_fields` 直接拒绝）。
+* 失败：随机延迟 200–500ms 后 `auth_fail{E_AUTH_FAILED}` 并关闭；计入 `auth_fail_ban`（§3.6）。日志（及〔P2+〕管理面）永不输出 token。
+
+#### 4.4.3 `register`（Agent → Gateway）
+
+```json
+{"v":1,"t":"register","id":1,"ts_us":1764633600123456,
+ "p":{"agent_id":"htsc-01","provider":"htsc","instance_id":"5f0c1e8a9b...","auth_token":"<token>",
+      "accounts":[{"broker_account_id":"8880001","account_type":"STOCK"},
+                  {"broker_account_id":"8880002","account_type":"CREDIT"}],
+      "codecs":["json","msgpack"],"agent_version":"1.0.0","py_version":"3.6.8",
+      "dispatch_mode":"bridge","caps":["msgpack","get_market_data_ex"],"missing_api":[],
+      "aseq_head":1834,"retx_low_aseq":1790,"retx_overflow":false,
+      "active_quote_subs":["600000.SH","000001.SZ"],"whole_quote_active":false,
+      "boot_us":1764630000000000,"host":"WIN-QMT-01"}}
+```
+
+Gateway 按以下顺序校验，任一失败即 `auth_fail` 并关闭：
+
+| # | 校验 | 失败码 |
+|---|---|---|
+| 1 | `Authenticator.verify("agent", agent_id, auth_token)`（口令与 `agent_id` 绑定） | `E_AUTH_FAILED` |
+| 2 | `agent_id` 已配置且 `provider` 与配置一致 | `E_FORBIDDEN` |
+| 3 | 上报账户集合 `{(broker_account_id, account_type)}` **精确等于** 配置中分配给该 `agent_id` 的集合（多报、少报、类型不符均拒绝；`e.data = {missing, unexpected}`） | `E_FORBIDDEN` |
+| 4 | 该 `agent_id` 不在隔离期 | `E_AGENT_QUARANTINED`（`data.retry_after_ms`） |
+| 5 | 重复实例探测（下节） | `E_DUPLICATE_AGENT_INSTANCE` |
+
+#### 4.4.4 重复实例探测与翻动熔断（防互踢风暴）
+
+```
+on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
+  if new.instance_id == old.instance_id:          # 同一进程重连（旧连接已被它放弃）
+      old.close("superseded"); 接受 new
+  else:
+      new.state = PREAUTH_PENDING
+      pong = await old.rpc("sys.ping", timeout=0.5)
+      if pong 成功:                               # 两个存活进程争抢同一 agent_id
+          new: auth_fail(E_DUPLICATE_AGENT_INSTANCE); close
+          alert(AGENT_DUPLICATE, CRITICAL, old=old.instance_id, new=new.instance_id, new_ip)
+          # 绝不踢掉正常工作的旧会话
+      else:                                       # 旧会话半开/已死
+          old.close("replaced"); 接受 new
+  每次 replaced/superseded 记入 flap[agent_id]；30s 内 ≥3 次 → 隔离 60s：
+      该 agent_id 新 register 一律 E_AGENT_QUARANTINED；alert(AGENT_FLAPPING)；现存会话不受影响
+```
+效果：误用同一份 `agent.json` 的第二个终端被稳定拒绝（30s 重试一次），不会产生 200ms 级互踢，也不会反复触发 `register` 全量对账冲击柜台。
+
+#### 4.4.5 `register_ack`
+
+```json
+{"v":1,"t":"register_ack","id":1,"ts_us":...,
+ "p":{"session_id":"a-7f2c","link_epoch":7,"instance_gen":3,"codec":"json","last_aseq":1789,
+      "hb_interval_ms":1000,"hb_timeout_ms":5000,"max_frame_bytes":33554432,"server_us":...,"node_id":"1"}}
+```
+`link_epoch`：每次接受 register 持久化 +1；`instance_gen`：见到新 `instance_id` 时持久化 +1（`ObsKey` 高位）；`last_aseq`：Gateway 已应用的该实例最大 aseq（新实例为 0）。
+
+### 4.5 RPC 语义
+
+* 请求方维护 `pending[id] = (future, method, deadline_mono)`；单 `Ticker` 扫描超时。响应可乱序，按 `id` 关联。
+* 超时 → `E_TIMEOUT`；迟到响应丢弃并计数，**例外**：`place_order`/`cancel_order` 的迟到响应仍交给 OMS（幂等应用）。
+* 会话关闭 → 全部 pending 以 `E_AGENT_OFFLINE` 失败；订单状态不因此改变（交给对账，§7.9）。
+* Agent 链路在途上限 256：下单在落库前检查（§7.4），超限直接返回 `E_BUSY`，不落库。
+* 默认超时：`place_order/cancel_order` 3s；`query_orders/query_trades` 10s；`query_positions/query_account` 5s；`get_instrument_detail` 5s；`get_market_data` 30s；`sys.*` 1s（重复实例探测固定 0.5s）。
+
+### 4.6 心跳与判活
+
+| 方向 | 间隔 | 超时 | payload |
+|---|---|---|---|
+| Agent→GW | 1000ms | 5000ms | `{aseq_head, retx_len, retx_overflow, disp_q, disp_busy_ms, gil_lag_p99_ms, last_cb_us, mode, degraded}` |
+| GW→Agent | 1000ms | 5000ms | `{ack_aseq}` |
+
+任何入站帧刷新存活；`Ticker` 每 500ms 扫描。`gil_lag`：Agent 心跳线程测量 `wait(1.0)` 的实际唤醒延迟，滑动 p99 >20ms 告警（§5.3）。
+
+### 4.7 错误码（数值码 + 〔P2+〕REST HTTP 映射）
+
+| code | 数值 | HTTP〔P2+〕 | 可重试 | 含义 |
+|---|---|---|:-:|---|
+| `E_BAD_FRAME` | 1000 | — | 否 | 帧/编码非法，随后断开 |
+| `E_UNSUPPORTED_VERSION` | 1001 | — | 否 | |
+| `E_UNAUTHENTICATED` | 1002 | 401 | 否 | 未握手即发业务帧（〔P2+〕REST 缺令牌） |
+| `E_AUTH_FAILED` | 1003 | 401 | 否 | |
+| `E_FORBIDDEN` | 1004 | 403 | 否 | 账户/方法/角色无权限；Agent 账户集合不符 |
+| `E_INVALID_PARAM` | 1005 | 422 | 否 | 参数校验失败（不落库） |
+| `E_METHOD_NOT_FOUND` | 1006 | 404 | 否 | 非白名单方法 |
+| `E_TIMEOUT` | 1007 | 504 | 是 | 结果未知 |
+| `E_BUSY` | 1008 | 429 | 是 | 在途/队列上限 |
+| `E_SESSION_CLOSED` / `E_SESSION_EXPIRED` / `E_SESSION_REPLACED` | 1009–1011 | — | 是 | |
+| `E_PAYLOAD_TOO_LARGE` | 1012 | 413 | 否 | 结果超过帧上限 |
+| `E_DUPLICATE_AGENT_INSTANCE` | 1013 | — | 否（30s 后再试） | 同 `agent_id` 已有存活实例 |
+| `E_AGENT_QUARANTINED` | 1014 | — | 是（按 `retry_after_ms`） | 翻动熔断中 |
+| `E_TOO_MANY_CONNECTIONS` | 1015 | 503 | 是 | |
+| `E_NOT_FOUND` | 1016 | 404 | 否 | 资源不存在（服务接口查询；〔P2+〕REST） |
+| `E_INTERNAL` | 1099 | 500 | 视情况 | |
+| `E_UNKNOWN_ACCOUNT` | 2001 | 404 | 否 | |
+| `E_AGENT_OFFLINE` | 2002 | 503 | 是 | |
+| `E_ACCOUNT_NOT_READY` | 2003 | 503 | 是 | 对账中 |
+| `E_AGENT_DEGRADED` | 2004 | 503 | 是 | |
+| `E_SAFE_MODE` | 2005 | 503 | 否 | 持久化故障，拒绝新单 |
+| `E_UNSUPPORTED_QUOTE_LEVEL` | 2101 | 400 | 否 | 请求 `LEVEL_2`（RB §1.7 的 `ERR_UNSUPPORTED_QUOTE_LEVEL`） |
+| `E_QUOTE_SOURCE_UNAVAILABLE` | 2102 | 503 | 是 | 无可用行情源 Agent |
+| `E_IDEMPOTENCY_CONFLICT` | 3001 | 409 | 否 | 同 cid 参数不同 |
+| `E_ORDER_NOT_FOUND` | 3002 | 404 | 否 | |
+| `E_ORDER_TERMINAL` | 3003 | 409 | 否 | 对终态订单撤单 |
+| `E_RISK_PAUSED` | 4001 | 409 | 是（瞬时，不落库） | Kill Switch |
+| `E_RISK_RATE` / `E_RISK_CANCEL_RATE` | 4002 / 4012 | 429 | 是（瞬时，不落库） | 频率 |
+
+**订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)。
+
+### 4.8 Agent→Gateway 可靠事件（aseq）
+
+1. **范围收敛**：只有 `order_update`、`trade`、`order_error` 分配 aseq 并进入 `RetxBuffer`；资金/持仓通知为 LO 状态型消息，不刷盘、不重传（对账时全量刷新）。
+2. **RetxBuffer**：`collections.deque(maxlen=4096)`（约 <2 MiB）。追加时若队满且最旧条目尚未被确认 → 置 `retx_overflow=True`（register/hb 上报），Gateway 据此强制全量对账。
+3. **原子入队**：`emit_lock` 保护「aseq 分配 + RetxBuffer 追加 + 当前连接 live 判定 + 入该连接 HI 队列」，并与「重注册后重传入队 + 置 live」互斥，保证每条连接上可靠事件严格按 aseq 升序（锁序与死锁规避见 §5.9）。
+4. **确认**：Gateway 每应用 128 条可靠事件发一次 `ev_ack{aseq}`，并在每个 `hb` 携带 `ack_aseq`（无独立定时器）；Agent 据此把 `aseq ≤ ack` 视为已确认（`retx_low_aseq` 前移）。
+5. **重连**：`register_ack.last_aseq = L` → Agent reader 在处理任何后续帧前，于 `emit_lock` 内把 RetxBuffer 中 `aseq > L` 的事件按序入新连接 HI 队列并置 live。因此 Gateway 随后收到的任何 `rpc_resp`（含对账查询结果）都排在重传事件之后（对账屏障，§7.9）。
+6. **Gateway 去重**：`aseq ≤ last_aseq` 丢弃；`aseq > last_aseq + 1`（仅溢出后可能）照常应用 + `needs_full_recon` + 告警。`agent_ingest.last_aseq` 与业务效果在同一 UoW 中提交（恰好一次效果）。
+7. Agent 进程重启 → 新 `instance_id`、aseq 从 1 开始；旧实例未送达的事件由对账补齐。
+
+---
+
+## 5. 执行调度层（qmt_agent，大 QMT 内置 Python 3.6）
+
+### 5.1 大 QMT 内置 Python 运行机制（设计依据）
+
+| # | 事实 / 假设 | 设计应对 |
+|---|---|---|
+| F1 | 策略文件运行在 QMT 客户端进程内嵌 CPython 3.6（win_amd64）；生命周期 `init(C)`、`handlebar(C)`、`stop(C)` | `init` 中启动 Agent 且 <5ms 返回；`stop` 中非阻塞关闭 |
+| F2 | 交易回调 `account_callback / order_callback / deal_callback / position_callback / orderError_callback` 需在 `init` 中对每个资金号 `C.set_account(acc)`【VERIFY-16】 | 按配置逐一 `set_account` |
+| F3 | handlebar、交易回调、行情回调、`run_time` 定时回调由 QMT 在 **同一策略线程（M 线程）串行** 调用【VERIFY-1】 | 回调内只做规范化 + 入队（目标 ≤50µs），绝不做网络 I/O |
+| F4 | `passorder/cancel/get_trade_detail_data/...` 注入在策略模块全局命名空间，被 import 的包不可直接访问【VERIFY-2】 | 入口模板 `collect_api(globals(), names)` 显式传入 |
+| F5 | `passorder(opType, orderType, accountid, orderCode, prType, price, volume, strategyName, quickTrade, userOrderId, C)` 无同步委托号；`userOrderId` 回显为委托/成交对象的 `m_strRemark`【VERIFY-3】 | broker_tag 认领（§6.6）；下单 RPC 成功仅表示"已交给 QMT" |
+| F6 | `quickTrade=2` 在回调/定时器/非 handlebar 上下文立即下单【VERIFY-4】 | 固定传 2 |
+| F7 | 非 M 线程调用 QMT API 的线程安全性未文档化【VERIFY-5】 | 显式 `dispatch_mode: bridge`（默认）\| `direct`（探针冒烟通过后由运维开启） |
+| F8 | 宿主只在回调期间持有 GIL【VERIFY-6】 | `sys.setswitchinterval(0.0005)`；心跳线程测 `gil_lag` |
+| F9 | 同一 QMT 进程内重启策略会重新执行模块，旧线程/旧 socket 仍存活【VERIFY-7】 | 进程级注册表 `sys._qgw_agents[agent_id]`（§5.10） |
+| F10 | `C.run_time(funcName, period, startTime)` 最小周期为秒级【VERIFY-8】 | 仅作 bridge 与 M 线程亲和方法的安全网 |
+
+### 5.2 线程模型与连接代际
+
+| 线程 | 生命周期 | 职责 | 阻塞点 |
+|---|---|---|---|
+| **M** | QMT | 回调：规范化 + `emit`；bridge 模式下执行 RPC 函数体 | 不得阻塞 |
+| `qgw-link` | 进程 | 建连循环；对 **当前连接** 读帧（reader）；处理 `register_ack`；断线清理与退避 | `recv_frame` |
+| `qgw-writer-<gen>` | **每连接一个** | 只从本连接调度器取帧 → 编码事件/行情批 → `transport.send_frame` | Condition / `send_frame` |
+| `qgw-dispatch` | 进程 | direct：按优先级执行 RPC；两种模式下都负责 `rpc_resp` 编码与大小校验 | QMT API / 队列 |
+| `qgw-hb` | 进程 | 心跳、`gil_lag`、看门狗、线程存活监督 | `Event.wait(1.0)` |
+| `qgw-zmq-io-<gen>` | 每连接（仅 zmq） | 独占 ZMQ socket（§3.8.4） | `zmq.Poller` |
+| `qgw-log` | 进程 | `QueueListener` → RotatingFileHandler | 队列 |
+| `qgw-reaper` | 临时 | 后台 join 旧运行时线程（§5.10） | `join` |
+
+```python
+class Conn(object):                       # 一条连接 = 一个代际，所有可写资源都挂在它上面
+    __slots__ = ("gen", "transport", "sched", "sid", "live", "closed", "writer")
+    # sid=0 直到收到 register_ack；sched 为该连接专属的线程版 DualPriorityScheduler
+
+# qgw-link 主循环（简化）
+while not stopping:
+    with emit_lock: link.current = None                     # 断线/重连前同步清空：新事件只进 RetxBuffer
+    t = make_transport(); t.connect(timeout_s=5)            # 失败 → Backoff
+    conn = Conn(gen=next_gen(), transport=t, sched=ThreadedScheduler(...), sid=0, live=False)
+    conn.sched.push_hi(encode(register_payload()))          # register 也经由本连接 writer 发出（单写者）
+    conn.writer = start_thread(writer_loop, conn)           # writer 只认这个 conn
+    try:
+        while True:
+            env = decode(t.recv_frame())
+            if env.t == "register_ack":
+                with emit_lock:                              # 锁序：emit_lock → conn.sched.cv
+                    retx_requeue(conn, after=env.p.last_aseq)
+                    conn.sid = env.p.link_epoch; conn.live = True; link.current = conn
+                continue
+            route(conn, env)                                 # rpc_req → dispatcher.submit(conn, env)；ev_ack/hb/bye
+    except TransportClosed:
+        pass
+    finally:
+        with emit_lock:
+            conn.live = False; conn.sid = 0
+            if link.current is conn: link.current = None
+        conn.closed = True; t.close("link_lost"); conn.sched.close()   # 唤醒并终止本连接 writer
+        dispatcher.on_conn_lost(conn.gen)                    # 丢弃该连接上排队未执行的请求（§5.5）
+```
+* **代际隔离**：每条连接拥有独立的调度器与 writer 线程；旧 writer 只能向旧 transport 写旧帧，新连接的帧不可能经旧 writer 写出，`register` 与业务帧也只有一个写者（解决重连串帧）。
+* RPC 响应绑定其请求所属 `conn.gen`：完成时若该连接已不是当前 live 连接 → 丢弃响应（结果保留在投递日志，§5.5）。
+* Windows 半开连接：§3.5 的 `io_timeout_s` + `shutdown(SHUT_RDWR)` 保证旧 writer 在 ≤5s 内退出阻塞写。
+
+### 5.3 调度模式：`bridge`（默认）| `direct`
+
+| 模式 | 执行线程 | 延迟 | 适用 |
+|---|---|---|---|
+| `bridge`（默认） | M 线程在每次 QMT 回调结尾 `_drain_bridge(C, budget_ms=20)` 执行；`run_time` 定时器兜底 | 距下一次 M 回调的时间（交易时段配合 `bridge_pump_symbols` 行情泵一般为数十毫秒；最坏为定时器周期） | 未经实测验证的终端（安全默认） |
+| `direct` | `qgw-dispatch` 被 Condition 唤醒立即执行，持 `QMT_API_LOCK` | 线程交接约 20–50µs | `tools/qmt_probe` 在目标券商终端冒烟通过后，由运维在 `agent.json` 显式开启 |
+
+* **不存在** `auto` 自检与 `parallel_readonly_worker`：只读查询不崩不能证明跨线程 `passorder` 安全，且冷启动时的自检超时会造成全天误降级。
+* 方法级 `affinity`：`subscribe_quote / unsubscribe_quote / subscribe_whole_quote` 默认 `"main"`（`subscribe_thread: main`），即使 direct 模式也经 bridge 在 M 线程执行。
+* **定时器注册规则**：`dispatch_mode == "bridge"` **或** `subscribe_thread == "main"` 时，`init` 中必须注册 `C.run_time("qgw_bridge_tick", bridge_timer_period, "2020-01-01 09:00:00")`，保证 M 线程亲和方法在无行情回调时也能被执行。
+* direct 优先级（小者先执行）：`0 cancel_order` < `1 place_order` < `2 query_*` < `3 subscribe_* / get_instrument_detail` < `4 get_market_data`。
+* `QMT_API_LOCK = threading.RLock()` 串行化 Agent 自身全部 QMT API 调用（direct 模式）。
+* 启动时 `sys.setswitchinterval(gil_switch_interval_s)`（默认 0.0005）。
+
+### 5.4 异常隔离与看门狗
+
+* 每个 `on_*` 钩子 `try/except Exception` → 限频日志 + `alert`；**绝不向 QMT 宿主抛异常**。
+* RPC：`RpcError` 原样返回；其他 `Exception` → `E_QMT_EXCEPTION`（`msg="%s: %s" % (type(e).__name__, str(e)[:500])`，`debug_tracebacks=true` 时附 ≤2 KiB 回溯）。
+* 线程顶层 `try/except BaseException` 记录后退出；`qgw-hb` 发现 `qgw-dispatch` 意外死亡（非卡死）时重建。
+* 看门狗：当前调用运行 > `dispatch_slow_ms`(500) → `alert{DISPATCH_SLOW}`；> `dispatch_hang_ms`(10000) → `hb.degraded=true` → Gateway 将该 Agent 全部账户置 `DEGRADED`（新单 `E_AGENT_DEGRADED`），调用返回后自动恢复。
+* 分派队列与 bridge 队列上限各 1024 → `E_BUSY`。
+
+### 5.5 会话纪元栅栏、投递日志与 TTL
+
+* **栅栏**：请求只有在 `conn.sid != 0 且 req.sid == conn.sid 且 conn 为当前 live 连接` 时才执行；否则回 `E_SESSION_EXPIRED`，对 `place_order` 在日志中记 `STALE`（**不执行**）。`sid` 在断线清理与发起 `register` 之前已被同步置 0（§5.2），堵住"重注册窗口内旧纪元请求被误执行"的漏洞。
+* **断线时未执行请求**：`dispatcher.on_conn_lost(gen)` 在分派锁下把该代际排队未开始的 `place_order` 标记 `DROPPED_STALE`、`cancel_order` 丢弃（均 **不执行**）；正在执行者完成后结果写入日志。
+* **TTL**：`deadline = mono_at_recv + ttl_ms/1000`（Agent 本地单调钟，不依赖跨机时钟）；出队时已过期 → `DEADLINE`，回 `E_DEADLINE_EXCEEDED`，不执行。
+
+```python
+class JournalEntry(object):
+    __slots__ = ("key", "req_id", "sid", "conn_gen", "method", "state", "err_code", "err_msg",
+                 "result", "waiters", "t_recv_us", "t_start_us", "t_done_us")
+# state: RECEIVED → { STALE | DROPPED_STALE | DEADLINE | DISPATCHING → (DONE_OK | DONE_ERR) }
+# waiters: [(req_id, conn_gen)]  同 key 重复请求的等待者，完成后统一回复
+class DispatchJournal(object):
+    def __init__(self, capacity=65536): self.lock = threading.Lock(); self._map = {}; self._order = deque(); self.evicted = 0
+```
+* key：`place_order` 用 `broker_tag`；`cancel_order` 用 `"C:" + cancel_key`。满时只淘汰最旧的已终结条目，计数 `evicted`。
+* **重复 key 不阻塞读线程**（`submit` 在 `qgw-link` 中执行，必须 O(1) 返回）：
+
+```python
+def submit(self, conn, env):                                   # qgw-link 读线程
+    spec = _REGISTRY.get(env.m)
+    if spec is None:                     return self.reply_err(conn, env, E_METHOD_NOT_FOUND)
+    if not self.fence_ok(conn, env):     return self.reject_stale(conn, env, spec)
+    try: validate(spec, env.p)
+    except RpcError as e:                return self.reply_err(conn, env, e.code, e.msg)
+    if not spec.needs_api:               return self.run_inline(conn, env, spec)     # sys.*
+    key = spec.journal_key(env.p) if spec.journal_key else None
+    if key is not None:
+        with self.journal.lock:
+            je = self.journal.get(key)
+            if je is not None and je.state in (RECEIVED, DISPATCHING):
+                je.waiters.append((env.id, conn.gen)); return                     # 挂起等待，不阻塞
+            if je is not None and je.state in (DONE_OK, DONE_ERR):
+                return self.reply_from_journal(conn, env, je)                      # 已执行：直接复用结果
+            self.journal.put(key, RECEIVED, env, conn.gen)
+    self.enqueue(conn, env, spec)                                                  # 堆（direct）或 bridge 队列
+```
+* **`sys.dispatch_status{keys:[...]}`**（inline）→ `{instance_id, evicted, boot_us, entries:{key:{state, err_code, err_msg, sid, t_recv_us, t_done_us}}}`；不存在的 key 不出现。Gateway 判定表见 §7.9.4。
+
+### 5.6 `@rpc_method` 白名单注册表
+
+```python
+_REGISTRY = {}
+
+class MethodSpec(object):
+    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "affinity")
+
+def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, affinity="any"):
+    def deco(fn):
+        if name in _REGISTRY:
+            raise RuntimeError("duplicate rpc method: %s" % name)
+        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, affinity)
+        return fn
+    return deco
+
+def validate(spec, p):
+    if not isinstance(p, dict): raise RpcError(E_INVALID_PARAM, "params must be object")
+    for k, (types, required, check) in spec.params.items():
+        if k not in p:
+            if required: raise RpcError(E_INVALID_PARAM, "missing %s" % k)
+            continue
+        v = p[k]
+        if type(v) is bool and bool not in types: raise RpcError(E_INVALID_PARAM, "bad type %s" % k)
+        if not isinstance(v, types):              raise RpcError(E_INVALID_PARAM, "bad type %s" % k)
+        if isinstance(v, float) and (v != v or v in (float("inf"), float("-inf"))):
+            raise RpcError(E_INVALID_PARAM, "non-finite %s" % k)
+        if check is not None and not check(v):    raise RpcError(E_INVALID_PARAM, "bad value %s" % k)
+    extra = set(p) - set(spec.params)
+    if extra: raise RpcError(E_INVALID_PARAM, "unknown params %s" % sorted(extra))
+    if spec.post_validate is not None: spec.post_validate(p)          # 跨字段条件校验
+```
+分派只有 `_REGISTRY.get(method)` 字典查找；**无 eval/exec/getattr(外部字符串)**（INV-9）。
+
+### 5.7 白名单方法契约
+
+公共参数 `P_ACC = {broker_account_id: str 必填, account_type: "STOCK"|"CREDIT" 必填}`（Agent 只认柜台原生账户，逻辑 `account_id` 由 Gateway 翻译）。所有返回值附 `aseq_at`（调用 **开始前** 的 `aseq_head`）。
+
+**`place_order`**（prio 1，journal_key=`broker_tag`）：
+
+| 参数 | 类型 | 规则 |
+|---|---|---|
+| P_ACC | | |
+| `op_type` | int | ∈ {23,24,27,28,29,30,31,32,33,34} |
+| `order_type` | int | ∈ {1101,1102} |
+| `symbol` | str | `op_type==32`：`^[0-9A-Za-z._]{0,16}$`（可为空串，或券商指定还款代码）；其他：`^\d{6}\.(SH\|SZ)$` |
+| `pr_type` | int | ∈ {5,11,42,43,44,45,46,47,48} |
+| `price` | int\|float | 有限且 ≥0；`pr_type==11 且 op_type ∉ {30,32}` 时必须 >0；`op_type ∈ {30,32}` 时必须为 0 |
+| `volume` | int\|float | `op_type==32`：有限正数（金额，元，按 `direct_repay_encoding` 可为带分的小数）；其他：int >0 |
+| `strategy_name` | str | ≤32 ASCII |
+| `broker_tag` | str | `^[0-9A-Z]{11}$` |
+| `quick_trade` | int | ==2 |
+| `ttl_ms` | int | ∈ [100, 60000] |
+
+QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type, price, volume, strategy_name, quick_trade, broker_tag, C)`；返回 `{dispatched: true, broker_tag, aseq_at}`。上述跨字段规则由 `post_validate` 实现。
+
+| 方法 | prio / affinity | 参数 | QMT 调用 | 返回 |
+|---|---|---|---|---|
+| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_order_id, broker_account_id, account_type, C)` | `{accepted: bool, aseq_at}` |
+| `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
+| `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
+| `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
+| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`【VERIFY-10】；负债：`get_unclosed_compacts(acc,"CREDIT")` 或 `get_debt_contract(acc)`【VERIFY-11】 | `{account: BrokerAccount, debts?:[BrokerDebt], aseq_at}` |
+| `subscribe_quote` | 3 / main | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | `C.subscribe_quote(code, period="tick", dividend_type="none", result_type="dict", callback=cb)`【VERIFY-13】 | `{subscribed:{code:sub_id}, already:[...]}` |
+| `unsubscribe_quote` | 3 / main | `symbols:[str]` | `C.unsubscribe_quote(sub_id)` | `{unsubscribed:[...]}` |
+| `subscribe_whole_quote` | 3 / main | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | `C.subscribe_whole_quote(codes, callback=whole_cb)` | `{sub_id}` |
+| `get_instrument_detail` | 3 / any | `symbol` | `C.get_instrumentdetail(symbol)`【VERIFY-14】 | `{detail: InstrumentDetail(raw 透传)}` |
+| `get_market_data` | 4 / any | `symbols:[str]≤50`、`period`、`start_time`、`end_time`、`count`、`fields`、`dividend_type`、`fill_data` | 优先 `C.get_market_data_ex(...)`，缺失回退 `C.get_market_data(...)` | `{data:{code:{columns, index, rows}}, aseq_at}`；单元格 > `max_cells` → `E_PAYLOAD_TOO_LARGE` |
+| `sys.ping` / `sys.info` / `sys.dispatch_status` | inline | — | — | §5.5 |
+
+DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()`、`obj.values.tolist()`（鸭子类型），日期类对象由 `_json_default` 处理（§5.9）。
+
+### 5.8 回调钩子与字段规范化（`normalize.py`）
+
+* 钩子：`on_order / on_deal / on_account / on_position / on_order_error / on_tick_main`；每个钩子 `_guard(fn, *args)` → 规范化 → `link.emit_reliable(...)`（委托/成交/废单）或 `link.emit_state(...)`（资金/持仓，LO）→ bridge 模式下 `_drain_bridge()`。
+* 读取方式：每类对象一张 `(std_key, (候选属性…))` 表，`getattr(obj, name, _MISSING)` 取第一个存在者（属性名为代码常量）。所有候选名须经 `tools/qmt_probe` 的 `dir()` 导出校准【VERIFY-9】。
+* **清洗规则**（Agent 与 Gateway 入口各执行一次，纵深防御）：
+
+| 规则 | 实现 |
+|---|---|
+| 合同编号占位值 | `s = (raw or "").strip()`；`s in ("", "0")`（及配置 `sysid_placeholders`）→ `None` |
+| 投资备注 | `remark.strip()`（Gateway 再 `.upper()` 后与 broker_tag 全等比较） |
+| 交易所 | `SH\|SSE → SH`；`SZ\|SZSE → SZ`；`symbol = instrument + "." + exchange` |
+| 账户类型 | 有 `m_nAccountType` 时按 `{2:"STOCK", 3:"CREDIT"}` 映射【VERIFY-23】；否则用 Agent 配置中该资金号的唯一类型；仍不能确定 → `null` |
+| 日期 | int/str `YYYYMMDD` → 8 位字符串；`0`、非法值 → `None` |
+| 浮点 | NaN/±Inf → `None` |
+| 方向 `side` | ① `op_type` 属性（候选 `m_nOpType`）：{23,33,27,29}→BUY，{24,34,28,31}→SELL，{30,32}→NONE；② `m_nDirection`：48→BUY，49→SELL【VERIFY-9】；③ `m_strOptName` 含"买"→BUY、含"卖"→SELL、含"还"→NONE；④ 否则 `null` |
+
+| BrokerOrder 键 | 候选属性 | BrokerTrade 键 | 候选属性 |
+|---|---|---|---|
+| broker_account_id / account_type | m_strAccountID / m_nAccountType | broker_account_id / account_type | m_strAccountID / m_nAccountType |
+| order_sys_id | m_strOrderSysID | trade_id | m_strTradeID |
+| exchange / instrument | m_strExchangeID / m_strInstrumentID | order_sys_id | m_strOrderSysID |
+| status | m_nOrderStatus | exchange / instrument | m_strExchangeID / m_strInstrumentID |
+| price | m_dLimitPrice | price | m_dPrice |
+| volume / traded_volume / left_volume | m_nVolumeTotalOriginal / m_nVolumeTraded / m_nVolumeTotal | volume | m_nVolume |
+| traded_price / traded_amount | m_dTradedPrice / m_dTradeAmount | amount | m_dTradeAmount |
+| op_type / op_name / side | m_nOpType / m_strOptName / 派生 | op_type / op_name / side | m_nOpType / m_strOptName / 派生 |
+| remark / cancel_info | m_strRemark / m_strCancelInfo | remark / commission | m_strRemark / m_dComssion, m_dCommission |
+| insert_date / insert_time | m_strInsertDate / m_strInsertTime | trade_date / trade_time | m_strTradeDate / m_strTradeTime |
+
+资金、信用资金、持仓、负债的候选表见 §12.5（与 DTO 字段表合并）。`order_error`：`remark←(remark, userOrderId, m_strRemark, strRemark)`、`broker_account_id←(accountID, accountId, m_strAccountID)`、`symbol←(orderCode, stockCode, m_strInstrumentID)`、`op_type←(opType, m_nOpType)`、`volume`、`price`、`err_msg=errMsg`，**始终附 raw**【VERIFY-15】。
+
+### 5.9 Agent 发送路径：锁序、编码职责与 JSON 回退
+
+**锁序（固定，禁止反向）**：`emit_lock` → `conn.sched.cv`。`journal.lock` 与上述两把锁不嵌套。
+
+```python
+def emit_reliable(self, etype, obj):                  # M 线程（委托/成交/废单）
+    overflow_conn = None
+    with self.emit_lock:
+        self.aseq += 1
+        if len(self.retx) == self.retx.maxlen and self.retx[0][0] > self.acked_aseq:
+            self.retx_overflow = True                 # 将挤出未确认事件
+        self.retx.append((self.aseq, etype, obj))
+        conn = self.current
+        if conn is not None and conn.live:
+            if not conn.sched.push_hi_obj((self.aseq, etype, obj), est_bytes=1024):
+                overflow_conn = conn                  # 只记录，不在锁内断开
+    if overflow_conn is not None:
+        self.request_disconnect(overflow_conn, "hi_overflow")   # 仅 transport.close()，不取任何 Agent 锁
+```
+* 断线清理（`qgw-link` 的 `finally`）才获取 `emit_lock`，而 `request_disconnect` 从不获取它，因此不存在 v1 中"持锁触发断线再重入取锁"的自死锁。
+* **编码职责**：
+  * `rpc_resp`：由 `qgw-dispatch` 编码为 `bytes`（bridge 模式下 M 线程只执行 API 与对象规范化，把纯 dict 结果交回 `qgw-dispatch` 编码），**当场** 检查 `len(frame) > max_frame_bytes` → 替换为 `E_PAYLOAD_TOO_LARGE` 错误帧；HI 字节计数使用真实 `len(frame)`。
+  * 可靠事件：小型定形 dict，由 writer 编码；HI 计数按 1 KiB 估算（数量受 RetxBuffer 4096 约束）。
+  * 行情：单标的回调规范化为 §12.6 定义的行 → `push_lo(symbol, row)`；全推回调 M 线程只做 `with inbox_lock: whole_inbox.update(data)`，由 writer 交换 inbox 后逐码规范化与过滤；writer 在 HI 为空时最多取 64 行组成一帧 `quote`。
+  * 资金/持仓：`push_lo("acct:...", dict)` / `push_lo("pos:...", dict)`，断线即丢弃。
+* `hi_max_bytes` 默认 32 MiB；超限 → 主动断开重连（与 Gateway 侧 INV-5 对称）。
+* **`_json_default`**（不 import pandas/numpy，鸭子类型）：
+
+```python
+def _json_default(o):
+    iso = getattr(o, "isoformat", None)                 # datetime / date / pandas.Timestamp
+    if iso is not None:
+        s = iso()
+        return None if s == "NaT" else s
+    item = getattr(o, "item", None)                     # numpy 标量 / numpy.datetime64
+    if item is not None:
+        v = item()
+        if v is None or isinstance(v, (bool, int, float, str)):
+            return None if isinstance(v, float) and (v != v or v in (_INF, -_INF)) else v
+        iso2 = getattr(v, "isoformat", None)
+        return iso2() if iso2 is not None else str(v)
+    if isinstance(o, (bytes, bytearray)):
+        try: return bytes(o).decode("gbk")
+        except UnicodeDecodeError: return bytes(o).decode("latin-1")
+    if type(o).__name__ == "datetime64": return str(o)
+    raise TypeError("not JSON serializable: %s" % type(o).__name__)
+```
+
+### 5.10 入口模板、启动与进程注册表
+
+```python
+# -*- coding: utf-8 -*-
+# qgw_agent_strategy.py —— 大 QMT「策略编辑器」新建 Python 策略并粘贴；以"实盘"运行
+import sys
+QGW_HOME = r"C:\qgw\agent"
+if QGW_HOME not in sys.path:
+    sys.path.insert(0, QGW_HOME)
+import qmt_agent
+
+CONFIG_PATH = r"C:\qgw\agent\agent.json"
+API_NAMES = ("passorder", "cancel", "get_trade_detail_data", "get_unclosed_compacts", "get_debt_contract")
+
+def init(ContextInfo):
+    qmt_agent.boot(ContextInfo, CONFIG_PATH, qmt_agent.collect_api(globals(), API_NAMES))
+def handlebar(ContextInfo):                         qmt_agent.on_tick_main(ContextInfo)
+def account_callback(ContextInfo, accountInfo):     qmt_agent.on_account(ContextInfo, accountInfo)
+def order_callback(ContextInfo, orderInfo):         qmt_agent.on_order(ContextInfo, orderInfo)
+def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInfo, dealInfo)
+def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo)
+def orderError_callback(ContextInfo, orderArgs, errMsg):
+    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg)
+def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_tick_main(ContextInfo)
+def stop(ContextInfo):                              qmt_agent.shutdown_all("qmt_stop")
+```
+
+`boot(C, path, api)`（M 线程，**必须 <5ms 返回**）：
+1. 读取配置，得到 `agent_id`；`reg = getattr(sys, "_qgw_agents", None)`，不存在则 `sys._qgw_agents = reg = {}`。
+2. `old = reg.get(agent_id)`：存在则 `old.begin_shutdown("reboot")` —— 只置停止标志、`shutdown+close` 其 transport、唤醒所有 Condition（全部非阻塞），随后启动 `qgw-reaper` 线程在后台 join 旧线程（≤5s，超时仅记录）。**不同 `agent_id` 的运行时互不影响**（同一 QMT 进程可并存多个 Agent 策略）。
+3. 生成 `instance_id = uuid.uuid4().hex`；`sys.setswitchinterval(...)`；逐账户 `C.set_account(broker_account_id)`；保存 `C`。
+4. 按 §5.3 规则注册 `run_time("qgw_bridge_tick", ...)`。
+5. 启动 `qgw-log/qgw-dispatch/qgw-hb/qgw-link`；`reg[agent_id] = runtime`。
+
+`collect_api(g, names)`：`g.get(n)`，缺失再查 `builtins`；缺失函数记入 `missing_api`，对应方法返回 `E_QMT_API_UNAVAILABLE`。`shutdown_all(reason)`：对 `reg` 中属于本策略模块的运行时执行 `begin_shutdown`（非阻塞）。
+
+### 5.11 `QmtBackend` 抽象与 `MockQmtBackend`
+
+```python
+class QmtBackend(object):                          # qmt_agent/backend.py
+    def set_account(self, broker_account_id): raise NotImplementedError
+    def passorder(self, op_type, order_type, broker_account_id, symbol, pr_type, price, volume,
+                  strategy_name, quick_trade, user_order_id): raise NotImplementedError
+    def cancel(self, order_sys_id, broker_account_id, account_type): raise NotImplementedError        # -> bool
+    def get_trade_detail_data(self, broker_account_id, account_type, data_type): raise NotImplementedError  # -> list
+    def get_credit_debts(self, broker_account_id): raise NotImplementedError
+    def subscribe_quote(self, symbol, period, callback): raise NotImplementedError                     # -> int
+    def unsubscribe_quote(self, sub_id): raise NotImplementedError
+    def subscribe_whole_quote(self, codes, callback): raise NotImplementedError                        # -> int
+    def get_instrument_detail(self, symbol): raise NotImplementedError                                  # -> dict
+    def get_market_data(self, fields, symbols, period, start_time, end_time, count,
+                        dividend_type, fill_data): raise NotImplementedError
+    def register_timer(self, func_name, period): raise NotImplementedError
+    def capabilities(self): raise NotImplementedError
+```
+`RealQmtBackend` 持有 `C` 与 `collect_api` 得到的函数表，纯转发。
+
+`MockQmtBackend`（Linux 端到端测试核心）：
+* **M 线程仿真**：`mock-main` 单线程串行投递全部回调（复刻 F3），按节拍调用 `qgw_bridge_tick`。
+* **撮合**：每标的 `mock_px`；限价买 `price ≥ ask` 成交、卖 `price ≤ bid` 成交；`fill_slices` 分笔；对象字段名与 §5.8 首选候选一致（另有"候选名变体"模式验证容错）。
+* **生命周期**：`passorder` → `order(48/49, m_strOrderSysID="0")` → `order(50, 真实合同号)` → `deal` + `order(55/56)`；`cancel` → `51/52` → `54/53`；已全成再撤 → `56`。
+* **两融**：27/28 生成负债；29/30/31/32 归还；`DIRECT_REPAY` 按配置的金额编码解析 `volume`；信用资产字段按公式计算。
+* **故障注入 API**（线程安全）：`drop_next(kind,n)`、`delay(kind,ms)`、`duplicate(kind,p)`、`reorder_deal_before_order()`、`passorder_raises(exc)`、`passorder_hang(s)`、`order_error_next(msg)`、`junk_next()`、`set_remark_max_len(n)`、`hide_from_query(tag,s)`、`lose_after_passorder(tag)`、`cancel_returns(False)`、`cancel_rejected_by_exchange()`（51 后回 50）、`trade_amount_zero()`（`m_dTradeAmount=0`）、`same_sysid_cross_exchange()`、`disconnect_link()`、`half_open_link()`（对端停止读取）、`crash_agent()`、`timestamp_index_market_data()`。
+* 可进程内运行或经 `tools/run_mock_agent.py` 独立进程运行（kill -9、重复 `agent_id` 双实例测试）。
+
+### 5.12 Agent 配置（`agent.json`，标准库 json 解析）
+
+```json
+{
+  "agent_id": "htsc-01",
+  "provider": "htsc",
+  "gateway_url": "tcp://192.168.1.10:7101",
+  "auth_token": "<≥32 chars>",
+  "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"},
+               {"broker_account_id": "8880002", "account_type": "CREDIT"}],
+  "codecs": ["json", "msgpack"],
+  "dispatch_mode": "bridge",
+  "subscribe_thread": "main",
+  "gil_switch_interval_s": 0.0005,
+  "bridge_timer_period": "1nSecond",
+  "bridge_drain_budget_ms": 20,
+  "bridge_pump_symbols": [],
+  "dispatch_slow_ms": 500,
+  "dispatch_hang_ms": 10000,
+  "journal_capacity": 65536,
+  "hi_max_bytes": 33554432,
+  "max_frame_bytes": 33554432,
+  "max_cells": 2000000,
+  "io_timeout_s": 5.0,
+  "sysid_placeholders": ["", "0"],
+  "normalize_include_raw": false,
+  "debug_tracebacks": false,
+  "reconnect": {"base_s": 0.2, "cap_s": 5.0, "stable_reset_s": 10.0},
+  "keepalive": {"idle_ms": 10000, "interval_ms": 3000},
+  "log_dir": "C:\\qgw\\agent\\logs",
+  "log_level": "INFO"
+}
+```
+`RetxBuffer` 容量固定 4096（常量，不可配置）。`gateway_url` 为 `zmq+tcp://` 而 pyzmq 不可用时启动失败并给出明确错误（不静默改用 TCP）。同一资金号在一个 Agent 内只能配置一种类型，除非探针确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
+
+---
+
+## 6. 领域模型：普通证券（STOCK）+ 两融信用（CREDIT）
+
+### 6.1 枚举（全部以大写字符串上线，语言中立）
+
+```python
+class AccountType(StrEnum): STOCK = "STOCK"; CREDIT = "CREDIT"
+class Side(StrEnum): BUY = "BUY"; SELL = "SELL"; NONE = "NONE"
+class OrderBiz(StrEnum):
+    BUY = "BUY"; SELL = "SELL"
+    COLLATERAL_BUY = "COLLATERAL_BUY"; COLLATERAL_SELL = "COLLATERAL_SELL"
+    MARGIN_BUY = "MARGIN_BUY"; SHORT_SELL = "SHORT_SELL"
+    SELL_TO_REPAY = "SELL_TO_REPAY"; BUY_TO_RETURN = "BUY_TO_RETURN"
+    RETURN_STOCK = "RETURN_STOCK"; DIRECT_REPAY = "DIRECT_REPAY"
+class RiskClass(StrEnum):
+    OPEN_LONG = "OPEN_LONG"     # BUY, COLLATERAL_BUY, MARGIN_BUY
+    OPEN_SHORT = "OPEN_SHORT"   # SHORT_SELL
+    REDUCE = "REDUCE"           # SELL, COLLATERAL_SELL, SELL_TO_REPAY, BUY_TO_RETURN
+    NON_TRADE = "NON_TRADE"     # RETURN_STOCK, DIRECT_REPAY
+class PriceType(StrEnum):
+    LIMIT = "LIMIT"; LATEST = "LATEST"
+    SH_BEST5_IOC = "SH_BEST5_IOC"; SH_BEST5_TO_LIMIT = "SH_BEST5_TO_LIMIT"
+    COUNTER_BEST = "COUNTER_BEST"; OWN_BEST = "OWN_BEST"
+    SZ_IOC = "SZ_IOC"; SZ_BEST5_IOC = "SZ_BEST5_IOC"; SZ_FOK = "SZ_FOK"
+class InstrumentClass(StrEnum):
+    MAIN = "MAIN"; STAR = "STAR"; GEM = "GEM"; ETF = "ETF"; CB = "CB"
+class OrderState(StrEnum):
+    SUBMITTING = "SUBMITTING"; SUBMITTED = "SUBMITTED"; ACCEPTED = "ACCEPTED"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"; CANCEL_PENDING = "CANCEL_PENDING"
+    UNKNOWN = "UNKNOWN"                                          # 非终态，受控人工核查
+    FILLED = "FILLED"; CANCELLED = "CANCELLED"; REJECTED = "REJECTED"; EXPIRED = "EXPIRED"   # 终态
+class StateSource(StrEnum): GATEWAY = "GATEWAY"; BROKER = "BROKER"
+class CancelState(StrEnum):
+    NONE = "NONE"; DEFERRED = "DEFERRED"; SENT = "SENT"; ACCEPTED = "ACCEPTED"; FAILED = "FAILED"; DONE = "DONE"
+class QuoteLevel(StrEnum): LEVEL_1 = "LEVEL_1"; LEVEL_2 = "LEVEL_2"   # LEVEL_2 仅预留
+```
+不存在 `PENDING_SUBMIT`：委托落库初始态唯一为 `SUBMITTING`（满足 RB §2.2 "先落库再发往 Agent"），账户不可用时直接失败、不囤单。
+
+### 6.2 int64 定点金额（`_e4`）
+
+| 规则 | 定义 |
+|---|---|
+| 单位 | `1 元 = 10_000`（`E4`）；字段后缀 `_e4`；int64 可表达 ±9.22×10¹⁴ 元 |
+| 覆盖范围 | 价格、保护价、金额、名义金额、成交额、手续费、资产负债字段、风控累加器、SQLite 对应列（`INTEGER`） |
+| Python 服务入口 | 命令对象直接携带 `price_e4 / protect_price_e4 / amount_e4`；辅助函数 `to_e4("10.23")` 只接受十进制字符串或 `Decimal`，小数位 >4 → `E_INVALID_PARAM` |
+| Agent 观测入口（float → e4） | `e4 = round_half_up(Decimal(shortest_repr(x)) × 10⁴)`；`shortest_repr` 为 float64 的最短可往返十进制表示（Python `repr`，Rust `ryu`），两种语言逐位一致；NaN/Inf/None → `None` |
+| Agent 出口（e4 → float） | 仅 `place_order.price/volume`：`v_e4 / 10000`（float64 除法），JSON 编码输出最短表示 |
+| tick 校验 | 精确整数：`price_e4 % tick_e4 == 0`（股票 `tick_e4=100`，ETF/可转债 `10`，以合约详情 `PriceTick` 覆盖） |
+| 名义金额 | `notional_e4 = price_e4 × qty`（价格 ≤10⁶ 元、数量 ≤10⁷ 时 <10¹⁷，不溢出） |
+| 均价 | `avg_price_e4 = (2·amount_e4 + qty) // (2·qty)`（qty>0，正数四舍五入） |
+| 成交额回退 | 柜台观测 `traded_amount` 缺失或为 0 而 `traded_price>0 且 traded_volume>0` → `traded_amount_e4 = traded_price_e4 × traded_volume`（N-M7） |
+
+### 6.3 账户四元组模型
+
+```python
+@dataclass(frozen=True, slots=True)
+class AccountRef:
+    account_id: str             # 逻辑 ID，^[a-z0-9_]{1,32}$，Gateway 全域唯一主键
+    provider: str               # 券商/柜台提供方标识，^[a-z0-9_]{1,16}$（如 htsc、gjzq、htsc_sim）
+    agent_id: str               # 承载该账户的大 QMT 终端 Agent
+    broker_account_id: str      # 柜台物理资金号，只在 Agent 边界出现
+    account_type: AccountType
+```
+* **翻译边界**：Gateway 全域（OMS、SQLite、EventBus、RiskEngine、服务接口、〔P2+〕策略协议）一律使用逻辑 `account_id`；Agent 侧（`agent.json`、`register`、RPC 参数、回调、`passorder`）一律使用 `{broker_account_id, account_type}`。`AgentManager` 维护三张 O(1) 映射：`by_logical[account_id]`、`by_physical[(agent_id, broker_account_id, account_type)]`、`by_agent_number[(agent_id, broker_account_id)]`（仅当该 Agent 内资金号唯一时存在）。
+* **入站路由**：Agent 事件带 `account_type` → `by_physical`；缺失 → `by_agent_number`；仍无法解析 → `alert ROUTING_UNRESOLVED`（配置校验保证正常情况下不可能发生）。
+* **唯一性**：`UNIQUE(provider, broker_account_id, account_type)`——不同券商允许相同资金号（`htsc/8880001` 与 `gjzq/8880001` 共存），同一券商同一物理账户不得映射到两个逻辑账户（防止风控双计）。Agent 的 `provider` 来自配置，其名下全部账户继承该 provider。
+* **启动同步**：配置 → `accounts` 表 UPSERT；配置中已删除的账户标 `enabled=0`（历史外键保留，不删除）；既有 `account_id` 的四元组若与配置不同 → **拒绝启动**，除非显式 `--allow-account-remap`（写审计日志）。
+
+### 6.4 `passorder` 精确映射
+
+#### 6.4.1 业务类型 → opType
+
+| OrderBiz | 中文 | STOCK | CREDIT | opType | Side | RiskClass |
+|---|---|:-:|:-:|:-:|:-:|---|
+| BUY | 普通买入 | ✔ 23 | 别名 → COLLATERAL_BUY | 23 / 33 | BUY | OPEN_LONG |
+| SELL | 普通卖出 | ✔ 24 | 别名 → COLLATERAL_SELL | 24 / 34 | SELL | REDUCE |
+| COLLATERAL_BUY | 担保品买入 | ✘ | ✔ | 33 | BUY | OPEN_LONG |
+| COLLATERAL_SELL | 担保品卖出 | ✘ | ✔ | 34 | SELL | REDUCE |
+| MARGIN_BUY | 融资买入 | ✘ | ✔ | 27 | BUY | OPEN_LONG |
+| SHORT_SELL | 融券卖出 | ✘ | ✔ | 28 | SELL | OPEN_SHORT |
+| BUY_TO_RETURN | 买券还券 | ✘ | ✔ | 29 | BUY | **REDUCE**（平空） |
+| RETURN_STOCK | 现券还券（直接还券） | ✘ | ✔ | 30 | NONE | NON_TRADE |
+| SELL_TO_REPAY | 卖券还款 | ✘ | ✔ | 31 | SELL | REDUCE |
+| DIRECT_REPAY | 直接还款 | ✘ | ✔ | 32 | NONE | NON_TRADE |
+
+STOCK 账户请求两融业务 → `E_INVALID_PARAM`（不落库）；CREDIT 账户 `BUY/SELL` 按 `credit_alias_plain_buy_sell: true`（默认）归一后再计算指纹与落库。
+
+#### 6.4.2 passorder 参数来源
+
+| 参数 | 交易类 | RETURN_STOCK | DIRECT_REPAY |
+|---|---|---|---|
+| opType | 上表 | 30 | 32 |
+| orderType | 1101 | 1101 | 按 `direct_repay_encoding`：`amount_float_1102`（默认）→1102；`amount_float_1101`/`amount_int_1101` →1101【VERIFY-18】 |
+| accountid | `broker_account_id` | 同 | 同 |
+| orderCode | `symbol` | `symbol`（必填） | 命令中的 `symbol`，缺省取账户配置 `direct_repay_symbol`（可为空串） |
+| prType | §6.4.3 | 11 | 11 |
+| price | `price_e4/1e4`（市价类为保护价或 0） | **0.0（豁免 >0 与 tick 校验）** | **0.0（同上豁免）** |
+| volume | `qty`（int） | `qty`（int） | `amount_e4/1e4`（float，分精度）；`amount_int_1101` 时要求 `amount_e4 % 10000 == 0` 否则 `E_INVALID_PARAM`，**绝不静默取整** |
+| strategyName / quickTrade / userOrderId | `qmt_strategy_name` / 2 / `broker_tag` | 同 | 同 |
+
+DIRECT_REPAY 命令约束：`amount_e4 > 0` 且 `amount_e4 % 100 == 0`（精确到分）；`qty` 必须为空；`price_type` 固定 `LIMIT`。
+
+#### 6.4.3 报价类型 × 品种 × 交易所合法性
+
+| PriceType | prType | SH 主板/ETF | SH 科创板 | SZ 主板/创业板/ETF | 可转债（沪深） | `price_e4` 语义 |
+|---|:-:|:-:|:-:|:-:|:-:|---|
+| LIMIT | 11 | ✔ | ✔ | ✔ | ✔ | 限价（>0、tick 对齐） |
+| LATEST | 5 | ✔* | ✔* | ✔* | ✘ | *需 `allow_latest_price: true` |
+| SH_BEST5_IOC | 42 | ✔ | ✔（保护价必填） | ✘ | ✘ | 保护价或 0 |
+| SH_BEST5_TO_LIMIT | 43 | ✔ | ✔（保护价必填） | ✘ | ✘ | 同上 |
+| COUNTER_BEST | 44 | 配置† | 配置† | ✔ | ✘ | 同上 |
+| OWN_BEST | 45 | 配置† | 配置† | ✔ | ✘ | 同上 |
+| SZ_IOC | 46 | ✘ | ✘ | ✔ | ✘ | 0 |
+| SZ_BEST5_IOC | 47 | ✘ | ✘ | ✔ | ✘ | 0 |
+| SZ_FOK | 48 | ✘ | ✘ | ✔ | ✘ | 0 |
+
+† `price_types.sh_best_enabled`（默认 false）。保护价传递方式【VERIFY-19】，`market_requires_protect_price: [STAR]` 可配。**可转债只允许 LIMIT**（N-N3）。非法组合 → `E_INVALID_PARAM`（不落库）。
+
+### 6.5 代码、品种、申报单位与价格合理性
+
+* 规范代码 `^\d{6}\.(SH|SZ)$`；`.BJ` 首期拒绝。品种识别（前缀，可配置覆盖）：SH 主板 `600/601/603/605`；科创板 `688/689`；SH ETF `51x/56x/58x`；SH 可转债 `110/111/113/118`；SZ 主板 `000/001/002/003`；创业板 `300/301`；SZ ETF `159`；SZ 可转债 `123/127/128`。
+* 买入数量：主板/创业板/ETF 100 整数倍；科创板 ≥200 且步长 1；可转债 10 整数倍；卖出只要求 `qty>0`；单笔上限 `max_order_qty`。
+* **涨跌停价合理性**（N-N3）：合约详情的 `up_limit/down_limit` 只有满足 `0 < down_limit_e4 < up_limit_e4 < 10⁶ 元×E4` 才视为有效；否则（新股无涨跌幅限制期常见 0 或极大占位值）视为"无价格笼子"：跳过价格带校验，市价参考价回退到 LVC 对手一档（§8.2）。
+
+### 6.6 broker_tag（投资备注）紧凑唯一映射
+
+`userOrderId → m_strRemark` 在多数柜台有字节上限（常见 24~32 ASCII），外部 `client_order_id` 任意长度（≤128B UTF-8）。Gateway 为每笔委托分配与 cid 无关的短标签，并在同一事务中持久化映射链：
+
+```
+(strategy_id, client_order_id) ──UNIQUE──▶ order_uid ──UNIQUE──▶ broker_tag ──柜台回显 m_strRemark──▶ broker_order_id
+```
+
+| 段 | 长度 | 内容 |
+|---|:-:|---|
+| prefix | 1 | `broker_tag.prefix`（默认 `Q`） |
+| node | 1 | `node_id`（`[0-9A-Z]`，部署内唯一） |
+| day | 3 | `base36((trading_day − 2020‑01‑01).days)`，有效至 2147‑09‑27 |
+| counter | 5 | `base36(n)`，每 `(node, trading_day)` 自 1 递增，日容量 60,466,175 |
+| check | 1 | ISO 7064 MOD 37,36 校验字符（检出全部单字符替换与相邻换位） |
+
+示例：`node=1`、`trading_day=2026‑12‑02`（day=2527→`1Y7`）、counter=1 → **`Q11Y700001G`**。
+
+```python
+B36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; EPOCH = date(2020, 1, 1); TAG_LEN = 11
+def check_char(body: str) -> str:                      # ISO 7064 MOD 37,36（hybrid，M=36）
+    p = 36
+    for ch in body:
+        s = (p + B36.index(ch)) % 36 or 36
+        p = (s * 2) % 37
+    return B36[(37 - p) % 36]
+def make_tag(prefix: str, node: str, day: date, counter: int) -> str:
+    body = prefix + node + _b36((day - EPOCH).days, 3) + _b36(counter, 5)
+    return body + check_char(body)
+def parse_tag(remark: str | None, prefix: str) -> ParsedTag | None:
+    """remark.strip().upper()；长度 11、字母表、前缀、校验位全部通过才返回"""
+```
+* **分配**：在下单 UoW 内从 `tag_alloc(node_id, trading_day)` 取号并 +1（与订单插入同事务）。
+* **唯一性**：同节点同日由持久化计数器保证；跨日由 day 段、跨节点由 node 段保证；**数据库丢失后的同日防碰撞**：账户进入 READY 前必须完成对账，对账时解析柜台当日全部本节点标签并 `next_counter = max(next_counter, max_seen + 1)`（§7.9.3）。
+* **截断检测**：启动校验 `remark_max_len ≥ 11`；运行中观测到 remark 是本地某标签的真前缀 → `alert REMARK_TRUNCATED` 并将账户置 `DEGRADED`。
+* **匹配**：`remark.strip().upper()` 与 `broker_tag` 全等；不做模糊认领（INV-7）。
+
+### 6.7 认领一致性规则（按业务类别）
+
+| 类别 | 业务 | 认领条件（在 tag 或合同编号命中之后） |
+|---|---|---|
+| 交易类 | opType ∉ {30, 32} | `symbol` 相等；柜台 `side` 已知时须相等；`volume == qty` |
+| 现券还券 | 30 | `symbol` 相等；`volume == qty` |
+| 直接还款 | 32 | **只** 以 `broker_tag` 全等认领；柜台 `side ∈ {NONE, null}`；不比较 symbol/qty/side |
+
+任一条件不满足或同一订单出现不同合同编号 → 抛 `TagConflict`，由摄取层捕获：柜台记录转存 `broker_orders_external(conflict=1)`、`alert TAG_CONFLICT`，**不回滚** 本次 UoW（`agent_ingest` 照常前进，§7.8）。
+
+### 6.8 资金、负债、持仓标准结构（全部定点 / 显式时间后缀）
+
+```python
+class Position(msgspec.Struct, kw_only=True):
+    account_id: str; symbol: str
+    total_qty: int; available_qty: int
+    frozen_qty: int | None; yesterday_qty: int | None
+    today_qty: int | None                    # max(0, total - yesterday)；yesterday 未知则 None
+    on_road_qty: int | None
+    cost_price_e4: int | None; last_price_e4: int | None
+    market_value_e4: int | None; unrealized_pnl_e4: int | None
+    obs_us: int
+
+class StockAsset(msgspec.Struct, kw_only=True):
+    account_id: str; account_type: str = "STOCK"
+    total_asset_e4: int | None; available_cash_e4: int | None; frozen_cash_e4: int | None
+    market_value_e4: int | None; withdrawable_e4: int | None; position_pnl_e4: int | None
+    obs_us: int
+
+class CreditAsset(msgspec.Struct, kw_only=True):
+    account_id: str; account_type: str = "CREDIT"
+    total_asset_e4: int | None; available_cash_e4: int | None; market_value_e4: int | None
+    net_asset_e4: int | None; total_debt_e4: int | None
+    fin_debt_e4: int | None; slo_debt_e4: int | None; slo_market_value_e4: int | None
+    maintenance_ratio_bp: int | None         # 维持担保比例，万分比整数（2.35 → 23500；源值 scale 可配【VERIFY-10】）
+    available_margin_e4: int | None
+    fin_quota_max_e4: int | None; fin_quota_available_e4: int | None; fin_quota_used_e4: int | None
+    slo_quota_max_e4: int | None; slo_quota_available_e4: int | None; slo_quota_used_e4: int | None
+    slo_sell_balance_e4: int | None; used_slo_sell_balance_e4: int | None; surplus_slo_sell_balance_e4: int | None
+    collateral_buy_available_e4: int | None
+    fin_fee_e4: int | None; slo_fee_e4: int | None; withdrawable_e4: int | None
+    obs_us: int
+
+class CreditDebt(msgspec.Struct, kw_only=True):
+    compact_id: str | None; kind: str                  # "FIN" | "SLO"
+    symbol: str | None
+    open_date: str | None; due_date: str | None        # 8 位 "YYYYMMDD"（Agent 已把 int 日期规范化）
+    orig_qty: int | None; remaining_qty: int | None
+    orig_amount_e4: int | None; remaining_amount_e4: int | None; interest_e4: int | None
+```
+缺失字段为 `None`，不臆造；两融净持仓 = 担保品多头持仓 − `CreditDebt(kind=SLO).remaining_qty`。`AccountCache` 由状态型通知与查询刷新，`max_age_ms` 控制是否穿透到 Agent。
+
+---
+
+## 7. 订单状态机、SQLite WAL 持久化、seq 事件与重连对账闭环
+
+### 7.1 SQLite 与工作单元
+
+写连接（loop 线程独占，`isolation_level=None` 显式事务）：
+```sql
+PRAGMA journal_mode = WAL;          -- 启动断言返回 'wal'，否则拒绝启动
+PRAGMA synchronous = NORMAL;        -- 进程崩溃不丢已提交事务；掉电可能丢最近少量事务（RB 接受）
+PRAGMA busy_timeout = 5000;
+PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -65536;
+PRAGMA mmap_size = 268435456;
+PRAGMA wal_autocheckpoint = 1000;
+PRAGMA journal_size_limit = 67108864;
+```
+只读连接（`file:<path>?mode=ro` + `PRAGMA query_only=ON`）供大查询在线程池中使用。
+
+```python
+class UnitOfWork:                         # 同步上下文管理器（INV-2）
+    def __enter__(self):
+        assert not self.db.in_tx; self.db.in_tx = True
+        self.db.conn.execute("BEGIN IMMEDIATE"); self._state, self._io, self._undo = [], [], []
+        return self
+    def after_commit_state(self, fn): self._state.append(fn)   # 纯内存：索引、订单对象替换、风控差值、事件环
+    def after_commit_io(self, fn): self._io.append(fn)         # 副作用：事件投递、发往 Agent、告警
+    def on_rollback(self, fn): self._undo.append(fn)
+    def __exit__(self, et, ev, tb):
+        self.db.in_tx = False
+        if et is not None: self._rollback(); return False
+        try: self.db.conn.execute("COMMIT")
+        except sqlite3.Error: self._rollback(); self.db.enter_safe_mode(); raise
+        for fn in self._state:                                  # 必须不抛；若抛 → 内存与库不一致
+            try: fn()
+            except Exception:
+                self.db.log.critical("after_commit_state failed"); self.db.enter_safe_mode()
+                self.db.schedule_index_rebuild(); break
+        for fn in self._io:                                     # 逐条隔离：一条失败不影响其余
+            try: fn()
+            except Exception: self.db.log.exception("after_commit_io failed")
+        return False
+```
+* 顺序保证：内存索引（`by_tag`、`cid_index`、`by_broker`）先于网络发送与事件投递更新 —— 即使发送抛异常，紧随而来的柜台回报也能命中索引（N-B5）。
+* `COMMIT` 失败 → **SAFE_MODE**：拒绝新单（`E_SAFE_MODE`），撤单与查询照常，CRITICAL 告警，不自动退出。
+* 检查点：空闲每 60s `wal_checkpoint(PASSIVE)`；日切后 `wal_checkpoint(TRUNCATE)` + `PRAGMA optimize`。
+
+### 7.2 存储模型（图 6）与 DDL
+
+```mermaid
+erDiagram
+  AGENTS ||--o{ ACCOUNTS : "承载"
+  AGENTS ||--o{ AGENT_INGEST : "实例摄取位点"
+  ACCOUNTS ||--o{ ORDERS : "account_id"
+  ACCOUNTS ||--o{ ACCOUNT_EVENTS : "account_id"
+  ACCOUNTS ||--o{ BROKER_ORDERS_EXTERNAL : "account_id"
+  ORDERS ||--o{ TRADES : "order_uid"
+  ORDERS ||--o{ CANCEL_REQUESTS : "order_uid"
+  ORDERS ||--o{ ACCOUNT_EVENTS : "order_uid"
+  AGENTS {
+    TEXT agent_id PK
+    TEXT provider
+    INTEGER link_epoch "每次 register 加 1"
+    INTEGER instance_gen "新 instance_id 加 1"
+    TEXT last_instance_id
+  }
+  ACCOUNTS {
+    TEXT account_id PK "逻辑账户"
+    TEXT provider UK "UNIQUE 三元组之一"
+    TEXT broker_account_id UK "柜台资金号"
+    TEXT account_type UK "STOCK 或 CREDIT"
+    TEXT agent_id FK
+    INTEGER enabled
+  }
+  AGENT_INGEST {
+    TEXT agent_id PK
+    TEXT instance_id PK
+    INTEGER last_aseq
+  }
+  ORDERS {
+    INTEGER order_uid PK
+    TEXT strategy_id UK "幂等键之一"
+    TEXT client_order_id UK "幂等键之一"
+    TEXT account_id FK
+    TEXT trading_day
+    TEXT exchange "SH SZ NA"
+    TEXT broker_tag UK
+    TEXT broker_order_id "UNIQUE 含 exchange"
+    TEXT state
+    TEXT state_source "GATEWAY 或 BROKER"
+    INTEGER price_e4
+    INTEGER qty
+    INTEGER amount_e4
+    INTEGER filled_qty
+    INTEGER filled_amount_e4
+    INTEGER last_obs_gen
+    INTEGER last_obs_aseq
+    INTEGER last_obs_qseq
+    INTEGER grace_enter_gen
+    INTEGER grace_enter_aseq
+  }
+  TRADES {
+    INTEGER trade_uid PK
+    TEXT account_id
+    TEXT trading_day
+    TEXT exchange
+    TEXT broker_trade_id
+    TEXT broker_order_id
+    INTEGER order_uid FK
+    INTEGER price_e4
+    INTEGER qty
+    INTEGER amount_e4
+  }
+  ACCOUNT_EVENTS {
+    TEXT account_id PK
+    INTEGER seq PK
+    TEXT owner_strategy_id
+    INTEGER owner_prev_seq
+    TEXT type "ack order_update trade"
+    INTEGER order_uid FK
+    TEXT payload_json "UTF-8 JSON 文本"
+  }
+  CANCEL_REQUESTS {
+    INTEGER cancel_uid PK
+    INTEGER order_uid FK
+    TEXT source
+    TEXT state
+  }
+  BROKER_ORDERS_EXTERNAL {
+    TEXT account_id PK
+    TEXT trading_day PK
+    TEXT exchange PK
+    TEXT broker_order_id PK
+    INTEGER conflict
+  }
+  TAG_ALLOC {
+    TEXT node_id PK
+    TEXT trading_day PK
+    INTEGER next_counter
+  }
+  RISK_SWITCHES {
+    TEXT scope PK
+    TEXT scope_id PK
+    INTEGER paused
+  }
+```
+
+```sql
+-- storage/schema.sql   PRAGMA user_version = 1
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;   -- schema_version, db_uuid(seq_epoch), node_id
+
+CREATE TABLE agents (
+  agent_id TEXT PRIMARY KEY, provider TEXT NOT NULL,
+  link_epoch INTEGER NOT NULL DEFAULT 0, instance_gen INTEGER NOT NULL DEFAULT 0,
+  last_instance_id TEXT, last_register_us INTEGER, host TEXT, agent_version TEXT, py_version TEXT, dispatch_mode TEXT
+) WITHOUT ROWID;
+
+CREATE TABLE accounts (
+  account_id        TEXT PRIMARY KEY,
+  provider          TEXT NOT NULL,
+  agent_id          TEXT NOT NULL REFERENCES agents(agent_id),
+  broker_account_id TEXT NOT NULL,
+  account_type      TEXT NOT NULL CHECK (account_type IN ('STOCK','CREDIT')),
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  created_us        INTEGER NOT NULL,
+  updated_us        INTEGER NOT NULL,
+  UNIQUE (provider, broker_account_id, account_type)
+) WITHOUT ROWID;
+
+CREATE TABLE agent_ingest (
+  agent_id TEXT NOT NULL, instance_id TEXT NOT NULL, instance_gen INTEGER NOT NULL,
+  last_aseq INTEGER NOT NULL DEFAULT 0, updated_us INTEGER NOT NULL,
+  PRIMARY KEY (agent_id, instance_id)
+) WITHOUT ROWID;
+
+CREATE TABLE tag_alloc (
+  node_id TEXT NOT NULL, trading_day TEXT NOT NULL, next_counter INTEGER NOT NULL,
+  PRIMARY KEY (node_id, trading_day)
+) WITHOUT ROWID;
+
+CREATE TABLE orders (
+  order_uid              INTEGER PRIMARY KEY AUTOINCREMENT,
+  strategy_id            TEXT    NOT NULL,
+  client_order_id        TEXT    NOT NULL,
+  account_id             TEXT    NOT NULL REFERENCES accounts(account_id),
+  account_type           TEXT    NOT NULL CHECK (account_type IN ('STOCK','CREDIT')),
+  trading_day            TEXT    NOT NULL,                       -- YYYYMMDD
+  exchange               TEXT    NOT NULL CHECK (exchange IN ('SH','SZ','NA')),   -- NA：无代码的直接还款
+  symbol                 TEXT    NOT NULL,                       -- 直接还款可为 ''
+  biz                    TEXT    NOT NULL,
+  risk_class             TEXT    NOT NULL,
+  side                   TEXT    NOT NULL CHECK (side IN ('BUY','SELL','NONE')),
+  price_type             TEXT    NOT NULL,
+  price_e4               INTEGER NOT NULL DEFAULT 0,
+  protect_price_e4       INTEGER,
+  qty                    INTEGER NOT NULL DEFAULT 0 CHECK (qty >= 0),
+  amount_e4              INTEGER,                                -- 仅 DIRECT_REPAY
+  op_type                INTEGER NOT NULL,
+  order_type             INTEGER NOT NULL,
+  pr_type                INTEGER NOT NULL,
+  ref_price_e4           INTEGER,
+  notional_e4            INTEGER NOT NULL DEFAULT 0,
+  broker_tag             TEXT    NOT NULL,
+  broker_order_id        TEXT,
+  state                  TEXT    NOT NULL,
+  state_source           TEXT    NOT NULL DEFAULT 'GATEWAY' CHECK (state_source IN ('GATEWAY','BROKER')),
+  broker_status          INTEGER,
+  filled_qty             INTEGER NOT NULL DEFAULT 0,
+  filled_amount_e4       INTEGER NOT NULL DEFAULT 0,
+  avg_price_e4           INTEGER,
+  status_filled_qty      INTEGER NOT NULL DEFAULT 0,
+  status_filled_amount_e4 INTEGER NOT NULL DEFAULT 0,
+  trade_qty_sum          INTEGER NOT NULL DEFAULT 0,
+  trade_amount_sum_e4    INTEGER NOT NULL DEFAULT 0,
+  cancel_state           TEXT    NOT NULL DEFAULT 'NONE',
+  reject_code            TEXT,
+  reject_msg             TEXT,
+  recon_flag             TEXT,          -- NULL | PROBE | GRACE | NOT_FOUND | SUSPECT | RESURRECTED | MANUAL
+  grace_enter_gen        INTEGER,
+  grace_enter_aseq       INTEGER,
+  grace_deadline_us      INTEGER,
+  grace_misses           INTEGER NOT NULL DEFAULT 0,
+  req_fingerprint        TEXT    NOT NULL,                       -- §7.4 v1 算法
+  agent_id               TEXT    NOT NULL,
+  agent_instance_id      TEXT,
+  link_epoch             INTEGER,
+  agent_req_id           INTEGER,
+  last_obs_gen           INTEGER NOT NULL DEFAULT 0,
+  last_obs_aseq          INTEGER NOT NULL DEFAULT 0,
+  last_obs_qseq          INTEGER NOT NULL DEFAULT 0,
+  ack_seq                INTEGER,
+  tags_json              TEXT,
+  created_us             INTEGER NOT NULL,
+  sent_us                INTEGER,
+  dispatched_us          INTEGER,
+  broker_ack_us          INTEGER,
+  updated_us             INTEGER NOT NULL,
+  terminal_us            INTEGER,
+  version                INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX ux_orders_idem   ON orders(strategy_id, client_order_id);
+CREATE UNIQUE INDEX ux_orders_tag    ON orders(broker_tag);
+CREATE UNIQUE INDEX ux_orders_broker ON orders(account_id, trading_day, exchange, broker_order_id)
+       WHERE broker_order_id IS NOT NULL;
+CREATE INDEX ix_orders_open ON orders(account_id, state)
+       WHERE state NOT IN ('FILLED','CANCELLED','REJECTED','EXPIRED');
+CREATE INDEX ix_orders_day  ON orders(trading_day, account_id, strategy_id);
+
+CREATE TABLE trades (
+  trade_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id TEXT NOT NULL, trading_day TEXT NOT NULL,
+  exchange TEXT NOT NULL CHECK (exchange IN ('SH','SZ','NA')),
+  broker_trade_id TEXT NOT NULL, broker_order_id TEXT NOT NULL,
+  order_uid INTEGER REFERENCES orders(order_uid),
+  link_state TEXT NOT NULL CHECK (link_state IN ('LINKED','ORPHAN','EXTERNAL')),
+  symbol TEXT NOT NULL, side TEXT, biz TEXT,
+  price_e4 INTEGER NOT NULL, qty INTEGER NOT NULL, amount_e4 INTEGER NOT NULL, commission_e4 INTEGER,
+  remark TEXT, trade_time TEXT,
+  source TEXT NOT NULL CHECK (source IN ('CALLBACK','RECON')),
+  recv_us INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX ux_trades_key ON trades(account_id, trading_day, exchange, broker_trade_id, broker_order_id);
+CREATE INDEX ix_trades_order  ON trades(order_uid);
+CREATE INDEX ix_trades_orphan ON trades(account_id, trading_day, exchange, broker_order_id) WHERE link_state = 'ORPHAN';
+
+CREATE TABLE account_events (
+  account_id        TEXT    NOT NULL,
+  seq               INTEGER NOT NULL,
+  owner_strategy_id TEXT,                         -- NULL：外部委托等账户级事件
+  owner_prev_seq    INTEGER NOT NULL,             -- pseq
+  type              TEXT    NOT NULL CHECK (type IN ('ack','order_update','trade')),
+  order_uid         INTEGER,
+  trading_day       TEXT    NOT NULL,
+  ts_us             INTEGER NOT NULL,
+  payload_json      TEXT    NOT NULL,             -- 紧凑 UTF-8 JSON（§12），可用 json_extract() 排障
+  PRIMARY KEY (account_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX ix_events_owner ON account_events(account_id, owner_strategy_id, seq);
+CREATE INDEX ix_events_day   ON account_events(trading_day);
+
+CREATE TABLE cancel_requests (
+  cancel_uid INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_uid INTEGER NOT NULL REFERENCES orders(order_uid),
+  strategy_id TEXT, client_cancel_id TEXT,
+  source TEXT NOT NULL CHECK (source IN ('CALLER','KILL','ADMIN','STRATEGY','DISCONNECT')),   -- 后三者为 Phase 2+ 预留值
+  state TEXT NOT NULL CHECK (state IN ('DEFERRED','SENT','ACCEPTED','FAILED','DONE','ABANDONED')),
+  err_code TEXT, err_msg TEXT, created_us INTEGER NOT NULL, updated_us INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX ux_cancel_idem ON cancel_requests(strategy_id, client_cancel_id) WHERE client_cancel_id IS NOT NULL;
+CREATE INDEX ix_cancel_order ON cancel_requests(order_uid);
+
+CREATE TABLE broker_orders_external (
+  account_id TEXT NOT NULL, trading_day TEXT NOT NULL, exchange TEXT NOT NULL, broker_order_id TEXT NOT NULL,
+  symbol TEXT, remark TEXT, status INTEGER, volume INTEGER, traded_volume INTEGER, price_e4 INTEGER,
+  op_name TEXT, conflict INTEGER NOT NULL DEFAULT 0, last_obs_json TEXT, updated_us INTEGER NOT NULL,
+  PRIMARY KEY (account_id, trading_day, exchange, broker_order_id)
+) WITHOUT ROWID;
+
+CREATE TABLE risk_switches (
+  scope TEXT NOT NULL CHECK (scope IN ('GLOBAL','ACCOUNT','STRATEGY')), scope_id TEXT NOT NULL,
+  paused INTEGER NOT NULL, reason TEXT, actor TEXT, ts_us INTEGER NOT NULL,
+  PRIMARY KEY (scope, scope_id)
+) WITHOUT ROWID;
+
+CREATE TABLE recon_runs (
+  run_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, trigger TEXT NOT NULL,
+  query_seq INTEGER, started_us INTEGER NOT NULL, finished_us INTEGER, result TEXT, stats_json TEXT
+);
+CREATE TABLE audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts_us INTEGER NOT NULL, actor TEXT NOT NULL,
+  action TEXT NOT NULL, target TEXT, detail_json TEXT
+);
+```
+
+### 7.3 订单状态机（图 5）
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "UNKNOWN（受控人工核查，非终态）" as UNK
+  state "REJECTED（GATEWAY 推断，可复活）" as REJ_GW
+  state "REJECTED（BROKER 事实，吸收）" as REJ_BK
+  state "EXPIRED（GATEWAY 推断，可复活）" as EXP_GW
+  [*] --> SUBMITTING: 幂等与风控通过，UoW 落库
+  [*] --> REJ_GW: 风控决策拒绝，落库并发 ack
+  SUBMITTING --> SUBMITTED: rpc_resp 成功或柜台 48/49
+  SUBMITTING --> ACCEPTED: 柜台 50 先于响应到达
+  SUBMITTED --> ACCEPTED: 柜台 50
+  SUBMITTING --> REJ_GW: RPC 错误或可证明未执行
+  SUBMITTING --> REJ_BK: order_error 或 57
+  SUBMITTED --> REJ_BK: order_error 或 57
+  ACCEPTED --> REJ_BK: 57 废单
+  SUBMITTING --> UNK: GRACE 期满
+  SUBMITTED --> UNK: GRACE 期满
+  UNK --> ACCEPTED: 迟到认领，按柜台状态推进
+  UNK --> REJ_GW: 人工裁决
+  UNK --> EXP_GW: 收盘终对账仍未见
+  ACCEPTED --> PARTIALLY_FILLED: 成交或 55
+  ACCEPTED --> CANCEL_PENDING: 51，要求 ObsKey 更新
+  PARTIALLY_FILLED --> CANCEL_PENDING: 52，要求 ObsKey 更新
+  CANCEL_PENDING --> ACCEPTED: 撤单被拒 50，要求 ObsKey 更新
+  CANCEL_PENDING --> PARTIALLY_FILLED: 撤单被拒 55，要求 ObsKey 更新
+  CANCEL_PENDING --> CANCELLED: 53 或 54
+  CANCEL_PENDING --> FILLED: 56 或成交累计满额
+  ACCEPTED --> FILLED: 56 或成交满额
+  PARTIALLY_FILLED --> FILLED: 56 或成交满额
+  ACCEPTED --> EXP_GW: 收盘后柜台仍非终态
+  PARTIALLY_FILLED --> EXP_GW: 收盘后柜台仍非终态
+  REJ_GW --> ACCEPTED: RESURRECTED 柜台事实覆盖
+  EXP_GW --> CANCELLED: RESURRECTED 柜台确认已撤
+  FILLED --> [*]
+  CANCELLED --> [*]
+  REJ_BK --> [*]
+  note right of CANCEL_PENDING
+    ObsKey = (instance_gen, aseq, query_seq) 字典序比较
+    进入与退出 CANCEL_PENDING 都要求观测更新
+    cancel_state 为 FAILED 时忽略旧的 51 或 52 快照
+  end note
+```
+
+#### 7.3.1 状态、秩、来源
+
+| 状态 | 秩 | 终态 | 说明 |
+|---|:-:|:-:|---|
+| SUBMITTING | 1 | | 已落库并写入 Agent 链路 |
+| SUBMITTED | 2 | | passorder 已执行 / 柜台 48–49 |
+| UNKNOWN | 2* | | 宽限期满仍未见；*任何柜台事实均可覆盖 |
+| ACCEPTED | 3 | | 柜台 50 |
+| PARTIALLY_FILLED | 4 | | |
+| CANCEL_PENDING | 5 | | 51/52（与 3/4 之间存在环：撤单被拒） |
+| FILLED / CANCELLED / REJECTED / EXPIRED | 9 | ✔ | |
+
+**终态吸收规则**：`state_source=BROKER` 的终态绝对吸收；`state_source=GATEWAY` 的终态（风控决策拒绝除外，见下）可被柜台事实覆盖 → `recon_flag=RESURRECTED`、CRITICAL 告警、风控重新计入（INV-8）。风控决策拒绝的订单从未发往 Agent，柜台不可能出现其 tag，故该规则对其无实际影响。
+
+#### 7.3.2 柜台状态码映射（`m_nOrderStatus`）
+
+| 码 | 含义 | 目标 | | 码 | 含义 | 目标 |
+|:-:|---|---|---|:-:|---|---|
+| 48 | 未报 | SUBMITTED | | 53 | 部撤 | CANCELLED（filled>0） |
+| 49 | 待报 | SUBMITTED | | 54 | 已撤 | CANCELLED |
+| 50 | 已报 | ACCEPTED（filled>0 → PARTIALLY_FILLED） | | 55 | 部成 | PARTIALLY_FILLED |
+| 51 | 已报待撤 | CANCEL_PENDING | | 56 | 已成 | FILLED |
+| 52 | 部成待撤 | CANCEL_PENDING | | 57 | 废单 | REJECTED（`E_QMT_REJECTED`，msg=cancel_info） |
+| 其他 | 未知（含 255） | 不改状态，记录并告警 `UNKNOWN_BROKER_STATUS` | | | | |
+
+#### 7.3.3 观测序 `ObsKey = (instance_gen, aseq, query_seq)`
+
+| 观测来源 | `instance_gen` | `aseq` | `query_seq` |
+|---|---|---|---|
+| 回调（`order_update/trade/order_error`） | 当前 Agent 实例代数 | 事件自身 aseq | 0 |
+| 对账查询结果 | 同上 | 查询 **开始前** 的 `aseq_at` | Gateway 全局单调递增 ≥1（启动时取 `MAX(orders.last_obs_qseq)`） |
+| RPC 结果 / 网关推断 | — | — | 不参与比较（只影响单调部分） |
+
+字典序比较的含义：更晚的回调 `(1,101,0)` 优先于更早发起的查询 `(1,100,5)`；在相同 `aseq_at` 上后发的查询 `(1,100,6)` 优先于先发查询与同 aseq 回调 `(1,100,0)` —— 因此"撤单被拒回调丢失"会被下一次查询修复（N-M2），而"迟到的旧查询快照"不能倒退状态（C-B4）。
+
+#### 7.3.4 委托观测应用算法（纯函数）
+
+```python
+def apply_order_obs(o: Order, b: BrokerOrderObs, obs: ObsKey) -> Order | None:
+    n = o.evolve()
+    sysid = clean_sysid(b.order_sys_id)                       # "" / "0" → None（N-B5）
+    if sysid is not None:
+        if n.broker_order_id is None: n.broker_order_id = sysid; n.broker_ack_us = now_us()
+        elif n.broker_order_id != sysid: raise TagConflict(o, b)          # 由摄取层捕获，不回滚
+    if b.traded_volume is not None:
+        amt = b.traded_amount_e4 or (b.traded_price_e4 * b.traded_volume if b.traded_price_e4 else 0)   # N-M7 回退
+        if b.traded_volume > n.status_filled_qty:
+            n.status_filled_qty, n.status_filled_amount_e4 = b.traded_volume, amt
+        elif b.traded_volume == n.status_filled_qty and n.status_filled_amount_e4 == 0 and amt > 0:
+            n.status_filled_amount_e4 = amt                   # 同成交量下单调补全成交额
+    n.recompute_fills()
+    tgt = STATUS_MAP.get(b.status)
+    newer = obs > o.last_obs                                  # 三元组字典序
+    if tgt is None:
+        n.alerts.append("UNKNOWN_BROKER_STATUS")
+    elif o.is_terminal and o.state_source is StateSource.BROKER:
+        if tgt.is_terminal and tgt is not o.state: n.alerts.append("STATE_CONFLICT")
+    elif tgt.is_terminal:
+        n.set_state(tgt, StateSource.BROKER)                  # 柜台终态无条件生效
+        if o.is_terminal: n.mark_resurrected()
+    elif tgt is OrderState.CANCEL_PENDING:
+        if o.is_terminal:                                     # GATEWAY 推断终态被"待撤"事实复活
+            n.set_state(OrderState.CANCEL_PENDING, StateSource.BROKER); n.mark_resurrected()
+        elif o.cancel_state is CancelState.FAILED and not newer:
+            pass                                              # 已知撤单被拒，忽略旧 51/52 快照
+        elif newer or o.state is OrderState.UNKNOWN:
+            n.set_state(OrderState.CANCEL_PENDING, StateSource.BROKER)
+    else:                                                     # SUBMITTED / ACCEPTED / PARTIALLY_FILLED
+        t2 = OrderState.PARTIALLY_FILLED if n.filled_qty > 0 and tgt.rank < 4 else tgt
+        if o.is_terminal:
+            n.set_state(t2, StateSource.BROKER); n.mark_resurrected()
+        elif o.state is OrderState.CANCEL_PENDING:
+            if newer:                                         # 撤单被拒（R4）
+                n.set_state(t2, StateSource.BROKER); n.cancel_state = CancelState.FAILED
+                n.alerts.append("CANCEL_REJECTED")
+        elif o.state is OrderState.UNKNOWN or t2.rank > o.state.rank:
+            n.set_state(t2, StateSource.BROKER)               # 只升不降
+    if not n.is_terminal and n.qty > 0 and n.filled_qty >= n.qty:
+        n.set_state(OrderState.FILLED, StateSource.BROKER)
+    if newer:
+        n.last_obs = obs; n.broker_status = b.status
+    if n.state is OrderState.CANCELLED and n.cancel_state in (CancelState.SENT, CancelState.ACCEPTED):
+        n.cancel_state = CancelState.DONE
+    if n.state is OrderState.FILLED and n.cancel_state in (CancelState.SENT, CancelState.ACCEPTED):
+        n.cancel_state = CancelState.FAILED
+    return n if n.visible_diff(o) else None                  # 无可见变化 → 不产生事件
+```
+
+#### 7.3.5 成交应用算法
+
+```python
+def apply_trade(o: Order, t: BrokerTradeObs) -> Order:
+    # 调用方已 INSERT OR IGNORE 写入 trades；重复（rowcount==0）不会调用本函数
+    n = o.evolve()
+    sysid = clean_sysid(t.order_sys_id)
+    if n.broker_order_id is None and sysid is not None: n.broker_order_id = sysid
+    n.trade_qty_sum += t.volume; n.trade_amount_sum_e4 += t.amount_e4
+    n.recompute_fills()
+    if n.qty > 0 and n.trade_qty_sum > n.qty: n.alerts.append("OVERFILL")
+    resurrect = o.is_terminal and o.state_source is StateSource.GATEWAY
+    if o.is_terminal and o.state_source is StateSource.BROKER:
+        pass                                                  # 终态后迟到成交：只增成交量
+    elif n.qty > 0 and n.filled_qty >= n.qty:                 # qty>0 守卫（非交易类不由成交推进）
+        n.set_state(OrderState.FILLED, StateSource.BROKER)
+    elif o.state is OrderState.CANCEL_PENDING:
+        pass                                                  # 撤单中成交：保持待撤
+    elif resurrect or o.state is OrderState.UNKNOWN or o.state.rank < OrderState.PARTIALLY_FILLED.rank:
+        n.set_state(OrderState.PARTIALLY_FILLED, StateSource.BROKER)
+    if resurrect: n.mark_resurrected()
+    return n
+```
+`recompute_fills()`：`trade_qty_sum ≥ status_filled_qty` 时用成交明细的量与额，否则用委托状态的量与额；`avg_price_e4` 按 §6.2 整数四舍五入。
+
+#### 7.3.6 竞态目录
+
+| # | 竞态 | 处理 |
+|---|---|---|
+| R1 | 成交回报早于委托确认 | 按 remark→tag 或合同编号认领；直接升至 PARTIALLY_FILLED/FILLED；随后的 `50` 秩低，只补身份 |
+| R2 | 成交到达时无法匹配 | 存为 `ORPHAN`；认领合同编号的同一事务内链接孤儿并逐条 `apply_trade` |
+| R3 | 撤单中成交 | 保持 CANCEL_PENDING、成交量增长；最终 53→CANCELLED 或 56→FILLED(`cancel_state=FAILED`) |
+| R4 | 撤单被拒（51 后回到 50/55） | 仅 ObsKey 更新的观测可退出 CANCEL_PENDING；`cancel_state=FAILED` |
+| R5 | 重复回报 | 委托：无可见差异不产生事件；成交：唯一键去重 |
+| R6 | 部分成交累计 | 明细与状态取 max；整数均价 |
+| R7 | 终态后迟到成交 | 只记成交与推 trade；状态不变 |
+| R8 | 旧查询快照晚到 | 非终态只升不降；环路转移要求 ObsKey 更新 |
+| R9 | `rpc_resp ok` 晚于回调 | 只在 SUBMITTING 时推进，否则只记 `dispatched_us` |
+| R10 | passorder 抛异常但柜台已收单 | GATEWAY 终态被柜台事实复活 |
+| R11 | 撤单时尚无合同编号 | `cancel_state=DEFERRED`；认领事务的 `after_commit_io` 自动发撤单 |
+| R12 | 同 tag 不同合同编号 / 一致性校验失败 | `TagConflict` → 外部单 + 告警，不回滚（§6.7） |
+| R13 | `order_error` 与 57 双到 | 第二个无可见变化 |
+| R14 | 48/49 阶段合同编号为 `"0"` | 清洗为 `None`，不写唯一索引、不触发冲突 |
+| R15 | 撤单被拒回调丢失 | 后续对账查询的 `query_seq` 使其成为更新观测，订单退出 CANCEL_PENDING |
+| R16 | 对账等待期间收到 `order_error` | 悬空裁决前重新加载订单，已终态则跳过（§7.9.4） |
+
+### 7.4 去会话化服务入口：`CallerContext` 与下单幂等
+
+```python
+@dataclass(frozen=True, slots=True)
+class CallerContext:                                  # core/caller.py（INV-14）
+    caller_id: str                                    # Phase 1："internal:<name>"；〔P2+〕"admin:<令牌名>"、"strategy:<id>"
+    caller_kind: Literal["internal", "admin", "strategy"]
+    allowed_accounts: frozenset[str] | None           # None = 全部逻辑账户
+    allowed_owners: frozenset[str] | None             # 可作为订单 owner 的 strategy_id；None = 任意
+    can_trade: bool
+    observe_all: bool
+
+@dataclass(frozen=True, slots=True)
+class PlaceOrderCmd:
+    strategy_id: str                                  # 订单 owner，^[A-Za-z0-9_.-]{1,64}$
+    client_order_id: str                              # ≤128B UTF-8，唯一范围 (strategy_id, 全部历史)
+    account_id: str
+    biz: OrderBiz
+    symbol: str | None = None                         # DIRECT_REPAY 可空
+    qty: int | None = None                            # DIRECT_REPAY 必须为空
+    amount_e4: int | None = None                      # 仅 DIRECT_REPAY
+    price_type: PriceType = PriceType.LIMIT
+    price_e4: int | None = None
+    protect_price_e4: int | None = None
+    tags: Mapping[str, str] | None = None             # ≤1 KiB，不参与指纹
+```
+
+**`req_fingerprint` v1（跨语言逐字节一致）**：对 **归一化后**（别名替换、symbol 大写；**不** 填充配置默认值）的命令拼接
+`"v1|{account_id}|{symbol or ''}|{biz}|{price_type}|{qty or 0}|{price_e4 or 0}|{protect_price_e4 or 0}|{amount_e4 or 0}"`，
+取 UTF-8 字节的 SHA-256 小写 hex 前 32 位。黄金向量：
+
+| 规范串 | fingerprint |
+|---|---|
+| `v1\|htsc_credit_01\|600000.SH\|MARGIN_BUY\|LIMIT\|1000\|102300\|0\|0` | `209d4644e1dce621c0d52b28aea1b119` |
+| `v1\|htsc_credit_01\|\|DIRECT_REPAY\|LIMIT\|0\|0\|0\|123456700` | `d2fea7b0cdee549a3dc27fc9900e9c36` |
+
+```python
+def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:   # 同步段（无 await）
+    self._authorize(ctx, cmd)                         # can_trade、allowed_accounts、allowed_owners → E_FORBIDDEN
+    acct = self.accounts.get(cmd.account_id)          # E_UNKNOWN_ACCOUNT
+    norm = normalize_and_validate(acct, cmd, self.instruments)   # E_INVALID_PARAM（不落库）
+    fp = fingerprint_v1(norm)
+    uid = self.cid_index.get((cmd.strategy_id, cmd.client_order_id)) \
+          or self.repo.find_uid_by_cid(cmd.strategy_id, cmd.client_order_id)
+    if uid is not None:
+        o = self.orders.get_or_load(uid)
+        if o.req_fingerprint != fp: raise GatewayError("E_IDEMPOTENCY_CONFLICT", data=o.snapshot())
+        return PlaceOrderResult(order=o.snapshot(), ack_seq=o.ack_seq, duplicate=True)    # 绝不重复报单
+    self._check_available(acct)                       # E_SAFE_MODE / E_AGENT_OFFLINE / E_ACCOUNT_NOT_READY / E_AGENT_DEGRADED / E_BUSY
+    decision = self.risk.check(acct, norm)            # 瞬时类 E_RISK_PAUSED / E_RISK_RATE 直接抛出（不落库）
+    with UnitOfWork(self.db) as uow:
+        tag = self.tags.allocate(uow, acct.trading_day())
+        if decision.ok:
+            link = self.agents.link_for(acct); req_id = link.reserve_req_id()
+            o = self.repo.insert(uow, norm, tag=tag, fp=fp, state="SUBMITTING", agent_req_id=req_id,
+                                 agent_instance_id=link.instance_id, link_epoch=link.epoch, sent_us=now_us())
+            ev = self.bus.emit(uow, acct.account_id, cmd.strategy_id, "ack", o.uid, AckPayload.place(True, o))
+            uow.after_commit_state(lambda: (self.index_new(o), self.risk.apply_delta(None, o)))
+            uow.after_commit_io(lambda: link.send_place_order(req_id, to_agent_params(acct, o)))   # INV-3
+        else:
+            o = self.repo.insert(uow, norm, tag=tag, fp=fp, state="REJECTED", state_source="GATEWAY",
+                                 reject_code=decision.code, reject_msg=decision.msg)
+            ev = self.bus.emit(uow, acct.account_id, cmd.strategy_id, "ack", o.uid, AckPayload.place(False, o))
+            uow.after_commit_state(lambda: self.index_new(o))
+        self.repo.set_ack_seq(uow, o.uid, ev.seq)
+    return PlaceOrderResult(order=o.snapshot(), ack_seq=ev.seq, duplicate=False)
+```
+* **拒绝分类**：不落库（同 cid 可直接重试）：`E_INVALID_PARAM`、`E_FORBIDDEN`、`E_UNKNOWN_ACCOUNT`、`E_SAFE_MODE`、`E_AGENT_OFFLINE`、`E_ACCOUNT_NOT_READY`、`E_AGENT_DEGRADED`、`E_BUSY`、`E_RISK_PAUSED`、`E_RISK_RATE`；落库为 REJECTED + `ack(accepted=false)`：其余 `E_RISK_*` 决策码（同 cid 重试返回同一拒绝快照）。
+* Agent 响应：`pending_place[req_id] → order_uid`；成功 → SUBMITTED（仅当仍为 SUBMITTING）；失败 → REJECTED/GATEWAY；超时或断开 → 不改状态、`recon_flag=PROBE`，触发 `sys.dispatch_status` 探测（§7.9.4）。
+* **幂等闭环（INV-6）**：UNIQUE(strategy_id, client_order_id) + 内存索引；链路 `sid` 栅栏与断线丢弃；Agent 投递日志去重；Gateway **从不自动重发** SUBMITTING 订单。
+
+### 7.5 撤单
+
+1. 归属校验（`allowed_owners`）；终态 → `E_ORDER_TERMINAL`；`cancel_state ∈ {SENT, ACCEPTED}` 且距上次发送 < `cancel_resend_ms`(2000) → 幂等返回；`client_cancel_id` 唯一索引保证重试幂等。
+2. UoW：插入 `cancel_requests`；有合同编号且账户 READY/DEGRADED → `SENT`，否则 `DEFERRED`；emit `ack(kind="cancel")`；`after_commit_io` 发送 `cancel_order{broker_order_id, cancel_key=str(cancel_uid)}`。
+3. Agent 返回 `accepted=true` → `ACCEPTED`（等待 51/54）；`false` 或异常 → `FAILED`（`E_QMT_CANCEL_FAILED`）+ order_update。
+4. DEFERRED 触发点：认领合同编号的事务、账户转 READY；订单已终态 → `ABANDONED`。
+
+### 7.6 seq 分配与事件总线
+
+```python
+class EventSubscriber(Protocol):                     # Phase 1：QueueEventSubscriber；〔P2+〕StrategySession / SSE
+    subscriber_id: str
+    def can_see(self, ev: "StoredEvent") -> bool: ...
+    def is_live(self, account_id: str) -> bool: ...
+    def deliver(self, ev: "StoredEvent") -> bool: ...   # False = 订阅者积压超限 → 总线将其摘除并关闭
+    async def wait_capacity(self) -> None: ...
+
+class EventBus:
+    head: dict[str, int]                              # account → 最后 seq（启动：SELECT MAX(seq)）
+    owner_last: dict[tuple[str, str | None], int]     # (account, owner) → 最后 seq
+    ring: dict[str, deque["StoredEvent"]]             # 每账户最近 50,000 条
+    subs: dict[str, set[EventSubscriber]]
+
+    def emit(self, uow, acc, owner, etype, order_uid, payload) -> "StoredEvent":
+        prev_head = self.head.get(acc, 0); prev_owner = self.owner_last.get((acc, owner), 0)
+        seq = prev_head + 1
+        text = msgspec.json.encode(payload).decode()  # 紧凑 JSON，字段契约见 §12
+        uow.execute("INSERT INTO account_events(account_id,seq,owner_strategy_id,owner_prev_seq,type,"
+                    "order_uid,trading_day,ts_us,payload_json) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (acc, seq, owner, prev_owner, etype, order_uid, trading_day(), now_us(), text))
+        self.head[acc] = seq; self.owner_last[(acc, owner)] = seq
+        uow.on_rollback(lambda: self._restore(acc, owner, prev_head, prev_owner))
+        ev = StoredEvent(acc, seq, prev_owner, owner, etype, order_uid, text)
+        uow.after_commit_state(lambda: self.ring[acc].append(ev))
+        uow.after_commit_io(lambda: self._publish(ev))
+        return ev
+
+    def _publish(self, ev) -> None:                   # 提交后按 seq 顺序执行（INV-4）
+        for sub in list(self.subs.get(ev.account_id, ())):
+            if sub.can_see(ev) and sub.is_live(ev.account_id) and not sub.deliver(ev):
+                self.detach(sub, reason="overflow")
+```
+单线程 + UoW 内无 await ⇒ seq 分配无锁且连续；回滚恢复计数器 ⇒ 无空洞。〔P2+〕向策略网络推送时由 `StoredEvent.frame(codec)` 按编码惰性缓存（每种编码只编码一次）。
+
+### 7.7 事件补发 → 实时的无锁原子衔接
+
+Phase 1 由 `GatewayService.stream_events()`（§10）使用；〔P2+〕策略 `hello(last_seq_map)` 复用同一算法。
+
+```python
+async def attach(self, sub: EventSubscriber, acc: str, after_seq: int) -> None:
+    st = sub.stream(acc); st.mode = "REPLAYING"; st.cursor = after_seq
+    while True:
+        head = self.head.get(acc, 0)                              # (a)
+        if st.cursor >= head:
+            st.mode = "LIVE"                                      # (b) 与 (a) 同一同步段
+            sub.deliver_marker("replay_done", acc, head); return
+        hi = min(head, st.cursor + 500)
+        for ev in self.read_range(acc, st.cursor + 1, hi, viewer=sub):   # 环形缓存或 DB，同步
+            if not sub.deliver(ev): self.detach(sub, "overflow"); return
+        st.cursor = hi                                            # 按扫描区间推进（含不可见事件）
+        await sub.wait_capacity()                                 # 流控，此处才让出 loop
+```
+**正确性**：(a)(b) 之间无 await，故不可能有事件在两者之间提交 ⇒ seq ≤ head 的事件由补发区间连续覆盖，seq > head 的事件由 `_publish` 实时推送（不漏）；REPLAYING 期间 `_publish` 跳过该订阅者（不重）；补发帧在 (b) 前按 seq 升序入队，实时帧在 (b) 后按提交序入队（不乱序）；正确性只依赖"单线程 + 同步段无 await"，无锁、无额外缓冲。
+可见性：`owner_strategy_id ∈ allowed_owners`（或 `observe_all`）；`after_seq = -1` 直接实时；`after_seq + 1 < retention_low` → 先投递 `resync` 标记再从保留下界补发。
+
+### 7.8 Agent 事件摄取
+
+```python
+def on_agent_event(self, link: AgentLink, env: Envelope) -> None:           # 同步，on_frame 调用
+    if env.aseq <= link.ingest_last: return
+    gap = env.aseq > link.ingest_last + 1
+    obs = ObsKey(link.instance_gen, env.aseq, 0)
+    with UnitOfWork(self.db) as uow:
+        acct = self.agents.route_inbound(link, env.p)                       # 四元组入站翻译（§6.3）
+        if env.t == "order_update":  self._ingest_order(uow, acct, decode(BrokerOrder, env.p), obs, "CALLBACK")
+        elif env.t == "trade":       self._ingest_trade(uow, acct, decode(BrokerTrade, env.p), "CALLBACK")
+        elif env.t == "order_error": self._ingest_order_error(uow, acct, decode(BrokerOrderError, env.p))
+        self.repo.set_ingest(uow, link.agent_id, link.instance_id, env.aseq)
+    link.ingest_last = env.aseq; link.ack_counter_tick(env.aseq)            # 每 128 条发 ev_ack
+    if gap: self.reconciler.request(link, "aseq_gap")
+
+def _ingest_order(self, uow, acct, b, obs, source) -> None:
+    o = self._match(acct, b)        # ① (account, day, exchange, sysid) → ② parse_tag(remark) 命中 by_tag → ③ None
+    if o is None:
+        self.repo.upsert_external(uow, acct, b); return
+    try:
+        self._check_claim_consistency(o, b)                                 # §6.7
+        n = apply_order_obs(o, b, obs)
+    except TagConflict:
+        self.repo.upsert_external(uow, acct, b, conflict=True)
+        uow.after_commit_io(lambda: self.alert("TAG_CONFLICT", order_uid=o.uid, broker=b)); return
+    if n is not None: self._commit_order_change(uow, o, n)                  # 落库 + order_update 事件 + 双钩子
+```
+`_ingest_trade`：`INSERT OR IGNORE`（重复直接返回）→ 匹配（合同编号 → remark tag → 孤儿/外部）→ `apply_trade` → emit `trade` + `order_update`。`account_update/position_update` 不走 UoW，直接更新 `AccountCache`（C-M4）。
+
+### 7.9 重连对账闭环
+
+#### 7.9.1 核心交易闭环与异常重连对账时序（图 4）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as 调用方 GatewayService
+  participant GW as 领域与核心层
+  participant DB as SQLite WAL
+  participant AG as qmt_agent
+  participant QMT as 大 QMT 与柜台
+  C->>GW: place_order(ctx, client_order_id ...)
+  GW->>GW: 幂等索引命中则直接返回既有快照
+  GW->>GW: 风控检查（e4 定点整数）
+  GW->>DB: UoW 写入 orders(SUBMITTING, broker_tag) 与 ack 事件 seq=n
+  DB-->>GW: COMMIT 成功
+  GW-->>C: ack seq=n 与订单快照
+  GW->>AG: rpc_req place_order(sid, broker_tag, ttl_ms)
+  AG->>AG: 投递日志 RECEIVED 到 DISPATCHING
+  AG->>QMT: passorder(..., userOrderId=broker_tag)
+  Note over GW,AG: 网络闪断，链路断开
+  AG--xGW: rpc_resp 成功（丢失）
+  QMT-->>AG: order_callback 50（m_strRemark=broker_tag）
+  AG->>AG: 分配 aseq 并存入 RetxBuffer（无 live 连接，仅缓存）
+  AG->>GW: 新连接 register(instance_id, aseq_head)
+  GW-->>AG: register_ack(link_epoch, last_aseq)
+  AG->>GW: 重传 aseq 大于 last_aseq 的事件
+  GW->>DB: 认领 broker_order_id，order_update seq=n+1
+  GW->>AG: sys.dispatch_status(仍悬空的 broker_tag)
+  AG-->>GW: 投递日志条目
+  GW->>AG: query_orders 与 query_trades（全量）
+  AG->>QMT: get_trade_detail_data ORDER 与 DEAL
+  AG-->>GW: 委托与成交快照（aseq_at）
+  alt 柜台可见该 tag
+    GW->>DB: 认领并推进状态，补发 trade 与 order_update 事件
+  else 投递日志可证明未执行
+    GW->>DB: REJECTED，E_NOT_DELIVERED
+  else 已执行但柜台未见
+    GW->>DB: 进入 GRACE，持久化 grace_enter_gen 与 grace_enter_aseq
+    loop 每 5 秒增量跟进（only_tags）
+      GW->>AG: query_orders(only_tags)
+      AG-->>GW: 过滤后的快照
+    end
+    GW->>DB: 30 秒且连续 3 次未命中，转 UNKNOWN 并告警
+  end
+  GW->>GW: 账户 READY，对齐行情订阅差量
+```
+
+#### 7.9.2 账户就绪状态机与触发
+
+```
+OFFLINE ──register 成功──▶ RECONCILING ──全量对账成功──▶ READY ⇄ DEGRADED（hb.degraded）
+   ▲          │ 失败：退避 1,2,4…30s，3 次失败告警 RECON_FAILED                    │
+   └──────────────────────────── 链路断开（任意状态）─────────────────────────────┘
+```
+仅 READY 接受新单；撤单在 READY/DEGRADED 直接发送，否则 DEFERRED。状态变化推送 `agent_status`（非 seq，Phase 1 经服务接口的状态订阅获得）。
+
+| 触发 | 范围 | 查询 | 阻塞新单 |
+|---|---|---|:-:|
+| T1 register（首连/重连/实例重启） | 该 Agent 全部账户 | 全量 | 是 |
+| T2 周期（`recon.periodic_s`=300，交易时段） | READY 账户 | 全量 + 增量短路 | 否 |
+| T3 宽限期跟进（每 `requery_ms`=5000） | 有 GRACE 订单的账户 | `only_tags` 过滤 | 否 |
+| T4 收盘终对账（`eod_time`="15:40"） | 全部 READY 账户 | 全量 | 否 |
+| T5 服务接口手动触发 | 指定账户 | 全量 | 否 |
+| T6 aseq 缺口 / `retx_overflow` | 该 Agent | 全量 | 否 |
+| T7 下单 RPC 超时 | 单订单 | 仅 `sys.dispatch_status` | 否 |
+
+#### 7.9.3 对账过程（含增量短路）
+
+```python
+async def reconcile(self, acct: AccountRef, trigger: str) -> None:
+    link = self.agents.link_for(acct)
+    full = trigger != "grace"
+    dangling = [o for o in self.oms.open_orders(acct.account_id)
+                if o.broker_order_id is None and o.state in ("SUBMITTING", "SUBMITTED", "UNKNOWN")]
+    js = await link.call("sys.dispatch_status", {"keys": [o.broker_tag for o in dangling]}) if dangling else None
+    filt = {} if full else {"only_tags": self.grace_tags(acct)}
+    orders = await link.call("query_orders", {**link.p_acc(acct), **filt})   # 屏障：重传事件已先于此响应应用（§4.8）
+    trades = await link.call("query_trades", {**link.p_acc(acct), **filt})
+    qseq = self.next_query_seq()
+    obs = ObsKey(link.instance_gen, orders["aseq_at"], qseq)
+    new_trades = [t for t in trades["trades"] if trade_key(acct, t) not in self.seen_trades]         # O(1) 短路
+    chg_orders = [b for b in orders["orders"]
+                  if clean_sysid(b.order_sys_id) is None or self.digest.get(order_key(acct, b)) != digest(b)]
+    for batch in chunks(new_trades, 500):
+        with UnitOfWork(self.db) as uow:
+            for t in batch: self.oms._ingest_trade(uow, acct, t, "RECON")
+        await asyncio.sleep(0)                          # 批间让出 loop（每批独立原子；ObsKey 保证与并发回调一致）
+    for batch in chunks(chg_orders, 500):
+        with UnitOfWork(self.db) as uow:
+            for b in batch: self.oms._ingest_order(uow, acct, b, obs, "RECON")
+        await asyncio.sleep(0)
+    with UnitOfWork(self.db) as uow:
+        if full: self.tags.raise_floor(uow, acct, orders["orders"])        # §6.6 唯一性
+        for o in dangling:
+            fresh = self.oms.reload(o.uid)
+            if fresh.broker_order_id is None and not fresh.is_terminal:    # 终态守卫（R16）
+                self._decide_dangling(uow, acct, fresh, js, link, obs)
+        self._advance_grace(uow, acct, obs)                                 # §7.9.5
+        if full: self._flag_missing_known(uow, acct, orders["orders"])     # 有合同编号却查不到 → SUSPECT 告警
+        if trigger == "eod": self._eod_finalize(uow, acct)                  # §7.11
+        self.repo.finish_recon_run(uow, acct, trigger, qseq)
+    if full: await self.cache.refresh(acct)                                 # query_account + query_positions
+    if self.agents.current_link(acct.agent_id) is not link:
+        return                                                                    # 连接已更替，丢弃旧对账收尾
+    if trigger == "register":
+        acct_state.set(acct, "READY"); await self.quotes.sync_after_ready(link)   # 行情差量对齐（§9）
+```
+`seen_trades` 与 `digest` 在每次应用观测（回调或对账）后更新，日切清空；万单账户的周期/跟进对账只把变化项送入 UoW，主循环单批停顿 <5ms。
+
+#### 7.9.4 悬空订单裁决表
+
+前置：`broker_order_id is None and not is_terminal`（重新加载后判断）。记 `same = (o.agent_instance_id == link.instance_id)`，`J = js.entries.get(o.broker_tag)`，`ev = js.evicted`。
+
+| # | 条件 | 裁决 | 理由 |
+|---|---|---|---|
+| D1 | `same` 且 `J` 不存在 且 `ev == 0` | REJECTED/GATEWAY(`E_NOT_DELIVERED`) | 同一 Agent 进程从未接收（或被栅栏拒绝）→ 可证明未调用 passorder |
+| D2 | `same` 且 `J.state ∈ {STALE, DROPPED_STALE}` | REJECTED/GATEWAY(`E_NOT_DELIVERED`) | 明确未执行 |
+| D3 | `same` 且 `J.state == DEADLINE` | REJECTED/GATEWAY(`E_DEADLINE_EXCEEDED`) | 明确未执行 |
+| D4 | `same` 且 `J.state == DONE_ERR` | REJECTED/GATEWAY(`E_QMT_EXCEPTION`, J.err) | 若柜台事后出现则复活（R10） |
+| D5 | `same` 且 `J.state ∈ {RECEIVED, DISPATCHING}` | 保持；1s 后重新探测 | 仍在执行，**不计入** 宽限期 |
+| D6 | `same` 且 `J.state == DONE_OK` | 进入 GRACE | passorder 已执行 |
+| D7 | `not same`（Agent 已重启）或（`J` 不存在 且 `ev > 0`） | 进入 GRACE | 无法证明是否执行 |
+
+#### 7.9.5 宽限期（防误判窗口，进入点持久化）
+
+```
+进入 GRACE：recon_flag=GRACE；grace_enter_gen = link.instance_gen；grace_enter_aseq = 当次查询 aseq_at；
+           grace_deadline_us = max(now, dispatched_us or sent_us) + grace_ms(30000)；grace_misses = 0（全部落库）
+跟进（T3）：only_tags 查询；命中 → 认领（recon_flag 清空）；未命中 → grace_misses += 1
+任意回调携带该 tag → 立即认领
+同时满足以下条件才转 UNKNOWN：
+  (1) now ≥ grace_deadline_us
+  (2) grace_misses ≥ confirm_queries(3)（连续、间隔 ≥ requery_ms）
+  (3) same 时最新 J.state ∉ {RECEIVED, DISPATCHING}
+  (4) (link.instance_gen, 最近查询 aseq_at) ≥ (grace_enter_gen, grace_enter_aseq)   ← 二元组比较，Agent 重启后天然成立
+→ UNKNOWN/GATEWAY，recon_flag=NOT_FOUND，emit order_update，alert ORDER_UNKNOWN
+```
+* UNKNOWN 非终态：风控按未成交挂单 **保守计入**；周期对账与所有回调持续迟到认领；出口：柜台事实、人工裁决（服务接口 `resolve_order`）、收盘终对账（§7.11）。
+* 进入点与计数全部持久化：Gateway 重启后宽限期从库中恢复继续推进。
+
+#### 7.9.6 外部委托与孤儿成交
+
+柜台上无匹配的委托写 `broker_orders_external`（不进入事件流；`publish_external: true` 时以 owner=NULL 事件发给 observe_all 订阅者）；其成交写 `trades(link_state=EXTERNAL)`。孤儿成交在认领时链接；EOD 仍为孤儿者告警 `ORPHAN_TRADE_EOD`。
+
+### 7.10 Gateway 重启恢复
+
+1. 打开 DB、校验 PRAGMA、迁移；读 `meta.db_uuid`；按配置同步 `accounts`（§6.3 重映射保护）。
+2. 加载：`risk_switches`、`head[acc]=MAX(seq)`、`owner_last`、`tag_alloc`、`agents`（link_epoch、instance_gen）、`agent_ingest`、`query_seq = MAX(last_obs_qseq)`、事件保留下界。
+3. 加载非终态与当日订单到内存索引（`cid_index`、`by_tag`、`by_broker`、`pending_place`）；由当日订单/成交以纯函数重算风控累加器（§8.1）。
+4. 全部账户 OFFLINE；SUBMITTING 订单等待 Agent 注册后按 §7.9.4 裁决；GRACE 订单从持久化进入点继续。
+5. 启动顺序：Agent 监听 → Ticker；停止顺序相反，停止前向全部 Agent 会话发 `bye`。
+
+**崩溃一致性**：订单提交先于链路写出 ⇒ 崩溃只会产生"已落库未发送"（同实例 → D1 安全拒单）或"已发送"（日志/柜台裁决）；事件提交先于投递 ⇒ 订阅者从未见过未持久化事件 ⇒ seq 不回退。
+
+### 7.11 日切与收盘终对账
+
+* `trading_day` = 下单时刻 Asia/Shanghai 日期 `YYYYMMDD`；`day_rollover_time`（06:00）：风控日内统计换键、`cid_index` 收缩、`seen_trades/digest` 清空、按 `event_retention_days` 分批（每批 5,000 行一事务，批间让出 loop）清理事件、`wal_checkpoint(TRUNCATE)`。
+* **T4 终结（离线守卫，N-N1）**：只有本次全量 `query_orders/query_trades` **成功** 的账户才执行 `_eod_finalize`：柜台仍非终态的当日订单 → EXPIRED/GATEWAY(`E_EOD_EXPIRED`)，UNKNOWN → EXPIRED/GATEWAY(`E_RECON_NOT_FOUND_EOD`)。Agent 离线或查询失败的账户 **不做任何终结**，只发 `EOD_RECON_SKIPPED_OFFLINE` 告警；其 `trading_day < today` 的非终态订单在下一次成功的全量对账（任意触发）中按同一规则终结。所有 EOD 推断结果均可被柜台事实覆盖（次日柜台显示 54 → CANCELLED）。
+
+---
+
+## 8. 集中风控（RiskEngine）
+
+### 8.1 风险集合与零漂移累加器
+
+| 集合 | 业务 | 参与规则 |
+|---|---|---|
+| `OPEN_LONG` | BUY、COLLATERAL_BUY、MARGIN_BUY | 单笔、价格带、日内买入、总敞口、两融比例（仅 MARGIN_BUY） |
+| `OPEN_SHORT` | SHORT_SELL | 单笔、价格带、总敞口、两融比例 |
+| `REDUCE` | SELL、COLLATERAL_SELL、SELL_TO_REPAY、**BUY_TO_RETURN** | 单笔、价格带；**豁免** 日内买入与总敞口（平仓/平空止损永不被敞口规则阻断） |
+| `NON_TRADE` | RETURN_STOCK、DIRECT_REPAY | 仅暂停与频率 |
+| `DAILY_BUY` | `OPEN_LONG` ∪（`count_buy_to_return_in_daily_buy: true` 时再加 BUY_TO_RETURN，默认 false） | 日内买入 |
+
+```python
+@dataclass(frozen=True, slots=True)
+class RiskContrib:                       # 单笔订单对账户累加器的贡献（全部 int64 _e4）
+    open_long_e4: int; open_short_e4: int; day_buy_open_e4: int; day_buy_filled_e4: int; open_orders: int
+
+def contrib(o: Order | None, today: str) -> RiskContrib:
+    if o is None: return ZERO
+    live = not o.is_terminal                               # UNKNOWN 视为未终态（保守）
+    rem = (o.ref_price_e4 or 0) * max(0, o.qty - o.filled_qty) if live else 0
+    daily = o.biz in DAILY_BUY and o.trading_day == today
+    return RiskContrib(
+        open_long_e4=rem if o.risk_class is RiskClass.OPEN_LONG else 0,
+        open_short_e4=rem if o.risk_class is RiskClass.OPEN_SHORT else 0,
+        day_buy_open_e4=rem if daily else 0,
+        day_buy_filled_e4=o.filled_amount_e4 if daily else 0,
+        open_orders=1 if live else 0)
+
+def apply_delta(self, old: Order | None, new: Order) -> None:   # after_commit_state 中调用
+    self.state[new.account_id] += contrib(new, self.today) - contrib(old, self.today)
+```
+* 累加器 = Σ contrib(订单)，每次变更只加"新贡献 − 旧贡献"：部分成交、撤单、复活、重启重算结果逐位一致，整数运算零漂移（性质测试 T-FIX-04）。
+* `ref_price_e4` 在下单时确定并持久化（§8.2 规则 4），之后不变，保证差值可逆。
+* 账户市值：`long_mv_e4 = Σ positions.market_value_e4`；`short_mv_e4`：STOCK 恒为 0；CREDIT 取 `slo_market_value_e4`，缺失回退 `slo_debt_e4`，再缺失回退 `Σ CreditDebt(kind=SLO).remaining_amount_e4`，无融券负债为 0。
+* 令牌桶（账户与 owner 两级）惰性补充，无定时器。
+
+### 8.2 检查顺序与规则
+
+| # | 规则 | 适用集合 | 配置键（金额以元为单位的十进制字符串，加载时转 e4） | 拒绝码 | 落库 |
+|---|---|---|---|---|:-:|
+| 1 | Kill Switch：GLOBAL / ACCOUNT / STRATEGY（按订单 owner） | 全部 | `risk_switches` 表（服务接口维护） | `E_RISK_PAUSED` | ✘ |
+| 2 | 报单频率（账户、owner 两级） | 全部 | `orders_per_sec`, `burst` | `E_RISK_RATE` | ✘ |
+| 3 | 标的黑名单（全局 ∪ 账户） | 交易类 | `blacklist` | `E_RISK_BLACKLIST` | ✔ |
+| 4 | 参考价 `ref_price_e4`：LIMIT=价格；买方向市价 = 保护价 > 有效涨停价 > LVC 卖一×(1+滑点) > LVC 最新×(1+滑点)；卖方向市价 = 保护价 > LVC 最新 > LVC 买一 > 有效跌停价 | 交易类 | `market_slippage_bp` | `E_RISK_NO_REF_PRICE` | ✔ |
+| 5 | 单笔数量 / 单笔名义金额 | 交易类 | `max_order_qty`, `max_order_notional_yuan` | `E_RISK_QTY` / `E_RISK_NOTIONAL` | ✔ |
+| 6 | 价格带：限价须在有效 [跌停, 涨停] 内（§6.5 合理性校验无效则跳过）且偏离最新价 ≤ `max_price_deviation_bp` | 交易类 | 同名 | `E_RISK_PRICE_BAND` | ✔ |
+| 7 | 日内买入：`day_buy_filled + day_buy_open + notional ≤ max_daily_buy_notional` | `DAILY_BUY` | `max_daily_buy_notional_yuan` | `E_RISK_DAILY_BUY` | ✔ |
+| 8 | 总敞口：`long_mv + short_mv + open_long + open_short + notional ≤ max_gross_exposure`；`require_position_snapshot=true` 且从未取得快照 → 拒绝 | `OPEN_LONG` ∪ `OPEN_SHORT` | `max_gross_exposure_yuan` | `E_RISK_EXPOSURE` | ✔ |
+| 9 | 两融开仓：`maintenance_ratio_bp ≥ min_maintenance_ratio_bp` | MARGIN_BUY、SHORT_SELL | `min_maintenance_ratio`（如 "1.6"） | `E_RISK_MARGIN_RATIO` | ✔ |
+| 10 | 账户未终态订单数 | 全部 | `max_open_orders` | `E_RISK_OPEN_ORDERS` | ✔ |
+| 11 | 撤单频率 | 撤单 | `cancels_per_sec` | `E_RISK_CANCEL_RATE` | ✘ |
+
+* 滑点为万分比整数：买方向 `ceil(x × (10000 + bp) / 10000)`，卖方向 `floor(x × (10000 − bp) / 10000)`。
+* Kill Switch 生效时 **撤单永远允许**；`pause(..., cancel_open=True)` 额外以 `source=KILL` 撤销范围内全部未终态订单；暂停状态持久化，重启保持。
+* 敞口基线：每次全量对账后刷新资金/持仓/负债缓存，之后由状态型通知与成交维护；缓存超过 60s 未刷新时继续使用旧值并告警。
+
+---
+
+## 9. 行情：Level-1 LVC 与订阅聚合（QuoteHub）
+
+* **级别**：本期只实现 `LEVEL_1`。所有行情入口（订阅、退订、快照、流）带 `level: QuoteLevel = LEVEL_1` 参数；传入 `LEVEL_2` 立即返回 `E_UNSUPPORTED_QUOTE_LEVEL`（不触达 Agent）。`QuoteSnapshot` DTO 带 `level` 字段并预留 Level-2 扩展字段位（§12.6）。
+* **LVC**：`lvc: dict[symbol, LvcEntry{q: QuoteSnapshot, updated_us, stale}]`；Agent `quote` 批帧逐行（§12.6 固定布局 `f=1`）解码、float→e4 转换、O(1) 更新。
+* **订阅聚合**：按 `subscriber_id` 引用计数（Phase 1 订阅者为服务调用方 `ctx.caller_id` 与配置 `static_symbols` 的 `"config"`）；0→1 时向行情源 Agent 批量 `subscribe_quote`（≤500/次）；1→0 时延迟 `unsubscribe_linger_s`（60s）再退订（防抖），同时对所有本地流订阅者执行 `drop_lo(symbols)`。
+* **订阅模式静态配置**：`quotes.sub_mode: per_symbol | whole_market`（不做运行期双向切换）。`whole_market`：行情源 READY 后一次 `subscribe_whole_quote(["SH","SZ"], filter_symbols=当前聚合集合)`，过滤集合变化时只更新过滤表。
+* **重连差量对齐（N-N2）**：行情源 Agent 转 READY 后，以 `register.active_quote_subs` 为实际集合 A、聚合集合为期望集合 D：`subscribe(D − A)`、`unsubscribe(A − D)`；`whole_market` 模式下 `whole_quote_active=false` 则重新全推订阅。Agent 退订时同步 `drop_lo` 本连接调度器中该标的的残留行。
+* **行情源选择与故障切换**：`quotes.source_agents` 优先级列表中首个 READY 的 Agent；源断线 → 全部 LVC 条目置 `stale`，切到下一个源并重放订阅集合；恢复后不回切（避免抖动）。无可用源 → `E_QUOTE_SOURCE_UNAVAILABLE`。
+* **快照**：`get_snapshot` 返回 `{q, age_ms, stale}`；`fallback=true` 且 LVC 缺失 → 向源 Agent `get_market_data(period="tick", count=1)` 即查并回填。
+* **流式**：`stream_quotes()`（§10）为每个调用方建立一个 `LatestValueQueue`（按 symbol 覆盖合并，与 LO 语义一致）；〔P2+〕策略网络推送实现同一 `QuoteSink` 接口。
+* 行情不分配 seq、不持久化、不补发（有损语义，以 LVC 与快照恢复）。
+
+---
+
+## 10. 管理与接入层（Phase 1：`GatewayService` Python async 服务接口）
+
+Phase 1 不引入任何 Web 依赖。`qmt_gateway/service.py` 提供干净的 async 门面，供集成测试、运维脚本（同进程嵌入）与未来上层（〔P2+〕FastAPI 管理面、StrategyHub）调用。门面只做参数整形与 `CallerContext` 透传，业务全部在领域与核心层。
+
+```python
+class GatewayService:
+    # 生命周期
+    @classmethod
+    async def start(cls, config: GatewayConfig, *, clock: Clock | None = None) -> "GatewayService": ...
+    async def stop(self, grace_s: float = 5.0) -> None: ...
+    # 交易
+    async def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult: ...
+    async def cancel_order(self, ctx: CallerContext, account_id: str, *, order_uid: int | None = None,
+                           strategy_id: str | None = None, client_order_id: str | None = None,
+                           client_cancel_id: str | None = None) -> CancelResult: ...
+    async def cancel_all(self, ctx: CallerContext, *, account_id: str | None = None,
+                         strategy_id: str | None = None, symbol: str | None = None) -> CancelAllResult: ...
+    async def get_order(self, ctx: CallerContext, order_uid: int) -> OrderSnapshot: ...
+    async def query_orders(self, ctx: CallerContext, q: OrderQuery) -> list[OrderSnapshot]: ...
+    async def query_trades(self, ctx: CallerContext, q: TradeQuery) -> list[TradeReport]: ...
+    async def resolve_order(self, ctx: CallerContext, order_uid: int, action: Literal["reject", "requery"],
+                            note: str) -> OrderSnapshot: ...
+    # 账户
+    async def get_asset(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> StockAsset | CreditAsset: ...
+    async def get_positions(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> list[Position]: ...
+    async def get_debts(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> list[CreditDebt]: ...
+    async def reconcile(self, ctx: CallerContext, account_id: str) -> ReconResult: ...
+    # 账户事件（seq）
+    async def read_events(self, ctx: CallerContext, account_id: str, after_seq: int,
+                          limit: int = 500, owner: str | None = None) -> list[EventRecord]: ...
+    def stream_events(self, ctx: CallerContext, account_id: str, after_seq: int) -> AsyncIterator[EventRecord | StreamMarker]: ...
+    # 行情（Level-1）
+    async def subscribe_quotes(self, ctx: CallerContext, symbols: list[str],
+                               level: QuoteLevel = QuoteLevel.LEVEL_1) -> SubscribeResult: ...
+    async def unsubscribe_quotes(self, ctx: CallerContext, symbols: list[str],
+                                 level: QuoteLevel = QuoteLevel.LEVEL_1) -> list[str]: ...
+    async def get_snapshot(self, ctx: CallerContext, symbols: list[str], level: QuoteLevel = QuoteLevel.LEVEL_1,
+                           fallback: bool = False) -> dict[str, SnapshotEntry]: ...
+    def stream_quotes(self, ctx: CallerContext, symbols: list[str],
+                      level: QuoteLevel = QuoteLevel.LEVEL_1) -> AsyncIterator[QuoteSnapshot]: ...
+    async def get_instrument_detail(self, ctx: CallerContext, symbol: str, max_age_s: int = 3600) -> InstrumentDetail: ...
+    async def get_market_data(self, ctx: CallerContext, q: MarketDataQuery) -> MarketDataResult: ...
+    # 风控与运维
+    async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False) -> None: ...
+    async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None: ...
+    def risk_status(self, ctx: CallerContext) -> RiskStatus: ...
+    def agents_status(self) -> list[AgentStatus]: ...
+    def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]: ...
+    def health(self) -> Health: ...
+    def metrics_snapshot(self) -> dict[str, float]: ...
+```
+* 错误统一抛出 `GatewayError(code: str, msg: str, data: Any = None)`（`code` 取 §4.7）；〔P2+〕REST 层把它映射为 HTTP 状态与统一错误包络（§13.2）。
+* `CallerContext.internal(name)` 工厂：全部账户、`can_trade=True`、`allowed_owners=None`；测试与运维脚本使用。
+* 变更类操作（`pause/resume/resolve_order/cancel_all/reconcile`）写 `audit_log(actor=ctx.caller_id)`。
+* `stream_events` 基于 `QueueEventSubscriber`（有界 10,000）+ §7.7 追赶式重放；积压超限时迭代器以 `GatewayError(E_BUSY)` 结束，调用方用最后 `seq` 重新订阅即可无缝续接。
+* 网关主入口 `python -m qmt_gateway -c gateway.yaml`：加载配置、`GatewayService.start()`、等待 SIGINT/SIGTERM（Windows：SIGINT/SIGBREAK）后 `stop()`。
+
+---
+
+## 11. 配置（YAML，语言中立）
+
+### 11.1 解析流程
+
+1. `yaml.safe_load(text)` 得到纯数据树（仅 map/list/str/int/float/bool/null）。
+2. **在树上** 展开环境变量：只处理 **字符串标量值**（不处理键），把其中 `${ENV:NAME}` 替换为环境变量原文；不重新解析 YAML，因此口令中的 `#`、`:`、`"`、`*`、`!` 等字符不会破坏结构；变量缺失 → `ConfigError("missing env NAME")`（不输出值）。
+3. `msgspec.convert(tree, GatewayConfig)`：所有 Struct `forbid_unknown_fields=True`、`frozen=True`；未知键（含旧版 `shared_token`、Phase 2+ 的 `strategies`/`strategy_channels`/`admin`）一律拒绝。
+4. 交叉校验（§11.3），金额字符串转 e4。
+
+### 11.2 完整示例（`config/gateway.example.yaml`）
+
+```yaml
+node_id: "1"                              # broker_tag 节点段，[0-9A-Z]
+timezone: Asia/Shanghai
+database:
+  path: /var/lib/qgw/gateway.db
+  event_retention_days: 5
+agent_listen:
+  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"
+  zmq_allow_ips: ["192.168.1.21", "192.168.1.22"]   # 使用 zmq+ 端点时必填
+  codec_preference: [json, msgpack]
+  max_frame_bytes: 33554432
+  hb_interval_ms: 1000
+  hb_timeout_ms: 5000
+  auth_timeout_ms: 3000
+  limits: {max_total_connections: 256, max_preauth_connections: 32, max_connections_per_ip: 16}
+  auth_fail_ban: {max_failures: 5, window_s: 60, ban_s: 300}
+  duplicate_probe_timeout_ms: 500
+  flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
+  rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
+                    query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
+  gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}
+accounts:                                  # 逻辑 account_id → 四元组（provider 继承自 agent）
+  htsc_stock_01:  {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+  htsc_credit_01: {agent_id: htsc-01, broker_account_id: "8880002", account_type: CREDIT, direct_repay_symbol: ""}
+  gj_stock_01:    {agent_id: gj-01,   broker_account_id: "8880001", account_type: STOCK}   # 与 htsc 同号，合法
+orders:
+  qmt_strategy_name: QGW
+  broker_tag_prefix: Q
+  remark_max_len: 24                       # ≥ 11
+  agent_place_ttl_ms: 5000
+  credit_alias_plain_buy_sell: true
+  allow_latest_price: false
+  direct_repay_encoding: amount_float_1102 # | amount_float_1101 | amount_int_1101【VERIFY-18】
+  price_types: {sh_best_enabled: false, market_requires_protect_price: [STAR]}
+  max_order_qty: 1000000
+  cancel_resend_ms: 2000
+  publish_external: false
+recon:
+  grace_ms: 30000
+  requery_ms: 5000
+  confirm_queries: 3
+  periodic_s: 300
+  trading_hours: ["09:15-11:30", "13:00-15:30"]
+  eod_time: "15:40"
+  day_rollover_time: "06:00"
+risk:
+  global: {orders_per_sec: 200, burst: 400, blacklist: []}
+  count_buy_to_return_in_daily_buy: false
+  accounts:
+    htsc_stock_01:
+      max_order_qty: 100000
+      max_order_notional_yuan: "500000"
+      max_daily_buy_notional_yuan: "5000000"
+      max_gross_exposure_yuan: "10000000"
+      max_open_orders: 500
+      orders_per_sec: 20
+      burst: 40
+      cancels_per_sec: 40
+      max_price_deviation_bp: 500
+      market_slippage_bp: 200
+      require_position_snapshot: true
+    htsc_credit_01:
+      max_order_notional_yuan: "300000"
+      max_daily_buy_notional_yuan: "3000000"
+      max_gross_exposure_yuan: "6000000"
+      min_maintenance_ratio: "1.6"
+quotes:
+  source_agents: [htsc-01, gj-01]
+  sub_mode: per_symbol                     # | whole_market（静态，不做运行期切换）
+  static_symbols: []
+  unsubscribe_linger_s: 60
+  stale_after_ms: 10000
+logging: {dir: /var/log/qgw, level: INFO, json: true}
+```
+
+### 11.3 交叉校验
+
+`node_id` 匹配 `^[0-9A-Z]$`；每个 `auth_token` ≥32 字符且全局互不相同；逻辑 `account_id` 匹配 `^[a-z0-9_]{1,32}$`；`(provider, broker_account_id, account_type)` 全局唯一；同一 Agent 内同一资金号只能出现一种类型；账户引用的 Agent 必须存在；`remark_max_len ≥ 11`；`zmq+*` 端点要求 pyzmq 可导入且 `zmq_allow_ips` 非空；`trading_hours` 格式正确且不重叠；`grace_ms ≥ 2 × requery_ms`；风控账户键必须是已配置的逻辑账户；金额字符串为非负十进制且 ≤4 位小数；`quotes.source_agents` 必须存在。
+
+Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
+
+---
+
+## 12. 语言中立契约（Gateway 可被 Rust 零侵入替换，RB §2.5）
+
+### 12.1 冻结范围
+
+未来以 Rust（`tokio + serde_json/rmp-serde + rusqlite`）重写中心 Gateway 时，**大 QMT Agent 与（〔P2+〕）策略端零改动**、**同一份 YAML 与同一个 `gateway.db` 直接复用**。为此冻结三类契约：线协议（§4.1 硬规则 + 本章 DTO）、配置（§11，纯 YAML 数据树 + 显式单位）、持久化（§7.2 DDL，只用 `INTEGER/TEXT`，JSON 列为 UTF-8 文本）。
+
+### 12.2 类型映射
+
+| 契约类型 | JSON | MessagePack | Python（msgspec） | Rust（serde） | SQLite |
+|---|---|---|---|---|---|
+| int64（含 `_e4`、`_us`、`_ms`、seq） | number（整数） | int | `int` | `i64` | INTEGER |
+| float64（仅 Agent 链路观测/下单） | number | float64 | `float` | `f64` | — |
+| string | string | str | `str` | `String` | TEXT |
+| bool | true/false | bool | `bool` | `bool` | INTEGER 0/1 |
+| enum | 大写字符串 | str | `StrEnum` | `#[serde(rename_all="SCREAMING_SNAKE_CASE")] enum` | TEXT |
+| nullable | null 或省略 | nil 或省略 | `T \| None = None`（`omit_defaults`） | `Option<T>` + `skip_serializing_if = "Option::is_none"` | NULL |
+| object（DTO） | object | **map**（禁止数组编码） | `msgspec.Struct`（默认 map） | `rmp_serde::to_vec_named` | TEXT（JSON） |
+
+规则：键名 snake_case；接收方忽略未知键；新增 **可选** 字段属兼容变更；删除/改名/改类型须升级协议主版本 `v`（Gateway 同时支持新旧版本一个发布周期）；DB 迁移只用纯 SQL 脚本 + `PRAGMA user_version`。
+
+### 12.3 事件载荷 DTO（`account_events.payload_json` 与〔P2+〕策略推送共用）
+
+**OrderSnapshot**
+
+| 字段 | 类型 | 可空 | 说明 |
+|---|---|:-:|---|
+| `order_uid` / `version` | int64 | | 订单主键 / 每次可见变化 +1 |
+| `strategy_id` / `client_order_id` | string | | owner 与幂等键 |
+| `account_id` / `account_type` | string / AccountType | | 逻辑账户 |
+| `symbol` / `exchange` | string / `SH\|SZ\|NA` | | 直接还款可为 `""` / `NA` |
+| `biz` / `risk_class` / `side` / `price_type` | enum | | |
+| `price_e4` | int64 | | 市价与非交易类为 0 |
+| `protect_price_e4` | int64 | ✔ | |
+| `qty` | int64 | | DIRECT_REPAY 为 0 |
+| `amount_e4` | int64 | ✔ | 仅 DIRECT_REPAY |
+| `state` / `state_source` / `cancel_state` | enum | | |
+| `filled_qty` / `filled_amount_e4` | int64 | | |
+| `avg_price_e4` | int64 | ✔ | |
+| `broker_tag` | string | | |
+| `broker_order_id` / `broker_status` | string / int32 | ✔ | |
+| `reject_code` / `reject_msg` / `recon_flag` | string | ✔ | |
+| `created_us` / `updated_us` | int64 | | |
+| `tags` | object<string,string> | ✔ | |
+
+**TradeReport**
+
+| 字段 | 类型 | 可空 | 说明 |
+|---|---|:-:|---|
+| `trade_uid` | int64 | | |
+| `order_uid` / `strategy_id` / `client_order_id` | int64 / string / string | ✔ | 外部成交为空 |
+| `account_id` / `symbol` / `exchange` / `trading_day` | string | | |
+| `side` / `biz` | enum | ✔ | |
+| `price_e4` / `qty` / `amount_e4` | int64 | | |
+| `commission_e4` | int64 | ✔ | |
+| `broker_trade_id` / `broker_order_id` | string | | |
+| `trade_time` | string | ✔ | 柜台原样（如 `"093015"`） |
+| `source` | `CALLBACK\|RECON` | | |
+| `recv_us` | int64 | | |
+
+**AckPayload**：`kind: "PLACE"|"CANCEL"`、`accepted: bool`、`order: OrderSnapshot`、`cancel_uid: int64?`、`reason_code: string?`、`reason_msg: string?`。
+**EventRecord**（`read_events` 返回、〔P2+〕网络推送信封映射）：`account_id`、`seq`、`pseq`、`owner_strategy_id?`、`type`（`ack|order_update|trade`）、`order_uid?`、`ts_us`、`payload`（上述对象之一）。
+
+### 12.4 Gateway↔Agent DTO
+
+| DTO | 字段（类型；`?` 表示可空/可省略） |
+|---|---|
+| `Register` | §4.4.3 示例中全部字段：`agent_id, provider, instance_id, auth_token, accounts:[{broker_account_id, account_type}], codecs:[str], agent_version, py_version, dispatch_mode, caps:[str], missing_api:[str], aseq_head:int, retx_low_aseq:int, retx_overflow:bool, active_quote_subs:[str], whole_quote_active:bool, boot_us:int, host` |
+| `RegisterAck` | `session_id, link_epoch:int, instance_gen:int, codec, last_aseq:int, hb_interval_ms:int, hb_timeout_ms:int, max_frame_bytes:int, server_us:int, node_id` |
+| `HbAgent` / `HbGateway` | §4.6 |
+| `DispatchStatus` | `instance_id, evicted:int, boot_us:int, entries:{key:{state, err_code?, err_msg?, sid:int, t_recv_us:int, t_done_us?:int}}` |
+| `BrokerOrder` | `broker_account_id, account_type?, order_sys_id?, exchange?, instrument?, symbol?, status?:int, price?:float, volume?:int, traded_volume?:int, left_volume?:int, traded_price?:float, traded_amount?:float, price_type?:int, op_type?:int, op_name?, side?, remark?, cancel_info?, insert_date?, insert_time?, raw?:object` |
+| `BrokerTrade` | `broker_account_id, account_type?, trade_id, order_sys_id?, exchange?, instrument?, symbol?, price:float, volume:int, amount?:float, commission?:float, trade_date?, trade_time?, remark?, op_type?:int, op_name?, side?, raw?` |
+| `BrokerOrderError` | `broker_account_id?, account_type?, symbol?, remark?, op_type?:int, volume?:number, price?:float, err_msg, raw:object` |
+| `BrokerPosition` | `broker_account_id, account_type?, exchange, instrument, symbol, volume:int, can_use_volume:int, frozen_volume?, yesterday_volume?, on_road_volume?, open_price?, position_cost?, market_value?, last_price?, position_profit?` |
+| `BrokerAccount` | `broker_account_id, account_type, total_asset?, available?, frozen?, market_value?, withdrawable?, position_profit?, commission?` + CREDIT 扩展字段（§12.5） |
+| `BrokerDebt` | `compact_id?, compact_type?:int, exchange?, instrument?, symbol?, open_date?, due_date?, business_vol?, real_compact_vol?, business_balance?, real_compact_balance?, real_compact_interest?` |
+
+Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、float→e4 转换（§6.2）、`traded_amount` 回退、四元组入站翻译。
+
+### 12.5 柜台对象候选属性表（资金、信用、持仓、负债）
+
+| 标准键 | 候选属性（按序） | | 标准键 | 候选属性（按序） |
+|---|---|---|---|---|
+| total_asset | m_dBalance, m_dAsset | | net_asset | m_dAssureAsset |
+| available | m_dAvailable | | total_debt | m_dTotalDebt |
+| frozen | m_dFrozenCash | | fin_debt / slo_debt | m_dFinDebt / m_dSloDebt |
+| market_value | m_dInstrumentValue, m_dStockValue, m_dMarketValue | | slo_market_value | m_dSloMarketValue |
+| withdrawable | m_dFetchBalance | | maintenance_ratio | m_dPerAssurescaleValue |
+| position_profit | m_dPositionProfit, m_dFloatProfit | | available_margin | m_dEnableBailBalance |
+| commission | m_dCommission | | fin_quota_max/enable/used | m_dFinMaxQuota / m_dFinEnableQuota / m_dFinUsedQuota |
+| volume / can_use_volume | m_nVolume / m_nCanUseVolume | | slo_quota_max/enable/used | m_dSloMaxQuota / m_dSloEnableQuota / m_dSloUsedQuota |
+| frozen_volume / yesterday_volume / on_road_volume | m_nFrozenVolume / m_nYesterdayVolume / m_nOnRoadVolume | | slo_sell_balance / used / surplus | m_dSloSellBalance / m_dUsedSloSellBalance / m_dSurplusSloSellBalance |
+| open_price / position_cost | m_dOpenPrice / m_dPositionCost | | assure_enbuy_balance | m_dAssureEnbuyBalance |
+| last_price | m_dLastPrice, m_dSettlementPrice | | fin_fee / slo_fee | m_dFinFee / m_dSloFee |
+| compact_id / compact_type | m_strCompactId / m_eCompactType | | open_date / due_date | m_nOpenDate / m_nRetEndDate（int → "YYYYMMDD"） |
+| business_vol / real_compact_vol | m_nBusinessVol / m_nRealCompactVol | | business_balance / real_compact_balance / real_compact_interest | m_dBusinessBalance / m_dRealCompactBalance / m_dRealCompactInterest |
+
+全部候选名【VERIFY-9/10/11】；维持担保比例源值 scale 由 `maintenance_ratio_scale` 配置（默认源值为倍数，如 2.35）。
+
+### 12.6 行情 DTO
+
+**Agent→Gateway `quote` 行布局（位置数组，带版本号 `f`，冻结）**：帧 `{"t":"quote","ts_us":…,"p":{"f":1,"rows":[row, …]}}`
+
+| 下标 | 字段 | 类型 | 来源（QMT tick 字典） |
+|:-:|---|---|---|
+| 0 | symbol | str | 键 |
+| 1 | exch_ts_ms | int | `time` |
+| 2–6 | last, open, high, low, pre_close | float\|null | `lastPrice, open, high, low, lastClose` |
+| 7 | volume | int\|null | `volume`（单位【VERIFY-24】） |
+| 8 | amount | float\|null | `amount` |
+| 9 | bid_px | [float×5] | `bidPrice` |
+| 10 | bid_vol | [int×5] | `bidVol` |
+| 11 | ask_px | [float×5] | `askPrice` |
+| 12 | ask_vol | [int×5] | `askVol` |
+| 13 | status | int\|null | `stockStatus` |
+
+未知 `f` → 丢弃并告警；新增字段只能以 `f=2` 追加在末尾，Gateway 同时解析 1 与 2。
+
+**QuoteSnapshot（Gateway DTO，map 编码，不使用位置数组）**：`symbol`、`level`（`"LEVEL_1"`）、`exch_ts_ms`、`recv_us`、`last_e4?`、`open_e4?`、`high_e4?`、`low_e4?`、`pre_close_e4?`、`volume?`、`amount_e4?`、`bid_px_e4:[int×5]`、`bid_vol:[int×5]`、`ask_px_e4:[int×5]`、`ask_vol:[int×5]`、`status?`、`stale:bool`、`l2?:object`（Level-2 预留，本期恒为空）。
+
+**InstrumentDetail**：`symbol`、`name?`、`exchange`、`instrument_class?`、`price_tick_e4?`、`up_limit_e4?`、`down_limit_e4?`（未通过 §6.5 合理性校验则为空）、`pre_close_e4?`、`float_volume?`、`total_volume?`、`open_date?`、`expire_date?`、`suspended?:bool`、`raw:object`。
+
+### 12.7 时间与金额命名
+
+* 所有时间戳字段名必须以 `_us`（网关 Unix 微秒）或 `_ms`（交易所原生毫秒）结尾；日期为 8 位字符串 `YYYYMMDD`（`trading_day`、`open_date` 等）；时长/超时配置以 `_ms` 或 `_s` 结尾。
+* 所有金额/价格字段名以 `_e4` 结尾（Agent 链路的 float 观测字段除外，它们只存在于 `Broker*` DTO 与 `place_order` 参数）；比例用 `_bp`（万分比整数）。
+* 契约测试 `tests/contract/test_naming.py` 反射全部 DTO 与 DDL，违反命名即失败。
+
+### 12.8 黄金测试向量（`tests/fixtures/wire_golden/`）
+
+| 文件 | 内容 |
+|---|---|
+| `frames/*.json`、`frames/*.msgpack` | register、register_ack、hb、每个白名单方法的 rpc_req/rpc_resp、order_update、trade、order_error、quote（f=1）、ev_ack 的成对样本 |
+| `events/*.json` | AckPayload、OrderSnapshot、TradeReport 样本 |
+| `fingerprint.csv` | §7.4 规范串 → fingerprint |
+| `e4.csv` | float/十进制字符串 → e4（含 `0.30000000000000004 → 3000`、`3.14159 → 31416`） |
+| `broker_tag.csv` | (prefix, node, day, counter) → tag，及非法 tag 样本 |
+| `sample.db` | 执行 §7.2 DDL 并写入覆盖全部表的样本行的 SQLite 库 |
+| `config/*.yaml` | 合法配置与各类非法配置（含特殊字符口令） |
+
+Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、msgpack 按解码后结构）通过；未来 Rust 实现以同一目录作为零侵入回归基线。
+
+---
+
+## 13. 后续阶段（Phase 2+）架构设计预留
+
+本章内容 **本期不编码、不引入依赖**，只固化接口与约束，保证后续接入不需要重构 Phase 1 代码（Phase 1 核心服务已经去会话化，§7.4、§10）。
+
+### 13.1 预留总览
+
+| 组件 | 复用的 Phase 1 能力 | 新增依赖 |
+|---|---|---|
+| FastAPI 管理与调试面（§13.2） | `GatewayService` 全部方法、`CallerContext`、`GatewayError` | `fastapi`、`uvicorn` |
+| StrategyHub 策略接入层（§13.3） | `EventBus.attach`（§7.7）、`QuoteSink`、`DualPriorityScheduler`、传输层 SPI、协议层信封 | 无（UDS 用标准库） |
+| StrategyClient SDK（§13.3.5） | 协议层、传输层 SPI、DTO | `msgspec`（+ 可选 `pyzmq`） |
+
+### 13.2 管理面（FastAPI，Phase 2+）
+
+* **同 loop 嵌入**：`uvicorn.Server` 子类覆盖 `install_signal_handlers()`（uvicorn < 0.29）与 `capture_signals()`（≥ 0.29）为空操作，以 `asyncio.create_task(server.serve())` 运行在 Gateway 同一事件循环；`Config(loop="none", lifespan="on", access_log=False)`。
+* **鉴权**：`Authorization: Bearer <token>`；配置 `admin.tokens: {name: {token, role: admin|trader|viewer, allowed_accounts?, allowed_owners?}}` → `CallerContext(caller_kind="admin", can_trade=role in {admin, trader})`；口令独立且全局唯一（INV-15）；默认只绑定 `127.0.0.1`。
+* **统一错误包络**：覆盖 `RequestValidationError` 与 `HTTPException` 处理器，所有错误响应体为 `{"error": {"code": "E_...", "msg": "...", "data": null}}`，HTTP 状态取 §4.7。
+* **端点与服务方法一一对应**：
+
+| 方法 | 路径 | `GatewayService` 方法 |
+|---|---|---|
+| POST | `/api/v1/orders` | `place_order`（新建 201，幂等重复 200） |
+| GET | `/api/v1/orders`、`/api/v1/orders/{order_uid}` | `query_orders`、`get_order` |
+| POST | `/api/v1/orders/{order_uid}/cancel`、`/api/v1/orders/cancel_all` | `cancel_order`、`cancel_all` |
+| POST | `/api/v1/orders/{order_uid}/resolve` | `resolve_order` |
+| GET | `/api/v1/trades` | `query_trades` |
+| GET | `/api/v1/accounts/{id}/asset`、`/positions`、`/debts` | `get_asset`、`get_positions`、`get_debts` |
+| POST | `/api/v1/accounts/{id}/reconcile` | `reconcile` |
+| GET | `/api/v1/accounts/{id}/events?after_seq=&limit=&owner=` | `read_events` |
+| GET | `/api/v1/accounts/{id}/events/stream`（SSE，`Last-Event-ID` = seq 续传） | `stream_events` |
+| POST | `/api/v1/quotes/subscribe`、`/api/v1/quotes/unsubscribe`（body 含 `level`） | `subscribe_quotes`、`unsubscribe_quotes`（`LEVEL_2` → 400 `E_UNSUPPORTED_QUOTE_LEVEL`） |
+| GET | `/api/v1/quotes/snapshot?symbols=&level=&fallback=` | `get_snapshot` |
+| GET | `/api/v1/instruments/{symbol}`；POST `/api/v1/market-data` | `get_instrument_detail`、`get_market_data` |
+| POST | `/api/v1/risk/pause`、`/api/v1/risk/resume`；GET `/api/v1/risk` | `pause`、`resume`、`risk_status` |
+| GET | `/api/v1/agents`、`/api/v1/health`、`/metrics` | `agents_status`、`health`、`metrics_snapshot` |
+
+* REST 请求体中的价格/金额接受十进制字符串（如 `"10.23"`）或 `*_e4` 整数；响应只输出 `*_e4`。
+
+### 13.3 策略接入层（StrategyHub + SDK，Phase 2+）
+
+#### 13.3.1 握手 `hello`
+
+```json
+{"v":1,"t":"hello","id":1,"ts_us":...,
+ "p":{"strategy_id":"alpha1","auth_token":"...","client_instance_id":"c2a9...",
+      "accounts":["htsc_stock_01","htsc_credit_01"],
+      "last_seq_map":{"htsc_stock_01":1203,"htsc_credit_01":-1},"seq_epoch":"db-3b9e...",
+      "codecs":["msgpack","json"],"channel_mode":"multiplexed","sdk_version":"0.2.0"}}
+```
+* `last_seq`：`-1` 不补发；`0` 补发保留期内全部；`N` 补发 `seq > N`；`seq_epoch` 与 `meta.db_uuid` 不同 → 全部按 `-1` 处理并发 `resync`。
+* 校验：口令绑定 `strategy_id`；`accounts ⊆` 配置授权；同 `strategy_id` 已有会话按 `duplicate_session: replace|reject`。
+* 服务端构造 `CallerContext(caller_kind="strategy", allowed_accounts=配置, allowed_owners={strategy_id}, observe_all=配置)` 调用 Phase 1 领域服务，补发使用 `EventBus.attach`（§7.7），不需要任何新的一致性机制。
+
+#### 13.3.2 通道模式（见图 3）
+
+* `multiplexed`：单连接（`tcp://`、`unix://`、`zmq+tcp://`），交易/回报 HI + 行情 LO 合并（§3.9）。
+* `split`：主通道只有 HI；行情通道二选一：① 原生 TCP/UDS 订阅流（第二条连接 `hello{role:"quote", session_id, quote_bind_token}` 绑定主会话，token 32B 随机、60s 有效、`compare_digest` 校验）；② ZMQ `XPUB/SUB`：两帧消息 `[b"q.<code>|", payload]`，心跳 `[b"q.__hb__|", …]` 每秒一次，尾部 `|` 防前缀误匹配；**不使用 `CONFLATE`**（全 socket 只留最后一条且不支持多帧，会丢其他标的）；`XPUB SNDHWM=20000` + SDK 消费侧合并。
+* **XPUB 安全**：未配置 CURVE 加密鉴权时只允许绑定 `127.0.0.1` 或 `zmqpub+ipc://`；权威订阅集合只来自已鉴权主通道的 `subscribe` RPC，XPUB 订阅消息仅作指标。
+* `QuoteStreamSink` SPI：`on_quote(snapshot)`、`drop(symbols)`、`close()`；`QuoteHub` 只面向该接口，不感知 XPUB/TCP 差异（ZMQ 细节封装在传输层插件内）。
+
+#### 13.3.3 策略消息目录
+
+| `t` | 方向 | 优先级 | seq | 说明 |
+|---|---|---|:-:|---|
+| `hello` / `hello_ack` | SDK↔GW | HI | | |
+| `ack` / `order_update` / `trade` | GW→SDK | HI | ✔ | `acc`、`seq`、`pseq` 信封字段；payload 见 §12.3 |
+| `replay_done` / `resync` | GW→SDK | HI | | 补发结束 / 需全量重建 |
+| `quote` | GW→SDK | LO（key=symbol） | | `QuoteSnapshot` |
+| `agent_status` / `risk_status` / `alert` | GW→SDK | HI | | 非持久化 |
+| `hb` | 双向 | HI | | GW→SDK 携带 `owner_heads:{acc: 该策略最后 seq}` 供端到端查漏 |
+| `rpc_req` / `rpc_resp` | 双向 | HI | | 方法与 §10 服务接口一一对应 |
+
+#### 13.3.4 策略断线策略
+
+默认 **只告警不撤单**（RB §1.7）；`strategies.<id>.cancel_on_disconnect: true` 时，断线 `disconnect_grace_ms`（3000）内未重连 → 以 `source=DISCONNECT` 撤销该策略自己的未终态订单（无合同编号者 DEFERRED）；会话被替换不触发；Gateway 重启后 `startup_disconnect_grace_s`（30）内未重连同样触发。
+
+#### 13.3.5 SDK 接口草案
+
+`GatewayClient(main_url, strategy_id, auth_token, accounts, channel_mode="auto", codecs=("msgpack","json"), seq_store_path=None)`：`start/close`、`place_order/cancel_order/cancel_all/query_*`、`subscribe(symbols, level="LEVEL_1")`、`get_snapshot`、回调 `on_order_update/on_trade/on_quote/on_ack/on_connection`；至少一次投递：先回调用户再推进并原子持久化 `last_seq_map`；`pseq` 链与 `hb.owner_heads` 双重查漏，异常即自动重连补发。
+
+#### 13.3.6 预留配置键与测试
+
+配置键 `strategies`、`strategy_channels`、`admin` 在 Phase 1 被 `forbid_unknown_fields` 拒绝，Phase 2+ 引入时以新的配置 Struct 版本加入。预留测试族：`T2-HUB-*`（hello、补发切换、重复会话）、`T2-CH-*`（`{tcp, uds, zmq} × {multiplexed, split}` 矩阵、XPUB 主题隔离与安全绑定）、`T2-SDK-*`（至少一次、查漏自愈）、`T2-DSC-*`（断线撤单）、`T2-API-*`（REST 契约、错误包络、SSE 续传、`LEVEL_2` 400）。
+
+---
+
+## 14. 可观测性（Phase 1）
+
+* **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。
+* **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
+* **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER`。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）。
+* `REMARK_NOT_ECHOED` 检测：订单 DONE_OK 后 10s 内无任何带其 tag 的回报，但同账户出现 symbol/side/qty 一致且 remark 为空或不同的外部委托 → 告警（柜台不回显投资备注；**不自动认领**）。
+
+---
+
+## 15. 部署
+
+### 15.1 拓扑 A：Linux Gateway + Windows/VM 大 QMT（推荐）
+
+* Gateway：`uv sync [--extra zmq --extra uvloop]`；systemd 运行 `python -m qmt_gateway -c /etc/qgw/gateway.yaml`；Phase 1 **只开放 Agent 监听端口**（7101，可选 7111），没有任何 HTTP 端口。
+* 防火墙：7101/7111 只允许 QMT 主机 IP（ZMQ 端点另由 `zmq_allow_ips` 强制）；跨网段建议 WireGuard（首期不内建 TLS）。
+* 时间：各机 NTP 同步仅影响日志对齐；正确性不依赖跨机时钟（TTL 用 Agent 本地单调钟，宽限期用 Gateway 时钟）。
+
+### 15.2 拓扑 B：纯单机 Windows
+
+* Gateway 以 NSSM 服务运行，Agent 连 `tcp://127.0.0.1:7101`。
+* 配置了 `zmq+*` 端点时，Gateway 在创建事件循环前设置 `asyncio.WindowsSelectorEventLoopPolicy()`（pyzmq asyncio 需要 selector 循环），否则使用默认 Proactor。
+* 信号：Windows 无 `loop.add_signal_handler`，以 `signal.signal(SIGINT/SIGBREAK, h)` + `loop.call_soon_threadsafe(stop_event.set)` 优雅停止。
+
+```powershell
+nssm install qmt-gateway "C:\qgw\gateway\.venv\Scripts\python.exe" "-m qmt_gateway -c C:\qgw\gateway\gateway.yaml"
+nssm set qmt-gateway AppDirectory C:\qgw\gateway
+nssm set qmt-gateway AppEnvironmentExtra QGW_AGENT_HTSC01_TOKEN=... QGW_AGENT_GJ01_TOKEN=...
+nssm set qmt-gateway AppStdout C:\qgw\gateway\logs\stdout.log
+nssm set qmt-gateway AppStderr C:\qgw\gateway\logs\stderr.log
+nssm set qmt-gateway AppRotateFiles 1
+nssm set qmt-gateway AppRotateBytes 52428800
+nssm set qmt-gateway AppStopMethodConsole 5000
+nssm set qmt-gateway AppExit Default Restart
+nssm set qmt-gateway AppRestartDelay 3000
+nssm set qmt-gateway Start SERVICE_AUTO_START
+nssm start qmt-gateway
+```
+
+### 15.3 大 QMT Agent 部署
+
+1. 解压 `qmt_agent-<ver>.zip` 到 `C:\qgw\agent`，编辑 `agent.json`（`agent_id`、`provider`、口令、`broker_account_id` 列表、`gateway_url`）；账户集合必须与 Gateway 配置精确一致。
+2. 大 QMT 登录目标资金账号；策略编辑器新建 Python 策略，粘贴 `entry_template.py`，修改 `QGW_HOME/CONFIG_PATH`，以 **实盘** 模式运行。
+3. 大 QMT 是 GUI 程序，必须运行在已登录的交互式会话中（不能作为 Windows 服务）：Windows 自动登录 + QMT 启动项 + 策略随终端自动运行（若支持【VERIFY-20】）。
+4. 首次上线：先以默认 `dispatch_mode: bridge` 运行；执行 `tools/qmt_probe` 探针与冒烟（§18）通过后，再在 `agent.json` 显式改为 `direct`。
+5. 每个终端使用独立的 `agent_id` 与口令；误把同一份 `agent.json` 部署到两个终端时，第二个会被 `E_DUPLICATE_AGENT_INSTANCE` 稳定拒绝（§4.4.4）。
+
+### 15.4 安全基线
+
+口令仅经环境变量注入、每主体独立且互不相同；DB 文件 0600；日志脱敏；Agent 账户集合精确校验（防误登账户串单）；ZMQ 端点强制 IP 白名单；预鉴权连接数与单 IP 连接数受限（§3.6）。
+
+---
+
+## 16. 性能预算（目标值，T-PERF 验证）
+
+| 阶段 | p50 | p99 |
+|---|---|---|
+| `GatewayService.place_order` 校验 + 幂等 + 风控（进程内调用） | 15µs | 40µs |
+| SQLite UoW 提交（2 insert + 1 update，WAL+NORMAL） | 60µs | 300µs |
+| 编码 + 写 Agent 链路 | 10µs | 30µs |
+| 千兆 LAN | 100µs | 300µs |
+| Agent 解码（json，Py3.6）+ submit + 线程交接（direct） | 80µs | 500µs |
+| **服务调用 → passorder 被调用（direct，不含 QMT 内部）** | **≤0.3ms** | **≤1.5ms** |
+| bridge 模式附加 | 距下一次 M 回调的时间（行情泵下数十毫秒；最坏为定时器周期） | |
+
+吞吐：Gateway 持续 ≥2000 单/秒（SQLite 约束）；Agent 行情上行 ≥20k 行/秒（批量成帧）。Agent 链路 HOL：行情洪泛 + Gateway 慢读取下，HI 帧入队到写出 p99 <5ms（TCP 与 ZMQ 两种传输）。对账：10,000 委托 / 15,000 成交账户的周期对账，增量短路后每批主循环停顿 <5ms。
+
+---
+
+## 17. 测试矩阵（仅 Phase 1）与需求追溯
+
+层级：U=单元，C=组件（真实 socket/SQLite，进程内），E=端到端（`GatewayService` + 真 `qmt_agent` + `MockQmtBackend`），K=契约（黄金向量），P=性能，S=静态检查。时间相关用例使用可注入假时钟。端到端驱动方是 `GatewayService`（不依赖任何 Web 框架或策略 SDK）。
+
+### 17.1 静态与契约
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-STA-01 | S | 无 `xtquant/miniQMT` 引用；`qmt_agent` 无 `eval/exec/__import__/getattr(非常量)` | AST/grep 为 0 |
+| T-STA-02 | S | import-linter 契约（分层、zmq 不越过传输层） | 通过 |
+| T-STA-03 | S | `core/domain/storage` 无 `threading` | 0 |
+| T-STA-04 | S | Phase 1 边界：`pyproject` 无 `fastapi/uvicorn/pydantic`；`qmt_gateway` 无对应 import；无 `strategy_hub/sdk/uds/zmq_pubsub` 模块 | 0 |
+| T-STA-05 | S | 代码标识符中无 `QuoteL1` 等 `L<n>` 分层/行情缩写；`doc/design.md` 中不出现 `L<n> 传输层/协议层/执行层` 形式（§0.2 术语表与本条的否定性说明除外） | 0 |
+| T-CON-01 | K | 黄金帧往返（JSON 与 msgpack） | 与夹具一致 |
+| T-CON-02 | K | `payload_json` 可被 `json_extract()` 读取并按 §12.3 DTO 解码 | 通过 |
+| T-CON-03 | K | 命名规则（`_us/_ms/_e4/_bp`）反射检查全部 DTO 与 DDL | 0 违例 |
+| T-CON-04 | K | `req_fingerprint` 黄金向量 | 逐字节一致 |
+| T-CON-05 | K | e4 转换黄金向量 | 一致 |
+| T-CON-06 | K | `sample.db` 与 DDL 一致；Gateway 打开样本库可完整恢复 | 通过 |
+| T-CON-07 | K | 线协议硬规则：JSON 首字节 `{`、msgpack 顶层 map、NaN 拒绝、未知字段忽略 | 通过 |
+| T-CON-08 | K | Gateway / Agent 协议常量一致性 | 一致 |
+
+### 17.2 传输层
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-FRM-01 | U | 帧在任意字节边界切分（hypothesis） | 全部正确 |
+| T-FRM-02 | U | 长度 0 / 超限 → 不分配缓冲即断开（tracemalloc 峰值 <1 MiB） | 通过 |
+| T-FRM-03 | C | 握手前 64 KiB、握手后配置上限 | 通过 |
+| T-FRM-04 | U | Agent 与 Gateway 成帧逐字节一致（含 py3.6 容器） | 一致 |
+| T-SCH-01 | U | HI 永远先于 LO | 通过 |
+| T-SCH-02 | U | LO 同键覆盖保持位置、出队为最新值、合并计数 | 通过 |
+| T-SCH-03 | U | hypothesis 随机操作：HI 严格 FIFO 零丢失；LO 出队值为当时最新 | 通过 |
+| T-SCH-04 | P | 5000 键 × 10⁶ 次 push/pop 线性 | 斜率稳定 |
+| T-SCH-05 | U | `drop_lo`/`clear_lo` 清除残留 | 通过 |
+| T-SCH-06 | U | `lo_max_keys` 超限淘汰最老键并计数 | 通过 |
+| T-SCH-07 | U | `push_hi` 超限只返回标志、不在内部关闭 | 通过 |
+| T-TRN-01 | C | `TCP_NODELAY`/keepalive/`TCP_USER_TIMEOUT` 生效 | 通过 |
+| T-TRN-02 | C | `on_connect/on_frame/on_disconnect` 恰好一次（RST、半关闭、重入 close） | 通过 |
+| T-TRN-03 | U | Backoff 抖动区间、上限、稳定归零；`E_DUPLICATE_AGENT_INSTANCE` 固定 30s | 通过 |
+| T-TRN-04 | C | 写出协程：单一唤醒事件，长时间运行任务数恒定；clear 后二次检查无丢唤醒 | 通过 |
+| T-TRN-05 | C | HOL：行情洪泛 + 慢读取下 HI p99 <5ms | 通过 |
+| T-TRN-06 | C | HI 超 `hi_queue_max_bytes` → `slow_consumer` 断开，重连后对账补齐 | 通过 |
+| T-TRN-07 | C | 连接总数/预鉴权/单 IP 上限；空连接超时计入封禁 | 通过 |
+| T-TRN-08 | C | `pause_reading/resume_reading` 入站背压 | 通过 |
+| T-ZMQ-01 | C | 每次连接新 `ROUTING_ID`；`RECONNECT_IVL=-1` 无隐式重连 | 通过 |
+| T-ZMQ-02 | C | 旧身份残留帧被墓碑表丢弃，不串入新会话 | 通过 |
+| T-ZMQ-03 | C | 强制 HWM 满：`zmq.Again` 时 staged_frame 保留，HI 帧计数零丢失 | 通过 |
+| T-ZMQ-04 | C | `EHOSTUNREACH` 只关闭对应会话，writer 协程存活 | 通过 |
+| T-ZMQ-05 | C | 超 `MAXMSGSIZE` 帧被 libzmq 拒绝且进程内存平稳 | 通过 |
+| T-ZMQ-06 | C | ZMQ 慢消费者下 LO 合并仍生效（`coalesced_total>0`）且 HI 时延有界 | 通过 |
+| T-ZMQ-07 | C | `SyncZmqDealerTransport` 通过与 `SyncTcpTransport` 相同的 SPI 一致性套件（阻塞背压、close 唤醒、一次性对象） | 通过 |
+| T-ZMQ-08 | C | `zmq_allow_ips` 白名单生效 | 通过 |
+
+### 17.3 协议与鉴权
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-PRO-01 | U | 信封往返、未知字段忽略 | 通过 |
+| T-PRO-02 | C | 编码协商（Agent 默认 json、msgpack 回退） | 通过 |
+| T-PRO-03 | U | 混合编码帧首字节嗅探 | 通过 |
+| T-PRO-04 | C | RPC 超时；迟到响应丢弃（place/cancel 交 OMS）；会话关闭 pending 失败 | 通过 |
+| T-PRO-05 | C | 在途上限 → `E_BUSY` 且不落库 | 通过 |
+| T-PRO-06 | C | 心跳超时断开；任意帧刷新存活 | 通过 |
+| T-PRO-07 | C | 版本不符 → `E_UNSUPPORTED_VERSION` | 通过 |
+| T-PRO-08 | U | `_json_default`：`Timestamp/datetime/date/datetime64/NaT/numpy 标量/GBK bytes/NaN` | 全部可序列化 |
+| T-AUT-01 | C | 错误口令 → `auth_fail`；业务处理器调用 0 次 | 通过 |
+| T-AUT-02 | C | 3s 未握手断开 | 通过 |
+| T-AUT-03 | C | 握手前业务帧 → `E_UNAUTHENTICATED` | 通过 |
+| T-AUT-04 | U | 已知/未知主体都调用 `hmac.compare_digest` | 通过 |
+| T-AUT-05 | C | 60s 内 5 次失败 → 封禁 300s | 通过 |
+| T-AUT-06 | C | 口令与 `agent_id` 绑定：A 的口令不能注册为 B | 通过 |
+| T-AUT-07 | C | 账户集合多报/少报/类型不符 → `E_FORBIDDEN` + diff | 通过 |
+| T-AUT-08 | E | 旧实例存活时新实例 → `E_DUPLICATE_AGENT_INSTANCE`，旧会话不受影响 | 通过 |
+| T-AUT-09 | C | 旧会话半开 → 500ms 内被替换；同 `instance_id` 重连直接接管不探测 | 通过 |
+| T-AUT-10 | C | 30s 内 3 次替换 → 隔离 60s（`E_AGENT_QUARANTINED`） | 通过 |
+| T-AUT-11 | U | 配置拒绝 `shared_token`、重复口令、<32 字符口令 | 通过 |
+
+### 17.4 执行调度层（qmt_agent）
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-AGT-01 | U | 非白名单 → `E_METHOD_NOT_FOUND`；注册表恰为 11 个业务方法 + `sys.*` | 通过 |
+| T-AGT-02 | U | 参数校验：bool 冒充 int、NaN、未知参数；`DIRECT_REPAY` 条件规则（空 symbol、小数金额、price=0）；`RETURN_STOCK` price=0 | 通过 |
+| T-AGT-03 | C | passorder 抛异常 → `E_QMT_EXCEPTION`，Agent 继续服务 | 通过 |
+| T-AGT-04 | C | 回调规范化异常不传播到宿主 + alert | 通过 |
+| T-AGT-05 | C | direct 优先级：撤单先于排队查询 | 通过 |
+| T-AGT-06 | C | TTL 过期 → `E_DEADLINE_EXCEEDED`，passorder 0 次 | 通过 |
+| T-AGT-07 | C | 重注册窗口（新连接已建、`register_ack` 未到）注入旧纪元请求 → 不执行；断线时排队请求 `DROPPED_STALE` | 通过 |
+| T-AGT-08 | C | 同 `broker_tag` 重复请求：passorder 1 次；passorder 卡 6s 期间读线程照常处理 hb/撤单；全部等待者收到响应 | 通过 |
+| T-AGT-09 | C | `sys.dispatch_status` inline、不被长查询阻塞 | 通过 |
+| T-AGT-10 | C | passorder 卡 11s → DEGRADED → 恢复 | 通过 |
+| T-AGT-11 | C | bridge：RPC 在 Mock M 线程执行（线程 id 断言）、预算生效 | 通过 |
+| T-AGT-12 | C | direct + `subscribe_thread=main` 且无任何行情回调：`run_time` 已注册，订阅在 ≤2 个定时周期内完成 | 通过 |
+| T-AGT-13 | C | 进程注册表：两个 `agent_id` 并存；重启其一不影响另一；旧运行时线程卡死时 `boot()` 仍 <5ms 返回 | 通过 |
+| T-AGT-14 | C | 断链重传：Gateway 恰好一次应用 | 通过 |
+| T-AGT-15 | C | RetxBuffer 4096 溢出 → `retx_overflow` + 全量对账；资金/持仓通知不分配 aseq、不刷盘 | 通过 |
+| T-AGT-16 | S/C | vermin `-t=3.6-` 通过；python:3.6 容器跑 `tests/agent`；基础模式零第三方 import | 通过 |
+| T-AGT-17 | C | 全推 5000 代码回调在 M 线程 <2ms；过滤正确 | 通过 |
+| T-AGT-18 | U | 规范化：候选名回退、合同编号 `"0"`→None、int 日期→字符串、`side` 派生、`m_nAccountType` 映射 | 通过 |
+| T-AGT-19 | C | Mock M 线程忙循环时 `gil_lag` 上报告警 | 通过 |
+| T-AGT-20 | C | 重注册重传期间 M 线程并发产生事件：每连接 aseq 严格递增、无缺口告警 | 通过 |
+| T-AGT-21 | C | 持 `emit_lock` 期间 HI 超限 → 断开重连无死锁（看门狗 10s 内完成） | 通过 |
+| T-AGT-22 | C | 连接代际隔离：旧 writer 阻塞在半开 socket 时新连接帧不经旧 socket、旧帧不进新 socket；`shutdown(SHUT_RDWR)` 使旧 writer ≤`io_timeout_s` 退出 | 通过 |
+| T-AGT-23 | C | `rpc_resp` 超帧上限 → 同步替换为 `E_PAYLOAD_TOO_LARGE`；HI 计数按真实字节 | 通过 |
+| T-AGT-24 | C | `query_orders/query_trades` 的 `only_tags/only_sysids` 过滤 | 通过 |
+
+### 17.5 领域模型
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-MAP-01 | U | biz × account_type → opType 全表（含别名、STOCK 拒两融） | 与 §6.4.1 一致 |
+| T-MAP-02 | U | 报价类型 × 品种 × 交易所矩阵（可转债仅限价） | 与 §6.4.3 一致 |
+| T-MAP-03 | U | 申报单位与整数 tick 校验 | 通过 |
+| T-MAP-04 | U | `DIRECT_REPAY` 三种编码；分精度；`amount_int_1101` 非整元拒绝、绝不取整 | 通过 |
+| T-MAP-05 | U | 新股涨跌停占位值 → 视为无价格笼子，参考价回退 LVC | 通过 |
+| T-FIX-01 | U | `to_e4`：十进制字符串 ≤4 位小数、float 最短表示、四舍五入 | 通过 |
+| T-FIX-02 | U | 整数均价四舍五入 | 通过 |
+| T-FIX-03 | U | 指纹确定性；CREDIT 别名归一前后指纹相同 | 通过 |
+| T-FIX-04 | U | hypothesis：任意事件序列下风控累加器增量结果 == 从头重算 | 恒等 |
+| T-ACC-01 | E | 两券商同资金号共存，订单/事件/风控完全隔离 | 通过 |
+| T-ACC-02 | U | 同 provider 同物理账户映射两个逻辑账户 → 配置拒绝 | 通过 |
+| T-ACC-03 | C | 四元组重映射 → 拒绝启动；删除账户 → `enabled=0` 历史保留 | 通过 |
+| T-ACC-04 | C | 入站路由（有/无 `account_type`）；同 Agent 同号双类型无 caps → 配置拒绝 | 通过 |
+| T-ACC-05 | E | 出站翻译：Mock 收到的 `accountid` 为 `broker_account_id` | 通过 |
+| T-TAG-01 | U | 格式、长度、校验位；穷举单字符替换与相邻换位 | 0 漏检 |
+| T-TAG-02 | C | Gateway 重启后计数器连续 | 通过 |
+| T-TAG-03 | E | 盘中删库重启 → 对账抬升下界 → 新 tag 不与柜台冲突 | 通过 |
+| T-TAG-04 | E | `remark_max_len=8` → `REMARK_TRUNCATED` + DEGRADED | 通过 |
+| T-TAG-05 | U | `parse_tag` 拒绝错前缀/节点/校验；空白与大小写归一 | 通过 |
+| T-TAG-06 | E | 人工单同 tag 不同 symbol → `TAG_CONFLICT`、不认领 | 通过 |
+| T-OSM-01 | U | 表驱动：全部状态 × 全部柜台码 | 与 §7.3 一致 |
+| T-OSM-02 | U | R1 成交早于确认 | 通过 |
+| T-OSM-03 | U | R2 孤儿成交链接 | 通过 |
+| T-OSM-04 | U | R3 撤单中成交 | 通过 |
+| T-OSM-05 | U | R4 撤单被拒只认更新观测 | 通过 |
+| T-OSM-06 | U | 乱序 `[50(newer), 51(older 查询)]` → 不回到 CANCEL_PENDING；FAILED 后忽略旧 51 | 通过 |
+| T-OSM-07 | U | 撤单被拒回调丢失 → 下一次查询（更大 `query_seq`）修复 | 通过 |
+| T-OSM-08 | U | R5 重复回报无事件 | 通过 |
+| T-OSM-09 | U | R6/R7 部成累计、终态后迟到成交 | 通过 |
+| T-OSM-10 | U | hypothesis：同一观测集合任意重排/重复 → 最终状态与成交量收敛（含撤单环与复活） | 通过 |
+| T-OSM-11 | U | GATEWAY 终态复活（含复活到 CANCEL_PENDING）；BROKER 终态吸收 | 通过 |
+| T-OSM-12 | C | 两笔订单 48 阶段合同编号均为 `"0"` → 无唯一索引冲突 | 通过 |
+| T-OSM-13 | C | 同一合同编号分属 SH 与 SZ → 两单共存 | 通过 |
+| T-OSM-14 | C | `TagConflict` → 外部单 + 告警；UoW 提交、aseq 前进、无重传死循环 | 通过 |
+| T-OSM-15 | U | `traded_amount=0` → 价×量回退；同量单调补全 | 通过 |
+| T-OSM-16 | U | `apply_trade` 的 `qty>0` 守卫（非交易类） | 通过 |
+
+### 17.6 持久化、事件、对账
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-DB-01 | C | PRAGMA 生效（wal / synchronous=1 / busy_timeout=5000） | 通过 |
+| T-DB-02 | C | UoW 注入失败回滚：seq 计数恢复、无空洞 | 通过 |
+| T-DB-03 | E | 1000 单负载下在钩子点 kill -9 Gateway 后重启 | 无残留 SUBMITTING；每 tag passorder ≤1；seq 连续 |
+| T-DB-04 | C | 重启恢复 head、owner_last、tag 计数、`query_seq`、风控累加器、Kill Switch、GRACE 进入点 | 通过 |
+| T-DB-05 | C | COMMIT 失败 → SAFE_MODE | 通过 |
+| T-DB-06 | C | 同 cid 重发 → `duplicate=True`；参数不同 → `E_IDEMPOTENCY_CONFLICT`；passorder 1 次 | 通过 |
+| T-DB-07 | C | `after_commit_io` 发送抛异常 → 内存索引已更新，随后回报命中订单而非外部单 | 通过 |
+| T-SEQ-01 | C | 并发下每账户 seq 严格 +1 | 通过 |
+| T-SEQ-02 | C | 5k 事件/秒下随机 100 个时点 `stream_events(after_seq)` → 恰好期望集合、升序、无重复 | 通过 |
+| T-SEQ-03 | C | 超出环形缓存从 DB 补发、分页与流控 | 通过 |
+| T-SEQ-04 | C | 截断 → `resync` 标记 | 通过 |
+| T-SEQ-05 | C | 可见性：`allowed_owners` / `observe_all` | 通过 |
+| T-SEQ-06 | C | 订阅者溢出被摘除 → 以最后 seq 重新订阅无缝续接 | 通过 |
+| T-SEQ-07 | C | `read_events` 分页与 owner 过滤 | 通过 |
+| T-REC-01 | E | passorder 后断链（同实例）→ D6 GRACE → 认领 | 通过 |
+| T-REC-02 | E | 提交后写出前 Gateway 崩溃（同 Agent 实例）→ D1 `E_NOT_DELIVERED`，passorder 0 次 | 通过 |
+| T-REC-03 | E | 排队中断链 → `DROPPED_STALE` → D2 | 通过 |
+| T-REC-04 | E | TTL 过期 → D3 | 通过 |
+| T-REC-05 | E | passorder 抛错 → D4；柜台随后出现 → 复活 | 通过 |
+| T-REC-06 | E | passorder 卡住 → D5，完成前宽限期不计时 | 通过 |
+| T-REC-07 | E | Agent 进程重启 + 在途单隐藏 12s → D7 → 认领，未进入 UNKNOWN | 通过 |
+| T-REC-08 | E | `lose_after_passorder`：<30s 或 <3 次未命中绝不 UNKNOWN；满足后 UNKNOWN；EOD → EXPIRED | 通过 |
+| T-REC-09 | E | UNKNOWN 后迟到回调 → 复活 | 通过 |
+| T-REC-10 | E | 断链期间回调丢失（已成交）→ 对账生成 trade + order_update 并分配 seq | 事件流无缺口 |
+| T-REC-11 | E | 对账屏障：重传事件先于查询响应被应用 | 通过 |
+| T-REC-12 | E | DEFERRED 撤单在认领后自动发送 | 通过 |
+| T-REC-13 | C | 对账中新单 `E_ACCOUNT_NOT_READY`，完成后 READY | 通过 |
+| T-REC-14 | E | 柜台人工委托记为外部单 | 通过 |
+| T-REC-15 | E | 对账查询失败退避重试，3 次告警 | 通过 |
+| T-REC-16 | P | 万单账户周期对账：只有变化项进入 UoW；每批停顿 <5ms；不阻塞下单 | 通过 |
+| T-REC-17 | E | 对账 await 期间收到 `order_error` → 悬空裁决跳过（终态守卫） | 通过 |
+| T-REC-18 | E | GRACE 跨 Agent 重启（`instance_gen` 比较）与跨 Gateway 重启（持久化进入点）均能按时转 UNKNOWN | 通过 |
+| T-REC-19 | E | T4 时 Agent 离线 → 不终结、告警；下一次成功全量对账终结往日订单 | 通过 |
+| T-REC-20 | C | T3 跟进使用 `only_tags` | 通过 |
+
+### 17.7 风控、行情、服务接口、配置、端到端、性能
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-RSK-01..11 | U/C | §8.2 每条规则正反例；瞬时类不落库、决策类落库 + ack | 通过 |
+| T-RSK-12 | C | 敞口/日内买入已满时 `BUY_TO_RETURN` 与各类卖出仍被放行；挂单中的 `BUY_TO_RETURN` 不增加敞口 | 通过 |
+| T-RSK-13 | U | `short_mv` 回退链（STOCK=0、CREDIT 字段缺失回退） | 通过 |
+| T-RSK-14 | C | Kill Switch 三级；暂停中撤单允许；`cancel_open` | 通过 |
+| T-RSK-15 | C | 重启恢复累加器与暂停；UNKNOWN 计入敞口 | 通过 |
+| T-QTE-01 | C | LVC 更新、age/stale、fallback 即查 | 通过 |
+| T-QTE-02 | E | 两调用方同订 → Agent 只订一次；linger 后才退 | 通过 |
+| T-QTE-03 | E | 行情源故障切换、stale、重放订阅 | 通过 |
+| T-QTE-04 | C | `LEVEL_2` 在订阅/退订/快照/流 → `E_UNSUPPORTED_QUOTE_LEVEL`，Agent 调用 0 次 | 通过 |
+| T-QTE-05 | E | `whole_market` 静态模式；运行期无订阅模式切换 | 通过 |
+| T-QTE-06 | E | Agent 闪断重连后差量对齐：僵尸订阅被退订、缺失订阅被补订 | 通过 |
+| T-QTE-07 | C | 退订清除 Agent 调度器与流队列中的 LO 残留 | 通过 |
+| T-QTE-08 | U | 行布局 `f=1` 解码；未知 `f` 丢弃告警 | 通过 |
+| T-SVC-01 | E | `GatewayService.start/stop` 生命周期与资源释放 | 通过 |
+| T-SVC-02 | C | `CallerContext` 授权（`allowed_accounts/allowed_owners/can_trade`） | 通过 |
+| T-SVC-03 | C | `GatewayError` 码与 §4.7 一致 | 通过 |
+| T-SVC-04 | C | 变更类操作写 `audit_log` | 通过 |
+| T-SVC-05 | C | 主入口信号处理优雅停止（Linux SIGTERM / Windows SIGBREAK） | 通过 |
+| T-CFG-01 | U | 示例配置通过；未知键（`shared_token/admin/strategies`）拒绝 | 通过 |
+| T-CFG-02 | U | 解析后展开环境变量：含 `#:"*!` 的口令原样生效；缺失变量报错不泄露值 | 通过 |
+| T-CFG-03 | U | §11.3 交叉校验各条 | 通过 |
+| T-E2E-01 | E | STOCK 全生命周期：限价买 → ack → SUBMITTED → ACCEPTED → 部成 → 全成；持仓更新 | 通过 |
+| T-E2E-02 | E | CREDIT 8 类业务（含分精度直接还款、现券还券）：Mock 收到 opType/orderType/volume 正确、负债变化正确 | 通过 |
+| T-E2E-03 | E | 矩阵：Agent 传输 {tcp, zmq} × 编码 {json, msgpack} × 调度 {bridge, direct} | 全绿 |
+| T-E2E-04 | E | 2 Agent × 3 账户（含跨券商同号）路由隔离 | 通过 |
+| T-E2E-05 | E | 市价类型按交易所映射到 prType | 通过 |
+| T-E2E-06 | E | Agent 运行于真实 Python 3.6（docker）对接宿主 Gateway | 通过 |
+| T-E2E-07 | E | 10 分钟混沌：随机断链、半开、Agent 崩溃、Gateway 重启 | 每 cid ≤1 次 passorder；终态与 Mock 真相一致；事件流无缺口 |
+| T-E2E-08 | E | 同一 `agent.json` 双进程 → 第二个稳定被拒，无翻动、无额外全量对账 | 通过 |
+| T-PERF-01 | P | 服务调用 → passorder 被调用延迟（direct） | 达 §16 |
+| T-PERF-02 | P | 下单吞吐 | ≥2000/s |
+| T-PERF-03 | P | Agent 链路 HOL（TCP 与 ZMQ） | HI p99 <5ms |
+| T-PERF-04 | P | Py3.6 Agent：M 回调耗时、JSON 编码吞吐 | 回调 ≤50µs |
+| T-PERF-05 | P | 万单账户对账增量短路 | 每批 <5ms |
+
+### 17.8 需求追溯（RB → 设计 → 验收）
+
+| RB 条目 | 设计章节 | 验收 |
+|---|---|---|
+| §1.0 Phase 1 范围、`doc/design.md` 交付 | §0.1、§2、§10、§13、§19；本文 | T-STA-04、T-SVC-*、文档评审 |
+| §1.1 移除 miniQMT/xtquant | §2、§5 | T-STA-01 |
+| §1.2 传输层 SPI / 协议层 / 执行调度层、无慢定时器 | §3、§4、§5.3 | T-STA-02、T-TRN-*、T-ZMQ-*、T-AGT-05/11/12、T-PERF-01 |
+| §1.3 multiplexed / split、双优先级调度 | §3.9（Phase 1 用于 Agent 链路）、§13.3.2（策略链路） | T-SCH-*、T-TRN-05、T-ZMQ-06；〔P2+〕T2-CH-* |
+| §1.4 STOCK + CREDIT、opType 映射 | §6 | T-MAP-*、T-E2E-02 |
+| §1.5 部署与口令鉴权 | §4.4、§6.3、§15 | T-AUT-*、T-ACC-* |
+| §1.6 函数白名单 | §5.6、§5.7 | T-AGT-01/02/24 |
+| §1.7 风控、断线、Level-1 / Level-2 预留、分层命名 | §8、§9、§0.2、§13.3.4 | T-RSK-*、T-QTE-04、T-STA-05；〔P2+〕T2-DSC-* |
+| §2.1 下单幂等 | §7.4、§5.5 | T-DB-06、T-AGT-08、T-E2E-07 |
+| §2.2 先落库再转发、PRAGMA、重启恢复 | §7.1、§7.4、§7.10 | T-DB-01/03/04、T-REC-02 |
+| §2.3 账户 seq 与无损补发 | §7.6、§7.7、§13.3.1 | T-SEQ-*；〔P2+〕T2-HUB-* |
+| §2.4 broker_tag 认领、重连对账、防误判窗口 | §6.6、§6.7、§7.9 | T-TAG-*、T-REC-* |
+| §2.5 单 loop、Rust 零侵入替换契约 | §1.3、§4.1、§6.2、§11、§12 | T-STA-03、T-CON-*、T-FIX-* |
+
+---
+
+## 18. 待实测确认清单（VERIFY）与风险
+
+Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT 运行）：打印各回调线程 id、`dir()` 对象属性、注入函数清单、`run_time` 最小周期、remark 回显、`m_nAccountType` 取值；可选"冒烟模式"（需人工确认开关）下一笔远离市价的限价单并撤单，用于决定 `dispatch_mode`。
+
+| ID | 待确认 | 方法 | 不成立时的预案 |
+|---|---|---|---|
+| VERIFY-1 | 回调、行情回调、定时回调同一线程串行 | 探针记录线程 id | 钩子已线程安全（只入队），无需改动 |
+| VERIFY-2 | QMT API 注入在策略全局命名空间 | `collect_api` | 已显式传递，兼容 builtins |
+| VERIFY-3 | passorder 无同步委托号；userOrderId 回显到委托/成交/查询的 `m_strRemark` | 冒烟 | 不回显 → `REMARK_NOT_ECHOED`；悬空单走人工核查 |
+| VERIFY-4 | `quickTrade=2` 在非 handlebar 上下文立即下单 | 冒烟 | 只用 bridge 且在 handlebar 中执行 |
+| VERIFY-5 | 非 M 线程调用 passorder/cancel/查询的安全性 | direct 冒烟 + 压测 | 保持 `bridge` |
+| VERIFY-6 | 回调间宿主释放 GIL | `gil_lag` | bridge + 行情泵 |
+| VERIFY-7 | 重启策略后旧线程存活 | 探针 | 进程注册表已覆盖 |
+| VERIFY-8 | `run_time` 最小周期 | 探针 | `bridge_timer_period` 可配 |
+| VERIFY-9 | 委托/成交对象属性名、方向码、字符串编码 | `dir()` 导出 | 更新候选表 |
+| VERIFY-10 | 普通/信用资金字段、`get_trade_detail_data(acc,"CREDIT","ACCOUNT")`、维持担保比例单位 | 探针 | 更新候选表与 `maintenance_ratio_scale` |
+| VERIFY-11 | 两融负债合约 API 名称与字段 | 探针 | 更新 `get_credit_debts` |
+| VERIFY-12 | msgpack/pyzmq 的 cp36-win_amd64 wheel 版本；libzmq 是否提供 `EVENT_HANDSHAKE_SUCCEEDED`、`RECONNECT_IVL=-1` 语义 | PyPI 核对 + 探针 | 锁定版本；退回 `EVENT_CONNECTED`；或仅用 json/TCP |
+| VERIFY-13 | `subscribe_quote` 签名、`result_type`、回调线程、退订方式 | 探针 | 调整 methods 实现 |
+| VERIFY-14 | `get_instrumentdetail` 键与停牌字段语义 | 探针 | 更新映射 |
+| VERIFY-15 | `orderError_callback` 的 orderArgs 属性 | 冒烟（故意非法单） | 无 remark 时仅告警 |
+| VERIFY-16 | 多次 `set_account` 接收多账户回调 | 探针 | 每账户一个 Agent 策略（不同 `agent_id`，注册表已支持并存） |
+| VERIFY-17 | direct 模式使用 `init` 保存的 ContextInfo 是否有效 | 冒烟 | 保持 bridge |
+| VERIFY-18 | 现券还券/直接还款参数语义（orderType、金额位置与精度） | 券商仿真环境 | `direct_repay_encoding` 三选一 |
+| VERIFY-19 | 市价单保护价传递方式 | 券商文档/仿真 | 配置化 |
+| VERIFY-20 | QMT 启动自动运行策略 | 终端设置 | 运维手册手动启动 |
+| VERIFY-21 | 各券商 remark 字节上限 | 冒烟 | `remark_max_len ≥ 11` 校验 + 截断检测 |
+| VERIFY-22 | `m_nOrderStatus` 码集合是否有额外值 | 长期观测 | 未知码告警已覆盖 |
+| VERIFY-23 | 回调对象是否携带 `m_nAccountType`（取值 2/3） | 探针 | 同 Agent 内资金号保持唯一类型 |
+| VERIFY-24 | tick 字典 `volume` 单位（股/手） | 探针对照柜台 | 行布局升级或单位换算配置 |
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| 跨线程调用 QMT API 不安全 | 崩溃/卡死 | 默认 bridge；direct 需探针冒烟；看门狗 DEGRADED |
+| 柜台不回显投资备注 | 悬空单无法自动认领 | 检测告警 + UNKNOWN 人工流程；合同编号仍可关联在线回报 |
+| GIL 饥饿 | 报单延迟 | `setswitchinterval`、`gil_lag` 监测、bridge + 行情泵 |
+| 同一 `agent.json` 被部署两份 | 互踢与柜台查询风暴 | 存活探测 + `E_DUPLICATE_AGENT_INSTANCE` + 翻动熔断 |
+| SQLite 磁盘故障 | 无法落库 | SAFE_MODE（拒新单、保撤单） |
+| Agent 链路慢读取 | 内存膨胀 | HI 上限断开 + 重传/对账恢复；LO 合并 |
+
+---
+
+## 19. Phase 1 实施里程碑
+
+| 里程碑 | 内容 | 退出标准 |
+|---|---|---|
+| M0 | 本文经复审 `APPROVED` 后发布为 `doc/design.md` | 文档入库；6 张 Mermaid 图渲染通过 |
+| M1 | `domain`（枚举、money、accounts、mapping、symbols、broker_tag、fingerprint、state_machine）、`storage`（DDL、UoW 双钩子、repos）、`transport/framing+sched` | T-MAP、T-FIX、T-TAG-01/05、T-OSM、T-FRM、T-SCH、T-DB-01/02 绿 |
+| M2 | 传输层 TCP + ZMQ（含连接上限）、协议层（信封、编解码、握手、重复实例探测、RPC、心跳、aseq） | T-TRN、T-ZMQ、T-PRO、T-AUT 绿 |
+| M3 | `qmt_agent` 全部（连接代际、调度器、RetxBuffer、投递日志、分派器、方法、规范化、注册表）+ `MockQmtBackend` + Py3.6 校验 | T-AGT 全绿；vermin 通过；python:3.6 容器通过 |
+| M4 | AgentManager（四元组路由、就绪状态机）、OMS、EventBus、Reconciler（增量短路、宽限期、EOD） | T-ACC、T-SEQ、T-REC、T-DB-03/04/06/07、T-E2E-01/02 绿 |
+| M5 | RiskEngine、QuoteHub、`GatewayService`、配置加载与主入口 | T-RSK、T-QTE、T-SVC、T-CFG、T-E2E-03/04/05/08 绿 |
+| M6 | 契约黄金向量、混沌测试、性能基准、部署脚本（systemd/NSSM）、`tools/package_agent.py` | T-CON、T-STA、T-E2E-06/07、T-PERF 达标 |
+| M7 | `tools/qmt_probe` 在目标券商大 QMT 实测，关闭 VERIFY 项并更新默认配置（含 `dispatch_mode`） | VERIFY 清单逐项结论入库 |
