@@ -156,7 +156,7 @@ def test_con_06_sample_db_recovery(tmp_path: Path) -> None:
 node_id: "1"
 timezone: Asia/Shanghai
 database:
-  path: "{db_copy}"
+  path: "{db_copy.as_posix()}"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:0"]
 agents:

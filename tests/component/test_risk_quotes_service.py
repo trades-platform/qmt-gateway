@@ -43,7 +43,7 @@ def _risk_cfg(db_path: Path) -> Any:
         f"""
 node_id: "1"
 database:
-  path: "{db_path}"
+  path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:0"]
 agents:
