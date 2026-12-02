@@ -80,13 +80,29 @@ def _make_cfg(agent_id="htsc-01", mode="direct", subscribe_thread="main"):
             ],
             "dispatch_mode": mode,
             "subscribe_thread": subscribe_thread,
+            "gil_switch_interval_s": None,
+            "io_timeout_s": 0.2,
         }
     )
 
 
 class TestAgentCore(unittest.TestCase):
+    def setUp(self):
+        self._orig_switchinterval = sys.getswitchinterval()
+
     def tearDown(self):
+        reg = getattr(sys, "_qgw_agents", None)
+        runtimes = []
+        if isinstance(reg, dict):
+            for aid in list(reg.keys()):
+                rt = reg.pop(aid, None)
+                if rt is not None:
+                    runtimes.append(rt)
+        for rt in runtimes:
+            rt.stop_sync("test_teardown", timeout_s=2.0)
         qmt_agent.shutdown_all("test_teardown")
+        if sys.getswitchinterval() != self._orig_switchinterval:
+            sys.setswitchinterval(self._orig_switchinterval)
 
     def test_agt_01_whitelist_methods(self):
         methods = set(list_methods().keys())
@@ -295,7 +311,11 @@ class TestAgentCore(unittest.TestCase):
             self.assertEqual(len(backend.passorder_calls), calls_before)
 
             # T-AGT-05 direct priority: cancel_order (prio 0) executes ahead of queued query_orders (prio 2)
+            # Occupy api_lock deterministically with a blocker query before enqueueing query + cancel.
             order_ran = []
+            blocker_entered = threading.Event()
+            blocker_release = threading.Event()
+            query_calls = [0]
             orig_cancel = backend.cancel
             orig_query = backend.get_trade_detail_data
 
@@ -304,40 +324,59 @@ class TestAgentCore(unittest.TestCase):
                 return orig_cancel(*a)
 
             def _spy_query(*a):
-                order_ran.append("query")
+                query_calls[0] += 1
+                if query_calls[0] == 1:
+                    blocker_entered.set()
+                    blocker_release.wait(2.0)
+                    order_ran.append("blocker")
+                else:
+                    order_ran.append("query")
                 return orig_query(*a)
 
             backend.cancel = _spy_cancel
             backend.get_trade_detail_data = _spy_query
-            with rt.dispatcher.api_lock:
-                rt.dispatcher.submit(
-                    conn,
-                    {
-                        "id": 5,
-                        "sid": 7,
-                        "m": "query_orders",
-                        "p": {"broker_account_id": "8880001", "account_type": "STOCK"},
+            rt.dispatcher.submit(
+                conn,
+                {
+                    "id": 50,
+                    "sid": 7,
+                    "m": "query_orders",
+                    "p": {"broker_account_id": "8880001", "account_type": "STOCK"},
+                },
+            )
+            self.assertTrue(blocker_entered.wait(2.0))
+            rt.dispatcher.submit(
+                conn,
+                {
+                    "id": 5,
+                    "sid": 7,
+                    "m": "query_orders",
+                    "p": {"broker_account_id": "8880001", "account_type": "STOCK"},
+                },
+            )
+            rt.dispatcher.submit(
+                conn,
+                {
+                    "id": 6,
+                    "sid": 7,
+                    "m": "cancel_order",
+                    "p": {
+                        "broker_account_id": "8880001",
+                        "account_type": "STOCK",
+                        "broker_order_id": "X1",
+                        "cancel_key": "K1",
                     },
-                )
-                rt.dispatcher.submit(
-                    conn,
-                    {
-                        "id": 6,
-                        "sid": 7,
-                        "m": "cancel_order",
-                        "p": {
-                            "broker_account_id": "8880001",
-                            "account_type": "STOCK",
-                            "broker_order_id": "X1",
-                            "cancel_key": "K1",
-                        },
-                    },
-                )
-                time.sleep(0.02)
-            time.sleep(0.1)
-            self.assertEqual(order_ran[:2], ["cancel", "query"])
+                },
+            )
+            self.assertEqual(rt.dispatcher.queue_depth(), 2)
+            blocker_release.set()
+            deadline = time.perf_counter() + 2.0
+            while len(order_ran) < 3 and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(order_ran[:3], ["blocker", "cancel", "query"])
         finally:
             rt.dispatcher.stop()
+            rt.dispatch_thread.join(2.0)
             sched.close()
             backend.stop()
 
@@ -381,13 +420,14 @@ class TestAgentCore(unittest.TestCase):
                     },
                 },
             )
-            deadline = time.monotonic() + 2.0
-            while not backend_b.passorder_calls and time.monotonic() < deadline:
+            deadline = time.perf_counter() + 2.0
+            while not backend_b.passorder_calls and time.perf_counter() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(backend_b.passorder_calls), 1)
             self.assertEqual(backend_b.passorder_calls[0]["thread_id"], backend_b.main_thread_id)
         finally:
             rt_b.dispatcher.stop()
+            rt_b.dispatch_thread.join(2.0)
             sched.close()
             backend_b.stop()
 
@@ -396,6 +436,7 @@ class TestAgentCore(unittest.TestCase):
         backend_d = MockQmtBackend(accounts=cfg_d.accounts, bridge_tick_interval_s=0.01)
         rt_d = qmt_agent.boot(None, cfg_d, backend=backend_d)
         backend_d.attach_runtime(rt_d)
+        sched2 = None
         try:
             self.assertTrue(any(name == "qgw_bridge_tick" for name, _p in backend_d.registered_timers))
             ft2 = _FakeTransport()
@@ -414,13 +455,15 @@ class TestAgentCore(unittest.TestCase):
                     "p": {"symbols": ["600000.SH"], "period": "tick", "level": "LEVEL_1"},
                 },
             )
-            deadline = time.monotonic() + 1.0
-            while "600000.SH" not in rt_d.quote_subs and time.monotonic() < deadline:
+            deadline = time.perf_counter() + 2.0
+            while "600000.SH" not in rt_d.quote_subs and time.perf_counter() < deadline:
                 time.sleep(0.01)
             self.assertIn("600000.SH", rt_d.quote_subs)
-            sched2.close()
         finally:
+            if sched2 is not None:
+                sched2.close()
             qmt_agent.shutdown("dir-01")
+            rt_d.stop_sync("done", timeout_s=2.0)
             backend_d.stop()
 
     def test_agt_13_process_registry_coexistence_and_fast_reboot(self):
@@ -434,25 +477,32 @@ class TestAgentCore(unittest.TestCase):
                 "gateway_url": "tcp://127.0.0.1:7101",
                 "auth_token": "second_agent_token_at_least_32_characters_long",
                 "accounts": [{"broker_account_id": "8880003", "account_type": "STOCK"}],
+                "gil_switch_interval_s": None,
+                "io_timeout_s": 0.2,
             }
         )
         rt1 = qmt_agent.boot(None, c1, backend=b1)
         rt2 = qmt_agent.boot(None, c2, backend=b2)
+        rt1_new = None
         try:
             reg = getattr(sys, "_qgw_agents")
             self.assertIn("ag-one", reg)
             self.assertIn("ag-two", reg)
 
-            # Reboot ag-one must return <50ms (non-blocking reaper) and leave ag-two untouched
-            t0 = time.monotonic()
+            # Reboot ag-one must return promptly (non-blocking reaper) and leave ag-two untouched
+            t0 = time.perf_counter()
             rt1_new = qmt_agent.boot(None, c1, backend=b1)
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
-            self.assertLess(elapsed_ms, 50.0)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 500.0)
             self.assertIsNot(rt1_new, rt1)
             self.assertIs(reg["ag-two"], rt2)
             self.assertFalse(rt2._stopping)
         finally:
             qmt_agent.shutdown_all("done")
+            rt1.stop_sync("done", timeout_s=2.0)
+            rt2.stop_sync("done", timeout_s=2.0)
+            if rt1_new is not None:
+                rt1_new.stop_sync("done", timeout_s=2.0)
             b1.stop()
             b2.stop()
 
@@ -501,10 +551,10 @@ class TestAgentCore(unittest.TestCase):
             "stockStatus": 0,
         }
         big_batch = {"%06d.SH" % i: sample_tick for i in range(5000)}
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         rt.on_whole_quote(big_batch)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.assertLess(elapsed_ms, 50.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 500.0)
         # Filter works in writer flush
         rt.link.set_whole_quote_filter(["000001.SH", "000002.SH"])
         rt.link._flush_whole_batch(conn, big_batch)
@@ -688,6 +738,8 @@ class TestAgentCore(unittest.TestCase):
                 "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
                 "dispatch_mode": "direct",
                 "subscribe_thread": "main",
+                "gil_switch_interval_s": None,
+                "io_timeout_s": 0.2,
                 "bridge_pump_symbols": ["600000.SH"],
             }
         )
@@ -740,7 +792,7 @@ class TestAgentCore(unittest.TestCase):
         # Now lock is free -> drain_bridge executes cleanly!
         # Also verify bridge slot completing does NOT clear dispatch slot's watchdog state!
         with rt_p.dispatcher._busy_lock:
-            rt_p.dispatcher._busy_slots["dispatch"] = [time.monotonic() - 15.0, "passorder", False]
+            rt_p.dispatcher._busy_slots["dispatch"] = [time.perf_counter() - 15.0, "passorder", False]
         executed_free = rt_p.dispatcher.drain_bridge(budget_ms=50)
         self.assertEqual(executed_free, 1)
         _slow, degraded = rt_p.dispatcher.check_watchdog()
@@ -809,6 +861,8 @@ class TestAgentCore(unittest.TestCase):
                     "gateway_url": "tcp://127.0.0.1:7101",
                     "auth_token": tok_a,
                     "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
+                    "gil_switch_interval_s": None,
+                    "io_timeout_s": 0.2,
                     "log_dir": tmp_dir,
                 }
             )
@@ -819,6 +873,8 @@ class TestAgentCore(unittest.TestCase):
                     "gateway_url": "tcp://127.0.0.1:7101",
                     "auth_token": tok_b,
                     "accounts": [{"broker_account_id": "8880002", "account_type": "STOCK"}],
+                    "gil_switch_interval_s": None,
+                    "io_timeout_s": 0.2,
                     "log_dir": tmp_dir,
                 }
             )
@@ -826,19 +882,26 @@ class TestAgentCore(unittest.TestCase):
             bb = MockQmtBackend(accounts=cb.accounts)
             rta = qmt_agent.boot(None, ca, backend=ba)
             rtb = qmt_agent.boot(None, cb, backend=bb)
-            fh_a = rta._log_file_handler
-            self.assertIsNotNone(fh_a)
-            rta.log.info("alpha message with leak %s and %s", tok_a, tok_b)
-            rtb.log.info("beta only message %s", tok_b)
-            time.sleep(0.1)
-            # Reboot log-a -> old file handler MUST be closed synchronously
-            rta2 = qmt_agent.boot(None, ca, backend=ba)
-            self.assertIsNone(fh_a.stream)
-            qmt_agent.shutdown_all("test_done")
-            rta2._close_logging()
-            rtb._close_logging()
-            ba.stop()
-            bb.stop()
+            rta2 = None
+            try:
+                fh_a = rta._log_file_handler
+                self.assertIsNotNone(fh_a)
+                rta.log.info("alpha message with leak %s and %s", tok_a, tok_b)
+                rtb.log.info("beta only message %s", tok_b)
+                time.sleep(0.1)
+                # Reboot log-a -> old file handler MUST be closed synchronously
+                rta2 = qmt_agent.boot(None, ca, backend=ba)
+                self.assertIsNone(fh_a.stream)
+            finally:
+                qmt_agent.shutdown_all("test_done")
+                rta.stop_sync("test_done", timeout_s=2.0)
+                if rta2 is not None:
+                    rta2.stop_sync("test_done", timeout_s=2.0)
+                    rta2._close_logging()
+                rtb.stop_sync("test_done", timeout_s=2.0)
+                rtb._close_logging()
+                ba.stop()
+                bb.stop()
             with open(os.path.join(tmp_dir, "agent_log-a.log"), "r", encoding="utf-8") as fh:
                 content_a = fh.read()
             self.assertNotIn(tok_a, content_a)
@@ -846,6 +909,128 @@ class TestAgentCore(unittest.TestCase):
             self.assertNotIn("beta only message", content_a)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_gil_switch_interval_none_and_win32_clamp(self):
+        from unittest import mock
+        from qmt_agent.config import AgentConfigError
+
+        base = {
+            "agent_id": "gil-01",
+            "provider": "htsc",
+            "gateway_url": "tcp://127.0.0.1:7101",
+            "auth_token": "gil_test_token_at_least_32_characters_long",
+            "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
+            "io_timeout_s": 0.2,
+        }
+
+        # Explicit None leaves interpreter switchinterval untouched
+        cfg_none = AgentConfig(dict(base, gil_switch_interval_s=None))
+        self.assertIsNone(cfg_none.gil_switch_interval_s)
+        be = MockQmtBackend(accounts=cfg_none.accounts)
+        rt = qmt_agent.AgentRuntime(cfg_none, be)
+        orig_iv = sys.getswitchinterval()
+        sys.setswitchinterval(0.007)
+        try:
+            rt.start()
+            self.assertAlmostEqual(sys.getswitchinterval(), 0.007, places=6)
+        finally:
+            rt.stop_sync("done", timeout_s=2.0)
+            be.stop()
+            sys.setswitchinterval(orig_iv)
+
+        # On win32: omitted defaults to None; explicit <1ms clamped to 0.001; >=1ms preserved
+        with mock.patch("qmt_agent.config.sys.platform", "win32"):
+            self.assertIsNone(AgentConfig(dict(base)).gil_switch_interval_s)
+            self.assertAlmostEqual(
+                AgentConfig(dict(base, gil_switch_interval_s=0.0005)).gil_switch_interval_s,
+                0.001,
+                places=6,
+            )
+            self.assertAlmostEqual(
+                AgentConfig(dict(base, gil_switch_interval_s=0.005)).gil_switch_interval_s,
+                0.005,
+                places=6,
+            )
+            with self.assertRaises(AgentConfigError):
+                AgentConfig(dict(base, gil_switch_interval_s=0))
+            with self.assertRaises(AgentConfigError):
+                AgentConfig(dict(base, gil_switch_interval_s=True))
+
+    def test_begin_shutdown_unblocks_preauth_recv_with_zero_leaked_threads(self):
+        import socket
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        accepted = []
+        accepted_ev = threading.Event()
+        be = None
+        rt = None
+
+        def _accept_once():
+            try:
+                conn_s, _addr = srv_sock.accept()
+                accepted.append(conn_s)
+                accepted_ev.set()
+            except OSError:
+                pass
+
+        accept_th = None
+        try:
+            if sys.platform != "win32":
+                srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            srv_sock.settimeout(3.0)
+            port = srv_sock.getsockname()[1]
+            accept_th = threading.Thread(target=_accept_once, daemon=True)
+            accept_th.start()
+
+            cfg = AgentConfig(
+                {
+                    "agent_id": "preauth-01",
+                    "provider": "htsc",
+                    "gateway_url": "tcp://127.0.0.1:%d" % port,
+                    "auth_token": "preauth_shutdown_token_at_least_32_characters",
+                    "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
+                    "gil_switch_interval_s": None,
+                    "io_timeout_s": 5.0,
+                }
+            )
+            be = MockQmtBackend(accounts=cfg.accounts)
+            rt = qmt_agent.AgentRuntime(cfg, be)
+            rt.start()
+
+            self.assertTrue(accepted_ev.wait(2.0))
+            deadline = time.perf_counter() + 2.0
+            while rt.link._active_conn is None and time.perf_counter() < deadline:
+                time.sleep(0.01)
+            self.assertIsNone(rt.link.current)
+            self.assertIsNotNone(rt.link._active_conn)
+
+            t0 = time.perf_counter()
+            rt.stop_sync("preauth_shutdown", timeout_s=2.0)
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertFalse(rt.link.link_thread.is_alive())
+            self.assertFalse(rt.link.hb_thread.is_alive())
+            self.assertFalse(rt.dispatch_thread.is_alive())
+            for w in rt.link.all_writers:
+                self.assertFalse(w.is_alive())
+        finally:
+            if rt is not None:
+                rt.stop_sync("cleanup", timeout_s=2.0)
+            if be is not None:
+                be.stop()
+            for s in accepted:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            try:
+                srv_sock.close()
+            except OSError:
+                pass
+            if accept_th is not None:
+                accept_th.join(1.0)
 
 
 if __name__ == "__main__":

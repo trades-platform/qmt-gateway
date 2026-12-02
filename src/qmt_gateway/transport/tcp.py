@@ -236,14 +236,23 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                 self._transport.abort()
             else:
                 # Flush queued HI control frames (e.g. auth_fail / bye) before closing TCP
-                while self._sched.has_hi() and self._transport.get_write_buffer_size() < self._opts.hi_write_watermark:
-                    f = self._sched.pop_hi()
-                    if f is None:
-                        break
-                    self._transport.writelines((_LEN.pack(len(f)), f))
-                    self._frames_out += 1
-                    self._bytes_out += 4 + len(f)
-                self._transport.close()
+                try:
+                    while (
+                        self._sched.has_hi()
+                        and self._transport.get_write_buffer_size() < self._opts.hi_write_watermark
+                    ):
+                        f = self._sched.pop_hi()
+                        if f is None:
+                            break
+                        self._transport.writelines((_LEN.pack(len(f)), f))
+                        self._frames_out += 1
+                        self._bytes_out += 4 + len(f)
+                except OSError:
+                    pass
+                try:
+                    self._transport.close()
+                except OSError:
+                    pass
         if self._admitted and not self._disconnect_fired and self._transport is None:
             self._disconnect_fired = True
             self._limiter.release(self.remote_ip, was_authenticated=self._authenticated)
@@ -355,14 +364,30 @@ class TcpServerTransport(ServerTransport):
     async def stop(self, grace_s: float = 1.0) -> None:
         if self._server is not None:
             self._server.close()
-        for session in list(self._sessions):
+        sessions = list(self._sessions)
+        for session in sessions:
             session.close("server_stop")
         if self._server is not None:
             try:
                 await asyncio.wait_for(self._server.wait_closed(), timeout=max(0.1, grace_s))
             except asyncio.TimeoutError:
-                pass
+                for session in list(self._sessions):
+                    if session._transport is not None:
+                        try:
+                            session._transport.abort()
+                        except OSError:
+                            pass
             self._server = None
+        all_sessions = set(sessions) | set(self._sessions)
+        writer_tasks = [
+            session._writer_task
+            for session in all_sessions
+            if session._writer_task is not None and not session._writer_task.done()
+        ]
+        if writer_tasks:
+            for t in writer_tasks:
+                t.cancel()
+            await asyncio.gather(*writer_tasks, return_exceptions=True)
 
     @property
     def bound_address(self) -> str:

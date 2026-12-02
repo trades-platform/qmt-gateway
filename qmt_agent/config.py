@@ -2,6 +2,8 @@
 """Standard-library JSON configuration loader and validator for qmt_agent (§5.12)."""
 
 import json
+import math
+import sys
 
 from qmt_agent.compat import has_zmq, parse_gateway_url
 from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
@@ -111,9 +113,23 @@ class AgentConfig(object):
         if self.subscribe_thread not in ("main", "any"):
             raise AgentConfigError("subscribe_thread must be 'main' or 'any'")
 
-        self.gil_switch_interval_s = float(data.get("gil_switch_interval_s", 0.0005))
-        if self.gil_switch_interval_s <= 0:
-            raise AgentConfigError("gil_switch_interval_s must be > 0")
+        if "gil_switch_interval_s" in data:
+            raw_iv = data["gil_switch_interval_s"]
+        else:
+            # On Windows, CPython condvar.h truncates (DWORD)(us/1000); leaving None preserves safe 5ms default.
+            raw_iv = None if sys.platform == "win32" else 0.0005
+        if raw_iv is None:
+            self.gil_switch_interval_s = None
+        else:
+            if isinstance(raw_iv, bool):
+                raise AgentConfigError("gil_switch_interval_s must be > 0 or null")
+            iv = float(raw_iv)
+            if not (iv > 0 and math.isfinite(iv)):
+                raise AgentConfigError("gil_switch_interval_s must be > 0 or null")
+            if sys.platform == "win32":
+                # CPython win32 condvar.h truncates (DWORD)(us/1000); <1ms becomes 0ms busy-poll storm.
+                iv = max(iv, 0.001)
+            self.gil_switch_interval_s = iv
 
         self.bridge_timer_period = str(data.get("bridge_timer_period", "1nSecond"))
         self.bridge_drain_budget_ms = int(data.get("bridge_drain_budget_ms", 20))

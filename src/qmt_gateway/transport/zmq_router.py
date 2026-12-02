@@ -694,19 +694,24 @@ class ZmqDealerClientTransport(ClientTransport):
         self._writer_task = loop.create_task(self._write_loop())
 
     async def _read_loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            return
         try:
             while not self._closed:
-                frame = await self._sock.recv()
+                frame = await sock.recv()
                 if not self._closed:
                     self._handler.on_frame(frame)
         except asyncio.CancelledError:
             pass
-        except zmq.ZMQError:
-            self.close("zmq_error")
+        except (zmq.ZMQError, OSError):
+            if not self._closed:
+                self.close("zmq_error")
 
     async def _write_loop(self) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            return
         staged: bytes | None = None
         backoff = MicroBackoff()
         try:
@@ -719,7 +724,7 @@ class ZmqDealerClientTransport(ClientTransport):
                     await self._wake.wait()
                     continue
                 try:
-                    await self._sock.send(f, flags=zmq.NOBLOCK, copy=False)
+                    await sock.send(f, flags=zmq.NOBLOCK, copy=False)
                     staged = None
                     backoff.reset()
                 except zmq.Again:
@@ -727,8 +732,9 @@ class ZmqDealerClientTransport(ClientTransport):
                     await asyncio.sleep(backoff.next())
         except asyncio.CancelledError:
             pass
-        except zmq.ZMQError:
-            self.close("zmq_error")
+        except (zmq.ZMQError, OSError):
+            if not self._closed:
+                self.close("zmq_error")
 
     def send(
         self,
@@ -751,21 +757,49 @@ class ZmqDealerClientTransport(ClientTransport):
             return
         self._closed = True
         self._wake.set()
-        for t in (self._reader_task, self._writer_task):
-            if t is not None and not t.done():
-                t.cancel()
-        if self._sock is not None:
-            try:
-                self._sock.close(linger=0)
-            except Exception:
-                pass
-            self._sock = None
-        if self._ctx is not None:
-            try:
-                self._ctx.destroy(linger=0)
-            except Exception:
-                pass
-            self._ctx = None
+        pending = [t for t in (self._reader_task, self._writer_task) if t is not None and not t.done()]
+        for t in pending:
+            t.cancel()
+        self._reader_task = None
+        self._writer_task = None
+
+        sock = self._sock
+        self._sock = None
+        ctx = self._ctx
+        self._ctx = None
+
+        def _finalize() -> None:
+            if sock is not None:
+                try:
+                    sock.close(linger=0)
+                except Exception:
+                    pass
+            if ctx is not None:
+                try:
+                    ctx.destroy(linger=0)
+                except Exception:
+                    pass
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop_open = not loop.is_closed()
+        except RuntimeError:
+            loop_open = False
+
+        if pending and loop_open:
+            remaining = len(pending)
+
+            def _on_task_done(_t: asyncio.Task[None]) -> None:
+                nonlocal remaining
+                remaining -= 1
+                if remaining <= 0:
+                    _finalize()
+
+            for t in pending:
+                t.add_done_callback(_on_task_done)
+        else:
+            _finalize()
+
         if not self._disconnect_fired:
             self._disconnect_fired = True
             self._handler.on_disconnect(reason)

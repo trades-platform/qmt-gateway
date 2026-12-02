@@ -64,7 +64,7 @@ class Database:
 
     def open_readonly(self) -> sqlite3.Connection:
         """Open a separate read-only connection suitable for asyncio.to_thread queries."""
-        uri = f"file:{self.path}?mode=ro"
+        uri = f"{self.path.resolve().as_uri()}?mode=ro"
         ro = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
         ro.row_factory = sqlite3.Row
         ro.execute("PRAGMA query_only = ON")
@@ -185,7 +185,7 @@ class UnitOfWork:
             self._rollback()
             return False
 
-        t0 = time.monotonic_ns()
+        t0 = time.perf_counter_ns()
         try:
             if self.db._inject_commit_error is not None:
                 err = self.db._inject_commit_error
@@ -197,7 +197,7 @@ class UnitOfWork:
             self.db.enter_safe_mode(f"commit_failed: {err}")
             raise
 
-        dur_us = (time.monotonic_ns() - t0) // 1_000
+        dur_us = (time.perf_counter_ns() - t0) // 1_000
         self.db.commit_durations_us.append(dur_us)
         if len(self.db.commit_durations_us) > 4096:
             del self.db.commit_durations_us[:2048]

@@ -4,6 +4,7 @@
 import socket
 import threading
 
+from qmt_agent.compat import mono
 from qmt_agent.constants import PREAUTH_MAX_FRAME_BYTES
 from qmt_agent.framing import (
     ConnectError,
@@ -84,26 +85,73 @@ class SyncTcpTransport(SyncTransport):
             self._started = True
 
         try:
-            sock = socket.create_connection((self._host, self._port), timeout=float(timeout_s))
+            infos = socket.getaddrinfo(self._host, self._port, 0, socket.SOCK_STREAM)
         except OSError as exc:
             self.close("connect_error")
-            raise ConnectError("TCP connect failed (%s:%d): %s" % (self._host, self._port, exc))
+            raise ConnectError("TCP resolve failed (%s:%d): %s" % (self._host, self._port, exc))
 
-        apply_tcp_sockopts(
-            sock,
-            idle_ms=self._keepalive_idle_ms,
-            interval_ms=self._keepalive_interval_ms,
-        )
-        sock.settimeout(self._io_timeout_s)
+        if not infos:
+            self.close("connect_error")
+            raise ConnectError("TCP resolve returned no addresses (%s:%d)" % (self._host, self._port))
+
+        deadline = mono() + float(timeout_s)
+        last_exc = None
+        connected_sock = None
+        for af, socktype, proto, _canonname, sa in infos:
+            sock = None
+            try:
+                rem = max(0.05, deadline - mono())
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(rem)
+                # Register self._sock before blocking connect() so cross-thread close() interrupts Windows SYN retries.
+                with self._close_lock:
+                    if self._closed:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                        raise ConnectError("closed during connect")
+                    self._sock = sock
+                sock.connect(sa)
+                connected_sock = sock
+                break
+            except ConnectError:
+                raise
+            except OSError as exc:
+                last_exc = exc
+                with self._close_lock:
+                    if self._sock is sock:
+                        self._sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                if self._closed:
+                    raise ConnectError("closed during connect")
+
+        if connected_sock is None:
+            self.close("connect_error")
+            raise ConnectError("TCP connect failed (%s:%d): %s" % (self._host, self._port, last_exc))
+
+        try:
+            apply_tcp_sockopts(
+                connected_sock,
+                idle_ms=self._keepalive_idle_ms,
+                interval_ms=self._keepalive_interval_ms,
+            )
+            connected_sock.settimeout(self._io_timeout_s)
+        except OSError as exc:
+            self.close("connect_error")
+            raise ConnectError("TCP sockopt failed (%s:%d): %s" % (self._host, self._port, exc))
 
         with self._close_lock:
             if self._closed:
                 try:
-                    sock.close()
+                    connected_sock.close()
                 except OSError:
                     pass
                 raise ConnectError("closed during connect")
-            self._sock = sock
 
     def set_max_frame_bytes(self, n):
         if n <= 0:

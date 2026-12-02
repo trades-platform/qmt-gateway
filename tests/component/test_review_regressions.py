@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -48,6 +49,15 @@ from qmt_gateway.transport.zmq_router import ZmqRouterServerTransport
 
 TOK_A = "review_reg_token_a_must_be_at_least_32_characters"
 TOK_B = "review_reg_token_b_must_be_at_least_32_characters"
+
+
+async def _wait_until(pred: Any, timeout: float = 5.0, interval: float = 0.01) -> None:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
+        if pred():
+            return
+        await asyncio.sleep(interval)
+    raise AssertionError(f"condition not met within {timeout}s")
 
 
 def _cfg(
@@ -256,14 +266,9 @@ async def _connect_ready_agent(
     cli = _MiniClient(svc.bound_addresses[0])
     await cli.connect()
     cli.send(t=MSG_REGISTER, id=1, p=_reg_payload(agent_id, provider, token, accts))
-    await cli.recv_type(MSG_REGISTER_ACK)
+    await cli.recv_type(MSG_REGISTER_ACK, timeout=5.0)
     logical = [a.account_id for a in svc._app.router.accounts_for_agent(agent_id)]
-    deadline = asyncio.get_running_loop().time() + 3.0
-    while asyncio.get_running_loop().time() < deadline:
-        if all(svc._app.agents.account_state(a) is AccountReadiness.READY for a in logical):
-            break
-        await asyncio.sleep(0.02)
-    assert all(svc._app.agents.account_state(a) is AccountReadiness.READY for a in logical)
+    await _wait_until(lambda: all(svc._app.agents.account_state(a) is AccountReadiness.READY for a in logical))
     return cli
 
 
@@ -271,7 +276,9 @@ async def test_opus_p0_1_same_uow_multi_trades_overlay_optimistic_lock_and_closi
     """Opus P0-1: multiple trades/mutations to the same order in ONE UoW accumulate cleanly,
     produce monotonic versions, zero risk drift, and enforce optimistic lock version checks."""
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "p01.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "p01.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
     ctx = CallerContext.internal("p01")
     cli = await _connect_ready_agent(svc)
     try:
@@ -283,7 +290,7 @@ async def test_opus_p0_1_same_uow_multi_trades_overlay_optimistic_lock_and_closi
         )
         uid = r.order.order_uid
         tag = r.order.broker_tag
-        await asyncio.sleep(0.05)  # place_order RPC -> SUBMITTED
+        await _wait_until(lambda: app.oms.get_or_load(uid).state is OrderState.SUBMITTED)  # type: ignore[union-attr]
 
         # Same UoW: trade T1 claims sysid via broker_tag (qty=100), trade T2 matches via overlay by_broker
         # WITHOUT remark (qty=100) -> both MUST accumulate to filled_qty=200, distinct versions, zero risk drift!
@@ -348,7 +355,9 @@ async def test_opus_p0_1_same_uow_multi_trades_overlay_optimistic_lock_and_closi
             ctx,
             PlaceOrderCmd("s1", "cid-d1-eod", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
         )
-        await asyncio.sleep(0.05)
+        await _wait_until(
+            lambda: app.oms.get_or_load(r2.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
+        )
         link = app.agents.current_link("htsc-01")
         assert link is not None
         o2 = app.oms.get_or_load(r2.order.order_uid)
@@ -370,7 +379,9 @@ async def test_opus_p0_4_trade_first_sysid_claim_links_orphan_and_flushes_deferr
     """Opus P0-4: when sysid is first claimed via ingest_trade, prior ORPHAN trades MUST link
     and DEFERRED cancel MUST be dispatched to agent immediately."""
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "p04.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "p04.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
     ctx = CallerContext.internal("p04")
     cli = await _connect_ready_agent(svc)
     try:
@@ -382,7 +393,7 @@ async def test_opus_p0_4_trade_first_sysid_claim_links_orphan_and_flushes_deferr
         )
         uid = r.order.order_uid
         tag = r.order.broker_tag
-        await asyncio.sleep(0.05)
+        await _wait_until(lambda: app.oms.get_or_load(uid).state is OrderState.SUBMITTED)  # type: ignore[union-attr]
 
         # Cancel before sysid arrives -> DEFERRED
         cr = await svc.cancel_order(ctx, "htsc_stock_01", order_uid=uid)
@@ -424,7 +435,7 @@ async def test_opus_p0_4_trade_first_sysid_claim_links_orphan_and_flushes_deferr
             app.oms.ingest_trade(uow, acct, ta, "CALLBACK")
             app.oms.ingest_trade(uow, acct, tb, "CALLBACK")
 
-        await asyncio.sleep(0.1)
+        await _wait_until(lambda: any(req[1] == "cancel_order" for req in cli.rpc_reqs))
         o_now = app.oms.get_or_load(uid)
         assert o_now is not None
         assert o_now.broker_order_id == "SYS_CLAIM"
@@ -445,7 +456,9 @@ async def test_opus_p1_1_order_error_guard(tmp_path: Path) -> None:
     """Opus P1-1: order_error only rejects SUBMITTING/SUBMITTED/UNKNOWN without sysid/fills;
     ACCEPTED/PARTIALLY_FILLED/CANCEL_PENDING are protected and emit ORDER_ERROR_IGNORED."""
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "p11.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "p11.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
     ctx = CallerContext.internal("p11")
     cli = await _connect_ready_agent(svc)
     try:
@@ -457,7 +470,9 @@ async def test_opus_p1_1_order_error_guard(tmp_path: Path) -> None:
             ctx,
             PlaceOrderCmd("s1", "cid-oe1", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
         )
-        await asyncio.sleep(0.05)
+        await _wait_until(
+            lambda: app.oms.get_or_load(r1.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
+        )
         with UnitOfWork(app.db) as uow:
             app.oms.ingest_order_error(
                 uow, acct, BrokerOrderErrorDTO(err_msg="rejected pre-broker", raw={}, remark=r1.order.broker_tag)
@@ -470,7 +485,9 @@ async def test_opus_p1_1_order_error_guard(tmp_path: Path) -> None:
             ctx,
             PlaceOrderCmd("s1", "cid-oe2", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=300, price_e4=100_000),
         )
-        await asyncio.sleep(0.05)
+        await _wait_until(
+            lambda: app.oms.get_or_load(r2.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
+        )
         with UnitOfWork(app.db) as uow:
             app.oms.ingest_order(
                 uow,
@@ -514,6 +531,7 @@ async def test_opus_p1_2_grace_hit_status_48_zero_sysid_and_miss_interval(tmp_pa
         _cfg(tmp_path / "p12.db", grace_ms=1000, requery_ms=500, confirm_queries=2),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     ctx = CallerContext.internal("p12")
     cli = await _connect_ready_agent(svc)
@@ -526,7 +544,7 @@ async def test_opus_p1_2_grace_hit_status_48_zero_sysid_and_miss_interval(tmp_pa
         )
         uid = r.order.order_uid
         tag = r.order.broker_tag
-        await asyncio.sleep(0.05)
+        await _wait_until(lambda: app.oms.get_or_load(uid).state is OrderState.SUBMITTED)  # type: ignore[union-attr]
 
         link = app.agents.current_link("htsc-01")
         assert link is not None
@@ -604,7 +622,9 @@ async def test_opus_p1_4_chunked_dispatch_status_and_only_tags(tmp_path: Path) -
     """Opus P1-4: >2000 dangling orders chunk sys.dispatch_status (<=2000) and >1000 GRACE orders
     chunk only_tags (<=1000)."""
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "p14.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "p14.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
     cli = await _connect_ready_agent(svc)
     try:
         app = svc._app
@@ -693,15 +713,14 @@ async def test_opus_p0_2_ticker_nonblocking_linger_and_rpc_wait_for_fallback(tmp
         # 1) Failing unsubscribe_quote during Ticker -> Ticker MUST survive and emit QUOTE_UNSUB_FAILED
         await svc.unsubscribe_quotes(ctx, ["600000.SH"])
         clock.advance(2.0)
-        await asyncio.sleep(0.25)
+        await _wait_until(lambda: any(a.code == "QUOTE_UNSUB_FAILED" for a in svc.health().recent_alerts))
         assert app._ticker_task is not None and not app._ticker_task.done()
-        assert any(a.code == "QUOTE_UNSUB_FAILED" for a in svc.health().recent_alerts)
 
         # 2) Hanging unsubscribe_quote during Ticker -> Ticker STILL ticks and scans other RPC timeouts!
         await svc.subscribe_quotes(ctx, ["000001.SZ"])
         await svc.unsubscribe_quotes(ctx, ["000001.SZ"])
         clock.advance(2.0)
-        await asyncio.wait_for(hang_started.wait(), timeout=2.0)
+        await asyncio.wait_for(hang_started.wait(), timeout=5.0)
         assert app._ticker_task is not None and not app._ticker_task.done()
 
         # Verify RpcChannel.call() wait_for fallback works even if Ticker is stopped!
@@ -728,6 +747,7 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
         _cfg(tmp_path / f"p03_{scheme}.db", scheme=scheme),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     cli_a = await _connect_ready_agent(svc, "htsc-01", "htsc", TOK_A)
     cli_b = await _connect_ready_agent(
@@ -743,16 +763,19 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
         # 1) cli_a sends malformed active quote frame (missing required 'p') -> cli_a closed, ZMQ reader stays alive,
         #    and cli_b continues handling RPCs & frames cleanly!
         cli_a.send_raw(b'{"v":1,"t":"quote","ts_us":2}')
-        await asyncio.sleep(0.15)
-        assert app.agents.current_link("htsc-01") is None
-        assert any(a.code == "BAD_FRAME" for a in svc.health().recent_alerts)
+        await _wait_until(
+            lambda: (
+                app.agents.current_link("htsc-01") is None
+                and any(a.code == "BAD_FRAME" for a in svc.health().recent_alerts)
+            )
+        )
         if scheme == "zmq+tcp":
             srv = app.servers[0]
             assert isinstance(srv, ZmqRouterServerTransport)
             assert srv._reader_task is not None and not srv._reader_task.done()
 
         # cli_b MUST still be completely healthy!
-        pong = await app.agents.call_agent("gj-01", "sys.ping", {}, timeout_s=2.0)
+        pong = await app.agents.call_agent("gj-01", "sys.ping", {}, timeout_s=5.0)
         assert pong["pong"] is True
 
         # 2) Inject DB COMMIT failure on reliable order_update from cli_b -> SAFE_MODE entered,
@@ -772,13 +795,13 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
                 "status": 50,
             },
         )
-        await asyncio.sleep(0.15)
-        assert app.db.safe_mode is True
+        await _wait_until(
+            lambda: app.db.safe_mode is True and any(a.code == "INGEST_FAILED" for a in svc.health().recent_alerts)
+        )
         assert app.agents.current_link("gj-01") is link_b  # Link NOT dropped!
         assert link_b.ingest_last == 0  # ingest_last NOT advanced!
-        assert any(a.code == "INGEST_FAILED" for a in svc.health().recent_alerts)
         # RPC on cli_b still succeeds while in SAFE_MODE!
-        pong2 = await app.agents.call_agent("gj-01", "sys.ping", {}, timeout_s=2.0)
+        pong2 = await app.agents.call_agent("gj-01", "sys.ping", {}, timeout_s=5.0)
         assert pong2["pong"] is True
     finally:
         cli_a.close()
@@ -794,16 +817,17 @@ async def test_carbon_p1_1_zmq_real_peer_ip_monitor_and_reject_tombstone(tmp_pat
         _cfg(tmp_path / "p11_zmq.db", scheme="zmq+tcp"),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     cli = await _connect_ready_agent(svc)
+    cli_rej = None
     try:
         link = svc._app.agents.current_link("htsc-01")
         assert link is not None
         assert link.session.remote_ip == "127.0.0.1"
         srv = svc._app.servers[0]
         assert isinstance(srv, ZmqRouterServerTransport)
-        await asyncio.sleep(0.05)
-        assert srv.monitor_accepted_total >= 1
+        await _wait_until(lambda: srv.monitor_accepted_total >= 1)
 
         # Reject a banned IP's new connection cleanly with tombstone (no spam counting)
         svc._app.limiter._banned_until["127.0.0.1"] = clock.mono() + 60.0
@@ -812,11 +836,13 @@ async def test_carbon_p1_1_zmq_real_peer_ip_monitor_and_reject_tombstone(tmp_pat
         await cli_rej.connect()
         cli_rej.send(t=MSG_HB, p=_hb_payload())
         cli_rej.send(t=MSG_HB, p=_hb_payload())
-        await asyncio.sleep(0.1)
+        await _wait_until(lambda: sum(svc._app.limiter.rejected_counts.values()) >= rej_before + 1)
+        await asyncio.sleep(0.05)
         # 2 frames from same rejected identity -> only 1 rejection counted due to tombstone!
         assert sum(svc._app.limiter.rejected_counts.values()) == rej_before + 1
-        cli_rej.close()
     finally:
+        if cli_rej is not None:
+            cli_rej.close()
         cli.close()
         await svc.stop()
 
@@ -830,9 +856,11 @@ async def test_carbon_p1_3_quotes_whole_market_empty_and_degraded_failover(tmp_p
         _cfg(tmp_path / "q_whole.db", sub_mode="whole_market"),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     cli_w = await _connect_ready_agent(svc_w)
     try:
+        await _wait_until(lambda: any(req[1] == "subscribe_whole_quote" for req in cli_w.rpc_reqs))
         swq_reqs = [req[2] for req in cli_w.rpc_reqs if req[1] == "subscribe_whole_quote"]
         assert len(swq_reqs) >= 1
         assert swq_reqs[0]["filter_symbols"] == []  # MUST be [], NEVER None!
@@ -845,6 +873,7 @@ async def test_carbon_p1_3_quotes_whole_market_empty_and_degraded_failover(tmp_p
         _cfg(tmp_path / "q_deg.db", sub_mode="per_symbol"),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     ctx = CallerContext.internal("qdeg")
     cli_a = await _connect_ready_agent(svc, "htsc-01", "htsc", TOK_A)
@@ -864,12 +893,13 @@ async def test_carbon_p1_3_quotes_whole_market_empty_and_degraded_failover(tmp_p
         # Primary htsc-01 reports degraded=True via heartbeat -> QuoteHub fails over to gj-01
         # and automatically syncs 600000.SH to gj-01 AND unsubscribes htsc-01!
         cli_a.send(t=MSG_HB, p=_hb_payload(degraded=True))
-        await asyncio.sleep(0.15)
-        assert svc._app.quotes.active_source_agent_id == "gj-01"
-        sub_b = [req[2]["symbols"] for req in cli_b.rpc_reqs if req[1] == "subscribe_quote"]
-        assert any("600000.SH" in syms for syms in sub_b)
-        unsub_a = [req[2]["symbols"] for req in cli_a.rpc_reqs if req[1] == "unsubscribe_quote"]
-        assert any("600000.SH" in syms for syms in unsub_a)
+        await _wait_until(
+            lambda: (
+                svc._app.quotes.active_source_agent_id == "gj-01"
+                and any("600000.SH" in req[2]["symbols"] for req in cli_b.rpc_reqs if req[1] == "subscribe_quote")
+                and any("600000.SH" in req[2]["symbols"] for req in cli_a.rpc_reqs if req[1] == "unsubscribe_quote")
+            )
+        )
     finally:
         cli_a.close()
         cli_b.close()
@@ -883,9 +913,11 @@ async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_prea
         _cfg(tmp_path / "p2.db", max_open_orders=1),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     ctx = CallerContext.internal("p2")
     cli = await _connect_ready_agent(svc)
+    cli_bad = None
     try:
         app = svc._app
         acct_s = app.router.get("htsc_stock_01")
@@ -983,10 +1015,11 @@ async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_prea
         recon_triggers: list[tuple[str, str]] = []
         orig_need = app.agents._on_need_recon
         app.agents._on_need_recon = lambda aid, trig: recon_triggers.append((aid, trig))
-        cli.send(t=MSG_HB, p=_hb_payload(retx_overflow=True))
-        await asyncio.sleep(0.1)
-        app.agents._on_need_recon = orig_need
-        assert ("htsc-01", "retx_overflow") in recon_triggers
+        try:
+            cli.send(t=MSG_HB, p=_hb_payload(retx_overflow=True))
+            await _wait_until(lambda: ("htsc-01", "retx_overflow") in recon_triggers)
+        finally:
+            app.agents._on_need_recon = orig_need
 
         # Opus P2-14 / Carbon P2-1: DB error inside _handle_register cleans up _preauth & closes session
         app.db._inject_commit_error = sqlite3.OperationalError("reg commit fail")
@@ -1002,10 +1035,11 @@ async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_prea
                 [{"broker_account_id": "8880001", "account_type": "STOCK"}],
             ),
         )
-        await asyncio.wait_for(cli_bad.disconnected.wait(), timeout=2.0)
+        await asyncio.wait_for(cli_bad.disconnected.wait(), timeout=5.0)
         assert len(app.agents._preauth) == 0
-        cli_bad.close()
     finally:
+        if cli_bad is not None:
+            cli_bad.close()
         cli.close()
         await svc.stop()
 
@@ -1016,7 +1050,9 @@ async def test_opus_p1_7_d2_d3_d5_decision_table_and_suspect(tmp_path: Path) -> 
     from qmt_gateway.constants import E_DEADLINE_EXCEEDED
 
     clock = FakeClock()
-    svc = await GatewayService.start(_cfg(tmp_path / "d235.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "d235.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
     ctx = CallerContext.internal("d235")
     cli = await _connect_ready_agent(svc)
     try:
@@ -1041,7 +1077,12 @@ async def test_opus_p1_7_d2_d3_d5_decision_table_and_suspect(tmp_path: Path) -> 
             ctx,
             PlaceOrderCmd("s1", "cid-sus", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
         )
-        await asyncio.sleep(0.05)
+        await _wait_until(
+            lambda: all(
+                app.oms.get_or_load(r.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
+                for r in (r_d2, r_d3, r_d5, r_sus)
+            )
+        )
 
         # Confirm r_sus with broker sysid so _flag_missing_known marks it SUSPECT when absent
         with UnitOfWork(app.db) as uow:

@@ -21,7 +21,7 @@ from tests.e2e.test_e2e_full import (
     _assert_risk_zero_drift,
     _gw_cfg,
     _start_agent,
-    _stop_agent,
+    _stop_agent_async,
     _wait_until,
 )
 
@@ -33,7 +33,11 @@ async def test_e2e_opus_p1_3_eod_expired_restart_no_resurrect_then_terminal_resu
     clock = FakeClock()
     clock.set_dt(datetime(2026, 12, 2, 15, 0, 0))
     db_path = tmp_path / "eod_p13.db"
-    svc = await GatewayService.start(_gw_cfg(db_path), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+    svc = await GatewayService.start(
+        _gw_cfg(db_path, hb_timeout_ms=600000),
+        clock=clock,
+        auth_fail_delay_range=(0.0, 0.01),
+    )
     ctx = CallerContext.internal("eod-p13")
     rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
     be.set_auto_match(False)
@@ -54,10 +58,14 @@ async def test_e2e_opus_p1_3_eod_expired_restart_no_resurrect_then_terminal_resu
         _assert_risk_zero_drift(svc)
 
         # Restart Gateway (order_digests cleared!) on SAME trading day -> T1 recon sees same status=50 order at broker
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
-        svc2 = await GatewayService.start(_gw_cfg(db_path), clock=clock, auth_fail_delay_range=(0.0, 0.01))
+        svc2 = await GatewayService.start(
+            _gw_cfg(db_path, hb_timeout_ms=600000),
+            clock=clock,
+            auth_fail_delay_range=(0.0, 0.01),
+        )
         # Recreate agent pointing at SAME broker order state (status=50, traded_volume=0)
         rt2, be2 = _start_agent(svc2.bound_addresses[0], dispatch_mode="direct")
         be2.set_auto_match(False)
@@ -91,10 +99,10 @@ async def test_e2e_opus_p1_3_eod_expired_restart_no_resurrect_then_terminal_resu
             assert o_term.state is OrderState.CANCELLED and o_term.state_source is StateSource.BROKER
             _assert_risk_zero_drift(svc2)
         finally:
-            _stop_agent(rt2, be2)
+            await _stop_agent_async(rt2, be2)
             await svc2.stop()
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         if svc._app._running:
             await svc.stop()
 
@@ -115,6 +123,8 @@ async def test_e2e_opus_p1_5_bridge_pump_symbols_preserved_across_ready_sync(tmp
             ],
             "dispatch_mode": "bridge",
             "subscribe_thread": "main",
+            "gil_switch_interval_s": None,
+            "io_timeout_s": 0.5,
             "bridge_pump_symbols": ["600000.SH"],
             "reconnect": {"base_s": 0.05, "cap_s": 0.2, "stable_reset_s": 1.0},
         }
@@ -124,7 +134,7 @@ async def test_e2e_opus_p1_5_bridge_pump_symbols_preserved_across_ready_sync(tmp
     be.attach_runtime(rt)
     rt.start()
     try:
-        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY, timeout=5.0)
+        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
         await asyncio.sleep(0.15)
         # Pump symbol MUST still be active in backend _quote_subs AND _pump_subs, NOT leaked into quote_subs!
         assert "600000.SH" in rt._pump_subs
@@ -132,7 +142,7 @@ async def test_e2e_opus_p1_5_bridge_pump_symbols_preserved_across_ready_sync(tmp
         assert rt._pump_subs["600000.SH"] in be._quote_subs
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -142,7 +152,7 @@ async def test_e2e_opus_p1_7_split_fills_reorder_zero_amt_cross_exch_and_d7_cras
     trade_amount_zero fallback, same_sysid_cross_exchange, T6 aseq_gap, and D7 crash_agent."""
     clock = FakeClock()
     svc = await GatewayService.start(
-        _gw_cfg(tmp_path / "edges_p17.db", grace_ms=1000, requery_ms=200, confirm_queries=2),
+        _gw_cfg(tmp_path / "edges_p17.db", grace_ms=1000, requery_ms=200, confirm_queries=2, hb_timeout_ms=600000),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
     )
@@ -172,7 +182,6 @@ async def test_e2e_opus_p1_7_split_fills_reorder_zero_amt_cross_exch_and_d7_cras
                 svc._app.oms.get_or_load(r_sh.order.order_uid).state is OrderState.FILLED  # type: ignore[union-attr]
                 and svc._app.oms.get_or_load(r_sz.order.order_uid).state is OrderState.FILLED  # type: ignore[union-attr]
             ),
-            timeout=5.0,
         )
         o_sh = await svc.get_order(ctx, r_sh.order.order_uid)
         o_sz = await svc.get_order(ctx, r_sz.order.order_uid)
@@ -209,7 +218,7 @@ async def test_e2e_opus_p1_7_split_fills_reorder_zero_amt_cross_exch_and_d7_cras
             lambda: svc._app.oms.get_or_load(r_d7.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
         )
         # Crash & start fresh Agent instance (different instance_id -> D7!)
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.OFFLINE)
         rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
         await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
@@ -217,7 +226,7 @@ async def test_e2e_opus_p1_7_split_fills_reorder_zero_amt_cross_exch_and_d7_cras
         assert o_d7 is not None and o_d7.recon_flag == "GRACE" and o_d7.state is OrderState.SUBMITTED
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -232,7 +241,7 @@ async def test_e2e_carbon_p1_5_zmq_post_auth_large_frame_no_preauth_race(tmp_pat
     )
     rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct")
     try:
-        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY, timeout=6.0)
+        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
         # Send a >80KiB sys.dispatch_status request over ZMQ (> PREAUTH_MAX_FRAME_BYTES=64KiB)
         big_keys = [f"Q11Y7{i:05d}X" for i in range(1900)]  # ~28KB? Make ~100KB with 1900 50-char keys
         big_keys = [f"KEY_{i:05d}_" + ("X" * 40) for i in range(1800)]  # ~95 KiB JSON payload!
@@ -240,5 +249,5 @@ async def test_e2e_carbon_p1_5_zmq_post_auth_large_frame_no_preauth_race(tmp_pat
         assert res["instance_id"] == rt.instance_id
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()

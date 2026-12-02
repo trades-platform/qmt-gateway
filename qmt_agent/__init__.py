@@ -130,6 +130,7 @@ class AgentRuntime(object):
         self._log_listener = None
         self._log_handler = None
         self._log_file_handler = None
+        self._reaper = None
         self._started = False
 
     def snapshot_quote_subs(self):
@@ -142,10 +143,15 @@ class AgentRuntime(object):
             return
         self._started = True
 
-        try:
-            sys.setswitchinterval(self.config.gil_switch_interval_s)
-        except Exception:
-            pass
+        iv = self.config.gil_switch_interval_s
+        if iv is not None:
+            if sys.platform == "win32":
+                # CPython win32 condvar.h truncates (DWORD)(us/1000); <1ms becomes 0ms busy-poll storm.
+                iv = max(iv, 0.001)
+            try:
+                sys.setswitchinterval(iv)
+            except Exception:
+                pass
 
         self._setup_logging()
 
@@ -280,11 +286,14 @@ class AgentRuntime(object):
             name="qgw-reaper-%s" % self.config.agent_id,
             daemon=True,
         )
+        self._reaper = reaper
         reaper.start()
         return reaper
 
     def stop_sync(self, reason="shutdown", timeout_s=5.0):
         reaper = self.begin_shutdown(reason)
+        if reaper is None:
+            reaper = self._reaper
         if reaper is not None:
             reaper.join(timeout_s)
 

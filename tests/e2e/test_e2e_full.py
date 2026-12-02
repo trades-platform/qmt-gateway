@@ -52,9 +52,9 @@ TOK1 = "e2e_agent_htsc01_token_at_least_32_characters_01"
 TOK2 = "e2e_agent_gj01_token_at_least_32_characters_0002"
 
 
-async def _wait_until(pred: Any, timeout: float = 5.0, interval: float = 0.02) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+async def _wait_until(pred: Any, timeout: float = 15.0, interval: float = 0.02) -> None:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
         if pred():
             return
         await asyncio.sleep(interval)
@@ -72,6 +72,9 @@ def _gw_cfg(
     requery_ms: int = 5000,
     confirm_queries: int = 3,
     max_frame_bytes: int = 33554432,
+    hb_interval_ms: int = 500,
+    hb_timeout_ms: int = 15000,
+    duplicate_probe_timeout_ms: int = 3000,
 ) -> Any:
     ep = f"{scheme}://127.0.0.1:0"
     allow = '["127.0.0.1"]' if scheme.startswith("zmq") else "[]"
@@ -92,9 +95,9 @@ agent_listen:
   zmq_allow_ips: {allow}
   codec_preference: [json, msgpack]
   max_frame_bytes: {max_frame_bytes}
-  hb_interval_ms: 200
-  hb_timeout_ms: 3000
-  duplicate_probe_timeout_ms: 300
+  hb_interval_ms: {hb_interval_ms}
+  hb_timeout_ms: {hb_timeout_ms}
+  duplicate_probe_timeout_ms: {duplicate_probe_timeout_ms}
 agents:
   htsc-01: {{provider: htsc, auth_token: "{TOK1}"}}{ag2}
 accounts:
@@ -155,14 +158,16 @@ def _start_agent(
             "codecs": ["json", "msgpack"],
             "dispatch_mode": dispatch_mode,
             "subscribe_thread": subscribe_thread,
+            "gil_switch_interval_s": None,
             "dispatch_hang_ms": dispatch_hang_ms,
             "max_frame_bytes": max_frame_bytes,
             "hi_max_bytes": hi_max_bytes,
-            "io_timeout_s": 2.0,
+            "io_timeout_s": 0.5,
             "reconnect": {"base_s": 0.05, "cap_s": 0.3, "stable_reset_s": 2.0},
         }
     )
-    be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=0.01)
+    tick_iv = 0.01 if (dispatch_mode == "bridge" or subscribe_thread == "main") else 0.05
+    be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=tick_iv)
     rt = AgentRuntime(cfg, be)
     be.attach_runtime(rt)
     rt.start()
@@ -172,6 +177,10 @@ def _start_agent(
 def _stop_agent(rt: AgentRuntime, be: MockQmtBackend) -> None:
     rt.stop_sync("test_done", timeout_s=3.0)
     be.stop()
+
+
+async def _stop_agent_async(rt: AgentRuntime, be: MockQmtBackend) -> None:
+    await asyncio.to_thread(_stop_agent, rt, be)
 
 
 def _assert_risk_zero_drift(svc: GatewayService) -> None:
@@ -241,7 +250,7 @@ async def test_e2e_01_stock_full_lifecycle(tmp_path: Path) -> None:
         assert events[0].type == "ack"
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -278,7 +287,6 @@ async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path) -> None:
 
         await _wait_until(
             lambda: all(svc._app.oms.get_or_load(u).state is OrderState.FILLED for u in uids),  # type: ignore[union-attr]
-            timeout=5.0,
         )
 
         # Verify exact passorder opTypes & DIRECT_REPAY cent-precision float + orderType 1102
@@ -307,7 +315,7 @@ async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path) -> None:
         assert asset.fin_debt_e4 == 1_507_654_400
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -324,17 +332,17 @@ async def test_e2e_03_transport_x_dispatch_matrix(tmp_path: Path, scheme: str, m
     rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode=mode, subscribe_thread="main")
     be.set_price("600000.SH", 10.00, bid=10.00, ask=10.00)
     try:
-        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY, timeout=6.0)
+        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
         r = await svc.place_order(
             ctx,
             PlaceOrderCmd("m1", "cid-m", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
         )
-        await _wait_until(lambda: svc._app.oms.get_or_load(r.order.order_uid).state is OrderState.FILLED, timeout=5.0)  # type: ignore[union-attr]
+        await _wait_until(lambda: svc._app.oms.get_or_load(r.order.order_uid).state is OrderState.FILLED)  # type: ignore[union-attr]
         if mode == "bridge":
             assert be.passorder_calls[0]["thread_id"] == be.main_thread_id
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -431,6 +439,7 @@ async def test_e2e_04_05_08_multi_broker_isolation_market_orders_and_duplicate_a
         # T-E2E-08: Second live agent with identical htsc-01 config rejected stably; original untouched
         runs_before = svc._app.reconciler.runs_total.get(("register", "OK"), 0)
         orig_link = svc._app.agents.current_link("htsc-01")
+        assert orig_link is not None
         rt_dup, be_dup = _start_agent(svc.bound_addresses[0], agent_id="htsc-01", provider="htsc", token=TOK1)
         await _wait_until(lambda: any(a.code == "AGENT_DUPLICATE" for a in svc.health().recent_alerts))
         await asyncio.sleep(0.2)
@@ -439,9 +448,9 @@ async def test_e2e_04_05_08_multi_broker_isolation_market_orders_and_duplicate_a
         _assert_risk_zero_drift(svc)
     finally:
         if rt_dup is not None and be_dup is not None:
-            _stop_agent(rt_dup, be_dup)
-        _stop_agent(rt1, be1)
-        _stop_agent(rt2, be2)
+            await _stop_agent_async(rt_dup, be_dup)
+        await _stop_agent_async(rt1, be1)
+        await _stop_agent_async(rt2, be2)
         await svc.stop()
 
 
@@ -450,7 +459,7 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
     clock = FakeClock()
     db_path = tmp_path / "rec.db"
     svc = await GatewayService.start(
-        _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=3),
+        _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=3, hb_timeout_ms=600000),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
     )
@@ -470,7 +479,6 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
         assert c_res.cancel_state is CancelState.DEFERRED
         await _wait_until(
             lambda: svc._app.oms.get_or_load(r_can.order.order_uid).state is OrderState.CANCELLED,  # type: ignore[union-attr]
-            timeout=5.0,
         )
         be.delay("order", 0)
 
@@ -519,7 +527,7 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
         await _wait_until(
             lambda: svc._app.oms.get_or_load(r_off.order.order_uid).state is OrderState.ACCEPTED  # type: ignore[union-attr]
         )
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.OFFLINE)
 
         await svc._app.reconciler.run_eod()
@@ -536,16 +544,19 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
         # 4) T-TAG-03: Delete DB mid-day & restart -> recon raises tag counter above broker's existing tags
         existing_tag = make_tag("Q", "1", clock.trading_date(), 50)
         be.inject_external_order("8880001", "STOCK", "600000.SH", 100, 10.0, remark=existing_tag)
+        await _stop_agent_async(rt, be)
         await svc.stop()
         for ext in ("", "-wal", "-shm"):
             p = Path(str(db_path) + ext)
             if p.exists():
                 p.unlink()
 
-        svc2 = await GatewayService.start(_gw_cfg(db_path), clock=clock, auth_fail_delay_range=(0.0, 0.01))
-        _stop_agent(rt, be)
+        svc2 = await GatewayService.start(
+            _gw_cfg(db_path, hb_timeout_ms=600000),
+            clock=clock,
+            auth_fail_delay_range=(0.0, 0.01),
+        )
         rt, be = _start_agent(svc2.bound_addresses[0], dispatch_mode="direct", backend=be)
-        be.start_main_thread()
         try:
             await _wait_until(lambda: svc2._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY)
             r_new = await svc2.place_order(
@@ -560,9 +571,10 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
             assert pt is not None and pt.counter >= 51
             _assert_risk_zero_drift(svc2)
         finally:
+            await _stop_agent_async(rt, be)
             await svc2.stop()
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         if svc._app._running:
             await svc.stop()
 
@@ -631,7 +643,7 @@ async def test_rec_d1_d4_resurrect_remark_truncation_and_quote_failover_diffsync
         await _wait_until(lambda: svc._app.quotes.get_cached_quote("600000.SH") is not None)
 
         # Disconnect htsc-01 -> LVC stale & failover replays subscription onto gj-01!
-        _stop_agent(rt1, be1)
+        await _stop_agent_async(rt1, be1)
         await _wait_until(lambda: svc._app.quotes.active_source_agent_id == "gj-01")
         await _wait_until(lambda: "600000.SH" in rt2.quote_subs)
         assert svc._app.quotes.lvc["600000.SH"].stale is True
@@ -661,16 +673,16 @@ async def test_rec_d1_d4_resurrect_remark_truncation_and_quote_failover_diffsync
         assert r_trunc.order.order_uid > 0
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt1, be1)
+        await _stop_agent_async(rt1, be1)
         if rt2 is not None and be2 is not None:
-            _stop_agent(rt2, be2)
+            await _stop_agent_async(rt2, be2)
         await svc.stop()
 
 
 @pytest.mark.e2e
 async def test_agt_10_23_hang_degraded_and_oversized_rpc_resp(tmp_path: Path) -> None:
     svc = await GatewayService.start(
-        _gw_cfg(tmp_path / "agt_edge.db", max_frame_bytes=8192),
+        _gw_cfg(tmp_path / "agt_edge.db", max_frame_bytes=8192, hb_interval_ms=150),
         auth_fail_delay_range=(0.0, 0.01),
     )
     ctx = CallerContext.internal("edge")
@@ -691,19 +703,21 @@ async def test_agt_10_23_hang_degraded_and_oversized_rpc_resp(tmp_path: Path) ->
         assert exc_big.value.code == E_PAYLOAD_TOO_LARGE
 
         # T-AGT-10: passorder hangs > dispatch_hang_ms -> DEGRADED -> recovers when done
-        be.passorder_hang(0.7)
+        be.passorder_hang(1.8)
         r = await svc.place_order(
             ctx,
             PlaceOrderCmd("s1", "cid-hang", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
         )
         assert r.order.order_uid > 0
         await _wait_until(
-            lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.DEGRADED, timeout=3.0
+            lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.DEGRADED, timeout=10.0
         )
-        await _wait_until(lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY, timeout=3.0)
+        await _wait_until(
+            lambda: svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY, timeout=10.0
+        )
         _assert_risk_zero_drift(svc)
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         await svc.stop()
 
 
@@ -732,7 +746,6 @@ async def test_e2e_07_bounded_chaos_disconnects_and_gateway_restart(tmp_path: Pa
                         and svc._app.agents.current_link("htsc-01").link_epoch > pe  # type: ignore[union-attr]
                         and svc._app.agents.account_state("htsc_stock_01") is AccountReadiness.READY
                     ),
-                    timeout=5.0,
                 )
             r = await svc.place_order(
                 ctx,
@@ -749,7 +762,6 @@ async def test_e2e_07_bounded_chaos_disconnects_and_gateway_restart(tmp_path: Pa
 
         await _wait_until(
             lambda: all(svc._app.oms.get_or_load(u).is_terminal for u in placed_uids),  # type: ignore[union-attr]
-            timeout=6.0,
         )
 
         # Verify INV-6: every broker_tag invoked passorder at most once
@@ -769,7 +781,8 @@ async def test_e2e_07_bounded_chaos_disconnects_and_gateway_restart(tmp_path: Pa
             expected_states[uid] = snap.state
 
         _assert_risk_zero_drift(svc)
-        # Restart Gateway on the same DB and verify complete recovery + continuous seq
+        # Stop Agent before stopping Gateway to avoid Windows dead-port reconnect delays
+        await _stop_agent_async(rt, be)
         await svc.stop()
         svc2 = await GatewayService.start(_gw_cfg(db_path), auth_fail_delay_range=(0.0, 0.01))
         try:
@@ -782,6 +795,6 @@ async def test_e2e_07_bounded_chaos_disconnects_and_gateway_restart(tmp_path: Pa
         finally:
             await svc2.stop()
     finally:
-        _stop_agent(rt, be)
+        await _stop_agent_async(rt, be)
         if svc._app._running:
             await svc.stop()

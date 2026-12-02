@@ -214,6 +214,11 @@ class SyncZmqDealerTransport(SyncTransport):
             self._rx_cv.notify_all()
         self._wake_io()
 
+    def join_io(self, timeout_s=0.5):
+        t = self._io_thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(float(timeout_s))
+
     def _drain_wake(self, wake_rx):
         while True:
             try:

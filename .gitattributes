@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.msgpack binary
+*.db binary
+*.zip binary
