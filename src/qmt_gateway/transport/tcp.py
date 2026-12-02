@@ -164,7 +164,7 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                         continue
                     await self._writer_wake.wait()
                     continue
-                transport.writelines((_LEN.pack(len(frame)), frame))
+                transport.write(_LEN.pack(len(frame)) + frame)
                 self._frames_out += 1
                 self._bytes_out += 4 + len(frame)
                 self._notify_hi_waiters()
@@ -244,7 +244,7 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                         f = self._sched.pop_hi()
                         if f is None:
                             break
-                        self._transport.writelines((_LEN.pack(len(f)), f))
+                        self._transport.write(_LEN.pack(len(f)) + f)
                         self._frames_out += 1
                         self._bytes_out += 4 + len(f)
                 except OSError:
@@ -489,7 +489,7 @@ class _TcpClientProtocol(asyncio.Protocol):
                         continue
                     await self._writer_wake.wait()
                     continue
-                transport.writelines((_LEN.pack(len(frame)), frame))
+                transport.write(_LEN.pack(len(frame)) + frame)
         except asyncio.CancelledError:
             pass
 
@@ -510,6 +510,8 @@ class _TcpClientProtocol(asyncio.Protocol):
         self._closed = True
         self._close_reason = reason
         self._writer_wake.set()
+        if self._writer_task is not None and not self._writer_task.done():
+            self._writer_task.cancel()
         if self._transport is not None:
             self._transport.close()
 

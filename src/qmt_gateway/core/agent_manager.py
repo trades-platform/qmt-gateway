@@ -228,8 +228,16 @@ class AgentManager(ServerHandler):
         self._on_account_ready = on_account_ready
         self._on_need_recon = on_need_recon
 
-    def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any]:
-        task: asyncio.Task[Any] = asyncio.get_running_loop().create_task(coro, name=name)
+    def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any] | None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return None
+        if loop.is_closed():
+            coro.close()
+            return None
+        task: asyncio.Task[Any] = loop.create_task(coro, name=name)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task

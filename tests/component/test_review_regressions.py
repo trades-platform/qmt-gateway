@@ -934,6 +934,12 @@ async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_prea
                 "s1", "cid-x2", "htsc_credit_01", OrderBiz.COLLATERAL_BUY, "600000.SH", qty=100, price_e4=100_000
             ),
         )
+        await _wait_until(
+            lambda: (
+                app.oms.get_or_load(r1.order.order_uid).state is OrderState.SUBMITTED  # type: ignore[union-attr]
+                and app.oms.get_or_load(r2.order.order_uid).state is OrderState.SUBMITTED
+            )  # type: ignore[union-attr]
+        )
         await svc.cancel_order(ctx, "htsc_stock_01", order_uid=r1.order.order_uid, client_cancel_id="cc-dup")
         with pytest.raises(GatewayError) as exc_cc:
             await svc.cancel_order(ctx, "htsc_credit_01", order_uid=r2.order.order_uid, client_cancel_id="cc-dup")
