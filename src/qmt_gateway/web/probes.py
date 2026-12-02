@@ -1,19 +1,28 @@
-"""Workbench 12 connectivity & diagnostic probes (§6.2)."""
+"""Workbench 23 connectivity & diagnostic probes (17 selftest + 6 manual, §5.4, §6.2)."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 import logging
+import re
 import time
 from typing import Any
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from qmt_gateway.constants import E_INVALID_PARAM, E_TIMEOUT
+from qmt_gateway.constants import (
+    E_INVALID_PARAM,
+    E_METHOD_NOT_FOUND,
+    E_QMT_API_UNAVAILABLE,
+    E_QMT_DATA_NOT_READY,
+    E_QMT_EXCEPTION,
+    E_QMT_PERMISSION,
+    E_TIMEOUT,
+)
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.core.quotes import SnapshotEntry, parse_instrument_detail
+from qmt_gateway.core.quotes import SnapshotEntry, decode_quote_row_v1, parse_instrument_detail
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, StockAsset
 from qmt_gateway.domain.money import float_to_e4
@@ -33,6 +42,29 @@ from qmt_gateway.web.views import (
 FIRST_TICK_TIMEOUT_S: float = 4.5
 FIRST_TICK_POLL_S: float = 0.05
 VALID_KLINE_PERIODS: frozenset[str] = frozenset({"1d", "5m", "1m"})
+VALID_LOG_LEVELS: frozenset[str] = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+VALID_DL_PERIODS: frozenset[str] = frozenset({"tick", "1m", "5m", "1d"})
+VALID_MARKETS: frozenset[str] = frozenset({"SH", "SZ"})
+PROBE_SKIP_CODES: frozenset[str] = frozenset(
+    {E_QMT_PERMISSION, E_QMT_DATA_NOT_READY, E_QMT_API_UNAVAILABLE}
+)
+_P2B_PROBE_IDS: frozenset[str] = frozenset(
+    {
+        "sys.logs",
+        "get_full_tick",
+        "etf_valuation",
+        "etf_info",
+        "sector_list",
+        "sector_stocks",
+        "divid_factors",
+        "trading_dates",
+        "bond_info",
+        "can_cancel_order",
+        "download_history",
+    }
+)
+_MAX_DATE_RANGE_DAYS: int = 3660
+_DATE8_RE = re.compile(r"^\d{8}$")
 
 log = logging.getLogger("qmt_gateway.web.probes")
 
@@ -105,6 +137,106 @@ PROBE_CATALOG: tuple[ProbeDef, ...] = (
         id="quote_snapshot", label="订阅+L1 五档", scope="symbol", credit_only=False, needs_symbol=True, selftest=True
     ),
     ProbeDef(id="reconcile", label="对账", scope="account", credit_only=False, needs_symbol=False, selftest=True),
+    # Phase 2B probes (#13..#23; 5 selftest + 6 manual = 17 selftest / 23 total)
+    ProbeDef(
+        id="sys.logs",
+        label="Agent 内存日志",
+        scope="agent",
+        credit_only=False,
+        needs_symbol=False,
+        selftest=True,
+        params_hint={"limit": 100, "min_level": "INFO", "since_seq": 0},
+    ),
+    ProbeDef(
+        id="get_full_tick",
+        label="主动快照",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=True,
+        params_hint=None,
+    ),
+    ProbeDef(
+        id="etf_valuation",
+        label="ETF IOPV / 双口径溢价",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=False,
+        params_hint=None,
+    ),
+    ProbeDef(
+        id="etf_info",
+        label="ETF 申赎清单",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=False,
+        params_hint={"include_stocks": False},
+    ),
+    ProbeDef(
+        id="sector_list",
+        label="板块列表",
+        scope="agent",
+        credit_only=False,
+        needs_symbol=False,
+        selftest=True,
+        params_hint={"category": ""},
+    ),
+    ProbeDef(
+        id="sector_stocks",
+        label="板块成份",
+        scope="agent",
+        credit_only=False,
+        needs_symbol=False,
+        selftest=False,
+        params_hint={"sector": "沪深300"},
+    ),
+    ProbeDef(
+        id="divid_factors",
+        label="除权因子",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=True,
+        params_hint={"start_date": "", "end_date": ""},
+    ),
+    ProbeDef(
+        id="trading_dates",
+        label="交易日历",
+        scope="agent",
+        credit_only=False,
+        needs_symbol=False,
+        selftest=True,
+        params_hint={"market": "SH", "start_date": "", "end_date": ""},
+    ),
+    ProbeDef(
+        id="bond_info",
+        label="债券 / 转债",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=False,
+        params_hint=None,
+    ),
+    ProbeDef(
+        id="can_cancel_order",
+        label="可撤预检",
+        scope="account",
+        credit_only=False,
+        needs_symbol=False,
+        selftest=False,
+        params_hint={"broker_order_id": ""},
+    ),
+    ProbeDef(
+        id="download_history",
+        label="补历史数据",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=False,
+        params_hint={"period": "1d", "start_date": "", "end_date": ""},
+    ),
 )
 
 _PROBE_BY_ID: dict[str, ProbeDef] = {p.id: p for p in PROBE_CATALOG}
@@ -198,9 +330,12 @@ async def wait_fresh_quote(
     timeout_s: float = FIRST_TICK_TIMEOUT_S,
     caller: CallerContext | None = None,
     auto_unsubscribe: bool = True,
+    prefill: bool = False,
+    steps_out: list[ProbeStep] | None = None,
 ) -> tuple[str | None, list[str], SnapshotEntry, int, int]:
     """Subscribe to symbol and poll get_snapshot every 50ms until fresh quote arrives (<=4500ms).
 
+    When ``prefill`` is True, attempts an initial get_snapshot(..., fallback=True) round first.
     When ``auto_unsubscribe`` is True (default), releases the temporary subscription upon
     completion or timeout so QuoteHub's linger timer can reclaim it.
     """
@@ -208,15 +343,35 @@ async def wait_fresh_quote(
     t_sub = time.perf_counter_ns()
     sub_res = await svc.subscribe_quotes(sub_caller, [symbol])
     sub_us = max(1, (time.perf_counter_ns() - t_sub) // 1_000)
+    if steps_out is not None:
+        steps_out.append(ProbeStep(name="subscribe", latency_us=sub_us))
 
     try:
         t_tick = time.perf_counter_ns()
+        if prefill:
+            try:
+                snaps = await svc.get_snapshot(sub_caller, [symbol], fallback=True)
+                entry = snaps.get(symbol)
+                if entry is None or entry.quote is None or entry.stale:
+                    await svc.fetch_ticks(sub_caller, [symbol])
+                    snaps = await svc.get_snapshot(sub_caller, [symbol])
+                    entry = snaps.get(symbol)
+                if entry is not None and entry.quote is not None and not entry.stale:
+                    tick_us = max(1, (time.perf_counter_ns() - t_tick) // 1_000)
+                    if steps_out is not None:
+                        steps_out.append(ProbeStep(name="prefill", latency_us=tick_us))
+                    return sub_res.source_agent_id, list(sub_res.subscribed), entry, sub_us, tick_us
+            except Exception:
+                log.debug("wait_fresh_quote prefill failed for %s; falling back to poll", symbol, exc_info=True)
+
         deadline = time.perf_counter() + timeout_s
         while True:
             snaps = await svc.get_snapshot(sub_caller, [symbol])
             entry = snaps.get(symbol)
             if entry is not None and entry.quote is not None and not entry.stale:
                 tick_us = max(1, (time.perf_counter_ns() - t_tick) // 1_000)
+                if steps_out is not None:
+                    steps_out.append(ProbeStep(name="first_tick", latency_us=tick_us))
                 return sub_res.source_agent_id, list(sub_res.subscribed), entry, sub_us, tick_us
             rem = deadline - time.perf_counter()
             if rem <= 0:
@@ -225,6 +380,19 @@ async def wait_fresh_quote(
     finally:
         if auto_unsubscribe:
             await unsubscribe_quote_quietly(svc, symbol, caller=sub_caller)
+
+
+def _parse_date8(raw: Any, field_name: str) -> date:
+    if not isinstance(raw, str) or not _DATE8_RE.match(raw):
+        raise GatewayError(E_INVALID_PARAM, f"params.{field_name} must be YYYYMMDD")
+    try:
+        return date(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
+    except ValueError as exc:
+        raise GatewayError(E_INVALID_PARAM, f"params.{field_name} invalid calendar date: {raw!r}") from exc
+
+
+def _has_ctrl_char(s: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
 
 
 def _resolve_account(svc: GatewayService, agent_id: str, account_id: str | None) -> AccountInfo:
@@ -264,7 +432,12 @@ async def run_probe(
         canon_sym, _, _ = normalize_symbol(req.symbol)
 
     params = req.params or {}
-    # Pre-validate probe-specific params as 422 before calling GatewayService
+    # Pre-validate probe-specific params as 422 before calling GatewayService (§5.4.3)
+    today_sh = datetime.now(tz=_SHANGHAI_TZ).date()
+    default_start_str = (today_sh - timedelta(days=30)).strftime("%Y%m%d")
+    default_end_str = today_sh.strftime("%Y%m%d")
+
+    validated_p: dict[str, Any] = {}
     if req.probe == "sys.dispatch_status":
         raw_keys = params.get("keys")
         if raw_keys is not None and (
@@ -278,6 +451,79 @@ async def run_probe(
         raw_count = params.get("count", 120)
         if isinstance(raw_count, bool) or not isinstance(raw_count, int) or not (1 <= raw_count <= 500):
             raise GatewayError(E_INVALID_PARAM, "params.count must be integer in 1..500")
+    elif req.probe == "sys.logs":
+        raw_limit = params.get("limit", 100)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
+            raise GatewayError(E_INVALID_PARAM, "params.limit must be int in 1..500")
+        raw_lvl = params.get("min_level", "INFO")
+        if not isinstance(raw_lvl, str) or raw_lvl not in VALID_LOG_LEVELS:
+            raise GatewayError(E_INVALID_PARAM, "params.min_level must be DEBUG/INFO/WARNING/ERROR")
+        raw_since = params.get("since_seq", 0)
+        if isinstance(raw_since, bool) or not isinstance(raw_since, int) or raw_since < 0:
+            raise GatewayError(E_INVALID_PARAM, "params.since_seq must be int >= 0")
+        validated_p = {"limit": raw_limit, "min_level": raw_lvl, "since_seq": raw_since}
+    elif req.probe == "sector_list":
+        raw_cat = params.get("category", "")
+        if not isinstance(raw_cat, str) or len(raw_cat) > 64:
+            raise GatewayError(E_INVALID_PARAM, "params.category must be str <= 64 chars")
+        validated_p = {"category": raw_cat}
+    elif req.probe == "sector_stocks":
+        raw_sec = params.get("sector")
+        if not isinstance(raw_sec, str) or not (1 <= len(raw_sec) <= 128) or _has_ctrl_char(raw_sec):
+            raise GatewayError(E_INVALID_PARAM, "params.sector is required (1..128 chars, no control chars)")
+        validated_p = {"sector": raw_sec}
+    elif req.probe == "divid_factors":
+        raw_s = params.get("start_date", "")
+        raw_e = params.get("end_date", "")
+        if not isinstance(raw_s, str) or not isinstance(raw_e, str):
+            raise GatewayError(E_INVALID_PARAM, "params.start_date/end_date must be str")
+        d0 = _parse_date8(raw_s, "start_date") if raw_s else None
+        d1 = _parse_date8(raw_e, "end_date") if raw_e else None
+        if d0 is not None and d1 is not None:
+            if d1 < d0:
+                raise GatewayError(E_INVALID_PARAM, "params.end_date must be >= start_date")
+            if (d1 - d0).days > _MAX_DATE_RANGE_DAYS:
+                raise GatewayError(E_INVALID_PARAM, f"date range exceeds {_MAX_DATE_RANGE_DAYS} days")
+        validated_p = {"start_date": raw_s or None, "end_date": raw_e or None}
+    elif req.probe == "trading_dates":
+        raw_mkt = params.get("market", "SH")
+        if not isinstance(raw_mkt, str) or raw_mkt not in VALID_MARKETS:
+            raise GatewayError(E_INVALID_PARAM, "params.market must be SH or SZ")
+        raw_s = params.get("start_date") or default_start_str
+        raw_e = params.get("end_date") or default_end_str
+        d0 = _parse_date8(raw_s, "start_date")
+        d1 = _parse_date8(raw_e, "end_date")
+        if d1 < d0:
+            raise GatewayError(E_INVALID_PARAM, "params.end_date must be >= start_date")
+        if (d1 - d0).days > _MAX_DATE_RANGE_DAYS:
+            raise GatewayError(E_INVALID_PARAM, f"date range exceeds {_MAX_DATE_RANGE_DAYS} days")
+        validated_p = {"market": raw_mkt, "start_date": raw_s, "end_date": raw_e}
+    elif req.probe == "etf_info":
+        raw_inc = params.get("include_stocks", False)
+        if not isinstance(raw_inc, bool):
+            raise GatewayError(E_INVALID_PARAM, "params.include_stocks must be bool")
+        validated_p = {"include_stocks": raw_inc}
+    elif req.probe == "can_cancel_order":
+        raw_oid = params.get("broker_order_id")
+        if not isinstance(raw_oid, str) or not raw_oid.strip() or len(raw_oid) > 64:
+            raise GatewayError(E_INVALID_PARAM, "params.broker_order_id is required (1..64 chars)")
+        validated_p = {"broker_order_id": raw_oid.strip()}
+    elif req.probe == "download_history":
+        raw_per = params.get("period", "1d")
+        if not isinstance(raw_per, str) or raw_per not in VALID_DL_PERIODS:
+            raise GatewayError(E_INVALID_PARAM, "params.period must be tick/1m/5m/1d")
+        raw_s = params.get("start_date") or default_start_str
+        raw_e = params.get("end_date", "")
+        if not isinstance(raw_e, str):
+            raise GatewayError(E_INVALID_PARAM, "params.end_date must be str")
+        d0 = _parse_date8(raw_s, "start_date")
+        if raw_e:
+            d1 = _parse_date8(raw_e, "end_date")
+            if d1 < d0:
+                raise GatewayError(E_INVALID_PARAM, "params.end_date must be >= start_date")
+            if (d1 - d0).days > _MAX_DATE_RANGE_DAYS:
+                raise GatewayError(E_INVALID_PARAM, f"date range exceeds {_MAX_DATE_RANGE_DAYS} days")
+        validated_p = {"period": raw_per, "start_date": raw_s, "end_date": raw_e}
 
     started_us = svc.now_us()
     steps: list[ProbeStep] = []
@@ -444,9 +690,10 @@ async def run_probe(
 
         elif req.probe == "quote_snapshot":
             assert canon_sym is not None
-            src_agent, subscribed, entry, sub_us, tick_us = await wait_fresh_quote(svc, canon_sym)
-            steps.append(ProbeStep(name="subscribe", latency_us=sub_us))
-            steps.append(ProbeStep(name="first_tick", latency_us=tick_us))
+            prefill = "get_full_tick" in svc.agent_caps(WORKBENCH_CALLER)
+            src_agent, subscribed, entry, sub_us, tick_us = await wait_fresh_quote(
+                svc, canon_sym, prefill=prefill, steps_out=steps
+            )
             result = {
                 "subscribed": subscribed,
                 "source_agent_id": src_agent,
@@ -472,6 +719,142 @@ async def run_probe(
             result = rec
             summary = f"{rec.result} orders={rec.total_orders_seen} changed={rec.changed_orders}"
 
+        elif req.probe == "sys.logs":
+            res = await svc.diag_rpc(WORKBENCH_CALLER, "sys.logs", agent_id=req.agent_id, params=validated_p)
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="sys.logs", latency_us=dur))
+            result = res.payload
+            recs = res.payload.get("records") or []
+            summary = (
+                f"{len(recs)} records next_seq={res.payload.get('next_seq', 0)} "
+                f"mode={res.payload.get('log_mode', '?')}"
+            )
+
+        elif req.probe == "get_full_tick":
+            assert canon_sym is not None
+            res = await svc.diag_rpc(
+                WORKBENCH_CALLER, "get_full_tick", agent_id=req.agent_id, params={"symbols": [canon_sym]}
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="get_full_tick", latency_us=dur))
+            missing = res.payload.get("missing") or []
+            rows = res.payload.get("rows") or []
+            raw_row = rows[0] if rows else None
+            quote = (
+                decode_quote_row_v1(raw_row, svc.now_us())
+                if (raw_row is not None and canon_sym not in missing)
+                else None
+            )
+            if quote is None:
+                raise GatewayError(E_QMT_DATA_NOT_READY, f"full tick not ready for {canon_sym}")
+            result = {"row": raw_row, "quote": quote}
+            last_str = f"{quote.last_e4 / 10000:.3f}" if quote.last_e4 is not None else "--"
+            summary = f"{canon_sym} last={last_str} tick={dur / 1000.0:.1f}ms"
+
+        elif req.probe == "etf_valuation":
+            assert canon_sym is not None
+            val = await svc.get_etf_iopv(WORKBENCH_CALLER, canon_sym)
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="etf_valuation", latency_us=dur))
+            result = val
+            iopv_s = f"{val.iopv_e4 / 10000:.4f}" if val.iopv_e4 is not None else "--"
+            ip_s = f"{val.iopv_premium_ratio_bp / 100:+.2f}%" if val.iopv_premium_ratio_bp is not None else "--"
+            np_s = f"{val.nav_premium_ratio_bp / 100:+.2f}%" if val.nav_premium_ratio_bp is not None else "--"
+            summary = f"{canon_sym} IOPV={iopv_s} 折溢(IOPV/NAV)={ip_s}/{np_s}"
+
+        elif req.probe == "etf_info":
+            assert canon_sym is not None
+            info = await svc.get_etf_info(
+                WORKBENCH_CALLER, canon_sym, include_stocks=bool(validated_p["include_stocks"])
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="etf_info", latency_us=dur))
+            result = info
+            nav_s = f"{info.nav_e4 / 10000:.4f}" if info.nav_e4 is not None else "--"
+            summary = f"{canon_sym} nav={nav_s} stocks={info.stocks_count}"
+
+        elif req.probe == "sector_list":
+            res = await svc.diag_rpc(WORKBENCH_CALLER, "get_sector_list", agent_id=req.agent_id, params=validated_p)
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="sector_list", latency_us=dur))
+            result = res.payload
+            secs = res.payload.get("sectors") or []
+            summary = f"{len(secs)} sectors"
+
+        elif req.probe == "sector_stocks":
+            res = await svc.diag_rpc(WORKBENCH_CALLER, "get_sector_stocks", agent_id=req.agent_id, params=validated_p)
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="sector_stocks", latency_us=dur))
+            result = res.payload
+            syms = res.payload.get("symbols") or []
+            summary = f"{validated_p['sector']} {len(syms)} symbols"
+
+        elif req.probe == "divid_factors":
+            assert canon_sym is not None
+            factors = await svc.get_divid_factors(
+                WORKBENCH_CALLER,
+                canon_sym,
+                start_date=validated_p["start_date"],
+                end_date=validated_p["end_date"],
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="divid_factors", latency_us=dur))
+            result = {"symbol": canon_sym, "factors": factors}
+            summary = f"{canon_sym} {len(factors)} factors"
+
+        elif req.probe == "trading_dates":
+            dates = await svc.get_trading_dates(
+                WORKBENCH_CALLER,
+                validated_p["market"],
+                validated_p["start_date"],
+                validated_p["end_date"],
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="trading_dates", latency_us=dur))
+            result = {"market": validated_p["market"], "dates": dates}
+            summary = f"{validated_p['market']} {len(dates)} trading dates"
+
+        elif req.probe == "bond_info":
+            assert canon_sym is not None
+            bd = await svc.get_bond_info(WORKBENCH_CALLER, canon_sym)
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="bond_info", latency_us=dur))
+            result = bd
+            prem_s = f"{bd.conv_premium_ratio_bp / 100:+.2f}%" if bd.conv_premium_ratio_bp is not None else "--"
+            summary = f"{canon_sym} cb={bd.cb_state} 转股溢价={prem_s}"
+
+        elif req.probe == "can_cancel_order":
+            assert acct is not None
+            res = await svc.diag_rpc(
+                WORKBENCH_CALLER,
+                "can_cancel_order",
+                agent_id=req.agent_id,
+                account_id=acct.account_id,
+                params=validated_p,
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="can_cancel_order", latency_us=dur))
+            result = res.payload
+            summary = f"order={validated_p['broker_order_id']} cancellable={res.payload.get('cancellable')}"
+
+        elif req.probe == "download_history":
+            assert canon_sym is not None
+            job = await svc.download_history_data(
+                WORKBENCH_CALLER,
+                [canon_sym],
+                validated_p["period"],
+                validated_p["start_date"],
+                validated_p["end_date"],
+                agent_id=req.agent_id,
+                wait_s=10.0,
+            )
+            dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+            steps.append(ProbeStep(name="download_history", latency_us=dur))
+            if job.state == "FAILED":
+                raise GatewayError(E_QMT_EXCEPTION, f"download job {job.job_id} failed", data={"failed": job.failed})
+            result = job
+            summary = f"{job.state} {job.done}/{job.total}"
+
         else:
             raise GatewayError(E_INVALID_PARAM, f"unhandled probe: {req.probe!r}")
 
@@ -492,9 +875,13 @@ async def run_probe(
 
     except GatewayError as exc:
         dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
+        is_skip = exc.code in PROBE_SKIP_CODES or (
+            exc.code == E_METHOD_NOT_FOUND and req.probe in _P2B_PROBE_IDS
+        )
+        status_val: Any = "SKIP" if is_skip else "FAIL"
         return ProbeResp(
             probe=req.probe,
-            status="FAIL",
+            status=status_val,
             agent_id=req.agent_id,
             account_id=acct.account_id if acct is not None else None,
             symbol=canon_sym,
