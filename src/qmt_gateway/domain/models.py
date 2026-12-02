@@ -1,0 +1,405 @@
+"""Domain models and event payload DTOs (§6.8, §7.2, §12.3, §12.6)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import msgspec
+
+from qmt_gateway.domain.enums import (
+    AccountType,
+    CancelState,
+    OrderBiz,
+    OrderState,
+    PriceType,
+    RiskClass,
+    Side,
+    StateSource,
+)
+from qmt_gateway.domain.money import avg_price_e4
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class ObsKey:
+    """Lexicographic observation precedence key: (instance_gen, aseq, query_seq)."""
+
+    instance_gen: int
+    aseq: int
+    query_seq: int
+
+
+class OrderSnapshot(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Language-neutral order snapshot serialized into account_events.payload_json (§12.3)."""
+
+    order_uid: int
+    version: int
+    strategy_id: str
+    client_order_id: str
+    account_id: str
+    account_type: AccountType
+    symbol: str
+    exchange: str
+    biz: OrderBiz
+    risk_class: RiskClass
+    side: Side
+    price_type: PriceType
+    price_e4: int
+    protect_price_e4: int | None = None
+    qty: int
+    amount_e4: int | None = None
+    state: OrderState
+    state_source: StateSource
+    cancel_state: CancelState
+    filled_qty: int
+    filled_amount_e4: int
+    avg_price_e4: int | None = None
+    broker_tag: str
+    broker_order_id: str | None = None
+    broker_status: int | None = None
+    reject_code: str | None = None
+    reject_msg: str | None = None
+    recon_flag: str | None = None
+    created_us: int
+    updated_us: int
+    tags: dict[str, str] | None = None
+
+
+class TradeReport(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Language-neutral trade report (§12.3)."""
+
+    trade_uid: int
+    order_uid: int | None = None
+    strategy_id: str | None = None
+    client_order_id: str | None = None
+    account_id: str
+    symbol: str
+    exchange: str
+    trading_day: str
+    side: Side | None = None
+    biz: OrderBiz | None = None
+    price_e4: int
+    qty: int
+    amount_e4: int
+    commission_e4: int | None = None
+    broker_trade_id: str
+    broker_order_id: str
+    trade_time: str | None = None
+    source: str
+    recv_us: int
+
+
+class AckPayload(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Language-neutral ack event payload (§12.3)."""
+
+    kind: str  # "PLACE" | "CANCEL"
+    accepted: bool
+    order: OrderSnapshot
+    cancel_uid: int | None = None
+    reason_code: str | None = None
+    reason_msg: str | None = None
+
+    @classmethod
+    def place(cls, accepted: bool, order: Order) -> AckPayload:
+        return cls(
+            kind="PLACE",
+            accepted=accepted,
+            order=order.snapshot(),
+            reason_code=order.reject_code if not accepted else None,
+            reason_msg=order.reject_msg if not accepted else None,
+        )
+
+    @classmethod
+    def cancel(
+        cls,
+        accepted: bool,
+        order: Order,
+        cancel_uid: int | None = None,
+        reason_code: str | None = None,
+        reason_msg: str | None = None,
+    ) -> AckPayload:
+        return cls(
+            kind="CANCEL",
+            accepted=accepted,
+            order=order.snapshot(),
+            cancel_uid=cancel_uid,
+            reason_code=reason_code,
+            reason_msg=reason_msg,
+        )
+
+
+class Position(msgspec.Struct, kw_only=True, omit_defaults=True):
+    account_id: str
+    symbol: str
+    total_qty: int
+    available_qty: int
+    frozen_qty: int | None = None
+    yesterday_qty: int | None = None
+    today_qty: int | None = None
+    on_road_qty: int | None = None
+    cost_price_e4: int | None = None
+    last_price_e4: int | None = None
+    market_value_e4: int | None = None
+    unrealized_pnl_e4: int | None = None
+    obs_us: int
+
+
+class StockAsset(msgspec.Struct, kw_only=True, omit_defaults=True):
+    account_id: str
+    account_type: str
+    total_asset_e4: int | None = None
+    available_cash_e4: int | None = None
+    frozen_cash_e4: int | None = None
+    market_value_e4: int | None = None
+    withdrawable_e4: int | None = None
+    position_pnl_e4: int | None = None
+    obs_us: int
+
+
+class CreditAsset(msgspec.Struct, kw_only=True, omit_defaults=True):
+    account_id: str
+    account_type: str
+    total_asset_e4: int | None = None
+    available_cash_e4: int | None = None
+    market_value_e4: int | None = None
+    net_asset_e4: int | None = None
+    total_debt_e4: int | None = None
+    fin_debt_e4: int | None = None
+    slo_debt_e4: int | None = None
+    slo_market_value_e4: int | None = None
+    maintenance_ratio_bp: int | None = None
+    available_margin_e4: int | None = None
+    fin_quota_max_e4: int | None = None
+    fin_quota_available_e4: int | None = None
+    fin_quota_used_e4: int | None = None
+    slo_quota_max_e4: int | None = None
+    slo_quota_available_e4: int | None = None
+    slo_quota_used_e4: int | None = None
+    slo_sell_balance_e4: int | None = None
+    used_slo_sell_balance_e4: int | None = None
+    surplus_slo_sell_balance_e4: int | None = None
+    collateral_buy_available_e4: int | None = None
+    fin_fee_e4: int | None = None
+    slo_fee_e4: int | None = None
+    withdrawable_e4: int | None = None
+    obs_us: int
+
+
+class CreditDebt(msgspec.Struct, kw_only=True, omit_defaults=True):
+    compact_id: str | None = None
+    kind: str  # "FIN" | "SLO"
+    symbol: str | None = None
+    open_date: str | None = None
+    due_date: str | None = None
+    orig_qty: int | None = None
+    remaining_qty: int | None = None
+    orig_amount_e4: int | None = None
+    remaining_amount_e4: int | None = None
+    interest_e4: int | None = None
+
+
+class QuoteSnapshot(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Level-1 quote snapshot DTO (map-encoded, §12.6)."""
+
+    symbol: str
+    level: str
+    exch_ts_ms: int
+    recv_us: int
+    last_e4: int | None = None
+    open_e4: int | None = None
+    high_e4: int | None = None
+    low_e4: int | None = None
+    pre_close_e4: int | None = None
+    volume: int | None = None
+    amount_e4: int | None = None
+    bid_px_e4: list[int]
+    bid_vol: list[int]
+    ask_px_e4: list[int]
+    ask_vol: list[int]
+    status: int | None = None
+    stale: bool
+    level2_ext: dict[str, Any] | None = msgspec.field(name="l2", default=None)
+
+
+class InstrumentDetail(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Instrument detail DTO (§12.6)."""
+
+    symbol: str
+    exchange: str
+    name: str | None = None
+    instrument_class: str | None = None
+    price_tick_e4: int | None = None
+    up_limit_e4: int | None = None
+    down_limit_e4: int | None = None
+    pre_close_e4: int | None = None
+    float_volume: int | None = None
+    total_volume: int | None = None
+    open_date: str | None = None
+    expire_date: str | None = None
+    suspended: bool | None = None
+    raw: dict[str, Any]
+
+
+@dataclass(slots=True)
+class Order:
+    """In-memory mutable aggregate representing a row in the `orders` table."""
+
+    order_uid: int
+    strategy_id: str
+    client_order_id: str
+    account_id: str
+    account_type: AccountType
+    trading_day: str
+    exchange: str
+    symbol: str
+    biz: OrderBiz
+    risk_class: RiskClass
+    side: Side
+    price_type: PriceType
+    price_e4: int
+    protect_price_e4: int | None
+    qty: int
+    amount_e4: int | None
+    op_type: int
+    order_type: int
+    pr_type: int
+    ref_price_e4: int | None
+    notional_e4: int
+    broker_tag: str
+    broker_order_id: str | None
+    state: OrderState
+    state_source: StateSource
+    broker_status: int | None
+    filled_qty: int
+    filled_amount_e4: int
+    avg_price_e4: int | None
+    status_filled_qty: int
+    status_filled_amount_e4: int
+    trade_qty_sum: int
+    trade_amount_sum_e4: int
+    cancel_state: CancelState
+    reject_code: str | None
+    reject_msg: str | None
+    recon_flag: str | None
+    grace_enter_gen: int | None
+    grace_enter_aseq: int | None
+    grace_deadline_us: int | None
+    grace_misses: int
+    req_fingerprint: str
+    agent_id: str
+    agent_instance_id: str | None
+    link_epoch: int | None
+    agent_req_id: int | None
+    last_obs_gen: int
+    last_obs_aseq: int
+    last_obs_qseq: int
+    ack_seq: int | None
+    tags: dict[str, str] | None
+    created_us: int
+    sent_us: int | None
+    dispatched_us: int | None
+    broker_ack_us: int | None
+    updated_us: int
+    terminal_us: int | None
+    version: int
+    alerts: list[str] = field(default_factory=list)
+
+    @property
+    def uid(self) -> int:
+        return self.order_uid
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state.is_terminal
+
+    @property
+    def last_obs(self) -> ObsKey:
+        return ObsKey(self.last_obs_gen, self.last_obs_aseq, self.last_obs_qseq)
+
+    @last_obs.setter
+    def last_obs(self, key: ObsKey) -> None:
+        self.last_obs_gen = key.instance_gen
+        self.last_obs_aseq = key.aseq
+        self.last_obs_qseq = key.query_seq
+
+    def evolve(self) -> Order:
+        clone = replace(
+            self,
+            tags=dict(self.tags) if self.tags is not None else None,
+            alerts=[],
+        )
+        return clone
+
+    def recompute_fills(self) -> None:
+        if self.trade_qty_sum >= self.status_filled_qty:
+            self.filled_qty = self.trade_qty_sum
+            self.filled_amount_e4 = self.trade_amount_sum_e4
+        else:
+            self.filled_qty = self.status_filled_qty
+            self.filled_amount_e4 = self.status_filled_amount_e4
+        self.avg_price_e4 = avg_price_e4(self.filled_amount_e4, self.filled_qty)
+
+    def set_state(self, new_state: OrderState, source: StateSource, now_us: int | None = None) -> None:
+        self.state = new_state
+        self.state_source = source
+        if new_state.is_terminal:
+            if self.terminal_us is None and now_us is not None:
+                self.terminal_us = now_us
+        else:
+            self.terminal_us = None
+
+    def mark_resurrected(self) -> None:
+        self.recon_flag = "RESURRECTED"
+        self.reject_code = None
+        self.reject_msg = None
+        if "ORDER_RESURRECTED" not in self.alerts:
+            self.alerts.append("ORDER_RESURRECTED")
+
+    def visible_diff(self, other: Order) -> bool:
+        return (
+            self.state != other.state
+            or self.state_source != other.state_source
+            or self.broker_order_id != other.broker_order_id
+            or self.filled_qty != other.filled_qty
+            or self.filled_amount_e4 != other.filled_amount_e4
+            or self.avg_price_e4 != other.avg_price_e4
+            or self.cancel_state != other.cancel_state
+            or self.reject_code != other.reject_code
+            or self.reject_msg != other.reject_msg
+            or self.recon_flag != other.recon_flag
+        )
+
+    def snapshot(self) -> OrderSnapshot:
+        return OrderSnapshot(
+            order_uid=self.order_uid,
+            version=self.version,
+            strategy_id=self.strategy_id,
+            client_order_id=self.client_order_id,
+            account_id=self.account_id,
+            account_type=self.account_type,
+            symbol=self.symbol,
+            exchange=self.exchange,
+            biz=self.biz,
+            risk_class=self.risk_class,
+            side=self.side,
+            price_type=self.price_type,
+            price_e4=self.price_e4,
+            protect_price_e4=self.protect_price_e4,
+            qty=self.qty,
+            amount_e4=self.amount_e4,
+            state=self.state,
+            state_source=self.state_source,
+            cancel_state=self.cancel_state,
+            filled_qty=self.filled_qty,
+            filled_amount_e4=self.filled_amount_e4,
+            avg_price_e4=self.avg_price_e4,
+            broker_tag=self.broker_tag,
+            broker_order_id=self.broker_order_id,
+            broker_status=self.broker_status,
+            reject_code=self.reject_code,
+            reject_msg=self.reject_msg,
+            recon_flag=self.recon_flag,
+            created_us=self.created_us,
+            updated_us=self.updated_us,
+            tags=dict(self.tags) if self.tags is not None else None,
+        )
