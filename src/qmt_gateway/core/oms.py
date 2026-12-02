@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+import logging
 from typing import Any
 
 import msgspec
@@ -73,6 +74,8 @@ from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerOrderErrorDTO, Broker
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
+
+log = logging.getLogger("qmt_gateway.core.oms")
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +240,7 @@ class OMS:
 
         self._on_need_recon: Callable[[str, str], None] | None = None
         self._on_place_timeout: Callable[[Order], None] | None = None
+        self._on_uncancellable: Callable[[int], None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.orders_by_state_counts: dict[str, int] = {}
         self.place_latency_us: list[int] = []
@@ -247,9 +251,11 @@ class OMS:
         *,
         on_need_recon: Callable[[str, str], None],
         on_place_timeout: Callable[[Order], None],
+        on_uncancellable: Callable[[int], None] | None = None,
     ) -> None:
         self._on_need_recon = on_need_recon
         self._on_place_timeout = on_place_timeout
+        self._on_uncancellable = on_uncancellable
 
     def load_from_db(self) -> None:
         today = self._clock.trading_day()
@@ -639,13 +645,37 @@ class OMS:
             if pair is not None:
                 order_uid, cancel_uid = pair
                 accepted = bool(payload.get("accepted", False)) if (err is None and payload) else False
+                uncancellable = (
+                    err is None
+                    and not accepted
+                    and isinstance(payload, dict)
+                    and payload.get("cancellable") is False
+                )
+                err_msg = (
+                    err.msg
+                    if err is not None
+                    else (
+                        ""
+                        if accepted
+                        else (
+                            "broker cancel returned False (not cancellable)"
+                            if uncancellable
+                            else "broker cancel returned False"
+                        )
+                    )
+                )
                 self._apply_cancel_rpc_result(
                     order_uid,
                     cancel_uid,
                     accepted=accepted,
                     err_code=err.code if err is not None else (None if accepted else E_QMT_CANCEL_FAILED),
-                    err_msg=err.msg if err is not None else "",
+                    err_msg=err_msg,
                 )
+                if uncancellable and self._on_uncancellable is not None:
+                    try:
+                        self._on_uncancellable(order_uid)
+                    except Exception as cb_exc:
+                        log.warning("on_uncancellable hook failed for order %d: %s", order_uid, cb_exc)
 
     def _apply_place_rpc_result(
         self,
@@ -844,13 +874,28 @@ class OMS:
         if exc is None:
             res = fut.result()
             accepted = bool(res.get("accepted", False))
+            uncancellable = (not accepted) and (res.get("cancellable") is False)
+            err_msg = (
+                ""
+                if accepted
+                else (
+                    "broker cancel returned False (not cancellable)"
+                    if uncancellable
+                    else "broker cancel returned False"
+                )
+            )
             self._apply_cancel_rpc_result(
                 order_uid,
                 cancel_uid,
                 accepted=accepted,
                 err_code=None if accepted else E_QMT_CANCEL_FAILED,
-                err_msg="" if accepted else "broker cancel returned False",
+                err_msg=err_msg,
             )
+            if uncancellable and self._on_uncancellable is not None:
+                try:
+                    self._on_uncancellable(order_uid)
+                except Exception as cb_exc:
+                    log.warning("on_uncancellable hook failed for order %d: %s", order_uid, cb_exc)
         elif isinstance(exc, GatewayError):
             if exc.code in ("E_TIMEOUT", E_AGENT_OFFLINE):
                 return

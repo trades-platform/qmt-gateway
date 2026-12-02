@@ -240,6 +240,96 @@ class InstrumentDetail(msgspec.Struct, kw_only=True, omit_defaults=True):
     raw: dict[str, Any]
 
 
+class EtfValuation(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """ETF real-time IOPV and dual-basis premium valuation (§5.3.3)."""
+
+    symbol: str
+    exch_ts_ms: int
+    recv_us: int
+    last_e4: int | None = None
+    iopv_e4: int | None = None
+    nav_e4: int | None = None
+    iopv_premium_ratio_bp: int | None = None
+    nav_premium_ratio_bp: int | None = None
+    nav_trading_day: str | None = None
+
+
+class EtfInfo(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """ETF PCF / creation-redemption info (§5.3.3)."""
+
+    symbol: str
+    exchange: str
+    stocks_count: int
+    pr_code: str | None = None
+    pre_trading_day: str | None = None
+    nav_e4: int | None = None
+    nav_per_cu_e4: int | None = None
+    cash_balance_e4: int | None = None
+    est_cash_e4: int | None = None
+    max_cash_ratio_bp: int | None = None
+    report_unit_qty: int | None = None
+    creation_limit_qty: int | None = None
+    redemption_limit_qty: int | None = None
+    enable_creation: bool | None = None
+    enable_redemption: bool | None = None
+    constituents_raw: dict[str, Any] | None = None
+
+
+class DividendFactor(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Corporate action / ex-dividend factor record (D-27, §5.3.3)."""
+
+    ex_date: str
+    ex_ts_ms: int
+    interest_e4: int
+    allot_price_e4: int
+    stock_bonus_bp: int
+    stock_gift_bp: int
+    allot_num_bp: int
+    dr_e8: int | None = None
+    gugai_e8: int | None = None
+
+
+class BondDetail(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Bond static profile and real-time convertible bond valuation (D-26, §5.3.3)."""
+
+    symbol: str
+    exchange: str
+    obs_us: int
+    cb_state: str
+    face_value_e4: int | None = None
+    issue_price_e4: int | None = None
+    conv_price_e4: int | None = None
+    bond_last_e4: int | None = None
+    underlying_last_e4: int | None = None
+    conv_value_e4: int | None = None
+    conv_premium_ratio_bp: int | None = None
+    due_date: str | None = None
+    ipo_date: str | None = None
+    rating: str | None = None
+    bond_type: str | None = None
+    industry: str | None = None
+    exch_city: str | None = None
+    underlying_symbol: str | None = None
+    payments_per_year: int | None = None
+    circulation: int | None = None
+    is_municipal: bool | None = None
+    field_errors: dict[str, str] | None = None
+
+
+class DownloadJob(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Asynchronous history data download job status (§5.3.3)."""
+
+    job_id: str
+    agent_id: str
+    state: str
+    total: int
+    done: int
+    failed: list[list[str]]
+    queued_us: int
+    started_us: int | None = None
+    finished_us: int | None = None
+
+
 @dataclass(slots=True)
 class Order:
     """In-memory mutable aggregate representing a row in the `orders` table."""

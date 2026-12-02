@@ -30,8 +30,13 @@ from qmt_gateway.core.risk import RiskContrib
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderState, QuoteLevel
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import (
+    BondDetail,
     CreditAsset,
     CreditDebt,
+    DividendFactor,
+    DownloadJob,
+    EtfInfo,
+    EtfValuation,
     InstrumentDetail,
     OrderSnapshot,
     Position,
@@ -40,20 +45,33 @@ from qmt_gateway.domain.models import (
     TradeReport,
 )
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.protocol.dto import DownloadJobDTO
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.storage.repos import RiskSwitchRow
+import msgspec
 
 DIAG_RPC_METHODS: frozenset[str] = frozenset(
     {
         "sys.ping",
         "sys.info",
         "sys.dispatch_status",
+        "sys.logs",
         "query_account",
         "query_positions",
         "query_orders",
         "query_trades",
+        "can_cancel_order",
+        "get_full_tick",
         "get_instrument_detail",
         "get_market_data",
+        "get_etf_iopv",
+        "get_etf_info",
+        "get_sector_list",
+        "get_sector_stocks",
+        "get_divid_factors",
+        "get_trading_dates",
+        "get_bond_info",
+        "download_status",
     }
 )
 _DIAG_ACCOUNT_SCOPED: frozenset[str] = frozenset(
@@ -62,8 +80,10 @@ _DIAG_ACCOUNT_SCOPED: frozenset[str] = frozenset(
         "query_positions",
         "query_orders",
         "query_trades",
+        "can_cancel_order",
     }
 )
+_DOWNLOAD_TERMINAL_STATES: frozenset[str] = frozenset({"SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +421,122 @@ class GatewayService:
 
     async def get_market_data(self, ctx: CallerContext, q: MarketDataQuery) -> MarketDataResult:
         return await self._app.quotes.get_market_data(q)
+
+    # ---- Reference Data, Active Ticks & Downloads (§5.3.7) ----
+
+    def agent_caps(self, ctx: CallerContext, agent_id: str | None = None) -> list[str]:
+        aid = agent_id
+        if aid is None:
+            aid = self._app.quotes._select_source_agent()
+            if aid is None:
+                return []
+        elif aid not in self._app.config.agents:
+            raise GatewayError(E_NOT_FOUND, f"unknown agent_id: {aid}")
+        return sorted(self._app.agents.agent_caps(aid))
+
+    async def fetch_ticks(self, ctx: CallerContext, symbols: list[str]) -> dict[str, QuoteSnapshot]:
+        return await self._app.quotes.fetch_ticks(symbols)
+
+    async def get_etf_valuations(self, ctx: CallerContext, symbols: list[str]) -> dict[str, EtfValuation]:
+        return await self._app.refdata.etf_valuations(symbols)
+
+    async def get_etf_iopv(self, ctx: CallerContext, symbol: str) -> EtfValuation:
+        return await self._app.refdata.etf_valuation_single(symbol)
+
+    async def get_etf_info(self, ctx: CallerContext, symbol: str, *, include_stocks: bool = False) -> EtfInfo:
+        return await self._app.refdata.etf_info(symbol, include_stocks=include_stocks)
+
+    async def list_sectors(self, ctx: CallerContext, category: str = "") -> list[str]:
+        return await self._app.refdata.sectors(category)
+
+    async def get_sector_symbols(self, ctx: CallerContext, sector: str) -> list[str]:
+        return await self._app.refdata.sector_symbols(sector)
+
+    async def get_divid_factors(
+        self,
+        ctx: CallerContext,
+        symbol: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[DividendFactor]:
+        return await self._app.refdata.divid_factors(symbol, start=start_date, end=end_date)
+
+    async def get_trading_dates(
+        self,
+        ctx: CallerContext,
+        market: str,
+        start_date: str,
+        end_date: str,
+    ) -> list[str]:
+        return await self._app.refdata.trading_dates(market, start_date, end_date)
+
+    async def get_bond_info(self, ctx: CallerContext, symbol: str) -> BondDetail:
+        return await self._app.refdata.bond_info(symbol)
+
+    @staticmethod
+    def _to_download_job(agent_id: str, raw: dict[str, Any]) -> DownloadJob:
+        dto = msgspec.convert(raw, DownloadJobDTO, strict=False)
+        failed_norm = [[str(x) for x in entry] for entry in dto.failed]
+        return DownloadJob(
+            job_id=dto.job_id,
+            agent_id=agent_id,
+            state=dto.state,
+            total=dto.total,
+            done=dto.done,
+            failed=failed_norm,
+            queued_us=dto.queued_us,
+            started_us=dto.started_us,
+            finished_us=dto.finished_us,
+        )
+
+    async def download_history_data(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        period: str,
+        start_date: str,
+        end_date: str = "",
+        *,
+        agent_id: str | None = None,
+        wait_s: float = 0.0,
+    ) -> DownloadJob:
+        if agent_id is not None:
+            if agent_id not in self._app.config.agents:
+                raise GatewayError(E_NOT_FOUND, f"unknown agent_id: {agent_id}")
+            target_agent = agent_id
+        else:
+            target_agent = self._app.quotes.require_source_agent()
+
+        raw = await self._app.agents.call_agent(
+            target_agent,
+            "download_history_data",
+            {
+                "symbols": list(symbols),
+                "period": period,
+                "start_date": start_date,
+                "end_date": end_date,
+            },
+        )
+        job = self._to_download_job(target_agent, raw)
+        if wait_s <= 0 or job.state in _DOWNLOAD_TERMINAL_STATES:
+            return job
+
+        deadline = self._app.clock.mono() + float(wait_s)
+        while True:
+            rem = deadline - self._app.clock.mono()
+            if rem <= 0:
+                return job
+            await asyncio.sleep(min(0.5, rem))
+            job = await self.download_status(ctx, target_agent, job.job_id)
+            if job.state in _DOWNLOAD_TERMINAL_STATES:
+                return job
+
+    async def download_status(self, ctx: CallerContext, agent_id: str, job_id: str) -> DownloadJob:
+        if agent_id not in self._app.config.agents:
+            raise GatewayError(E_NOT_FOUND, f"unknown agent_id: {agent_id}")
+        raw = await self._app.agents.call_agent(agent_id, "download_status", {"job_id": job_id})
+        return self._to_download_job(agent_id, raw)
 
     # ---- Risk & Ops ----
 
