@@ -1,0 +1,318 @@
+"""GatewayApp composition root: wiring, lifecycle ordering, 100ms Ticker, logging (§1.3, §7.10, §14, §15)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import logging.handlers
+import queue
+from pathlib import Path
+from typing import Any
+
+from qmt_gateway.clock import Clock, SystemClock
+from qmt_gateway.config import GatewayConfig
+from qmt_gateway.core.account_cache import AccountCache
+from qmt_gateway.core.agent_manager import AgentManager
+from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.event_bus import EventBus
+from qmt_gateway.core.oms import OMS
+from qmt_gateway.core.quotes import QuoteHub
+from qmt_gateway.core.reconciler import Reconciler
+from qmt_gateway.core.risk import RiskEngine
+from qmt_gateway.domain.accounts import AccountRouter
+from qmt_gateway.storage.db import Database
+from qmt_gateway.storage.migrate import migrate
+from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.transport.limits import ConnectionLimiter
+from qmt_gateway.transport.registry import create_server
+from qmt_gateway.transport.spi import ServerTransport, TransportOptions
+
+log = logging.getLogger("qmt_gateway.app")
+
+
+class _JsonLogFormatter(logging.Formatter):
+    def __init__(self, clock: Clock) -> None:
+        super().__init__()
+        self._clock = clock
+
+    def format(self, record: logging.LogRecord) -> str:
+        obj: dict[str, Any] = {
+            "ts_us": self._clock.now_us(),
+            "level": record.levelname,
+            "comp": record.name,
+            "msg": record.getMessage(),
+        }
+        if record.exc_info:
+            obj["exc"] = self.formatException(record.exc_info)
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+class _SecretRedactingFilter(logging.Filter):
+    def __init__(self, secrets_list: list[str]) -> None:
+        super().__init__()
+        self._secrets = [s for s in secrets_list if s]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secrets:
+            return True
+        if isinstance(record.msg, str):
+            for s in self._secrets:
+                if s in record.msg:
+                    record.msg = record.msg.replace(s, "***")
+        if record.args:
+            args = record.args if isinstance(record.args, tuple) else (record.args,)
+            cleaned: list[Any] = []
+            for a in args:
+                if isinstance(a, str):
+                    for s in self._secrets:
+                        if s in a:
+                            a = a.replace(s, "***")
+                cleaned.append(a)
+            record.args = tuple(cleaned)
+        return True
+
+
+class GatewayApp:
+    """Assembles and owns the full Phase 1 Gateway runtime."""
+
+    def __init__(
+        self,
+        config: GatewayConfig,
+        *,
+        clock: Clock | None = None,
+        allow_account_remap: bool = False,
+        auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
+    ) -> None:
+        self.config = config
+        self.clock = clock or SystemClock(config.timezone)
+        self.allow_account_remap = allow_account_remap
+
+        self.alerts = AlertSink(clock=self.clock)
+        self.router = AccountRouter(config.build_account_refs())
+        self.db = Database(
+            config.database.path,
+            on_safe_mode=self._on_safe_mode,
+            on_index_rebuild=self._rebuild_indices_safe,
+        )
+        self.db_uuid = migrate(self.db, node_id=config.node_id)
+        self.repo = GatewayRepo(self.db)
+        self.repo.sync_agents_and_accounts(
+            {aid: acfg.provider for aid, acfg in config.agents.items()},
+            self.router.all_accounts(),
+            now_us=self.clock.now_us(),
+            allow_account_remap=allow_account_remap,
+        )
+
+        self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
+        self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
+        self.bus = EventBus(self.db, self.repo, clock=self.clock)
+        self.risk = RiskEngine(config.risk, self.db, self.repo, self.cache, clock=self.clock)
+
+        self.limiter = ConnectionLimiter(
+            max_total=config.agent_listen.limits.max_total_connections,
+            max_preauth=config.agent_listen.limits.max_preauth_connections,
+            max_per_ip=config.agent_listen.limits.max_connections_per_ip,
+            ban_max_failures=config.agent_listen.auth_fail_ban.max_failures,
+            ban_window_s=float(config.agent_listen.auth_fail_ban.window_s),
+            ban_duration_s=float(config.agent_listen.auth_fail_ban.ban_s),
+            clock=self.clock,
+        )
+        self.agents = AgentManager(
+            config,
+            self.router,
+            self.db,
+            self.repo,
+            self.cache,
+            self.quotes,
+            self.alerts,
+            self.limiter,
+            clock=self.clock,
+            auth_fail_delay_range=auth_fail_delay_range,
+        )
+        self.oms = OMS(
+            config,
+            self.router,
+            self.db,
+            self.repo,
+            self.bus,
+            self.risk,
+            self.agents,
+            self.quotes,
+            self.alerts,
+            clock=self.clock,
+        )
+        self.reconciler = Reconciler(
+            config,
+            self.router,
+            self.db,
+            self.repo,
+            self.bus,
+            self.oms,
+            self.agents,
+            self.cache,
+            self.quotes,
+            self.alerts,
+            clock=self.clock,
+        )
+
+        # Cross-wire callbacks
+        self.cache.set_rpc_caller(self.agents.call_account)
+        self.quotes.bind_agent_bridge(
+            rpc_caller=self.agents.call_agent,
+            is_agent_ready=self.agents.is_agent_ready,
+            agent_subs_getter=self.agents.agent_quote_subs,
+            agent_subs_updater=self.agents.update_agent_quote_subs,
+        )
+        self.agents.bind_handlers(
+            on_reliable_event=self.oms.on_agent_event,
+            on_registered=self.reconciler.on_agent_registered,
+            on_late_rpc=self.oms.on_late_rpc_response,
+            on_account_ready=lambda acct: self.oms.flush_deferred_cancels_for_account(acct.account_id),
+            on_need_recon=self.reconciler.request_agent_recon,
+        )
+        self.oms.bind_reconciler_hooks(
+            on_need_recon=self.reconciler.request_agent_recon,
+            on_place_timeout=self.reconciler.request_place_timeout_probe,
+        )
+
+        # Startup DB recovery (§7.10)
+        self.risk.load_switches_from_db()
+        self.bus.load_from_db()
+        self.oms.load_from_db()
+        self.reconciler.load_from_db()
+
+        self.servers: list[ServerTransport] = []
+        self._ticker_task: asyncio.Task[None] | None = None
+        self._running: bool = False
+        self._log_listener: logging.handlers.QueueListener | None = None
+        self._log_handler: logging.Handler | None = None
+        self._log_file_handler: logging.Handler | None = None
+
+    def _on_safe_mode(self, reason: str) -> None:
+        self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
+
+    def _rebuild_indices_safe(self) -> None:
+        try:
+            self.bus.load_from_db()
+            self.oms.load_from_db()
+        except Exception:
+            log.exception("index rebuild failed")
+
+    def _setup_logging(self) -> None:
+        if not self.config.logging.dir:
+            return
+        log_dir = Path(self.config.logging.dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_q: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=20_000)
+        qh = logging.handlers.QueueHandler(log_q)
+        secrets_list = [a.auth_token for a in self.config.agents.values()]
+        qh.addFilter(_SecretRedactingFilter(secrets_list))
+        fh = logging.handlers.RotatingFileHandler(
+            str(log_dir / "gateway.log"),
+            maxBytes=50 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
+        if self.config.logging.json:
+            fh.setFormatter(_JsonLogFormatter(self.clock))
+        else:
+            fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        listener = logging.handlers.QueueListener(log_q, fh, respect_handler_level=True)
+        listener.start()
+        pkg_logger = logging.getLogger("qmt_gateway")
+        pkg_logger.setLevel(getattr(logging, self.config.logging.level.upper(), logging.INFO))
+        pkg_logger.addHandler(qh)
+        self._log_listener = listener
+        self._log_handler = qh
+        self._log_file_handler = fh
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._setup_logging()
+        al = self.config.agent_listen
+        opts = TransportOptions(
+            max_frame_bytes=al.max_frame_bytes,
+            max_total_connections=al.limits.max_total_connections,
+            max_preauth_connections=al.limits.max_preauth_connections,
+            max_connections_per_ip=al.limits.max_connections_per_ip,
+            auth_fail_ban_max_failures=al.auth_fail_ban.max_failures,
+            auth_fail_ban_window_s=float(al.auth_fail_ban.window_s),
+            auth_fail_ban_s=float(al.auth_fail_ban.ban_s),
+            zmq_allow_ips=tuple(al.zmq_allow_ips),
+        )
+        for ep_url in al.endpoints:
+            srv = create_server(ep_url, opts, self.agents, limiter=self.limiter, clock=self.clock)
+            await srv.start()
+            self.servers.append(srv)
+
+        self._running = True
+        self._ticker_task = asyncio.get_running_loop().create_task(self._ticker_loop(), name="qgw-ticker")
+
+    async def _ticker_loop(self) -> None:
+        """Single 100ms maintenance ticker (§1.3): non-blocking with per-step isolation (Opus P0-2)."""
+        try:
+            while self._running:
+                await asyncio.sleep(0.1)
+                if not self._running:
+                    break
+                for step_name, fn in (
+                    ("agents.tick", self.agents.tick),
+                    ("reconciler.tick", self.reconciler.tick),
+                    ("quotes.tick", self.quotes.tick),
+                ):
+                    try:
+                        fn()
+                    except Exception as exc:
+                        log.exception("ticker step %s failed", step_name)
+                        self.alerts.emit(
+                            "TICKER_STEP_FAILED",
+                            level="ERROR",
+                            msg=f"ticker step {step_name} failed: {exc}",
+                            data={"step": step_name},
+                        )
+        except asyncio.CancelledError:
+            pass
+
+    @property
+    def bound_addresses(self) -> list[str]:
+        return [s.bound_address for s in self.servers]
+
+    async def stop(self, grace_s: float = 5.0) -> None:
+        """Stop in reverse order: Ticker -> Agent sessions (bye) -> Listeners -> DB (§7.10)."""
+        self._running = False
+        if self._ticker_task is not None:
+            self._ticker_task.cancel()
+            await asyncio.gather(self._ticker_task, return_exceptions=True)
+            self._ticker_task = None
+
+        await self.quotes.shutdown()
+        await self.reconciler.shutdown()
+        await self.agents.shutdown()
+
+        for srv in self.servers:
+            try:
+                await srv.stop(grace_s=min(1.0, grace_s))
+            except Exception:
+                log.exception("error stopping transport server %s", srv.bound_address)
+        self.servers.clear()
+
+        try:
+            self.db.checkpoint("PASSIVE")
+        except Exception:
+            pass
+        self.db.close()
+
+        if self._log_listener is not None:
+            self._log_listener.stop()
+            self._log_listener = None
+        if self._log_file_handler is not None:
+            try:
+                self._log_file_handler.close()
+            except Exception:
+                pass
+            self._log_file_handler = None
+        if self._log_handler is not None:
+            logging.getLogger("qmt_gateway").removeHandler(self._log_handler)
+            self._log_handler = None

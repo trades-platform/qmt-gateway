@@ -1,0 +1,311 @@
+"""Account asset, position, and credit-debt cache with short-mv fallback chain (§6.8, §8.1)."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import msgspec
+
+from qmt_gateway.clock import Clock, SystemClock
+from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.domain.accounts import AccountRef
+from qmt_gateway.domain.enums import AccountType
+from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
+from qmt_gateway.domain.money import float_ratio_to_bp, float_to_e4
+from qmt_gateway.protocol.dto import BrokerAccountDTO, BrokerDebtDTO, BrokerPositionDTO
+
+AgentRpcCaller = Callable[[AccountRef, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+@dataclass(slots=True)
+class _AccountCacheEntry:
+    asset: StockAsset | CreditAsset | None = None
+    asset_obs_us: int = 0
+    positions: dict[str, Position] = field(default_factory=dict)
+    positions_obs_us: int = 0
+    has_position_snapshot: bool = False
+    debts: list[CreditDebt] = field(default_factory=list)
+    debts_obs_us: int = 0
+
+
+def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: int) -> Position:
+    total = int(dto.volume)
+    avail = int(dto.can_use_volume)
+    yest = dto.yesterday_volume
+    today_qty = max(0, total - yest) if yest is not None else None
+    cost_e4 = float_to_e4(dto.position_cost if dto.position_cost is not None else dto.open_price)
+    last_e4 = float_to_e4(dto.last_price)
+    mv_e4 = float_to_e4(dto.market_value)
+    if mv_e4 is None and last_e4 is not None:
+        mv_e4 = last_e4 * total
+    return Position(
+        account_id=acct.account_id,
+        symbol=dto.symbol,
+        total_qty=total,
+        available_qty=avail,
+        frozen_qty=dto.frozen_volume,
+        yesterday_qty=yest,
+        today_qty=today_qty,
+        on_road_qty=dto.on_road_volume,
+        cost_price_e4=cost_e4,
+        last_price_e4=last_e4,
+        market_value_e4=mv_e4,
+        unrealized_pnl_e4=float_to_e4(dto.position_profit),
+        obs_us=obs_us,
+    )
+
+
+def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: int) -> StockAsset | CreditAsset:
+    if acct.account_type is AccountType.CREDIT:
+        return CreditAsset(
+            account_id=acct.account_id,
+            account_type="CREDIT",
+            total_asset_e4=float_to_e4(dto.total_asset),
+            available_cash_e4=float_to_e4(dto.available),
+            market_value_e4=float_to_e4(dto.market_value),
+            net_asset_e4=float_to_e4(dto.net_asset),
+            total_debt_e4=float_to_e4(dto.total_debt),
+            fin_debt_e4=float_to_e4(dto.fin_debt),
+            slo_debt_e4=float_to_e4(dto.slo_debt),
+            slo_market_value_e4=float_to_e4(dto.slo_market_value),
+            maintenance_ratio_bp=float_ratio_to_bp(dto.maintenance_ratio, scale=acct.maintenance_ratio_scale),
+            available_margin_e4=float_to_e4(dto.available_margin),
+            fin_quota_max_e4=float_to_e4(dto.fin_quota_max),
+            fin_quota_available_e4=float_to_e4(dto.fin_quota_enable),
+            fin_quota_used_e4=float_to_e4(dto.fin_quota_used),
+            slo_quota_max_e4=float_to_e4(dto.slo_quota_max),
+            slo_quota_available_e4=float_to_e4(dto.slo_quota_enable),
+            slo_quota_used_e4=float_to_e4(dto.slo_quota_used),
+            slo_sell_balance_e4=float_to_e4(dto.slo_sell_balance),
+            used_slo_sell_balance_e4=float_to_e4(dto.used_slo_sell_balance),
+            surplus_slo_sell_balance_e4=float_to_e4(dto.surplus_slo_sell_balance),
+            collateral_buy_available_e4=float_to_e4(dto.assure_enbuy_balance),
+            fin_fee_e4=float_to_e4(dto.fin_fee),
+            slo_fee_e4=float_to_e4(dto.slo_fee),
+            withdrawable_e4=float_to_e4(dto.withdrawable),
+            obs_us=obs_us,
+        )
+    return StockAsset(
+        account_id=acct.account_id,
+        account_type="STOCK",
+        total_asset_e4=float_to_e4(dto.total_asset),
+        available_cash_e4=float_to_e4(dto.available),
+        frozen_cash_e4=float_to_e4(dto.frozen),
+        market_value_e4=float_to_e4(dto.market_value),
+        withdrawable_e4=float_to_e4(dto.withdrawable),
+        position_pnl_e4=float_to_e4(dto.position_profit),
+        obs_us=obs_us,
+    )
+
+
+_SLO_COMPACT_TYPES = frozenset({1, 49, "1"})
+_FIN_COMPACT_TYPES = frozenset({0, 48, "0"})
+
+
+def broker_debt_to_domain(
+    dto: BrokerDebtDTO,
+    *,
+    alerts: AlertSink | None = None,
+    account_id: str | None = None,
+) -> CreditDebt:
+    ct: Any = dto.compact_type
+    if ct in _SLO_COMPACT_TYPES:
+        kind = "SLO"
+    elif ct in _FIN_COMPACT_TYPES:
+        kind = "FIN"
+    else:
+        kind = "FIN"
+        if alerts is not None:
+            alerts.emit(
+                "UNKNOWN_DEBT_KIND",
+                level="WARNING",
+                msg=f"unknown credit debt compact_type={ct!r} on {account_id or ''}; defaulting to FIN",
+                data={"account_id": account_id, "compact_type": ct, "compact_id": dto.compact_id},
+            )
+    return CreditDebt(
+        compact_id=dto.compact_id,
+        kind=kind,
+        symbol=dto.symbol,
+        open_date=dto.open_date,
+        due_date=dto.due_date,
+        orig_qty=dto.business_vol,
+        remaining_qty=dto.real_compact_vol,
+        orig_amount_e4=float_to_e4(dto.business_balance),
+        remaining_amount_e4=float_to_e4(dto.real_compact_balance),
+        interest_e4=float_to_e4(dto.real_compact_interest),
+    )
+
+
+class AccountCache:
+    """In-memory account asset/position/debt snapshot cache updated by state notices and queries."""
+
+    def __init__(self, clock: Clock | None = None, alerts: AlertSink | None = None) -> None:
+        self._clock = clock or SystemClock()
+        self._alerts = alerts
+        self._entries: dict[str, _AccountCacheEntry] = {}
+        self._rpc_caller: AgentRpcCaller | None = None
+
+    def set_rpc_caller(self, caller: AgentRpcCaller) -> None:
+        self._rpc_caller = caller
+
+    def _entry(self, account_id: str) -> _AccountCacheEntry:
+        e = self._entries.get(account_id)
+        if e is None:
+            e = _AccountCacheEntry()
+            self._entries[account_id] = e
+        return e
+
+    def update_asset(self, acct: AccountRef, dto: BrokerAccountDTO) -> StockAsset | CreditAsset:
+        obs_us = self._clock.now_us()
+        asset = broker_account_to_domain(acct, dto, obs_us)
+        e = self._entry(acct.account_id)
+        e.asset = asset
+        e.asset_obs_us = obs_us
+        return asset
+
+    def update_position(self, acct: AccountRef, dto: BrokerPositionDTO) -> Position:
+        obs_us = self._clock.now_us()
+        pos = broker_position_to_domain(acct, dto, obs_us)
+        e = self._entry(acct.account_id)
+        e.positions[pos.symbol] = pos
+        e.positions_obs_us = obs_us
+        e.has_position_snapshot = True
+        return pos
+
+    def replace_positions(self, acct: AccountRef, dtos: list[BrokerPositionDTO]) -> list[Position]:
+        obs_us = self._clock.now_us()
+        e = self._entry(acct.account_id)
+        new_map: dict[str, Position] = {}
+        for dto in dtos:
+            pos = broker_position_to_domain(acct, dto, obs_us)
+            new_map[pos.symbol] = pos
+        e.positions = new_map
+        e.positions_obs_us = obs_us
+        e.has_position_snapshot = True
+        return list(new_map.values())
+
+    def replace_debts(self, acct: AccountRef, dtos: list[BrokerDebtDTO]) -> list[CreditDebt]:
+        obs_us = self._clock.now_us()
+        e = self._entry(acct.account_id)
+        e.debts = [broker_debt_to_domain(d, alerts=self._alerts, account_id=acct.account_id) for d in dtos]
+        e.debts_obs_us = obs_us
+        return list(e.debts)
+
+    def set_snapshot_direct(
+        self,
+        account_id: str,
+        *,
+        asset: StockAsset | CreditAsset | None = None,
+        positions: list[Position] | None = None,
+        debts: list[CreditDebt] | None = None,
+    ) -> None:
+        obs_us = self._clock.now_us()
+        e = self._entry(account_id)
+        if asset is not None:
+            e.asset = asset
+            e.asset_obs_us = obs_us
+        if positions is not None:
+            e.positions = {p.symbol: p for p in positions}
+            e.positions_obs_us = obs_us
+            e.has_position_snapshot = True
+        if debts is not None:
+            e.debts = list(debts)
+            e.debts_obs_us = obs_us
+
+    def has_position_snapshot(self, account_id: str) -> bool:
+        e = self._entries.get(account_id)
+        return e is not None and e.has_position_snapshot
+
+    def long_mv_e4(self, account_id: str) -> int:
+        e = self._entries.get(account_id)
+        if e is None:
+            return 0
+        return sum(p.market_value_e4 or 0 for p in e.positions.values())
+
+    def short_mv_e4(self, acct: AccountRef) -> int:
+        """Compute short market value using §8.1 fallback chain."""
+        if acct.account_type is AccountType.STOCK:
+            return 0
+        e = self._entries.get(acct.account_id)
+        if e is None:
+            return 0
+        if isinstance(e.asset, CreditAsset):
+            if e.asset.slo_market_value_e4 is not None:
+                return e.asset.slo_market_value_e4
+            if e.asset.slo_debt_e4 is not None:
+                return e.asset.slo_debt_e4
+        if e.debts:
+            return sum(d.remaining_amount_e4 or 0 for d in e.debts if d.kind == "SLO")
+        return 0
+
+    def maintenance_ratio_bp(self, account_id: str) -> int | None:
+        e = self._entries.get(account_id)
+        if e is not None and isinstance(e.asset, CreditAsset):
+            return e.asset.maintenance_ratio_bp
+        return None
+
+    async def refresh(self, acct: AccountRef) -> None:
+        if self._rpc_caller is None:
+            return
+        include_debts = acct.account_type is AccountType.CREDIT
+        res_acc = await self._rpc_caller(acct, "query_account", {"include_debts": include_debts})
+        if "account" in res_acc:
+            dto_acc = msgspec.convert(res_acc["account"], BrokerAccountDTO, strict=False)
+            self.update_asset(acct, dto_acc)
+        if include_debts and "debts" in res_acc:
+            debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res_acc["debts"]]
+            self.replace_debts(acct, debt_dtos)
+
+        res_pos = await self._rpc_caller(acct, "query_positions", {})
+        pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res_pos.get("positions", [])]
+        self.replace_positions(acct, pos_dtos)
+
+    async def get_asset(self, acct: AccountRef, max_age_ms: int = 1000) -> StockAsset | CreditAsset:
+        e = self._entry(acct.account_id)
+        age_ms = (self._clock.now_us() - e.asset_obs_us) // 1000 if e.asset is not None else max_age_ms + 1
+        if e.asset is None or age_ms > max_age_ms:
+            if self._rpc_caller is not None:
+                res = await self._rpc_caller(
+                    acct,
+                    "query_account",
+                    {"include_debts": acct.account_type is AccountType.CREDIT},
+                )
+                dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
+                self.update_asset(acct, dto)
+                if "debts" in res:
+                    self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
+        if e.asset is None:
+            obs = self._clock.now_us()
+            return (
+                CreditAsset(account_id=acct.account_id, account_type="CREDIT", obs_us=obs)
+                if acct.account_type is AccountType.CREDIT
+                else StockAsset(account_id=acct.account_id, account_type="STOCK", obs_us=obs)
+            )
+        return e.asset
+
+    async def get_positions(self, acct: AccountRef, max_age_ms: int = 1000) -> list[Position]:
+        e = self._entry(acct.account_id)
+        age_ms = (self._clock.now_us() - e.positions_obs_us) // 1000 if e.has_position_snapshot else max_age_ms + 1
+        if not e.has_position_snapshot or age_ms > max_age_ms:
+            if self._rpc_caller is not None:
+                res = await self._rpc_caller(acct, "query_positions", {})
+                pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res.get("positions", [])]
+                return self.replace_positions(acct, pos_dtos)
+        return list(e.positions.values())
+
+    async def get_debts(self, acct: AccountRef, max_age_ms: int = 1000) -> list[CreditDebt]:
+        if acct.account_type is not AccountType.CREDIT:
+            return []
+        e = self._entry(acct.account_id)
+        age_ms = (self._clock.now_us() - e.debts_obs_us) // 1000 if e.debts_obs_us > 0 else max_age_ms + 1
+        if e.debts_obs_us == 0 or age_ms > max_age_ms:
+            if self._rpc_caller is not None:
+                res = await self._rpc_caller(acct, "query_account", {"include_debts": True})
+                if "account" in res:
+                    dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
+                    self.update_asset(acct, dto)
+                debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res.get("debts", [])]
+                return self.replace_debts(acct, debt_dtos)
+        return list(e.debts)

@@ -1,0 +1,491 @@
+"""GatewayService: Phase 1 Python async service facade (Management & Access Layer, §10)."""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Literal
+
+from qmt_gateway.app import GatewayApp
+from qmt_gateway.clock import Clock
+from qmt_gateway.config import GatewayConfig
+from qmt_gateway.constants import E_INVALID_PARAM, E_ORDER_NOT_FOUND
+from qmt_gateway.core.agent_manager import AccountStatusEvent, AgentStatus
+from qmt_gateway.core.alerts import AlertRecord
+from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.event_bus import EventRecord, QueueEventSubscriber, StreamMarker
+from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
+from qmt_gateway.core.quotes import MarketDataQuery, MarketDataResult, SnapshotEntry, SubscribeResult
+from qmt_gateway.core.reconciler import ReconResult
+from qmt_gateway.core.risk import RiskContrib
+from qmt_gateway.domain.enums import OrderState, QuoteLevel
+from qmt_gateway.domain.mapping import PlaceOrderCmd
+from qmt_gateway.domain.models import (
+    CreditAsset,
+    CreditDebt,
+    InstrumentDetail,
+    OrderSnapshot,
+    Position,
+    QuoteSnapshot,
+    StockAsset,
+    TradeReport,
+)
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.storage.db import UnitOfWork
+from qmt_gateway.storage.repos import RiskSwitchRow
+
+
+@dataclass(frozen=True, slots=True)
+class RiskStatus:
+    switches: list[RiskSwitchRow]
+    accumulators: dict[str, RiskContrib]
+    safe_mode: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Health:
+    ok: bool
+    safe_mode: bool
+    safe_mode_reason: str | None
+    db_uuid: str
+    node_id: str
+    bound_addresses: list[str]
+    agents_connected: int
+    agents_total: int
+    unknown_orders: int
+    recent_alerts: list[AlertRecord]
+
+
+class GatewayService:
+    """Phase 1 Python async service interface exposing full trading, quote, event, risk & ops capabilities (§10)."""
+
+    def __init__(self, app: GatewayApp) -> None:
+        self._app = app
+
+    @classmethod
+    async def start(
+        cls,
+        config: GatewayConfig,
+        *,
+        clock: Clock | None = None,
+        allow_account_remap: bool = False,
+        auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
+    ) -> GatewayService:
+        app = GatewayApp(
+            config,
+            clock=clock,
+            allow_account_remap=allow_account_remap,
+            auth_fail_delay_range=auth_fail_delay_range,
+        )
+        await app.start()
+        return cls(app)
+
+    async def stop(self, grace_s: float = 5.0) -> None:
+        await self._app.stop(grace_s=grace_s)
+
+    @property
+    def bound_addresses(self) -> list[str]:
+        return self._app.bound_addresses
+
+    # ---- Trading ----
+
+    async def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
+        return self._app.oms.place_order(ctx, cmd)
+
+    async def cancel_order(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        *,
+        order_uid: int | None = None,
+        strategy_id: str | None = None,
+        client_order_id: str | None = None,
+        client_cancel_id: str | None = None,
+    ) -> CancelResult:
+        return self._app.oms.cancel_order(
+            ctx,
+            account_id,
+            order_uid=order_uid,
+            strategy_id=strategy_id,
+            client_order_id=client_order_id,
+            client_cancel_id=client_cancel_id,
+        )
+
+    async def cancel_all(
+        self,
+        ctx: CallerContext,
+        *,
+        account_id: str | None = None,
+        strategy_id: str | None = None,
+        symbol: str | None = None,
+    ) -> CancelAllResult:
+        res = self._app.oms.cancel_all(
+            ctx,
+            account_id=account_id,
+            strategy_id=strategy_id,
+            symbol=symbol,
+        )
+        with UnitOfWork(self._app.db) as uow:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=ctx.caller_id,
+                action="CANCEL_ALL",
+                target=account_id or "*",
+                detail={
+                    "strategy_id": strategy_id,
+                    "symbol": symbol,
+                    "cancelled": len(res.cancelled),
+                    "skipped": res.skipped,
+                },
+            )
+        return res
+
+    async def get_order(self, ctx: CallerContext, order_uid: int) -> OrderSnapshot:
+        order = self._app.oms.get_or_load(order_uid)
+        if order is None:
+            raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not found")
+        ctx.check_account(order.account_id)
+        if not ctx.can_see_owner(order.strategy_id):
+            raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not visible")
+        return order.snapshot()
+
+    async def query_orders(self, ctx: CallerContext, q: OrderQuery) -> list[OrderSnapshot]:
+        if q.account_id is not None:
+            ctx.check_account(q.account_id)
+        states_str = [s.value for s in q.states] if q.states else None
+        orders = self._app.repo.query_orders(
+            account_id=q.account_id,
+            strategy_id=q.strategy_id,
+            symbol=q.symbol.strip().upper() if q.symbol else None,
+            trading_day=q.trading_day,
+            states=states_str,
+            limit=q.limit,
+            offset=q.offset,
+        )
+        out: list[OrderSnapshot] = []
+        for o in orders:
+            if ctx.allowed_accounts is not None and o.account_id not in ctx.allowed_accounts:
+                continue
+            if not ctx.can_see_owner(o.strategy_id):
+                continue
+            out.append(o.snapshot())
+        return out
+
+    async def query_trades(self, ctx: CallerContext, q: TradeQuery) -> list[TradeReport]:
+        if q.account_id is not None:
+            ctx.check_account(q.account_id)
+        trades = self._app.repo.query_trades(
+            account_id=q.account_id,
+            order_uid=q.order_uid,
+            strategy_id=q.strategy_id,
+            symbol=q.symbol.strip().upper() if q.symbol else None,
+            trading_day=q.trading_day,
+            limit=q.limit,
+            offset=q.offset,
+        )
+        out: list[TradeReport] = []
+        for t in trades:
+            if ctx.allowed_accounts is not None and t.account_id not in ctx.allowed_accounts:
+                continue
+            if not ctx.can_see_owner(t.strategy_id):
+                continue
+            out.append(t)
+        return out
+
+    async def resolve_order(
+        self,
+        ctx: CallerContext,
+        order_uid: int,
+        action: Literal["reject", "requery"],
+        note: str,
+    ) -> OrderSnapshot:
+        if action == "reject":
+            return self._app.oms.resolve_order_reject(ctx, order_uid, note)
+        if action == "requery":
+            order = self._app.oms.get_or_load(order_uid)
+            if order is None:
+                raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not found")
+            ctx.check_account(order.account_id)
+            acct = self._app.router.get(order.account_id)
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=ctx.caller_id,
+                    action="RESOLVE_ORDER",
+                    target=str(order_uid),
+                    detail={"action": "requery", "note": note},
+                )
+            await self._app.reconciler.reconcile(acct, "manual")
+            fresh = self._app.oms.reload_order(order_uid)
+            assert fresh is not None
+            return fresh.snapshot()
+        raise GatewayError(E_INVALID_PARAM, f"invalid resolve_order action: {action!r}")
+
+    # ---- Accounts ----
+
+    async def get_asset(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        max_age_ms: int = 1000,
+    ) -> StockAsset | CreditAsset:
+        ctx.check_account(account_id)
+        acct = self._app.router.get(account_id)
+        return await self._app.cache.get_asset(acct, max_age_ms=max_age_ms)
+
+    async def get_positions(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        max_age_ms: int = 1000,
+    ) -> list[Position]:
+        ctx.check_account(account_id)
+        acct = self._app.router.get(account_id)
+        return await self._app.cache.get_positions(acct, max_age_ms=max_age_ms)
+
+    async def get_debts(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        max_age_ms: int = 1000,
+    ) -> list[CreditDebt]:
+        ctx.check_account(account_id)
+        acct = self._app.router.get(account_id)
+        return await self._app.cache.get_debts(acct, max_age_ms=max_age_ms)
+
+    async def reconcile(self, ctx: CallerContext, account_id: str) -> ReconResult:
+        ctx.check_account(account_id)
+        acct = self._app.router.get(account_id)
+        with UnitOfWork(self._app.db) as uow:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=ctx.caller_id,
+                action="RECONCILE",
+                target=account_id,
+                detail={"trigger": "manual"},
+            )
+        return await self._app.reconciler.reconcile(acct, "manual")
+
+    # ---- Account Events (seq) ----
+
+    async def read_events(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        after_seq: int,
+        limit: int = 500,
+        owner: str | None = None,
+    ) -> list[EventRecord]:
+        self._app.router.get(account_id)
+        return self._app.bus.read_events(ctx, account_id, after_seq, limit=limit, owner=owner)
+
+    async def stream_events(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        after_seq: int,
+        *,
+        maxsize: int = 10_000,
+    ) -> AsyncIterator[EventRecord | StreamMarker]:
+        ctx.check_account(account_id)
+        self._app.router.get(account_id)
+        sub = QueueEventSubscriber(f"sub-{uuid.uuid4().hex[:10]}", ctx, maxsize=maxsize)
+        attach_task = asyncio.get_running_loop().create_task(self._app.bus.attach(sub, account_id, after_seq))
+        try:
+            while True:
+                item = await sub.next_item()
+                if item is None:
+                    break
+                yield item
+        finally:
+            self._app.bus.detach(sub, reason="closed")
+            if not attach_task.done():
+                attach_task.cancel()
+            await asyncio.gather(attach_task, return_exceptions=True)
+
+    # ---- Quotes (Level-1) ----
+
+    async def subscribe_quotes(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+    ) -> SubscribeResult:
+        return await self._app.quotes.subscribe(ctx, symbols, level=level)
+
+    async def unsubscribe_quotes(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+    ) -> list[str]:
+        return await self._app.quotes.unsubscribe(ctx, symbols, level=level)
+
+    async def get_snapshot(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+        fallback: bool = False,
+    ) -> dict[str, SnapshotEntry]:
+        return await self._app.quotes.get_snapshot(symbols, level=level, fallback=fallback)
+
+    def stream_quotes(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+    ) -> AsyncIterator[QuoteSnapshot]:
+        return self._app.quotes.stream_quotes(ctx, symbols, level=level)
+
+    async def get_instrument_detail(
+        self,
+        ctx: CallerContext,
+        symbol: str,
+        max_age_s: int = 3600,
+    ) -> InstrumentDetail:
+        return await self._app.quotes.get_instrument_detail(symbol, max_age_s=max_age_s)
+
+    async def get_market_data(self, ctx: CallerContext, q: MarketDataQuery) -> MarketDataResult:
+        return await self._app.quotes.get_market_data(q)
+
+    # ---- Risk & Ops ----
+
+    async def pause(
+        self,
+        ctx: CallerContext,
+        scope: str,
+        scope_id: str,
+        reason: str,
+        cancel_open: bool = False,
+    ) -> None:
+        with UnitOfWork(self._app.db) as uow:
+            row = self._app.risk.set_switch(
+                uow,
+                scope=scope,
+                scope_id=scope_id,
+                paused=True,
+                reason=reason,
+                actor=ctx.caller_id,
+            )
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=ctx.caller_id,
+                action="RISK_PAUSE",
+                target=f"{row.scope}:{row.scope_id}",
+                detail={"reason": reason, "cancel_open": cancel_open},
+            )
+        if cancel_open:
+            acc_filter = scope_id if scope == "ACCOUNT" else None
+            strat_filter = scope_id if scope == "STRATEGY" else None
+            self._app.oms.cancel_all(ctx, account_id=acc_filter, strategy_id=strat_filter, source="KILL")
+
+    async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None:
+        with UnitOfWork(self._app.db) as uow:
+            row = self._app.risk.set_switch(
+                uow,
+                scope=scope,
+                scope_id=scope_id,
+                paused=False,
+                reason=None,
+                actor=ctx.caller_id,
+            )
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=ctx.caller_id,
+                action="RISK_RESUME",
+                target=f"{row.scope}:{row.scope_id}",
+            )
+
+    def risk_status(self, ctx: CallerContext) -> RiskStatus:
+        return RiskStatus(
+            switches=list(self._app.risk.switches.values()),
+            accumulators=dict(self._app.risk.state),
+            safe_mode=self._app.db.safe_mode,
+        )
+
+    def agents_status(self) -> list[AgentStatus]:
+        return self._app.agents.agents_status()
+
+    def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]:
+        return self._app.agents.account_status_changes()
+
+    def health(self) -> Health:
+        statuses = self._app.agents.agents_status()
+        connected = sum(1 for a in statuses if a.connected)
+        unknown = sum(1 for o in self._app.oms.orders.values() if o.state is OrderState.UNKNOWN)
+        return Health(
+            ok=not self._app.db.safe_mode,
+            safe_mode=self._app.db.safe_mode,
+            safe_mode_reason=self._app.db.safe_mode_reason,
+            db_uuid=self._app.db_uuid,
+            node_id=self._app.config.node_id,
+            bound_addresses=self._app.bound_addresses,
+            agents_connected=connected,
+            agents_total=len(statuses),
+            unknown_orders=unknown,
+            recent_alerts=self._app.alerts.recent(100),
+        )
+
+    def metrics_snapshot(self) -> dict[str, float]:
+        m: dict[str, float] = {}
+        # Orders by state
+        state_counts: dict[str, int] = {}
+        for o in self._app.oms.orders.values():
+            st = o.state.value
+            state_counts[st] = state_counts.get(st, 0) + 1
+        for st, cnt in state_counts.items():
+            m[f"orders_total{{state={st}}}"] = float(cnt)
+        m["unknown_orders"] = float(state_counts.get(OrderState.UNKNOWN.value, 0))
+
+        # SQLite commit latency
+        commits = self._app.db.commit_durations_us
+        if commits:
+            s_c = sorted(commits)
+            m["sqlite_commit_us_p50"] = float(s_c[len(s_c) // 2])
+            m["sqlite_commit_us_p99"] = float(s_c[min(len(s_c) - 1, int(len(s_c) * 0.99))])
+        else:
+            m["sqlite_commit_us_p50"] = 0.0
+            m["sqlite_commit_us_p99"] = 0.0
+
+        # Place latency
+        plats = self._app.oms.place_latency_us
+        if plats:
+            s_p = sorted(plats)
+            m["order_latency_us_p50"] = float(s_p[len(s_p) // 2])
+            m["order_latency_us_p99"] = float(s_p[min(len(s_p) - 1, int(len(s_p) * 0.99))])
+
+        # Agent link & transport metrics
+        hi_backlog = 0
+        coalesced = 0
+        lo_evicted = 0
+        for aid in self._app.config.agents:
+            link = self._app.agents.current_link(aid)
+            if link is not None:
+                st_s = link.session.stats()
+                hi_backlog += st_s.hi_backlog_bytes
+                coalesced += st_s.coalesced_total
+                lo_evicted += st_s.lo_evicted_total
+                if link.latest_hb is not None:
+                    m[f"agent_gil_lag_ms{{agent_id={aid}}}"] = float(link.latest_hb.gil_lag_p99_ms)
+                    m[f"agent_retx_len{{agent_id={aid}}}"] = float(link.latest_hb.retx_len)
+                for meth, tcnt in link.rpc.timeouts_by_method.items():
+                    key = f"rpc_timeouts_total{{method={meth}}}"
+                    m[key] = m.get(key, 0.0) + float(tcnt)
+
+        m["agent_link_hi_backlog_bytes"] = float(hi_backlog)
+        m["quotes_coalesced_total"] = float(coalesced)
+        m["lo_evicted_total"] = float(lo_evicted)
+        m["recon_changed_items"] = float(self._app.reconciler.last_changed_items)
+        for (trig, res), cnt in self._app.reconciler.runs_total.items():
+            m[f"recon_runs_total{{trigger={trig},result={res}}}"] = float(cnt)
+        for reason, cnt in self._app.limiter.rejected_counts.items():
+            m[f"conn_rejected_total{{reason={reason}}}"] = float(cnt)
+        return m
