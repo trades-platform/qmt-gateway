@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "users/**"
+      - "feat/**"
   pull_request:
 
 permissions:
@@ -48,10 +49,29 @@ jobs:
           uv build
           uv run python tools/package_agent.py -o dist/qmt_agent.zip
 
-      - name: Verify minimal wheel import (without pyzmq)
+      - name: Verify minimal wheel import (without pyzmq or web extra)
         run: |
           WHEEL_PATH=$(ls dist/qmt_gateway-*.whl)
-          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import qmt_gateway; from qmt_gateway.service import GatewayService"
+          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import importlib.util as u, qmt_gateway.web, qmt_gateway.web.__main__ as m; assert u.find_spec('fastapi') is None; assert m.main(['-c', 'unused.yaml']) == 2; from qmt_gateway.service import GatewayService"
+
+  web-frontend:
+    name: Web Frontend (Node 20)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install, typecheck, test, and build web frontend
+        run: |
+          npm --prefix web ci
+          npm --prefix web run typecheck
+          npm --prefix web test -- --run
+          npm --prefix web run build
 
   agent-py36:
     name: Big-QMT Agent (CPython 3.6 Zero-Dep)
