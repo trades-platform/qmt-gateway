@@ -712,8 +712,14 @@ async def test_web_06_cleanup_only_cancels_wb_probe(wb_env: WorkbenchEnv) -> Non
         and any(o["remark"] == r_alpha.order.broker_tag for o in _mock_orders(wb_env)),
         timeout=5.0,
     )
-    while (await wb_env.svc.get_order(ctx, alpha_uid)).state is not OrderState.ACCEPTED:
+    deadline = time.perf_counter() + 5.0
+    while time.perf_counter() < deadline:
+        st_alpha = (await wb_env.svc.get_order(ctx, alpha_uid)).state
+        assert not st_alpha.is_terminal, f"alpha order unexpectedly terminal: {st_alpha}"
+        if st_alpha is OrderState.ACCEPTED:
+            break
         await asyncio.sleep(0.02)
+    assert (await wb_env.svc.get_order(ctx, alpha_uid)).state is OrderState.ACCEPTED
 
     # Start a resting wb_probe order (auto_cancel=False)
     r_wb = await c.post(
@@ -732,8 +738,14 @@ async def test_web_06_cleanup_only_cancels_wb_probe(wb_env: WorkbenchEnv) -> Non
     )
     assert r_wb.status_code == 201
     wb_uid = r_wb.json()["order_uid"]
-    while (await wb_env.svc.get_order(ctx, wb_uid)).state is not OrderState.ACCEPTED:
+    deadline = time.perf_counter() + 5.0
+    while time.perf_counter() < deadline:
+        st_wb = (await wb_env.svc.get_order(ctx, wb_uid)).state
+        assert not st_wb.is_terminal, f"wb_probe order unexpectedly terminal: {st_wb}"
+        if st_wb is OrderState.ACCEPTED:
+            break
         await asyncio.sleep(0.02)
+    assert (await wb_env.svc.get_order(ctx, wb_uid)).state is OrderState.ACCEPTED
 
     # Cleanup MUST cancel wb_probe order and leave alpha1 untouched
     r_cln = await c.post("/api/v1/workbench/cleanup", headers=hdrs, json={"account_id": "htsc_stock_01"})
@@ -1496,3 +1508,58 @@ def test_p2_7_demo_static_dir_defaults_to_none() -> None:
     parsed = run_workbench_demo._parse_args([])
     assert parsed.static_dir is None
     assert (run_workbench_demo.REPO_ROOT / "web" / "dist").name == "dist"
+
+
+async def test_post_eod_startup_does_not_expire_fresh_order_loop(tmp_path: Path) -> None:
+    """Regression: starting GatewayService after recon.eod_time (15:40 CST) must not expire fresh orders."""
+    from datetime import datetime, timedelta, timezone
+
+    from qmt_gateway.clock import FakeClock
+
+    post_eod_dt = datetime(2026, 12, 2, 16, 5, 0, tzinfo=timezone(timedelta(hours=8)))
+    clock = FakeClock(now_us=int(post_eod_dt.timestamp() * 1_000_000))
+    svc = await GatewayService.start(
+        make_web_gw_cfg(tmp_path / "post_eod.db"),
+        clock=clock,
+        auth_fail_delay_range=(0.0, 0.01),
+    )
+    rt, be = start_demo_agent(svc.bound_addresses[0])
+    try:
+        await wait_until(
+            lambda: all(a.readiness is AccountReadiness.READY for a in svc.accounts_overview(WORKBENCH_CALLER)),
+            timeout=10.0,
+        )
+        app = create_app(svc, token=WEB_TOKEN, static_dir=tmp_path / "no_dist")
+        hdrs = {"Authorization": f"Bearer {WEB_TOKEN}"}
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+                pre = (
+                    await c.get(
+                        "/api/v1/workbench/order-loop/prefill",
+                        params={"account_id": "htsc_stock_01", "symbol": "510300.SH"},
+                        headers=hdrs,
+                    )
+                ).json()
+                # Hold order > 150ms across ticker cycles while wall time is 16:05 (> 15:40 eod_time)
+                r_start = await c.post(
+                    "/api/v1/workbench/order-loop",
+                    headers=hdrs,
+                    json={
+                        "account_id": "htsc_stock_01",
+                        "symbol": "510300.SH",
+                        "biz": "BUY",
+                        "qty": pre["lot_qty"],
+                        "price_e4": pre["price_e4"],
+                        "auto_cancel": True,
+                        "cancel_delay_ms": 180,
+                        "confirm": "htsc_stock_01",
+                    },
+                )
+                assert r_start.status_code == 201
+                run_id = r_start.json()["run_id"]
+                _, evs = await _read_sse(c, f"/api/v1/workbench/order-loop/{run_id}/stream", hdrs)
+                assert evs[-1][1]["state"] == "PASSED"
+    finally:
+        await asyncio.to_thread(stop_demo_agent, rt, be)
+        await svc.stop()
+

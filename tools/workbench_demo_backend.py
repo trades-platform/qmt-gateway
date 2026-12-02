@@ -159,7 +159,7 @@ class DemoQmtBackend(MockQmtBackend):
         if self._quote_thread is not None and self._quote_thread.is_alive():
             return
         self._quote_stop_ev.clear()
-        t = threading.Thread(target=self._quote_loop, name="mock-main", daemon=True)
+        t = threading.Thread(target=self._quote_loop, name="demo-quote-feeder", daemon=True)
         self._quote_thread = t
         t.start()
 

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import Any
 
@@ -121,9 +121,28 @@ class Reconciler:
             self._trading_windows.append((_parse_hhmm_minutes(s_part), _parse_hhmm_minutes(e_part)))
         self._eod_minutes = _parse_hhmm_minutes(config.recon.eod_time)
         self._rollover_minutes = _parse_hhmm_minutes(config.recon.day_rollover_time)
+        init_dt = self._clock.now_dt()
+        if init_dt.hour * 60 + init_dt.minute >= self._eod_minutes:
+            self._last_eod_day = init_dt.strftime("%Y%m%d")
+
+    def _eod_cutoff_us(self, day_dt: date) -> int:
+        hh, mm = divmod(self._eod_minutes, 60)
+        cutoff = datetime(day_dt.year, day_dt.month, day_dt.day, hh, mm, 0, tzinfo=self._clock.tz)
+        return int(cutoff.timestamp() * 1_000_000)
 
     def load_from_db(self) -> None:
         self._query_seq = self.repo.max_obs_qseq()
+        dt = self._clock.now_dt()
+        today = dt.strftime("%Y%m%d")
+        now_mins = dt.hour * 60 + dt.minute
+        if now_mins >= self._eod_minutes:
+            cutoff_us = self._eod_cutoff_us(dt.date())
+            has_pre_eod_open = any(
+                o.trading_day < today or o.created_us <= cutoff_us
+                for acct in self.router.all_accounts()
+                for o in self.oms.open_orders(acct.account_id)
+            )
+            self._last_eod_day = None if has_pre_eod_open else today
 
     def next_query_seq(self) -> int:
         self._query_seq += 1
@@ -286,13 +305,25 @@ class Reconciler:
             )
         return raw_orders, raw_trades, (first_aseq_at or 0)
 
-    async def reconcile(self, acct: AccountRef, trigger: str) -> ReconResult:
+    async def reconcile(
+        self,
+        acct: AccountRef,
+        trigger: str,
+        *,
+        eod_cutoff_us: int | None = None,
+    ) -> ReconResult:
         """Execute §7.9.3 full or grace reconciliation for one account."""
         lock = self._account_locks.setdefault(acct.account_id, asyncio.Lock())
         async with lock:
-            return await self._reconcile_locked(acct, trigger)
+            return await self._reconcile_locked(acct, trigger, eod_cutoff_us=eod_cutoff_us)
 
-    async def _reconcile_locked(self, acct: AccountRef, trigger: str) -> ReconResult:
+    async def _reconcile_locked(
+        self,
+        acct: AccountRef,
+        trigger: str,
+        *,
+        eod_cutoff_us: int | None = None,
+    ) -> ReconResult:
         started_us = self._clock.now_us()
         link = self.agents.link_for(acct)
         full = trigger != "grace"
@@ -388,7 +419,7 @@ class Reconciler:
                 # Finalize prior-day non-terminal orders on any successful full recon (§7.11 N-N1)
                 self._finalize_prior_days(uow, acct, today)
             if trigger == "eod":
-                self._eod_finalize(uow, acct, today)
+                self._eod_finalize(uow, acct, today, cutoff_us=eod_cutoff_us)
             self.repo.insert_recon_run(
                 uow,
                 account_id=acct.account_id,
@@ -645,11 +676,20 @@ class Reconciler:
             if o.trading_day < today:
                 self._expire_order_eod(uow, o, now_us)
 
-    def _eod_finalize(self, uow: UnitOfWork, acct: AccountRef, today: str) -> None:
+    def _eod_finalize(
+        self,
+        uow: UnitOfWork,
+        acct: AccountRef,
+        today: str,
+        *,
+        cutoff_us: int | None = None,
+    ) -> None:
         """T4 EOD finalization (executed ONLY when full query succeeded, §7.11)."""
         now_us = self._clock.now_us()
         for o in list(self.oms.open_orders(acct.account_id, uow=uow)):
-            if o.trading_day <= today:
+            if o.trading_day < today or (
+                o.trading_day == today and (cutoff_us is None or o.created_us <= cutoff_us)
+            ):
                 self._expire_order_eod(uow, o, now_us)
         orphans = self.repo.count_orphan_trades(acct.account_id, today)
         if orphans > 0:
@@ -680,8 +720,9 @@ class Reconciler:
         mins = dt.hour * 60 + dt.minute
         return any(s <= mins <= e for s, e in self._trading_windows)
 
-    async def run_eod(self) -> None:
+    async def run_eod(self, *, scheduled: bool = False) -> None:
         """Run T4 EOD reconciliation across all accounts with offline guard (N-N1)."""
+        cutoff_us = self._eod_cutoff_us(self._clock.trading_date()) if scheduled else None
         for acct in self.router.all_accounts():
             readiness = self.agents.account_state(acct.account_id)
             if readiness is not AccountReadiness.READY:
@@ -693,7 +734,7 @@ class Reconciler:
                 )
                 continue
             try:
-                await self.reconcile(acct, "eod")
+                await self.reconcile(acct, "eod", eod_cutoff_us=cutoff_us)
             except Exception as exc:
                 self.alerts.emit(
                     "EOD_RECON_SKIPPED_OFFLINE",
@@ -736,10 +777,15 @@ class Reconciler:
                 if self.agents.account_state(acct.account_id) is AccountReadiness.READY:
                     self._spawn(self._safe_reconcile(acct, "periodic"), name=f"t2-per-{acct.account_id}")
 
-        # T4: EOD reconciliation
+        # T4: EOD reconciliation (defer if any account is actively in register RECONCILING)
         if now_mins >= self._eod_minutes and self._last_eod_day != today:
-            self._last_eod_day = today
-            self._spawn(self.run_eod(), name=f"t4-eod-{today}")
+            any_reconciling = any(
+                self.agents.account_state(a.account_id) is AccountReadiness.RECONCILING
+                for a in self.router.all_accounts()
+            )
+            if not any_reconciling:
+                self._last_eod_day = today
+                self._spawn(self.run_eod(scheduled=True), name=f"t4-eod-{today}")
 
         # Day rollover
         if today != self._last_rollover_day and now_mins >= self._rollover_minutes:
