@@ -27,5 +27,15 @@
   "reconnect": {"base_s": 0.2, "cap_s": 5.0, "stable_reset_s": 10.0},
   "keepalive": {"idle_ms": 10000, "interval_ms": 3000},
   "log_dir": "C:\\qgw\\agent\\logs",
-  "log_level": "INFO"
+  "log_level": "INFO",
+  "log_ring_capacity": 1000,
+  "log_console_level": "WARNING",
+  "x_layer_enabled": false,
+  "credit_compact_kind": "COMPACT",
+  "sync_strategy_remark": true,
+  "cancel_precheck": "on_fail",
+  "trade_callback_mode": "hooks",
+  "download_thread": "worker",
+  "download_queue_max": 8,
+  "quote_release_budget_ms": 20
 }
