@@ -1,0 +1,185 @@
+"""Unit & Hypothesis tests for _e4 money, req_fingerprint v1, and zero-drift risk accumulators (T-FIX-01..04)."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+import pytest
+
+from qmt_gateway.core.risk import ZERO_CONTRIB, order_risk_contrib
+from qmt_gateway.domain.accounts import AccountRef
+from qmt_gateway.domain.enums import (
+    AccountType,
+    CancelState,
+    OrderBiz,
+    OrderState,
+    PriceType,
+    RiskClass,
+    Side,
+    StateSource,
+)
+from qmt_gateway.domain.fingerprint import fingerprint_v1, fingerprint_v1_from_str
+from qmt_gateway.domain.mapping import OrderValidationPolicy, PlaceOrderCmd, normalize_and_validate_order
+from qmt_gateway.domain.models import Order
+from qmt_gateway.domain.money import avg_price_e4, e4_to_float, float_to_e4, to_e4
+from qmt_gateway.errors import GatewayError
+
+
+def test_fix_01_to_e4_and_float_to_e4() -> None:
+    assert to_e4("10.23") == 102300
+    assert to_e4(Decimal("0.0001")) == 1
+    assert to_e4("500000") == 5_000_000_000
+    assert float_to_e4(0.30000000000000004) == 3000
+    assert float_to_e4(3.14159) == 31416
+    assert float_to_e4(float("nan")) is None
+    assert float_to_e4(float("inf")) is None
+    assert e4_to_float(102300) == 10.23
+
+    # >4 decimals or float rejected by to_e4
+    with pytest.raises(GatewayError):
+        to_e4("10.12345")
+    with pytest.raises(GatewayError):
+        to_e4(10.23)  # type: ignore[arg-type]
+
+
+def test_fix_02_avg_price_half_up() -> None:
+    assert avg_price_e4(0, 0) is None
+    assert avg_price_e4(1000, 10) == 100
+    assert avg_price_e4(5, 2) == 3  # 2.5 -> 3 (half up)
+    assert avg_price_e4(10005, 10) == 1001  # 1000.5 -> 1001
+    assert avg_price_e4(10004, 10) == 1000
+
+
+def test_fix_03_fingerprint_golden_and_credit_alias() -> None:
+    assert (
+        fingerprint_v1_from_str("v1|htsc_credit_01|600000.SH|MARGIN_BUY|LIMIT|1000|102300|0|0")
+        == "209d4644e1dce621c0d52b28aea1b119"
+    )
+    assert (
+        fingerprint_v1_from_str("v1|htsc_credit_01||DIRECT_REPAY|LIMIT|0|0|0|123456700")
+        == "d2fea7b0cdee549a3dc27fc9900e9c36"
+    )
+
+    credit = AccountRef("htsc_credit_01", "htsc", "htsc-01", "8880002", AccountType.CREDIT)
+    pol = OrderValidationPolicy(credit_alias_plain_buy_sell=True)
+    n1 = normalize_and_validate_order(
+        credit, PlaceOrderCmd("s1", "c1", credit.account_id, OrderBiz.BUY, "600000.SH", qty=100, price_e4=102300), pol
+    )
+    n2 = normalize_and_validate_order(
+        credit,
+        PlaceOrderCmd("s1", "c1", credit.account_id, OrderBiz.COLLATERAL_BUY, "600000.SH", qty=100, price_e4=102300),
+        pol,
+    )
+    assert fingerprint_v1(n1) == fingerprint_v1(n2)
+
+
+def _make_dummy_order(uid: int, biz: OrderBiz, rc: RiskClass, qty: int, ref_px: int, day: str) -> Order:
+    return Order(
+        order_uid=uid,
+        strategy_id="s1",
+        client_order_id=f"c{uid}",
+        account_id="acc1",
+        account_type=AccountType.CREDIT,
+        trading_day=day,
+        exchange="SH",
+        symbol="600000.SH",
+        biz=biz,
+        risk_class=rc,
+        side=Side.BUY if rc is RiskClass.OPEN_LONG else Side.SELL,
+        price_type=PriceType.LIMIT,
+        price_e4=ref_px,
+        protect_price_e4=None,
+        qty=qty,
+        amount_e4=None,
+        op_type=23,
+        order_type=1101,
+        pr_type=11,
+        ref_price_e4=ref_px,
+        notional_e4=ref_px * qty,
+        broker_tag=f"Q11Y7{uid:05d}G",
+        broker_order_id=None,
+        state=OrderState.SUBMITTING,
+        state_source=StateSource.GATEWAY,
+        broker_status=None,
+        filled_qty=0,
+        filled_amount_e4=0,
+        avg_price_e4=None,
+        status_filled_qty=0,
+        status_filled_amount_e4=0,
+        trade_qty_sum=0,
+        trade_amount_sum_e4=0,
+        cancel_state=CancelState.NONE,
+        reject_code=None,
+        reject_msg=None,
+        recon_flag=None,
+        grace_enter_gen=None,
+        grace_enter_aseq=None,
+        grace_deadline_us=None,
+        grace_misses=0,
+        req_fingerprint="fp",
+        agent_id="a1",
+        agent_instance_id="i1",
+        link_epoch=1,
+        agent_req_id=1,
+        last_obs_gen=0,
+        last_obs_aseq=0,
+        last_obs_qseq=0,
+        ack_seq=1,
+        tags=None,
+        created_us=1,
+        sent_us=1,
+        dispatched_us=None,
+        broker_ack_us=None,
+        updated_us=1,
+        terminal_us=None,
+        version=0,
+    )
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    events=st.lists(
+        st.tuples(
+            st.integers(min_value=0, max_value=4),  # order index
+            st.sampled_from(list(OrderState)),
+            st.integers(min_value=0, max_value=1000),  # fill delta
+            st.integers(min_value=50_000, max_value=200_000),  # fill px
+        ),
+        min_size=1,
+        max_size=40,
+    )
+)
+def test_fix_04_hypothesis_risk_accumulator_zero_drift(
+    events: list[tuple[int, OrderState, int, int]],
+) -> None:
+    today = "20261202"
+    specs = [
+        (OrderBiz.BUY, RiskClass.OPEN_LONG),
+        (OrderBiz.SHORT_SELL, RiskClass.OPEN_SHORT),
+        (OrderBiz.BUY_TO_RETURN, RiskClass.REDUCE),
+        (OrderBiz.MARGIN_BUY, RiskClass.OPEN_LONG),
+        (OrderBiz.SELL_TO_REPAY, RiskClass.REDUCE),
+    ]
+    orders: dict[int, Order] = {}
+    incremental = ZERO_CONTRIB
+
+    for idx, (oid, next_state, fill_qty, fill_px) in enumerate(events):
+        old = orders.get(oid)
+        if old is None:
+            biz, rc = specs[oid]
+            new = _make_dummy_order(oid + 1, biz, rc, 1000, 100_000, today)
+        else:
+            new = old.evolve()
+            new.filled_qty = min(new.qty, fill_qty)
+            new.filled_amount_e4 = new.filled_qty * fill_px
+            new.set_state(next_state, StateSource.BROKER if next_state.is_terminal else StateSource.GATEWAY)
+        incremental = incremental + (order_risk_contrib(new, today) - order_risk_contrib(old, today))
+        orders[oid] = new
+
+        # Verify exact equality with from-scratch recomputation at every step
+        recomputed = ZERO_CONTRIB
+        for o in orders.values():
+            recomputed = recomputed + order_risk_contrib(o, today)
+        assert incremental == recomputed, f"drift at step {idx}"

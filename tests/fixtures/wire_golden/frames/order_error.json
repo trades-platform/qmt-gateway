@@ -1,0 +1,1 @@
+{"v":1,"t":"order_error","ts_us":1764633600123456,"aseq":1837,"p":{"broker_account_id":"8880001","account_type":"STOCK","symbol":"600000.SH","remark":"Q11Y700001G","op_type":23,"volume":1000,"price":10.23,"err_msg":"insufficient funds","raw":{"userOrderId":"Q11Y700001G"}}}

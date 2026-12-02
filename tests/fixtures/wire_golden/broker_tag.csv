@@ -1,0 +1,7 @@
+prefix,node_id,trading_date,counter,tag,validity
+Q,1,2026-12-02,1,Q11Y700001G,valid
+Q,1,2020-01-01,1,Q100000001K,valid
+Q,A,2026-12-02,99999,QA1Y70255RR,valid
+Q,1,2026-12-02,1,Q11Y700001H,invalid
+Q,1,2026-12-02,1,Q11Y700010G,invalid
+Q,1,2026-12-02,1,Q11Y7000,invalid

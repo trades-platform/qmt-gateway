@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1764633600123456,"id":10,"sid":7,"m":"place_order","p":{"broker_account_id":"8880001","account_type":"STOCK","op_type":23,"order_type":1101,"symbol":"600000.SH","pr_type":11,"price":10.23,"volume":1000,"strategy_name":"QGW","broker_tag":"Q11Y700001G","quick_trade":2,"ttl_ms":5000}}
