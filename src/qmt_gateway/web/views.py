@@ -148,6 +148,7 @@ class ProbeDef(msgspec.Struct, kw_only=True):
     credit_only: bool
     needs_symbol: bool
     selftest: bool = True
+    params_hint: dict[str, Any] | None = None
 
 
 class ProbesListResp(msgspec.Struct, kw_only=True):

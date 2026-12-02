@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { api, ApiHttpError } from "../../../api/client";
 import type { ProbeDef, ProbeResp } from "../../../api/types";
 import { fmtUs } from "../../../lib/format";
+import { hintText, parseProbeParams, selftestDefs } from "../../../lib/probes";
 import { useShell } from "../../../shell/context";
 import { Button } from "../../../ui/Button";
 import { Dot, type DotTone } from "../../../ui/Dot";
@@ -21,12 +22,13 @@ export interface ProbeSelection {
   raw: string;
 }
 
-/** 模式 1 左栏：12 项只读点测 + 一键自检。 */
+/** 模式 1 左栏：23 项点测（17 项只读自检）+ 一键自检。 */
 export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null) => void }): ReactNode {
   const { agent, account, hasToken } = useShell();
   const [defs, setDefs] = useState<ProbeDef[] | null>(null);
   const [symbol, setSymbol] = useState("510300.SH");
   const [runs, setRuns] = useState<Partial<Record<string, ProbeRun>>>({});
+  const [paramsText, setParamsText] = useState<Partial<Record<string, string>>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selected;
@@ -54,6 +56,7 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
   useEffect(() => {
     selfTestAbort.current = true;
     setRuns({});
+    setParamsText({});
     setSelected(null);
     onSelect(null);
     // 仅在 Agent/账户切换时重置；onSelect 由父级 useCallback 稳定化
@@ -70,8 +73,19 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
   const busyBench = agent?.busy === "BENCH";
 
   const runOne = useCallback(
-    async (def: ProbeDef): Promise<void> => {
+    async (def: ProbeDef, mode: "manual" | "selftest"): Promise<void> => {
       if (!agent) return;
+      let params: Record<string, unknown> | null = null;
+      if (mode === "manual") {
+        const pp = parseProbeParams(def, paramsText[def.id]);
+        if (!pp.ok) {
+          toast(pp.error, "danger");
+          setRuns((prev) => ({ ...prev, [def.id]: { phase: "http_error", error: pp.error } }));
+          if (selectedRef.current === def.id) onSelect(null);
+          return;
+        }
+        params = pp.params;
+      }
       const sym = def.needs_symbol ? symbol.trim() || null : null;
       setRuns((prev) => ({ ...prev, [def.id]: { phase: "running" } }));
       try {
@@ -80,16 +94,18 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
           agent_id: agent.agent_id,
           account_id: def.scope === "account" ? (account?.account_id ?? null) : null,
           symbol: sym,
-          params: null,
+          params,
         });
         setRuns((prev) => ({ ...prev, [def.id]: { phase: "done", resp: data, raw } }));
         if (selectedRef.current === def.id) onSelect({ resp: data, raw });
       } catch (e) {
         const msg = e instanceof ApiHttpError ? `${e.code}: ${e.message}` : String(e);
+        toast(msg, "danger");
         setRuns((prev) => ({ ...prev, [def.id]: { phase: "http_error", error: msg } }));
+        if (selectedRef.current === def.id) onSelect(null);
       }
     },
-    [agent, account, symbol, onSelect],
+    [agent, account, symbol, paramsText, onSelect],
   );
 
   const selfTest = useCallback(async (): Promise<void> => {
@@ -97,9 +113,9 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
     setSelfTesting(true);
     selfTestAbort.current = false;
     try {
-      for (const def of defs) {
+      for (const def of selftestDefs(defs)) {
         if (selfTestAbort.current) break;
-        await runOne(def); // 串行；失败不中断
+        await runOne(def, "selftest"); // 串行；失败不中断
       }
     } finally {
       setSelfTesting(false);
@@ -152,7 +168,7 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
         <Button
           variant="primary"
           disabled={!defs || !agent || selfTesting || busyBench}
-          title={busyBench ? "压测中" : "串行执行全部 12 项只读点测，失败不中断"}
+          title={busyBench ? "压测中" : `串行执行 ${selftestDefs(defs ?? []).length} 项只读自检，失败不中断`}
           onClick={() => void selfTest()}
         >
           {selfTesting ? "自检中…" : "▶ 一键只读自检"}
@@ -165,34 +181,48 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
           const lat = run?.phase === "done" && run.resp ? `${fmtUs(run.resp.latency_us)} ms` : "";
           const rowDisabled = !agent || (def.scope === "account" && !account) || busyBench;
           return (
-            <div
-              key={def.id}
-              className={`probe-row${selected === def.id ? " selected" : ""}`}
-              onClick={() => {
-                setSelected(def.id);
-                const r = runs[def.id];
-                onSelect(r?.phase === "done" && r.resp && r.raw !== undefined ? { resp: r.resp, raw: r.raw } : null);
-              }}
-            >
-              {st.kind === "spinner" ? <Spinner /> : st.kind === "skip" ? <Dot tone="skip" /> : <Dot tone={st.tone} />}
-              <span className="label" title={def.id}>
-                {def.label}
-                {def.credit_only ? <span className="muted">（两融）</span> : null}
-              </span>
-              <span className="lat">{lat}</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={rowDisabled || run?.phase === "running"}
-                title={`运行 ${def.id}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void runOne(def);
+            <Fragment key={def.id}>
+              <div
+                className={`probe-row${selected === def.id ? " selected" : ""}`}
+                title={run?.error ?? def.id}
+                onClick={() => {
+                  setSelected(def.id);
+                  const r = runs[def.id];
+                  onSelect(r?.phase === "done" && r.resp && r.raw !== undefined ? { resp: r.resp, raw: r.raw } : null);
                 }}
               >
-                ▷
-              </Button>
-            </div>
+                {st.kind === "spinner" ? <Spinner /> : st.kind === "skip" ? <Dot tone="skip" /> : <Dot tone={st.tone} />}
+                <span className="label" title={def.id}>
+                  {def.label}
+                  {def.credit_only ? <span className="muted">（两融）</span> : null}
+                  {!def.selftest ? <span className="muted">（手动）</span> : null}
+                </span>
+                <span className="lat">{lat}</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={rowDisabled || run?.phase === "running"}
+                  title={`运行 ${def.id}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void runOne(def, "manual");
+                  }}
+                >
+                  ▷
+                </Button>
+              </div>
+              {selected === def.id && def.params_hint ? (
+                <textarea
+                  className="probe-params"
+                  rows={3}
+                  spellCheck={false}
+                  aria-label={`${def.id} params`}
+                  value={paramsText[def.id] ?? hintText(def)}
+                  onChange={(e) => setParamsText((p) => ({ ...p, [def.id]: e.target.value }))}
+                  onClick={(e) => e.stopPropagation()}
+                />
+              ) : null}
+            </Fragment>
           );
         })}
         {defs === null && <div className="table-empty">加载目录中…</div>}

@@ -89,20 +89,13 @@ export interface CleanupResp {
   skipped: number;
 }
 
-/* §6.2 点测 */
+/* §6.2 点测（Phase 2B：23 项，其中 17 项 selftest） */
 export type ProbeId =
-  | "sys.ping"
-  | "sys.info"
-  | "sys.dispatch_status"
-  | "query_account"
-  | "query_positions"
-  | "query_debts"
-  | "query_orders"
-  | "query_trades"
-  | "get_instrument_detail"
-  | "get_market_data"
-  | "quote_snapshot"
-  | "reconcile";
+  | "sys.ping" | "sys.info" | "sys.dispatch_status"
+  | "query_account" | "query_positions" | "query_debts" | "query_orders" | "query_trades"
+  | "get_instrument_detail" | "get_market_data" | "quote_snapshot" | "reconcile"
+  | "sys.logs" | "get_full_tick" | "etf_valuation" | "etf_info" | "sector_list" | "sector_stocks"
+  | "divid_factors" | "trading_dates" | "bond_info" | "can_cancel_order" | "download_history";
 
 export interface ProbeDef {
   id: ProbeId;
@@ -110,7 +103,8 @@ export interface ProbeDef {
   scope: "agent" | "account" | "symbol";
   credit_only: boolean;
   needs_symbol: boolean;
-  selftest: true;
+  selftest: boolean;
+  params_hint?: Record<string, unknown> | null;
 }
 
 export interface ProbeReq {
