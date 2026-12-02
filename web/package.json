@@ -1,0 +1,26 @@
+{
+  "name": "qmt-gateway-workbench",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b --force",
+    "test": "vitest"
+  },
+  "dependencies": {
+    "lightweight-charts": "^5",
+    "react": "^18.3",
+    "react-dom": "^18.3",
+    "react-router-dom": "^6.28"
+  },
+  "devDependencies": {
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "@vitejs/plugin-react": "^4",
+    "typescript": "^5.6",
+    "vite": "^6",
+    "vitest": "^2"
+  }
+}
