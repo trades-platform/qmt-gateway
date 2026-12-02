@@ -28,7 +28,7 @@ from qmt_agent.constants import (
     PROTOCOL_VERSION,
 )
 from qmt_agent.journal import DispatchJournal
-from qmt_agent.methods import RpcError, get_method, validate
+from qmt_agent.methods import RpcError, classify_host_exc, get_method, validate
 
 log = logging.getLogger("qmt_agent.dispatcher")
 QUEUE_MAX_SIZE = 1024
@@ -311,7 +311,7 @@ class Dispatcher(object):
         except RpcError as exc:
             self._send_err(conn, req_id, exc.code, exc.msg, exc.data)
         except Exception as exc:
-            self._send_err(conn, req_id, E_QMT_EXCEPTION, "%s: %s" % (type(exc).__name__, str(exc)[:500]))
+            self._send_err(conn, req_id, classify_host_exc(exc), "%s: %s" % (type(exc).__name__, str(exc)[:500]))
 
     def run_dispatch_loop(self):
         """Main loop of qgw-dispatch thread: runs direct RPCs and encodes bridge RPC results."""
@@ -437,7 +437,7 @@ class Dispatcher(object):
             data = None
             if self.config.debug_tracebacks:
                 data = {"traceback": traceback.format_exc()[:2048]}
-            return (False, None, E_QMT_EXCEPTION, msg, data)
+            return (False, None, classify_host_exc(exc), msg, data)
         finally:
             with self._busy_lock:
                 self._busy_slots.pop(slot, None)

@@ -77,6 +77,9 @@ class AgentBackoff(object):
             self.attempt = 0
 
 
+_AMBIG = object()
+
+
 class Conn(object):
     """Generational connection container: every connection owns its transport, scheduler, and writer (§5.2)."""
 
@@ -140,6 +143,8 @@ class AgentLink(object):
         self._gil_alert_at = 0.0
         self._whole_filter_lock = threading.Lock()
         self._whole_filter = None
+        self._whole_bare_map = {}
+        self._bare_key_alert_at = 0.0
         self._auth_fail_code = None
         self._auth_fail_data = None
         self._on_connect_hook = None  # optional test hook
@@ -213,7 +218,22 @@ class AgentLink(object):
 
     def set_whole_quote_filter(self, symbols_or_none):
         with self._whole_filter_lock:
-            self._whole_filter = set(symbols_or_none) if symbols_or_none is not None else None
+            if symbols_or_none is None:
+                self._whole_filter = None
+                self._whole_bare_map = {}
+            else:
+                filt = set(symbols_or_none)
+                self._whole_filter = filt
+                bare_map = {}
+                for s in filt:
+                    if "." in s:
+                        b = s.split(".", 1)[0]
+                        prev = bare_map.get(b)
+                        if prev is None or prev == s:
+                            bare_map[b] = s
+                        else:
+                            bare_map[b] = _AMBIG
+                self._whole_bare_map = bare_map
 
     def drop_quote_lo(self, symbols):
         with self.emit_lock:
@@ -544,6 +564,7 @@ class AgentLink(object):
             return
         self._backoff.on_handshake_ok(mono())
         self._hb_wake.set()
+        self.rt.flush_pending_alerts()
         if self._on_connect_hook is not None:
             try:
                 self._on_connect_hook(conn)
@@ -655,8 +676,25 @@ class AgentLink(object):
     def _flush_whole_batch(self, conn, raw_dict):
         with self._whole_filter_lock:
             filt = self._whole_filter
+            bare_map = self._whole_bare_map
         rows = []
         for sym, tick in raw_dict.items():
+            if "." not in sym:
+                mapped = bare_map.get(sym) if bare_map else None
+                if mapped is None or mapped is _AMBIG:
+                    ambig = mapped is _AMBIG
+                    now_m = mono()
+                    if (now_m - self._bare_key_alert_at) >= 60.0:
+                        self._bare_key_alert_at = now_m
+                        self.emit_alert(
+                            "WHOLE_QUOTE_BARE_KEY",
+                            msg="%s bare whole quote key: %s"
+                            % ("ambiguous" if ambig else "unmapped", str(sym)[:32]),
+                            level="WARNING",
+                            data={"key": str(sym)[:32], "ambiguous": ambig},
+                        )
+                    continue
+                sym = mapped
             if filt is not None and sym not in filt:
                 continue
             row = normalize_quote_row(sym, tick)
