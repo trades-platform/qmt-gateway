@@ -140,11 +140,11 @@ class AgentLink(object):
         self._hb_timeout_s = 5.0
         self._last_cb_us = 0
         self._gil_lags = deque(maxlen=60)
-        self._gil_alert_at = 0.0
+        self._gil_alert_at = -1e9
         self._whole_filter_lock = threading.Lock()
         self._whole_filter = None
         self._whole_bare_map = {}
-        self._bare_key_alert_at = 0.0
+        self._bare_key_alert_at = -1e9
         self._auth_fail_code = None
         self._auth_fail_data = None
         self._on_connect_hook = None  # optional test hook

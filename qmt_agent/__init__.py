@@ -270,7 +270,7 @@ class AgentRuntime(object):
         self.whole_quote_sub_id = None
         self.whole_quote_codes = []
         self._stopping = False
-        self._err_alert_at = 0.0
+        self._err_alert_at = -1e9
         self.log = logging.getLogger("qmt_agent.agent.%s" % self.config.agent_id)
 
         self.link = AgentLink(self)

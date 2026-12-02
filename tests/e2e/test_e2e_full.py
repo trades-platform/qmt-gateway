@@ -490,6 +490,7 @@ async def test_rec_grace_unknown_eod_deferred_cancel_and_tag_floor(tmp_path: Pat
         _gw_cfg(db_path, grace_ms=1000, requery_ms=200, confirm_queries=3, hb_timeout_ms=600000),
         clock=clock,
         auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
     )
     ctx = CallerContext.internal("rec")
     rt, be = _start_agent(svc.bound_addresses[0], dispatch_mode="direct", backend_mode=backend_mode)

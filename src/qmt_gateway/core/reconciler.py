@@ -485,6 +485,8 @@ class Reconciler:
                     entered = self._decide_dangling(uow, acct, fresh, js, link, obs)
                     if entered:
                         just_entered_grace.add(fresh.order_uid)
+            if just_entered_grace:
+                self._last_grace_mono[acct.account_id] = self._clock.mono()
             self._advance_grace(
                 uow,
                 acct,

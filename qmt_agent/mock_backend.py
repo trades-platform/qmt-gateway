@@ -105,7 +105,9 @@ class _FakeDataFrame(object):
         self.values = _FakeList(rows)
 
     def __bool__(self):
-        raise ValueError("The truth value of a DataFrame is ambiguous. Use a.empty, a.bool(), a.item(), a.any() or a.all().")
+        raise ValueError(
+            "The truth value of a DataFrame is ambiguous. Use a.empty, a.bool(), a.item(), a.any() or a.all()."
+        )
 
     __nonzero__ = __bool__
 

@@ -82,7 +82,7 @@ class DownloadWorker(object):
         self._client_ids = OrderedDict()  # client_job_id -> job_id (max _CLIENT_JOB_DEDUP_CAP)
         self._thread = None
         self._stopping = False
-        self._last_main_step_mono = 0.0
+        self._last_main_step_mono = -1e9
 
     def queue_len(self):
         with self._lock:
