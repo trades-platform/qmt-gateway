@@ -50,16 +50,27 @@ class FlapConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 class RpcTimeoutsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     place_order: int = 3000
     cancel_order: int = 3000
+    can_cancel_order: int = 2000
     query_orders: int = 10000
     query_trades: int = 10000
     query_positions: int = 5000
     query_account: int = 5000
+    get_full_tick: int = 3000
     get_instrument_detail: int = 5000
     get_market_data: int = 30000
+    get_etf_iopv: int = 5000
+    get_etf_info: int = 5000
+    get_sector_list: int = 5000
+    get_sector_stocks: int = 5000
+    get_divid_factors: int = 5000
+    get_trading_dates: int = 5000
+    get_bond_info: int = 8000
+    download_history_data: int = 3000
+    download_status: int = 2000
     default: int = 5000
 
     def timeout_s(self, method: str) -> float:
-        ms = getattr(self, method, self.default)
+        ms = getattr(self, method, self.default) if "." not in method else self.default
         return max(0.1, int(ms) / 1000.0)
 
 
@@ -154,6 +165,7 @@ class QuotesConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     static_symbols: list[str] = msgspec.field(default_factory=list)
     unsubscribe_linger_s: float = 60.0
     stale_after_ms: int = 10000
+    prefill_on_subscribe: bool = True
 
 
 class LoggingConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

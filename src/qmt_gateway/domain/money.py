@@ -9,7 +9,9 @@ from qmt_gateway.constants import E_INVALID_PARAM
 from qmt_gateway.errors import GatewayError
 
 E4: int = 10_000
+E8: int = 100_000_000
 _DEC_E4 = Decimal(E4)
+_DEC_E8 = Decimal(E8)
 _DEC_ONE = Decimal("1")
 MAX_VALID_LIMIT_PRICE_E4: int = 1_000_000 * E4
 INT64_MIN: int = -(1 << 63)
@@ -103,3 +105,45 @@ def float_ratio_to_bp(value: float | int | None, scale: float = 1.0) -> int | No
         return None
     dec = Decimal(repr(fv)) * Decimal(repr(float(scale))) * _DEC_E4
     return int(dec.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+def float_to_e8(value: float | int | None) -> int | None:
+    """Convert float/int dimensionless factor to int64 _e8 (value * 10^8, ROUND_HALF_UP, §5.3.3)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        res = value * E8
+        if res < INT64_MIN or res > INT64_MAX:
+            return None
+        return res
+    if not math.isfinite(value):
+        return None
+    dec = Decimal(repr(float(value))) * _DEC_E8
+    res = int(dec.to_integral_value(rounding=ROUND_HALF_UP))
+    if res < INT64_MIN or res > INT64_MAX:
+        return None
+    return res
+
+
+def ratio_bp(delta_e4: int, base_e4: int) -> int | None:
+    """Compute round-half-away-from-zero basis points: round(delta_e4 * 10000 / base_e4); base_e4<=0 -> None."""
+    if base_e4 <= 0:
+        return None
+    n = delta_e4 * 10_000
+    q, r = divmod(abs(n), base_e4)
+    if 2 * r >= base_e4:
+        q += 1
+    return -q if n < 0 else q
+
+
+def conv_value_e4(
+    face_value_e4: int | None,
+    underlying_last_e4: int | None,
+    conv_price_e4: int | None,
+) -> int | None:
+    """Pure integer rounded convertible bond conversion value in _e4; any input None or <=0 -> None (D-26)."""
+    if face_value_e4 is None or underlying_last_e4 is None or conv_price_e4 is None:
+        return None
+    if face_value_e4 <= 0 or underlying_last_e4 <= 0 or conv_price_e4 <= 0:
+        return None
+    return (2 * face_value_e4 * underlying_last_e4 + conv_price_e4) // (2 * conv_price_e4)

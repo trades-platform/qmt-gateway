@@ -37,10 +37,11 @@ RELIABLE_AGENT_EVENT_TYPES: frozenset[str] = frozenset(
     {MSG_ORDER_UPDATE, MSG_TRADE, MSG_ORDER_ERROR}
 )
 
-# Whitelist RPC methods (11 business + 3 sys.*)
+# Whitelist RPC methods (22 business + 4 sys.*)
 BUSINESS_RPC_METHODS: tuple[str, ...] = (
     "place_order",
     "cancel_order",
+    "can_cancel_order",
     "query_orders",
     "query_trades",
     "query_positions",
@@ -48,13 +49,24 @@ BUSINESS_RPC_METHODS: tuple[str, ...] = (
     "subscribe_quote",
     "unsubscribe_quote",
     "subscribe_whole_quote",
+    "get_full_tick",
     "get_instrument_detail",
     "get_market_data",
+    "get_etf_iopv",
+    "get_etf_info",
+    "get_sector_list",
+    "get_sector_stocks",
+    "get_divid_factors",
+    "get_trading_dates",
+    "get_bond_info",
+    "download_history_data",
+    "download_status",
 )
 SYS_RPC_METHODS: tuple[str, ...] = (
     "sys.ping",
     "sys.info",
     "sys.dispatch_status",
+    "sys.logs",
 )
 ALL_RPC_METHODS: frozenset[str] = frozenset(BUSINESS_RPC_METHODS + SYS_RPC_METHODS)
 
@@ -170,6 +182,8 @@ E_RECON_NOT_FOUND_EOD: str = "E_RECON_NOT_FOUND_EOD"
 E_MANUAL_RESOLVED: str = "E_MANUAL_RESOLVED"
 E_QMT_API_UNAVAILABLE: str = "E_QMT_API_UNAVAILABLE"
 E_EOD_EXPIRED: str = "E_EOD_EXPIRED"
+E_QMT_PERMISSION: str = "E_QMT_PERMISSION"
+E_QMT_DATA_NOT_READY: str = "E_QMT_DATA_NOT_READY"
 
 # Risk codes
 E_RISK_PAUSED: str = "E_RISK_PAUSED"
@@ -223,6 +237,8 @@ ERROR_CODE_NUMBERS: dict[str, int] = {
     E_MANUAL_RESOLVED: 3107,
     E_QMT_API_UNAVAILABLE: 3108,
     E_EOD_EXPIRED: 3109,
+    E_QMT_PERMISSION: 3110,
+    E_QMT_DATA_NOT_READY: 3111,
     E_RISK_PAUSED: 4001,
     E_RISK_RATE: 4002,
     E_RISK_BLACKLIST: 4003,

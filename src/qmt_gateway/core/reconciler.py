@@ -47,6 +47,8 @@ log = logging.getLogger("qmt_gateway.core.reconciler")
 RECON_BATCH_SIZE: int = 500
 DISPATCH_STATUS_CHUNK_SIZE: int = 2000
 ONLY_TAGS_CHUNK_SIZE: int = 1000
+UNCANCELLABLE_PROBE_RETRY_S: float = 3.0
+UNCANCELLABLE_PROBE_MAX_ATTEMPTS: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +105,7 @@ class Reconciler:
         self._query_seq: int = 0
         self._account_locks: dict[str, asyncio.Lock] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._broker_probe_inflight: set[int] = set()
         self._last_periodic_mono: float = self._clock.mono()
         self._last_grace_mono: dict[str, float] = {}
         self._last_grace_miss_us: dict[int, int] = {}
@@ -191,6 +194,84 @@ class Reconciler:
     def request_place_timeout_probe(self, order: Order) -> None:
         """T7: lightweight sys.dispatch_status probe on place_order RPC timeout."""
         self._spawn(self._probe_single_order(order.order_uid), name=f"t7-probe-{order.order_uid}")
+
+    def request_order_probe(self, order_uid: int) -> None:
+        """P0-1: probe a sysid-known order at the broker after an uncancellable cancel failure."""
+        if order_uid in self._broker_probe_inflight:
+            return
+        self._broker_probe_inflight.add(order_uid)
+        task = self._spawn(self._probe_order_at_broker_attempts(order_uid), name=f"cancel-probe-{order_uid}")
+
+        def _done(_t: asyncio.Task[Any]) -> None:
+            self._broker_probe_inflight.discard(order_uid)
+
+        task.add_done_callback(_done)
+
+    async def _probe_order_at_broker_attempts(self, order_uid: int) -> None:
+        for attempt in range(UNCANCELLABLE_PROBE_MAX_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(UNCANCELLABLE_PROBE_RETRY_S)
+            try:
+                done = await self._probe_order_at_broker(order_uid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("cancel probe attempt %d for order %d failed: %s", attempt + 1, order_uid, exc)
+                done = False
+            if done:
+                return
+
+    async def _probe_order_at_broker(self, order_uid: int) -> bool:
+        """Return True when no further probing is needed (terminal, unknown, or no sysid)."""
+        o = self.oms.get_or_load(order_uid)
+        if o is None or o.is_terminal or not o.broker_order_id:
+            return True
+        acct = self.router.get(o.account_id)
+        lock = self._account_locks.setdefault(acct.account_id, asyncio.Lock())
+        async with lock:
+            link = self.agents.current_link(acct.agent_id)
+            if link is None or link.session.closed:
+                return True
+            sysids = [o.broker_order_id]
+            qo: dict[str, Any] = {**link.p_acc(acct), "only_sysids": sysids}
+            qt: dict[str, Any] = {**link.p_acc(acct), "only_sysids": sysids}
+            self.last_query_params.append({"trigger": "cancel_probe", "method": "query_orders", "params": qo})
+            if len(self.last_query_params) > 64:
+                del self.last_query_params[:32]
+            timeouts = self.config.agent_listen.rpc_timeouts_ms
+            try:
+                orders_resp = await link.rpc.call("query_orders", qo, timeout_s=timeouts.timeout_s("query_orders"))
+                trades_resp = await link.rpc.call("query_trades", qt, timeout_s=timeouts.timeout_s("query_trades"))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("cancel probe for order %d failed: %s", order_uid, exc)
+                return False
+            if self.agents.current_link(acct.agent_id) is not link:
+                return False
+            want = o.broker_order_id
+
+            def _same(sysid: str | None, exch: str | None) -> bool:
+                return clean_sysid(sysid) == want and (normalize_exchange(exch) or o.exchange) == o.exchange
+
+            raw_orders = [
+                b
+                for b in (msgspec.convert(x, BrokerOrderDTO, strict=False) for x in orders_resp.get("orders", []))
+                if _same(b.order_sys_id, b.exchange)
+            ]
+            raw_trades = [
+                t
+                for t in (msgspec.convert(x, BrokerTradeDTO, strict=False) for x in trades_resp.get("trades", []))
+                if _same(t.order_sys_id, t.exchange)
+            ]
+            obs = ObsKey(link.instance_gen, int(orders_resp.get("aseq_at", link.ingest_last)), self.next_query_seq())
+            with UnitOfWork(self.db) as uow:
+                for t in raw_trades:
+                    self.oms.ingest_trade(uow, acct, t, "RECON")
+                for b in raw_orders:
+                    self.oms.ingest_order(uow, acct, b, obs, "RECON")
+        fresh = self.oms.get_or_load(order_uid)
+        return fresh is None or fresh.is_terminal
 
     async def _probe_single_order(self, order_uid: int) -> None:
         o = self.oms.get_or_load(order_uid)

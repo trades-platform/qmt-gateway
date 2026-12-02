@@ -19,6 +19,7 @@ from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
+from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.domain.accounts import AccountRouter
 from qmt_gateway.storage.db import Database
@@ -164,6 +165,14 @@ class GatewayApp:
                 is_agent_ready=self.agents.is_agent_ready,
                 agent_subs_getter=self.agents.agent_quote_subs,
                 agent_subs_updater=self.agents.update_agent_quote_subs,
+                agent_caps_getter=self.agents.agent_caps,
+            )
+            self.refdata = RefDataHub(
+                rpc_caller=self.agents.call_agent,
+                source_selector=self.quotes.require_source_agent,
+                quotes=self.quotes,
+                clock=self.clock,
+                alerts=self.alerts,
             )
             self.agents.bind_handlers(
                 on_reliable_event=self.oms.on_agent_event,
@@ -175,6 +184,7 @@ class GatewayApp:
             self.oms.bind_reconciler_hooks(
                 on_need_recon=self.reconciler.request_agent_recon,
                 on_place_timeout=self.reconciler.request_place_timeout_probe,
+                on_uncancellable=self.reconciler.request_order_probe,
             )
 
             # Startup DB recovery (§7.10)

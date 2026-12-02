@@ -377,6 +377,196 @@ def generate_frames() -> None:
                 "aseq_at": 1835,
             },
         ),
+        # Phase 2B: 12 new RPC methods + cancel_order failure response (§6.6)
+        (
+            "get_full_tick",
+            {"symbols": ["600000.SH"]},
+            {
+                "f": 1,
+                "rows": [
+                    [
+                        "600000.SH",
+                        1764639000500,
+                        10.23,
+                        10.10,
+                        10.35,
+                        10.05,
+                        10.12,
+                        1234500,
+                        12628935.0,
+                        [10.22, 10.21, 10.20, 10.19, 10.18],
+                        [1000, 2000, 3000, 4000, 5000],
+                        [10.23, 10.24, 10.25, 10.26, 10.27],
+                        [1500, 2500, 3500, 4500, 5500],
+                        0,
+                    ]
+                ],
+                "missing": [],
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "get_etf_iopv",
+            {"symbols": ["510300.SH"], "with_tick": True, "with_nav": True},
+            {
+                "items": {
+                    "510300.SH": {
+                        "iopv": 3.9876,
+                        "tick": [
+                            "510300.SH",
+                            1764639000500,
+                            3.990,
+                            3.980,
+                            3.995,
+                            3.975,
+                            3.982,
+                            500000,
+                            1995000.0,
+                            [3.989, 3.988, 3.987, 3.986, 3.985],
+                            [1000, 2000, 3000, 4000, 5000],
+                            [3.990, 3.991, 3.992, 3.993, 3.994],
+                            [1000, 2000, 3000, 4000, 5000],
+                            0,
+                        ],
+                        "nav": 3.9810,
+                        "nav_trading_day": "20261201",
+                    }
+                },
+                "missing": [],
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "get_etf_info",
+            {"symbol": "510300.SH", "include_stocks": False},
+            {
+                "info": {
+                    "etf_code": "510300",
+                    "exchange": "SH",
+                    "pr_code": "510300",
+                    "nav": 3.9810,
+                    "nav_per_cu": 3582900.0,
+                    "report_unit": 900000,
+                    "cash_balance": 12345.67,
+                    "ecc": 2345.67,
+                    "max_cash_ratio": 0.5,
+                    "creation_limit": 100000000,
+                    "redemption_limit": 100000000,
+                    "enable_creation": True,
+                    "enable_redemption": True,
+                    "need_publish": True,
+                    "pre_trading_day": "20261201",
+                    "stocks_count": 300,
+                },
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "get_sector_list",
+            {"category": ""},
+            {"sectors": ["沪深300", "上证50"], "aseq_at": 1835},
+        ),
+        (
+            "get_sector_stocks",
+            {"sector": "沪深300"},
+            {"sector": "沪深300", "symbols": ["510300.SH", "600000.SH", "000001.SZ"], "aseq_at": 1835},
+        ),
+        (
+            "get_divid_factors",
+            {"symbol": "510300.SH", "start_date": "20260101", "end_date": "20261231"},
+            {
+                "symbol": "510300.SH",
+                "columns": [
+                    "ex_ts_ms",
+                    "ex_date",
+                    "interest",
+                    "stock_bonus",
+                    "stock_gift",
+                    "allot_num",
+                    "allot_price",
+                    "gugai",
+                    "dr",
+                ],
+                "rows": [[1781452800000, "20260615", 0.085, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0215]],
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "get_trading_dates",
+            {"market": "SH", "start_date": "20261201", "end_date": "20261203", "count": -1},
+            {"market": "SH", "dates": ["20261201", "20261202", "20261203"], "aseq_at": 1835},
+        ),
+        (
+            "get_bond_info",
+            {"symbol": "113050.SH", "include_cb": True, "strict_cb": False},
+            {
+                "bond": {
+                    "face_value": 100.0,
+                    "issue_price": 100.0,
+                    "due_date": "20300101",
+                    "ipo_date": "20240101",
+                    "rating": "AA+",
+                    "bond_type": "可转债",
+                    "industry": "银行",
+                    "payments_per_year": 1,
+                    "circulation": 1000000000,
+                    "exch_city": "上海",
+                    "is_municipal": False,
+                    "market": "SH",
+                },
+                "errors": {},
+                "cb": {
+                    "conv_price": 8.5,
+                    "underlying_symbol": "600000.SH",
+                    "raw": {"bondConvPrice": 8.5, "stockCode": "600000"},
+                },
+                "cb_state": "OK",
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "can_cancel_order",
+            {"broker_account_id": "8880001", "account_type": "STOCK", "broker_order_id": "100001"},
+            {"cancellable": True, "aseq_at": 1835},
+        ),
+        (
+            "download_history_data",
+            {
+                "symbols": ["510300.SH"],
+                "period": "1d",
+                "start_date": "20261101",
+                "end_date": "20261130",
+                "client_job_id": "cli-dl-001",
+            },
+            {"job_id": "dl-0123456789ab", "state": "QUEUED", "total": 1, "deduped": False, "aseq_at": 1835},
+        ),
+        (
+            "download_status",
+            {"job_id": "dl-0123456789ab"},
+            {
+                "job_id": "dl-0123456789ab",
+                "state": "SUCCEEDED",
+                "total": 1,
+                "done": 1,
+                "failed": [],
+                "current_symbol": None,
+                "queued_us": TS_US,
+                "started_us": TS_US + 100,
+                "finished_us": TS_US + 5000,
+                "aseq_at": 1835,
+            },
+        ),
+        (
+            "sys.logs",
+            {"limit": 100, "min_level": "INFO", "since_seq": 0},
+            {
+                "records": [[1, TS_US, "INFO", "qmt_agent.agent.htsc-01", "agent started"]],
+                "next_seq": 1,
+                "dropped": 0,
+                "log_mode": "memory",
+                "aseq_at": 1835,
+            },
+        ),
     ]
     for idx, (method, req_p, resp_p) in enumerate(rpc_samples, start=10):
         safe = method.replace(".", "_")
@@ -388,6 +578,34 @@ def generate_frames() -> None:
             f"rpc_resp_{safe}",
             {"t": MSG_RPC_RESP, "id": idx, "ts_us": TS_US, "p": resp_p},
         )
+
+    # 13th new golden pair: cancel_order failure with cancellable=False (preserves original cancel_order pair)
+    fail_id = 10 + len(rpc_samples)
+    _write_frame_pair(
+        "rpc_req_cancel_order_fail",
+        {
+            "t": MSG_RPC_REQ,
+            "id": fail_id,
+            "sid": 7,
+            "m": "cancel_order",
+            "ts_us": TS_US,
+            "p": {
+                "broker_account_id": "8880001",
+                "account_type": "STOCK",
+                "broker_order_id": "100001",
+                "cancel_key": "43",
+            },
+        },
+    )
+    _write_frame_pair(
+        "rpc_resp_cancel_order_fail",
+        {
+            "t": MSG_RPC_RESP,
+            "id": fail_id,
+            "ts_us": TS_US,
+            "p": {"accepted": False, "cancellable": False, "aseq_at": 1835},
+        },
+    )
 
 
 def generate_events() -> tuple[OrderSnapshot, TradeReport, AckPayload]:

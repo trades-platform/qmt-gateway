@@ -204,6 +204,7 @@ class BrokerAccountDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
 class BrokerDebtDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     compact_id: str | None = None
     compact_type: int | None = None
+    compact_status: int | None = None
     exchange: str | None = None
     instrument: str | None = None
     symbol: str | None = None
@@ -219,3 +220,95 @@ class BrokerDebtDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
 class QuoteBatchDTO(msgspec.Struct, kw_only=True):
     f: int
     rows: list[list[Any]]
+
+
+class FullTickRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    f: int
+    rows: list[list[Any]]
+    missing: list[str] = msgspec.field(default_factory=list)
+    aseq_at: int = 0
+
+
+class EtfIopvItemDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    iopv: float | None = None
+    tick: list[Any] | None = None
+    nav: float | None = None
+    nav_trading_day: str | None = None
+
+
+class EtfIopvRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    items: dict[str, EtfIopvItemDTO]
+    missing: list[str] = msgspec.field(default_factory=list)
+    errors: dict[str, str] | None = None
+    nav_errors: dict[str, str] | None = None
+    aseq_at: int = 0
+
+
+class EtfInfoRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    info: dict[str, Any]
+    aseq_at: int = 0
+
+
+class SectorListRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    sectors: list[str]
+    aseq_at: int = 0
+
+
+class SectorStocksRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    sector: str
+    symbols: list[str]
+    aseq_at: int = 0
+
+
+class TableRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    symbol: str
+    columns: list[str]
+    rows: list[list[Any]]
+    aseq_at: int = 0
+
+
+class TradingDatesRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    market: str
+    dates: list[str]
+    aseq_at: int = 0
+
+
+class BondCbDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    conv_price: float | None = None
+    underlying_symbol: str | None = None
+    raw: dict[str, Any] | None = None
+
+
+class BondInfoRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    bond: dict[str, Any]
+    errors: dict[str, str] = msgspec.field(default_factory=dict)
+    cb: BondCbDTO | None = None
+    cb_state: str = "UNAVAILABLE"
+    aseq_at: int = 0
+
+
+class CanCancelRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    cancellable: bool
+    aseq_at: int = 0
+
+
+class DownloadJobDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    job_id: str
+    state: str
+    total: int = 0
+    done: int = 0
+    failed: list[list[Any]] = msgspec.field(default_factory=list)
+    current_symbol: str | None = None
+    queued_us: int = 0
+    started_us: int | None = None
+    finished_us: int | None = None
+    deduped: bool = False
+    aseq_at: int = 0
+
+
+class SysLogsRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    records: list[list[Any]]
+    next_seq: int
+    dropped: int
+    log_mode: str
+    aseq_at: int = 0

@@ -311,6 +311,12 @@ class AgentManager(ServerHandler):
             return set(), False
         return set(link.active_quote_subs), link.whole_quote_active
 
+    def agent_caps(self, agent_id: str) -> frozenset[str]:
+        link = self.current_link(agent_id)
+        if link is None:
+            return frozenset()
+        return frozenset(link.caps)
+
     def update_agent_quote_subs(
         self,
         agent_id: str,

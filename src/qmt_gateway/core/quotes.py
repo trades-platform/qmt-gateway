@@ -24,13 +24,15 @@ from qmt_gateway.domain.models import InstrumentDetail, QuoteSnapshot
 from qmt_gateway.domain.money import float_to_e4
 from qmt_gateway.domain.symbols import classify_symbol, normalize_symbol, sanitize_limit_prices
 from qmt_gateway.errors import GatewayError
-from qmt_gateway.protocol.dto import QuoteBatchDTO
+from qmt_gateway.protocol.dto import FullTickRespDTO, QuoteBatchDTO
+import msgspec
 
 log = logging.getLogger("qmt_gateway.core.quotes")
 
 AgentQuoteCaller = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 ReadyCheck = Callable[[str], bool]
 ActiveSubsGetter = Callable[[str], tuple[set[str], bool]]
+AgentCapsGetter = Callable[[str], frozenset[str]]
 
 
 class ActiveSubsUpdater(Protocol):
@@ -235,6 +237,7 @@ class QuoteHub:
         self._is_agent_ready: ReadyCheck | None = None
         self._agent_subs_getter: ActiveSubsGetter | None = None
         self._agent_subs_updater: ActiveSubsUpdater | None = None
+        self._agent_caps_getter: AgentCapsGetter | None = None
         self._remote_whole_filter: dict[str, set[str] | None] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.unknown_format_drops: int = 0
@@ -251,11 +254,18 @@ class QuoteHub:
         is_agent_ready: ReadyCheck,
         agent_subs_getter: ActiveSubsGetter,
         agent_subs_updater: ActiveSubsUpdater | None = None,
+        agent_caps_getter: AgentCapsGetter | None = None,
     ) -> None:
         self._rpc_caller = rpc_caller
         self._is_agent_ready = is_agent_ready
         self._agent_subs_getter = agent_subs_getter
         self._agent_subs_updater = agent_subs_updater
+        self._agent_caps_getter = agent_caps_getter
+
+    def _caps_for(self, agent_id: str) -> frozenset[str]:
+        if self._agent_caps_getter is None:
+            return frozenset()
+        return self._agent_caps_getter(agent_id)
 
     def _spawn(self, coro: Any, name: str) -> asyncio.Task[Any]:
         task = asyncio.get_running_loop().create_task(coro, name=name)
@@ -337,14 +347,24 @@ class QuoteHub:
             return
         try:
             if self.config.sub_mode == "whole_market":
-                await self._rpc_caller(
-                    old_agent_id,
-                    "subscribe_whole_quote",
-                    {"codes": ["SH", "SZ"], "filter_symbols": [], "level": QuoteLevel.LEVEL_1.value},
-                )
-                self._remote_whole_filter[old_agent_id] = set()
-                if self._agent_subs_updater is not None:
-                    self._agent_subs_updater(old_agent_id, whole_active=True)
+                if "whole_quote_release" in self._caps_for(old_agent_id):
+                    await self._rpc_caller(
+                        old_agent_id,
+                        "subscribe_whole_quote",
+                        {"codes": [], "filter_symbols": []},
+                    )
+                    self._remote_whole_filter[old_agent_id] = set()
+                    if self._agent_subs_updater is not None:
+                        self._agent_subs_updater(old_agent_id, whole_active=False)
+                else:
+                    await self._rpc_caller(
+                        old_agent_id,
+                        "subscribe_whole_quote",
+                        {"codes": ["SH", "SZ"], "filter_symbols": [], "level": QuoteLevel.LEVEL_1.value},
+                    )
+                    self._remote_whole_filter[old_agent_id] = set()
+                    if self._agent_subs_updater is not None:
+                        self._agent_subs_updater(old_agent_id, whole_active=True)
             else:
                 reported: set[str] = set()
                 if self._agent_subs_getter is not None:
@@ -358,11 +378,52 @@ class QuoteHub:
         except Exception:
             log.debug("best-effort cleanup of demoted quote source %s failed", old_agent_id, exc_info=True)
 
-    def _require_source_agent(self) -> str:
+    def require_source_agent(self) -> str:
         aid = self._select_source_agent()
         if aid is None or self._rpc_caller is None:
             raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
         return aid
+
+    def _require_source_agent(self) -> str:
+        return self.require_source_agent()
+
+    def _entry_is_stale(self, entry: LvcEntry, now_us: int) -> bool:
+        age_ms = max(0, (now_us - entry.updated_us) // 1000)
+        return entry.stale or (age_ms > self.config.stale_after_ms)
+
+    def ingest_rows(
+        self,
+        agent_id: str,
+        rows: list[list[Any]],
+        recv_us: int,
+        *,
+        pulled: bool = False,
+    ) -> dict[str, QuoteSnapshot]:
+        """Decode f=1 rows, write to LVC with monotonic timestamp guard, and fan out to QuoteSinks (§5.3.5)."""
+        ingested: dict[str, QuoteSnapshot] = {}
+        for row in rows:
+            snap = decode_quote_row_v1(row, recv_us)
+            if snap is None:
+                continue
+            cur = self.lvc.get(snap.symbol)
+            if cur is not None and cur.quote is not None:
+                cur_ts = cur.quote.exch_ts_ms
+                if snap.exch_ts_ms < cur_ts or (pulled and snap.exch_ts_ms == 0 and cur_ts > 0):
+                    ingested[snap.symbol] = cur.quote
+                    continue
+                if pulled and snap.exch_ts_ms == cur_ts:
+                    if not self._entry_is_stale(cur, recv_us):
+                        ingested[snap.symbol] = cur.quote
+                        continue
+                    refreshed = msgspec.structs.replace(cur.quote, recv_us=recv_us, stale=False)
+                    self.lvc[snap.symbol] = LvcEntry(quote=refreshed, updated_us=recv_us, stale=False)
+                    ingested[snap.symbol] = refreshed
+                    continue
+            self.lvc[snap.symbol] = LvcEntry(quote=snap, updated_us=recv_us, stale=False)
+            ingested[snap.symbol] = snap
+            for sink in list(self._sinks):
+                sink.on_quote(snap)
+        return ingested
 
     def on_quote_batch(self, agent_id: str, batch: QuoteBatchDTO) -> None:
         if batch.f != QUOTE_ROW_FORMAT_V1:
@@ -370,13 +431,7 @@ class QuoteHub:
             self.alerts.emit("QUOTE_UNKNOWN_FORMAT", msg=f"dropping quote batch with unknown f={batch.f}")
             return
         recv_us = self._clock.now_us()
-        for row in batch.rows:
-            snap = decode_quote_row_v1(row, recv_us)
-            if snap is None:
-                continue
-            self.lvc[snap.symbol] = LvcEntry(quote=snap, updated_us=recv_us, stale=False)
-            for sink in list(self._sinks):
-                sink.on_quote(snap)
+        self.ingest_rows(agent_id, batch.rows, recv_us)
 
     def on_agent_registered(self, agent_id: str) -> None:
         """Reset cached remote whole-market filter state when an agent registers/re-registers."""
@@ -523,7 +578,61 @@ class QuoteHub:
                 )
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(src, added=chunk)
+
+        if self.config.prefill_on_subscribe and "get_full_tick" in self._caps_for(src):
+            now_us = self._clock.now_us()
+            to_prefill = [
+                s
+                for s in canon_syms
+                if (e := self.lvc.get(s)) is None or self._entry_is_stale(e, now_us)
+            ]
+            if to_prefill:
+                self._spawn(self._prefill(src, to_prefill), name="quote-prefill")
+
         return SubscribeResult(subscribed=canon_syms, source_agent_id=src)
+
+    async def _prefill(self, src: str, symbols: list[str]) -> None:
+        if self._rpc_caller is None:
+            return
+        try:
+            for i in range(0, len(symbols), 500):
+                chunk = symbols[i : i + 500]
+                raw = await self._rpc_caller(src, "get_full_tick", {"symbols": chunk})
+                dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
+                if dto.f == QUOTE_ROW_FORMAT_V1 and dto.rows:
+                    self.ingest_rows(src, dto.rows, self._clock.now_us(), pulled=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.debug("subscribe prefill get_full_tick(%s) failed", symbols[:3], exc_info=True)
+
+    async def fetch_ticks(self, symbols: list[str]) -> dict[str, QuoteSnapshot]:
+        """Actively fetch 5-level snapshots via get_full_tick when supported; fall back to get_snapshot (§5.3.5)."""
+        if not symbols:
+            raise GatewayError(E_INVALID_PARAM, "symbols must not be empty")
+        canon: list[str] = []
+        seen: set[str] = set()
+        for s in symbols:
+            c, _, _ = normalize_symbol(s)
+            if c not in seen:
+                seen.add(c)
+                canon.append(c)
+
+        src = self.require_source_agent()
+        assert self._rpc_caller is not None
+        if "get_full_tick" in self._caps_for(src):
+            out: dict[str, QuoteSnapshot] = {}
+            for i in range(0, len(canon), 500):
+                chunk = canon[i : i + 500]
+                raw = await self._rpc_caller(src, "get_full_tick", {"symbols": chunk})
+                dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
+                if dto.f == QUOTE_ROW_FORMAT_V1 and dto.rows:
+                    ingested = self.ingest_rows(src, dto.rows, self._clock.now_us(), pulled=True)
+                    out.update(ingested)
+            return out
+
+        snaps = await self.get_snapshot(canon, fallback=True)
+        return {s: entry.quote for s, entry in snaps.items() if entry.quote is not None}
 
     async def unsubscribe(
         self,
@@ -627,21 +736,39 @@ class QuoteHub:
         canon_syms = [normalize_symbol(s)[0] for s in symbols]
         now_us = self._clock.now_us()
         missing: list[str] = []
+        need_refresh: list[str] = []
         out: dict[str, SnapshotEntry] = {}
 
         for sym in canon_syms:
             entry = self.lvc.get(sym)
             if entry is None:
                 missing.append(sym)
+                need_refresh.append(sym)
                 out[sym] = SnapshotEntry(quote=None, age_ms=None, stale=True)
             else:
                 age_ms = max(0, (now_us - entry.updated_us) // 1000)
                 is_stale = entry.stale or (age_ms > self.config.stale_after_ms)
                 out[sym] = SnapshotEntry(quote=entry.quote, age_ms=age_ms, stale=is_stale)
+                if is_stale:
+                    need_refresh.append(sym)
 
-        if fallback and missing:
-            src = self._require_source_agent()
+        if fallback and need_refresh:
+            src = self.require_source_agent()
             assert self._rpc_caller is not None
+            if "get_full_tick" in self._caps_for(src):
+                await self.fetch_ticks(need_refresh)
+                refreshed_us = self._clock.now_us()
+                for sym in need_refresh:
+                    entry = self.lvc.get(sym)
+                    if entry is not None:
+                        age_ms = max(0, (refreshed_us - entry.updated_us) // 1000)
+                        is_stale = entry.stale or (age_ms > self.config.stale_after_ms)
+                        out[sym] = SnapshotEntry(quote=entry.quote, age_ms=age_ms, stale=is_stale)
+                return out
+
+            if not missing:
+                return out
+
             res = await self._rpc_caller(
                 src,
                 "get_market_data",
