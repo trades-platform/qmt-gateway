@@ -1,11 +1,48 @@
 # -*- coding: utf-8 -*-
 """QMT object & callback field normalization (Python 3.6 compatible, zero third-party deps, §5.8, §12.5, §12.6)."""
 
+import calendar
+from datetime import date as _datetime_date
 import math
+import re
+import time
 
 from qmt_agent.constants import DEFAULT_SYSID_PLACEHOLDERS
 
 _MISSING = object()
+_TIMETAG_RE = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$")
+_CLOSED_COMPACT_STATUS = frozenset((50, 51, 52, 53, 2, 3, 4, 5))
+
+_ETF_INFO_KEYS = (
+    ("etfCode", "etf_code", "str"),
+    ("etfExchID", "exchange", "str"),
+    ("prCode", "pr_code", "str"),
+    ("nav", "nav", "num"),
+    ("navPerCU", "nav_per_cu", "num"),
+    ("reportUnit", "report_unit", "int"),
+    ("cashBalance", "cash_balance", "num"),
+    ("ecc", "ecc", "num"),
+    ("maxCashRatio", "max_cash_ratio", "num"),
+    ("creationLimit", "creation_limit", "int"),
+    ("redemptionLimit", "redemption_limit", "int"),
+    ("enableCreation", "enable_creation", "bool"),
+    ("enableRedemption", "enable_redemption", "bool"),
+    ("needPublish", "need_publish", "bool"),
+    ("preTradingDay", "pre_trading_day", "date"),
+)
+_ETF_MAPPED_RAW_KEYS = frozenset(item[0] for item in _ETF_INFO_KEYS) | frozenset(("stocks",))
+
+DIVID_FACTOR_COLUMNS = [
+    "ex_ts_ms",
+    "ex_date",
+    "interest",
+    "stock_bonus",
+    "stock_gift",
+    "allot_num",
+    "allot_price",
+    "gugai",
+    "dr",
+]
 
 _EXCHANGE_MAP = {
     "SH": "SH",
@@ -86,8 +123,8 @@ _POSITION_ATTRS = (
 _ACCOUNT_ATTRS = (
     ("broker_account_id", ("m_strAccountID", "account_id", "accountID")),
     ("account_type_raw", ("m_nAccountType", "account_type")),
-    ("total_asset", ("m_dBalance", "m_dAsset", "total_asset")),
-    ("available", ("m_dAvailable", "available")),
+    ("total_asset", ("m_dBalance", "m_dAsset", "total_asset", "m_dTotalAsset")),
+    ("available", ("m_dAvailable", "available", "m_dEnableBalance")),
     ("frozen", ("m_dFrozenCash", "frozen")),
     ("market_value", ("m_dInstrumentValue", "m_dStockValue", "m_dMarketValue", "market_value")),
     ("withdrawable", ("m_dFetchBalance", "withdrawable")),
@@ -117,6 +154,7 @@ _ACCOUNT_ATTRS = (
 _DEBT_ATTRS = (
     ("compact_id", ("m_strCompactId", "compact_id")),
     ("compact_type", ("m_eCompactType", "compact_type")),
+    ("compact_status", ("m_eCompactStatus", "m_nCompactStatus", "compact_status")),
     ("exchange", ("m_strExchangeID", "exchange")),
     ("instrument", ("m_strInstrumentID", "instrument")),
     ("open_date", ("m_nOpenDate", "open_date")),
@@ -139,6 +177,14 @@ _ORDER_ERROR_ATTRS = (
 )
 
 
+def _safe_getattr(obj, name):
+    """Safely read an attribute from a pybind11/C++ object, swallowing decode/runtime errors (§2.4)."""
+    try:
+        return getattr(obj, name, _MISSING)
+    except Exception:
+        return _MISSING
+
+
 def _extract_table(obj, table):
     """Extract fields from a QMT object or dict using a compile-time constant attribute table."""
     out = {}
@@ -151,12 +197,101 @@ def _extract_table(obj, table):
                     val = obj[name]
                     break
             else:
-                v = getattr(obj, name, _MISSING)
+                v = _safe_getattr(obj, name)
                 if v is not _MISSING:
                     val = v
                     break
         out[std_key] = None if val is _MISSING else val
     return out
+
+
+def _scalar(v):
+    """Convert any host scalar (pybind enums, numpy scalars, Decimal, GBK bytes, NaN) into JSON-safe primitives."""
+    if v is None or type(v) is bool or isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v).decode("gbk", errors="replace")
+    item_fn = getattr(v, "item", None)
+    if callable(item_fn):
+        try:
+            iv = item_fn()
+        except Exception:
+            iv = _MISSING
+        if iv is not _MISSING and iv is not v:
+            return _scalar(iv)
+    if hasattr(v, "__float__") and not hasattr(v, "__index__"):
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except Exception:
+            pass
+    if hasattr(v, "__int__"):
+        try:
+            return int(v)
+        except Exception:
+            pass
+    try:
+        return str(v)[:200]
+    except Exception:
+        return ""
+
+
+def _num(v):
+    """Strict numeric coercion for data tables: bool/str/NaN/inf -> None; finite int/float -> float (§2.4)."""
+    if v is None or type(v) is bool:
+        return None
+    if isinstance(v, (int, float)):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    if not isinstance(v, (str, bytes, bytearray)):
+        item_fn = getattr(v, "item", None)
+        if callable(item_fn):
+            try:
+                iv = item_fn()
+            except Exception:
+                return None
+            if type(iv) is not bool and isinstance(iv, (int, float)):
+                f = float(iv)
+                return f if math.isfinite(f) else None
+    return None
+
+
+def sanitize_tree(obj, depth=4, max_items=20000):
+    """Recursively sanitize host dicts/lists into bounded JSON-safe trees (§2.4)."""
+    budget = [0]
+
+    def _walk(node, rem_depth):
+        if node is None or type(node) is bool or isinstance(node, (int, float, str, bytes, bytearray)):
+            return _scalar(node)
+        if isinstance(node, dict):
+            if rem_depth <= 0:
+                return {"__truncated__": True}
+            out = {}
+            for k, v in node.items():
+                if budget[0] >= max_items:
+                    out["__truncated__"] = True
+                    break
+                budget[0] += 1
+                out[str(k)] = _walk(v, rem_depth - 1)
+            return out
+        if isinstance(node, (list, tuple)):
+            if rem_depth <= 0:
+                return [{"__truncated__": True}] if node else []
+            out = []
+            for x in node:
+                if budget[0] >= max_items:
+                    out.append({"__truncated__": True})
+                    break
+                budget[0] += 1
+                out.append(_walk(x, rem_depth - 1))
+            return out
+        return _scalar(node)
+
+    return _walk(obj, depth)
 
 
 def _clean_float(val):
@@ -220,8 +355,10 @@ def normalize_date(raw):
 
 def normalize_account_type(raw, broker_account_id, config=None, fallback_type=None):
     if raw is not None:
-        if isinstance(raw, int) and raw in _ACCOUNT_TYPE_INT_MAP:
-            return _ACCOUNT_TYPE_INT_MAP[raw]
+        if not isinstance(raw, str):
+            iv = _clean_int(raw)
+            if iv in _ACCOUNT_TYPE_INT_MAP:
+                return _ACCOUNT_TYPE_INT_MAP[iv]
         s = _clean_str(raw)
         if s in ("STOCK", "CREDIT"):
             return s
@@ -275,10 +412,25 @@ def _split_symbol(exchange_raw, instrument_raw):
 def _raw_dict(obj):
     if isinstance(obj, dict):
         return dict(obj)
-    d = getattr(obj, "__dict__", None)
-    if isinstance(d, dict):
+    d = _safe_getattr(obj, "__dict__")
+    if isinstance(d, dict) and d:
         return {k: v for k, v in d.items() if not k.startswith("__")}
-    return {"repr": repr(obj)}
+    out = {}
+    try:
+        names = [n for n in dir(obj) if not n.startswith("_")]
+    except Exception:
+        names = []
+    for name in names[:128]:
+        val = _safe_getattr(obj, name)
+        if val is _MISSING or callable(val):
+            continue
+        out[name] = _scalar(val)
+    if out:
+        return out
+    try:
+        return {"repr": repr(obj)[:200]}
+    except Exception:
+        return {"repr": "<unreprable>"}
 
 
 def normalize_order(
@@ -439,6 +591,7 @@ def normalize_debt(obj):
     return {
         "compact_id": _clean_str(raw["compact_id"]),
         "compact_type": _clean_int(raw["compact_type"]),
+        "compact_status": _clean_int(raw["compact_status"]),
         "exchange": exch,
         "instrument": inst,
         "symbol": sym,
@@ -450,6 +603,31 @@ def normalize_debt(obj):
         "real_compact_balance": _clean_float(raw["real_compact_balance"]),
         "real_compact_interest": _clean_float(raw["real_compact_interest"]),
     }
+
+
+def filter_open_compacts(rows):
+    """Filter out closed credit compacts; retain any row with unknown status or residual interest (D-03, §2.4)."""
+    kept = []
+    dropped = 0
+    for row in rows:
+        st = row.get("compact_status")
+        if st in _CLOSED_COMPACT_STATUS:
+            dropped += 1
+            continue
+        vol = row.get("real_compact_vol")
+        bal = row.get("real_compact_balance")
+        interest = row.get("real_compact_interest")
+        if (
+            vol is not None
+            and bal is not None
+            and vol <= 0
+            and bal <= 0
+            and not (interest is not None and interest > 0)
+        ):
+            dropped += 1
+            continue
+        kept.append(row)
+    return kept, dropped
 
 
 def normalize_order_error(order_args, err_msg, config=None):
@@ -474,22 +652,62 @@ def normalize_order_error(order_args, err_msg, config=None):
     }
 
 
+def _as_seq(seq):
+    if seq is None or isinstance(seq, (str, bytes, bytearray, dict)):
+        return None
+    tolist = getattr(seq, "tolist", None)
+    if callable(tolist):
+        try:
+            seq = tolist()
+        except Exception:
+            return None
+    if isinstance(seq, (list, tuple)):
+        return seq
+    try:
+        return list(seq)
+    except Exception:
+        return None
+
+
 def _pad5_floats(seq):
     out = [0.0, 0.0, 0.0, 0.0, 0.0]
-    if seq:
-        for i in range(min(5, len(seq))):
-            v = _clean_float(seq[i])
+    items = _as_seq(seq)
+    if items is not None:
+        for i in range(min(5, len(items))):
+            v = _clean_float(items[i])
             out[i] = 0.0 if v is None else v
     return out
 
 
 def _pad5_ints(seq):
     out = [0, 0, 0, 0, 0]
-    if seq:
-        for i in range(min(5, len(seq))):
-            v = _clean_int(seq[i])
+    items = _as_seq(seq)
+    if items is not None:
+        for i in range(min(5, len(items))):
+            v = _clean_int(items[i])
             out[i] = 0 if v is None else v
     return out
+
+
+def _parse_timetag_ms(raw):
+    """Parse 'YYYYMMDD HH:MM:SS[.fff]' in fixed +08:00 timezone into epoch milliseconds (§2.4)."""
+    s = _clean_str(raw)
+    if not s:
+        return None
+    m = _TIMETAG_RE.match(s)
+    if not m:
+        return None
+    yr, mo, dy, hh, mm, ss = (int(m.group(i)) for i in range(1, 7))
+    frac = m.group(7) or ""
+    if frac:
+        ms = int((frac + "000")[:3])
+    else:
+        ms = 0
+    try:
+        utc_sec = calendar.timegm((yr, mo, dy, hh, mm, ss, 0, 0, 0)) - 8 * 3600
+    except Exception:
+        return None
+    return utc_sec * 1000 + ms
 
 
 def normalize_quote_row(symbol, tick_dict):
@@ -497,6 +715,8 @@ def normalize_quote_row(symbol, tick_dict):
     if not isinstance(tick_dict, dict):
         return None
     ts_ms = _clean_int(tick_dict.get("time"))
+    if ts_ms is None:
+        ts_ms = _parse_timetag_ms(tick_dict.get("timetag"))
     return [
         symbol,
         0 if ts_ms is None else ts_ms,
@@ -533,3 +753,259 @@ def dataframe_to_table(df):
             "rows": vals_attr.tolist(),
         }
     raise TypeError("unsupported market data table type: %s" % type(df).__name__)
+
+
+def _valid_ymd(yr, mo, dy):
+    if not (1900 <= yr <= 2999):
+        return None
+    try:
+        _datetime_date(yr, mo, dy)
+    except ValueError:
+        return None
+    return "%04d%02d%02d" % (yr, mo, dy)
+
+
+def _ms_to_yyyymmdd(ms_val):
+    try:
+        tm = time.gmtime((ms_val // 1000) + 8 * 3600)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return _valid_ymd(tm.tm_year, tm.tm_mon, tm.tm_mday)
+
+
+def _unwrap_scalar(val):
+    if isinstance(val, (int, float, str, bytes, bytearray)):
+        return val
+    if hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day"):
+        return val
+    item_fn = getattr(val, "item", None)
+    if callable(item_fn):
+        try:
+            iv = item_fn()
+            if iv is not val:
+                return iv
+        except Exception:
+            pass
+    return val
+
+
+def _yyyymmdd(val):
+    """Normalize YYYYMMDD, 14-digit YYYYMMDDHHMMSS, ISO/Timestamp, or 12-13 digit ms (+08:00) into YYYYMMDD."""
+    if val is None or type(val) is bool:
+        return None
+    val = _unwrap_scalar(val)
+    if val is None or type(val) is bool:
+        return None
+    if not isinstance(val, (int, float, str, bytes, bytearray)) and (
+        hasattr(val, "year") and hasattr(val, "month") and hasattr(val, "day")
+    ):
+        try:
+            return _valid_ymd(int(val.year), int(val.month), int(val.day))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        try:
+            iv = int(val)
+        except (OverflowError, ValueError):
+            return None
+        if 19000101 <= iv <= 29991231:
+            return _valid_ymd(iv // 10000, (iv // 100) % 100, iv % 100)
+        if 19000101000000 <= iv <= 29991231235959:
+            ymd = iv // 1000000
+            hh = (iv // 10000) % 100
+            mm = (iv // 100) % 100
+            ss = iv % 100
+            if hh <= 23 and mm <= 59 and ss <= 59:
+                return _valid_ymd(ymd // 10000, (ymd // 100) % 100, ymd % 100)
+            return None
+        if 100000000000 <= iv <= 9999999999999:
+            return _ms_to_yyyymmdd(iv)
+        return None
+    s = _clean_str(val)
+    if not s:
+        return None
+    head = s.split()[0].split("T")[0]
+    compact = head.replace("-", "").replace("/", "")
+    if len(compact) == 8 and compact.isdigit():
+        return _valid_ymd(int(compact[0:4]), int(compact[4:6]), int(compact[6:8]))
+    if len(compact) == 14 and compact.isdigit():
+        hh = int(compact[8:10])
+        mm = int(compact[10:12])
+        ss = int(compact[12:14])
+        if hh <= 23 and mm <= 59 and ss <= 59:
+            return _valid_ymd(int(compact[0:4]), int(compact[4:6]), int(compact[6:8]))
+        return None
+    if 12 <= len(compact) <= 13 and compact.isdigit():
+        iv = int(compact)
+        if 100000000000 <= iv <= 9999999999999:
+            return _ms_to_yyyymmdd(iv)
+    return None
+
+
+def _date_to_ts_ms(yyyymmdd):
+    try:
+        yr = int(yyyymmdd[0:4])
+        mo = int(yyyymmdd[4:6])
+        dy = int(yyyymmdd[6:8])
+        _datetime_date(yr, mo, dy)
+        return (calendar.timegm((yr, mo, dy, 0, 0, 0, 0, 0, 0)) - 8 * 3600) * 1000
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def _clean_bool(val):
+    if val is None:
+        return None
+    if type(val) is bool:
+        return val
+    iv = _clean_int(val)
+    if iv is not None:
+        return iv != 0
+    return None
+
+
+def normalize_etf_info(raw, include_stocks=False):
+    """Normalize get_etf_info dict using constant key table _ETF_INFO_KEYS (§5.2)."""
+    out = {}
+    for raw_key, out_key, kind in _ETF_INFO_KEYS:
+        if raw_key not in raw:
+            continue
+        v = raw[raw_key]
+        if kind == "str":
+            out[out_key] = _clean_str(v)
+        elif kind == "num":
+            out[out_key] = _num(v)
+        elif kind == "int":
+            out[out_key] = _clean_int(v)
+        elif kind == "bool":
+            out[out_key] = _clean_bool(v)
+        elif kind == "date":
+            out[out_key] = _yyyymmdd(v)
+    stocks = raw.get("stocks")
+    if isinstance(stocks, (dict, list, tuple)):
+        out["stocks_count"] = len(stocks)
+    else:
+        out["stocks_count"] = 0
+    if include_stocks:
+        out["stocks"] = sanitize_tree(stocks) if stocks is not None else {}
+    extra = {}
+    for k, v in raw.items():
+        if k in _ETF_MAPPED_RAW_KEYS:
+            continue
+        if isinstance(v, (dict, list, tuple, set)):
+            continue
+        extra[str(k)] = _scalar(v)
+    if extra:
+        out["extra"] = extra
+    return out
+
+
+def _parse_divid_key(key):
+    if key is None or type(key) is bool:
+        return None, None
+    key = _unwrap_scalar(key)
+    if key is None or type(key) is bool:
+        return None, None
+    if isinstance(key, (int, float)):
+        if isinstance(key, float) and not math.isfinite(key):
+            return None, None
+        try:
+            iv = int(key)
+        except (OverflowError, ValueError):
+            return None, None
+        if 100000000000 <= iv <= 9999999999999:
+            ds = _ms_to_yyyymmdd(iv)
+            return (iv, ds) if ds is not None else (None, None)
+        ds = _yyyymmdd(iv)
+        if ds is not None:
+            ts = _date_to_ts_ms(ds)
+            return (ts, ds) if ts is not None else (None, None)
+        return None, None
+    ds = _yyyymmdd(key)
+    if ds is not None:
+        ts = _date_to_ts_ms(ds)
+        return (ts, ds) if ts is not None else (None, None)
+    return None, None
+
+
+_DIVID_FIELD_CANDIDATES = (
+    ("interest", "interest"),
+    ("stockBonus", "stock_bonus"),
+    ("stockGift", "stock_gift"),
+    ("allotNum", "allot_num"),
+    ("allotPrice", "allot_price"),
+    ("gugai", "gugai"),
+    ("dr", "dr"),
+)
+
+
+def normalize_divid_factors(raw, start_date=None, end_date=None):
+    """Normalize get_divid_factors dict or DataFrame into 9-column table sorted ascending by ex_ts_ms (§5.2)."""
+    rows = []
+    if raw is None or (isinstance(raw, (dict, list, tuple)) and len(raw) == 0):
+        return list(DIVID_FACTOR_COLUMNS), rows
+
+    if isinstance(raw, dict) and not ("columns" in raw and "index" in raw and "rows" in raw):
+        for k, v in raw.items():
+            ts_ms, ds = _parse_divid_key(k)
+            if ts_ms is None or ds is None:
+                continue
+            tolist = getattr(v, "tolist", None)
+            if callable(tolist) and not isinstance(v, (bytes, bytearray)):
+                try:
+                    v = tolist()
+                except Exception:
+                    pass
+            if isinstance(v, (list, tuple)) and len(v) >= 7:
+                vals = [_num(v[i]) for i in range(7)]
+            elif isinstance(v, dict):
+                vals = []
+                for c1, c2 in _DIVID_FIELD_CANDIDATES:
+                    vals.append(_num(v[c1] if c1 in v else v.get(c2)))
+            else:
+                continue
+            rows.append([ts_ms, ds] + vals)
+    else:
+        tbl = dataframe_to_table(raw)
+        cols = tbl["columns"]
+        col_idx = {str(c): i for i, c in enumerate(cols)}
+        for idx_val, r in zip(tbl["index"], tbl["rows"]):
+            ts_ms, ds = _parse_divid_key(idx_val)
+            if ts_ms is None or ds is None:
+                continue
+            vals = []
+            for c1, c2 in _DIVID_FIELD_CANDIDATES:
+                pos = col_idx.get(c1)
+                if pos is None:
+                    pos = col_idx.get(c2)
+                vals.append(_num(r[pos]) if (pos is not None and pos < len(r)) else None)
+            rows.append([ts_ms, ds] + vals)
+
+    rows.sort(key=lambda item: item[0])
+    if start_date:
+        rows = [r for r in rows if r[1] >= start_date]
+    if end_date:
+        rows = [r for r in rows if r[1] <= end_date]
+    return list(DIVID_FACTOR_COLUMNS), rows
+
+
+def normalize_trading_dates(raw):
+    """Normalize trading dates sequence (str/int YYYYMMDD, 14-digit, Timestamp, or ms) into deduplicated YYYYMMDD list."""
+    out = []
+    seen = set()
+    if raw is None:
+        return out
+    tolist = getattr(raw, "tolist", None)
+    if callable(tolist) and not isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = tolist()
+        except Exception:
+            pass
+    for item in raw:
+        ds = _yyyymmdd(item)
+        if ds and ds not in seen:
+            seen.add(ds)
+            out.append(ds)
+    return out

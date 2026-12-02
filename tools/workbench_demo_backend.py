@@ -155,6 +155,64 @@ class DemoQmtBackend(MockQmtBackend):
                 px = DEMO_SYMBOL_MAP[sym].pre_close
                 self.set_position(key[0], key[1], sym, qty, qty, last_price=px)
 
+        # Phase 2B Workbench fixed reference-data fixtures (§5.4.6)
+        prev_days = _recent_weekdays(2)
+        prev_day_str = (
+            prev_days[0].strftime("%Y%m%d") if len(prev_days) >= 2 else datetime.now(tz=_SH_TZ).strftime("%Y%m%d")
+        )
+        etf_stocks = [
+            "600519.SH",
+            "600000.SH",
+            "000001.SZ",
+            "601318.SH",
+            "600036.SH",
+            "000858.SZ",
+            "600276.SH",
+            "601166.SH",
+            "000333.SZ",
+            "300750.SZ",
+        ]
+        self.set_etf("510300.SH", iopv=3.9876, nav=3.9810, pre_trading_day=prev_day_str, stocks=etf_stocks)
+        self.set_sector("QGW测试", ["510300.SH", "600000.SH", "000001.SZ"])
+        self.set_bond(
+            "113050.SH",
+            fields={
+                "face_value": 100.0,
+                "issue_price": 100.0,
+                "due_date": 20300101,
+                "ipo_date": 20240101,
+                "rating": "AA+",
+                "bond_type": "可转债",
+                "industry": "银行",
+                "payments_per_year": 1,
+                "circulation": 1000000000,
+                "exch_city": "上海",
+                "is_municipal": False,
+                "market": "SH",
+            },
+            # Intentionally bare 6-digit stockCode to exercise _cb_underlying market suffix completion (D-26)
+            cb={"bondConvPrice": 8.5, "stockCode": "600000"},
+        )
+        self.set_price("113050.SH", 125.0, bid=124.99, ask=125.01)
+        self.set_price("600000.SH", 9.0, bid=8.99, ask=9.01)
+        self.set_divid(
+            "510300.SH",
+            [
+                {
+                    "ex_date": "20260615",
+                    "interest": 0.085,
+                    "stockBonus": 0.0,
+                    "stockGift": 0.0,
+                    "allotNum": 0.0,
+                    "allotPrice": 0.0,
+                    "gugai": 0.0,
+                    "dr": 1.0215,
+                }
+            ],
+        )
+        self.set_holidays([])
+        self.set_download_latency(0.0)
+
     def start_quote_feeder(self) -> None:
         if self._quote_thread is not None and self._quote_thread.is_alive():
             return

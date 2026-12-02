@@ -1,35 +1,126 @@
 # -*- coding: utf-8 -*-
 """@rpc_method whitelist registry and strict parameter validation (Py3.6, §5.6, §5.7)."""
 
+from datetime import date
 import math
 import re
 
+from qmt_agent.compat import mono
 from qmt_agent.constants import (
     E_INVALID_PARAM,
     E_PAYLOAD_TOO_LARGE,
+    E_QMT_API_UNAVAILABLE,
+    E_QMT_DATA_NOT_READY,
+    E_QMT_EXCEPTION,
+    E_QMT_PERMISSION,
     E_UNSUPPORTED_QUOTE_LEVEL,
     OP_DIRECT_REPAY,
     OP_RETURN_STOCK,
     PR_LIMIT,
     QUICK_TRADE_IMMEDIATE,
+    QUOTE_ROW_FORMAT_V1,
     VALID_OP_TYPES,
     VALID_ORDER_TYPES,
     VALID_PR_TYPES,
 )
 from qmt_agent.normalize import (
+    _MISSING,
+    _clean_bool,
+    _clean_int,
+    _clean_str,
+    _num,
+    _safe_getattr,
+    _yyyymmdd,
     clean_sysid,
     dataframe_to_table,
+    filter_open_compacts,
     normalize_account,
     normalize_debt,
+    normalize_divid_factors,
+    normalize_etf_info,
     normalize_order,
     normalize_position,
+    normalize_quote_row,
     normalize_trade,
+    normalize_trading_dates,
+    sanitize_tree,
 )
 
 _SYMBOL_RE = re.compile(r"^\d{6}\.(SH|SZ)$")
+_INSTRUMENT_RE = re.compile(r"^[0-9A-Za-z]{1,16}\.[A-Z]{2,4}$")
+_DATE8_RE = re.compile(r"^\d{8}$")
+_BARE_6_RE = re.compile(r"^\d{6}$")
+_PREFIX_6_RE = re.compile(r"^(SH|SZ)(\d{6})$")
 _REPAY_SYMBOL_RE = re.compile(r"^[0-9A-Za-z._]{0,16}$")
 _BROKER_TAG_RE = re.compile(r"^[0-9A-Z]{11}$")
 _ASCII_32_RE = re.compile(r"^[\x20-\x7E]{1,32}$")
+_VALID_DL_PERIODS = frozenset(("tick", "1m", "5m", "1d"))
+_NAV_CACHE_TTL_S = 300.0
+_NAV_CACHE_MAX = 4096
+
+_MARKET_ANCHOR = {
+    "SH": "000001.SH",
+    "SZ": "399001.SZ",
+}
+
+_BOND_FIELDS = (
+    ("face_value", "get_bond_facevalue", "num"),
+    ("issue_price", "get_bond_issueprice", "num"),
+    ("due_date", "get_bond_duedate", "date"),
+    ("ipo_date", "get_bond_ipodate", "date"),
+    ("rating", "get_bond_level", "str"),
+    ("bond_type", "get_bond_type", "str"),
+    ("industry", "get_bond_industry", "str"),
+    ("payments_per_year", "get_bond_payment_frequency", "int"),
+    ("circulation", "get_bond_cirulation", "int"),
+    ("exch_city", "get_bond_exchcity", "str"),
+    ("is_municipal", "get_bond_is_municipalbond", "bool"),
+    ("market", "get_bond_market", "str"),
+)
+
+_PERMISSION_MARKERS = (
+    "vip",
+    "权限",
+    "permission",
+    "level2",
+    "level-2",
+    "未开通",
+    "无权",
+    "unauthorized",
+    "not authorized",
+)
+
+
+def classify_host_exc(exc):
+    """Map an uncaught host exception to E_QMT_PERMISSION or E_QMT_EXCEPTION (§2.3)."""
+    text = str(exc).lower()
+    for marker in _PERMISSION_MARKERS:
+        if marker in text:
+            return E_QMT_PERMISSION
+    return E_QMT_EXCEPTION
+
+
+_ZERO_CODE_RE = re.compile(r"^0+(?:\.(?:SH|SZ))?$")
+
+
+def _cb_underlying(stock_code, bond_mkt):
+    """Normalize get_cb_info.stockCode into <code.MKT> or None (D-26, §5.2)."""
+    s = str(stock_code or "").strip().upper()
+    if not s or _ZERO_CODE_RE.match(s):
+        return None
+    if _INSTRUMENT_RE.match(s):
+        code_part = s.split(".", 1)[0]
+        if code_part.isdigit() and int(code_part) == 0:
+            return None
+        return s
+    if _BARE_6_RE.match(s) and bond_mkt in ("SH", "SZ"):
+        return s + "." + bond_mkt
+    m = _PREFIX_6_RE.match(s)
+    if m:
+        if int(m.group(2)) == 0:
+            return None
+        return m.group(2) + "." + m.group(1)
+    return None
 
 
 class RpcError(Exception):
@@ -215,18 +306,56 @@ def m_place_order(rt, p):
 )
 def m_cancel_order(rt, p):
     aseq_at = rt.link.aseq_head()
-    accepted = bool(rt.backend.cancel(p["broker_order_id"], p["broker_account_id"], p["account_type"]))
-    return {"accepted": accepted, "aseq_at": aseq_at}
+    accepted = bool(rt.backend.cancel(p["broker_account_id"], p["account_type"], p["broker_order_id"]))
+    out = {"accepted": accepted, "aseq_at": aseq_at}
+    if not accepted and rt.config.cancel_precheck == "on_fail" and rt.backend.has_api("can_cancel_order"):
+        try:
+            out["cancellable"] = bool(
+                rt.backend.can_cancel_order(p["broker_account_id"], p["account_type"], p["broker_order_id"])
+            )
+        except Exception:
+            rt.log.debug("can_cancel_order precheck failed", exc_info=True)
+    return out
+
+
+@rpc_method(
+    name="can_cancel_order",
+    prio=2,
+    params=_merge(_P_ACC, {
+        "broker_order_id": ((str,), True, _non_empty_str),
+    }),
+    needs_api=True,
+    affinity="any",
+)
+def m_can_cancel_order(rt, p):
+    aseq_at = rt.link.aseq_head()
+    cancellable = bool(
+        rt.backend.can_cancel_order(p["broker_account_id"], p["account_type"], p["broker_order_id"])
+    )
+    return {"cancellable": cancellable, "aseq_at": aseq_at}
+
+
+_REMARK_ATTRS = ("m_strRemark", "order_remark", "remark")
+_SYSID_ATTRS = ("m_strOrderSysID", "order_sysid", "order_sys_id")
+
+
+def _first_field(obj, names):
+    if isinstance(obj, dict):
+        for name in names:
+            if name in obj:
+                return obj[name]
+        return None
+    for name in names:
+        v = _safe_getattr(obj, name)
+        if v is not _MISSING:
+            return v
+    return None
 
 
 def _raw_remark_sysid(obj, placeholders):
-    if isinstance(obj, dict):
-        rem = obj.get("m_strRemark", obj.get("remark", ""))
-        sid = obj.get("m_strOrderSysID", obj.get("order_sys_id", ""))
-    else:
-        rem = getattr(obj, "m_strRemark", getattr(obj, "remark", ""))
-        sid = getattr(obj, "m_strOrderSysID", getattr(obj, "order_sys_id", ""))
-    rem_s = str(rem).strip().upper() if rem is not None else ""
+    rem = _first_field(obj, _REMARK_ATTRS)
+    sid = _first_field(obj, _SYSID_ATTRS)
+    rem_s = (_clean_str(rem) or "").upper()
     sid_s = clean_sysid(sid, placeholders)
     return rem_s, sid_s
 
@@ -356,8 +485,14 @@ def m_query_account(rt, p):
     account = normalize_account(acct_obj, config=rt.config, fallback_account_type=p["account_type"])
     out = {"account": account, "aseq_at": aseq_at}
     if p.get("include_debts", False):
-        raw_debts = rt.backend.get_credit_debts(p["broker_account_id"]) or []
-        out["debts"] = [normalize_debt(d) for d in raw_debts]
+        if p["account_type"] == "CREDIT":
+            raw_debts = rt.backend.get_credit_debts(p["broker_account_id"]) or []
+            kept, dropped = filter_open_compacts([normalize_debt(d) for d in raw_debts])
+            out["debts"] = kept
+            if dropped > 0:
+                out["debts_closed_dropped"] = dropped
+        else:
+            out["debts"] = []
     return out
 
 
@@ -376,11 +511,13 @@ def m_query_account(rt, p):
 def m_subscribe_quote(rt, p):
     aseq_at = rt.link.aseq_head()
     period = p.get("period", "tick")
-    subscribed = {}
-    already = []
     for sym in p["symbols"]:
         if not _SYMBOL_RE.match(sym):
             raise RpcError(E_INVALID_PARAM, "invalid symbol: %r" % (sym,))
+    subscribed = {}
+    already = []
+    failed = {}
+    for sym in p["symbols"]:
         with rt._quote_subs_lock:
             if sym in rt.quote_subs:
                 already.append(sym)
@@ -390,11 +527,21 @@ def m_subscribe_quote(rt, p):
                 rt.quote_subs[sym] = pump_sub_id
                 subscribed[sym] = pump_sub_id
                 continue
-        sub_id = rt.backend.subscribe_quote(sym, period, rt.make_single_quote_cb(sym))
+        try:
+            sub_id = rt.backend.subscribe_quote(sym, period, rt.make_single_quote_cb(sym))
+        except RpcError as exc:
+            failed[sym] = exc.code
+            continue
+        except Exception as exc:
+            failed[sym] = classify_host_exc(exc)
+            continue
         with rt._quote_subs_lock:
             rt.quote_subs[sym] = sub_id
         subscribed[sym] = sub_id
-    return {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
+    out = {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
+    if failed:
+        out["failed"] = failed
+    return out
 
 
 @rpc_method(
@@ -437,11 +584,42 @@ def m_unsubscribe_quote(rt, p):
 )
 def m_subscribe_whole_quote(rt, p):
     aseq_at = rt.link.aseq_head()
+    codes = p["codes"]
+    if codes == []:
+        rt.link.set_whole_quote_filter(set())
+        released = False
+        with rt._quote_subs_lock:
+            old_sub = rt.whole_quote_sub_id
+            rt.whole_quote_sub_id = None
+            rt.whole_quote_codes = []
+        if old_sub is not None:
+            try:
+                rt.backend.unsubscribe_quote(old_sub)
+            except Exception:
+                rt.log.debug("unsubscribe whole quote failed", exc_info=True)
+            released = True
+        return {"sub_id": None, "released": released, "aseq_at": aseq_at}
+
     filt = p.get("filter_symbols")
     rt.link.set_whole_quote_filter(set(filt) if filt is not None else None)
-    if rt.whole_quote_sub_id is None:
-        sub_id = rt.backend.subscribe_whole_quote(p["codes"], rt.on_whole_quote)
-        rt.whole_quote_sub_id = sub_id
+    norm_codes = sorted(codes)
+    with rt._quote_subs_lock:
+        old_sub = rt.whole_quote_sub_id
+        old_codes = list(rt.whole_quote_codes)
+    if old_sub is not None and old_codes != norm_codes:
+        try:
+            rt.backend.unsubscribe_quote(old_sub)
+        except Exception:
+            rt.log.debug("unsubscribe old whole quote failed", exc_info=True)
+        with rt._quote_subs_lock:
+            rt.whole_quote_sub_id = None
+            rt.whole_quote_codes = []
+        old_sub = None
+    if old_sub is None:
+        sub_id = rt.backend.subscribe_whole_quote(codes, rt.on_whole_quote)
+        with rt._quote_subs_lock:
+            rt.whole_quote_sub_id = sub_id
+            rt.whole_quote_codes = norm_codes
     return {"sub_id": rt.whole_quote_sub_id, "aseq_at": aseq_at}
 
 
@@ -449,7 +627,7 @@ def m_subscribe_whole_quote(rt, p):
     name="get_instrument_detail",
     prio=3,
     params={
-        "symbol": ((str,), True, lambda v: bool(_SYMBOL_RE.match(v))),
+        "symbol": ((str,), True, lambda v: bool(_INSTRUMENT_RE.match(v))),
     },
     needs_api=True,
     affinity="any",
@@ -457,7 +635,8 @@ def m_subscribe_whole_quote(rt, p):
 def m_get_instrument_detail(rt, p):
     aseq_at = rt.link.aseq_head()
     detail = rt.backend.get_instrument_detail(p["symbol"])
-    return {"detail": detail or {}, "aseq_at": aseq_at}
+    clean = sanitize_tree(detail) if isinstance(detail, dict) else {}
+    return {"detail": clean, "aseq_at": aseq_at}
 
 
 @rpc_method(
@@ -544,3 +723,480 @@ def m_sys_dispatch_status(rt, p):
         "entries": entries,
         "aseq_at": rt.link.aseq_head(),
     }
+
+
+@rpc_method(
+    name="sys.logs",
+    prio=0,
+    params={
+        "limit": ((int,), False, lambda v: 1 <= v <= 500),
+        "min_level": ((str,), False, lambda v: v in ("DEBUG", "INFO", "WARNING", "ERROR")),
+        "since_seq": ((int,), False, lambda v: v >= 0),
+    },
+    needs_api=False,
+    affinity="any",
+)
+def m_sys_logs(rt, p):
+    records, next_seq, dropped = rt.snapshot_logs(
+        since_seq=p.get("since_seq", 0),
+        min_level=p.get("min_level", "INFO"),
+        limit=p.get("limit", 100),
+    )
+    return {
+        "records": records,
+        "next_seq": next_seq,
+        "dropped": dropped,
+        "log_mode": rt._log_mode,
+        "aseq_at": rt.link.aseq_head(),
+    }
+
+
+def _valid_instrument_list(min_len, max_len):
+    def _chk(v):
+        if len(v) < min_len or len(v) > max_len:
+            return False
+        for item in v:
+            if not isinstance(item, str) or not _INSTRUMENT_RE.match(item):
+                return False
+        return True
+    return _chk
+
+
+def _parse_date8(s):
+    if not isinstance(s, str) or not _DATE8_RE.match(s):
+        raise RpcError(E_INVALID_PARAM, "invalid YYYYMMDD date: %r" % (s,))
+    try:
+        return date(int(s[0:4]), int(s[4:6]), int(s[6:8]))
+    except ValueError:
+        raise RpcError(E_INVALID_PARAM, "invalid calendar date: %r" % (s,))
+
+
+def _validate_date_range(start_s, end_s, allow_empty_end=False):
+    d0 = _parse_date8(start_s)
+    if allow_empty_end and end_s == "":
+        return
+    d1 = _parse_date8(end_s)
+    if d1 < d0:
+        raise RpcError(E_INVALID_PARAM, "end_date %s < start_date %s" % (end_s, start_s))
+    if (d1 - d0).days > 3660:
+        raise RpcError(E_INVALID_PARAM, "date range exceeds 3660 days")
+
+
+def _no_ctrl_str(min_len, max_len):
+    def _chk(v):
+        if len(v) < min_len or len(v) > max_len:
+            return False
+        for ch in v:
+            if ord(ch) < 32 or ord(ch) == 127:
+                return False
+        return True
+    return _chk
+
+
+@rpc_method(
+    name="get_full_tick",
+    prio=2,
+    params={
+        "symbols": ((list,), True, _valid_instrument_list(1, 500)),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_full_tick(rt, p):
+    aseq_at = rt.link.aseq_head()
+    symbols = p["symbols"]
+    raw_map = rt.backend.get_full_tick(symbols) or {}
+    rows = []
+    missing = []
+    for sym in symbols:
+        tick = raw_map.get(sym) if isinstance(raw_map, dict) else None
+        row = normalize_quote_row(sym, tick) if isinstance(tick, dict) else None
+        if row is None:
+            missing.append(sym)
+        else:
+            rows.append(row)
+    return {"f": QUOTE_ROW_FORMAT_V1, "rows": rows, "missing": missing, "aseq_at": aseq_at}
+
+
+@rpc_method(
+    name="get_etf_iopv",
+    prio=2,
+    params={
+        "symbols": ((list,), True, _valid_instrument_list(1, 200)),
+        "with_tick": ((bool,), False, None),
+        "with_nav": ((bool,), False, None),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_etf_iopv(rt, p):
+    aseq_at = rt.link.aseq_head()
+    symbols = p["symbols"]
+    with_tick = p.get("with_tick", True)
+    with_nav = p.get("with_nav", True)
+
+    # Order host calls as NAV -> IOPV -> tick so a cold NAV pass never skews IOPV vs tick (Opus N1)
+    nav_by_sym = {}
+    nav_errors = {}
+    if with_nav and symbols and rt.backend.has_api("get_etf_iopv"):
+        now_m = mono()
+        if len(rt.etf_nav_cache) > _NAV_CACHE_MAX:
+            rt.etf_nav_cache.clear()
+        for sym in symbols:
+            cached = rt.etf_nav_cache.get(sym)
+            if cached is not None and (now_m - cached[0]) < _NAV_CACHE_TTL_S:
+                nav_by_sym[sym] = (cached[1], cached[2])
+                continue
+            try:
+                info = rt.backend.get_etf_info(sym)
+                if isinstance(info, dict) and info:
+                    nav_v = _num(info.get("nav"))
+                    if nav_v is not None and nav_v <= 0:
+                        nav_v = None
+                    nav_day = _yyyymmdd(info.get("preTradingDay"))
+                else:
+                    nav_v = None
+                    nav_day = None
+                rt.etf_nav_cache[sym] = (now_m, nav_v, nav_day)
+                nav_by_sym[sym] = (nav_v, nav_day)
+            except RpcError as exc:
+                nav_by_sym[sym] = (None, None)
+                nav_errors[sym] = exc.code
+            except Exception as exc:
+                nav_by_sym[sym] = (None, None)
+                nav_errors[sym] = classify_host_exc(exc)
+
+    iopv_by_sym = {}
+    ok_syms = []
+    missing = []
+    errors = {}
+    for sym in symbols:
+        try:
+            raw_val = rt.backend.get_etf_iopv(sym)
+        except RpcError as exc:
+            errors[sym] = exc.code
+            continue
+        except Exception as exc:
+            errors[sym] = classify_host_exc(exc)
+            continue
+        val = _num(raw_val)
+        if val is None or val <= 0:
+            iopv_by_sym[sym] = None
+            missing.append(sym)
+        else:
+            iopv_by_sym[sym] = val
+        ok_syms.append(sym)
+
+    tick_by_sym = {}
+    if with_tick and ok_syms and rt.backend.has_api("get_full_tick"):
+        try:
+            raw_ticks = rt.backend.get_full_tick(ok_syms) or {}
+            if isinstance(raw_ticks, dict):
+                for sym in ok_syms:
+                    td = raw_ticks.get(sym)
+                    tick_by_sym[sym] = normalize_quote_row(sym, td) if isinstance(td, dict) else None
+        except Exception:
+            rt.log.debug("get_etf_iopv with_tick fetch failed", exc_info=True)
+
+    ok_set = set(ok_syms)
+    items = {}
+    for sym in ok_syms:
+        nav_v, nav_day = nav_by_sym.get(sym, (None, None)) if with_nav else (None, None)
+        items[sym] = {
+            "iopv": iopv_by_sym[sym],
+            "tick": tick_by_sym.get(sym) if with_tick else None,
+            "nav": nav_v,
+            "nav_trading_day": nav_day,
+        }
+
+    out = {"items": items, "missing": missing, "aseq_at": aseq_at}
+    if errors:
+        out["errors"] = errors
+    if nav_errors:
+        filtered_nav_errors = {s: c for s, c in nav_errors.items() if s in ok_set}
+        if filtered_nav_errors:
+            out["nav_errors"] = filtered_nav_errors
+    return out
+
+
+@rpc_method(
+    name="get_etf_info",
+    prio=3,
+    params={
+        "symbol": ((str,), True, lambda v: bool(_INSTRUMENT_RE.match(v))),
+        "include_stocks": ((bool,), False, None),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_etf_info(rt, p):
+    aseq_at = rt.link.aseq_head()
+    raw = rt.backend.get_etf_info(p["symbol"])
+    if not isinstance(raw, dict) or not raw:
+        raise RpcError(
+            E_QMT_DATA_NOT_READY,
+            "ETF info not ready for %s" % p["symbol"],
+            {"symbol": p["symbol"]},
+        )
+    return {
+        "info": normalize_etf_info(raw, include_stocks=p.get("include_stocks", False)),
+        "aseq_at": aseq_at,
+    }
+
+
+@rpc_method(
+    name="get_sector_list",
+    prio=3,
+    params={
+        "category": ((str,), False, lambda v: len(v) <= 64),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_sector_list(rt, p):
+    aseq_at = rt.link.aseq_head()
+    raw = rt.backend.get_sector_list(p.get("category", "")) or []
+    sectors = [str(s) for s in raw if s is not None]
+    return {"sectors": sectors, "aseq_at": aseq_at}
+
+
+@rpc_method(
+    name="get_sector_stocks",
+    prio=3,
+    params={
+        "sector": ((str,), True, _no_ctrl_str(1, 128)),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_sector_stocks(rt, p):
+    aseq_at = rt.link.aseq_head()
+    sector = p["sector"]
+    raw = rt.backend.get_sector_stocks(sector) or []
+    symbols = []
+    seen = set()
+    for item in raw:
+        s = str(item or "").strip().upper()
+        if s and s not in seen:
+            seen.add(s)
+            symbols.append(s)
+    return {"sector": sector, "symbols": symbols, "aseq_at": aseq_at}
+
+
+def _post_validate_divid_dates(p):
+    s = p.get("start_date")
+    e = p.get("end_date")
+    if s is not None and s != "":
+        _parse_date8(s)
+    if e is not None and e != "":
+        _parse_date8(e)
+    if s and e:
+        _validate_date_range(s, e)
+
+
+@rpc_method(
+    name="get_divid_factors",
+    prio=3,
+    params={
+        "symbol": ((str,), True, lambda v: bool(_INSTRUMENT_RE.match(v))),
+        "start_date": ((str, type(None)), False, None),
+        "end_date": ((str, type(None)), False, None),
+    },
+    post_validate=_post_validate_divid_dates,
+    needs_api=True,
+    affinity="any",
+)
+def m_get_divid_factors(rt, p):
+    aseq_at = rt.link.aseq_head()
+    sym = p["symbol"]
+    raw = rt.backend.get_divid_factors(sym)
+    start_d = p.get("start_date") or None
+    end_d = p.get("end_date") or None
+    cols, rows = normalize_divid_factors(raw, start_date=start_d, end_date=end_d)
+    return {"symbol": sym, "columns": cols, "rows": rows, "aseq_at": aseq_at}
+
+
+def _post_validate_trading_dates(p):
+    _validate_date_range(p["start_date"], p["end_date"], allow_empty_end=False)
+
+
+@rpc_method(
+    name="get_trading_dates",
+    prio=3,
+    params={
+        "market": ((str,), True, lambda v: v in ("SH", "SZ")),
+        "start_date": ((str,), True, lambda v: bool(_DATE8_RE.match(v))),
+        "end_date": ((str,), True, lambda v: bool(_DATE8_RE.match(v))),
+        "count": ((int,), False, lambda v: v >= -1),
+    },
+    post_validate=_post_validate_trading_dates,
+    needs_api=True,
+    affinity="any",
+)
+def m_get_trading_dates(rt, p):
+    aseq_at = rt.link.aseq_head()
+    mkt = p["market"]
+    start_d = p["start_date"]
+    end_d = p["end_date"]
+    count = p.get("count", -1)
+    raw = rt.backend.get_trading_dates(mkt, start_d, end_d, count)
+    dates = normalize_trading_dates(raw)
+    if not dates:
+        anchor = _MARKET_ANCHOR.get(mkt, "000001.SH")
+        raise RpcError(
+            E_QMT_DATA_NOT_READY,
+            "trading dates empty for %s [%s..%s]" % (mkt, start_d, end_d),
+            {"remediation": "download_history_data(['%s'],'1d','%s','%s')" % (anchor, start_d, end_d)},
+        )
+    return {"market": mkt, "dates": dates, "aseq_at": aseq_at}
+
+
+@rpc_method(
+    name="get_bond_info",
+    prio=3,
+    params={
+        "symbol": ((str,), True, lambda v: bool(_INSTRUMENT_RE.match(v))),
+        "include_cb": ((bool,), False, None),
+        "strict_cb": ((bool,), False, None),
+    },
+    needs_api=True,
+    affinity="any",
+)
+def m_get_bond_info(rt, p):
+    aseq_at = rt.link.aseq_head()
+    sym = p["symbol"]
+    include_cb = p.get("include_cb", True)
+    strict_cb = p.get("strict_cb", False)
+    bond_mkt = sym.split(".", 1)[1] if "." in sym else ""
+
+    bond = {}
+    errors = {}
+    unavail_cnt = 0
+    ok_cnt = 0
+    for out_key, canonical, kind in _BOND_FIELDS:
+        if not rt.backend.has_api(canonical):
+            errors[out_key] = E_QMT_API_UNAVAILABLE
+            unavail_cnt += 1
+            continue
+        try:
+            raw_v = rt.backend.get_bond_field(canonical, sym)
+        except RpcError as exc:
+            errors[out_key] = exc.code
+            if exc.code == E_QMT_API_UNAVAILABLE:
+                unavail_cnt += 1
+            continue
+        except Exception as exc:
+            errors[out_key] = classify_host_exc(exc)
+            continue
+        ok_cnt += 1
+        if kind == "num":
+            bond[out_key] = _num(raw_v)
+        elif kind == "date":
+            bond[out_key] = _yyyymmdd(raw_v)
+        elif kind == "int":
+            bond[out_key] = _clean_int(raw_v)
+        elif kind == "bool":
+            bond[out_key] = _clean_bool(raw_v)
+        else:
+            bond[out_key] = _clean_str(raw_v)
+
+    if unavail_cnt == len(_BOND_FIELDS):
+        raise RpcError(E_QMT_API_UNAVAILABLE, "no bond APIs available", {"api": "get_bond_*"})
+    if ok_cnt == 0:
+        raise RpcError(E_QMT_DATA_NOT_READY, "all bond field queries failed for %s" % sym, {"errors": errors})
+
+    cb = None
+    if not include_cb:
+        cb_state = "SKIPPED"
+    elif not rt.backend.has_api("get_cb_info"):
+        cb_state = "UNAVAILABLE"
+    else:
+        try:
+            cb_raw = rt.backend.get_cb_info(sym)
+        except RpcError as exc:
+            errors["cb"] = exc.code
+            if exc.code == E_QMT_PERMISSION:
+                if strict_cb:
+                    raise
+                cb_state = "LOCKED_OR_EMPTY"
+            else:
+                cb_state = "UNAVAILABLE"
+        except Exception as exc:
+            code = classify_host_exc(exc)
+            errors["cb"] = code
+            if code == E_QMT_PERMISSION:
+                if strict_cb:
+                    raise RpcError(E_QMT_PERMISSION, str(exc)[:300])
+                cb_state = "LOCKED_OR_EMPTY"
+            else:
+                cb_state = "UNAVAILABLE"
+        else:
+            conv_price = _num(cb_raw.get("bondConvPrice")) if isinstance(cb_raw, dict) else None
+            underlying = _cb_underlying(cb_raw.get("stockCode"), bond_mkt) if isinstance(cb_raw, dict) else None
+            if (
+                not isinstance(cb_raw, dict)
+                or not cb_raw
+                or conv_price is None
+                or conv_price <= 0
+                or underlying is None
+            ):
+                if strict_cb:
+                    raise RpcError(E_QMT_PERMISSION, "convertible bond info locked or empty for %s" % sym)
+                cb_state = "LOCKED_OR_EMPTY"
+                cb = None
+            else:
+                cb_state = "OK"
+                cb = {
+                    "conv_price": conv_price,
+                    "underlying_symbol": underlying,
+                    "raw": sanitize_tree(cb_raw),
+                }
+
+    return {"bond": bond, "errors": errors, "cb": cb, "cb_state": cb_state, "aseq_at": aseq_at}
+
+
+def _post_validate_download(p):
+    _validate_date_range(p["start_date"], p.get("end_date", ""), allow_empty_end=True)
+
+
+@rpc_method(
+    name="download_history_data",
+    prio=4,
+    params={
+        "symbols": ((list,), True, _valid_instrument_list(1, 500)),
+        "period": ((str,), True, lambda v: v in _VALID_DL_PERIODS),
+        "start_date": ((str,), True, lambda v: bool(_DATE8_RE.match(v))),
+        "end_date": ((str,), False, lambda v: v == "" or bool(_DATE8_RE.match(v))),
+        "client_job_id": ((str, type(None)), False, lambda v: v is None or (len(v.strip()) > 0 and len(v) <= 64)),
+    },
+    post_validate=_post_validate_download,
+    needs_api=False,
+    affinity="any",
+)
+def m_download_history_data(rt, p):
+    aseq_at = rt.link.aseq_head()
+    res = rt.downloader.submit(
+        p["symbols"],
+        p["period"],
+        p["start_date"],
+        p.get("end_date", ""),
+        client_job_id=p.get("client_job_id"),
+    )
+    res["aseq_at"] = aseq_at
+    return res
+
+
+@rpc_method(
+    name="download_status",
+    prio=4,
+    params={
+        "job_id": ((str,), True, lambda v: 0 < len(v.strip()) <= 64),
+    },
+    needs_api=False,
+    affinity="any",
+)
+def m_download_status(rt, p):
+    aseq_at = rt.link.aseq_head()
+    res = rt.downloader.status(p["job_id"])
+    res["aseq_at"] = aseq_at
+    return res

@@ -48,6 +48,16 @@ class AgentConfig(object):
         "log_dir",
         "log_level",
         "account_type_in_callbacks",
+        "log_ring_capacity",
+        "log_console_level",
+        "x_layer_enabled",
+        "credit_compact_kind",
+        "sync_strategy_remark",
+        "cancel_precheck",
+        "trade_callback_mode",
+        "download_thread",
+        "download_queue_max",
+        "quote_release_budget_ms",
     )
 
     def __init__(self, data):
@@ -166,6 +176,39 @@ class AgentConfig(object):
         self.log_dir = str(data.get("log_dir", ""))
         self.log_level = str(data.get("log_level", "INFO")).upper()
 
+        self.log_ring_capacity = _opt_int(data, "log_ring_capacity", 1000, 100, 10000)
+        lcl = data.get("log_console_level", "WARNING")
+        if not isinstance(lcl, str) or lcl.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "OFF"):
+            raise AgentConfigError("log_console_level must be DEBUG/INFO/WARNING/ERROR/OFF")
+        self.log_console_level = lcl.upper()
+
+        self.x_layer_enabled = _opt_bool(data, "x_layer_enabled", False)
+
+        cck = data.get("credit_compact_kind", "COMPACT")
+        if not isinstance(cck, str) or not cck.strip() or len(cck.strip()) > 32:
+            raise AgentConfigError("credit_compact_kind must be non-empty str <= 32 chars")
+        self.credit_compact_kind = cck.strip()
+
+        self.sync_strategy_remark = _opt_bool(data, "sync_strategy_remark", True)
+
+        cp = data.get("cancel_precheck", "on_fail")
+        if not isinstance(cp, str) or cp not in ("off", "on_fail"):
+            raise AgentConfigError("cancel_precheck must be 'off' or 'on_fail'")
+        self.cancel_precheck = cp
+
+        tcm = data.get("trade_callback_mode", "hooks")
+        if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid"):
+            raise AgentConfigError("trade_callback_mode must be 'hooks' or 'hybrid'")
+        self.trade_callback_mode = tcm
+
+        dt = data.get("download_thread", "worker")
+        if not isinstance(dt, str) or dt not in ("worker", "main"):
+            raise AgentConfigError("download_thread must be 'worker' or 'main'")
+        self.download_thread = dt
+
+        self.download_queue_max = _opt_int(data, "download_queue_max", 8, 1, 64)
+        self.quote_release_budget_ms = _opt_int(data, "quote_release_budget_ms", 20, 1, 200)
+
     def unique_account_type_for(self, broker_account_id):
         found = None
         for a in self.accounts:
@@ -183,7 +226,30 @@ def _req_str(data, key):
     return val.strip()
 
 
+def _opt_int(data, key, default, lo, hi):
+    if key not in data:
+        return default
+    val = data[key]
+    if type(val) is bool or not isinstance(val, int) or val < lo or val > hi:
+        raise AgentConfigError("%s must be int in [%d, %d]" % (key, lo, hi))
+    return val
+
+
+def _opt_bool(data, key, default):
+    if key not in data:
+        return default
+    val = data[key]
+    if type(val) is not bool:
+        raise AgentConfigError("%s must be bool" % key)
+    return val
+
+
 def load_config(path):
-    with open(path, "r", encoding="utf-8-sig") as fh:
-        raw = json.load(fh)
+    try:
+        with open(path, "r", encoding="utf-8-sig") as fh:
+            raw = json.load(fh)
+    except OSError as exc:
+        raise AgentConfigError(
+            "config file unreadable (file I/O blocked?); use INLINE_CONFIG dict: %s" % exc
+        )
     return AgentConfig(raw)

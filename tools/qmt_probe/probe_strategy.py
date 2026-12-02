@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Big-QMT Python 3.6 probe strategy for closing §18 VERIFY-1..24 items.
+"""Big-QMT Python 3.6 probe strategy for closing §18 VERIFY items (V-01..V-14).
 
 Paste into big-QMT Strategy Editor. Set ENABLE_ORDER_SMOKE=True only after manual confirmation
 on a test/simulation account with a far-away limit price.
@@ -11,17 +11,30 @@ import threading
 ENABLE_ORDER_SMOKE = False
 ACCOUNTS = []  # e.g. [("8880001", "STOCK"), ("8880002", "CREDIT")]
 SMOKE_SYMBOL = "600000.SH"
+ETF_SYMBOL = "510300.SH"
+BOND_SYMBOL = "113050.SH"
 SMOKE_PRICE = 1.00
 SMOKE_QTY = 100
 SMOKE_TAG = "Q000000001X"
 _SMOKE_CANCELLED = False
+_ACTIVE_SUBS = []  # [(label, seq, unsub_fn)]
+_QUOTE_CB_SEEN = 0
+_WHOLE_CB_SEEN = 0
 
 API_CANDIDATES = (
     "passorder",
     "cancel",
+    "can_cancel_order",
     "get_trade_detail_data",
-    "get_unclosed_compacts",
-    "get_debt_contract",
+    "get_etf_iopv",
+    "get_etf_info",
+    "get_sector_list",
+    "get_stock_list_in_sector",
+    "download_history_data",
+    "set_auto_trade_callback",
+    "get_order_callback_cache",
+    "get_deal_callback_cache",
+    "get_ordererror_callback_cache",
 )
 
 
@@ -33,20 +46,247 @@ def _dump_attrs(label, obj):
             v = getattr(obj, n)
             if not callable(v):
                 sample[n] = repr(v)[:80]
-        except Exception:
-            pass
+        except Exception as exc:
+            sample[n] = "<ERR:%s>" % type(exc).__name__
     print("[PROBE] %s type=%s attrs=%s" % (label, type(obj).__name__, sample))
 
 
 def _on_probe_quote(datas):
-    print("[PROBE] subscribe_quote_cb thread_id=%s keys=%s" % (threading.get_ident(), list(datas.keys())))
-    for k, v in list(datas.items())[:1]:
-        print("[PROBE] quote sample %s=%r" % (k, v))
+    global _QUOTE_CB_SEEN
+    _QUOTE_CB_SEEN += 1
+    if _QUOTE_CB_SEEN <= 5:
+        keys = list(datas.keys())[:5] if isinstance(datas, dict) else repr(datas)[:80]
+        print("[PROBE_P2B][V-01] subscribe_quote_cb #%d thread_id=%s keys=%r" % (
+            _QUOTE_CB_SEEN, threading.get_ident(), keys
+        ))
+        if isinstance(datas, dict):
+            for k, v in list(datas.items())[:1]:
+                print("[PROBE_P2B][V-01] quote sample %s=%r" % (k, v))
+
+
+def _on_probe_whole_quote(datas):
+    global _WHOLE_CB_SEEN
+    _WHOLE_CB_SEEN += 1
+    if _WHOLE_CB_SEEN <= 5:
+        keys = list(datas.keys())[:5] if isinstance(datas, dict) else repr(datas)[:80]
+        print("[PROBE_P2B][V-01] subscribe_whole_quote_cb #%d thread_id=%s count=%s keys=%r" % (
+            _WHOLE_CB_SEEN,
+            threading.get_ident(),
+            len(datas) if isinstance(datas, dict) else "?",
+            keys,
+        ))
+
+
+def _release_probe_subs(ContextInfo=None):
+    fallback_unsub = getattr(ContextInfo, "unsubscribe_quote", None) if ContextInfo is not None else None
+    while _ACTIVE_SUBS:
+        label, sid, unsub = _ACTIVE_SUBS.pop(0)
+        fn = unsub if callable(unsub) else fallback_unsub
+        if callable(fn):
+            try:
+                print("[PROBE_P2B][V-01] stop unsub %s(%d) -> %r" % (label, sid, fn(sid)))
+            except Exception as uexc:
+                print("[PROBE_P2B][V-01] stop unsub %s(%d) err=%r" % (label, sid, uexc))
+        else:
+            print("[PROBE_P2B][V-01] stop unsub %s(%d) skipped (no unsubscribe_quote)" % (label, sid))
+
+
+def _probe_p2b(ContextInfo, g):
+    """Read-only Phase 2B verification probe covering V-01..V-14 (no orders, no cancels, no downloads)."""
+    print("[PROBE_P2B] === BEGIN V-01..V-14 READ-ONLY PROBE ===")
+    inner = getattr(ContextInfo, "context", None)
+
+    # V-10: do_back_test type & value
+    try:
+        dbt = getattr(ContextInfo, "do_back_test", "<MISSING>")
+        print("[PROBE_P2B][V-10] do_back_test=%r type=%s" % (dbt, type(dbt).__name__))
+    except Exception as exc:
+        print("[PROBE_P2B][V-10] do_back_test err=%r" % (exc,))
+
+    # V-01: subscribe_quote & subscribe_whole_quote arity/keys/thread (kept alive until stop())
+    c_unsub = getattr(ContextInfo, "unsubscribe_quote", None)
+    for layer_name, target in (("C", ContextInfo), ("CTX", inner)):
+        if target is None:
+            print("[PROBE_P2B][V-01] %s is None" % layer_name)
+            continue
+        fn = getattr(target, "subscribe_quote", None)
+        unsub = getattr(target, "unsubscribe_quote", None)
+        if not callable(unsub) and callable(c_unsub):
+            unsub = c_unsub
+        print(
+            "[PROBE_P2B][V-01] %s subscribe_quote=%r unsubscribe_quote=%r"
+            % (layer_name, fn is not None, callable(unsub))
+        )
+        if callable(fn):
+            for arity, args in (
+                (5, (SMOKE_SYMBOL, "tick", "none", "dict", _on_probe_quote)),
+                (4, (SMOKE_SYMBOL, "tick", "none", _on_probe_quote)),
+            ):
+                try:
+                    sid = fn(*args)
+                    print("[PROBE_P2B][V-01] %s subscribe_quote arity=%d -> seq=%r" % (layer_name, arity, sid))
+                    if isinstance(sid, int) and sid >= 0:
+                        _ACTIVE_SUBS.append((layer_name + ":single", sid, unsub))
+                    break
+                except Exception as exc:
+                    print("[PROBE_P2B][V-01] %s subscribe_quote arity=%d err=%r" % (layer_name, arity, exc))
+
+        wfn = getattr(target, "subscribe_whole_quote", None)
+        if callable(wfn):
+            try:
+                wsid = wfn(["SH"], _on_probe_whole_quote)
+                print("[PROBE_P2B][V-01] %s subscribe_whole_quote(['SH']) -> seq=%r" % (layer_name, wsid))
+                if isinstance(wsid, int) and wsid >= 0:
+                    _ACTIVE_SUBS.append((layer_name + ":whole", wsid, unsub))
+            except Exception as wexc:
+                print("[PROBE_P2B][V-01] %s subscribe_whole_quote err=%r" % (layer_name, wexc))
+
+    # V-02: get_trade_detail_data 4-arg vs 3-arg and COMPACT rows / EXTCompactStatus
+    gtdd = g.get("get_trade_detail_data")
+    if callable(gtdd):
+        for acc_id, acc_type in ACCOUNTS:
+            if acc_type != "CREDIT":
+                continue
+            for arity, args in ((4, (acc_id, acc_type, "COMPACT", ContextInfo)), (3, (acc_id, acc_type, "COMPACT"))):
+                try:
+                    rows = gtdd(*args) or []
+                    print("[PROBE_P2B][V-02] COMPACT arity=%d count=%d" % (arity, len(rows)))
+                    if rows:
+                        _dump_attrs("V02_COMPACT_%d" % arity, rows[0])
+                except Exception as exc:
+                    print("[PROBE_P2B][V-02] COMPACT arity=%d err=%r" % (arity, exc))
+    ext_cs = g.get("EXTCompactStatus")
+    if ext_cs is not None:
+        print("[PROBE_P2B][V-02] EXTCompactStatus members=%s" % [n for n in dir(ext_cs) if not n.startswith("_")][:40])
+
+    # V-03: EBrokerPriceType members
+    ebpt = g.get("EBrokerPriceType")
+    if ebpt is not None:
+        members = {}
+        for n in dir(ebpt):
+            if not n.startswith("_"):
+                try:
+                    members[n] = repr(getattr(ebpt, n))[:40]
+                except Exception:
+                    pass
+        print("[PROBE_P2B][V-03] EBrokerPriceType=%s" % members)
+    else:
+        print("[PROBE_P2B][V-03] EBrokerPriceType not in globals")
+
+    # V-04: get_bond_* forms
+    inst, mkt = BOND_SYMBOL.split(".", 1)
+    fv_fn = g.get("get_bond_facevalue")
+    if callable(fv_fn):
+        for args in ((inst, mkt), (BOND_SYMBOL, mkt)):
+            try:
+                print("[PROBE_P2B][V-04] get_bond_facevalue%r -> %r" % (args, fv_fn(*args)))
+            except Exception as exc:
+                print("[PROBE_P2B][V-04] get_bond_facevalue%r err=%r" % (args, exc))
+    bm_fn = g.get("get_bond_market")
+    if callable(bm_fn):
+        for args in ((BOND_SYMBOL,), (inst,)):
+            try:
+                print("[PROBE_P2B][V-04] get_bond_market%r -> %r" % (args, bm_fn(*args)))
+            except Exception as exc:
+                print("[PROBE_P2B][V-04] get_bond_market%r err=%r" % (args, exc))
+
+    # V-05: trade callback cache presence (read-only check only; do not toggle auto callback)
+    cb_apis = (
+        "set_auto_trade_callback",
+        "get_order_callback_cache",
+        "get_deal_callback_cache",
+        "get_ordererror_callback_cache",
+    )
+    for cname in cb_apis:
+        print("[PROBE_P2B][V-05] %s present=%s" % (cname, callable(g.get(cname))))
+
+    # V-06: sandbox fileIO & exec/compile/importlib availability
+    try:
+        import importlib
+        import importlib.abc
+        import importlib.util
+
+        _has_loader = hasattr(importlib.util, "spec_from_loader") and hasattr(importlib.abc, "MetaPathFinder")
+        code = compile("x = 1 + 1", "<probe>", "exec")
+        ns_probe = {}
+        exec(code, ns_probe)
+        print("[PROBE_P2B][V-06] compile/exec/importlib OK x=%r loader=%s" % (ns_probe.get("x"), _has_loader))
+    except Exception as exc:
+        print("[PROBE_P2B][V-06] compile/exec/importlib err=%r" % (exc,))
+    open_bi = __builtins__.get("open") if isinstance(__builtins__, dict) else getattr(__builtins__, "open", None)
+    print("[PROBE_P2B][V-06] open_in_builtins=%r" % (open_bi,))
+
+    # V-07: download_history_data presence (read-only; do NOT execute download)
+    for dname in ("download_history_data", "down_history_data"):
+        print("[PROBE_P2B][V-07] G.%s present=%s" % (dname, callable(g.get(dname))))
+
+    # V-08: get_trading_dates on CTX / C
+    for layer_name, target in (("CTX", inner), ("C", ContextInfo)):
+        td_fn = getattr(target, "get_trading_dates", None) if target is not None else None
+        if callable(td_fn):
+            try:
+                res = td_fn("000001.SH", "20261101", "20261110", -1, "1d")
+                print("[PROBE_P2B][V-08] %s.get_trading_dates sample=%r" % (layer_name, (res or [])[:5]))
+            except Exception as exc:
+                print("[PROBE_P2B][V-08] %s.get_trading_dates err=%r" % (layer_name, exc))
+
+    # V-09: get_etf_iopv & get_etf_info (maxCashRatio / nav / latency)
+    iopv_fn = g.get("get_etf_iopv")
+    if callable(iopv_fn):
+        try:
+            print("[PROBE_P2B][V-09] get_etf_iopv(%s)=%r" % (ETF_SYMBOL, iopv_fn(ETF_SYMBOL)))
+        except Exception as exc:
+            print("[PROBE_P2B][V-09] get_etf_iopv err=%r" % (exc,))
+    etf_fn = g.get("get_etf_info")
+    if callable(etf_fn):
+        try:
+            info = etf_fn(ETF_SYMBOL)
+            if isinstance(info, dict):
+                print("[PROBE_P2B][V-09] get_etf_info keys=%s nav=%r maxCashRatio=%r preTradingDay=%r" % (
+                    sorted(info.keys())[:25], info.get("nav"), info.get("maxCashRatio"), info.get("preTradingDay")
+                ))
+            else:
+                print("[PROBE_P2B][V-09] get_etf_info=%r" % (info,))
+        except Exception as exc:
+            print("[PROBE_P2B][V-09] get_etf_info err=%r" % (exc,))
+
+    # V-11: get_full_tick full keyset
+    for layer_name, target in (("C", ContextInfo), ("CTX", inner)):
+        ft_fn = getattr(target, "get_full_tick", None) if target is not None else None
+        if callable(ft_fn):
+            try:
+                ticks = ft_fn([SMOKE_SYMBOL])
+                sample = ticks.get(SMOKE_SYMBOL) if isinstance(ticks, dict) else None
+                keys = sorted(sample.keys()) if isinstance(sample, dict) else repr(sample)[:80]
+                print("[PROBE_P2B][V-11] %s.get_full_tick keys=%r" % (layer_name, keys))
+            except Exception as exc:
+                print("[PROBE_P2B][V-11] %s.get_full_tick err=%r" % (layer_name, exc))
+
+    # V-12 / V-13: X layer & get_cb_info status (only if caller injected X_MODULE in globals)
+    x_mod = g.get("X_MODULE")
+    print("[PROBE_P2B][V-12] X_MODULE injected=%s" % (x_mod is not None))
+    if x_mod is not None:
+        cb_fn = getattr(x_mod, "get_cb_info", None)
+        if callable(cb_fn):
+            try:
+                print("[PROBE_P2B][V-13] get_cb_info(%s)=%r" % (BOND_SYMBOL, cb_fn(BOND_SYMBOL)))
+            except Exception as exc:
+                print("[PROBE_P2B][V-13] get_cb_info err=%r" % (exc,))
+
+    # V-14: can_cancel_order presence (read-only) & run_time presence
+    cco_fn = g.get("can_cancel_order")
+    print("[PROBE_P2B][V-14] can_cancel_order=%s run_time=%s" % (
+        callable(cco_fn), callable(getattr(ContextInfo, "run_time", None))
+    ))
+    print("[PROBE_P2B] === END V-01..V-14 READ-ONLY PROBE ===")
 
 
 def init(ContextInfo):
-    global _SMOKE_CANCELLED
+    global _SMOKE_CANCELLED, _QUOTE_CB_SEEN, _WHOLE_CB_SEEN
+    _release_probe_subs(ContextInfo)
     _SMOKE_CANCELLED = False
+    _QUOTE_CB_SEEN = 0
+    _WHOLE_CB_SEEN = 0
     print("[PROBE] init thread_id=%s py=%s" % (threading.get_ident(), sys.version))
     g = globals()
     found = [n for n in API_CANDIDATES if n in g]
@@ -61,29 +301,24 @@ def init(ContextInfo):
             print("[PROBE] set_account err %s: %s" % (acc_id, exc))
 
     for acc_id, acc_type in ACCOUNTS:
-        for dtype in ("ACCOUNT", "POSITION", "ORDER", "DEAL"):
+        dtypes = (
+            ("ACCOUNT", "POSITION", "ORDER", "DEAL", "COMPACT")
+            if acc_type == "CREDIT"
+            else ("ACCOUNT", "POSITION", "ORDER", "DEAL")
+        )
+        for dtype in dtypes:
             try:
                 fn = g.get("get_trade_detail_data")
                 if fn is not None:
-                    rows = fn(acc_id, acc_type, dtype) or []
+                    try:
+                        rows = fn(acc_id, acc_type, dtype, ContextInfo) or []
+                    except TypeError:
+                        rows = fn(acc_id, acc_type, dtype) or []
                     print("[PROBE] query %s/%s/%s count=%d" % (acc_id, acc_type, dtype, len(rows)))
                     if rows:
                         _dump_attrs("%s_%s" % (acc_type, dtype), rows[0])
             except Exception as exc:
                 print("[PROBE] query %s/%s/%s err: %s" % (acc_id, acc_type, dtype, exc))
-
-        # VERIFY-11: credit debt APIs
-        if acc_type == "CREDIT":
-            for debt_api in ("get_unclosed_compacts", "get_debt_contract"):
-                dfn = g.get(debt_api)
-                if dfn is not None:
-                    try:
-                        drows = dfn(acc_id, ContextInfo) or []
-                        print("[PROBE] %s(%s) count=%d" % (debt_api, acc_id, len(drows)))
-                        if drows:
-                            _dump_attrs(debt_api, drows[0])
-                    except Exception as exc:
-                        print("[PROBE] %s err: %s" % (debt_api, exc))
 
     try:
         detail = ContextInfo.get_instrumentdetail(SMOKE_SYMBOL)
@@ -91,14 +326,7 @@ def init(ContextInfo):
     except Exception as exc:
         print("[PROBE] instrumentdetail err: %s" % exc)
 
-    # VERIFY-13 / VERIFY-24: subscribe_quote callback thread and tick schema
-    try:
-        sub_fn = getattr(ContextInfo, "subscribe_quote", None)
-        if sub_fn is not None:
-            sub_id = sub_fn(SMOKE_SYMBOL, "tick", "", _on_probe_quote)
-            print("[PROBE] subscribe_quote(%s) sub_id=%r" % (SMOKE_SYMBOL, sub_id))
-    except Exception as exc:
-        print("[PROBE] subscribe_quote err: %s" % exc)
+    _probe_p2b(ContextInfo, g)
 
     try:
         ContextInfo.run_time("probe_timer_cb", "1nSecond", "2020-01-01 09:00:00")
@@ -139,7 +367,7 @@ def order_callback(ContextInfo, orderInfo):
                 acc_id, acc_type = ACCOUNTS[0]
                 _SMOKE_CANCELLED = True
                 try:
-                    ok = cancel_fn(sysid, acc_id, acc_type, ContextInfo)
+                    ok = cancel_fn(acc_id, acc_type, sysid, ContextInfo)
                     print("[PROBE] auto-cancel smoke order sysid=%s ok=%r" % (sysid, ok))
                 except Exception as exc:
                     print("[PROBE] auto-cancel smoke order err: %s" % exc)
@@ -158,3 +386,10 @@ def position_callback(ContextInfo, positionInfo):
 def orderError_callback(ContextInfo, orderArgs, errMsg):
     print("[PROBE] orderError_cb thread_id=%s errMsg=%r" % (threading.get_ident(), errMsg))
     _dump_attrs("orderError_args", orderArgs)
+
+
+def stop(ContextInfo):
+    print("[PROBE] stop thread_id=%s quote_cbs=%d whole_cbs=%d" % (
+        threading.get_ident(), _QUOTE_CB_SEEN, _WHOLE_CB_SEEN
+    ))
+    _release_probe_subs(ContextInfo)

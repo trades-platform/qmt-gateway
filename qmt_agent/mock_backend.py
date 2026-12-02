@@ -2,7 +2,7 @@
 """Full-featured MockQmtBackend with M-thread simulation, matching, CREDIT accounting, and fault injection (§5.11)."""
 
 from collections import deque
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import random
 import threading
 import time
@@ -10,6 +10,7 @@ import time
 from qmt_agent.backend import QmtBackend
 from qmt_agent.compat import mono
 from qmt_agent.constants import (
+    E_QMT_API_UNAVAILABLE,
     OP_BUY,
     OP_BUY_TO_RETURN,
     OP_COLLATERAL_BUY,
@@ -29,6 +30,61 @@ from qmt_agent.constants import (
     STATUS_SUCCEEDED,
     STATUS_UNREPORTED,
 )
+from qmt_agent.methods import RpcError
+from qmt_agent.mock_host import PoisonAttr, PybindEnum, make_pybind_class
+
+_ENUM_FIELDS = frozenset((
+    "m_nAccountType",
+    "m_nOrderStatus",
+    "m_eCompactType",
+    "m_eCompactStatus",
+    "m_nDirection",
+))
+
+MOCK_CAPS = (
+    "can_cancel_order",
+    "download_history_data",
+    "download_jobs",
+    "get_bond_cirulation",
+    "get_bond_duedate",
+    "get_bond_exchcity",
+    "get_bond_facevalue",
+    "get_bond_industry",
+    "get_bond_ipodate",
+    "get_bond_is_municipalbond",
+    "get_bond_issueprice",
+    "get_bond_level",
+    "get_bond_market",
+    "get_bond_payment_frequency",
+    "get_bond_type",
+    "get_cb_info",
+    "get_divid_factors",
+    "get_etf_info",
+    "get_etf_iopv",
+    "get_full_tick",
+    "get_instrument_detail",
+    "get_market_data_ex",
+    "get_sector_list",
+    "get_stock_list_in_sector",
+    "get_trading_dates",
+    "sys_logs",
+    "whole_quote_release",
+)
+
+_BOND_FIELD_KEY_MAP = {
+    "get_bond_facevalue": "face_value",
+    "get_bond_issueprice": "issue_price",
+    "get_bond_duedate": "due_date",
+    "get_bond_ipodate": "ipo_date",
+    "get_bond_level": "rating",
+    "get_bond_type": "bond_type",
+    "get_bond_industry": "industry",
+    "get_bond_payment_frequency": "payments_per_year",
+    "get_bond_cirulation": "circulation",
+    "get_bond_exchcity": "exch_city",
+    "get_bond_is_municipalbond": "is_municipal",
+    "get_bond_market": "market",
+}
 
 
 class _Obj(object):
@@ -40,13 +96,18 @@ class _Obj(object):
 
 
 class _FakeDataFrame(object):
-    """Duck-typed DataFrame for testing dataframe_to_table without pandas."""
+    """Duck-typed DataFrame for testing dataframe_to_table without pandas (raises on bool() like real DataFrame)."""
 
     def __init__(self, columns, index, rows):
         self.columns = _FakeList(columns)
         self.index = _FakeList(index)
         self.rows = rows
         self.values = _FakeList(rows)
+
+    def __bool__(self):
+        raise ValueError("The truth value of a DataFrame is ambiguous. Use a.empty, a.bool(), a.item(), a.any() or a.all().")
+
+    __nonzero__ = __bool__
 
 
 class _FakeList(object):
@@ -66,14 +127,17 @@ class MockQmtBackend(QmtBackend):
         bridge_tick_interval_s=0.02,
         direct_repay_encoding="amount_float_1102",
         alt_attr_names=False,
+        pybind_objects=False,
     ):
         self._lock = threading.RLock()
         self._accounts_cfg = list(accounts or [])
         self._bridge_tick_interval_s = float(bridge_tick_interval_s)
         self._direct_repay_encoding = direct_repay_encoding
         self._alt_attr_names = bool(alt_attr_names)
+        self._pybind_objects = bool(pybind_objects)
 
         self._runtime = None
+        self._host_cb_sink = None
         self._set_accounts = []
         self.registered_timers = []
 
@@ -92,6 +156,21 @@ class MockQmtBackend(QmtBackend):
         self._whole_subs = {}  # sub_id -> (codes, callback)
         self.passorder_calls = []
         self.cancel_calls = []
+
+        # Reference data & hybrid callback cache state (§6.3)
+        self._etfs = {}  # symbol -> dict
+        self._sectors = {}  # sector_name -> list[str]
+        self._divids = {}  # symbol -> list[dict]
+        self._holidays = set()  # set[YYYYMMDD]
+        self._bonds = {}  # symbol -> {"fields": dict, "cb": dict | None}
+        self._download_latency_s = 0.0
+        self._download_fail_symbols = set()
+        self.download_calls = []
+        self._poison_attrs = set()  # set[(kind, field)]
+        self._cancellable_override = None
+        self._auto_trade_callback = False
+        self._cb_caches = {"order": [], "deal": [], "ordererror": []}
+        self._disabled_apis = set()
 
         # Default initial assets & instruments
         for a in self._accounts_cfg:
@@ -165,6 +244,7 @@ class MockQmtBackend(QmtBackend):
                 {
                     "m_strCompactId": "FIN-001",
                     "m_eCompactType": 0,
+                    "m_eCompactStatus": 48,
                     "m_strExchangeID": "SH",
                     "m_strInstrumentID": "600000",
                     "m_nOpenDate": 20261201,
@@ -178,6 +258,7 @@ class MockQmtBackend(QmtBackend):
                 {
                     "m_strCompactId": "SLO-001",
                     "m_eCompactType": 1,
+                    "m_eCompactStatus": 48,
                     "m_strExchangeID": "SH",
                     "m_strInstrumentID": "600000",
                     "m_nOpenDate": 20261201,
@@ -200,6 +281,27 @@ class MockQmtBackend(QmtBackend):
                 "m_dFetchBalance": 1000000.0,
                 "m_dPositionProfit": 0.0,
             }
+
+    def set_host_cb_sink(self, sink):
+        """Bind a host callback sink(kind, args_tuple) invoked on mock-main thread (D-29)."""
+        self._host_cb_sink = sink
+
+    def _deliver(self, kind, *args):
+        sink = self._host_cb_sink
+        if sink is not None:
+            sink(kind, args)
+            return
+        rt = self._runtime
+        if rt is None:
+            return
+        if kind == "order":
+            rt.on_order(None, *args)
+        elif kind == "deal":
+            rt.on_deal(None, *args)
+        elif kind == "order_error":
+            rt.on_order_error(None, *args)
+        elif kind == "timer":
+            rt.on_tick_main(None)
 
     def attach_runtime(self, runtime):
         self._runtime = runtime
@@ -260,7 +362,15 @@ class MockQmtBackend(QmtBackend):
                 now_m = mono()
                 if now_m >= next_tick:
                     next_tick = now_m + self._bridge_tick_interval_s
-                    if self._runtime is not None:
+                    if self._host_cb_sink is not None:
+                        with self._lock:
+                            timers = list(self.registered_timers)
+                        for func_name, _period in timers:
+                            try:
+                                self._deliver("timer", func_name)
+                            except Exception:
+                                pass
+                    elif self._runtime is not None:
                         try:
                             self._runtime.on_tick_main(None)
                         except Exception:
@@ -308,6 +418,89 @@ class MockQmtBackend(QmtBackend):
     def set_fill_slices(self, n):
         with self._lock:
             self._fill_slices = max(1, int(n))
+
+    def set_etf(self, sym, iopv, nav, pre_trading_day, stocks=None):
+        with self._lock:
+            exch = sym.split(".")[1] if "." in sym else "SH"
+            code = sym.split(".")[0] if "." in sym else sym
+            if isinstance(stocks, dict):
+                stocks_map = dict(stocks)
+            else:
+                stocks_map = {str(s): {"volume": 1000, "cashReplaceFlag": 1} for s in (stocks or [])}
+            self._etfs[sym] = {
+                "iopv": float(iopv) if iopv is not None else None,
+                "info": {
+                    "etfCode": code,
+                    "etfExchID": exch,
+                    "prCode": code,
+                    "nav": float(nav) if nav is not None else None,
+                    "navPerCU": float(nav) * 900000.0 if nav is not None else None,
+                    "reportUnit": 900000,
+                    "cashBalance": 12345.67,
+                    "ecc": 2345.67,
+                    "maxCashRatio": 0.5,
+                    "creationLimit": 100000000,
+                    "redemptionLimit": 100000000,
+                    "enableCreation": True,
+                    "enableRedemption": True,
+                    "needPublish": True,
+                    "preTradingDay": str(pre_trading_day),
+                    "stocks": stocks_map,
+                },
+            }
+
+    def set_sector(self, name, syms):
+        with self._lock:
+            self._sectors[str(name)] = list(syms)
+
+    def set_divid(self, sym, rows):
+        with self._lock:
+            self._divids[sym] = list(rows)
+
+    def set_holidays(self, days):
+        with self._lock:
+            self._holidays = set(str(d) for d in days)
+
+    def set_bond(self, sym, fields, cb=None):
+        with self._lock:
+            self._bonds[sym] = {"fields": dict(fields or {}), "cb": dict(cb) if cb is not None else None}
+
+    def set_download_latency(self, s, fail_symbols=()):
+        with self._lock:
+            self._download_latency_s = max(0.0, float(s))
+            self._download_fail_symbols = set(fail_symbols)
+
+    def poison_attr(self, kind, field):
+        with self._lock:
+            self._poison_attrs.add((str(kind), str(field)))
+
+    def cancellable_returns(self, val):
+        with self._lock:
+            self._cancellable_override = None if val is None else bool(val)
+
+    def disable_api(self, canonical):
+        with self._lock:
+            self._disabled_apis.add(canonical)
+
+    def force_fill(self, broker_account_id, account_type, order_sys_id, fill_px=None):
+        """Force an existing broker order to full fill; emits deal & order callbacks via _emit_* (§6.3)."""
+        key = (broker_account_id, account_type)
+        with self._lock:
+            target = None
+            for rec in self._orders.get(key, []):
+                if rec["m_strOrderSysID"] == order_sys_id or rec.get("_real_sysid") == order_sys_id:
+                    target = rec
+                    break
+            if target is None:
+                return False
+            if target["m_strOrderSysID"] == "0":
+                target["m_strOrderSysID"] = target.get("_real_sysid", order_sys_id)
+            rem = max(0, target["m_nVolumeTotalOriginal"] - target["m_nVolumeTraded"])
+            if rem <= 0:
+                return False
+            px = float(fill_px) if fill_px is not None else float(target["m_dLimitPrice"] or 10.0)
+        self._record_fill(key, target, rem, px, emit_order=True)
+        return True
 
     def push_tick(self, symbol, tick_dict):
         with self._lock:
@@ -748,6 +941,7 @@ class MockQmtBackend(QmtBackend):
         debts.append({
             "m_strCompactId": cid,
             "m_eCompactType": compact_type,
+            "m_eCompactStatus": 48,
             "m_strExchangeID": exch,
             "m_strInstrumentID": inst,
             "m_nOpenDate": 20261202,
@@ -767,6 +961,8 @@ class MockQmtBackend(QmtBackend):
                 pay = min(d["m_dRealCompactBalance"], rem)
                 d["m_dRealCompactBalance"] = round(d["m_dRealCompactBalance"] - pay, 4)
                 rem = round(rem - pay, 4)
+                if d["m_dRealCompactBalance"] <= 0:
+                    d["m_eCompactStatus"] = 50
         self._recompute_credit_asset(baid)
 
     def _apply_return_stock(self, baid, inst, qty):
@@ -778,6 +974,8 @@ class MockQmtBackend(QmtBackend):
                 d["m_dRealCompactBalance"] = round(d["m_dRealCompactBalance"] * (orig - ret) / float(orig), 4)
                 d["m_nRealCompactVol"] -= ret
                 rem -= ret
+                if d["m_nRealCompactVol"] <= 0:
+                    d["m_eCompactStatus"] = 50
         self._recompute_credit_asset(baid)
 
     def _recompute_credit_asset(self, baid):
@@ -791,7 +989,7 @@ class MockQmtBackend(QmtBackend):
         asset["m_dSloMarketValue"] = round(slo, 4)
         asset["m_dTotalDebt"] = round(fin + slo, 4)
 
-    def cancel(self, order_sys_id, broker_account_id, account_type):
+    def cancel(self, broker_account_id, account_type, order_sys_id):
         with self._lock:
             self.cancel_calls.append({
                 "order_sys_id": order_sys_id,
@@ -829,6 +1027,17 @@ class MockQmtBackend(QmtBackend):
         self._enqueue_m(_do_cancel, delay_s=0.005)
         return True
 
+    def can_cancel_order(self, broker_account_id, account_type, order_sys_id):
+        with self._lock:
+            if self._cancellable_override is not None:
+                return self._cancellable_override
+            key = (broker_account_id, account_type)
+            for rec in self._orders.get(key, []):
+                if rec["m_strOrderSysID"] == order_sys_id:
+                    st = rec["m_nOrderStatus"]
+                    return st not in (STATUS_SUCCEEDED, STATUS_CANCELED, STATUS_PART_CANCEL, STATUS_JUNK)
+            return False
+
     def get_trade_detail_data(self, broker_account_id, account_type, data_type):
         key = (broker_account_id, account_type)
         now_m = mono()
@@ -840,20 +1049,21 @@ class MockQmtBackend(QmtBackend):
                     hide_until = self._hidden_until.get(rem)
                     if hide_until is not None and now_m < hide_until:
                         continue
-                    out.append(self._to_obj(rec))
+                    out.append(self._to_obj(rec, kind="order"))
                 return out
             if data_type == "DEAL":
-                return [self._to_obj(t) for t in self._trades.get(key, [])]
+                return [self._to_obj(t, kind="deal") for t in self._trades.get(key, [])]
             if data_type == "POSITION":
-                return [self._to_obj(p) for p in self._positions.get(key, {}).values()]
+                return [self._to_obj(p, kind="position") for p in self._positions.get(key, {}).values()]
             if data_type == "ACCOUNT":
                 a = self._assets.get(key)
-                return [self._to_obj(a)] if a is not None else []
+                return [self._to_obj(a, kind="account")] if a is not None else []
+            if data_type == "COMPACT":
+                return [self._to_obj(d, kind="debt") for d in self._debts.get(broker_account_id, [])]
         return []
 
-    def get_credit_debts(self, broker_account_id):
-        with self._lock:
-            return [self._to_obj(d) for d in self._debts.get(broker_account_id, [])]
+    def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
+        return self.get_trade_detail_data(broker_account_id, account_type, "COMPACT")
 
     def subscribe_quote(self, symbol, period, callback):
         with self._lock:
@@ -864,7 +1074,18 @@ class MockQmtBackend(QmtBackend):
 
     def unsubscribe_quote(self, sub_id):
         with self._lock:
-            self._quote_subs.pop(sub_id, None)
+            existed = self._quote_subs.pop(sub_id, None) is not None
+            existed2 = self._whole_subs.pop(sub_id, None) is not None
+            return existed or existed2
+
+    def unsubscribe_seq(self, seq, layer):
+        return self.unsubscribe_quote(seq)
+
+    def seq_layer(self, seq):
+        return None
+
+    def context_ref(self):
+        return self
 
     def subscribe_whole_quote(self, codes, callback):
         with self._lock:
@@ -872,6 +1093,34 @@ class MockQmtBackend(QmtBackend):
             self._sub_seq += 1
             self._whole_subs[sid] = (list(codes), callback)
             return sid
+
+    def get_full_tick(self, symbols):
+        out = {}
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            for sym in symbols:
+                px_info = self._mock_px.get(sym)
+                if px_info is None:
+                    continue
+                last = float(px_info["last"])
+                bid = float(px_info["bid"])
+                ask = float(px_info["ask"])
+                out[sym] = {
+                    "time": now_ms,
+                    "lastPrice": last,
+                    "open": last,
+                    "high": round(last * 1.01, 4),
+                    "low": round(last * 0.99, 4),
+                    "lastClose": last,
+                    "volume": 12000,
+                    "amount": round(last * 1200000.0, 2),
+                    "bidPrice": [round(bid - i * 0.01, 4) for i in range(5)],
+                    "bidVol": [100 * (i + 1) for i in range(5)],
+                    "askPrice": [round(ask + i * 0.01, 4) for i in range(5)],
+                    "askVol": [100 * (i + 1) for i in range(5)],
+                    "stockStatus": 0,
+                }
+        return out
 
     def get_instrument_detail(self, symbol):
         with self._lock:
@@ -935,12 +1184,142 @@ class MockQmtBackend(QmtBackend):
         with self._m_cv:
             self._m_cv.notify()
 
+    # ---- Reference data & hybrid callback cache methods (§6.3) ----
+
+    def has_api(self, canonical):
+        with self._lock:
+            if canonical in self._disabled_apis:
+                return False
+        return canonical in MOCK_CAPS or canonical in (
+            "passorder",
+            "cancel",
+            "get_trade_detail_data",
+            "set_account",
+            "run_time",
+            "subscribe_quote",
+            "subscribe_whole_quote",
+            "unsubscribe_quote",
+            "set_auto_trade_callback",
+            "get_order_callback_cache",
+            "get_deal_callback_cache",
+            "get_ordererror_callback_cache",
+        )
+
+    def get_etf_iopv(self, symbol):
+        with self._lock:
+            entry = self._etfs.get(symbol)
+            return entry["iopv"] if entry is not None else None
+
+    def get_etf_info(self, symbol):
+        with self._lock:
+            entry = self._etfs.get(symbol)
+            return dict(entry["info"]) if entry is not None else {}
+
+    def get_sector_list(self, category):
+        with self._lock:
+            return sorted(self._sectors.keys())
+
+    def get_sector_stocks(self, sector):
+        with self._lock:
+            return list(self._sectors.get(sector, []))
+
+    def get_divid_factors(self, symbol):
+        with self._lock:
+            rows = self._divids.get(symbol, [])
+            out = {}
+            for row in rows:
+                if isinstance(row, dict):
+                    key = row.get("ex_date") or row.get("ex_ts_ms") or row.get("date")
+                    out[key] = {
+                        "interest": row.get("interest"),
+                        "stockBonus": row.get("stockBonus", row.get("stock_bonus")),
+                        "stockGift": row.get("stockGift", row.get("stock_gift")),
+                        "allotNum": row.get("allotNum", row.get("allot_num")),
+                        "allotPrice": row.get("allotPrice", row.get("allot_price")),
+                        "gugai": row.get("gugai"),
+                        "dr": row.get("dr"),
+                    }
+            return out
+
+    def get_trading_dates(self, market, start, end, count):
+        with self._lock:
+            holidays = set(self._holidays)
+        try:
+            d0 = date(int(start[0:4]), int(start[4:6]), int(start[6:8]))
+            d1 = date(int(end[0:4]), int(end[4:6]), int(end[6:8]))
+        except Exception:
+            return []
+        dates = []
+        cur = d0
+        while cur <= d1:
+            if cur.weekday() < 5:
+                ds = cur.strftime("%Y%m%d")
+                if ds not in holidays:
+                    dates.append(ds)
+            cur += timedelta(days=1)
+        if count is not None and count > 0 and len(dates) > count:
+            dates = dates[-count:]
+        return dates
+
+    def get_bond_field(self, canonical, symbol):
+        with self._lock:
+            if canonical in self._disabled_apis:
+                raise RpcError(E_QMT_API_UNAVAILABLE, "QMT API unavailable: %s" % canonical, {"api": canonical})
+            entry = self._bonds.get(symbol)
+            if entry is None:
+                return None
+            key = _BOND_FIELD_KEY_MAP.get(canonical, canonical)
+            return entry["fields"].get(key)
+
+    def get_cb_info(self, symbol):
+        with self._lock:
+            if "get_cb_info" in self._disabled_apis:
+                raise RpcError(E_QMT_API_UNAVAILABLE, "QMT API unavailable: get_cb_info", {"api": "get_cb_info"})
+            entry = self._bonds.get(symbol)
+            if entry is None or entry["cb"] is None:
+                return None
+            return dict(entry["cb"])
+
+    def download_history_data(self, symbol, period, start, end):
+        with self._lock:
+            lat = self._download_latency_s
+            fail_syms = set(self._download_fail_symbols)
+            self.download_calls.append({
+                "symbol": symbol,
+                "period": period,
+                "start": start,
+                "end": end,
+                "thread_id": threading.get_ident(),
+            })
+        if lat > 0:
+            time.sleep(lat)
+        if symbol in fail_syms:
+            return False
+        return True
+
+    def set_auto_trade_callback(self, enabled):
+        with self._lock:
+            self._auto_trade_callback = bool(enabled)
+        return True
+
+    def drain_callback_cache(self, kind):
+        with self._lock:
+            items = list(self._cb_caches.get(kind, []))
+            if kind in self._cb_caches:
+                self._cb_caches[kind] = []
+            return items
+
     def capabilities(self):
-        return ["get_market_data_ex", "get_unclosed_compacts"]
+        with self._lock:
+            caps = [c for c in MOCK_CAPS if c not in self._disabled_apis]
+        rt = self._runtime
+        if rt is not None and getattr(getattr(rt, "config", None), "trade_callback_mode", "hooks") == "hybrid":
+            caps.append("trade_callback_cache")
+        return sorted(set(caps))
 
     # ---- Callback emitters (with drop / delay / duplicate fault injection) ----
 
-    def _to_obj(self, rec):
+    def _to_obj(self, rec, kind="order"):
         clean = {k: v for k, v in rec.items() if not k.startswith("_")}
         if self._alt_attr_names:
             # Map selected fields to secondary candidate names to test fallback normalization
@@ -948,6 +1327,20 @@ class MockQmtBackend(QmtBackend):
                 clean["m_dCommission"] = clean.pop("m_dComssion")
             if "m_dInstrumentValue" in clean:
                 clean["m_dMarketValue"] = clean.pop("m_dInstrumentValue")
+
+        has_poison = False
+        for pkind, pfield in self._poison_attrs:
+            if pkind == kind:
+                clean[pfield] = PoisonAttr()
+                has_poison = True
+
+        if self._pybind_objects or has_poison:
+            if self._pybind_objects:
+                for ek in _ENUM_FIELDS:
+                    if ek in clean and type(clean[ek]) is int:
+                        clean[ek] = PybindEnum(clean[ek], ek)
+            cls = make_pybind_class("MockPybind_%s" % kind, clean)
+            return cls()
         return _Obj(**clean)
 
     def _should_drop(self, kind):
@@ -959,29 +1352,57 @@ class MockQmtBackend(QmtBackend):
             return False
 
     def _emit_order_cb(self, rec):
-        if self._runtime is None or self._should_drop("order"):
+        if self._runtime is None and self._host_cb_sink is None:
             return
-        snap = self._to_obj(rec)
+        if self._should_drop("order"):
+            return
+        snap = self._to_obj(rec, kind="order")
+        with self._lock:
+            if self._auto_trade_callback:
+                self._cb_caches["order"].append(snap)
         delay_s = self._delay_ms.get("order", 0) / 1000.0
         dup_p = self._duplicate_prob.get("order", 0.0)
-        self._enqueue_m(lambda: self._runtime.on_order(None, snap), delay_s=delay_s)
+        self._enqueue_m(lambda: self._deliver("order", snap), delay_s=delay_s)
         if dup_p > 0 and random.random() < dup_p:
-            self._enqueue_m(lambda: self._runtime.on_order(None, snap), delay_s=delay_s + 0.002)
+            self._enqueue_m(lambda: self._deliver("order", snap), delay_s=delay_s + 0.002)
 
     def _emit_trade_cb(self, trec):
-        if self._runtime is None or self._should_drop("deal"):
+        if self._runtime is None and self._host_cb_sink is None:
             return
-        snap = self._to_obj(trec)
+        if self._should_drop("deal"):
+            return
+        snap = self._to_obj(trec, kind="deal")
+        with self._lock:
+            if self._auto_trade_callback:
+                self._cb_caches["deal"].append(snap)
         delay_s = self._delay_ms.get("deal", 0) / 1000.0
         dup_p = self._duplicate_prob.get("deal", 0.0)
-        self._enqueue_m(lambda: self._runtime.on_deal(None, snap), delay_s=delay_s)
+        self._enqueue_m(lambda: self._deliver("deal", snap), delay_s=delay_s)
         if dup_p > 0 and random.random() < dup_p:
-            self._enqueue_m(lambda: self._runtime.on_deal(None, snap), delay_s=delay_s + 0.002)
+            self._enqueue_m(lambda: self._deliver("deal", snap), delay_s=delay_s + 0.002)
 
     def _emit_order_error_cb(self, order_args, err_msg):
-        if self._runtime is None or self._should_drop("order_error"):
+        if self._runtime is None and self._host_cb_sink is None:
             return
-        self._runtime.on_order_error(None, order_args, err_msg)
+        if self._should_drop("order_error"):
+            return
+        with self._lock:
+            if self._auto_trade_callback:
+                err_obj = _Obj(
+                    remark=getattr(order_args, "userOrderId", getattr(order_args, "remark", "")),
+                    accountID=getattr(order_args, "accountID", ""),
+                    accountType=getattr(order_args, "accountType", None),
+                    orderCode=getattr(order_args, "orderCode", ""),
+                    opType=getattr(order_args, "opType", None),
+                    volume=getattr(order_args, "volume", None),
+                    price=getattr(order_args, "price", None),
+                    errMsg=err_msg,
+                )
+                self._cb_caches["ordererror"].append(err_obj)
+        if self._host_cb_sink is not None:
+            self._enqueue_m(lambda: self._deliver("order_error", order_args, err_msg))
+        elif self._runtime is not None:
+            self._runtime.on_order_error(None, order_args, err_msg)
 
 
 def _op_name(op_type):
