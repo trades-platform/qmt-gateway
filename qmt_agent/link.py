@@ -1,0 +1,695 @@
+# -*- coding: utf-8 -*-
+"""Agent link: connection generations, RetxBuffer(4096), emit_lock ordering, writer & hb (Py3.6, §4.8, §5.2, §5.9)."""
+
+from collections import deque
+import logging
+import random
+import threading
+
+from qmt_agent.codec import CODEC_JSON, CodecError, decode_envelope, encode_envelope, msgpack_available
+from qmt_agent.compat import hostname, mono, now_us, py_version_str
+from qmt_agent.constants import (
+    AGENT_VERSION,
+    E_AGENT_QUARANTINED,
+    E_AUTH_FAILED,
+    E_DUPLICATE_AGENT_INSTANCE,
+    MSG_ALERT,
+    MSG_AUTH_FAIL,
+    MSG_BYE,
+    MSG_EV_ACK,
+    MSG_HB,
+    MSG_QUOTE,
+    MSG_REGISTER,
+    MSG_REGISTER_ACK,
+    MSG_RPC_REQ,
+    PREAUTH_MAX_FRAME_BYTES,
+    PROTOCOL_VERSION,
+    QUOTE_BATCH_MAX_ROWS,
+    QUOTE_ROW_FORMAT_V1,
+    RETX_BUFFER_CAPACITY,
+)
+from qmt_agent.framing import ConnectError, TransportClosed
+from qmt_agent.normalize import normalize_quote_row
+from qmt_agent.sched import ThreadedDualPriorityScheduler
+from qmt_agent.transport_tcp import SyncTcpTransport
+from qmt_agent.transport_zmq import SyncZmqDealerTransport
+
+log = logging.getLogger("qmt_agent.link")
+
+
+class AgentBackoff(object):
+    __slots__ = ("base", "cap", "floor", "stable_reset_s", "attempt", "_ok_at")
+
+    def __init__(self, base=0.2, cap=5.0, floor=0.05, stable_reset_s=10.0):
+        self.base = float(base)
+        self.cap = float(cap)
+        self.floor = float(floor)
+        self.stable_reset_s = float(stable_reset_s)
+        self.attempt = 0
+        self._ok_at = None
+
+    def next_delay(self):
+        d = min(self.cap, self.base * (2 ** self.attempt))
+        self.attempt += 1
+        return max(self.floor, random.random() * d)
+
+    def delay_for_auth_error(self, code, data=None):
+        if code == E_DUPLICATE_AGENT_INSTANCE:
+            return 30.0
+        if code == E_AGENT_QUARANTINED and isinstance(data, dict):
+            ms = data.get("retry_after_ms")
+            if isinstance(ms, (int, float)) and ms > 0:
+                return float(ms) / 1000.0
+        if code == E_AUTH_FAILED:
+            while self.base * (2 ** self.attempt) < self.cap:
+                self.attempt += 1
+            return self.cap
+        return self.next_delay()
+
+    def on_handshake_ok(self, now_mono):
+        self._ok_at = now_mono
+
+    def on_disconnect(self):
+        self._ok_at = None
+
+    def maybe_reset(self, now_mono):
+        if self._ok_at is not None and (now_mono - self._ok_at) >= self.stable_reset_s:
+            self.attempt = 0
+
+
+class Conn(object):
+    """Generational connection container: every connection owns its transport, scheduler, and writer (§5.2)."""
+
+    __slots__ = (
+        "gen",
+        "transport",
+        "sched",
+        "sid",
+        "live",
+        "closed",
+        "writer",
+        "codec",
+        "max_frame_bytes",
+        "last_rx_mono",
+        "session_id",
+        "instance_gen",
+    )
+
+    def __init__(self, gen, transport, sched, max_frame_bytes):
+        self.gen = gen
+        self.transport = transport
+        self.sched = sched
+        self.sid = 0
+        self.live = False
+        self.closed = False
+        self.writer = None
+        self.codec = CODEC_JSON
+        self.max_frame_bytes = int(max_frame_bytes)
+        self.last_rx_mono = mono()
+        self.session_id = ""
+        self.instance_gen = 0
+
+
+class AgentLink(object):
+    """Manages Gateway connection lifecycle, reliable aseq RetxBuffer, LO quotes/state, and heartbeat."""
+
+    def __init__(self, runtime):
+        self.rt = runtime
+        self.config = runtime.config
+        self.emit_lock = threading.Lock()
+        self.retx = deque(maxlen=RETX_BUFFER_CAPACITY)
+        self.aseq = 0
+        self.acked_aseq = 0
+        self.retx_overflow = False
+        self.current = None
+
+        self._gen_seq = 0
+        self._stop_ev = threading.Event()
+        self._hb_wake = threading.Event()
+        self._backoff = AgentBackoff(
+            base=self.config.reconnect_base_s,
+            cap=self.config.reconnect_cap_s,
+            stable_reset_s=self.config.reconnect_stable_reset_s,
+        )
+        self._hb_interval_s = 1.0
+        self._hb_timeout_s = 5.0
+        self._last_cb_us = 0
+        self._gil_lags = deque(maxlen=60)
+        self._gil_alert_at = 0.0
+        self._whole_filter_lock = threading.Lock()
+        self._whole_filter = None
+        self._auth_fail_code = None
+        self._auth_fail_data = None
+        self._on_connect_hook = None  # optional test hook
+
+        self.link_thread = None
+        self.hb_thread = None
+        self.all_writers = []
+
+    def start(self):
+        self.link_thread = threading.Thread(
+            target=self._link_loop,
+            name="qgw-link-%s" % self.config.agent_id,
+            daemon=True,
+        )
+        self.hb_thread = threading.Thread(
+            target=self._hb_loop,
+            name="qgw-hb-%s" % self.config.agent_id,
+            daemon=True,
+        )
+        self.link_thread.start()
+        self.hb_thread.start()
+
+    def begin_shutdown(self, reason="shutdown"):
+        self._stop_ev.set()
+        self._hb_wake.set()
+        with self.emit_lock:
+            conn = self.current
+            self.current = None
+            if conn is not None:
+                conn.live = False
+                conn.sid = 0
+        if conn is not None:
+            conn.closed = True
+            conn.transport.close(reason)
+            conn.sched.close()
+
+    def ensure_link_thread_alive(self):
+        """Called by qgw-hb to respawn qgw-link if it ever exited unexpectedly (Carbon P1-5)."""
+        if self._stop_ev.is_set():
+            return
+        t = self.link_thread
+        if t is not None and not t.is_alive():
+            log.error("qgw-link thread died unexpectedly; respawning")
+            nt = threading.Thread(
+                target=self._link_loop,
+                name="qgw-link-%s" % self.config.agent_id,
+                daemon=True,
+            )
+            self.link_thread = nt
+            nt.start()
+
+    def aseq_head(self):
+        with self.emit_lock:
+            return self.aseq
+
+    def is_current_live(self, conn):
+        with self.emit_lock:
+            return self.current is conn and conn.live and not conn.closed
+
+    def set_whole_quote_filter(self, symbols_or_none):
+        with self._whole_filter_lock:
+            self._whole_filter = set(symbols_or_none) if symbols_or_none is not None else None
+
+    def drop_quote_lo(self, symbols):
+        with self.emit_lock:
+            conn = self.current
+        if conn is not None:
+            keys = ["q:" + s for s in symbols]
+            conn.sched.drop_lo(keys)
+
+    def request_disconnect(self, conn, reason):
+        """Disconnect outside any agent lock to prevent emit_lock reentrancy deadlocks (§5.9)."""
+        if conn is not None:
+            conn.transport.close(reason)
+
+    def emit_reliable(self, etype, payload_dict):
+        """Emit reliable event (order_update / trade / order_error) with strict lock order emit_lock -> sched.cv."""
+        self._last_cb_us = now_us()
+        overflow_conn = None
+        with self.emit_lock:
+            self.aseq += 1
+            seq = self.aseq
+            if len(self.retx) == self.retx.maxlen and self.retx[0][0] > self.acked_aseq:
+                self.retx_overflow = True
+            entry = (seq, etype, payload_dict)
+            self.retx.append(entry)
+            conn = self.current
+            if conn is not None and conn.live and not conn.closed:
+                if not conn.sched.push_hi(("ev", entry), 1024):
+                    overflow_conn = conn
+        if overflow_conn is not None:
+            self.request_disconnect(overflow_conn, "hi_overflow")
+
+    def emit_state(self, etype, coalesce_key, payload_dict):
+        """Emit LO state update (account_update / position_update); never assigned aseq or retx."""
+        self._last_cb_us = now_us()
+        with self.emit_lock:
+            conn = self.current
+            if conn is not None and conn.live and not conn.closed:
+                conn.sched.push_lo(coalesce_key, (etype, payload_dict))
+
+    def emit_quote_row(self, symbol, row):
+        """Emit LO Level-1 quote row coalesced by symbol."""
+        self._last_cb_us = now_us()
+        with self.emit_lock:
+            conn = self.current
+            if conn is not None and conn.live and not conn.closed:
+                conn.sched.push_lo("q:" + symbol, ("quote", row))
+
+    def update_whole_quotes(self, data_dict):
+        """Fast M-thread whole-market tick handoff (§5.9)."""
+        self._last_cb_us = now_us()
+        with self.emit_lock:
+            conn = self.current
+        if conn is not None and conn.live and not conn.closed:
+            conn.sched.update_whole_inbox(data_dict)
+
+    def emit_alert(self, code, msg="", level="WARNING", data=None):
+        overflow_conn = None
+        payload = {"code": code, "level": level, "msg": msg}
+        if data is not None:
+            payload["data"] = data
+        with self.emit_lock:
+            conn = self.current
+            if conn is not None and conn.live and not conn.closed:
+                if not conn.sched.push_hi(("ctrl", MSG_ALERT, payload), 512):
+                    overflow_conn = conn
+        if overflow_conn is not None:
+            self.request_disconnect(overflow_conn, "hi_overflow")
+
+    def enqueue_rpc_resp_bytes(self, conn, raw_bytes):
+        """Enqueue pre-encoded rpc_resp bytes using exact byte length for HI backlog accounting (§5.9)."""
+        if conn.closed:
+            return
+        ok = conn.sched.push_hi(("bytes", raw_bytes), len(raw_bytes))
+        if not ok:
+            self.request_disconnect(conn, "hi_overflow")
+
+    def _make_transport(self):
+        cfg = self.config
+        if cfg.scheme == "tcp":
+            return SyncTcpTransport(
+                cfg.host,
+                cfg.port,
+                max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
+                io_timeout_s=cfg.io_timeout_s,
+                keepalive_idle_ms=cfg.keepalive_idle_ms,
+                keepalive_interval_ms=cfg.keepalive_interval_ms,
+            )
+        if cfg.scheme == "zmq+tcp":
+            return SyncZmqDealerTransport(
+                cfg.host,
+                cfg.port,
+                agent_id=cfg.agent_id,
+                max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
+                zmq_max_msg_size=cfg.max_frame_bytes,
+                io_timeout_s=cfg.io_timeout_s,
+                keepalive_idle_ms=cfg.keepalive_idle_ms,
+                keepalive_interval_ms=cfg.keepalive_interval_ms,
+            )
+        raise ConnectError("unsupported scheme: %s" % cfg.scheme)
+
+    def _supported_codecs(self):
+        out = []
+        for c in self.config.codecs:
+            if c == "msgpack" and not msgpack_available():
+                continue
+            out.append(c)
+        if not out:
+            out.append("json")
+        return out
+
+    def _build_register_envelope(self):
+        with self.emit_lock:
+            aseq_head = self.aseq
+            retx_low = self.retx[0][0] if self.retx else aseq_head
+            retx_overflow = self.retx_overflow
+        caps = list(self.rt.backend.capabilities())
+        if msgpack_available() and "msgpack" not in caps:
+            caps.append("msgpack")
+        if self.config.account_type_in_callbacks and "account_type_in_callbacks" not in caps:
+            caps.append("account_type_in_callbacks")
+        return {
+            "v": PROTOCOL_VERSION,
+            "t": MSG_REGISTER,
+            "id": 1,
+            "ts_us": now_us(),
+            "p": {
+                "agent_id": self.config.agent_id,
+                "provider": self.config.provider,
+                "instance_id": self.rt.instance_id,
+                "auth_token": self.config.auth_token,
+                "accounts": list(self.config.accounts),
+                "codecs": self._supported_codecs(),
+                "agent_version": AGENT_VERSION,
+                "py_version": py_version_str(),
+                "dispatch_mode": self.config.dispatch_mode,
+                "caps": caps,
+                "missing_api": list(self.rt.missing_api),
+                "aseq_head": aseq_head,
+                "retx_low_aseq": retx_low,
+                "retx_overflow": retx_overflow,
+                "active_quote_subs": self.rt.snapshot_quote_subs(),
+                "whole_quote_active": self.rt.whole_quote_sub_id is not None,
+                "boot_us": self.rt.boot_us,
+                "host": hostname(),
+            },
+        }
+
+    def _link_loop(self):
+        while not self._stop_ev.is_set():
+            with self.emit_lock:
+                self.current = None
+            self._auth_fail_code = None
+            self._auth_fail_data = None
+
+            try:
+                transport = self._make_transport()
+                transport.connect(timeout_s=min(5.0, self.config.io_timeout_s))
+            except ConnectError as exc:
+                log.warning("connect failed: %s", exc)
+                if self._stop_ev.wait(self._backoff.next_delay()):
+                    break
+                continue
+            except Exception as exc:
+                log.exception("unexpected connect error: %s", exc)
+                if self._stop_ev.wait(self._backoff.next_delay()):
+                    break
+                continue
+
+            self._gen_seq += 1
+            gen = self._gen_seq
+            sched = ThreadedDualPriorityScheduler(
+                hi_max_bytes=self.config.hi_max_bytes,
+                lo_max_keys=10000,
+            )
+            conn = Conn(gen, transport, sched, PREAUTH_MAX_FRAME_BYTES)
+
+            # Entire post-connect lifecycle inside try/finally so transport is always closed
+            # and qgw-link never dies on unexpected errors (Carbon P1-5).
+            try:
+                reg_bytes = encode_envelope(self._build_register_envelope(), codec=CODEC_JSON)
+                conn.sched.push_hi(("bytes", reg_bytes), len(reg_bytes))
+
+                writer = threading.Thread(
+                    target=self._writer_loop,
+                    args=(conn,),
+                    name="qgw-writer-%s-%d" % (self.config.agent_id, gen),
+                    daemon=True,
+                )
+                conn.writer = writer
+                self.all_writers.append(writer)
+                if len(self.all_writers) > 16:
+                    self.all_writers = [w for w in self.all_writers if w.is_alive()]
+                writer.start()
+
+                while not self._stop_ev.is_set() and not conn.closed:
+                    raw = transport.recv_frame()
+                    conn.last_rx_mono = mono()
+                    try:
+                        env, _codec = decode_envelope(raw)
+                    except CodecError as exc:
+                        log.warning("bad frame from gateway: %s", exc)
+                        break
+
+                    mtype = env.get("t")
+                    if mtype == MSG_REGISTER_ACK:
+                        self._handle_register_ack(conn, env)
+                    elif mtype == MSG_AUTH_FAIL:
+                        err = env.get("e") or {}
+                        self._auth_fail_code = err.get("code", E_AUTH_FAILED)
+                        self._auth_fail_data = err.get("data")
+                        if self._auth_fail_code == E_DUPLICATE_AGENT_INSTANCE:
+                            log.critical("duplicate agent instance rejected by gateway: %s", err)
+                        else:
+                            log.error("auth_fail from gateway: %s", err)
+                        break
+                    elif mtype == MSG_RPC_REQ:
+                        self.rt.dispatcher.submit(conn, env)
+                    elif mtype == MSG_EV_ACK:
+                        p = env.get("p") or {}
+                        self._advance_ack(p.get("aseq"))
+                    elif mtype == MSG_HB:
+                        p = env.get("p") or {}
+                        self._advance_ack(p.get("ack_aseq"))
+                    elif mtype == MSG_BYE:
+                        log.info("received bye from gateway")
+                        break
+            except TransportClosed:
+                pass
+            except Exception:
+                log.exception("link reader error on gen=%d", gen)
+            finally:
+                with self.emit_lock:
+                    conn.live = False
+                    conn.sid = 0
+                    if self.current is conn:
+                        self.current = None
+                conn.closed = True
+                transport.close("link_lost")
+                sched.close()
+                self.rt.dispatcher.on_conn_lost(gen)
+                self._backoff.on_disconnect()
+
+            if self._stop_ev.is_set():
+                break
+            if self._auth_fail_code is not None:
+                delay = self._backoff.delay_for_auth_error(self._auth_fail_code, self._auth_fail_data)
+            else:
+                delay = self._backoff.next_delay()
+            if self._stop_ev.wait(delay):
+                break
+
+    def _handle_register_ack(self, conn, env):
+        p = env.get("p") or {}
+        conn.session_id = str(p.get("session_id", ""))
+        conn.instance_gen = int(p.get("instance_gen", 0))
+        conn.codec = str(p.get("codec", CODEC_JSON))
+        if conn.codec == "msgpack" and not msgpack_available():
+            conn.codec = CODEC_JSON
+        max_fb = int(p.get("max_frame_bytes", self.config.max_frame_bytes))
+        conn.max_frame_bytes = min(max_fb, self.config.max_frame_bytes)
+        conn.transport.set_max_frame_bytes(conn.max_frame_bytes)
+        self._hb_interval_s = max(0.1, int(p.get("hb_interval_ms", 1000)) / 1000.0)
+        self._hb_timeout_s = max(0.5, int(p.get("hb_timeout_ms", 5000)) / 1000.0)
+
+        last_aseq = int(p.get("last_aseq", 0))
+        link_epoch = int(p.get("link_epoch", 0))
+
+        overflow = False
+        with self.emit_lock:
+            if last_aseq > self.acked_aseq:
+                self.acked_aseq = last_aseq
+            for entry in self.retx:
+                if entry[0] > last_aseq:
+                    if not conn.sched.push_hi(("ev", entry), 1024):
+                        overflow = True
+                        break
+            if not overflow:
+                conn.sid = link_epoch
+                conn.live = True
+                self.current = conn
+        if overflow:
+            self.request_disconnect(conn, "hi_overflow")
+            return
+        self._backoff.on_handshake_ok(mono())
+        self._hb_wake.set()
+        if self._on_connect_hook is not None:
+            try:
+                self._on_connect_hook(conn)
+            except Exception:
+                pass
+
+    def _advance_ack(self, aseq_val):
+        if type(aseq_val) is int and aseq_val > 0:
+            with self.emit_lock:
+                if aseq_val > self.acked_aseq:
+                    self.acked_aseq = aseq_val
+
+    def _safe_encode_reliable(self, seq, etype, payload, codec):
+        try:
+            return encode_envelope(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "t": etype,
+                    "aseq": seq,
+                    "ts_us": now_us(),
+                    "p": payload,
+                },
+                codec=codec,
+            )
+        except Exception as exc:
+            # Downgrade un-encodable reliable event to minimal safe payload instead of looping disconnects (Opus P2-7)
+            log.exception("reliable event encode failed (aseq=%d, t=%s); downgrading", seq, etype)
+            safe_p = {}
+            if isinstance(payload, dict):
+                for k in (
+                    "broker_account_id",
+                    "account_type",
+                    "order_sys_id",
+                    "trade_id",
+                    "exchange",
+                    "instrument",
+                    "symbol",
+                    "status",
+                    "price",
+                    "volume",
+                    "traded_volume",
+                    "remark",
+                    "err_msg",
+                ):
+                    if k in payload and isinstance(payload[k], (type(None), bool, int, float, str)):
+                        safe_p[k] = payload[k]
+            safe_p["raw"] = {"encode_error": repr(exc)[:300]}
+            if etype == "order_error" and "err_msg" not in safe_p:
+                safe_p["err_msg"] = "encode_error"
+            return encode_envelope(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "t": etype,
+                    "aseq": seq,
+                    "ts_us": now_us(),
+                    "p": safe_p,
+                },
+                codec=codec,
+            )
+
+    def _writer_loop(self, conn):
+        try:
+            while not conn.closed:
+                kind, data = conn.sched.pop_next(max_lo_quotes=QUOTE_BATCH_MAX_ROWS, timeout_s=0.5)
+                if kind is None:
+                    continue
+                if kind == "hi":
+                    tag = data[0]
+                    if tag == "bytes":
+                        frame = data[1]
+                    elif tag == "ev":
+                        seq, etype, payload = data[1]
+                        frame = self._safe_encode_reliable(seq, etype, payload, conn.codec)
+                    elif tag == "ctrl":
+                        mtype, payload = data[1], data[2]
+                        frame = encode_envelope(
+                            {"v": PROTOCOL_VERSION, "t": mtype, "ts_us": now_us(), "p": payload},
+                            codec=conn.codec,
+                        )
+                    else:
+                        continue
+                    conn.transport.send_frame(frame)
+                elif kind == "whole":
+                    self._flush_whole_batch(conn, data)
+                elif kind == "lo_quotes":
+                    frame = encode_envelope(
+                        {
+                            "v": PROTOCOL_VERSION,
+                            "t": MSG_QUOTE,
+                            "ts_us": now_us(),
+                            "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": data},
+                        },
+                        codec=conn.codec,
+                    )
+                    conn.transport.send_frame(frame)
+                elif kind == "lo_state":
+                    etype, payload = data
+                    frame = encode_envelope(
+                        {"v": PROTOCOL_VERSION, "t": etype, "ts_us": now_us(), "p": payload},
+                        codec=conn.codec,
+                    )
+                    conn.transport.send_frame(frame)
+        except TransportClosed:
+            pass
+        except Exception:
+            log.exception("writer loop error on gen=%d", conn.gen)
+            conn.transport.close("writer_error")
+
+    def _flush_whole_batch(self, conn, raw_dict):
+        with self._whole_filter_lock:
+            filt = self._whole_filter
+        rows = []
+        for sym, tick in raw_dict.items():
+            if filt is not None and sym not in filt:
+                continue
+            row = normalize_quote_row(sym, tick)
+            if row is not None:
+                rows.append(row)
+                if len(rows) >= QUOTE_BATCH_MAX_ROWS:
+                    frame = encode_envelope(
+                        {
+                            "v": PROTOCOL_VERSION,
+                            "t": MSG_QUOTE,
+                            "ts_us": now_us(),
+                            "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": rows},
+                        },
+                        codec=conn.codec,
+                    )
+                    conn.transport.send_frame(frame)
+                    rows = []
+        if rows:
+            frame = encode_envelope(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "t": MSG_QUOTE,
+                    "ts_us": now_us(),
+                    "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": rows},
+                },
+                codec=conn.codec,
+            )
+            conn.transport.send_frame(frame)
+
+    def _gil_lag_p99(self):
+        if not self._gil_lags:
+            return 0.0
+        ordered = sorted(self._gil_lags)
+        idx = min(len(ordered) - 1, int(len(ordered) * 0.99))
+        return round(ordered[idx], 3)
+
+    def _hb_loop(self):
+        while not self._stop_ev.is_set():
+            interval = self._hb_interval_s
+            t0 = mono()
+            woke = self._hb_wake.wait(interval)
+            if self._stop_ev.is_set():
+                break
+            if woke:
+                self._hb_wake.clear()
+                continue
+            now_m = mono()
+            lag_ms = max(0.0, (now_m - t0 - interval) * 1000.0)
+            self._gil_lags.append(lag_ms)
+            p99 = self._gil_lag_p99()
+            if p99 > 20.0 and (now_m - self._gil_alert_at) >= 10.0:
+                self._gil_alert_at = now_m
+                self.emit_alert("GIL_LAG", msg="gil_lag_p99_ms=%.2f" % p99, data={"gil_lag_p99_ms": p99})
+
+            self._backoff.maybe_reset(now_m)
+
+            # Supervise dispatch and link threads (Opus / Carbon P1-5)
+            self.rt.ensure_dispatch_thread_alive()
+            self.ensure_link_thread_alive()
+
+            slow_info, degraded = self.rt.dispatcher.check_watchdog()
+            if slow_info is not None:
+                self.emit_alert("DISPATCH_SLOW", msg="slow RPC %s" % slow_info["method"], data=slow_info)
+
+            # Sample dispatcher stats OUTSIDE emit_lock to preserve strict lock order (Opus P2-6)
+            disp_q = self.rt.dispatcher.queue_depth()
+            disp_busy_ms = self.rt.dispatcher.busy_ms()
+
+            timed_out_conn = None
+            overflow_conn = None
+            with self.emit_lock:
+                conn = self.current
+                if conn is not None and conn.live and not conn.closed:
+                    if (now_m - conn.last_rx_mono) >= self._hb_timeout_s:
+                        timed_out_conn = conn
+                    else:
+                        hb_payload = {
+                            "aseq_head": self.aseq,
+                            "retx_len": len(self.retx),
+                            "retx_overflow": self.retx_overflow,
+                            "disp_q": disp_q,
+                            "disp_busy_ms": disp_busy_ms,
+                            "gil_lag_p99_ms": p99,
+                            "last_cb_us": self._last_cb_us,
+                            "mode": self.config.dispatch_mode,
+                            "degraded": degraded,
+                        }
+                        if not conn.sched.push_hi(("ctrl", MSG_HB, hb_payload), 512):
+                            overflow_conn = conn
+
+            if timed_out_conn is not None:
+                log.warning("gateway heartbeat timeout on gen=%d", timed_out_conn.gen)
+                self.request_disconnect(timed_out_conn, "hb_timeout")
+            elif overflow_conn is not None:
+                self.request_disconnect(overflow_conn, "hi_overflow")

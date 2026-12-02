@@ -1,0 +1,173 @@
+# -*- coding: utf-8 -*-
+"""Standard-library JSON configuration loader and validator for qmt_agent (§5.12)."""
+
+import json
+
+from qmt_agent.compat import has_zmq, parse_gateway_url
+from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
+
+
+class AgentConfigError(ValueError):
+    pass
+
+
+class AgentConfig(object):
+    __slots__ = (
+        "agent_id",
+        "provider",
+        "gateway_url",
+        "scheme",
+        "host",
+        "port",
+        "auth_token",
+        "accounts",
+        "codecs",
+        "dispatch_mode",
+        "subscribe_thread",
+        "gil_switch_interval_s",
+        "bridge_timer_period",
+        "bridge_drain_budget_ms",
+        "bridge_pump_symbols",
+        "dispatch_slow_ms",
+        "dispatch_hang_ms",
+        "journal_capacity",
+        "hi_max_bytes",
+        "max_frame_bytes",
+        "max_cells",
+        "io_timeout_s",
+        "sysid_placeholders",
+        "normalize_include_raw",
+        "debug_tracebacks",
+        "reconnect_base_s",
+        "reconnect_cap_s",
+        "reconnect_stable_reset_s",
+        "keepalive_idle_ms",
+        "keepalive_interval_ms",
+        "log_dir",
+        "log_level",
+        "account_type_in_callbacks",
+    )
+
+    def __init__(self, data):
+        if not isinstance(data, dict):
+            raise AgentConfigError("agent config must be a JSON object")
+
+        self.agent_id = _req_str(data, "agent_id")
+        self.provider = _req_str(data, "provider")
+        self.gateway_url = _req_str(data, "gateway_url")
+        try:
+            self.scheme, self.host, self.port = parse_gateway_url(self.gateway_url)
+        except ValueError as exc:
+            raise AgentConfigError(str(exc))
+
+        if self.scheme == "zmq+tcp" and not has_zmq():
+            raise AgentConfigError("gateway_url uses zmq+tcp:// but pyzmq is not installed")
+
+        self.auth_token = _req_str(data, "auth_token")
+        if len(self.auth_token) < 32:
+            raise AgentConfigError("auth_token must be at least 32 characters")
+
+        raw_accounts = data.get("accounts")
+        if not isinstance(raw_accounts, list) or not raw_accounts:
+            raise AgentConfigError("accounts must be a non-empty list")
+
+        self.account_type_in_callbacks = bool(data.get("account_type_in_callbacks", False))
+        parsed_accounts = []
+        seen_pairs = set()
+        seen_numbers = set()
+        for item in raw_accounts:
+            if not isinstance(item, dict):
+                raise AgentConfigError("account entry must be object")
+            baid = _req_str(item, "broker_account_id")
+            atype = _req_str(item, "account_type")
+            if atype not in ("STOCK", "CREDIT"):
+                raise AgentConfigError("invalid account_type: %r" % (atype,))
+            pair = (baid, atype)
+            if pair in seen_pairs:
+                raise AgentConfigError("duplicate account entry: %r" % (pair,))
+            seen_pairs.add(pair)
+            if baid in seen_numbers and not self.account_type_in_callbacks:
+                raise AgentConfigError(
+                    "same broker_account_id %r with multiple types requires account_type_in_callbacks=true"
+                    % (baid,)
+                )
+            seen_numbers.add(baid)
+            parsed_accounts.append({"broker_account_id": baid, "account_type": atype})
+        self.accounts = parsed_accounts
+
+        codecs = data.get("codecs", ["json", "msgpack"])
+        if not isinstance(codecs, list) or not codecs:
+            raise AgentConfigError("codecs must be a non-empty list")
+        for c in codecs:
+            if c not in ("json", "msgpack"):
+                raise AgentConfigError("unsupported codec: %r" % (c,))
+        self.codecs = list(codecs)
+
+        self.dispatch_mode = str(data.get("dispatch_mode", "bridge"))
+        if self.dispatch_mode not in ("bridge", "direct"):
+            raise AgentConfigError("dispatch_mode must be 'bridge' or 'direct'")
+
+        self.subscribe_thread = str(data.get("subscribe_thread", "main"))
+        if self.subscribe_thread not in ("main", "any"):
+            raise AgentConfigError("subscribe_thread must be 'main' or 'any'")
+
+        self.gil_switch_interval_s = float(data.get("gil_switch_interval_s", 0.0005))
+        if self.gil_switch_interval_s <= 0:
+            raise AgentConfigError("gil_switch_interval_s must be > 0")
+
+        self.bridge_timer_period = str(data.get("bridge_timer_period", "1nSecond"))
+        self.bridge_drain_budget_ms = int(data.get("bridge_drain_budget_ms", 20))
+        self.bridge_pump_symbols = list(data.get("bridge_pump_symbols", []))
+
+        self.dispatch_slow_ms = int(data.get("dispatch_slow_ms", 500))
+        self.dispatch_hang_ms = int(data.get("dispatch_hang_ms", 10000))
+        self.journal_capacity = int(data.get("journal_capacity", 65536))
+        self.hi_max_bytes = int(data.get("hi_max_bytes", DEFAULT_MAX_FRAME_BYTES))
+        self.max_frame_bytes = int(data.get("max_frame_bytes", DEFAULT_MAX_FRAME_BYTES))
+        self.max_cells = int(data.get("max_cells", 2000000))
+        self.io_timeout_s = float(data.get("io_timeout_s", 5.0))
+        if self.io_timeout_s <= 0:
+            raise AgentConfigError("io_timeout_s must be > 0")
+
+        placeholders = data.get("sysid_placeholders", list(DEFAULT_SYSID_PLACEHOLDERS))
+        self.sysid_placeholders = frozenset(str(x) for x in placeholders)
+        self.normalize_include_raw = bool(data.get("normalize_include_raw", False))
+        self.debug_tracebacks = bool(data.get("debug_tracebacks", False))
+
+        rec = data.get("reconnect", {})
+        if not isinstance(rec, dict):
+            raise AgentConfigError("reconnect must be object")
+        self.reconnect_base_s = float(rec.get("base_s", 0.2))
+        self.reconnect_cap_s = float(rec.get("cap_s", 5.0))
+        self.reconnect_stable_reset_s = float(rec.get("stable_reset_s", 10.0))
+
+        ka = data.get("keepalive", {})
+        if not isinstance(ka, dict):
+            raise AgentConfigError("keepalive must be object")
+        self.keepalive_idle_ms = int(ka.get("idle_ms", 10000))
+        self.keepalive_interval_ms = int(ka.get("interval_ms", 3000))
+
+        self.log_dir = str(data.get("log_dir", ""))
+        self.log_level = str(data.get("log_level", "INFO")).upper()
+
+    def unique_account_type_for(self, broker_account_id):
+        found = None
+        for a in self.accounts:
+            if a["broker_account_id"] == broker_account_id:
+                if found is not None:
+                    return None
+                found = a["account_type"]
+        return found
+
+
+def _req_str(data, key):
+    val = data.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise AgentConfigError("missing or empty string field: %s" % key)
+    return val.strip()
+
+
+def load_config(path):
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        raw = json.load(fh)
+    return AgentConfig(raw)
