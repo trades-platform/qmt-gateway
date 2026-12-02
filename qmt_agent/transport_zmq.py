@@ -230,6 +230,7 @@ class SyncZmqDealerTransport(SyncTransport):
         wake_rx = self._wake_rx
         try:
             ctx = _zmq.Context()
+            ctx.setsockopt(_zmq.LINGER, 0)
             dealer = ctx.socket(_zmq.DEALER)
             dealer.setsockopt(_zmq.ROUTING_ID, self.routing_id)
             dealer.setsockopt(_zmq.RECONNECT_IVL, -1)
@@ -375,6 +376,11 @@ class SyncZmqDealerTransport(SyncTransport):
             self.close("zmq_io_exc:%s" % exc)
         finally:
             self.close("zmq_io_exit")
+            if dealer is not None:
+                try:
+                    dealer.disable_monitor()
+                except Exception:
+                    pass
             if monitor is not None:
                 try:
                     monitor.close(linger=0)
@@ -382,16 +388,12 @@ class SyncZmqDealerTransport(SyncTransport):
                     pass
             if dealer is not None:
                 try:
-                    dealer.disable_monitor()
-                except Exception:
-                    pass
-                try:
                     dealer.close(linger=0)
                 except Exception:
                     pass
             if ctx is not None:
                 try:
-                    ctx.term()
+                    ctx.destroy(linger=0)
                 except Exception:
                     pass
             with self._wake_lock:

@@ -239,6 +239,7 @@ class ZmqRouterServerTransport(ServerTransport):
 
     async def start(self) -> None:
         ctx = zmq.asyncio.Context()
+        ctx.setsockopt(zmq.LINGER, 0)
         self._ctx = ctx
 
         if self.opts.zmq_allow_ips:
@@ -322,6 +323,11 @@ class ZmqRouterServerTransport(ServerTransport):
         self._writer_task = None
         self._monitor_task = None
 
+        if self._sock is not None:
+            try:
+                self._sock.disable_monitor()
+            except Exception:
+                pass
         if self._monitor_sock is not None:
             try:
                 self._monitor_sock.close(linger=0)
@@ -329,10 +335,6 @@ class ZmqRouterServerTransport(ServerTransport):
                 pass
             self._monitor_sock = None
         if self._sock is not None:
-            try:
-                self._sock.disable_monitor()
-            except Exception:
-                pass
             try:
                 self._sock.close(linger=0)
             except Exception:
@@ -344,9 +346,10 @@ class ZmqRouterServerTransport(ServerTransport):
             except Exception:
                 pass
             self._auth = None
+            await asyncio.sleep(0)
         if self._ctx is not None:
             try:
-                self._ctx.term()
+                self._ctx.destroy(linger=0)
             except Exception:
                 pass
             self._ctx = None
@@ -643,6 +646,7 @@ class ZmqDealerClientTransport(ClientTransport):
 
     async def connect(self, timeout_s: float) -> None:
         ctx = zmq.asyncio.Context()
+        ctx.setsockopt(zmq.LINGER, 0)
         sock = ctx.socket(zmq.DEALER)
         sock.setsockopt(zmq.ROUTING_ID, self.routing_id)
         sock.setsockopt(zmq.RECONNECT_IVL, -1)
@@ -724,7 +728,7 @@ class ZmqDealerClientTransport(ClientTransport):
             self._sock = None
         if self._ctx is not None:
             try:
-                self._ctx.term()
+                self._ctx.destroy(linger=0)
             except Exception:
                 pass
             self._ctx = None
