@@ -6,6 +6,7 @@ import asyncio
 import logging
 import socket
 import struct
+from typing import cast
 import uuid
 from collections.abc import Callable, Iterable
 
@@ -72,9 +73,10 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
         self._bytes_out: int = 0
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        assert isinstance(transport, asyncio.Transport)
-        self._transport = transport
-        peername = transport.get_extra_info("peername")
+        # uvloop.loop.TCPTransport duck-types asyncio.Transport without subclassing it.
+        tr = cast(asyncio.Transport, transport)
+        self._transport = tr
+        peername = tr.get_extra_info("peername")
         if isinstance(peername, tuple) and len(peername) >= 1:
             self.remote_ip = str(peername[0])
 
@@ -82,11 +84,11 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
         if not allowed:
             self._closed = True
             self._close_reason = f"rejected:{reject_reason}"
-            transport.close()
+            tr.close()
             return
 
         self._admitted = True
-        sock = transport.get_extra_info("socket")
+        sock = tr.get_extra_info("socket")
         if sock is not None and hasattr(sock, "setsockopt"):
             apply_tcp_sockopts(
                 sock,
@@ -97,7 +99,7 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
 
-        transport.set_write_buffer_limits(
+        tr.set_write_buffer_limits(
             high=self._opts.lo_write_watermark,
             low=max(1, self._opts.lo_write_watermark // 4),
         )
@@ -416,9 +418,9 @@ class _TcpClientProtocol(asyncio.Protocol):
         self._close_reason: str = "eof"
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        assert isinstance(transport, asyncio.Transport)
-        self._transport = transport
-        sock = transport.get_extra_info("socket")
+        tr = cast(asyncio.Transport, transport)
+        self._transport = tr
+        sock = tr.get_extra_info("socket")
         if sock is not None and hasattr(sock, "setsockopt"):
             apply_tcp_sockopts(
                 sock,
@@ -428,7 +430,7 @@ class _TcpClientProtocol(asyncio.Protocol):
                 keepalive_cnt=self._opts.keepalive_cnt,
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
-        transport.set_write_buffer_limits(
+        tr.set_write_buffer_limits(
             high=self._opts.lo_write_watermark,
             low=max(1, self._opts.lo_write_watermark // 4),
         )
