@@ -27,3 +27,7 @@ htmlcov/
 
 # Future Rust Cargo build artifacts
 /target/
+
+# Web Workbench frontend & local QMT reference notes
+web/node_modules/
+doc/qmt*.md

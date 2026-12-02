@@ -6,21 +6,28 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import GatewayConfig
-from qmt_gateway.constants import E_INVALID_PARAM, E_ORDER_NOT_FOUND
-from qmt_gateway.core.agent_manager import AccountStatusEvent, AgentStatus
+from qmt_gateway.constants import (
+    E_FORBIDDEN,
+    E_INVALID_PARAM,
+    E_METHOD_NOT_FOUND,
+    E_NOT_FOUND,
+    E_ORDER_NOT_FOUND,
+)
+from qmt_gateway.core.agent_manager import AccountStatusEvent as AccountStatusEvent
+from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import EventRecord, QueueEventSubscriber, StreamMarker
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.quotes import MarketDataQuery, MarketDataResult, SnapshotEntry, SubscribeResult
-from qmt_gateway.core.reconciler import ReconResult
+from qmt_gateway.core.reconciler import ReconResult as ReconResult
 from qmt_gateway.core.risk import RiskContrib
-from qmt_gateway.domain.enums import OrderState, QuoteLevel
+from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderState, QuoteLevel
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import (
     CreditAsset,
@@ -35,6 +42,46 @@ from qmt_gateway.domain.models import (
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.storage.repos import RiskSwitchRow
+
+DIAG_RPC_METHODS: frozenset[str] = frozenset(
+    {
+        "sys.ping",
+        "sys.info",
+        "sys.dispatch_status",
+        "query_account",
+        "query_positions",
+        "query_orders",
+        "query_trades",
+        "get_instrument_detail",
+        "get_market_data",
+    }
+)
+_DIAG_ACCOUNT_SCOPED: frozenset[str] = frozenset(
+    {
+        "query_account",
+        "query_positions",
+        "query_orders",
+        "query_trades",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagRpcResult:
+    agent_id: str
+    account_id: str | None
+    method: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class AccountInfo:
+    account_id: str
+    agent_id: str
+    provider: str
+    account_type: AccountType
+    broker_account_id: str
+    readiness: AccountReadiness
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +461,77 @@ class GatewayService:
 
     def agents_status(self) -> list[AgentStatus]:
         return self._app.agents.agents_status()
+
+    def accounts_overview(self, ctx: CallerContext) -> list[AccountInfo]:
+        out: list[AccountInfo] = []
+        for acct in sorted(self._app.router.all_accounts(), key=lambda a: a.account_id):
+            if ctx.allowed_accounts is not None and acct.account_id not in ctx.allowed_accounts:
+                continue
+            out.append(
+                AccountInfo(
+                    account_id=acct.account_id,
+                    agent_id=acct.agent_id,
+                    provider=acct.provider,
+                    account_type=acct.account_type,
+                    broker_account_id=acct.broker_account_id,
+                    readiness=self._app.agents.account_state(acct.account_id),
+                )
+            )
+        return out
+
+    def now_us(self) -> int:
+        return self._app.clock.now_us()
+
+    async def diag_rpc(
+        self,
+        ctx: CallerContext,
+        method: str,
+        *,
+        agent_id: str | None = None,
+        account_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> DiagRpcResult:
+        """Read-only diagnostic RPC directly targeting an Agent/Account without audit or state mutation."""
+        if ctx.caller_kind == "strategy":
+            raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} is not allowed to invoke diag_rpc")
+        if method not in DIAG_RPC_METHODS:
+            raise GatewayError(E_METHOD_NOT_FOUND, f"diagnostic RPC method not allowed: {method!r}")
+        if method in _DIAG_ACCOUNT_SCOPED:
+            if not account_id:
+                raise GatewayError(E_INVALID_PARAM, f"method {method!r} requires account_id")
+            ctx.check_account(account_id)
+            acct = self._app.router.get(account_id)
+            if agent_id is not None and acct.agent_id != agent_id:
+                raise GatewayError(E_INVALID_PARAM, f"account {account_id} does not belong to agent {agent_id}")
+            payload = await self._app.agents.call_account(
+                acct,
+                method,
+                dict(params) if params else {},
+                timeout_s=timeout_s,
+            )
+            return DiagRpcResult(
+                agent_id=acct.agent_id,
+                account_id=acct.account_id,
+                method=method,
+                payload=payload,
+            )
+        if not agent_id:
+            raise GatewayError(E_INVALID_PARAM, f"method {method!r} requires agent_id")
+        if agent_id not in self._app.config.agents:
+            raise GatewayError(E_NOT_FOUND, f"unknown agent_id: {agent_id}")
+        payload = await self._app.agents.call_agent(
+            agent_id,
+            method,
+            dict(params) if params else {},
+            timeout_s=timeout_s,
+        )
+        return DiagRpcResult(
+            agent_id=agent_id,
+            account_id=None,
+            method=method,
+            payload=payload,
+        )
 
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]:
         return self._app.agents.account_status_changes()

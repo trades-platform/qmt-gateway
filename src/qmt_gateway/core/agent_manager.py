@@ -100,6 +100,9 @@ class AgentStatus:
     degraded: bool
     accounts: dict[str, str]
     last_hb: HbAgentDTO | None
+    transport: str | None = None
+    remote_ip: str | None = None
+    last_hb_us: int | None = None
 
 
 @dataclass(slots=True)
@@ -131,6 +134,7 @@ class AgentLink:
     ev_ack_counter: int = 0
     degraded: bool = False
     latest_hb: HbAgentDTO | None = None
+    last_hb_us: int | None = None
     caps: list[str] = field(default_factory=list)
     missing_api: list[str] = field(default_factory=list)
 
@@ -381,6 +385,9 @@ class AgentManager(ServerHandler):
                     degraded=link.degraded if link is not None else False,
                     accounts=accts_map,
                     last_hb=link.latest_hb if link is not None else None,
+                    transport=link.session.transport_name if link is not None else None,
+                    remote_ip=link.session.remote_ip if link is not None else None,
+                    last_hb_us=link.last_hb_us if link is not None else None,
                 )
             )
         return out
@@ -724,6 +731,7 @@ class AgentManager(ServerHandler):
             elif t == MSG_HB:
                 hb = decode_payload(env.p, codec, HbAgentDTO)
                 link.latest_hb = hb
+                link.last_hb_us = self._clock.now_us()
                 self._handle_agent_hb(link, hb)
             elif t in (MSG_ORDER_UPDATE, MSG_TRADE, MSG_ORDER_ERROR):
                 if self._on_reliable_event is not None:
