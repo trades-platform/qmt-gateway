@@ -12,12 +12,16 @@ verifies on the real terminal:
       init, BaseException delivered into init, and generation replacement through sys._qgw_probe_gen;
   (f) set_auto_trade_callback + get_order/deal/ordererror_callback_cache signatures, destructive vs cumulative reads,
       item fields (optional far-limit order smoke, OFF by default, auto-cancelled);
-  (g) latency baselines (p50/p99 ms over SUCCESSFUL calls only) of common host calls for the Issue #4 table.
+  (g) latency baselines (p50/p99 ms over SUCCESSFUL calls only) of common host calls for the Issue #4 table;
+  (h) npipe_selftest: a local named pipe loopback inside the QMT process (built-in _winapi server + the agent's
+      SyncNamedPipeTransport when importable, else an inline _winapi client) -- the npipe:// fallback admission gate.
 
 Every generation keeps its own state in sys._qgw_probe_states[gen], so a rerun never corrupts the previous or the
 next run. Backtest mode is refused (no 300s UI freeze). Paste the "[PROBE_RESIDENT] ===== SUMMARY" block into #4.
 """
 
+import os
+import struct
 import sys
 import threading
 import time
@@ -30,6 +34,7 @@ WHOLE_QUOTE_CODES = []  # e.g. ["SH", "SZ"]; empty skips the whole-market subscr
 ACCOUNTS = []  # e.g. [("8880001", "STOCK")]; empty -> auto-detect the panel-injected account/accountType
 HOST_CALL_SAMPLES = 20
 REGISTER_RUN_TIME = True
+NPIPE_SELFTEST = True  # (h) named pipe loopback; prints skipped(non-win32) off Windows
 
 ENABLE_ORDER_SMOKE = False  # set True only on a simulation account after manual confirmation
 SMOKE_SYMBOL = "600000.SH"
@@ -98,6 +103,7 @@ def _new_state(gen, ctx):
         "summary_printed": False,
         "started_at": None,
         "ended_at": None,
+        "npipe": None,
     }
 
 
@@ -519,6 +525,194 @@ def _cancel_smoke(st, C):
     _p("(f) smoke order %s not found yet -- verify/cancel manually" % SMOKE_TAG)
 
 
+# ---- (h) npipe self-test ----
+
+_PROBE_PARKED = []  # (op, handle) whose cancellation never completed: kept alive forever (never use-after-free)
+ERROR_IO_PENDING = 997
+
+
+def _ov_wait(winapi, ov, ms=2000, h=None):
+    """Wait for one overlapped op; on timeout cancel -> wait for the event -> only then let it go (W1).
+
+    An op still running 2s after cancel() is parked together with its handle (the caller must not close it).
+    """
+    if winapi.WaitForSingleObject(ov.event, ms) != 0:
+        try:
+            ov.cancel()
+        except Exception:
+            pass
+        if winapi.WaitForSingleObject(ov.event, 2000) != 0:
+            _PROBE_PARKED.append((ov, h))
+        else:
+            try:
+                ov.GetOverlappedResult(False)
+            except Exception:
+                pass
+        raise RuntimeError("overlapped op timed out after %dms" % ms)
+    return ov.GetOverlappedResult(False)
+
+
+def _ov_settle(winapi, ov, h):
+    """Before CloseHandle (W6): cancel -> wait -> GetOverlappedResult; False = parked with ``h`` (never close it)."""
+    try:
+        ov.cancel()
+    except Exception:
+        pass
+    if winapi.WaitForSingleObject(ov.event, 2000) != 0:
+        _PROBE_PARKED.append((ov, h))
+        return False
+    try:
+        ov.GetOverlappedResult(False)
+    except Exception:
+        pass
+    return True
+
+
+def _ov_finish(winapi, h, ov, err):
+    if err == ERROR_IO_PENDING:
+        return _ov_wait(winapi, ov, h=h)
+    # Completed synchronously: no event wait needed (W3: GetOverlappedResult before getbuffer()).
+    return ov.GetOverlappedResult(False)
+
+
+def _pipe_read_exact(winapi, h, n):
+    buf = b""
+    while len(buf) < n:
+        ov, err = winapi.ReadFile(h, n - len(buf), overlapped=True)
+        nbytes, err = _ov_finish(winapi, h, ov, err)
+        if err != 0 or nbytes <= 0:
+            raise RuntimeError("pipe read failed nbytes=%s err=%s after %d/%d bytes" % (nbytes, err, len(buf), n))
+        buf += ov.getbuffer()
+    return buf
+
+
+def _pipe_write_all(winapi, h, data):
+    ov, err = winapi.WriteFile(h, data, overlapped=True)
+    nbytes, err = _ov_finish(winapi, h, ov, err)
+    if err != 0 or nbytes != len(data):
+        raise RuntimeError("short pipe write %d/%d err=%s" % (nbytes, len(data), err))
+
+
+def _frame(payload):
+    return struct.pack(">I", len(payload)) + payload
+
+
+def _npipe_selftest(st):
+    """(h) Round-trip one framed ping/pong over a private local pipe without Winsock or builtins.open."""
+    res = {"result": "skipped(non-win32)"}
+    st["npipe"] = res
+    if sys.platform != "win32":
+        _p("(h) npipe_selftest skipped(non-win32)")
+        return res
+    res.update({"bits": struct.calcsize("P") * 8, "client": None, "rtt_ms": None})
+    try:
+        res["winver"] = ".".join(str(x) for x in tuple(sys.getwindowsversion())[:3])
+    except Exception:
+        res["winver"] = "?"
+    try:
+        import ctypes  # noqa: F401 -- reported only: the agent npipe transport itself never needs _ctypes.pyd
+
+        res["ctypes"] = True
+    except Exception as exc:
+        res["ctypes"] = "missing(%s)" % type(exc).__name__
+    try:
+        import _winapi
+    except Exception as exc:
+        res["winapi"] = False
+        res["result"] = "FAIL(_winapi unavailable: %r)" % (exc,)
+        _p("(h) npipe_selftest %s" % res["result"])
+        return res
+    res["winapi"] = True
+    name = "qgw-probe-%d-%d" % (os.getpid(), st["gen"])
+    path = "\\\\.\\pipe\\" + name
+    ping = b"qgw-probe-ping"
+    pong = b"qgw-probe-pong"
+    h = None
+    ch = None
+    cov = None
+    cov_done = False
+    transport = None
+    parked_before = len(_PROBE_PARKED)
+    try:
+        h = _winapi.CreateNamedPipe(
+            path,
+            _winapi.PIPE_ACCESS_DUPLEX | _winapi.FILE_FLAG_OVERLAPPED | 0x00080000,  # FIRST_PIPE_INSTANCE
+            0x00000008,  # PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS
+            1,
+            65536,
+            65536,
+            50,
+            _winapi.NULL,
+        )
+        cov = _winapi.ConnectNamedPipe(h, overlapped=True)
+        t0 = time.perf_counter()
+        try:
+            from qmt_agent.transport_npipe import SyncNamedPipeTransport
+        except Exception:
+            SyncNamedPipeTransport = None
+        if SyncNamedPipeTransport is not None:
+            res["client"] = "SyncNamedPipeTransport"
+            transport = SyncNamedPipeTransport(name, max_frame_bytes=65536, io_timeout_s=2.0)
+            transport.connect(1.0)
+            _ov_wait(_winapi, cov, h=h)
+            cov_done = True
+            transport.send_frame(ping)
+            got = _pipe_read_exact(_winapi, h, 4 + len(ping))
+            _pipe_write_all(_winapi, h, _frame(pong))
+            reply = transport.recv_frame()
+        else:
+            res["client"] = "inline_winapi"
+            ch = _winapi.CreateFile(
+                path,
+                0x80000000 | 0x0002,  # GENERIC_READ | FILE_WRITE_DATA
+                0,
+                _winapi.NULL,
+                3,  # OPEN_EXISTING
+                0x40000000 | 0x00100000 | 0x00010000,  # OVERLAPPED | SQOS_PRESENT | SECURITY_IDENTIFICATION
+                _winapi.NULL,
+            )
+            _ov_wait(_winapi, cov, h=h)
+            cov_done = True
+            _pipe_write_all(_winapi, ch, _frame(ping))
+            got = _pipe_read_exact(_winapi, h, 4 + len(ping))
+            _pipe_write_all(_winapi, h, _frame(pong))
+            reply = _pipe_read_exact(_winapi, ch, 4 + len(pong))[4:]
+        res["rtt_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        ok = got == _frame(ping) and reply == pong
+        res["result"] = "PASS" if ok else "FAIL(payload mismatch got=%r reply=%r)" % (got, reply)
+    except Exception as exc:
+        res["result"] = "FAIL(%s: %s)" % (type(exc).__name__, exc)
+    finally:
+        if transport is not None:
+            try:
+                transport.close("probe_done")
+            except Exception:
+                pass
+        # W6: an unfinished ConnectNamedPipe must be cancelled and confirmed complete before CloseHandle(h);
+        # if any op could not be confirmed, its handle stays open forever (leak, never use-after-free).
+        if cov is not None and not cov_done:
+            _ov_settle(_winapi, cov, h)
+        if len(_PROBE_PARKED) > parked_before:
+            res["parked_ops"] = len(_PROBE_PARKED) - parked_before
+            _PROBE_PARKED.append((None, (ch, h)))
+        else:
+            for handle in (ch, h):
+                if handle is not None:
+                    try:
+                        _winapi.CloseHandle(handle)
+                    except Exception:
+                        pass
+    _p("(h) npipe_selftest %s" % _fmt_npipe(res))
+    return res
+
+
+def _fmt_npipe(res):
+    if not res:
+        return "not_run"
+    keys = ("result", "client", "rtt_ms", "bits", "winver", "winapi", "ctypes", "parked_ops")
+    return " ".join("%s=%s" % (k, res[k]) for k in keys if k in res)
+
+
 # ---- summary ----
 
 
@@ -558,6 +752,7 @@ def _print_summary(st, reason):
         _p("(g) %s %s errors=%d form=%s" % (
             label, _stats(st["host_ms"].get(label, [])), st["host_err"].get(label, 0), st["forms"].get(label)
         ))
+    _p("(h) npipe_selftest %s" % _fmt_npipe(st.get("npipe")))
     _p("===== END SUMMARY gen=%s =====" % st["gen"])
 
 
@@ -593,6 +788,8 @@ def init(ContextInfo):
             except Exception as exc:
                 _p("(c) run_time error=%r" % (exc,))
         _p("(f) auto_trade_callback=%s" % _auto_trade_callback(C))
+        if NPIPE_SELFTEST:
+            _npipe_selftest(st)
         _subscribe(st, C)
         _baseline_host_calls(st, C, "start")
         _probe_caches(st, C, "start")

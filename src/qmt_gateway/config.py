@@ -74,6 +74,13 @@ class RpcTimeoutsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
         return max(0.1, int(ms) / 1000.0)
 
 
+class NpipeListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    backlog: int = 4  # pre-posted listening instances (1..16)
+    buffer_bytes: int = 65536  # advisory in/out pipe buffer (4096..1048576)
+    sddl: str = ""  # empty = auto DACL (SY/BA/run-as user, deny NU) + Medium integrity label
+    close_linger_ms: int = 2000  # graceful close write-drain budget before abort (100..30000)
+
+
 class AgentListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     endpoints: list[str]
     zmq_allow_ips: list[str] = msgspec.field(default_factory=list)
@@ -87,6 +94,7 @@ class AgentListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     duplicate_probe_timeout_ms: int = 500
     flap: FlapConfig = msgspec.field(default_factory=FlapConfig)
     rpc_timeouts_ms: RpcTimeoutsConfig = msgspec.field(default_factory=RpcTimeoutsConfig)
+    npipe: NpipeListenConfig = msgspec.field(default_factory=NpipeListenConfig)
 
 
 class AgentEntryConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -263,6 +271,17 @@ def _validate_nonneg_decimal_e4(value: str | None, field_name: str) -> None:
         raise ConfigError(f"{field_name} must be non-negative")
 
 
+def _validate_npipe(np: NpipeListenConfig) -> None:
+    if not 1 <= np.backlog <= 16:
+        raise ConfigError(f"agent_listen.npipe.backlog must be in [1, 16], got {np.backlog}")
+    if not 4096 <= np.buffer_bytes <= 1 << 20:
+        raise ConfigError(f"agent_listen.npipe.buffer_bytes must be in [4096, 1048576], got {np.buffer_bytes}")
+    if not 100 <= np.close_linger_ms <= 30000:
+        raise ConfigError(f"agent_listen.npipe.close_linger_ms must be in [100, 30000], got {np.close_linger_ms}")
+    if np.sddl and (len(np.sddl) > 4096 or not np.sddl.isprintable() or not np.sddl.startswith(("D:", "O:", "G:"))):
+        raise ConfigError("agent_listen.npipe.sddl must be a printable SDDL string starting with D:, O: or G:")
+
+
 def validate_config(cfg: GatewayConfig) -> GatewayConfig:
     """Cross-validate parsed GatewayConfig according to §11.3."""
     if not _B36_SINGLE_RE.match(cfg.node_id):
@@ -282,6 +301,7 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
     if not cfg.agent_listen.endpoints:
         raise ConfigError("agent_listen.endpoints must not be empty")
     has_zmq = False
+    seen_pipes: set[str] = set()
     for ep_url in cfg.agent_listen.endpoints:
         try:
             ep = Endpoint.parse(ep_url)
@@ -289,6 +309,13 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
             raise ConfigError(str(exc)) from exc
         if ep.scheme.startswith("zmq"):
             has_zmq = True
+        if ep.scheme == "npipe":
+            # Pipe names are case-insensitive: a second endpoint would trip our own FIRST_PIPE_INSTANCE.
+            key = ep.path.casefold()
+            if key in seen_pipes:
+                raise ConfigError(f"duplicate npipe endpoint name (case-insensitive): {ep_url!r}")
+            seen_pipes.add(key)
+    _validate_npipe(cfg.agent_listen.npipe)
     if has_zmq:
         if importlib.util.find_spec("zmq") is None:
             raise ConfigError("pyzmq not installed")

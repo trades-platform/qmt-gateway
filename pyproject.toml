@@ -46,7 +46,7 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 timeout = 60
-markers = ["e2e", "zmq", "perf", "py36", "contract", "web"]
+markers = ["e2e", "zmq", "perf", "py36", "contract", "web", "npipe"]
 
 [tool.ruff]
 target-version = "py311"
@@ -60,7 +60,7 @@ select = ["E", "F", "W"]
 python_version = "3.11"
 strict = true
 packages = ["qmt_gateway"]
-mypy_path = "src"
+mypy_path = "src:typings"
 
 [[tool.mypy.overrides]]
 module = ["zmq", "zmq.*", "uvloop", "uvloop.*"]

@@ -34,7 +34,7 @@ from qmt_agent.constants import (
 )
 from qmt_agent.framing import FrameDecoder, FrameError, TransportClosed
 from qmt_agent.lease import is_lease_active
-from qmt_agent.link import Conn
+from qmt_agent.link import HANDSHAKE_TIMEOUT_S, Conn
 from qmt_agent.methods import RpcError
 from qmt_agent.normalize import normalize_quote_row
 from qmt_agent.sched import OutboundBuffer
@@ -67,7 +67,6 @@ CRASH_WINDOW_S = 60.0
 CRASH_MAX = 10
 DISCONNECTED_SLICE_S = 0.2
 CONNECT_TIMEOUT_CAP_S = 1.0
-HANDSHAKE_TIMEOUT_S = 10.0
 PREDECESSOR_SETTLE_WINDOW_S = 0.1
 PREDECESSOR_SETTLE_S = 0.05
 DUP_FAST_RETRY_S = 0.5
@@ -271,8 +270,15 @@ class ResidentPump(object):
                     link._active_transport = None
             if transport is not None:
                 transport.close("connect_failed")
+            if link._stop_ev.is_set() or not self.lease_active():
+                # Local shutdown/supersede interrupted connect(): not a gateway failure.
+                return
             log.warning("connect failed: %s", exc)
-            self.backoff_until = mono() + link._backoff.next_delay()
+            if link.note_transport_failure("connect: %s" % exc):
+                delay = link._backoff.floor
+            else:
+                delay = link._backoff.next_delay()
+            self.backoff_until = mono() + delay
             return
 
         link._gen_seq += 1
@@ -331,12 +337,15 @@ class ResidentPump(object):
             return
         code = link._auth_fail_code
         if code is not None:
+            link.failover.on_reachable()
             delay = link._backoff.delay_for_auth_error(code, link._auth_fail_data)
             fast_ok = self.rt._replaced_local_predecessor and not self.dup_fast_retry_used
             if code == E_DUPLICATE_AGENT_INSTANCE and fast_ok:
                 # Gateway may still see our just-superseded local predecessor: retry fast once, not 30s.
                 self.dup_fast_retry_used = True
                 delay = DUP_FAST_RETRY_S
+        elif not conn.acked and not link._stop_ev.is_set() and link.note_transport_failure(reason):
+            delay = link._backoff.floor
         else:
             delay = link._backoff.next_delay()
         self.backoff_until = mono() + delay

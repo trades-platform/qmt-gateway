@@ -206,6 +206,9 @@ class GatewayApp:
     def _on_safe_mode(self, reason: str) -> None:
         self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
 
+    def _on_transport_alert(self, code: str, level: str, msg: str, data: dict[str, Any]) -> None:
+        self.alerts.emit(code, level=level, msg=msg, data=data)
+
     def _rebuild_indices_safe(self) -> None:
         try:
             self.bus.load_from_db()
@@ -255,11 +258,27 @@ class GatewayApp:
             auth_fail_ban_window_s=float(al.auth_fail_ban.window_s),
             auth_fail_ban_s=float(al.auth_fail_ban.ban_s),
             zmq_allow_ips=tuple(al.zmq_allow_ips),
+            npipe_backlog=al.npipe.backlog,
+            npipe_buffer_bytes=al.npipe.buffer_bytes,
+            npipe_sddl=al.npipe.sddl,
+            npipe_close_linger_s=al.npipe.close_linger_ms / 1000.0,
         )
-        for ep_url in al.endpoints:
-            srv = create_server(ep_url, opts, self.agents, limiter=self.limiter, clock=self.clock)
-            await srv.start()
-            self.servers.append(srv)
+        try:
+            for ep_url in al.endpoints:
+                srv = create_server(ep_url, opts, self.agents, limiter=self.limiter, clock=self.clock)
+                srv.alert_fn = self._on_transport_alert
+                await srv.start()
+                self.servers.append(srv)
+        except BaseException:
+            # e.g. a squatted npipe name: release listeners already bound before propagating.
+            for started in self.servers:
+                try:
+                    await started.stop(grace_s=0.1)
+                except Exception:
+                    log.exception("error stopping transport server %s", started.bound_address)
+            self.servers.clear()
+            self._teardown_logging()
+            raise
 
         self._running = True
         if run_ticker:
@@ -318,7 +337,9 @@ class GatewayApp:
         except Exception:
             pass
         self.db.close()
+        self._teardown_logging()
 
+    def _teardown_logging(self) -> None:
         if self._log_listener is not None:
             self._log_listener.stop()
             self._log_listener = None

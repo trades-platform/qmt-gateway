@@ -15,6 +15,9 @@ QUOTE_BATCH_MAX_ROWS = 64
 BROKER_TAG_LEN = 11
 DEFAULT_SYSID_PLACEHOLDERS = ("", "0")
 
+# Canonical local Windows named pipe endpoint: npipe://./pipe/<name> (name matched with re.fullmatch).
+NPIPE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+
 AGENT_VERSION = "1.0.0"
 
 # Message types (Gateway <-> Agent Phase 1)

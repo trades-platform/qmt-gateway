@@ -38,6 +38,9 @@ jobs:
       - name: Mypy strict typecheck
         run: uv run mypy src
 
+      - name: Mypy strict typecheck (Windows-only code paths, e.g. npipe_win.py)
+        run: uv run mypy --platform win32 src
+
       - name: Import-linter architecture contracts
         run: uv run lint-imports
 
@@ -87,7 +90,7 @@ jobs:
       - name: Verify CPython 3.6 runtime and zero-dep unittest suite
         run: |
           python3 --version
-          python3 -m py_compile qmt_agent/*.py tools/qmt_probe/probe_strategy.py tests/agent/test_agent_core.py
+          python3 -m py_compile qmt_agent/*.py tools/qmt_probe/*.py tests/agent/*.py
           PYTHONPATH=. python3 -m unittest discover -s tests/agent -v
 
   test:

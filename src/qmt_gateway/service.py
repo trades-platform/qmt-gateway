@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -49,6 +50,8 @@ from qmt_gateway.protocol.dto import DownloadJobDTO
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.storage.repos import RiskSwitchRow
 import msgspec
+
+log = logging.getLogger("qmt_gateway.service")
 
 DIAG_RPC_METHODS: frozenset[str] = frozenset(
     {
@@ -147,7 +150,15 @@ class GatewayService:
             allow_account_remap=allow_account_remap,
             auth_fail_delay_range=auth_fail_delay_range,
         )
-        await app.start(run_ticker=run_ticker)
+        try:
+            await app.start(run_ticker=run_ticker)
+        except BaseException:
+            # e.g. a squatted npipe name: release the SQLite connection (and WAL files) before propagating.
+            try:
+                await app.stop(grace_s=0.1)
+            except Exception:
+                log.exception("error releasing gateway resources after failed start")
+            raise
         return cls(app)
 
     async def stop(self, grace_s: float = 5.0) -> None:

@@ -1,4 +1,4 @@
-"""Static boundary and architecture invariant checks (T-STA-01..06)."""
+"""Static boundary and architecture invariant checks (T-STA-01..11)."""
 
 from __future__ import annotations
 
@@ -344,3 +344,134 @@ def test_sta_09_resolver_api_specs_literal_and_unique() -> None:
         assert isinstance(canon_node, ast.Constant) and isinstance(canon_node.value, str)
         assert canon_node.value not in seen, f"duplicate canonical in _API_SPECS: {canon_node.value}"
         seen.add(canon_node.value)
+
+
+_FILEIO_CALLS = {("io", "open"), ("os", "open"), ("os", "fdopen"), ("builtins", "open"), ("codecs", "open")}
+_NO_IO_MODULES = ("socket", "select", "selectors", "ssl")
+_LAZY_ONLY_MODULES = ("_winapi", "ctypes")
+
+
+def _npipe_agent_violations(tree: ast.AST) -> list[str]:
+    """T-STA-10 rules for qmt_agent/transport_npipe.py."""
+    out: list[str] = []
+
+    def visit(node: ast.AST, in_func: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            nested = in_func or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            if isinstance(child, ast.Call):
+                fn = child.func
+                if isinstance(fn, ast.Name) and fn.id == "open":
+                    out.append(f"open() call line {child.lineno}")
+                if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    if (fn.value.id, fn.attr) in _FILEIO_CALLS:
+                        out.append(f"{fn.value.id}.{fn.attr}() call line {child.lineno}")
+            mods: list[str] = []
+            if isinstance(child, ast.Import):
+                mods = [a.name for a in child.names]
+            elif isinstance(child, ast.ImportFrom) and child.module:
+                mods = [child.module]
+            for mod in mods:
+                top = mod.split(".")[0]
+                if top in _NO_IO_MODULES:
+                    out.append(f"forbidden import {mod} line {child.lineno}")
+                if top in _LAZY_ONLY_MODULES and not in_func:
+                    out.append(f"module-level import {mod} line {child.lineno}")
+            visit(child, nested)
+
+    visit(tree, False)
+    return out
+
+
+@pytest.mark.contract
+def test_sta_10_agent_npipe_transport_zero_fileio_zero_winsock_lazy_win32() -> None:
+    """T-STA-10: the npipe agent transport never touches builtins.open/socket/select and imports Win32 lazily."""
+    p = AGENT_DIR / "transport_npipe.py"
+    tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+    assert _npipe_agent_violations(tree) == [], f"T-STA-10 violations in {p}"
+    assert _npipe_agent_violations(ast.parse("def f():\n    import _winapi, ctypes\n")) == []
+    for bad in (
+        "import _winapi",
+        "from ctypes import wintypes",
+        "def f():\n    import socket\n",
+        "import select",
+        "def f(p):\n    return open(p)\n",
+        "import io\nio.open('x')\n",
+        "import os\nos.open('x', 0)\n",
+    ):
+        assert _npipe_agent_violations(ast.parse(bad)), f"expected T-STA-10 violation for {bad!r}"
+
+
+def _is_win32_guard(test: ast.expr) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Attribute)
+        and isinstance(test.left.value, ast.Name)
+        and test.left.value.id == "sys"
+        and test.left.attr == "platform"
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq)
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "win32"
+    )
+
+
+_WIN32_ONLY_MODULES = ("_overlapped", "_winapi", "ctypes")
+_WIN32_ONLY_NAMES = ("WinDLL", "windll", "get_last_error")
+
+
+def _win32_guard_violations(tree: ast.AST) -> list[str]:
+    """T-STA-11: Win32-only imports/names must sit inside an ``if sys.platform == "win32":`` body."""
+    out: list[str] = []
+
+    def visit(node: ast.AST, guarded: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(node, ast.If) and _is_win32_guard(node.test):
+                child_guarded = guarded or child in node.body
+            else:
+                child_guarded = guarded
+            mods: list[str] = []
+            if isinstance(child, ast.Import):
+                mods = [a.name for a in child.names]
+            elif isinstance(child, ast.ImportFrom) and child.module:
+                mods = [child.module]
+            for mod in mods:
+                if mod.split(".")[0] in _WIN32_ONLY_MODULES and not child_guarded:
+                    out.append(f"unguarded import {mod} line {child.lineno}")
+            name = child.id if isinstance(child, ast.Name) else child.attr if isinstance(child, ast.Attribute) else None
+            if name in _WIN32_ONLY_NAMES and not child_guarded:
+                out.append(f"unguarded {name} line {getattr(child, 'lineno', '?')}")
+            if name == "windll":
+                line = getattr(child, "lineno", "?")
+                out.append(f"shared ctypes.windll forbidden (use a private WinDLL) line {line}")
+            visit(child, child_guarded)
+
+    visit(tree, False)
+    return out
+
+
+@pytest.mark.contract
+def test_sta_11_gateway_npipe_win32_code_is_platform_guarded() -> None:
+    """T-STA-11: npipe_win.py keeps _overlapped/_winapi/ctypes/WinDLL under the win32 guard; the platform-neutral
+    npipe modules never import them (T-STA-06 imports every module on Linux)."""
+    win = SRC_DIR / "transport" / "npipe_win.py"
+    tree = ast.parse(win.read_text(encoding="utf-8"), filename=str(win))
+    assert _win32_guard_violations(tree) == [], f"T-STA-11 violations in {win}"
+    for neutral in ("npipe.py", "npipe_backend.py"):
+        p = SRC_DIR / "transport" / neutral
+        for mod in _import_modules(ast.parse(p.read_text(encoding="utf-8"), filename=str(p))):
+            assert mod.split(".")[0] not in _WIN32_ONLY_MODULES, f"{p} must not import {mod}"
+    ok = (
+        'import sys\nif sys.platform == "win32":\n'
+        '    import _overlapped\n    import ctypes\n    k = ctypes.WinDLL("k")\n'
+    )
+    assert _win32_guard_violations(ast.parse(ok)) == []
+    for bad in (
+        "import _overlapped",
+        "import sys\nif sys.platform != 'win32':\n    import ctypes\n",
+        "import sys\nif sys.platform == 'win32':\n    pass\nelse:\n    import _winapi\n",
+        "from ctypes import wintypes",
+        "import sys\nif sys.platform == 'win32':\n    import ctypes\n    k = ctypes.windll.kernel32\n",
+        "import ctypes as c\nc.WinDLL('k')\n",
+    ):
+        assert _win32_guard_violations(ast.parse(bad)), f"expected T-STA-11 violation for {bad!r}"

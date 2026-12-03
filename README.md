@@ -19,6 +19,7 @@ uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/age
 uv run python -m unittest discover -s tests/agent
 uv run ruff check src qmt_agent tests tools
 uv run mypy src
+uv run mypy --platform win32 src
 uv run lint-imports
 uv run pytest -q
 ```
@@ -56,8 +57,15 @@ Unzip into `C:\qgw\agent`, configure `agent.json` (see `config/agent.example.jso
 - A strategy rerun or single-file reload is fenced by a process-level generation lease (`sys._qgw_lease`): the old pump stops before it can answer the Gateway's duplicate probe, and stale `stop()` calls never kill the newer generation.
 - Heartbeats keep the existing wire format: `gil_lag_p99_ms` now carries the pump tick jitter p99 (`mode: "resident"`); `PUMP_JITTER` / `DISPATCH_SLOW` alerts flag degradation.
 - Before the first production run, paste `tools/qmt_probe/probe_resident_init.py` into the target terminal (Step 0, default 300s) and post its `[PROBE_RESIDENT] ===== SUMMARY` block to Issue #4.
-- Deployment rules (#7): start QMT through the hook launcher that disables `utils!isAllowedIP` TCP enforcement, verify the `[qmt_agent] boot ... bundle_sha=...` fingerprint line in the QMT log window after pasting (the engine may run a cached strategy file), and stop the old strategy before pasting a new one.
+- Deployment rules (#7): start QMT through the hook launcher (or use the `npipe://` transport below on the same host) that disables `utils!isAllowedIP` TCP enforcement, verify the `[qmt_agent] boot ... bundle_sha=...` fingerprint line in the QMT log window after pasting (the engine may run a cached strategy file), and stop the old strategy before pasting a new one.
 - `bridge` / `direct` remain available for compatibility (`zmq+tcp://` requires one of them because the ZMQ transport needs an I/O thread).
+
+### Same-Host Named Pipe Transport (`npipe://`, Windows)
+
+- When QMT and the Gateway run on the same Windows host, `npipe://./pipe/<name>` avoids Winsock entirely, so it keeps working when the `isAllowedIP` hook fails. The Agent uses the built-in `_winapi` overlapped I/O (no `_ctypes.pyd`, no `builtins.open`, no `socket`/`select`) and works in `resident`, `bridge` and `direct` modes. Only the local host `.` is accepted (remote pipes would go over SMB).
+- Gateway: add the endpoint next to TCP, e.g. `endpoints: ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]` (tuning under `agent_listen.npipe`). Startup fails closed if another process already owns the pipe name; at runtime the Gateway always keeps at least one pipe instance open (a CRITICAL `NPIPE_SQUATTED` alert fires if the name is ever lost). The default DACL allows SYSTEM, Administrators and the Gateway's run-as user (network logons denied, Medium integrity label); if the Gateway runs as a service account or another user, set `agent_listen.npipe.sddl` so the QMT user can connect (an Agent `access denied` error points to this mismatch).
+- Agent, one-line switch: `"gateway_url": "npipe://./pipe/qgw"`. Automatic fallback without stopping the strategy: keep `"gateway_url": "tcp://127.0.0.1:7101"` and add `"gateway_fallback_urls": ["npipe://./pipe/qgw"]` -- 3 consecutive connect failures (or disconnects / handshake timeouts before `register_ack`) rotate to the next URL (sticky, no automatic switch-back; auth/business rejections never trigger it) and an `INFO` `TRANSPORT_FAILOVER` alert reaches the Gateway. Only the first pass over untried URLs reconnects immediately; while every URL is down the rotation keeps the exponential backoff up to `reconnect.cap_s`, and the offline failover alerts are merged into one.
+- Admission gate (#7): run `tools/qmt_probe/probe_resident_init.py` in the target terminal and confirm `(h) npipe_selftest result=PASS` in its SUMMARY before relying on the pipe fallback.
 
 ### Historical Download Threading Note
 

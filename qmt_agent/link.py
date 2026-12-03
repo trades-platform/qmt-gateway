@@ -31,10 +31,14 @@ from qmt_agent.constants import (
 from qmt_agent.framing import ConnectError, TransportClosed
 from qmt_agent.normalize import normalize_quote_row
 from qmt_agent.sched import ThreadedDualPriorityScheduler
+from qmt_agent.transport_npipe import SyncNamedPipeTransport
 from qmt_agent.transport_tcp import SyncTcpTransport
 from qmt_agent.transport_zmq import SyncZmqDealerTransport
 
 log = logging.getLogger("qmt_agent.link")
+
+FAILOVER_THRESHOLD = 3
+HANDSHAKE_TIMEOUT_S = 10.0
 
 
 class AgentBackoff(object):
@@ -77,7 +81,75 @@ class AgentBackoff(object):
             self.attempt = 0
 
 
+class GatewayFailover(object):
+    """Ordered gateway URL failover over (gateway_url + gateway_fallback_urls), driven by transport failures only.
+
+    FAILOVER_THRESHOLD consecutive connect failures or pre-register_ack disconnects rotate to the next candidate
+    (wrapping around). The choice is sticky: a healthy link never switches back. A register_ack or any auth_fail
+    (E_AUTH_FAILED, E_FORBIDDEN, E_DUPLICATE_AGENT_INSTANCE, E_AGENT_QUARANTINED, ...) proves the endpoint is
+    reachable and resets the streak, so business/auth rejections never trigger a failover.
+
+    Only the first pass over the candidates during one outage is a fast switch (``fresh_switch()``): once every
+    candidate failed (the whole gateway is down) rotation continues on the normal exponential backoff.
+    """
+
+    __slots__ = ("candidates", "idx", "streak", "threshold", "failovers", "last_switch", "switches_since_reachable")
+
+    def __init__(self, candidates, threshold=FAILOVER_THRESHOLD):
+        self.candidates = list(candidates)
+        self.idx = 0
+        self.streak = 0
+        self.threshold = max(1, int(threshold))
+        self.failovers = 0
+        self.last_switch = None
+        self.switches_since_reachable = 0
+
+    def current(self):
+        return self.candidates[self.idx]
+
+    def current_url(self):
+        return self.candidates[self.idx][0]
+
+    def on_reachable(self):
+        self.streak = 0
+        self.switches_since_reachable = 0
+
+    def fresh_switch(self):
+        """True while the last switch went to a candidate not yet tried since the gateway was last reachable."""
+        return 0 < self.switches_since_reachable < len(self.candidates)
+
+    def on_failure(self, reason):
+        """Count one transport failure; returns (from_url, to_url) when it switches, else None."""
+        if len(self.candidates) <= 1:
+            return None
+        self.streak += 1
+        if self.streak < self.threshold:
+            return None
+        prev = self.candidates[self.idx][0]
+        self.idx = (self.idx + 1) % len(self.candidates)
+        self.streak = 0
+        self.failovers += 1
+        self.switches_since_reachable += 1
+        nxt = self.candidates[self.idx][0]
+        self.last_switch = (prev, nxt, reason)
+        return prev, nxt
+
+
 _AMBIG = object()
+
+
+def _merge_failover_alert(old_data, new_data):
+    """Coalesce buffered TRANSPORT_FAILOVER alerts into one: first ``initial_from``, latest ``from``/``to``."""
+    data = dict(new_data)
+    if isinstance(old_data, dict):
+        data["initial_from"] = old_data.get("initial_from", old_data.get("from"))
+        data["switches"] = int(old_data.get("switches", 1)) + int(new_data.get("switches", 1))
+    msg = "gateway transport failover %s -> %s (%d switches while offline)" % (
+        data["initial_from"],
+        data["to"],
+        data["switches"],
+    )
+    return msg, data
 
 
 class Conn(object):
@@ -96,6 +168,8 @@ class Conn(object):
         "last_rx_mono",
         "session_id",
         "instance_gen",
+        "acked",
+        "started_mono",
     )
 
     def __init__(self, gen, transport, sched, max_frame_bytes):
@@ -111,6 +185,8 @@ class Conn(object):
         self.last_rx_mono = mono()
         self.session_id = ""
         self.instance_gen = 0
+        self.acked = False
+        self.started_mono = self.last_rx_mono
 
 
 class AgentLink(object):
@@ -136,6 +212,7 @@ class AgentLink(object):
             cap=self.config.reconnect_cap_s,
             stable_reset_s=self.config.reconnect_stable_reset_s,
         )
+        self.failover = GatewayFailover(self.config.gateway_candidates)
         self._hb_interval_s = 1.0
         self._hb_timeout_s = 5.0
         self._last_cb_us = 0
@@ -314,19 +391,26 @@ class AgentLink(object):
 
     def _make_transport(self):
         cfg = self.config
-        if cfg.scheme == "tcp":
+        _url, scheme, host, port, pipe_name = self.failover.current()
+        if scheme == "tcp":
             return SyncTcpTransport(
-                cfg.host,
-                cfg.port,
+                host,
+                port,
                 max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
                 io_timeout_s=cfg.io_timeout_s,
                 keepalive_idle_ms=cfg.keepalive_idle_ms,
                 keepalive_interval_ms=cfg.keepalive_interval_ms,
             )
-        if cfg.scheme == "zmq+tcp":
+        if scheme == "npipe":
+            return SyncNamedPipeTransport(
+                pipe_name,
+                max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
+                io_timeout_s=cfg.io_timeout_s,
+            )
+        if scheme == "zmq+tcp":
             return SyncZmqDealerTransport(
-                cfg.host,
-                cfg.port,
+                host,
+                port,
                 agent_id=cfg.agent_id,
                 max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
                 zmq_max_msg_size=cfg.max_frame_bytes,
@@ -334,7 +418,39 @@ class AgentLink(object):
                 keepalive_idle_ms=cfg.keepalive_idle_ms,
                 keepalive_interval_ms=cfg.keepalive_interval_ms,
             )
-        raise ConnectError("unsupported scheme: %s" % cfg.scheme)
+        raise ConnectError("unsupported scheme: %s" % scheme)
+
+    def note_transport_failure(self, reason):
+        """Feed GatewayFailover and queue TRANSPORT_FAILOVER on a switch.
+
+        Returns True only for a fast switch (first try of that candidate in this outage): the caller then retries
+        at the backoff floor with a reset backoff. Once every candidate failed, rotation keeps the exponential
+        backoff growing towards ``reconnect.cap_s`` instead of hammering a gateway that is down.
+        """
+        switched = self.failover.on_failure(reason)
+        if switched is None:
+            return False
+        prev, nxt = switched
+        fast = self.failover.fresh_switch()
+        if fast:
+            self._backoff.attempt = 0
+        log.warning("gateway transport failover: %s -> %s (%s)", prev, nxt, reason)
+        data = {
+            "from": prev,
+            "to": nxt,
+            "initial_from": prev,
+            "reason": str(reason)[:200],
+            "failovers": self.failover.failovers,
+            "switches": 1,
+        }
+        self.rt.queue_alert(
+            "TRANSPORT_FAILOVER",
+            msg="gateway transport failover %s -> %s" % (prev, nxt),
+            level="INFO",
+            data=data,
+            merge=_merge_failover_alert,
+        )
+        return fast
 
     def _supported_codecs(self):
         out = []
@@ -408,8 +524,15 @@ class AgentLink(object):
                     transport.close("connect_failed")
                     if self._stop_ev.is_set() and hasattr(transport, "join_io"):
                         transport.join_io(0.5)
+                if self._stop_ev.is_set():
+                    # Local shutdown interrupted connect(): not a gateway failure.
+                    break
                 log.warning("connect failed: %s", exc)
-                if self._stop_ev.wait(self._backoff.next_delay()):
+                if self.note_transport_failure("connect: %s" % exc):
+                    delay = self._backoff.floor
+                else:
+                    delay = self._backoff.next_delay()
+                if self._stop_ev.wait(delay):
                     break
                 continue
             except Exception as exc:
@@ -420,8 +543,14 @@ class AgentLink(object):
                     transport.close("connect_error")
                     if self._stop_ev.is_set() and hasattr(transport, "join_io"):
                         transport.join_io(0.5)
+                if self._stop_ev.is_set():
+                    break
                 log.exception("unexpected connect error: %s", exc)
-                if self._stop_ev.wait(self._backoff.next_delay()):
+                if self.note_transport_failure("connect: %s" % exc):
+                    delay = self._backoff.floor
+                else:
+                    delay = self._backoff.next_delay()
+                if self._stop_ev.wait(delay):
                     break
                 continue
 
@@ -526,7 +655,10 @@ class AgentLink(object):
             if self._stop_ev.is_set():
                 break
             if self._auth_fail_code is not None:
+                self.failover.on_reachable()
                 delay = self._backoff.delay_for_auth_error(self._auth_fail_code, self._auth_fail_data)
+            elif not conn.acked and self.note_transport_failure("link lost before register_ack"):
+                delay = self._backoff.floor
             else:
                 delay = self._backoff.next_delay()
             if self._stop_ev.wait(delay):
@@ -548,6 +680,10 @@ class AgentLink(object):
         last_aseq = int(p.get("last_aseq", 0))
         link_epoch = int(p.get("link_epoch", 0))
 
+        # The ack proves this endpoint reachable even if replaying RetxBuffer overflows our own HI queue below:
+        # that local overflow must not count as a transport failure (no failover, normal backoff).
+        conn.acked = True
+        self.failover.on_reachable()
         overflow = False
         with self.emit_lock:
             if last_aseq > self.acked_aseq:
@@ -798,6 +934,7 @@ class AgentLink(object):
 
             timed_out_conn = None
             overflow_conn = None
+            handshake_conn = None
             with self.emit_lock:
                 conn = self.current
                 if conn is not None and conn.live and not conn.closed:
@@ -807,7 +944,16 @@ class AgentLink(object):
                         hb_payload = self.build_hb_payload(disp_q, disp_busy_ms, p99, degraded)
                         if not conn.sched.push_hi(("ctrl", MSG_HB, hb_payload), 512):
                             overflow_conn = conn
+                pending = self._active_conn
+                if pending is not None and not (pending is conn or pending.live or pending.acked or pending.closed):
+                    # Connected but no register_ack (silent peer / blackholed stream): recv_frame() alone would
+                    # wait forever and never reach the failover; mirrors the resident pump's handshake_timeout.
+                    if (now_m - pending.started_mono) >= max(HANDSHAKE_TIMEOUT_S, self.config.io_timeout_s):
+                        handshake_conn = pending
 
+            if handshake_conn is not None:
+                log.warning("gateway handshake timeout on gen=%d", handshake_conn.gen)
+                self.request_disconnect(handshake_conn, "handshake_timeout")
             if timed_out_conn is not None:
                 log.warning("gateway heartbeat timeout on gen=%d", timed_out_conn.gen)
                 self.request_disconnect(timed_out_conn, "hb_timeout")
