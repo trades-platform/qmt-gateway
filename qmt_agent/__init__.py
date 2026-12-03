@@ -416,8 +416,12 @@ class AgentRuntime(object):
     def _active_secrets(self):
         return _collect_active_secrets(self.config.auth_token)
 
-    def queue_alert(self, code, msg="", level="WARNING", data=None):
-        """Emit alert immediately if link is live, otherwise buffer until register_ack (§4.4)."""
+    def queue_alert(self, code, msg="", level="WARNING", data=None, merge=None):
+        """Emit alert immediately if link is live, otherwise buffer until register_ack (§4.4).
+
+        ``merge(old_data, new_data) -> (msg, data)`` coalesces a buffered alert with the same code in place, so a
+        recurring alert occupies at most one of the 64 offline slots.
+        """
         sent = False
         with self.link.emit_lock:
             conn = self.link.current
@@ -427,6 +431,12 @@ class AgentRuntime(object):
             sent = True
         if not sent:
             with self._pending_alerts_lock:
+                if merge is not None:
+                    for i, (c, _msg, _level, old) in enumerate(self._pending_alerts):
+                        if c == code:
+                            mmsg, mdata = merge(old, data)
+                            self._pending_alerts[i] = (code, mmsg, level, mdata)
+                            return
                 if len(self._pending_alerts) < 64:
                     self._pending_alerts.append((code, msg, level, data))
 
@@ -1128,6 +1138,8 @@ class AgentRuntime(object):
             "trade_callback_mode": self.config.trade_callback_mode,
             "lease_gen": self.lease_gen,
             "pump": self.pump.stats() if self.pump is not None else None,
+            "gateway_url_active": self.link.failover.current_url(),
+            "transport_failovers": self.link.failover.failovers,
         }
 
     # ---- M-thread guarded callbacks (§5.4, §5.8, §4.5) ----

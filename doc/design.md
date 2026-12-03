@@ -187,6 +187,9 @@ qmt-gateway/
 │   │   ├── sched.py               # DualPriorityScheduler（drop_lo、lo_max_keys、单一唤醒事件）
 │   │   ├── tcp.py                 # TcpServerTransport / TcpClientTransport（客户端供测试）
 │   │   ├── zmq_router.py          # ZmqRouterServerTransport / ZmqDealerClientTransport（可选依赖）
+│   │   ├── npipe.py               # NpipeReactor / NpipeServerTransport / NpipeClientTransport（§3.10，平台无关）
+│   │   ├── npipe_backend.py       # PipeServerBackend 协议、PipeError、Win32 错误码（平台无关）
+│   │   ├── npipe_win.py           # WinIocpBackend（_overlapped + 私有 ctypes WinDLL；仅 win32 守卫块内）
 │   │   ├── limits.py              # 连接总数 / 预鉴权 / 单 IP 上限与封禁表
 │   │   ├── sockopts.py / backoff.py / registry.py
 │   ├── protocol/
@@ -222,6 +225,7 @@ qmt-gateway/
 │   ├── framing.py / codec.py / sockopts.py
 │   ├── transport_tcp.py           # SyncTcpTransport
 │   ├── transport_zmq.py           # SyncZmqDealerTransport（仅 import zmq 成功时可用）
+│   ├── transport_npipe.py         # SyncNamedPipeTransport（内建 _winapi Overlapped，§3.10）
 │   ├── sched.py                   # 线程版 DualPriorityScheduler
 │   ├── link.py                    # 连接代际、register、心跳、RetxBuffer、emit_lock
 │   ├── journal.py / dispatcher.py / methods.py / normalize.py
@@ -229,10 +233,13 @@ qmt-gateway/
 │   └── entry_template.py          # 粘贴进 QMT 策略编辑器的入口
 ├── tests/
 │   ├── unit/ component/ agent/ e2e/ contract/ perf/
+│   ├── agent/fake_npfs.py         # 假 NPFS 内核（Py3.6）：Agent PipeIo + Gateway IOCP 后端，UAF/句柄泄漏探针（§3.10.6）
 │   └── fixtures/wire_golden/      # 语言中立黄金向量（§12.8）
+├── typings/_overlapped.pyi        # typeshed 缺失的 _overlapped 最小 stub（mypy --platform win32）
 ├── tools/
 │   ├── run_mock_agent.py / package_agent.py / gen_token.py
-│   └── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
+│   ├── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
+│   └── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
 └── deploy/
     ├── windows/README_NSSM.md, install_gateway_service.ps1
     └── linux/qmt-gateway.service
@@ -338,10 +345,11 @@ forbidden_modules = ["zmq"]
 |---|---|:-:|---|
 | `tcp://0.0.0.0:7101` | `TcpServerTransport` / Agent `SyncTcpTransport` | P1 | 原生 TCP + 4B 帧，零依赖 |
 | `zmq+tcp://0.0.0.0:7111` | `ZmqRouterServerTransport` / Agent `SyncZmqDealerTransport` | P1 | 可选 pyzmq；**必须** 配置 `allow_ips` |
+| `npipe://./pipe/qgw` | `NpipeServerTransport` / Agent `SyncNamedPipeTransport` | P1 | Windows 同机命名管道，零依赖；不经 Winsock/Hook；仅本机 `.`（§3.10） |
 | `unix:///run/qgw/s.sock` | `UdsServerTransport` | 〔P2+〕 | 策略同机接入 |
 | `zmqpub+tcp://…` / `zmqpub+ipc://…` | `ZmqXPubQuotePublisher` | 〔P2+〕 | split 行情通道 |
 
-`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler)`。`zmq+*` 仅在 `import zmq` 成功时注册；未安装却配置 → 启动失败（`ConfigError("pyzmq not installed")`）。
+`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler)`。`zmq+*` 仅在 `import zmq` 成功时注册；未安装却配置 → 启动失败（`ConfigError("pyzmq not installed")`）。`npipe` 始终注册（不覆盖测试注入的工厂）；默认后端在非 Windows 上 `start()` 抛 `ConfigError("npipe:// endpoints require Windows")`，因此 Linux 上可做配置校验与 Fake 后端测试。
 
 ### 3.2 异步 SPI（Gateway，Python 3.11+）
 
@@ -463,6 +471,8 @@ payload 首字节：0x7B '{' → JSON（禁止前导空白）；0x80–0x8F / 0x
 | `auth_fail_ban` | 60s 内 5 次 → 封禁 300s | 封禁期 accept 即关 |
 
 ZMQ 监听端：libzmq 不暴露单对端连接控制，故强制 `allow_ips`（ZAP IP 白名单，`zmq.auth.asyncio.AsyncioAuthenticator`），并以 socket monitor 的 `EVENT_ACCEPTED/EVENT_DISCONNECTED` 统计连接数用于告警；预鉴权身份数仍由协议层按上表限制。
+
+npipe 监听端（§3.10）与 TCP/ZMQ 共用同一个 `ConnectionLimiter`；其 `remote_ip` 为 `npipe:pid=<GetNamedPipeClientProcessId>`（取不到时 `npipe:pid=?`），与 `127.0.0.1` 命名空间隔离：一个 token 配错的 npipe Agent 不会封禁回环 TCP Agent，Hook 引起的 TCP 封禁也不会波及 npipe 兜底链路。PID 可被同信任域进程伪造，只作公平性计数桶，不作身份。
 
 ### 3.7 重连退避（指数 + Full Jitter）
 
@@ -643,6 +653,60 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
 * 指标：`hi_backlog_bytes`、`lo_keys`、`coalesced_total`、`lo_evicted_total`、`hi_queue_delay_p99`。
 
 ---
+
+### 3.10 Windows 命名管道传输（`npipe://`）
+
+同机 Agent 不经 Winsock（因此不受 QMT `utils!isAllowedIP` Hook 影响）连接网关的零依赖通道，既可单独使用，也可作为 `gateway_fallback_urls` 的自动兜底（§5.12）。
+
+#### 3.10.1 URI 与配置
+
+* 唯一规范形 `npipe://./pipe/<name>`，`name` 匹配 `NPIPE_NAME_PATTERN = ^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`（`re.fullmatch`；常量双端同步并纳入 T-CON-08 parity）。host 只允许 `.`：远程主机会走 SMB 并可能发送 NTLM 凭据，故拒绝；同时拒绝 `%?#;@\`、空白/控制字符、userinfo/port、非 `/pipe/` 前缀与路径分隔符。
+* Gateway `Endpoint` 追加 `path`（管道名）与 `pipe_path`（`\\.\pipe\<name>`）；`validate_config` 对管道名 `casefold()` 去重（名字大小写不敏感，否则第二个端点会被自己的 `FILE_FLAG_FIRST_PIPE_INSTANCE` 拒绝）。
+* `agent_listen.npipe`：`backlog`（预投递监听实例 1..16，默认 4）、`buffer_bytes`（4096..1048576，默认 65536）、`sddl`（空 = 自动 DACL）、`close_linger_ms`（优雅关闭写排空上限 100..30000，默认 2000）。
+* 分帧：`PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT`，与 TCP 完全相同的 uint32_be 帧；读写切片 ≤ 64 KiB、每方向至多一个在途写。不使用 MESSAGE 模式（32 MiB 单条消息占用内核内存、且破坏 `OutboundBuffer` 的偏移续写）。
+
+#### 3.10.2 Gateway：IOCP 反应器 + asyncio 适配器
+
+不使用 `loop.start_serving_pipe`（Selector loop 上不可用，且无法设置 REJECT_REMOTE/DACL/预投递实例）。每个端点一个 `qgw-npipe-<name>` 反应器线程独占所有 Win32 句柄、overlapped op 与完成端口；loop 线程只经 `deque + 唤醒包` 投递命令（write/close/abort/kick/stop），反应器经 `call_soon_threadsafe` 回送事件，因此与 Selector/Proactor/uvloop 无关。`_NpipeStreamTransport(asyncio.Transport)` 让 `NpipePeerSession(TcpPeerSession)` 原样复用 HI/LO 写调度、慢消费者 abort、关闭前冲刷 HI 控制帧与统计。
+
+| 规则 | 内容 |
+|---|---|
+| R1 | 已发起的 op 一直登记在 `_inflight`，直到其完成包出队（未设 SKIP_COMPLETION_PORT_ON_SUCCESS：同步成功也会投递完成包） |
+| R2/R3 | 发起即失败（ReadFile 109、ConnectNamedPipe 232）与 `ERROR_PIPE_CONNECTED` 均无完成包，就地处理 |
+| R4 | 唤醒包使用非 0 cookie、completion key 0（`_overlapped` 的 GQCS 遇 NULL overlapped 抛错；key 0 不会被误当句柄关闭） |
+| R6/R7 | 仅反应器线程调用 Win32；CloseHandle 时允许仍有在途 op，其完成包照常到达 |
+| 锚定不变量 | 先补位再交付/关闭：失败或断开的实例只在其替补实例创建后才关闭；关闭本进程最后一个实例前先无视退避强制补位一次，仍失败则把它留作 `_anchor_h`（不再读写，替补建成后才 CloseHandle），运行期名字恒由本进程 ≥1 个实例占住、不存在可被抢注的 0 实例窗口；万一实例数归零，重建时重新带 FIRST 标志，若被抢注则停止接入并经 `ServerTransport.alert_fn` 上报 CRITICAL `NPIPE_SQUATTED`（`GatewayApp` 接入 `AlertSink`） |
+| 读额度 | `RX_CREDIT = 1 MiB`：反应器只写 `posted`，loop 只写 `consumed`；`pause_reading` 不再消费，额度耗尽即停止发起读（双重检查 `blocked` 防丢唤醒），asyncio pause 语义严格成立 |
+| 读/EOF | EOF 只由 109/232/233/64 表示：成功读到 0 字节是对端的 0 长度写，重新发起读；带数据的 109 先投递尾包再 EOF；发起读即遇 EOF（R2）与完成包 EOF 同走 `pipe_eof`，暂停期间已缓冲的帧在 `resume_reading` 后先交付再 `eof_received`；非 EOF 读写错误以 `OSError(reason)` 传给 `connection_lost` |
+| 写水位 | 适配器在缓冲 `>= high`（而非 asyncio 的 `> high`）时 `pause_writing`，与 `TcpPeerSession` 仅在 `< lo_write_watermark` 时发 LO 严格互补（恰好 64 KiB 不会卡死 LO）；`NpipePeerSession` 另登记 `hi_write_watermark` 唤醒，写完成跨越该水位时唤醒写协程 |
+| 关闭 | 优雅关闭：取消读 → 排空写队列（`close_linger_ms` 超时转 abort）→ CloseHandle，**不** DisconnectNamedPipe（会丢弃已缓冲的 auth_fail/bye）；abort：CancelIoEx + DisconnectNamedPipe + CloseHandle |
+| 停止 | stop_listen → 会话优雅关闭（grace）→ abort 剩余 → 反应器取消全部 I/O 并等待 `_inflight` 清空（≤5s，超时的 op 移入 `_LEAKED` 永久持有，宁泄漏不 UAF）→ 关闭端口 → join 线程 |
+
+`start()` 在反应器线程启动前以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建首实例：名字已被占用（ACCESS_DENIED）即 `ConfigError("npipe name ... already in use")`，fail-closed；`GatewayApp.start` 会释放此前已绑定的监听端点再抛出。`WinIocpBackend` 仅在 `transport/npipe_win.py` 的 `if sys.platform == "win32":` 块内使用 `_overlapped` 与私有 `ctypes.WinDLL(..., use_last_error=True)`（显式 argtypes/restype），由 `mypy --platform win32 src` 与 `typings/_overlapped.pyi` 类型检查（T-STA-11）。
+
+#### 3.10.3 Agent：`SyncNamedPipeTransport`（内建 `_winapi`）
+
+主后端是 CPython 内建（编进 python3x.dll）的 `_winapi` overlapped I/O，而非可能被嵌入式发行版裁掉的 `_ctypes.pyd`；不调 `builtins.open`（S1/S2 沙箱可用）、不 import `socket/select`（T-STA-10）。`pipe_io` 构造参数与 `set_default_pipe_io(factory)` 是跨平台测试接缝；非 Windows 且未注入时 `connect` 抛 `ConnectError` 并走正常退避。API 与 `SyncTcpTransport` 同形：resident 用 `recv_some`/`send_nonblocking`（零线程），bridge/direct 用 `recv_frame`（reader）与 `send_frame`（writer）并发（必须 `FILE_FLAG_OVERLAPPED`，同步句柄会串行化同一文件对象上的所有 I/O）。
+
+| # | 3.6 `_winapi` 语义陷阱 | 规则 |
+|---|---|---|
+| W1 | `cancel()` 立即清 `pending`，内核可能尚未完成取消 | cancel 后必须 `WaitForSingleObject(op.event)` 确认完成才可丢弃 op |
+| W2 | `GetOverlappedResult` 遇 109 抛异常 | 包装为 `PipeIoError(winerror)` 并映射 EOF（109/232/233/64） |
+| W3 | 同步成功后直接 `getbuffer()` 抛 ValueError | 同步完成也先 `GetOverlappedResult(False)` |
+| W4 | ReadFile 发起即失败直接抛 | 映射为 EOF/错误关闭 |
+| W5 | 主线程 `WaitForMultipleObjects` 混入 SIGINT 事件 | 只用 `WaitForSingleObject` |
+| W6 | 句柄关闭后 dealloc 仍释放 op | 顺序固定：cancel → 等待 → CloseHandle → 丢弃 |
+| W7 | 每个 Overlapped 自带手动复位事件 | 无需另行管理事件 |
+
+生命周期不变量：I1 句柄只在 `users == 0` 后关闭一次（`_enter/_leave` 引用计数，最后离开者回收）；I2 op 在内核确认完成前始终被 `_rx_op/_tx_op/_GRAVEYARD` 引用；I3 发起与登记在同一把锁内、关闭后不再发起；I4 每方向至多一个在途 op。`recv_some(0.0)` 超时不取消在途读，下一拍直接等待同一个 op；该 op 按发起时的 `max_bytes` 分配，超出本次 `max_bytes` 的字节暂存、下次优先返回；非我方 995 重新发起读；写在途超过 `io_timeout_s` → `send_timeout`。`send_frame` 是阻塞 sendall 语义：每片（含最后一片）都等到写完成才继续/返回（每片 `io_timeout_s` 零进展判 `send_timeout`），随后的 `close()` 不会截断已返回的帧。打开参数 `GENERIC_READ | FILE_WRITE_DATA`（`GENERIC_WRITE` 隐含 `FILE_CREATE_PIPE_INSTANCE`）与 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`（伪服务端无法冒充 QMT 用户）；`PIPE_BUSY` 时以 ≤100ms 切片 `WaitNamedPipe`（不可中断、不传 0）后重试 CreateFile。
+
+#### 3.10.4 安全
+
+`PIPE_REJECT_REMOTE_CLIENTS` + DACL 拒绝 `NU` + Agent 只接受 host `.` 三层远程隔离；自动 SDDL `D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<网关运行用户 SID>)S:(ML;;NW;;;ME)`（用运行用户 SID 而非 OW，Medium 标签使网关是否提权不影响结果）；网关以服务账号等其他用户运行时用 `agent_listen.npipe.sddl` 覆盖并加入 QMT 运行用户（授予第三方请用 `0x12008b` 而非 `GA`，防植入伪实例）。句柄不可继承；`ACCESS_DENIED` 时 Agent 提示"运行用户或提权状态可能与 QMT 不一致"。
+
+#### 3.10.5 跨平台可测性
+
+`tests/agent/fake_npfs.py`（Py3.6 语法）是一份假 NPFS 内核：同时提供 Agent 侧 `FakeAgentPipeIo`（复刻 W1–W4）与网关侧 `FakeServerBackend`（IOCP 完成包语义），带配额的字节队列、`PIPE_BUSY`/`WaitNamedPipe`、抢注、断开、`force_pending`、`max_read_chunk` 半包、`delay_completion_ms`、`spurious_abort`、`cancel_stuck`、0 长度写、`fold_eof_tail`（109 携带尾包）等注入；每个 op 注册 `weakref.finalize`，内核仍持有时被回收即记为 UAF，Agent 带在途 op 关句柄、完成端口带未完成 op 关闭与句柄泄漏都会在 `assert_clean()` 中失败。Linux 跑全部 Fake 用例（T-NP-01..18），Windows CI 另跑真内核管道、Selector/Proactor 双 loop（T-NP-11）、200 次建连句柄数回归（T-NP-12）与 S1/S2 沙箱（T-NP-15）。实机准入：`tools/qmt_probe/probe_resident_init.py` 的 `(h) npipe_selftest` 在 QMT 进程内完成一次本地管道回环，PASS 后才能宣称"Hook 失效可由 npipe 兜底"；探针异常路径同样遵守 W6（未完成的 `ConnectNamedPipe`/读写 op 先 cancel → 等待 → `GetOverlappedResult` 再 CloseHandle，2s 内无法确认则连同句柄收入 `_PROBE_PARKED` 永不关闭）。
 
 ## 4. 协议层（Protocol Layer）
 
@@ -1263,6 +1327,7 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "agent_id": "htsc-01",
   "provider": "htsc",
   "gateway_url": "tcp://192.168.1.10:7101",
+  "gateway_fallback_urls": [],
   "auth_token": "<≥32 chars>",
   "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"},
                {"broker_account_id": "8880002", "account_type": "CREDIT"}],
@@ -1302,6 +1367,7 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "quote_release_budget_ms": 20
 }
 ```
+网关地址：`gateway_url` 支持 `tcp://`、`zmq+tcp://`、`npipe://./pipe/<name>`（§3.10，同机 Windows 命名管道，resident/bridge/direct 均可用，单行切换即可绕开 Winsock Hook）。可选 `gateway_fallback_urls`（≤8 个，默认 `[]`，与 `gateway_url` 同样校验、去重；resident 下主备均禁止 `zmq+tcp`）构成有序候选列表：当前地址连续 3 次建连失败、或在收到 `register_ack` 之前即断开，就轮转到下一个候选（循环），粘滞保持、不自动回切；任何 `auth_fail`（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_DUPLICATE_AGENT_INSTANCE`/`E_AGENT_QUARANTINED` 等）与 `register_ack`（即使随后本地重放 RetxBuffer 触发 `hi_overflow`）都证明链路可达并清零计数，因此鉴权/业务拒绝永不触发切换；鉴权前 `max(10s, io_timeout_s)` 收不到 `register_ack` 判 `handshake_timeout` 计一次失败（resident 泵与线程化 `_hb_loop` 一致），本地停机打断建连不计失败。本轮离线首次切到尚未尝试的候选时退避清零、以 50ms 下限立即重连；所有候选都失败一轮（网关整体不可达）后继续轮转但保持指数退避增长至 `reconnect.cap_s`。每次切换缓冲一条 `INFO` 级 `TRANSPORT_FAILOVER` 告警（`data={from,to,initial_from,reason,failovers,switches}`），离线期间按 code 原地合并为一条（保留首次 `initial_from` 与最新 `to`，不挤占 64 条离线告警缓冲），在新链路 `register_ack` 后送达；`sys.info` 报告 `gateway_url_active` 与 `transport_failovers`。`gateway_fallback_urls` 去重按 scheme/host 小写与管道名 `casefold()` 归一。resident 泵与线程化 `link_loop` 行为一致。典型兜底：`"gateway_url": "tcp://127.0.0.1:7101", "gateway_fallback_urls": ["npipe://./pipe/qgw"]`（网关同时监听两者）。
 resident 相关（均可选）：`dispatch_mode`（`resident` 默认 / `bridge` / `direct`；`resident` 与 `zmq+tcp` 互斥）、`resident_blocking`（bool，默认 true：入口模板在 `init` 内 `run_forever()`；false 供测试/自定义驱动逐拍调用 `rt.pump_once(timeout_s)`）、`pump_interval_s`（IDLE 拍上限，默认 0.2）、`quote_poll_interval_s`（`get_full_tick` 保底轮询周期，默认 0.2）；resident 下 `trade_callback_mode` 默认 `hybrid`（另可选 `cache_poll`：cache 为唯一事件源），`download_thread` 固定为 `main`，`bridge_*`、`subscribe_thread`、`gil_switch_interval_s` 被忽略。
 新增配置项均可选：`log_ring_capacity`(100..10000)、`log_console_level`(DEBUG/INFO/WARNING/ERROR/OFF)、`x_layer_enabled`(bool)、`credit_compact_kind`(非空 ≤32 字符)、`sync_strategy_remark`(bool)、`cancel_precheck`(`off`/`on_fail`)、`trade_callback_mode`(`hooks`/`hybrid`/`cache_poll`)、`download_thread`(`worker`/`main`，其中 `main` 会阻塞 M 线程，仅作跨线程不安全时的回退)、`download_queue_max`(1..64)、`quote_release_budget_ms`(1..200，仅 `stop()` 路径；`boot()` 路径固定 2ms)。`RetxBuffer` 容量固定 4096。`gateway_url` 为 `zmq+tcp://` 而 pyzmq 不可用时启动失败。同一资金号在一个 Agent 内只能配置一种类型，除非确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
 
@@ -2493,7 +2559,7 @@ database:
   path: /var/lib/qgw/gateway.db
   event_retention_days: 5
 agent_listen:
-  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"
+  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"、同机兜底 "npipe://./pipe/qgw"（§3.10）
   zmq_allow_ips: ["192.168.1.21", "192.168.1.22"]   # 使用 zmq+ 端点时必填
   codec_preference: [json, msgpack]
   max_frame_bytes: 33554432
@@ -2506,6 +2572,7 @@ agent_listen:
   flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
   rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
                     query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+  npipe: {backlog: 4, buffer_bytes: 65536, sddl: "", close_linger_ms: 2000}   # 仅 npipe:// 端点生效；sddl 空=自动
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
   gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}
@@ -2565,7 +2632,7 @@ logging: {dir: /var/log/qgw, level: INFO, json: true}
 
 ### 11.3 交叉校验
 
-`node_id` 匹配 `^[0-9A-Z]$`；每个 `auth_token` ≥32 字符且全局互不相同；逻辑 `account_id` 匹配 `^[a-z0-9_]{1,32}$`；`(provider, broker_account_id, account_type)` 全局唯一；同一 Agent 内同一资金号只能出现一种类型；账户引用的 Agent 必须存在；`remark_max_len ≥ 11`；`zmq+*` 端点要求 pyzmq 可导入且 `zmq_allow_ips` 非空；`trading_hours` 格式正确且不重叠；`grace_ms ≥ 2 × requery_ms`；风控账户键必须是已配置的逻辑账户；金额字符串为非负十进制且 ≤4 位小数；`quotes.source_agents` 必须存在。
+`node_id` 匹配 `^[0-9A-Z]$`；每个 `auth_token` ≥32 字符且全局互不相同；逻辑 `account_id` 匹配 `^[a-z0-9_]{1,32}$`；`(provider, broker_account_id, account_type)` 全局唯一；同一 Agent 内同一资金号只能出现一种类型；账户引用的 Agent 必须存在；`remark_max_len ≥ 11`；`zmq+*` 端点要求 pyzmq 可导入且 `zmq_allow_ips` 非空；`npipe://` 端点为规范形且管道名大小写不敏感去重，`agent_listen.npipe` 取值在范围内（§3.10.1）；`trading_hours` 格式正确且不重叠；`grace_ms ≥ 2 × requery_ms`；风控账户键必须是已配置的逻辑账户；金额字符串为非负十进制且 ≤4 位小数；`quotes.source_agents` 必须存在。
 
 Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
 

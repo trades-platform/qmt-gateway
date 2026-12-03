@@ -2,6 +2,7 @@
   "agent_id": "htsc-01",
   "provider": "htsc",
   "gateway_url": "tcp://192.168.1.10:7101",
+  "gateway_fallback_urls": [],
   "auth_token": "REPLACE_WITH_AT_LEAST_32_CHARS_SECRET_TOKEN",
   "accounts": [
     {"broker_account_id": "8880001", "account_type": "STOCK"},

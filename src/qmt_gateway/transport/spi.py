@@ -3,16 +3,46 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Iterable
+import re
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import urlparse
+
+from qmt_gateway.constants import NPIPE_NAME_PATTERN
+
+_NPIPE_NAME_RE = re.compile(NPIPE_NAME_PATTERN)
+_NPIPE_FORBIDDEN_CHARS = frozenset("%?#;@\\")
+NPIPE_PREFIX = "\\\\.\\pipe\\"
 
 
 class Prio(IntEnum):
     HI = 0  # Reliable FIFO: rpc_req/rpc_resp/register_ack/ev_ack/hb/reliable events
     LO = 1  # Coalescable: quote, account_update, position_update (must carry coalesce_key)
+
+
+def parse_npipe_name(url: str) -> str:
+    """Validate canonical ``npipe://./pipe/<name>`` and return ``<name>`` (mirrors qmt_agent.compat)."""
+    for ch in url:
+        if ord(ch) <= 0x20 or ord(ch) >= 0x7F or ch in _NPIPE_FORBIDDEN_CHARS:
+            raise ValueError(f"invalid character in npipe url {url!r} (canonical form: npipe://./pipe/<name>)")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "npipe":
+        raise ValueError(f"not an npipe url: {url!r}")
+    if parsed.netloc != ".":
+        if not parsed.netloc:
+            raise ValueError(f"npipe url requires the local host '.': use npipe://./pipe/<name> (got {url!r})")
+        raise ValueError(f"npipe url host must be '.' (remote pipes are forbidden): {url!r}")
+    if parsed.params or parsed.query or parsed.fragment:
+        raise ValueError(f"npipe url must not carry params/query/fragment: {url!r}")
+    path = parsed.path or ""
+    if not path.startswith("/pipe/"):
+        raise ValueError(f"npipe url path must be /pipe/<name>: {url!r}")
+    name = path[len("/pipe/") :]
+    if not _NPIPE_NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid npipe name {name!r} (allowed: {NPIPE_NAME_PATTERN}): {url!r}")
+    return name
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +51,11 @@ class Endpoint:
     scheme: str
     host: str
     port: int
+    path: str = ""  # npipe: pipe name without the \\.\pipe\ prefix
+
+    @property
+    def pipe_path(self) -> str:
+        return NPIPE_PREFIX + self.path
 
     @classmethod
     def parse(cls, url: str) -> Endpoint:
@@ -34,7 +69,9 @@ class Endpoint:
             if not host or port is None or port < 0 or port > 65535:
                 raise ValueError(f"invalid host/port in endpoint URL: {url!r}")
             return cls(raw=url, scheme=scheme, host=host, port=port)
-        raise ValueError(f"unsupported Phase 1 endpoint scheme {scheme!r}: {url!r}")
+        if scheme == "npipe":
+            return cls(raw=url, scheme="npipe", host=".", port=0, path=parse_npipe_name(url))
+        raise ValueError(f"unsupported endpoint scheme {scheme!r}: {url!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +109,10 @@ class TransportOptions:
     auth_fail_ban_window_s: float = 60.0
     auth_fail_ban_s: float = 300.0
     zmq_allow_ips: tuple[str, ...] = ()
+    npipe_backlog: int = 4
+    npipe_buffer_bytes: int = 64 << 10
+    npipe_sddl: str = ""
+    npipe_close_linger_s: float = 2.0
 
 
 class PeerSession(abc.ABC):
@@ -144,6 +185,8 @@ class ServerTransport(abc.ABC):
         self.ep = ep
         self.opts = opts
         self.handler = handler
+        # Structured transport alerts (code, level, msg, data) for the gateway AlertSink, wired by GatewayApp.
+        self.alert_fn: Callable[[str, str, str, dict[str, Any]], None] | None = None
 
     @abc.abstractmethod
     async def start(self) -> None: ...

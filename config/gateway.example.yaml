@@ -4,7 +4,7 @@ database:
   path: /var/lib/qgw/gateway.db
   event_retention_days: 5
 agent_listen:
-  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"
+  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"、同机兜底 "npipe://./pipe/qgw"
   zmq_allow_ips: ["192.168.1.21", "192.168.1.22"]   # 使用 zmq+ 端点时必填
   codec_preference: [json, msgpack]
   max_frame_bytes: 33554432
@@ -17,6 +17,7 @@ agent_listen:
   flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
   rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
                     query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+  npipe: {backlog: 4, buffer_bytes: 65536, sddl: "", close_linger_ms: 2000}   # 仅 npipe:// 端点生效；sddl 空=自动
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
   gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}

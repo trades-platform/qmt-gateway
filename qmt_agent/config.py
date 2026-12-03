@@ -5,8 +5,10 @@ import json
 import math
 import sys
 
-from qmt_agent.compat import has_zmq, parse_gateway_url
+from qmt_agent.compat import has_zmq, parse_gateway_endpoint
 from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
+
+MAX_GATEWAY_FALLBACK_URLS = 8
 
 
 class AgentConfigError(ValueError):
@@ -21,6 +23,9 @@ class AgentConfig(object):
         "scheme",
         "host",
         "port",
+        "pipe_name",
+        "gateway_fallback_urls",
+        "gateway_candidates",
         "auth_token",
         "accounts",
         "codecs",
@@ -71,11 +76,37 @@ class AgentConfig(object):
         self.provider = _req_str(data, "provider")
         self.gateway_url = _req_str(data, "gateway_url")
         try:
-            self.scheme, self.host, self.port = parse_gateway_url(self.gateway_url)
+            self.scheme, self.host, self.port, self.pipe_name = parse_gateway_endpoint(self.gateway_url)
         except ValueError as exc:
             raise AgentConfigError(str(exc))
 
-        if self.scheme == "zmq+tcp" and not has_zmq():
+        raw_fallbacks = data.get("gateway_fallback_urls", [])
+        if not isinstance(raw_fallbacks, list) or len(raw_fallbacks) > MAX_GATEWAY_FALLBACK_URLS:
+            raise AgentConfigError(
+                "gateway_fallback_urls must be a list of at most %d URLs" % MAX_GATEWAY_FALLBACK_URLS
+            )
+        # Ordered failover candidates (url, scheme, host, port, pipe_name); index 0 is gateway_url.
+        candidates = [(self.gateway_url, self.scheme, self.host, self.port, self.pipe_name)]
+        seen = set([_endpoint_key(candidates[0][1:])])
+        fallbacks = []
+        for item in raw_fallbacks:
+            if not isinstance(item, str) or not item.strip():
+                raise AgentConfigError("gateway_fallback_urls entries must be non-empty strings")
+            url = item.strip()
+            try:
+                parsed = parse_gateway_endpoint(url)
+            except ValueError as exc:
+                raise AgentConfigError("gateway_fallback_urls: %s" % exc)
+            key = _endpoint_key(parsed)
+            if key in seen:
+                raise AgentConfigError("gateway_fallback_urls: duplicate gateway URL %r" % (url,))
+            seen.add(key)
+            fallbacks.append(url)
+            candidates.append((url,) + tuple(parsed))
+        self.gateway_fallback_urls = fallbacks
+        self.gateway_candidates = candidates
+
+        if any(c[1] == "zmq+tcp" for c in candidates) and not has_zmq():
             raise AgentConfigError("gateway_url uses zmq+tcp:// but pyzmq is not installed")
 
         self.auth_token = _req_str(data, "auth_token")
@@ -122,10 +153,10 @@ class AgentConfig(object):
         if self.dispatch_mode not in ("resident", "bridge", "direct"):
             raise AgentConfigError("dispatch_mode must be 'resident', 'bridge' or 'direct'")
         resident = self.dispatch_mode == "resident"
-        if resident and self.scheme == "zmq+tcp":
+        if resident and any(c[1] == "zmq+tcp" for c in self.gateway_candidates):
             # The ZMQ transport needs a dedicated background I/O thread (qgw-zmq-io) (Issue #4).
             raise AgentConfigError(
-                "dispatch_mode 'resident' requires a tcp:// gateway_url (zmq+tcp needs an I/O thread)"
+                "dispatch_mode 'resident' requires tcp:// or npipe:// gateway URLs (zmq+tcp needs an I/O thread)"
             )
 
         self.subscribe_thread = str(data.get("subscribe_thread", "main"))
@@ -231,6 +262,12 @@ class AgentConfig(object):
                     return None
                 found = a["account_type"]
         return found
+
+
+def _endpoint_key(parsed):
+    """Identity of a parsed (scheme, host, port, pipe_name): scheme/host and Windows pipe names ignore case."""
+    scheme, host, port, pipe_name = parsed
+    return (scheme.lower(), (host or "").lower(), int(port or 0), pipe_name.casefold() if pipe_name else None)
 
 
 def _req_str(data, key):

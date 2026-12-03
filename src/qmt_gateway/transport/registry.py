@@ -63,6 +63,18 @@ def _ensure_builtin_registered() -> None:
         lambda ep, opts, handler, clock: TcpClientTransport(ep, opts, handler, clock=clock),
     )
 
+    from qmt_gateway.transport.npipe import NpipeClientTransport, NpipeServerTransport
+
+    # Never clobber a test-injected npipe factory; the default backend raises ConfigError off Windows.
+    if "npipe" not in _SERVERS:
+        register_scheme(
+            "npipe",
+            lambda ep, opts, handler, limiter, clock: NpipeServerTransport(
+                ep, opts, handler, limiter=limiter, clock=clock
+            ),
+            lambda ep, opts, handler, clock: NpipeClientTransport(ep, opts, handler, clock=clock),
+        )
+
     if importlib.util.find_spec("zmq") is not None:
         register_scheme(
             "zmq+tcp",
