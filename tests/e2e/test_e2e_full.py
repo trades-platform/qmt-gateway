@@ -7,10 +7,12 @@ from datetime import datetime
 from pathlib import Path
 import sys
 import time
+import threading
 from typing import Any
 
 import pytest
 
+import qmt_agent
 from qmt_agent import AgentRuntime
 from qmt_agent.config import AgentConfig
 from qmt_agent.constants import (
@@ -169,6 +171,11 @@ def _start_agent(
         "log_console_level": "OFF",
         "reconnect": {"base_s": 0.05, "cap_s": 0.3, "stable_reset_s": 2.0},
     }
+    if backend_mode == "resident_on_mock_host":
+        # Production shape (Issue #4): init() blocks on mock-main in the resident pump, the engine keeps matching
+        # on mock-broker and trade events arrive ONLY through get_*_callback_cache (hooks never fire).
+        backend_mode = "real_on_mock_host"
+        cfg_dict["dispatch_mode"] = "resident"
     tick_iv = 0.01 if (dispatch_mode == "bridge" or subscribe_thread == "main") else 0.05
     if backend_mode == "real_on_mock_host":
         be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=tick_iv, pybind_objects=True)
@@ -177,6 +184,17 @@ def _start_agent(
         host.run_init(timeout_s=5.0)
         rt = getattr(sys, "_qgw_agents")[agent_id]
         rt._test_host = host
+        return rt, be
+
+    if dispatch_mode == "resident":
+        # Resident runtime pumped by a test driver thread standing in for the big-QMT init() thread.
+        cfg_dict["resident_blocking"] = False
+        be = backend or MockQmtBackend(accounts=accts, bridge_tick_interval_s=tick_iv)
+        rt = qmt_agent.boot(None, AgentConfig(cfg_dict), backend=be)
+        be.attach_runtime(rt)
+        driver = threading.Thread(target=rt.run_forever, name="mock-init-%s" % agent_id, daemon=True)
+        driver.start()
+        rt._test_driver = driver
         return rt, be
 
     cfg = AgentConfig(cfg_dict)
@@ -195,6 +213,9 @@ def _stop_agent(rt: AgentRuntime, be: MockQmtBackend) -> None:
         except Exception:
             pass
     rt.stop_sync("test_done", timeout_s=3.0)
+    driver = getattr(rt, "_test_driver", None)
+    if driver is not None:
+        driver.join(3.0)
     reg = getattr(sys, "_qgw_agents", None)
     if isinstance(reg, dict) and reg.get(rt.config.agent_id) is rt:
         reg.pop(rt.config.agent_id, None)
@@ -225,7 +246,7 @@ def _assert_risk_zero_drift(svc: GatewayService) -> None:
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host", "resident_on_mock_host"])
 async def test_e2e_01_stock_full_lifecycle(tmp_path: Path, backend_mode: str) -> None:
     svc = await GatewayService.start(_gw_cfg(tmp_path / f"e2e1_{backend_mode}.db"), auth_fail_delay_range=(0.0, 0.01))
     ctx = CallerContext.internal("e2e1")
@@ -281,7 +302,7 @@ async def test_e2e_01_stock_full_lifecycle(tmp_path: Path, backend_mode: str) ->
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host"])
+@pytest.mark.parametrize("backend_mode", ["mock_backend", "real_on_mock_host", "resident_on_mock_host"])
 async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path, backend_mode: str) -> None:
     svc = await GatewayService.start(_gw_cfg(tmp_path / f"e2e2_{backend_mode}.db"), auth_fail_delay_range=(0.0, 0.01))
     ctx = CallerContext.internal("e2e2")
@@ -348,8 +369,16 @@ async def test_e2e_02_credit_all_8_businesses_and_debts(tmp_path: Path, backend_
 
 @pytest.mark.e2e
 @pytest.mark.zmq
-@pytest.mark.parametrize("scheme", ["tcp", "zmq+tcp"])
-@pytest.mark.parametrize("mode", ["direct", "bridge"])
+@pytest.mark.parametrize(
+    ("scheme", "mode"),
+    [
+        ("tcp", "direct"),
+        ("tcp", "bridge"),
+        ("tcp", "resident"),  # resident is TCP-only: the ZMQ transport needs a background I/O thread
+        ("zmq+tcp", "direct"),
+        ("zmq+tcp", "bridge"),
+    ],
+)
 async def test_e2e_03_transport_x_dispatch_matrix(tmp_path: Path, scheme: str, mode: str) -> None:
     svc = await GatewayService.start(
         _gw_cfg(tmp_path / f"mat_{scheme.replace('+', '_')}_{mode}.db", scheme=scheme),
@@ -367,6 +396,40 @@ async def test_e2e_03_transport_x_dispatch_matrix(tmp_path: Path, scheme: str, m
         await _wait_until(lambda: svc._app.oms.get_or_load(r.order.order_uid).state is OrderState.FILLED)  # type: ignore[union-attr]
         if mode == "bridge":
             assert be.passorder_calls[0]["thread_id"] == be.main_thread_id
+        if mode == "resident":
+            # Zero self-created agent threads; host calls run in place on the init (driver) thread
+            assert not [t.name for t in threading.enumerate() if t.name.startswith("qgw-")]
+            assert be.passorder_calls[0]["thread_id"] == rt.main_thread_ident
+            # Pump jitter is reported through the unchanged HbAgentDTO.gil_lag_p99_ms field
+            link = svc._app.agents.current_link("htsc-01")
+            assert link is not None
+            await _wait_until(lambda: link.latest_hb is not None, timeout=5.0)
+            assert link.latest_hb is not None and link.latest_hb.mode == "resident"
+            assert isinstance(link.latest_hb.gil_lag_p99_ms, float)
+            # Order RPC round trip: frame arrival wakes recv() immediately -> well below one 200ms idle tick
+            rtts: list[float] = []
+            for i in range(5):
+                t0 = time.perf_counter()
+                await link.rpc.call(
+                    "place_order",
+                    {
+                        "broker_account_id": "8880001",
+                        "account_type": "STOCK",
+                        "op_type": 23,
+                        "order_type": 1101,
+                        "symbol": "600000.SH",
+                        "pr_type": 11,
+                        "price": 9.0,
+                        "volume": 100,
+                        "strategy_name": "QGW",
+                        "broker_tag": "QLATENCY%03d" % i,
+                        "quick_trade": 2,
+                        "ttl_ms": 5000,
+                    },
+                    timeout_s=3.0,
+                )
+                rtts.append((time.perf_counter() - t0) * 1000.0)
+            assert sorted(rtts)[len(rtts) // 2] < 20.0, f"resident order RPC RTT too high: {rtts}"
         _assert_risk_zero_drift(svc)
     finally:
         await _stop_agent_async(rt, be)

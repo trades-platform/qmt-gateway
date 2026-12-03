@@ -991,6 +991,7 @@ class TestAgentCore(unittest.TestCase):
                     "gateway_url": "tcp://127.0.0.1:%d" % port,
                     "auth_token": "preauth_shutdown_token_at_least_32_characters",
                     "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
+                    "dispatch_mode": "bridge",
                     "gil_switch_interval_s": None,
                     "io_timeout_s": 5.0,
                 }

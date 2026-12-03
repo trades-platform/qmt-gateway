@@ -58,6 +58,9 @@ class AgentConfig(object):
         "download_thread",
         "download_queue_max",
         "quote_release_budget_ms",
+        "resident_blocking",
+        "pump_interval_s",
+        "quote_poll_interval_s",
     )
 
     def __init__(self, data):
@@ -115,9 +118,15 @@ class AgentConfig(object):
                 raise AgentConfigError("unsupported codec: %r" % (c,))
         self.codecs = list(codecs)
 
-        self.dispatch_mode = str(data.get("dispatch_mode", "bridge"))
-        if self.dispatch_mode not in ("bridge", "direct"):
-            raise AgentConfigError("dispatch_mode must be 'bridge' or 'direct'")
+        self.dispatch_mode = str(data.get("dispatch_mode", "resident"))
+        if self.dispatch_mode not in ("resident", "bridge", "direct"):
+            raise AgentConfigError("dispatch_mode must be 'resident', 'bridge' or 'direct'")
+        resident = self.dispatch_mode == "resident"
+        if resident and self.scheme == "zmq+tcp":
+            # The ZMQ transport needs a dedicated background I/O thread (qgw-zmq-io) (Issue #4).
+            raise AgentConfigError(
+                "dispatch_mode 'resident' requires a tcp:// gateway_url (zmq+tcp needs an I/O thread)"
+            )
 
         self.subscribe_thread = str(data.get("subscribe_thread", "main"))
         if self.subscribe_thread not in ("main", "any"):
@@ -196,18 +205,23 @@ class AgentConfig(object):
             raise AgentConfigError("cancel_precheck must be 'off' or 'on_fail'")
         self.cancel_precheck = cp
 
-        tcm = data.get("trade_callback_mode", "hooks")
-        if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid"):
-            raise AgentConfigError("trade_callback_mode must be 'hooks' or 'hybrid'")
+        tcm = data.get("trade_callback_mode", "hybrid" if resident else "hooks")
+        if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid", "cache_poll"):
+            raise AgentConfigError("trade_callback_mode must be 'hooks', 'hybrid' or 'cache_poll'")
         self.trade_callback_mode = tcm
 
-        dt = data.get("download_thread", "worker")
+        dt = data.get("download_thread", "main" if resident else "worker")
         if not isinstance(dt, str) or dt not in ("worker", "main"):
             raise AgentConfigError("download_thread must be 'worker' or 'main'")
-        self.download_thread = dt
+        # Resident mode never spawns qgw-dl: downloads always step inside the pump.
+        self.download_thread = "main" if resident else dt
 
         self.download_queue_max = _opt_int(data, "download_queue_max", 8, 1, 64)
         self.quote_release_budget_ms = _opt_int(data, "quote_release_budget_ms", 20, 1, 200)
+
+        self.resident_blocking = _opt_bool(data, "resident_blocking", True)
+        self.pump_interval_s = _opt_float(data, "pump_interval_s", 0.2, 0.001, 5.0)
+        self.quote_poll_interval_s = _opt_float(data, "quote_poll_interval_s", 0.2, 0.001, 60.0)
 
     def unique_account_type_for(self, broker_account_id):
         found = None
@@ -233,6 +247,18 @@ def _opt_int(data, key, default, lo, hi):
     if type(val) is bool or not isinstance(val, int) or val < lo or val > hi:
         raise AgentConfigError("%s must be int in [%d, %d]" % (key, lo, hi))
     return val
+
+
+def _opt_float(data, key, default, lo, hi):
+    if key not in data:
+        return default
+    val = data[key]
+    if type(val) is bool or not isinstance(val, (int, float)):
+        raise AgentConfigError("%s must be a number in [%g, %g]" % (key, lo, hi))
+    fval = float(val)
+    if not (math.isfinite(fval) and lo <= fval <= hi):
+        raise AgentConfigError("%s must be a number in [%g, %g]" % (key, lo, hi))
+    return fval
 
 
 def _opt_bool(data, key, default):

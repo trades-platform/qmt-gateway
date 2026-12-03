@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """SyncTransport SPI and blocking SyncTcpTransport (Python 3.6 compatible, §3.3, §3.5)."""
 
+import errno
 import socket
 import threading
 
@@ -14,6 +15,17 @@ from qmt_agent.framing import (
     recv_frame,
 )
 from qmt_agent.sockopts import apply_tcp_sockopts
+
+
+# EAGAIN/EWOULDBLOCK/EINTR plus raw Winsock WSAEWOULDBLOCK(10035)/WSAEINTR(10004): a QMT Winsock hook/LSP may
+# surface these as plain OSError instead of BlockingIOError/InterruptedError.
+_TRANSIENT_ERRNOS = frozenset((errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR, 10035, 10004))
+
+
+def is_transient_socket_error(exc):
+    if exc.errno in _TRANSIENT_ERRNOS:
+        return True
+    return getattr(exc, "winerror", None) in (10035, 10004)
 
 
 class SyncTransport(object):
@@ -41,7 +53,11 @@ class SyncTransport(object):
 
 
 class SyncTcpTransport(SyncTransport):
-    """Blocking TCP transport obeying §3.5 timeout & cross-thread shutdown rules."""
+    """Blocking TCP transport obeying §3.5 timeout & cross-thread shutdown rules.
+
+    The resident pump (Issue #4) drives the same socket single-threaded via recv_some()/send_nonblocking():
+    pure ``socket.settimeout`` + one ``recv`` per call, no ``select`` module.
+    """
 
     __slots__ = (
         "_host",
@@ -55,6 +71,7 @@ class SyncTcpTransport(SyncTransport):
         "_started",
         "_closed",
         "_close_reason",
+        "_cur_timeout",
     )
 
     def __init__(
@@ -77,6 +94,7 @@ class SyncTcpTransport(SyncTransport):
         self._started = False
         self._closed = False
         self._close_reason = None
+        self._cur_timeout = None
 
     def connect(self, timeout_s):
         with self._close_lock:
@@ -141,6 +159,7 @@ class SyncTcpTransport(SyncTransport):
                 interval_ms=self._keepalive_interval_ms,
             )
             connected_sock.settimeout(self._io_timeout_s)
+            self._cur_timeout = self._io_timeout_s
         except OSError as exc:
             self.close("connect_error")
             raise ConnectError("TCP sockopt failed (%s:%d): %s" % (self._host, self._port, exc))
@@ -188,6 +207,62 @@ class SyncTcpTransport(SyncTransport):
             raise TransportClosed(str(exc))
 
     def _is_closed(self):
+        return self._closed
+
+    def _set_timeout(self, sock, timeout_s):
+        if self._cur_timeout != timeout_s:
+            sock.settimeout(timeout_s)
+            self._cur_timeout = timeout_s
+
+    def recv_some(self, timeout_s, max_bytes=65536):
+        """Single recv() bounded by timeout_s (0.0 = non-blocking) for the resident pump.
+
+        Returns bytes on data, None when nothing arrived in time; raises TransportClosed on EOF/error/close.
+        """
+        sock = self._sock
+        if self._closed or sock is None:
+            raise TransportClosed(self._close_reason or "closed")
+        try:
+            self._set_timeout(sock, max(0.0, float(timeout_s)))
+            data = sock.recv(int(max_bytes))
+        except socket.timeout:
+            if self._closed:
+                raise TransportClosed(self._close_reason or "closed")
+            return None
+        except (BlockingIOError, InterruptedError):
+            if self._closed:
+                raise TransportClosed(self._close_reason or "closed")
+            return None
+        except OSError as exc:
+            if self._closed:
+                raise TransportClosed(self._close_reason or "closed")
+            if is_transient_socket_error(exc):
+                return None
+            raise TransportClosed("recv error: %s" % exc)
+        if not data:
+            raise TransportClosed("eof")
+        return data
+
+    def send_nonblocking(self, data):
+        """Single non-blocking send(); returns bytes written (0 when the kernel buffer is full)."""
+        sock = self._sock
+        if self._closed or sock is None:
+            raise TransportClosed(self._close_reason or "closed")
+        try:
+            self._set_timeout(sock, 0.0)
+            return sock.send(data)
+        except (BlockingIOError, InterruptedError, socket.timeout):
+            if self._closed:
+                raise TransportClosed(self._close_reason or "closed")
+            return 0
+        except OSError as exc:
+            if self._closed:
+                raise TransportClosed(self._close_reason or "closed")
+            if is_transient_socket_error(exc):
+                return 0
+            raise TransportClosed("send error: %s" % exc)
+
+    def is_closed(self):
         return self._closed
 
     def close(self, reason):

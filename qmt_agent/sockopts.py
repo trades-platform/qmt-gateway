@@ -5,17 +5,33 @@ import socket
 import sys
 
 
-def apply_tcp_sockopts(sock, idle_ms=10000, interval_ms=3000, cnt=3, sndbuf=262144):
+_SOCK_BUF_TARGET = 2097152
+
+
+def _raise_sock_buf(sock, opt, target):
+    """Best-effort raise (never lower) SO_SNDBUF/SO_RCVBUF so burst frames don't stall on tiny OS buffers."""
+    if not target or target <= 0:
+        return
+    try:
+        cur = sock.getsockopt(socket.SOL_SOCKET, opt)
+    except OSError:
+        cur = 0
+    if cur >= target:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, opt, int(target))
+    except OSError:
+        pass
+
+
+def apply_tcp_sockopts(sock, idle_ms=10000, interval_ms=3000, cnt=3, sndbuf=_SOCK_BUF_TARGET, rcvbuf=_SOCK_BUF_TARGET):
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass
 
-    if sndbuf and sndbuf > 0:
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, sndbuf)
-        except OSError:
-            pass
+    _raise_sock_buf(sock, socket.SO_SNDBUF, sndbuf)
+    _raise_sock_buf(sock, socket.SO_RCVBUF, rcvbuf)
 
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)

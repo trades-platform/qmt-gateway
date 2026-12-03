@@ -1,0 +1,746 @@
+# -*- coding: utf-8 -*-
+"""Single-thread resident pump for big-QMT ``init()`` (Issue #4 + #5, Python 3.6, zero third-party deps).
+
+Big-QMT only schedules the init thread reliably (host C++ holds the GIL for seconds, starving helper threads),
+so in ``dispatch_mode="resident"`` everything runs on the thread that calls run_forever()/pump_once():
+
+- pure ``socket``: ``settimeout(wait)`` + one ``recv`` per tick (no ``select`` module), incremental FrameDecoder,
+  non-blocking OutboundBuffer with exact partial-send offsets;
+- RPCs execute in place by priority (cancel > place > query > refdata > market data) with anti-starvation budgets;
+- trade events: authoritative ``get_*_callback_cache`` drain every tick + opportunistic lock-free hook inbox;
+- quotes: opportunistic hook inbox + hook-aware ``get_full_tick`` polling fallback with fingerprint dedup;
+- zero self-created threads; process-level generation lease fencing (``sys._qgw_lease``).
+"""
+
+from collections import deque
+import bisect
+import logging
+import threading
+import time
+
+from qmt_agent.codec import CODEC_JSON, CodecError, decode_envelope, encode_envelope
+from qmt_agent.compat import mono
+from qmt_agent.constants import (
+    E_AUTH_FAILED,
+    E_DUPLICATE_AGENT_INSTANCE,
+    E_QMT_API_UNAVAILABLE,
+    MSG_AUTH_FAIL,
+    MSG_BYE,
+    MSG_EV_ACK,
+    MSG_HB,
+    MSG_REGISTER_ACK,
+    MSG_RPC_REQ,
+    PREAUTH_MAX_FRAME_BYTES,
+)
+from qmt_agent.framing import FrameDecoder, FrameError, TransportClosed
+from qmt_agent.lease import is_lease_active
+from qmt_agent.link import Conn
+from qmt_agent.methods import RpcError
+from qmt_agent.normalize import normalize_quote_row
+from qmt_agent.sched import OutboundBuffer
+
+log = logging.getLogger("qmt_agent.pump")
+
+RECV_CHUNK_BYTES = 65536
+MAX_RX_BYTES_PER_TICK = 2 * 1024 * 1024
+MAX_TX_BYTES_PER_FLUSH = 2 * 1024 * 1024
+TX_PENDING_TICK_S = 0.002
+HOT_TICK_S = 0.020
+WARM_TICK_S = 0.050
+HOT_WINDOW_S = 5.0
+BURST_OFFSETS_S = (0.015, 0.040, 0.100)
+BURST_MAX_PENDING = 32
+TRADE_RPCS = frozenset(("place_order", "cancel_order"))
+PRIO_HI_MAX_ITEMS = 32
+PRIO_HI_BUDGET_S = 0.100
+PRIO_MID_MAX_ITEMS = 16
+PRIO_MID_BUDGET_S = 0.040
+HEAVY_DEFER_S = 0.200
+HOOK_INBOX_MAX_PER_TICK = 2000
+QUOTE_HOOK_SUPPRESS_S = 2.0
+QUOTE_SHARD_SIZE = 100
+QUOTE_POLL_BUDGET_S = 0.015
+JITTER_WINDOW = 120
+JITTER_ALERT_MS = 500.0
+JITTER_ALERT_INTERVAL_S = 10.0
+CRASH_WINDOW_S = 60.0
+CRASH_MAX = 10
+DISCONNECTED_SLICE_S = 0.2
+CONNECT_TIMEOUT_CAP_S = 1.0
+HANDSHAKE_TIMEOUT_S = 10.0
+PREDECESSOR_SETTLE_WINDOW_S = 0.1
+PREDECESSOR_SETTLE_S = 0.05
+DUP_FAST_RETRY_S = 0.5
+
+
+class ResidentPump(object):
+    """Owns the gateway connection lifecycle and every periodic duty of a resident AgentRuntime."""
+
+    def __init__(self, rt):
+        self.rt = rt
+        self.link = rt.link
+        self.dispatcher = rt.dispatcher
+        self.config = rt.config
+        self.conn = None
+        self.transport = None
+        self.decoder = None
+        self.conn_started_mono = 0.0
+        self.backoff_until = 0.0
+        self.next_hb_due = 0.0
+        self.next_quote_poll = 0.0
+        self.quote_shard_idx = 0
+        self.quote_poll_disabled = False
+        self.burst_due = []
+        self.last_trade_rpc_mono = -1e9
+        self.heavy_deferred_seq = None
+        self.heavy_deferred_since = 0.0
+        self.jitter_ms = deque(maxlen=JITTER_WINDOW)
+        self.jitter_alert_at = -1e9
+        self.max_rpc_ms = 0.0
+        self.ticks = 0
+        self.rpcs_executed = 0
+        self.rx_bytes = 0
+        self.dup_fast_retry_used = False
+        self.last_disconnect_reason = None
+        self.disconnects = 0
+        self.running = False
+        self.finalized = False
+        self.exit_reason = None
+        self.crashes = deque()
+        self._rx_eof = None
+        self._exit_event = threading.Event()
+        self._exit_event.set()
+
+    # ---- lease & lifecycle ----
+
+    def lease_active(self):
+        rt = self.rt
+        return is_lease_active(rt.config.agent_id, rt.lease_gen, rt)
+
+    def _lease_exit_reason(self):
+        return "stopped" if self.rt._stopping else "superseded"
+
+    def wait_exit(self, timeout_s):
+        return self._exit_event.wait(timeout_s)
+
+    def run_forever(self):
+        """Block the calling (big-QMT init) thread until stopped or superseded; returns the exit reason."""
+        if self.running:
+            raise RuntimeError("resident pump is already running")
+        rt = self.rt
+        self.running = True
+        self._exit_event.clear()
+        rt.main_thread_ident = threading.get_ident()
+        try:
+            while True:
+                try:
+                    if not self.pump_once():
+                        break
+                except Exception:
+                    if not self._on_tick_crash():
+                        break
+        except BaseException:
+            # KeyboardInterrupt/SystemExit (e.g. engine-forced strategy stop) are never swallowed.
+            if self.exit_reason is None:
+                self.exit_reason = "interrupted"
+            raise
+        finally:
+            try:
+                self.finalize()
+            finally:
+                self.running = False
+                self._exit_event.set()
+        return self.exit_reason
+
+    def _on_tick_crash(self):
+        """Self-heal after an unexpected tick exception (never BaseException); False once the crash budget is spent."""
+        log.exception("resident pump tick failed")
+        try:
+            self._disconnect("pump_exception")
+        except Exception:
+            pass
+        now = mono()
+        self.crashes.append(now)
+        while self.crashes and (now - self.crashes[0]) > CRASH_WINDOW_S:
+            self.crashes.popleft()
+        if len(self.crashes) > CRASH_MAX:
+            self.exit_reason = "crash_loop"
+            msg = (
+                "[qmt_agent] CRITICAL: resident pump crashed %d times within %ds; agent %s stopped, "
+                "manual restart required" % (len(self.crashes), int(CRASH_WINDOW_S), self.config.agent_id)
+            )
+            log.critical(msg)
+            try:
+                print(msg)
+            except Exception:
+                pass
+            try:
+                self.rt.begin_shutdown("pump_crash_loop")
+            except Exception:
+                pass
+            return False
+        time.sleep(0.05)
+        return True
+
+    def finalize(self):
+        """Owner-thread cleanup once the pump stops (idempotent)."""
+        if self.finalized:
+            return
+        self.finalized = True
+        if self.exit_reason is None:
+            self.exit_reason = self._lease_exit_reason()
+        self._disconnect("shutdown", quiet=True)
+        rt = self.rt
+        if not rt._stopping:
+            rt.begin_shutdown(self.exit_reason)
+        # A foreign-thread stop() leaves live quote subscriptions to us: release them here on the M thread
+        # (ContextInfo still valid) within quote_release_budget_ms, then reclaim same-C orphans.
+        try:
+            rt.release_resident_subscriptions()
+        except Exception:
+            log.exception("resident finalize: quote subscription release failed")
+        rt.finalize_resident()
+
+    # ---- one pump tick ----
+
+    def pump_once(self, timeout_s=None):
+        """Run one pump tick; ``timeout_s`` caps the receive wait (0.0 = never block). False once lease is lost."""
+        if not self.lease_active():
+            if self.exit_reason is None:
+                self.exit_reason = self._lease_exit_reason()
+            return False
+        self.ticks += 1
+        max_wait = self.config.pump_interval_s if timeout_s is None else max(0.0, float(timeout_s))
+
+        if self.conn is None and mono() >= self.backoff_until:
+            self._try_connect()
+            if not self.lease_active():
+                return False
+
+        wait_s = self._compute_recv_wait_s(mono(), max_wait)
+        if self.conn is not None:
+            self._rx(wait_s, True)
+        elif wait_s > 0:
+            time.sleep(min(wait_s, DISCONNECTED_SLICE_S))
+        if not self.lease_active():
+            return False
+
+        self._process_frames()
+        if not self.lease_active():
+            return False
+        self._check_liveness_and_hb()
+        self._flush()
+        self._run_rpcs()
+        self._drain_trade_events()
+        self._drain_hook_quotes()
+        self._poll_quotes_fallback()
+        # O(1) in-memory: must run every tick, otherwise a deferred heavy RPC would leave alerts pending and
+        # _compute_recv_wait_s would spin at 0ms for the whole deferral window.
+        self.rt.flush_deferred_alerts()
+        if self.dispatcher.peek_resident() is None:
+            self.rt.resident_chores()
+        self._flush()
+        return True
+
+    # ---- connection management ----
+
+    def _try_connect(self):
+        rt = self.rt
+        link = self.link
+        pred = rt._predecessor_shutdown_mono
+        if pred is not None:
+            rt._predecessor_shutdown_mono = None
+            if (mono() - pred) < PREDECESSOR_SETTLE_WINDOW_S:
+                time.sleep(PREDECESSOR_SETTLE_S)
+        if link._stop_ev.is_set() or not self.lease_active():
+            return
+        transport = None
+        try:
+            transport = link._make_transport()
+            with link.emit_lock:
+                stopping = link._stop_ev.is_set() or not self.lease_active()
+                if not stopping:
+                    link._active_transport = transport
+            if stopping:
+                transport.close("shutdown")
+                return
+            transport.connect(timeout_s=min(CONNECT_TIMEOUT_CAP_S, self.config.io_timeout_s))
+        except Exception as exc:
+            with link.emit_lock:
+                if link._active_transport is transport:
+                    link._active_transport = None
+            if transport is not None:
+                transport.close("connect_failed")
+            log.warning("connect failed: %s", exc)
+            self.backoff_until = mono() + link._backoff.next_delay()
+            return
+
+        link._gen_seq += 1
+        sched = OutboundBuffer(hi_max_bytes=self.config.hi_max_bytes, lo_max_keys=10000)
+        conn = Conn(link._gen_seq, transport, sched, PREAUTH_MAX_FRAME_BYTES)
+        with link.emit_lock:
+            stopping = link._stop_ev.is_set() or not self.lease_active()
+            if stopping:
+                if link._active_transport is transport:
+                    link._active_transport = None
+            else:
+                link._active_conn = conn
+        if stopping:
+            conn.closed = True
+            transport.close("shutdown")
+            sched.reset_owner()
+            return
+        link._auth_fail_code = None
+        link._auth_fail_data = None
+        self.conn = conn
+        self.transport = transport
+        self.decoder = FrameDecoder(PREAUTH_MAX_FRAME_BYTES)
+        self._rx_eof = None
+        self.conn_started_mono = mono()
+        reg_bytes = encode_envelope(link._build_register_envelope(), codec=CODEC_JSON)
+        sched.push_hi(("bytes", reg_bytes), len(reg_bytes))
+        self._flush()
+
+    def _disconnect(self, reason, quiet=False):
+        conn = self.conn
+        transport = self.transport
+        if conn is None:
+            return
+        link = self.link
+        self.last_disconnect_reason = reason
+        self.disconnects += 1
+        with link.emit_lock:
+            conn.live = False
+            conn.sid = 0
+            if link.current is conn:
+                link.current = None
+            if link._active_conn is conn:
+                link._active_conn = None
+            if link._active_transport is transport:
+                link._active_transport = None
+        conn.closed = True
+        self.conn = None
+        self.transport = None
+        self.decoder = None
+        self._rx_eof = None
+        transport.close(reason)
+        conn.sched.reset_owner()
+        self.dispatcher.on_conn_lost(conn.gen)
+        link._backoff.on_disconnect()
+        if quiet:
+            return
+        code = link._auth_fail_code
+        if code is not None:
+            delay = link._backoff.delay_for_auth_error(code, link._auth_fail_data)
+            fast_ok = self.rt._replaced_local_predecessor and not self.dup_fast_retry_used
+            if code == E_DUPLICATE_AGENT_INSTANCE and fast_ok:
+                # Gateway may still see our just-superseded local predecessor: retry fast once, not 30s.
+                self.dup_fast_retry_used = True
+                delay = DUP_FAST_RETRY_S
+        else:
+            delay = link._backoff.next_delay()
+        self.backoff_until = mono() + delay
+        log.warning("gateway link gen=%d lost (%s); reconnect in %.2fs", conn.gen, reason, delay)
+
+    # ---- receive path ----
+
+    def _compute_recv_wait_s(self, now, max_wait):
+        rt = self.rt
+        root = self.dispatcher.peek_resident()
+        deadlines = []
+        if root is not None:
+            if root.prio >= 3 and root.seq == self.heavy_deferred_seq:
+                deadlines.append(self.heavy_deferred_since + HEAVY_DEFER_S - now)
+            else:
+                return 0.0
+        if rt._hook_inbox or rt._hook_quote_inbox or rt._cb_backlog or rt._hook_dirty or rt._deferred_alerts:
+            return 0.0
+        conn = self.conn
+        if conn is not None and conn.sched.has_pending():
+            base = TX_PENDING_TICK_S
+        elif now < rt._hot_until_mono or self.burst_due:
+            base = HOT_TICK_S
+        elif rt.has_warm_orders(now):
+            base = WARM_TICK_S
+        else:
+            base = self.config.pump_interval_s
+        deadlines.append(base)
+        if self.burst_due:
+            deadlines.append(self.burst_due[0] - now)
+        if conn is None:
+            deadlines.append(self.backoff_until - now)
+        else:
+            if conn.live:
+                deadlines.append(self.next_hb_due - now)
+                if self._quote_poll_wanted():
+                    deadlines.append(self.next_quote_poll - now)
+            dec = self.decoder
+            if dec is not None and dec.has_partial() and dec.partial_since is not None:
+                # Wake in time to enforce partial_frame_timeout even when pump_interval_s > io_timeout_s.
+                deadlines.append(dec.partial_since + self.config.io_timeout_s - now)
+        dl = rt.downloader
+        if root is None and dl is not None and rt.config.download_thread == "main":
+            # Download steps only run in chores (heap empty); a due step must not force 0ms waits while a heavy
+            # RPC is deferred, otherwise the pump would busy-spin for the whole deferral window.
+            due = dl.next_main_step_due()
+            if due is not None:
+                deadlines.append(due - now)
+        return max(0.0, min(min(deadlines), max_wait))
+
+    def _record_jitter(self, jitter_ms):
+        self.jitter_ms.append(jitter_ms)
+
+    def jitter_p99(self):
+        if not self.jitter_ms:
+            return 0.0
+        ordered = sorted(self.jitter_ms)
+        idx = min(len(ordered) - 1, int(len(ordered) * 0.99))
+        return round(ordered[idx], 3)
+
+    def _rx(self, wait_s, record_jitter):
+        transport = self.transport
+        decoder = self.decoder
+        t0 = mono()
+        try:
+            chunk = transport.recv_some(wait_s, RECV_CHUNK_BYTES)
+        except TransportClosed as exc:
+            self._rx_eof = "recv: %s" % exc
+            return
+        if chunk is None:
+            if record_jitter and wait_s > 0:
+                self._record_jitter(max(0.0, (mono() - t0 - wait_s) * 1000.0))
+            return
+        total = len(chunk)
+        decoder.feed(chunk)
+        while total < MAX_RX_BYTES_PER_TICK:
+            try:
+                chunk = transport.recv_some(0.0, RECV_CHUNK_BYTES)
+            except TransportClosed as exc:
+                self._rx_eof = "recv: %s" % exc
+                break
+            if chunk is None:
+                break
+            total += len(chunk)
+            decoder.feed(chunk)
+        self.rx_bytes += total
+        if self.conn is not None:
+            self.conn.last_rx_mono = mono()
+
+    def _rx_poll(self):
+        """Fast non-blocking drain between RPCs so a cancel arriving mid-burst can jump the queue."""
+        if self.conn is None:
+            return
+        self._rx(0.0, False)
+        self._process_frames()
+
+    def _process_frames(self):
+        link = self.link
+        while self.conn is not None:
+            conn = self.conn
+            try:
+                payload = self.decoder.pop_frame()
+            except FrameError as exc:
+                log.warning("bad frame from gateway: %s", exc)
+                self._disconnect("bad_frame")
+                return
+            if payload is None:
+                break
+            try:
+                env, _codec = decode_envelope(payload)
+            except CodecError as exc:
+                log.warning("bad frame from gateway: %s", exc)
+                self._disconnect("bad_frame")
+                return
+            mtype = env.get("t")
+            if mtype == MSG_RPC_REQ:
+                if not self.lease_active():
+                    # Superseded/stopped: never answer (incl. the gateway's duplicate-probe sys.ping).
+                    return
+                self.dispatcher.submit(conn, env)
+            elif mtype == MSG_REGISTER_ACK:
+                link._handle_register_ack(conn, env)
+                self.decoder.set_max_frame_bytes(conn.max_frame_bytes)
+                if conn.live:
+                    now = mono()
+                    self.rt._last_emitted_quote_row.clear()
+                    self.next_hb_due = now + link._hb_interval_s
+                    self.next_quote_poll = now
+            elif mtype == MSG_EV_ACK:
+                link._advance_ack((env.get("p") or {}).get("aseq"))
+            elif mtype == MSG_HB:
+                link._advance_ack((env.get("p") or {}).get("ack_aseq"))
+            elif mtype == MSG_AUTH_FAIL:
+                err = env.get("e") or {}
+                link._auth_fail_code = err.get("code", E_AUTH_FAILED)
+                link._auth_fail_data = err.get("data")
+                if link._auth_fail_code == E_DUPLICATE_AGENT_INSTANCE:
+                    log.critical("duplicate agent instance rejected by gateway: %s", err)
+                else:
+                    log.error("auth_fail from gateway: %s", err)
+                self._disconnect("auth_fail")
+                return
+            elif mtype == MSG_BYE:
+                log.info("received bye from gateway")
+                self._disconnect("bye")
+                return
+        if self._rx_eof is not None and self.conn is not None:
+            self._disconnect(self._rx_eof)
+
+    # ---- liveness, heartbeat, flush ----
+
+    def _check_liveness_and_hb(self):
+        conn = self.conn
+        if conn is None:
+            return
+        now = mono()
+        dec = self.decoder
+        stalled_for = (now - dec.partial_since) if (dec.has_partial() and dec.partial_since is not None) else 0.0
+        if stalled_for >= self.config.io_timeout_s:
+            log.warning("partial frame stalled %.2fs on gen=%d", stalled_for, conn.gen)
+            self._disconnect("partial_frame_timeout")
+            return
+        if conn.live:
+            if (now - conn.last_rx_mono) >= self.link._hb_timeout_s:
+                log.warning("gateway heartbeat timeout on gen=%d", conn.gen)
+                self._disconnect("hb_timeout")
+                return
+            if now >= self.next_hb_due:
+                self._send_hb(conn, now)
+        elif (now - self.conn_started_mono) >= max(HANDSHAKE_TIMEOUT_S, self.config.io_timeout_s):
+            self._disconnect("handshake_timeout")
+            return
+        self.link._backoff.maybe_reset(now)
+
+    def _send_hb(self, conn, now):
+        link = self.link
+        p99 = self.jitter_p99()
+        disp_q = self.dispatcher.queue_depth()
+        busy_ms = int(self.max_rpc_ms)
+        ok = True
+        with link.emit_lock:
+            if link.current is conn and conn.live and not conn.closed:
+                payload = link.build_hb_payload(disp_q, busy_ms, p99, False, extra={"pump_jitter_p99_ms": p99})
+                ok = conn.sched.push_hi(("ctrl", MSG_HB, payload), 512)
+        self.max_rpc_ms = 0.0
+        self.next_hb_due = now + link._hb_interval_s
+        if not ok:
+            link.request_disconnect(conn, "hi_overflow")
+        if p99 > JITTER_ALERT_MS and (now - self.jitter_alert_at) >= JITTER_ALERT_INTERVAL_S:
+            self.jitter_alert_at = now
+            link.emit_alert("PUMP_JITTER", msg="pump_jitter_p99_ms=%.2f" % p99, data={"pump_jitter_p99_ms": p99})
+
+    def _flush(self):
+        conn = self.conn
+        if conn is None:
+            return
+        try:
+            conn.sched.flush_nonblocking(
+                self.transport,
+                self.link,
+                conn,
+                mono(),
+                self.config.io_timeout_s,
+                MAX_TX_BYTES_PER_FLUSH,
+            )
+        except TransportClosed as exc:
+            self._disconnect("send: %s" % exc)
+        except Exception:
+            log.exception("outbound encode/flush failed on gen=%d", conn.gen)
+            self._disconnect("writer_error")
+
+    # ---- RPC execution ----
+
+    def _defer_heavy(self, item, now):
+        recent_trade = (now - self.last_trade_rpc_mono) < HEAVY_DEFER_S
+        burst_now = bool(self.burst_due) and self.burst_due[0] <= now
+        if not (recent_trade or burst_now):
+            self.heavy_deferred_seq = None
+            return False
+        if self.heavy_deferred_seq != item.seq:
+            self.heavy_deferred_seq = item.seq
+            self.heavy_deferred_since = now
+            return True
+        return (now - self.heavy_deferred_since) < HEAVY_DEFER_S
+
+    def _mark_hot(self, now):
+        rt = self.rt
+        self.last_trade_rpc_mono = now
+        if now + HOT_WINDOW_S > rt._hot_until_mono:
+            rt._hot_until_mono = now + HOT_WINDOW_S
+        for off in BURST_OFFSETS_S:
+            bisect.insort(self.burst_due, now + off)
+        if len(self.burst_due) > BURST_MAX_PENDING:
+            del self.burst_due[: len(self.burst_due) - BURST_MAX_PENDING]
+
+    def _run_rpcs(self):
+        disp = self.dispatcher
+        t_start = mono()
+        t_mid_start = None
+        n_hi = 0
+        n_mid = 0
+        n_heavy = 0
+        while self.lease_active():
+            item = disp.peek_resident()
+            if item is None:
+                break
+            prio = item.prio
+            now = mono()
+            if prio <= 1:
+                if n_hi >= PRIO_HI_MAX_ITEMS or (now - t_start) >= PRIO_HI_BUDGET_S:
+                    break
+            elif prio == 2:
+                if t_mid_start is None:
+                    t_mid_start = now
+                if n_mid >= PRIO_MID_MAX_ITEMS or (now - t_mid_start) >= PRIO_MID_BUDGET_S:
+                    break
+            else:
+                if n_heavy >= 1 or self._defer_heavy(item, now):
+                    break
+            item = disp.pop_resident()
+            if item is None:
+                break
+            if prio >= 3:
+                self.heavy_deferred_seq = None
+            if item.cancelled:
+                # Queued on a connection that is already gone: answer/journal it as stale, nothing else.
+                disp.execute_resident(item)
+                continue
+            elapsed_ms = disp.execute_resident(item)
+            self.rpcs_executed += 1
+            if elapsed_ms > self.max_rpc_ms:
+                self.max_rpc_ms = elapsed_ms
+            if elapsed_ms >= self.config.dispatch_slow_ms:
+                self.link.emit_alert(
+                    "DISPATCH_SLOW",
+                    msg="slow RPC %s" % item.spec.name,
+                    data={"method": item.spec.name, "slot": "resident", "elapsed_ms": int(elapsed_ms)},
+                )
+            if prio <= 1:
+                n_hi += 1
+            elif prio == 2:
+                n_mid += 1
+            else:
+                n_heavy += 1
+            self._flush()
+            if item.spec.name in TRADE_RPCS:
+                self._mark_hot(mono())
+                self._drain_trade_events()
+                self._flush()
+                self._rx_poll()
+                self._flush()
+
+    # ---- trade events ----
+
+    def _drain_trade_events(self):
+        rt = self.rt
+        now = mono()
+        while self.burst_due and self.burst_due[0] <= now:
+            self.burst_due.pop(0)
+        rt.process_hook_inbox(HOOK_INBOX_MAX_PER_TICK)
+        if rt.config.trade_callback_mode in ("hybrid", "cache_poll"):
+            rt._hook_dirty = False
+            rt._guard("drain_cb_cache", rt._drain_trade_callback_caches)
+        else:
+            rt._hook_dirty = False
+
+    # ---- quotes ----
+
+    def _drain_hook_quotes(self):
+        rt = self.rt
+        inbox = rt._hook_quote_inbox
+        n = 0
+        while inbox and n < HOOK_INBOX_MAX_PER_TICK:
+            try:
+                sym, data, t_hook = inbox.popleft()
+            except IndexError:
+                break
+            n += 1
+            if sym is None:
+                # Whole-market batch: bare-code mapping, filtering and per-symbol fingerprint/freshness bookkeeping
+                # happen in link.whole_batch_payloads (rt._on_whole_row) for watched symbols only.
+                self.link.update_whole_quotes(data)
+            elif sym in rt.quote_subs:
+                rt._last_hook_quote_mono[sym] = t_hook
+                self.emit_quote_if_changed(sym, data)
+
+    def emit_quote_if_changed(self, sym, row):
+        """Ship ``row`` unless its fingerprint (everything but the symbol) equals the last emitted one."""
+        conn = self.conn
+        if conn is None or not conn.live:
+            return False
+        fp = row[1:]
+        prev = self.rt._last_emitted_quote_row.get(sym)
+        if prev is not None and prev == fp:
+            return False
+        self.rt._last_emitted_quote_row[sym] = fp
+        self.link.emit_quote_row(sym, row)
+        return True
+
+    def _quote_poll_wanted(self):
+        if self.quote_poll_disabled:
+            return False
+        rt = self.rt
+        return bool(rt.quote_subs) or (rt.whole_quote_sub_id is not None and self.link.has_whole_filter())
+
+    def _poll_quotes_fallback(self):
+        conn = self.conn
+        if conn is None or not conn.live or self.quote_poll_disabled:
+            return
+        now = mono()
+        if now < self.next_quote_poll:
+            return
+        self.next_quote_poll = now + self.config.quote_poll_interval_s
+        rt = self.rt
+        with rt._quote_subs_lock:
+            syms = set(rt.quote_subs.keys())
+            whole_active = rt.whole_quote_sub_id is not None
+        if whole_active:
+            syms.update(self.link.whole_filter_symbols())
+        if not syms:
+            return
+        last_hook = rt._last_hook_quote_mono
+        cands = [s for s in sorted(syms) if (now - last_hook.get(s, -1e9)) >= QUOTE_HOOK_SUPPRESS_S]
+        if not cands:
+            return
+        n = len(cands)
+        start = self.quote_shard_idx % n
+        polled = 0
+        t0 = mono()
+        while polled < n:
+            take = min(QUOTE_SHARD_SIZE, n - polled)
+            batch = [cands[(start + polled + i) % n] for i in range(take)]
+            polled += take
+            try:
+                ticks = rt.backend.get_full_tick(batch)
+            except RpcError as exc:
+                if exc.code == E_QMT_API_UNAVAILABLE:
+                    self.quote_poll_disabled = True
+                    log.warning("get_full_tick unavailable; quote polling fallback disabled")
+                    return
+                log.debug("get_full_tick poll failed: %s", exc.msg)
+                break
+            except Exception:
+                log.debug("get_full_tick poll failed", exc_info=True)
+                break
+            if isinstance(ticks, dict):
+                for sym in batch:
+                    tick = ticks.get(sym)
+                    if isinstance(tick, dict):
+                        row = normalize_quote_row(sym, tick)
+                        if row is not None:
+                            self.emit_quote_if_changed(sym, row)
+            if (mono() - t0) >= QUOTE_POLL_BUDGET_S:
+                break
+        self.quote_shard_idx = (start + polled) % n
+
+    def stats(self):
+        return {
+            "ticks": self.ticks,
+            "rpcs_executed": self.rpcs_executed,
+            "pump_jitter_p99_ms": self.jitter_p99(),
+            "rx_bytes": self.rx_bytes,
+            "running": self.running,
+            "connected": self.conn is not None and self.conn.live,
+            "disconnects": self.disconnects,
+            "last_disconnect_reason": self.last_disconnect_reason,
+        }

@@ -148,6 +148,7 @@ class AgentLink(object):
         self._auth_fail_code = None
         self._auth_fail_data = None
         self._on_connect_hook = None  # optional test hook
+        self.on_whole_row = None  # resident: callback(sym, row, filtered) after bare-map + filter (pump thread)
 
         self.link_thread = None
         self.hb_thread = None
@@ -236,11 +237,12 @@ class AgentLink(object):
                 self._whole_bare_map = bare_map
 
     def drop_quote_lo(self, symbols):
+        # Serialized with push_lo (emit_quote_row) under emit_lock; lock order emit_lock -> sched lock.
+        keys = ["q:" + s for s in symbols]
         with self.emit_lock:
             conn = self.current
-        if conn is not None:
-            keys = ["q:" + s for s in symbols]
-            conn.sched.drop_lo(keys)
+            if conn is not None:
+                conn.sched.drop_lo(keys)
 
     def request_disconnect(self, conn, reason):
         """Disconnect outside any agent lock to prevent emit_lock reentrancy deadlocks (§5.9)."""
@@ -625,6 +627,40 @@ class AgentLink(object):
                 codec=codec,
             )
 
+    def encode_hi_item(self, conn, data):
+        """Encode one HI scheduler item ("bytes" | "ev" | "ctrl") into payload bytes (None for unknown tags)."""
+        tag = data[0]
+        if tag == "bytes":
+            return data[1]
+        if tag == "ev":
+            seq, etype, payload = data[1]
+            return self._safe_encode_reliable(seq, etype, payload, conn.codec)
+        if tag == "ctrl":
+            mtype, payload = data[1], data[2]
+            return encode_envelope(
+                {"v": PROTOCOL_VERSION, "t": mtype, "ts_us": now_us(), "p": payload},
+                codec=conn.codec,
+            )
+        return None
+
+    def encode_quote_rows(self, conn, rows):
+        return encode_envelope(
+            {
+                "v": PROTOCOL_VERSION,
+                "t": MSG_QUOTE,
+                "ts_us": now_us(),
+                "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": rows},
+            },
+            codec=conn.codec,
+        )
+
+    def encode_state(self, conn, data):
+        etype, payload = data
+        return encode_envelope(
+            {"v": PROTOCOL_VERSION, "t": etype, "ts_us": now_us(), "p": payload},
+            codec=conn.codec,
+        )
+
     def _writer_loop(self, conn):
         try:
             while not conn.closed:
@@ -632,51 +668,28 @@ class AgentLink(object):
                 if kind is None:
                     continue
                 if kind == "hi":
-                    tag = data[0]
-                    if tag == "bytes":
-                        frame = data[1]
-                    elif tag == "ev":
-                        seq, etype, payload = data[1]
-                        frame = self._safe_encode_reliable(seq, etype, payload, conn.codec)
-                    elif tag == "ctrl":
-                        mtype, payload = data[1], data[2]
-                        frame = encode_envelope(
-                            {"v": PROTOCOL_VERSION, "t": mtype, "ts_us": now_us(), "p": payload},
-                            codec=conn.codec,
-                        )
-                    else:
+                    frame = self.encode_hi_item(conn, data)
+                    if frame is None:
                         continue
                     conn.transport.send_frame(frame)
                 elif kind == "whole":
                     self._flush_whole_batch(conn, data)
                 elif kind == "lo_quotes":
-                    frame = encode_envelope(
-                        {
-                            "v": PROTOCOL_VERSION,
-                            "t": MSG_QUOTE,
-                            "ts_us": now_us(),
-                            "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": data},
-                        },
-                        codec=conn.codec,
-                    )
-                    conn.transport.send_frame(frame)
+                    conn.transport.send_frame(self.encode_quote_rows(conn, data))
                 elif kind == "lo_state":
-                    etype, payload = data
-                    frame = encode_envelope(
-                        {"v": PROTOCOL_VERSION, "t": etype, "ts_us": now_us(), "p": payload},
-                        codec=conn.codec,
-                    )
-                    conn.transport.send_frame(frame)
+                    conn.transport.send_frame(self.encode_state(conn, data))
         except TransportClosed:
             pass
         except Exception:
             log.exception("writer loop error on gen=%d", conn.gen)
             conn.transport.close("writer_error")
 
-    def _flush_whole_batch(self, conn, raw_dict):
+    def whole_batch_payloads(self, conn, raw_dict):
+        """Filter + normalize a whole-market tick batch into encoded quote payloads (<= 64 rows each)."""
         with self._whole_filter_lock:
             filt = self._whole_filter
             bare_map = self._whole_bare_map
+        payloads = []
         rows = []
         for sym, tick in raw_dict.items():
             if "." not in sym:
@@ -699,30 +712,50 @@ class AgentLink(object):
                 continue
             row = normalize_quote_row(sym, tick)
             if row is not None:
+                cb = self.on_whole_row
+                if cb is not None:
+                    try:
+                        cb(sym, row, filt is not None)
+                    except Exception:
+                        pass
                 rows.append(row)
                 if len(rows) >= QUOTE_BATCH_MAX_ROWS:
-                    frame = encode_envelope(
-                        {
-                            "v": PROTOCOL_VERSION,
-                            "t": MSG_QUOTE,
-                            "ts_us": now_us(),
-                            "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": rows},
-                        },
-                        codec=conn.codec,
-                    )
-                    conn.transport.send_frame(frame)
+                    payloads.append(self.encode_quote_rows(conn, rows))
                     rows = []
         if rows:
-            frame = encode_envelope(
-                {
-                    "v": PROTOCOL_VERSION,
-                    "t": MSG_QUOTE,
-                    "ts_us": now_us(),
-                    "p": {"f": QUOTE_ROW_FORMAT_V1, "rows": rows},
-                },
-                codec=conn.codec,
-            )
-            conn.transport.send_frame(frame)
+            payloads.append(self.encode_quote_rows(conn, rows))
+        return payloads
+
+    def _flush_whole_batch(self, conn, raw_dict):
+        for payload in self.whole_batch_payloads(conn, raw_dict):
+            conn.transport.send_frame(payload)
+
+    def whole_filter_symbols(self):
+        """Explicit whole-quote filter symbols (empty when unfiltered full-market) for resident polling."""
+        with self._whole_filter_lock:
+            filt = self._whole_filter
+        return sorted(filt) if filt else []
+
+    def has_whole_filter(self):
+        with self._whole_filter_lock:
+            return bool(self._whole_filter)
+
+    def build_hb_payload(self, disp_q, disp_busy_ms, gil_lag_p99_ms, degraded, extra=None):
+        """Build the HbAgentDTO payload; caller must hold emit_lock."""
+        payload = {
+            "aseq_head": self.aseq,
+            "retx_len": len(self.retx),
+            "retx_overflow": self.retx_overflow,
+            "disp_q": disp_q,
+            "disp_busy_ms": disp_busy_ms,
+            "gil_lag_p99_ms": gil_lag_p99_ms,
+            "last_cb_us": self._last_cb_us,
+            "mode": self.config.dispatch_mode,
+            "degraded": degraded,
+        }
+        if extra:
+            payload.update(extra)
+        return payload
 
     def _gil_lag_p99(self):
         if not self._gil_lags:
@@ -771,17 +804,7 @@ class AgentLink(object):
                     if (now_m - conn.last_rx_mono) >= self._hb_timeout_s:
                         timed_out_conn = conn
                     else:
-                        hb_payload = {
-                            "aseq_head": self.aseq,
-                            "retx_len": len(self.retx),
-                            "retx_overflow": self.retx_overflow,
-                            "disp_q": disp_q,
-                            "disp_busy_ms": disp_busy_ms,
-                            "gil_lag_p99_ms": p99,
-                            "last_cb_us": self._last_cb_us,
-                            "mode": self.config.dispatch_mode,
-                            "degraded": degraded,
-                        }
+                        hb_payload = self.build_hb_payload(disp_q, disp_busy_ms, p99, degraded)
                         if not conn.sched.push_hi(("ctrl", MSG_HB, hb_payload), 512):
                             overflow_conn = conn
 

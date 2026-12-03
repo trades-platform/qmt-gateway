@@ -208,6 +208,18 @@ class MockQmtBackend(QmtBackend):
         self._m_thread = None
         self.main_thread_id = None
 
+        # Resident-mode broker simulation (Issue #4): while init() blocks mock-main, order progression runs on
+        # a dedicated "mock-broker" thread. callback_delivery: "both" | "cache_only" | "hooks_only".
+        self._callback_delivery = "both"
+        self._resident_broker = False
+        self._b_cv = threading.Condition(threading.Lock())
+        self._b_queue = deque()
+        self._b_stop = False
+        self._b_thread = None
+        self.broker_thread_id = None
+        self.hooks_suppressed = 0
+        self._frozen_tick_ms = None
+
     def _init_account_state(self, baid, atype):
         key = (baid, atype)
         self._orders.setdefault(key, [])
@@ -288,7 +300,24 @@ class MockQmtBackend(QmtBackend):
         """Bind a host callback sink(kind, args_tuple) invoked on mock-main thread (D-29)."""
         self._host_cb_sink = sink
 
+    def set_callback_delivery(self, mode):
+        """Select trade/quote callback delivery: "both" (default), "cache_only" (hooks never fire), "hooks_only"."""
+        if mode not in ("both", "cache_only", "hooks_only"):
+            raise ValueError("callback_delivery must be both/cache_only/hooks_only")
+        with self._lock:
+            self._callback_delivery = mode
+
+    def _hooks_enabled(self):
+        return self._callback_delivery != "cache_only"
+
+    def _cache_enabled(self):
+        return self._auto_trade_callback and self._callback_delivery != "hooks_only"
+
     def _deliver(self, kind, *args):
+        if kind in ("order", "deal", "order_error") and not self._hooks_enabled():
+            with self._lock:
+                self.hooks_suppressed += 1
+            return
         sink = self._host_cb_sink
         if sink is not None:
             sink(kind, args)
@@ -317,18 +346,72 @@ class MockQmtBackend(QmtBackend):
         self._m_thread = t
         t.start()
 
+    def enable_resident_broker(self, callback_delivery=None):
+        """Route engine-side work (order progression, fills, callbacks) to a "mock-broker" thread (Issue #4)."""
+        if callback_delivery is not None:
+            self.set_callback_delivery(callback_delivery)
+        self._resident_broker = True
+        if self._b_thread is not None and self._b_thread.is_alive():
+            return
+        self._b_stop = False
+        t = threading.Thread(target=self._b_loop, name="mock-broker", daemon=True)
+        self._b_thread = t
+        t.start()
+
     def stop(self):
         self._m_stop = True
+        self._b_stop = True
         with self._m_cv:
             self._m_cv.notify_all()
+        with self._b_cv:
+            self._b_cv.notify_all()
         if self._m_thread is not None and self._m_thread.is_alive():
             self._m_thread.join(2.0)
+        if self._b_thread is not None and self._b_thread.is_alive():
+            self._b_thread.join(2.0)
 
     def _enqueue_m(self, fn, delay_s=0.0):
+        """Schedule engine-side work: on mock-broker in resident-broker mode, else on mock-main."""
+        if self._resident_broker:
+            due = mono() + max(0.0, float(delay_s))
+            with self._b_cv:
+                self._b_queue.append((due, fn))
+                self._b_cv.notify()
+            return
+        self._enqueue_main(fn, delay_s)
+
+    def _enqueue_main(self, fn, delay_s=0.0):
+        """Always schedule on the strategy M thread (mock-main), e.g. init()/stop() hooks."""
         due = mono() + max(0.0, float(delay_s))
         with self._m_cv:
             self._m_queue.append((due, fn))
             self._m_cv.notify()
+
+    def _b_loop(self):
+        self.broker_thread_id = threading.get_ident()
+        while not self._b_stop:
+            now_m = mono()
+            ready = []
+            with self._b_cv:
+                next_due = now_m + 0.05
+                kept = deque()
+                while self._b_queue:
+                    due, fn = self._b_queue.popleft()
+                    if due <= now_m:
+                        ready.append(fn)
+                    else:
+                        kept.append((due, fn))
+                        if due < next_due:
+                            next_due = due
+                self._b_queue = kept
+                if not ready:
+                    self._b_cv.wait(max(0.001, min(0.05, next_due - now_m)))
+                    continue
+            for fn in ready:
+                try:
+                    fn()
+                except Exception:
+                    pass
 
     def _m_loop(self):
         self.main_thread_id = threading.get_ident()
@@ -505,6 +588,10 @@ class MockQmtBackend(QmtBackend):
         return True
 
     def push_tick(self, symbol, tick_dict):
+        if not self._hooks_enabled():
+            with self._lock:
+                self.hooks_suppressed += 1
+            return
         with self._lock:
             subs = [(sid, cb) for sid, (s, cb) in self._quote_subs.items() if s == symbol]
             whole = list(self._whole_subs.values())
@@ -514,6 +601,10 @@ class MockQmtBackend(QmtBackend):
             self._enqueue_m(lambda cb=cb, td=dict(tick_dict): cb({symbol: td}))
 
     def push_whole_ticks(self, data_dict):
+        if not self._hooks_enabled():
+            with self._lock:
+                self.hooks_suppressed += 1
+            return
         with self._lock:
             whole = list(self._whole_subs.values())
         for _codes, cb in whole:
@@ -1096,9 +1187,14 @@ class MockQmtBackend(QmtBackend):
             self._whole_subs[sid] = (list(codes), callback)
             return sid
 
+    def freeze_full_tick_time(self, ms):
+        """Pin get_full_tick()'s "time" field (None = wall clock) so polling fingerprints are deterministic."""
+        with self._lock:
+            self._frozen_tick_ms = None if ms is None else int(ms)
+
     def get_full_tick(self, symbols):
         out = {}
-        now_ms = int(time.time() * 1000)
+        now_ms = int(time.time() * 1000) if self._frozen_tick_ms is None else self._frozen_tick_ms
         with self._lock:
             for sym in symbols:
                 px_info = self._mock_px.get(sym)
@@ -1315,8 +1411,11 @@ class MockQmtBackend(QmtBackend):
         with self._lock:
             caps = [c for c in MOCK_CAPS if c not in self._disabled_apis]
         rt = self._runtime
-        if rt is not None and getattr(getattr(rt, "config", None), "trade_callback_mode", "hooks") == "hybrid":
+        cfg = getattr(rt, "config", None)
+        if cfg is not None and getattr(cfg, "trade_callback_mode", "hooks") in ("hybrid", "cache_poll"):
             caps.append("trade_callback_cache")
+        if cfg is not None and getattr(cfg, "dispatch_mode", "") == "resident":
+            caps.append("resident_pump")
         return sorted(set(caps))
 
     # ---- Callback emitters (with drop / delay / duplicate fault injection) ----
@@ -1360,7 +1459,7 @@ class MockQmtBackend(QmtBackend):
             return
         snap = self._to_obj(rec, kind="order")
         with self._lock:
-            if self._auto_trade_callback:
+            if self._cache_enabled():
                 self._cb_caches["order"].append(snap)
         delay_s = self._delay_ms.get("order", 0) / 1000.0
         dup_p = self._duplicate_prob.get("order", 0.0)
@@ -1375,7 +1474,7 @@ class MockQmtBackend(QmtBackend):
             return
         snap = self._to_obj(trec, kind="deal")
         with self._lock:
-            if self._auto_trade_callback:
+            if self._cache_enabled():
                 self._cb_caches["deal"].append(snap)
         delay_s = self._delay_ms.get("deal", 0) / 1000.0
         dup_p = self._duplicate_prob.get("deal", 0.0)
@@ -1389,7 +1488,7 @@ class MockQmtBackend(QmtBackend):
         if self._should_drop("order_error"):
             return
         with self._lock:
-            if self._auto_trade_callback:
+            if self._cache_enabled():
                 err_obj = _Obj(
                     remark=getattr(order_args, "userOrderId", getattr(order_args, "remark", "")),
                     accountID=getattr(order_args, "accountID", ""),
@@ -1401,6 +1500,10 @@ class MockQmtBackend(QmtBackend):
                     errMsg=err_msg,
                 )
                 self._cb_caches["ordererror"].append(err_obj)
+        if not self._hooks_enabled():
+            with self._lock:
+                self.hooks_suppressed += 1
+            return
         if self._host_cb_sink is not None:
             self._enqueue_m(lambda: self._deliver("order_error", order_args, err_msg))
         elif self._runtime is not None:

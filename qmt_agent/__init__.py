@@ -3,6 +3,7 @@
 
 import builtins
 from collections import OrderedDict, deque
+import itertools
 import logging
 import logging.handlers
 import os
@@ -22,11 +23,22 @@ from qmt_agent.constants import (
     MSG_ORDER_UPDATE,
     MSG_POSITION_UPDATE,
     MSG_TRADE,
+    STATUS_CANCELED,
+    STATUS_JUNK,
+    STATUS_PART_CANCEL,
+    STATUS_SUCCEEDED,
 )
 from qmt_agent.dispatcher import Dispatcher
 from qmt_agent.downloader import DownloadWorker
+from qmt_agent.lease import claim_lease, get_process_registry, last_stopped, note_stop, revoke_lease
 from qmt_agent.link import AgentLink
-from qmt_agent.logsink import MemoryRingHandler, RedactingQueueHandler, SafeRotatingFileHandler, redact_text
+from qmt_agent.logsink import (
+    DirectRedactingHandler,
+    MemoryRingHandler,
+    RedactingQueueHandler,
+    SafeRotatingFileHandler,
+    redact_text,
+)
 from qmt_agent.normalize import (
     _MISSING,
     _clean_int,
@@ -39,6 +51,7 @@ from qmt_agent.normalize import (
     normalize_quote_row,
     normalize_trade,
 )
+from qmt_agent.pump import ResidentPump
 from qmt_agent.resolver import ApiResolver
 
 log = logging.getLogger("qmt_agent")
@@ -111,6 +124,79 @@ ORPHAN_TICK_MAX_ITEMS = 64
 ORPHAN_LEDGER_CAP = 4096
 HYBRID_DEDUP_CAP = 8192
 HYBRID_TICK_MAX_ITEMS = 200
+WEAK_DEDUP_TTL_S = 15.0
+WARM_WINDOW_S = 10.0
+HOT_ORDERS_CAP = 1024
+HOOK_QUOTE_INBOX_CAP = 20000
+DEFERRED_ALERTS_CAP = 64
+LOG_FILE_FLUSH_PER_TICK = 64
+DEDUP_PURGE_PER_TICK = 64
+ORDER_LAST_STATE_CAP = 8192
+STALE_STOP_WINDOW_S = 10.0
+PREDECESSOR_RECENT_S = 10.0
+TERMINAL_ORDER_STATUSES = frozenset((STATUS_PART_CANCEL, STATUS_CANCELED, STATUS_SUCCEEDED, STATUS_JUNK))
+
+
+def _order_dedup_parts(norm):
+    """Return (ident, state, weak_key) for an order_update (Issue #5: account/type/exchange scoped identity).
+
+    ``ident`` is None when neither order_sys_id nor remark exists (manual external unsubmitted order); such
+    orders only use the weak cross-source credit key.
+    """
+    baid = norm.get("broker_account_id") or ""
+    atype = norm.get("account_type") or ""
+    sys_id = norm.get("order_sys_id") or ""
+    remark = norm.get("remark") or ""
+    state = (
+        norm.get("status"),
+        norm.get("traded_volume"),
+        norm.get("left_volume"),
+        norm.get("cancel_info") or "",
+    )
+    if sys_id or remark:
+        ident = ("O", baid, atype, norm.get("exchange") or "", sys_id if sys_id else ("R:" + remark))
+        return ident, state, None
+    weak_key = ("O_WEAK", baid, atype, norm.get("symbol") or "", norm.get("op_type"), norm.get("volume")) + state
+    return None, state, weak_key
+
+
+def _deal_dedup_key(norm):
+    """Return (strong, key) for a trade; synthetic/empty trade ids are weak so identical fills are never merged."""
+    baid = norm.get("broker_account_id") or ""
+    atype = norm.get("account_type") or ""
+    exch = norm.get("exchange") or ""
+    sys_id = norm.get("order_sys_id") or ""
+    trade_id = norm.get("trade_id") or ""
+    if trade_id and not trade_id.startswith("SYNTH:"):
+        return True, ("D", baid, atype, exch, trade_id, sys_id)
+    return False, ("D_WEAK", baid, atype, exch, norm.get("symbol") or "", sys_id, trade_id)
+
+
+def _order_error_dedup_key(norm):
+    """Return (strong, key) for an order_error; remark-less rejects are weak so repeated rejects all ship."""
+    baid = norm.get("broker_account_id") or ""
+    atype = norm.get("account_type") or ""
+    remark = norm.get("remark") or ""
+    err = (norm.get("err_msg") or "")[:120]
+    if remark:
+        return True, ("E", baid, atype, remark, err)
+    return False, (
+        "E_WEAK",
+        baid,
+        atype,
+        norm.get("symbol") or "",
+        norm.get("op_type"),
+        norm.get("price"),
+        norm.get("volume"),
+        err,
+    )
+
+
+def _mask_account(acc):
+    s = str(acc or "")
+    if len(s) <= 4:
+        return "*" * len(s)
+    return s[:2] + "*" * (len(s) - 4) + s[-2:]
 
 
 def _collect_active_secrets(own_secret=""):
@@ -163,11 +249,7 @@ class _TokenRedactingFilter(logging.Filter):
 
 
 def _get_process_registry():
-    reg = getattr(sys, _REGISTRY_ATTR, None)
-    if reg is None:
-        reg = {}
-        setattr(sys, _REGISTRY_ATTR, reg)
-    return reg
+    return get_process_registry()
 
 
 def _get_orphan_ledger():
@@ -202,12 +284,21 @@ class _BlockedConfig(object):
 class _BacktestBlockedRuntime(object):
     """No-op runtime returned by boot() when backtest mode is detected (§3.4)."""
 
+    is_resident = False
+    lease_gen = None
+
     def __init__(self):
         self.config = _BlockedConfig()
         self.blocked = True
 
     def start(self):
         pass
+
+    def run_forever(self):
+        return None
+
+    def pump_once(self, timeout_s=None):
+        return False
 
     def begin_shutdown(self, reason="shutdown", release_deadline=None):
         return None
@@ -262,6 +353,7 @@ class AgentRuntime(object):
         self.owner_tag = owner_tag
         self.instance_id = uuid.uuid4().hex
         self.boot_us = now_us()
+        self.boot_mono = mono()
         self.main_thread_ident = None
 
         self._quote_subs_lock = threading.Lock()
@@ -296,8 +388,30 @@ class AgentRuntime(object):
         self._cb_backlog = deque()
         self._cb_dedup = OrderedDict()
         self._cb_dedup_lock = threading.Lock()
+        self._weak_credits = OrderedDict()
+        self._order_last = OrderedDict()
         self._reaper = None
         self._started = False
+
+        # Resident pump state (Issue #4/#5). Hook inboxes are lock-free deques (CPython-atomic append).
+        self.lease_gen = None
+        self._registered = False
+        self._replaced_local_predecessor = False
+        self._predecessor_shutdown_mono = None
+        self.pump = None
+        self._hook_inbox = deque()
+        self._hook_quote_inbox = deque(maxlen=HOOK_QUOTE_INBOX_CAP)
+        self._hook_dirty = False
+        self._hook_errors = 0
+        self._deferred_alerts = deque(maxlen=DEFERRED_ALERTS_CAP)
+        self._last_hook_quote_mono = {}
+        self._last_emitted_quote_row = {}
+        self._hot_orders = OrderedDict()
+        self._hot_until_mono = -1e9
+
+    @property
+    def is_resident(self):
+        return self.config.dispatch_mode == "resident"
 
     def _active_secrets(self):
         return _collect_active_secrets(self.config.auth_token)
@@ -358,7 +472,7 @@ class AgentRuntime(object):
             c.dispatch_mode == "bridge"
             or c.subscribe_thread == "main"
             or c.log_console_level != "OFF"
-            or c.trade_callback_mode == "hybrid"
+            or c.trade_callback_mode in ("hybrid", "cache_poll")
             or c.download_thread == "main"
             or self.orphans_pending()
         )
@@ -369,7 +483,7 @@ class AgentRuntime(object):
         self._started = True
 
         iv = self.config.gil_switch_interval_s
-        if iv is not None:
+        if iv is not None and not self.is_resident:
             if sys.platform == "win32":
                 # CPython win32 condvar.h truncates (DWORD)(us/1000); <1ms becomes 0ms busy-poll storm.
                 iv = max(iv, 0.001)
@@ -386,7 +500,11 @@ class AgentRuntime(object):
             except Exception:
                 self.log.exception("set_account failed for %s", acc["broker_account_id"])
 
-        if self.config.trade_callback_mode == "hybrid":
+        if self.is_resident:
+            self._start_resident()
+            return
+
+        if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
             try:
                 self.backend.set_auto_trade_callback(True)
             except Exception:
@@ -431,6 +549,169 @@ class AgentRuntime(object):
         except BaseException:
             self.log.exception("qgw-dispatch thread exited abnormally")
 
+    # ---- Resident single-thread mode (Issue #4/#5) ----
+
+    def _start_resident(self):
+        """Resident start: no timers, no bridge pump subscriptions, zero threads; the pump owns all I/O."""
+        if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
+            try:
+                self.backend.set_auto_trade_callback(True)
+            except Exception as exc:
+                self.log.warning("set_auto_trade_callback(True) unavailable (%s); relying on hooks", exc)
+        else:
+            self.log.warning(
+                "resident mode with trade_callback_mode='hooks': trade events rely on opportunistic hooks only"
+            )
+        if self.config.bridge_pump_symbols:
+            self.log.info("bridge_pump_symbols ignored in resident mode (quotes use get_full_tick fallback)")
+        self.main_timer = False
+        self.main_timer_reused = False
+        if self.lease_gen is None:
+            self.lease_gen = claim_lease(self.config.agent_id)
+        self.link.on_whole_row = self._on_whole_row
+        self.pump = ResidentPump(self)
+
+    def run_forever(self):
+        """Resident mode: block the calling (big-QMT init) thread in the pump until stopped or superseded."""
+        if not self.is_resident:
+            raise RuntimeError("run_forever() requires dispatch_mode='resident'")
+        if not self._started:
+            self.start()
+        return self.pump.run_forever()
+
+    def pump_once(self, timeout_s=None):
+        """Resident mode: run exactly one pump tick (tests and custom drivers); False once stopped/superseded."""
+        if not self.is_resident:
+            raise RuntimeError("pump_once() requires dispatch_mode='resident'")
+        if not self._started:
+            self.start()
+        return self.pump.pump_once(timeout_s)
+
+    def resident_chores(self):
+        """Low-priority pump duties executed when the RPC heap is empty (deferred alerts flush every tick)."""
+        if self.downloader is not None and self.config.download_thread == "main":
+            self._guard("download_step", self.downloader.step_main)
+        if self.orphans_pending():
+            self._guard(
+                "reclaim_orphans",
+                lambda: self.reclaim_orphans(
+                    mono() + ORPHAN_TICK_BUDGET_MS / 1000.0,
+                    min_items=1,
+                    max_items=ORPHAN_TICK_MAX_ITEMS,
+                ),
+            )
+        if self.config.log_console_level != "OFF":
+            self._guard("pump_console", self.pump_console)
+        self.flush_log_buffer(LOG_FILE_FLUSH_PER_TICK)
+        self._expire_hot_orders()
+        self._purge_dedup_tables(DEDUP_PURGE_PER_TICK)
+
+    def flush_log_buffer(self, max_records=LOG_FILE_FLUSH_PER_TICK):
+        """Resident: write up to max_records buffered log records to the file sink (never holds agent locks)."""
+        handler = self._log_handler
+        if isinstance(handler, DirectRedactingHandler):
+            return handler.flush_file(max_records=max_records)
+        return 0
+
+    def _expire_hot_orders(self, now=None):
+        now = mono() if now is None else now
+        hot = self._hot_orders
+        while hot:
+            key = next(iter(hot))
+            if hot[key] > now:
+                break
+            hot.popitem(last=False)
+
+    def has_warm_orders(self, now=None):
+        """True while some non-terminal order was active within WARM_WINDOW_S (drives the 50ms WARM tick)."""
+        self._expire_hot_orders(now)
+        return bool(self._hot_orders)
+
+    def clear_quote_fingerprints(self, symbols):
+        """Forget emitted-quote fingerprints / hook timestamps so the next snapshot of ``symbols`` always ships."""
+        for sym in symbols:
+            self._last_emitted_quote_row.pop(sym, None)
+            self._last_hook_quote_mono.pop(sym, None)
+
+    def _on_whole_row(self, sym, row, filtered):
+        """Pump thread (whole_batch_payloads): record hook freshness + fingerprint for watched symbols only."""
+        if filtered or sym in self.quote_subs:
+            self._last_hook_quote_mono[sym] = mono()
+            self._last_emitted_quote_row[sym] = row[1:]
+
+    def flush_deferred_alerts(self):
+        dq = self._deferred_alerts
+        while dq:
+            try:
+                code, msg, level, data = dq.popleft()
+            except IndexError:
+                break
+            self.queue_alert(code, msg=msg, level=level, data=data)
+
+    def release_resident_subscriptions(self):
+        """Pump finalize on the M thread: unsubscribe live quotes within budget, then reclaim same-C orphans.
+
+        Only over-budget leftovers reach the orphan ledger; orphans are left to a newer generation if one exists.
+        """
+        if threading.get_ident() != self.main_thread_ident:
+            left = self._collect_and_clear_quote_subs()
+            if left:
+                self._append_orphans(left)
+            return
+        budget_s = self.config.quote_release_budget_ms / 1000.0
+        left = self.release_quote_subs(mono() + budget_s)
+        if left:
+            self._append_orphans(left)
+        newer = _get_process_registry().get(self.config.agent_id)
+        if (newer is None or newer is self) and self.orphans_pending():
+            self._guard("finalize_reclaim_orphans", lambda: self.reclaim_orphans(mono() + budget_s))
+
+    def finalize_resident(self):
+        """Owner-thread final cleanup of a resident runtime (CAS registry pop + logging close)."""
+        reg = _get_process_registry()
+        if reg.get(self.config.agent_id) is self:
+            reg.pop(self.config.agent_id, None)
+        self._close_logging()
+
+    def _defer_hook_error(self, label, exc):
+        self._hook_errors += 1
+        self._deferred_alerts.append(("CALLBACK_ERROR", "%s: %s" % (label, str(exc)[:300]), "WARNING", None))
+        self._hook_dirty = True
+
+    def _hook_enqueue(self, label, kind, build):
+        """Resident hook path: normalize immediately (pybind objects may expire) and append; no locks, no I/O."""
+        try:
+            payload = build()
+        except Exception as exc:
+            self._defer_hook_error(label, exc)
+            return
+        self._hook_inbox.append((kind, payload))
+        self._hook_dirty = True
+
+    def process_hook_inbox(self, max_items):
+        """Pump-thread drain of opportunistic hook events (cache_poll: trade hooks only wake the pump)."""
+        inbox = self._hook_inbox
+        cache_only = self.config.trade_callback_mode == "cache_poll"
+        n = 0
+        while inbox and n < max_items:
+            try:
+                kind, payload = inbox.popleft()
+            except IndexError:
+                break
+            n += 1
+            if kind == "state":
+                etype, ckey, norm = payload
+                self._guard("hook_state", lambda e=etype, k=ckey, p=norm: self.link.emit_state(e, k, p))
+            elif cache_only:
+                continue
+            elif kind == "order":
+                self._guard("hook_order", lambda p=payload: self._emit_order_norm(p, "hook"))
+            elif kind == "deal":
+                self._guard("hook_deal", lambda p=payload: self._emit_deal_norm(p, "hook"))
+            elif kind == "order_error":
+                self._guard("hook_order_error", lambda p=payload: self._emit_order_error_norm(p, "hook"))
+        return n
+
     def ensure_dispatch_thread_alive(self):
         """Called by qgw-hb to respawn dispatch thread if it died unexpectedly (§5.4)."""
         if self._stopping:
@@ -450,6 +731,10 @@ class AgentRuntime(object):
         err_text = repr(exc)[:300]
         self._log_mode = "memory"
         self._log_error = err_text
+        if self.is_resident:
+            # Called from inside a logging handler: never touch emit_lock/sockets here, the pump ships it later.
+            self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", err_text, "WARNING", None))
+            return
         self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=err_text, level="WARNING")
 
     def _setup_logging(self):
@@ -491,10 +776,25 @@ class AgentRuntime(object):
             except Exception as exc:
                 self._log_mode = "memory"
                 self._log_error = repr(exc)[:300]
-                self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=self._log_error, level="WARNING")
+                if self.is_resident:
+                    self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", self._log_error, "WARNING", None))
+                else:
+                    self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=self._log_error, level="WARNING")
         else:
             self._log_mode = "memory"
             self._log_error = None
+
+        if self.is_resident:
+            # Step 4 (resident): synchronous zero-thread handler; no QueueListener background thread (Issue #4).
+            # The ring is written inline; file records are buffered and flushed by the pump (resident_chores).
+            dh = DirectRedactingHandler([ring], secrets_fn=self._active_secrets, file_handler=fh)
+            dh.addFilter(_TokenRedactingFilter(self.config.auth_token, agent_id=self.config.agent_id))
+            root_logger.addHandler(dh)
+            with self._log_lock:
+                self._log_handler = dh
+                self._log_listener = None
+                self._log_file_handler = fh
+            return
 
         # Step 4: RedactingQueueHandler + QueueListener
         log_q = queue.Queue(maxsize=10000)
@@ -521,6 +821,9 @@ class AgentRuntime(object):
                 logging.getLogger("qmt_agent").removeHandler(handler)
             except Exception:
                 pass
+            if isinstance(handler, DirectRedactingHandler):
+                # Reboot path runs on the new boot() thread: bounded flush only (never stall boot on disk I/O).
+                handler.detach_targets(flush_max=LOG_FILE_FLUSH_PER_TICK)
         if fh is not None:
             try:
                 fh.close()
@@ -546,6 +849,8 @@ class AgentRuntime(object):
                 logging.getLogger("qmt_agent").removeHandler(handler)
             except Exception:
                 pass
+            if isinstance(handler, DirectRedactingHandler):
+                handler.detach_targets(flush_max=None)
         if listener is not None:
             try:
                 listener.stop()
@@ -720,8 +1025,17 @@ class AgentRuntime(object):
         if self._stopping:
             return None
         self._stopping = True
+        if self.is_resident and self.lease_gen is not None:
+            revoke_lease(self.config.agent_id, up_to_gen=self.lease_gen)
+        if self.is_resident:
+            note_stop(self.config.agent_id, self)
 
-        if self.main_thread_ident is not None:
+        # Resident + stop() from a foreign (UI/rerun) thread while the pump runs: do NOT orphan the live quote
+        # subscriptions here; the M thread is about to leave run_forever() and releases them in pump.finalize()
+        # with ContextInfo still valid (only the over-budget remainder goes to the orphan ledger).
+        pump = self.pump if self.is_resident else None
+        owner_releases = pump is not None and pump.running and threading.get_ident() != self.main_thread_ident
+        if self.main_thread_ident is not None and not owner_releases:
             if threading.get_ident() == self.main_thread_ident:
                 dl = (
                     release_deadline
@@ -741,6 +1055,15 @@ class AgentRuntime(object):
                 pass
         self.dispatcher.stop()
         self.link.begin_shutdown(reason)
+
+        if self.is_resident:
+            # Zero threads: closing the transport wakes a pump blocked in recv(); the pump thread finalizes
+            # itself. Without an active pump (never run / stepped manually) clean up inline right now.
+            if pump is None or not pump.running:
+                if pump is not None:
+                    pump.finalized = True
+                self.finalize_resident()
+            return None
 
         threads = []
         for t in [self.link.link_thread, self.link.hb_thread, self.dispatch_thread] + list(self.link.all_writers):
@@ -764,6 +1087,12 @@ class AgentRuntime(object):
         return reaper
 
     def stop_sync(self, reason="shutdown", timeout_s=5.0):
+        if self.is_resident:
+            self.begin_shutdown(reason)
+            pump = self.pump
+            if pump is not None and pump.running and threading.get_ident() != self.main_thread_ident:
+                pump.wait_exit(timeout_s)
+            return
         reaper = self.begin_shutdown(reason)
         if reaper is None:
             reaper = self._reaper
@@ -796,6 +1125,9 @@ class AgentRuntime(object):
             "main_timer": self.main_timer,
             "main_timer_reused": self.main_timer_reused,
             "download_queue": self.downloader.queue_len() if self.downloader is not None else 0,
+            "trade_callback_mode": self.config.trade_callback_mode,
+            "lease_gen": self.lease_gen,
+            "pump": self.pump.stats() if self.pump is not None else None,
         }
 
     # ---- M-thread guarded callbacks (§5.4, §5.8, §4.5) ----
@@ -817,8 +1149,12 @@ class AgentRuntime(object):
         if self.config.dispatch_mode == "bridge" or self.config.subscribe_thread == "main":
             self._guard("drain_bridge", self.dispatcher.drain_bridge)
 
+    def _dedup_enabled(self):
+        return self.config.trade_callback_mode in ("hybrid", "cache_poll")
+
     def _hybrid_dedup_seen(self, key):
-        if self.config.trade_callback_mode != "hybrid":
+        """Strong-key LRU dedup (exact order transition / real trade_id / unique remark)."""
+        if not self._dedup_enabled():
             return False
         with self._cb_dedup_lock:
             if key in self._cb_dedup:
@@ -829,42 +1165,167 @@ class AgentRuntime(object):
                 self._cb_dedup.popitem(last=False)
             return False
 
-    def _handle_order(self, order_info, source="hook"):
-        norm = normalize_order(
+    def _weak_credit_suppressed(self, key, source):
+        """Cross-source credit table: one hook delivery cancels exactly one cache delivery of the same key.
+
+        Every credit carries its own expiry (``deque`` of ``now + WEAK_DEDUP_TTL_S``) so a periodic single-source
+        stream never renews stale credits. Identical events from the SAME source are all emitted (two SYNTH fills,
+        two remark-less rejects, a legitimately revisited order state).
+        """
+        if not self._dedup_enabled():
+            return False
+        now = mono()
+        mine = 0 if source == "hook" else 1
+        other = 1 - mine
+        with self._cb_dedup_lock:
+            tbl = self._weak_credits
+            entry = tbl.get(key)
+            if entry is not None:
+                for dq in entry:
+                    while dq and dq[0] <= now:
+                        dq.popleft()
+                if entry[other]:
+                    entry[other].popleft()
+                    if not entry[0] and not entry[1]:
+                        del tbl[key]
+                    return True
+            else:
+                entry = (deque(), deque())
+                tbl[key] = entry
+            entry[mine].append(now + WEAK_DEDUP_TTL_S)
+            tbl.move_to_end(key)
+            while len(tbl) > HYBRID_DEDUP_CAP:
+                tbl.popitem(last=False)
+            return False
+
+    def _purge_dedup_tables(self, max_items):
+        """Resident chores: drop expired cross-source credits from the oldest entries (bounded work per tick)."""
+        now = mono()
+        with self._cb_dedup_lock:
+            tbl = self._weak_credits
+            for key in list(itertools.islice(tbl, max_items)):
+                entry = tbl.get(key)
+                if entry is None:
+                    continue
+                for dq in entry:
+                    while dq and dq[0] <= now:
+                        dq.popleft()
+                if not entry[0] and not entry[1]:
+                    del tbl[key]
+
+    def _dedup_suppressed(self, strong_key, source):
+        strong, key = strong_key
+        if strong:
+            return self._hybrid_dedup_seen(key)
+        return self._weak_credit_suppressed(key, source)
+
+    def _order_suppressed(self, norm, source):
+        """Order states are revisitable (50 -> 51 -> 50, 55 -> 52 -> 55 when a cancel is rejected), so orders
+        are never deduped by a lifetime set: only a same-source consecutive repeat of the exact state is dropped,
+        and hook/cache copies of one transition cancel 1:1 through the per-credit-TTL cross-source table."""
+        if not self._dedup_enabled():
+            return False
+        ident, state, weak_key = _order_dedup_parts(norm)
+        if ident is None:
+            return self._weak_credit_suppressed(weak_key, source)
+        last_key = (source,) + ident
+        with self._cb_dedup_lock:
+            last = self._order_last.get(last_key)
+            self._order_last[last_key] = state
+            self._order_last.move_to_end(last_key)
+            while len(self._order_last) > ORDER_LAST_STATE_CAP:
+                self._order_last.popitem(last=False)
+        if last == state:
+            return True
+        return self._weak_credit_suppressed(ident + state, source)
+
+    def _track_order_activity(self, norm):
+        """Adaptive-tick bookkeeping: non-terminal orders keep the pump WARM (50ms) for WARM_WINDOW_S."""
+        if not self.is_resident:
+            return
+        baid = norm.get("broker_account_id") or ""
+        atype = norm.get("account_type") or ""
+        keys = []
+        remark = norm.get("remark") or ""
+        sys_id = norm.get("order_sys_id") or ""
+        if remark:
+            keys.append((baid, atype, "R:" + remark))
+        if sys_id:
+            keys.append((baid, atype, "S:" + sys_id))
+        if not keys:
+            return
+        hot = self._hot_orders
+        if norm.get("status") in TERMINAL_ORDER_STATUSES:
+            for k in keys:
+                hot.pop(k, None)
+            return
+        for k in keys[1:]:
+            hot.pop(k, None)
+        hot[keys[0]] = mono() + WARM_WINDOW_S
+        hot.move_to_end(keys[0])
+        while len(hot) > HOT_ORDERS_CAP:
+            hot.popitem(last=False)
+
+    def _normalize_order(self, order_info):
+        return normalize_order(
             order_info,
             config=self.config,
             placeholders=self.config.sysid_placeholders,
             include_raw=self.config.normalize_include_raw,
         )
-        key = (
-            "O",
-            norm.get("order_sys_id") or norm.get("remark") or "",
-            norm.get("status"),
-            norm.get("traded_volume"),
-            norm.get("left_volume"),
-        )
-        if self._hybrid_dedup_seen(key):
-            return
-        self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
 
-    def _handle_deal(self, deal_info, source="hook"):
-        norm = normalize_trade(
+    def _normalize_deal(self, deal_info):
+        return normalize_trade(
             deal_info,
             config=self.config,
             placeholders=self.config.sysid_placeholders,
             include_raw=self.config.normalize_include_raw,
         )
-        key = ("D", norm.get("trade_id") or "", norm.get("order_sys_id") or "")
-        if self._hybrid_dedup_seen(key):
-            return
+
+    def _emit_order_norm(self, norm, source):
+        if self._order_suppressed(norm, source):
+            return False
+        self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
+        self._track_order_activity(norm)
+        return True
+
+    def _emit_deal_norm(self, norm, source):
+        if self._dedup_suppressed(_deal_dedup_key(norm), source):
+            return False
         self.link.emit_reliable(MSG_TRADE, norm)
+        return True
+
+    def _emit_order_error_norm(self, norm, source):
+        if self._dedup_suppressed(_order_error_dedup_key(norm), source):
+            return False
+        self.link.emit_reliable(MSG_ORDER_ERROR, norm)
+        return True
+
+    def _handle_order(self, order_info, source="hook"):
+        return self._emit_order_norm(self._normalize_order(order_info), source)
+
+    def _handle_deal(self, deal_info, source="hook"):
+        return self._emit_deal_norm(self._normalize_deal(deal_info), source)
 
     def _handle_order_error(self, order_args, err_msg, source="hook"):
-        norm = normalize_order_error(order_args, err_msg, config=self.config)
-        key = ("E", norm.get("remark") or "", (norm.get("err_msg") or "")[:120])
-        if self._hybrid_dedup_seen(key):
-            return
-        self.link.emit_reliable(MSG_ORDER_ERROR, norm)
+        return self._emit_order_error_norm(normalize_order_error(order_args, err_msg, config=self.config), source)
+
+    @staticmethod
+    def _split_order_error_item(obj):
+        """Cache ordererror items may be (orderArgs, errMsg) pairs, dicts, or objects with errMsg/m_strErrorMsg."""
+        if isinstance(obj, (tuple, list)) and len(obj) == 2:
+            return obj[0], obj[1] if obj[1] is not None else ""
+        if isinstance(obj, dict):
+            emsg = obj.get("errMsg")
+            if emsg is None:
+                emsg = obj.get("m_strErrorMsg", "")
+            return obj, emsg
+        emsg = _safe_getattr(obj, "errMsg")
+        if emsg is _MISSING or emsg is None:
+            emsg = _safe_getattr(obj, "m_strErrorMsg")
+        if emsg is _MISSING or emsg is None:
+            emsg = ""
+        return obj, emsg
 
     def _drain_trade_callback_caches(self):
         """Drain QMT callback caches into _cb_backlog and process at most 200 items per tick (§5.5)."""
@@ -896,52 +1357,84 @@ class AgentRuntime(object):
             elif kind == "deal":
                 self._guard("cache_deal", lambda o=obj: self._handle_deal(o, source="cache"))
             elif kind == "ordererror":
-                if isinstance(obj, dict):
-                    emsg = obj.get("errMsg")
-                    if emsg is None:
-                        emsg = obj.get("m_strErrorMsg", "")
-                else:
-                    emsg = _safe_getattr(obj, "errMsg")
-                    if emsg is _MISSING or emsg is None:
-                        emsg = _safe_getattr(obj, "m_strErrorMsg")
-                    if emsg is _MISSING or emsg is None:
-                        emsg = ""
-                self._guard("cache_order_error", lambda o=obj, m=emsg: self._handle_order_error(o, m, source="cache"))
+                oargs, emsg = self._split_order_error_item(obj)
+                self._guard(
+                    "cache_order_error",
+                    lambda o=oargs, m=emsg: self._handle_order_error(o, m, source="cache"),
+                )
+
+    def _legacy_trade_hooks_enabled(self):
+        return self.config.trade_callback_mode != "cache_poll"
 
     def on_order(self, context_info, order_info):
-        self._guard("on_order", lambda: self._handle_order(order_info, source="hook"))
+        if self.is_resident:
+            self._hook_enqueue("on_order", "order", lambda: self._normalize_order(order_info))
+            return
+        if self._legacy_trade_hooks_enabled():
+            self._guard("on_order", lambda: self._handle_order(order_info, source="hook"))
         self._maybe_drain_bridge()
 
     def on_deal(self, context_info, deal_info):
-        self._guard("on_deal", lambda: self._handle_deal(deal_info, source="hook"))
+        if self.is_resident:
+            self._hook_enqueue("on_deal", "deal", lambda: self._normalize_deal(deal_info))
+            return
+        if self._legacy_trade_hooks_enabled():
+            self._guard("on_deal", lambda: self._handle_deal(deal_info, source="hook"))
         self._maybe_drain_bridge()
 
+    def _account_state(self, account_info):
+        norm = normalize_account(account_info, config=self.config)
+        ckey = "acct:%s:%s" % (norm["broker_account_id"], norm["account_type"])
+        return MSG_ACCOUNT_UPDATE, ckey, norm
+
+    def _position_state(self, position_info):
+        norm = normalize_position(position_info, config=self.config)
+        ckey = "pos:%s:%s:%s" % (
+            norm["broker_account_id"],
+            norm.get("account_type") or "",
+            norm["symbol"],
+        )
+        return MSG_POSITION_UPDATE, ckey, norm
+
     def on_account(self, context_info, account_info):
+        if self.is_resident:
+            self._hook_enqueue("on_account", "state", lambda: self._account_state(account_info))
+            return
+
         def _work():
-            norm = normalize_account(account_info, config=self.config)
-            ckey = "acct:%s:%s" % (norm["broker_account_id"], norm["account_type"])
-            self.link.emit_state(MSG_ACCOUNT_UPDATE, ckey, norm)
+            etype, ckey, norm = self._account_state(account_info)
+            self.link.emit_state(etype, ckey, norm)
         self._guard("on_account", _work)
         self._maybe_drain_bridge()
 
     def on_position(self, context_info, position_info):
+        if self.is_resident:
+            self._hook_enqueue("on_position", "state", lambda: self._position_state(position_info))
+            return
+
         def _work():
-            norm = normalize_position(position_info, config=self.config)
-            ckey = "pos:%s:%s:%s" % (
-                norm["broker_account_id"],
-                norm.get("account_type") or "",
-                norm["symbol"],
-            )
-            self.link.emit_state(MSG_POSITION_UPDATE, ckey, norm)
+            etype, ckey, norm = self._position_state(position_info)
+            self.link.emit_state(etype, ckey, norm)
         self._guard("on_position", _work)
         self._maybe_drain_bridge()
 
     def on_order_error(self, context_info, order_args, err_msg):
-        self._guard("on_order_error", lambda: self._handle_order_error(order_args, err_msg, source="hook"))
+        if self.is_resident:
+            self._hook_enqueue(
+                "on_order_error",
+                "order_error",
+                lambda: normalize_order_error(order_args, err_msg, config=self.config),
+            )
+            return
+        if self._legacy_trade_hooks_enabled():
+            self._guard("on_order_error", lambda: self._handle_order_error(order_args, err_msg, source="hook"))
         self._maybe_drain_bridge()
 
     def on_tick_main(self, context_info):
         """M-thread periodic pipeline: bridge drain, orphan reclaim, hybrid cache, main download, console (§4.5)."""
+        if self.is_resident:
+            # handlebar/run_time are not used in resident mode; the pump owns every periodic duty.
+            return
         self._maybe_drain_bridge()
         if self.orphans_pending():
             self._guard(
@@ -952,33 +1445,63 @@ class AgentRuntime(object):
                     max_items=ORPHAN_TICK_MAX_ITEMS,
                 ),
             )
-        if self.config.trade_callback_mode == "hybrid":
+        if self._dedup_enabled():
             self._guard("drain_cb_cache", self._drain_trade_callback_caches)
         if self.config.download_thread == "main" and self.downloader is not None:
             self._guard("download_step", self.downloader.step_main)
         if self.config.log_console_level != "OFF":
             self._guard("pump_console", self.pump_console)
 
+    @staticmethod
+    def _pick_tick(symbol, datas):
+        if not isinstance(datas, dict):
+            return None
+        tick = datas.get(symbol)
+        if tick is None and len(datas) == 1:
+            tick = next(iter(datas.values()))
+        return tick if isinstance(tick, dict) else None
+
     def make_single_quote_cb(self, symbol):
         def _cb(datas):
+            if self.is_resident:
+                # Lock-free opportunistic fast path: normalize now, the pump dedups & ships.
+                try:
+                    if symbol not in self.quote_subs:
+                        return
+                    tick = self._pick_tick(symbol, datas)
+                    row = normalize_quote_row(symbol, tick) if tick is not None else None
+                    if row is not None:
+                        # The hook timestamp travels with the row; only the pump thread updates
+                        # _last_hook_quote_mono (after re-checking the subscription) to avoid resurrecting
+                        # entries popped by a concurrent unsubscribe.
+                        self._hook_quote_inbox.append((symbol, row, mono()))
+                except Exception as exc:
+                    self._defer_hook_error("quote_cb", exc)
+                return
+
             def _work():
                 with self._quote_subs_lock:
                     forward = symbol in self.quote_subs
                 if not forward:
                     return
-                if isinstance(datas, dict):
-                    tick = datas.get(symbol)
-                    if tick is None and len(datas) == 1:
-                        tick = next(iter(datas.values()))
-                    if isinstance(tick, dict):
-                        row = normalize_quote_row(symbol, tick)
-                        if row is not None:
-                            self.link.emit_quote_row(symbol, row)
+                tick = self._pick_tick(symbol, datas)
+                if tick is not None:
+                    row = normalize_quote_row(symbol, tick)
+                    if row is not None:
+                        self.link.emit_quote_row(symbol, row)
             self._guard("quote_cb", _work)
             self._maybe_drain_bridge()
         return _cb
 
     def on_whole_quote(self, datas):
+        if self.is_resident:
+            try:
+                if isinstance(datas, dict) and datas:
+                    self._hook_quote_inbox.append((None, dict(datas), mono()))
+            except Exception as exc:
+                self._defer_hook_error("whole_quote_cb", exc)
+            return
+
         def _work():
             if isinstance(datas, dict) and datas:
                 self.link.update_whole_quotes(datas)
@@ -1061,16 +1584,33 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     deadline = mono() + BOOT_INLINE_UNSUB_BUDGET_MS / 1000.0
     t_unsub0 = mono()
 
-    # 4. Stop previous instance for this agent_id (release_deadline fallback for Phase-1 upgrade)
+    # 4. Stop previous instance for this agent_id (release_deadline fallback for Phase-1 upgrade).
+    #    Revoke the resident lease FIRST so the old pump can never answer the Gateway duplicate-probe sys.ping.
     reg = _get_process_registry()
     old = reg.get(cfg.agent_id)
+    pred = old
+    pred_mono = None
     if old is not None:
+        revoke_lease(cfg.agent_id)
         try:
             old.begin_shutdown("reboot", release_deadline=deadline)
         except TypeError as e:
             if "release_deadline" not in str(e):
                 raise
             old.begin_shutdown("reboot")
+        pred_mono = mono()
+    else:
+        # "Stop then paste" (#7): stop() already popped the registry, but the previous resident pump may still be
+        # finishing a slow host call (or only just stopped): still detach its log handles and allow the one-shot
+        # 0.5s E_DUPLICATE_AGENT_INSTANCE fast retry instead of a 30s backoff.
+        last, last_stop = last_stopped(cfg.agent_id)
+        if last is not None:
+            last_pump = getattr(last, "pump", None)
+            still_running = bool(getattr(last_pump, "running", False))
+            recent = last_stop is not None and (mono() - last_stop) < PREDECESSOR_RECENT_S
+            if still_running or recent:
+                pred = last
+                pred_mono = last_stop
     unsub_s = mono() - t_unsub0
 
     # 5. Construct backend via ApiResolver (zero host calls)
@@ -1081,10 +1621,15 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     else:
         missing = []
 
-    # 6. Build runtime & register
+    # 6. Build runtime & register (resident: claim a new generation on the process-level lease)
     rt = AgentRuntime(cfg, backend, missing_api=missing, owner_tag=owner_tag)
     rt.main_thread_ident = threading.get_ident()
+    if rt.is_resident:
+        rt.lease_gen = claim_lease(cfg.agent_id)
+        rt._replaced_local_predecessor = pred is not None
+        rt._predecessor_shutdown_mono = pred_mono
     reg[cfg.agent_id] = rt
+    rt._registered = True
     _LAST_BOOTED_AGENT_ID = cfg.agent_id
 
     # 7. Inline orphan reclaim sharing the same 2ms deadline
@@ -1093,23 +1638,104 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     rt.boot_inline_unsub_us = int((unsub_s + (mono() - t_rc0)) * 1000000)
 
     # 8. Detach old logging outside the 2ms window without joining QueueListener, then start new runtime
-    if old is not None:
-        detach = getattr(old, "_detach_logging", None)
+    if pred is not None and pred is not rt:
+        detach = getattr(pred, "_detach_logging", None)
         if callable(detach):
             detach()
     rt.start()
     _check_account_panel(rt, g_ns)
+    _log_fingerprint(rt)
     return rt
 
 
-def shutdown(agent_id, reason="qmt_stop"):
-    reg = _get_process_registry()
-    rt = reg.pop(agent_id, None)
-    if rt is not None:
+def _log_fingerprint(rt):
+    """Deployment fingerprint banner (#7): operators verify the engine is not running a cached strategy file."""
+    mod = sys.modules.get("qmt_agent")
+    sha = str(getattr(mod, "BUNDLE_SHA256", "pkg") or "pkg")[:12]
+    accounts = ",".join(
+        "%s/%s" % (_mask_account(a["broker_account_id"]), a["account_type"]) for a in rt.config.accounts
+    )
+    line = "[qmt_agent] boot agent_id=%s mode=%s bundle_sha=%s version=%s lease_gen=%s accounts=%s" % (
+        rt.config.agent_id,
+        rt.config.dispatch_mode,
+        sha,
+        AGENT_VERSION,
+        rt.lease_gen,
+        accounts,
+    )
+    rt.log.info("%s", line)
+    if rt.config.log_console_level != "OFF":
         try:
-            rt.begin_shutdown(reason)
-        finally:
-            _forget_timer(rt)
+            print(line)
+        except Exception:
+            pass
+
+
+def shutdown(agent_id, reason="qmt_stop", rt=None):
+    """Stop an agent. With ``rt`` given, only that runtime is stopped and the registry entry is popped only if
+    it still points to ``rt`` (CAS) so a stale stop() from a previous strategy generation never kills a newer one."""
+    reg = _get_process_registry()
+    cur = reg.get(agent_id)
+    target = cur if rt is None else rt
+    if target is None:
+        return
+    if cur is target:
+        reg.pop(agent_id, None)
+    try:
+        target.begin_shutdown(reason)
+    finally:
+        _forget_timer(target)
+
+
+def _context_matches(rt, context_info):
+    if context_info is None:
+        return True
+    be = getattr(rt, "backend", None)
+    ref_fn = getattr(be, "context_ref", None) if be is not None else None
+    ref = ref_fn() if callable(ref_fn) else None
+    if ref is None or ref is context_info:
+        return True
+    try:
+        return bool(ref == context_info)
+    except Exception:
+        return False
+
+
+def stop_strategy(context_info, agent_id=None, rt=None, owner_tag=None, reason="qmt_stop"):
+    """Entry-template ``stop(ContextInfo)``: stop the generation that owns ``context_info``.
+
+    If the engine re-executed the strategy into the same module dict, a delayed ``stop(old_C)`` could arrive
+    after ``init`` already rebound ``_RT`` to the new generation; such a ContextInfo-mismatched stop arriving
+    within STALE_STOP_WINDOW_S of that generation's boot is ignored (never kills the newer runtime). Outside the
+    window a mismatch is logged and the stop proceeds (ContextInfo wrappers might not be identity-stable).
+    Returns True when a stop was issued.
+    """
+    if agent_id is None:
+        shutdown_all(reason, owner_tag=owner_tag)
+        return True
+    if rt is None:
+        shutdown(agent_id, reason)
+        return True
+    if _context_matches(rt, context_info):
+        shutdown(agent_id, reason, rt=rt)
+        return True
+    age_s = mono() - getattr(rt, "boot_mono", 0.0)
+    log_fn = getattr(getattr(rt, "log", None), "warning", None)
+    if age_s < STALE_STOP_WINDOW_S:
+        msg = "[qmt_agent] ignored stale stop(ContextInfo) for agent %s: ContextInfo belongs to a superseded run" % (
+            agent_id
+        )
+        if callable(log_fn):
+            log_fn("%s", msg)
+        try:
+            print(msg)
+        except Exception:
+            pass
+        return False
+    if callable(log_fn):
+        log_fn("stop(ContextInfo) mismatch for agent %s after %.1fs; stopping anyway", agent_id, age_s)
+    shutdown(agent_id, reason, rt=rt)
+    return True
 
 
 def shutdown_all(reason="qmt_stop", owner_tag=None):
@@ -1120,7 +1746,8 @@ def shutdown_all(reason="qmt_stop", owner_tag=None):
             continue
         if owner_tag is not None and rt.owner_tag != owner_tag:
             continue
-        reg.pop(aid, None)
+        if reg.get(aid) is rt:
+            reg.pop(aid, None)
         try:
             rt.begin_shutdown(reason)
         finally:

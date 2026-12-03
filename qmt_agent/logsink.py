@@ -50,6 +50,108 @@ class RedactingQueueHandler(logging.handlers.QueueHandler):
         return record
 
 
+class DirectRedactingHandler(logging.Handler):
+    """Synchronous zero-thread handler for resident mode (Issue #4): no QueueListener background thread.
+
+    Each record is redacted once (same contract as RedactingQueueHandler.prepare) and handed synchronously to
+    the in-memory targets (MemoryRingHandler) honoring their levels. File output never happens inline: prepared
+    records are buffered (bounded) and written by the pump via flush_file() in small slices, keeping disk I/O
+    (antivirus scans, rollover) off the trading hot path. Re-entrant emits/flushes are dropped, never recursed.
+    """
+
+    def __init__(self, targets, secrets_fn=None, file_handler=None, file_buffer_cap=4096):
+        super(DirectRedactingHandler, self).__init__()
+        self._targets = [t for t in targets if t is not None]
+        self._secrets_fn = secrets_fn
+        self._file_handler = file_handler
+        self._file_q = deque()
+        self._file_cap = max(1, int(file_buffer_cap))
+        self.file_dropped = 0
+        self._emitting = threading.local()
+        self._q_lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+
+    def _secrets(self):
+        if self._secrets_fn is None:
+            return ()
+        try:
+            return self._secrets_fn() or ()
+        except Exception:
+            return ()
+
+    def prepare(self, record):
+        record = copy.copy(record)
+        msg = redact_text(self.format(record), self._secrets())
+        record.message = record.msg = msg
+        record.args = None
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return record
+
+    def emit(self, record):
+        if getattr(self._emitting, "active", False):
+            return
+        self._emitting.active = True
+        try:
+            prepared = self.prepare(record)
+            for target in list(self._targets):
+                if prepared.levelno >= target.level:
+                    target.handle(prepared)
+            fh = self._file_handler
+            if fh is not None and prepared.levelno >= fh.level:
+                with self._q_lock:
+                    if len(self._file_q) >= self._file_cap:
+                        self.file_dropped += 1
+                    else:
+                        self._file_q.append(prepared)
+        except Exception:
+            pass
+        finally:
+            self._emitting.active = False
+
+    def pending_file_records(self):
+        return len(self._file_q)
+
+    def flush_file(self, max_records=64, block=False):
+        """Write up to max_records buffered records to the file sink (None = all); returns the count written.
+
+        Never blocks by default: if another thread is already flushing, this call is a no-op.
+        """
+        if not self._flush_lock.acquire(block):
+            return 0
+        written = 0
+        try:
+            fh = self._file_handler
+            if fh is None:
+                return 0
+            while max_records is None or written < max_records:
+                with self._q_lock:
+                    if not self._file_q:
+                        break
+                    rec = self._file_q.popleft()
+                try:
+                    fh.handle(rec)
+                except Exception:
+                    pass
+                written += 1
+        finally:
+            self._flush_lock.release()
+        return written
+
+    def handleError(self, record):
+        pass
+
+    def detach_targets(self, flush_max=None):
+        """Detach sinks; flush at most ``flush_max`` buffered file records first (None = all), drop the rest."""
+        self.flush_file(max_records=flush_max, block=True)
+        self._targets = []
+        with self._q_lock:
+            self.file_dropped += len(self._file_q)
+            self._file_q.clear()
+        self._file_handler = None
+
+
 class MemoryRingHandler(logging.Handler):
     """In-memory ring buffer logging handler with secret redaction, pagination, and M-thread console drain."""
 
