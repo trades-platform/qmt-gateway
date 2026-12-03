@@ -50,10 +50,20 @@ uv run python tools/package_agent.py -o dist/qmt_agent-1.0.0.zip
 
 Unzip into `C:\qgw\agent`, configure `agent.json` (see `config/agent.example.json`), set `CONFIG_PATH = r"C:\qgw\agent\agent.json"` in `qmt_agent/entry_template.py`, and paste the entry script into big-QMT Strategy Editor.
 
+### Resident Single-Thread Pump (Default, Issue #4/#5)
+
+- Big-QMT's host engine can hold the GIL for seconds, so helper threads only get leftover scheduling and RPCs time out under load. With the default `dispatch_mode: "resident"`, `init(ContextInfo)` calls `rt.run_forever()` and never returns: one pump on the init thread serves Gateway RPCs in place (priority: cancel > place > query > refdata > market data), drains `get_order/deal/ordererror_callback_cache` every tick (hooks are only an opportunistic fast path, de-duplicated across sources), polls `get_full_tick` as a quote fallback, and steps history downloads. **Zero self-created threads** (no `QueueListener`, no `qgw-*` workers); pure `socket` with `settimeout` + incremental framing (no `select` module).
+- A strategy rerun or single-file reload is fenced by a process-level generation lease (`sys._qgw_lease`): the old pump stops before it can answer the Gateway's duplicate probe, and stale `stop()` calls never kill the newer generation.
+- Heartbeats keep the existing wire format: `gil_lag_p99_ms` now carries the pump tick jitter p99 (`mode: "resident"`); `PUMP_JITTER` / `DISPATCH_SLOW` alerts flag degradation.
+- Before the first production run, paste `tools/qmt_probe/probe_resident_init.py` into the target terminal (Step 0, default 300s) and post its `[PROBE_RESIDENT] ===== SUMMARY` block to Issue #4.
+- Deployment rules (#7): start QMT through the hook launcher that disables `utils!isAllowedIP` TCP enforcement, verify the `[qmt_agent] boot ... bundle_sha=...` fingerprint line in the QMT log window after pasting (the engine may run a cached strategy file), and stop the old strategy before pasting a new one.
+- `bridge` / `direct` remain available for compatibility (`zmq+tcp://` requires one of them because the ZMQ transport needs an I/O thread).
+
 ### Historical Download Threading Note
 
-- By default `download_thread` is `"worker"`, executing `download_history_data` on a dedicated daemon thread (`qgw-dl-<agent_id>`) without holding `api_lock` or tripping the dispatch watchdog.
-- **Warning**: Setting `download_thread: "main"` runs downloads on the big-QMT M thread (1 symbol per `>=200ms` tick) and **blocks the M thread** during each host call. Enable it only as a fallback if live verification (`V-07`) proves cross-thread calls to `download_history_data` are unsafe in your broker terminal.
+- In the default resident mode downloads always step inside the pump (`download_thread` is forced to `"main"`, at most 1 symbol per `>=200ms`, only when no RPC is queued).
+- In the legacy `bridge`/`direct` modes `download_thread` defaults to `"worker"`, executing `download_history_data` on a dedicated daemon thread (`qgw-dl-<agent_id>`) without holding `api_lock` or tripping the dispatch watchdog.
+- **Warning** (legacy modes): Setting `download_thread: "main"` runs downloads on the big-QMT M thread (1 symbol per `>=200ms` tick) and **blocks the M thread** during each host call. Enable it only as a fallback if live verification (`V-07`) proves cross-thread calls to `download_history_data` are unsafe in your broker terminal.
 
 ## Run Gateway
 

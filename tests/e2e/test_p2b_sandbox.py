@@ -33,13 +33,14 @@ async def _wait_until(pred: Any, timeout: float = 10.0, interval: float = 0.05) 
 
 
 @pytest.mark.e2e
+@pytest.mark.parametrize("dispatch_mode", ["direct", "resident"])
 @pytest.mark.parametrize("sandbox_mode", ["S1", "S2"])
-async def test_p2b_15_singlefile_sandbox_e2e(tmp_path: Path, sandbox_mode: str) -> None:
+async def test_p2b_15_singlefile_sandbox_e2e(tmp_path: Path, sandbox_mode: str, dispatch_mode: str) -> None:
     gw_cfg = load_config_text(
         f"""
 node_id: "1"
 database:
-  path: "{(tmp_path / f'gw_{sandbox_mode}.db').as_posix()}"
+  path: "{(tmp_path / f'gw_{sandbox_mode}_{dispatch_mode}.db').as_posix()}"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:0"]
   codec_preference: [json]
@@ -63,14 +64,18 @@ quotes:
         "auth_token": TOK,
         "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"}],
         "codecs": ["json"],
-        "dispatch_mode": "direct",
+        "dispatch_mode": dispatch_mode,
         "subscribe_thread": "any",
         "log_dir": str(log_dir),
         "log_level": "INFO",
         "log_console_level": "OFF",
         "gil_switch_interval_s": None,
     }
-    bundle_path = tmp_path / f"singlefile_{sandbox_mode}.py"
+    if dispatch_mode == "resident":
+        # Production shape: pasted bundle blocks inside init() (resident_blocking defaults to True) and the
+        # mock engine delivers trade events only via get_*_callback_cache while init() blocks.
+        agent_cfg["trade_callback_mode"] = "hybrid"
+    bundle_path = tmp_path / f"singlefile_{sandbox_mode}_{dispatch_mode}.py"
     build_singlefile(REPO_ROOT, bundle_path, inline_config=agent_cfg)
 
     proc = subprocess.Popen(
@@ -119,6 +124,10 @@ quotes:
         # 2) sys.info reports log_mode == "memory"
         info_res = await svc.diag_rpc(admin, "sys.info", agent_id="htsc-01", params={})
         assert info_res.payload["log_mode"] == "memory"
+        assert info_res.payload["dispatch_mode"] == dispatch_mode
+        if dispatch_mode == "resident":
+            assert info_res.payload["pump"]["running"] is True
+            assert info_res.payload["lease_gen"] >= 1
 
         # 3) Gateway received SANDBOX_FILEIO_DISABLED alert
         await _wait_until(

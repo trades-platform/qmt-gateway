@@ -230,11 +230,38 @@ class Dispatcher(object):
                 self._dir_cv.notify()
 
     def _should_use_bridge(self, spec):
+        if self.config.dispatch_mode == "resident":
+            return False
         if self.config.dispatch_mode == "bridge":
             return True
         if spec.affinity == "main" and self.config.subscribe_thread == "main":
             return True
         return False
+
+    # ---- Resident single-thread pump API (Issue #4): heap is drained in-place by the init thread ----
+
+    def peek_resident(self):
+        """Return the highest-priority queued item without removing it (None when empty)."""
+        with self._dir_cv:
+            if not self._dir_heap:
+                return None
+            return self._dir_heap[0][2]
+
+    def pop_resident(self):
+        with self._dir_cv:
+            if not self._dir_heap:
+                return None
+            _p, _s, item = heapq.heappop(self._dir_heap)
+            return item
+
+    def execute_resident(self, item):
+        """Execute one RPC synchronously on the pump thread and enqueue its response; returns elapsed ms."""
+        t0 = mono()
+        ok, result, err_code, err_msg, err_data = self._invoke_item(item, acquire_api_lock=False, slot="resident")
+        elapsed_ms = (mono() - t0) * 1000.0
+        if ok is not None:
+            self._finish_item(item, ok, result, err_code, err_msg, err_data)
+        return elapsed_ms
 
     def _abort_queued_journal(self, jkey, state):
         if jkey is None:

@@ -98,6 +98,8 @@ def main() -> int:
         ns["CONFIG_PATH"] = None
 
     host.load_strategy(ns)
+    # Resident bundles (dispatch_mode="resident", resident_blocking=True) block inside init(): run_init() then
+    # starts init on mock-main without waiting, and run_stop() delivers stop() from this (UI-like) thread.
     host.run_init(timeout_s=5.0)
     try:
         while not stopping[0]:

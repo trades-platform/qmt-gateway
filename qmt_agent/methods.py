@@ -538,6 +538,7 @@ def m_subscribe_quote(rt, p):
         with rt._quote_subs_lock:
             rt.quote_subs[sym] = sub_id
         subscribed[sym] = sub_id
+    _clear_quote_fingerprints(rt, list(subscribed.keys()))
     out = {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
     if failed:
         out["failed"] = failed
@@ -567,7 +568,37 @@ def m_unsubscribe_quote(rt, p):
             unsubscribed.append(sym)
     if unsubscribed:
         rt.link.drop_quote_lo(unsubscribed)
+        _clear_quote_fingerprints(rt, unsubscribed)
     return {"unsubscribed": unsubscribed, "aseq_at": aseq_at}
+
+
+def _clear_quote_fingerprints(rt, symbols):
+    """Forget resident quote fingerprints/hook timestamps so the next snapshot of ``symbols`` always ships."""
+    clear = getattr(rt, "clear_quote_fingerprints", None)
+    if callable(clear) and symbols:
+        clear(symbols)
+
+
+def _whole_filter_released(rt, old_filter, new_filter, released=False):
+    """Whole-quote filter released/narrowed: drop queued rows + fingerprints of symbols no longer watched.
+
+    ``released`` = whole quote cancelled (codes=[]); ``new_filter`` None (unfiltered) watches a superset.
+    """
+    if not old_filter:
+        return
+    if released:
+        removed = set(old_filter)
+    elif new_filter is None:
+        return
+    else:
+        removed = set(old_filter) - set(new_filter)
+    if not removed:
+        return
+    with rt._quote_subs_lock:
+        removed = sorted(s for s in removed if s not in rt.quote_subs)
+    if removed:
+        rt.link.drop_quote_lo(removed)
+        _clear_quote_fingerprints(rt, removed)
 
 
 @rpc_method(
@@ -585,8 +616,10 @@ def m_unsubscribe_quote(rt, p):
 def m_subscribe_whole_quote(rt, p):
     aseq_at = rt.link.aseq_head()
     codes = p["codes"]
+    old_filter = rt.link.whole_filter_symbols()
     if codes == []:
         rt.link.set_whole_quote_filter(set())
+        _whole_filter_released(rt, old_filter, None, released=True)
         released = False
         with rt._quote_subs_lock:
             old_sub = rt.whole_quote_sub_id
@@ -602,6 +635,7 @@ def m_subscribe_whole_quote(rt, p):
 
     filt = p.get("filter_symbols")
     rt.link.set_whole_quote_filter(set(filt) if filt is not None else None)
+    _whole_filter_released(rt, old_filter, filt)
     norm_codes = sorted(codes)
     with rt._quote_subs_lock:
         old_sub = rt.whole_quote_sub_id

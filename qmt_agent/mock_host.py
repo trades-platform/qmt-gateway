@@ -3,6 +3,7 @@
 
 import sys
 import threading
+import time
 
 
 class PybindFunc(object):
@@ -213,6 +214,8 @@ class MockQmtHost(object):
         self._log_lock = threading.Lock()
         self._calls = []
         self.undelivered = {}
+        self._resident_done = None
+        self._resident_err = None
 
         c_funcs = self._build_c_funcs()
         ctx_funcs = self._build_ctx_funcs()
@@ -487,18 +490,30 @@ class MockQmtHost(object):
             finally:
                 done.set()
 
-        self._engine._enqueue_m(_task, delay_s=0.0)
+        self._engine._enqueue_main(_task, delay_s=0.0)
         if not done.wait(timeout_s):
             raise TimeoutError("MockQmtHost main-thread call timed out after %.2fs" % timeout_s)
         if err[0] is not None:
             raise err[0]
 
-    def run_init(self, timeout_s=2.0):
+    def _resident_blocking_config(self):
+        """True when the loaded strategy's INLINE_CONFIG makes init() block in the resident pump (Issue #4)."""
+        if self._ns is None or self._backtest or self._ns.get("CONFIG_PATH") is not None:
+            return False
+        cfg = self._ns.get("INLINE_CONFIG")
+        if not isinstance(cfg, dict):
+            return False
+        return cfg.get("dispatch_mode", "resident") == "resident" and bool(cfg.get("resident_blocking", True))
+
+    def run_init(self, timeout_s=2.0, callback_delivery=None):
         if self._ns is None:
             raise RuntimeError("call load_strategy(ns) before run_init()")
         init_fn = self._ns.get("init")
         if not callable(init_fn):
             raise RuntimeError("strategy namespace missing init(ContextInfo)")
+        if self._resident_blocking_config():
+            self.start_resident(timeout_s=timeout_s, callback_delivery=callback_delivery)
+            return
         self._run_on_main(lambda: init_fn(self.context_info), timeout_s=timeout_s)
         reg = getattr(sys, "_qgw_agents", None)
         aid = self._ns.get("_AGENT_ID")
@@ -507,9 +522,71 @@ class MockQmtHost(object):
             if not getattr(rt, "blocked", False):
                 self._engine.attach_runtime(rt)
 
+    def start_resident(self, timeout_s=2.0, callback_delivery=None):
+        """Run a blocking resident init(C) on mock-main without waiting for it to return.
+
+        Engine-side work moves to the "mock-broker" thread (big-QMT keeps matching orders while init blocks).
+        ``callback_delivery`` defaults to "cache_only" (hooks never fire while init blocks, VERIFY-1).
+        """
+        init_fn = self._ns.get("init")
+        self._engine.enable_resident_broker(callback_delivery or "cache_only")
+        done = threading.Event()
+        err = [None]
+
+        def _task():
+            try:
+                init_fn(self.context_info)
+            except BaseException as exc:
+                err[0] = exc
+            finally:
+                done.set()
+
+        self._resident_done = done
+        self._resident_err = err
+        self._engine._enqueue_main(_task, delay_s=0.0)
+        cfg = self._ns.get("INLINE_CONFIG") or {}
+        aid = cfg.get("agent_id")
+        deadline = time.time() + float(timeout_s)
+        rt = None
+        while rt is None:
+            reg = getattr(sys, "_qgw_agents", None)
+            cand = reg.get(aid) if isinstance(reg, dict) else None
+            if (
+                cand is not None
+                and self._ns.get("_AGENT_ID") == aid
+                and cand is self._ns.get("_RT")
+                and getattr(getattr(cand, "pump", None), "running", False)
+            ):
+                rt = cand
+                break
+            if done.is_set():
+                if err[0] is not None:
+                    raise err[0]
+                raise RuntimeError("resident init() returned before the pump started")
+            if time.time() >= deadline:
+                raise TimeoutError("resident init() pump did not start within %.2fs" % timeout_s)
+            done.wait(0.005)
+        self._engine.attach_runtime(rt)
+        return rt
+
+    def resident_init_running(self):
+        return self._resident_done is not None and not self._resident_done.is_set()
+
     def run_stop(self, timeout_s=2.0):
         if self._ns is None:
             return
         stop_fn = self._ns.get("stop")
+        done = self._resident_done
+        if done is not None and not done.is_set():
+            # init() blocks mock-main: big-QMT invokes stop() from another (UI) thread; wait for init to return.
+            if callable(stop_fn):
+                stop_fn(self.context_info)
+            if not done.wait(timeout_s):
+                raise TimeoutError("resident init() did not return within %.2fs after stop()" % timeout_s)
+            self._resident_done = None
+            err = self._resident_err[0] if self._resident_err else None
+            if err is not None:
+                raise err
+            return
         if callable(stop_fn):
             self._run_on_main(lambda: stop_fn(self.context_info), timeout_s=timeout_s)

@@ -22,10 +22,10 @@ INLINE_CONFIG = {
         {"broker_account_id": "8880002", "account_type": "CREDIT"},
     ],
     "codecs": ["json", "msgpack"],
-    "dispatch_mode": "bridge",
-    "subscribe_thread": "main",
-    "bridge_timer_period": "1nSecond",
-    "bridge_drain_budget_ms": 20,
+    "dispatch_mode": "resident",
+    "resident_blocking": True,
+    "pump_interval_s": 0.2,
+    "quote_poll_interval_s": 0.2,
     "log_dir": "",
     "log_level": "INFO",
     "log_ring_capacity": 1000,
@@ -34,8 +34,8 @@ INLINE_CONFIG = {
     "credit_compact_kind": "COMPACT",
     "sync_strategy_remark": True,
     "cancel_precheck": "on_fail",
-    "trade_callback_mode": "hooks",
-    "download_thread": "worker",
+    "trade_callback_mode": "hybrid",
+    "download_thread": "main",
     "download_queue_max": 8,
     "quote_release_budget_ms": 20,
 }
@@ -44,10 +44,11 @@ CONFIG_PATH = None
 # Optional external market-data extension module handle; disabled by default unless x_layer_enabled=True.
 X_MODULE = None
 _AGENT_ID = None
+_RT = None
 
 
 def init(ContextInfo):
-    global _AGENT_ID
+    global _AGENT_ID, _RT
     rt = qmt_agent.boot(
         ContextInfo,
         INLINE_CONFIG if CONFIG_PATH is None else CONFIG_PATH,
@@ -56,6 +57,11 @@ def init(ContextInfo):
         x_module=X_MODULE,
     )
     _AGENT_ID = rt.config.agent_id
+    _RT = rt
+    # Resident mode (Issue #4): init() never returns; the single-thread pump serves Gateway RPCs, trade
+    # callback caches and quotes in place until stop() or a strategy rerun supersedes this generation.
+    if rt.is_resident and rt.config.resident_blocking:
+        rt.run_forever()
 
 
 def handlebar(ContextInfo):
@@ -87,8 +93,6 @@ def qgw_bridge_tick(ContextInfo):
 
 
 def stop(ContextInfo):
-    if _AGENT_ID is not None:
-        qmt_agent.shutdown(_AGENT_ID, "qmt_stop")
-    else:
-        qmt_agent.shutdown_all("qmt_stop", owner_tag=__name__)
+    # ContextInfo-checked: a delayed stop() of a previous run never kills the generation now bound to _RT.
+    qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=__name__)
 # --- QGW-STRATEGY-END ---

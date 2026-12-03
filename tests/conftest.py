@@ -36,7 +36,7 @@ def _isolate_process_state() -> Iterator[None]:
     leaked = [
         t
         for t in threading.enumerate()
-        if t.is_alive() and (t.name.startswith("qgw-") or t.name == "mock-main")
+        if t.is_alive() and (t.name.startswith("qgw-") or t.name.startswith("mock-"))
     ]
     if leaked:
         for t in leaked:

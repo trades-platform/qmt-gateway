@@ -8,9 +8,12 @@
     {"broker_account_id": "8880002", "account_type": "CREDIT"}
   ],
   "codecs": ["json", "msgpack"],
-  "dispatch_mode": "bridge",
+  "dispatch_mode": "resident",
+  "resident_blocking": true,
+  "pump_interval_s": 0.2,
+  "quote_poll_interval_s": 0.2,
   "subscribe_thread": "main",
-  "gil_switch_interval_s": 0.0005,
+  "gil_switch_interval_s": null,
   "bridge_timer_period": "1nSecond",
   "bridge_drain_budget_ms": 20,
   "bridge_pump_symbols": [],
@@ -34,8 +37,8 @@
   "credit_compact_kind": "COMPACT",
   "sync_strategy_remark": true,
   "cancel_precheck": "on_fail",
-  "trade_callback_mode": "hooks",
-  "download_thread": "worker",
+  "trade_callback_mode": "hybrid",
+  "download_thread": "main",
   "download_queue_max": 8,
   "quote_release_budget_ms": 20
 }

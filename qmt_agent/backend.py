@@ -465,21 +465,32 @@ class RealQmtBackend(QmtBackend):
     # ---- Hybrid Callback Cache ----
 
     def set_auto_trade_callback(self, enabled):
-        r, _, _ = self._invoke("set_auto_trade_callback", ((self._C, bool(enabled)),))
+        r, _, _ = self._invoke(
+            "set_auto_trade_callback",
+            ((self._C, bool(enabled)), (bool(enabled),)),
+        )
         return r
 
     def drain_callback_cache(self, kind):
+        """Drain one trade callback cache: in-place fill ``fn(list, C)`` or returning ``fn(C)`` host forms."""
         canonical = _CB_CACHE_API[kind]
         lst = []
-        self._invoke(canonical, ((lst, self._C),))
+        r, _, _ = self._invoke(canonical, ((lst, self._C), (self._C,)))
+        if lst:
+            return lst
+        if isinstance(r, (list, tuple)):
+            return list(r)
         return lst
 
     def capabilities(self):
         caps = set(self._resolver.caps())
         caps.update(("whole_quote_release", "sys_logs", "download_jobs"))
         if self._cfg is not None:
-            if self._cfg.trade_callback_mode == "hybrid":
+            has_cache = all(self._resolver.has(api) for api in _CB_CACHE_API.values())
+            if self._cfg.trade_callback_mode in ("hybrid", "cache_poll") and has_cache:
                 caps.add("trade_callback_cache")
+            if self._cfg.dispatch_mode == "resident":
+                caps.add("resident_pump")
             if self._cfg.x_layer_enabled:
                 caps.add("x_layer")
         return sorted(caps)

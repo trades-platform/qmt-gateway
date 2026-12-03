@@ -88,6 +88,13 @@ class DownloadWorker(object):
         with self._lock:
             return len(self._queue) + (1 if self._active is not None else 0)
 
+    def next_main_step_due(self):
+        """Monotonic time of the next step_main() slot, or None when nothing is queued/running."""
+        with self._lock:
+            if self._stopping or (self._active is None and not self._queue):
+                return None
+            return self._last_main_step_mono + _MAIN_STEP_INTERVAL_S
+
     def _lookup_locked(self, job_id):
         job = self._jobs.get(job_id)
         if job is not None:
