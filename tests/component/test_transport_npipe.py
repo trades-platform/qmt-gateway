@@ -966,8 +966,15 @@ async def test_np12_real_handle_count_stable_over_200_cycles() -> None:
 
     env = NpEnv("real")
     name = _name("np12")
-    h = _Handler()
-    srv = env.server(name, h)
+    h = _Handler(echo=True)
+    opts = TransportOptions(
+        max_frame_bytes=40 << 20,
+        preauth_max_frame_bytes=40 << 20,
+        max_total_connections=512,
+        max_preauth_connections=512,
+        max_connections_per_ip=512,
+    )
+    srv = env.server(name, h, opts=opts)
     await srv.start()
     try:
 
@@ -975,14 +982,18 @@ async def test_np12_real_handle_count_stable_over_200_cycles() -> None:
             for _ in range(n):
                 t = env.agent(name)
                 t.connect(2.0)
+                t.send_frame(b"ping")
+                assert t.recv_frame() == b"ping"
                 t.close("cycle")
 
         await asyncio.to_thread(_cycles, 20)
         await _wait_until(lambda: len(h.disconnects) == 20, timeout=10.0)
+        gc.collect()
         before = _handles()
         await asyncio.to_thread(_cycles, 200)
         await _wait_until(lambda: len(h.disconnects) == 220, timeout=20.0)
         await asyncio.sleep(0.2)
+        gc.collect()
         assert _handles() - before < 40
     finally:
         await srv.stop()
