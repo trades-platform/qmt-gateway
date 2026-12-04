@@ -1,218 +1,362 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useMemo, useState, type ReactNode } from "react";
 
-import type { KBar, ProbeResp } from "../../../api/types";
-import { fmtBp, fmtE4, fmtInt, fmtUs } from "../../../lib/format";
+import { fmtInt, fmtUsFloat } from "../../../lib/format";
+import {
+  buildProbeView,
+  type BodyVM,
+  type ColSpec,
+  filterRows,
+  type KlineVM,
+  type KvGroupVM,
+  type KvVM,
+  type NoticeVM,
+  orderRows,
+  type ProbeVM,
+  resolveChip,
+  type RowVM,
+  type TableVM,
+} from "../../../lib/inspectorSchema";
+import { resultLayoutButton, type RightLayout } from "../../../lib/inspectorUi";
+import { PROBE_STATUS, PROBE_TITLE, stepZh } from "../../../lib/qmtEnums";
+import { Button } from "../../../ui/Button";
 import { DataTable, type Column } from "../../../ui/DataTable";
 import { Dot } from "../../../ui/Dot";
-import { KvTable, type KvRow } from "../../../ui/KvTable";
+import { KvTable } from "../../../ui/KvTable";
+import { Segmented } from "../../../ui/Segmented";
 import { Tabs } from "../../../ui/Tabs";
+import { CellView, StatStrip } from "./CellView";
 import { JsonViewer } from "./JsonViewer";
-import { KlineMini } from "./KlineMini";
-import { Level1Book, type QuoteEntry } from "./Level1Book";
+import { Level1Book } from "./Level1Book";
 import type { ProbeSelection } from "./ProbeList";
 
-type Rec = Record<string, unknown>;
+export type { RightLayout } from "../../../lib/inspectorUi";
 
-function isRecord(v: unknown): v is Rec {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+// lightweight-charts 仅 K 线点测使用：按需加载，主包不背图表库
+const KlineMini = lazy(() => import("./KlineMini").then((m) => ({ default: m.KlineMini })));
+
+function colTooltip(c: ColSpec): string {
+  return c.hint ? `${c.rawKey} · ${c.hint}` : c.rawKey;
 }
 
-/** 金额类键 → 2 位；其余 *_e4 → 4 位。 */
-const AMOUNT_HINT = /amount|asset|cash|value|debt|pnl|margin|quota|fee|balance|commission|withdrawable|interest/i;
-
-function fmtCell(key: string, v: unknown): ReactNode {
-  if (v === null || v === undefined) return "--";
-  if (typeof v === "number") {
-    // 防御：诊断 RPC 若返回浮点 *_e4/_bp/_us 字段，退回浮点展示而非击穿整页
-    if (!Number.isSafeInteger(v)) return Number.isFinite(v) ? v.toFixed(3) : "--";
-    if (key.endsWith("_e4")) return fmtE4(v, AMOUNT_HINT.test(key) ? 2 : 4);
-    if (key.endsWith("_bp")) return fmtBp(v);
-    if (key.endsWith("_us")) return fmtUs(v);
-    return fmtInt(v);
-  }
-  if (typeof v === "boolean") return v ? "true" : "false";
-  if (Array.isArray(v) || isRecord(v)) return JSON.stringify(v);
-  return String(v);
+function toColumns(cols: readonly ColSpec[]): Column<RowVM>[] {
+  return cols.map((c) => ({
+    key: c.id,
+    title: c.title,
+    titleTooltip: colTooltip(c),
+    numeric: c.numeric,
+    mono: c.mono,
+    width: c.width,
+    sticky: c.sticky ? "left" : undefined,
+    wrap: c.wrap,
+    render: (row: RowVM) => <CellView cell={row.cells[c.id]} />,
+  }));
 }
 
-/** 通用对象 → KvTable 行。 */
-function kvRows(obj: Rec): KvRow[] {
-  return Object.entries(obj).map(([k, v]) => ({ k, v: fmtCell(k, v) }));
-}
-
-/** 通用对象数组 → 自动列 DataTable。 */
-function AutoTable({
-  rows,
-  highlight,
+/** 工具栏（行数 / 汇总 / 芯片 / 排序 / 检索，flex:none 永不随表格滚动）+ 唯一滚动视口 .table-scroll。 */
+function TableView({
+  vm,
+  leading,
+  above,
+  hideTable,
 }: {
-  rows: Rec[];
-  highlight?: (row: Rec) => boolean;
+  vm: TableVM;
+  leading?: ReactNode;
+  above?: ReactNode;
+  hideTable?: boolean;
 }): ReactNode {
-  const columns = useMemo<Column<Rec>[]>(() => {
-    const keys: string[] = [];
-    for (const row of rows.slice(0, 20)) {
-      for (const k of Object.keys(row)) {
-        if (!keys.includes(k)) keys.push(k);
-      }
-    }
-    return keys.map((k) => ({
-      key: k,
-      title: k,
-      numeric: rows.some((r) => typeof r[k] === "number"),
-      render: (row) => fmtCell(k, row[k]),
-    }));
-  }, [rows]);
-  return <DataTable columns={columns} rows={rows} rowKey={(_, i) => i} highlight={highlight} empty="空集合" />;
+  const [query, setQuery] = useState("");
+  const [chipId, setChipId] = useState<string | null>(vm.chips?.[0]?.id ?? null);
+  const [order, setOrder] = useState<"asc" | "desc">(vm.order?.default ?? "asc");
+  const { chip, activeId } = resolveChip(vm.chips, chipId);
+  const columns = useMemo(() => toColumns(vm.columns), [vm.columns]);
+  const shown = useMemo(() => orderRows(filterRows(vm.rows, query, chip), order), [vm.rows, query, chip, order]);
+  const total = vm.rows.length;
+  const filtered = shown.length !== total;
+
+  return (
+    <div className="view-pane">
+      <div className="view-toolbar">
+        {leading}
+        <span className="vt-count">
+          {filtered ? `命中 ${fmtInt(shown.length)} / 共 ${fmtInt(total)} ${vm.unit}` : `共 ${fmtInt(total)} ${vm.unit}`}
+        </span>
+        <StatStrip items={vm.stats} className="vt-stats" />
+        {vm.chips && vm.chips.length > 0 && (
+          <span className="chip-filters" role="group" aria-label="快捷筛选">
+            {vm.chips.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className={`filter-chip${c.id === activeId ? " active" : ""}`}
+                aria-pressed={c.id === activeId}
+                title={c.title}
+                onClick={() => setChipId(c.id)}
+              >
+                {c.label}
+              </button>
+            ))}
+          </span>
+        )}
+        <span className="spacer" />
+        {vm.order && !hideTable && (
+          <Segmented<"asc" | "desc">
+            options={[
+              { value: "desc", label: vm.order.desc },
+              { value: "asc", label: vm.order.asc },
+            ]}
+            value={order}
+            onChange={setOrder}
+          />
+        )}
+        {vm.searchPlaceholder && !hideTable && (
+          <input
+            type="text"
+            className="vt-search"
+            placeholder={vm.searchPlaceholder}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="表格检索"
+          />
+        )}
+      </div>
+      {above}
+      {!hideTable && (
+        <DataTable
+          columns={columns}
+          rows={shown}
+          rowKey={(r) => r.key}
+          highlight={(r) => r.highlight}
+          empty={filtered ? "无匹配行" : vm.empty}
+          virtualize={vm.virtualize}
+        />
+      )}
+    </div>
+  );
 }
 
-function Structured({ resp, sessionTag }: { resp: ProbeResp; sessionTag: string | null }): ReactNode {
-  const r = resp.result;
-  const tagHit = (row: Rec): boolean => sessionTag !== null && row["remark"] === sessionTag;
+type KlineLayout = "split" | "chart" | "table";
 
-  switch (resp.probe) {
-    case "query_account":
-      return isRecord(r) ? <KvTable rows={kvRows(r)} /> : <AutoTable rows={[]} />;
-    case "query_positions":
-      return isRecord(r) && Array.isArray(r["positions"]) ? (
-        <AutoTable rows={r["positions"] as Rec[]} />
-      ) : (
-        <div className="table-empty">空集合</div>
-      );
-    case "query_debts":
-      return isRecord(r) && Array.isArray(r["debts"]) ? (
-        <AutoTable rows={r["debts"] as Rec[]} />
-      ) : (
-        <div className="table-empty">空集合</div>
-      );
-    case "query_orders":
-      return isRecord(r) && Array.isArray(r["orders"]) ? (
-        <>
-          <div className="result-summary">
-            <span>
-              count {fmtInt(r["count"] as number)} / total_seen {fmtInt(r["total_seen"] as number)}
-            </span>
-            {sessionTag && <span className="muted">高亮 remark == 本会话 broker_tag</span>}
-          </div>
-          <AutoTable rows={r["orders"] as Rec[]} highlight={tagHit} />
-        </>
-      ) : (
-        <div className="table-empty">空集合</div>
-      );
-    case "query_trades":
-      return isRecord(r) && Array.isArray(r["trades"]) ? (
-        <>
-          <div className="result-summary">
-            <span>
-              count {fmtInt(r["count"] as number)} / total_seen {fmtInt(r["total_seen"] as number)}
-            </span>
-          </div>
-          <AutoTable rows={r["trades"] as Rec[]} />
-        </>
-      ) : (
-        <div className="table-empty">空集合</div>
-      );
-    case "get_instrument_detail":
-      return isRecord(r) ? <KvTable rows={kvRows(r)} /> : null;
-    case "get_market_data": {
-      if (!isRecord(r) || !Array.isArray(r["bars"])) return null;
-      const bars = r["bars"] as KBar[];
-      const tick = typeof r["tick_e4"] === "number" ? (r["tick_e4"] as number) : null;
-      const nTotal = typeof r["n_bars"] === "number" ? (r["n_bars"] as number) : bars.length;
-      const truncated = r["truncated"] === true;
-      return (
-        <div style={{ padding: "8px 10px" }}>
-          <KlineMini bars={bars} tickE4={tick} />
-          <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            {nTotal} bars · {String(r["period"] ?? "")}
-            {truncated && nTotal > bars.length ? ` · 图表仅显示最近 ${bars.length} 根` : ""}
-          </div>
-        </div>
-      );
-    }
-    case "quote_snapshot": {
-      if (!isRecord(r) || !isRecord(r["entry"])) return null;
-      return (
-        <Level1Book
-          entry={r["entry"] as unknown as QuoteEntry}
-          meta={{
-            first_tick_ms: typeof r["first_tick_ms"] === "number" ? (r["first_tick_ms"] as number) : undefined,
-            source_agent_id: typeof r["source_agent_id"] === "string" ? (r["source_agent_id"] as string) : undefined,
-            subscribed: r["subscribed"] === true,
-          }}
+function KlineView({ vm }: { vm: KlineVM }): ReactNode {
+  const [layout, setLayout] = useState<KlineLayout>("split");
+  // 空 K 线不挂载图表画布（避免空白 canvas + 无意义的分栏切换）
+  if (vm.bars.length === 0) return <div className="table-empty">无 K 线数据</div>;
+  return (
+    <TableView
+      vm={vm.table}
+      hideTable={layout === "chart"}
+      leading={
+        <Segmented<KlineLayout>
+          options={[
+            { value: "split", label: "分栏" },
+            { value: "chart", label: "仅图" },
+            { value: "table", label: "仅表" },
+          ]}
+          value={layout}
+          onChange={setLayout}
         />
+      }
+      above={
+        layout !== "table" ? (
+          <div className={`kline-chart-slot${layout === "chart" ? " fill" : ""}`}>
+            <Suspense fallback={<div className="table-empty">图表加载中…</div>}>
+              <KlineMini bars={vm.bars} tickE4={vm.tickE4} />
+            </Suspense>
+          </div>
+        ) : null
+      }
+    />
+  );
+}
+
+function kvGroups(groups: readonly KvGroupVM[]): ReactNode {
+  return (
+    <KvTable
+      groups={groups.map((g) => ({
+        id: g.id,
+        title: g.title,
+        titleTooltip: g.id,
+        rows: g.items.map((it) => ({ k: it.label, title: it.rawKey, v: <CellView cell={it.value} /> })),
+      }))}
+    />
+  );
+}
+
+function KvView({ vm }: { vm: KvVM }): ReactNode {
+  return (
+    <div className="kv-scroll">
+      {kvGroups(vm.groups)}
+      {vm.note && <div className="kv-note">{vm.note}</div>}
+    </div>
+  );
+}
+
+function RawRow({ row }: { row: unknown[] }): ReactNode {
+  return (
+    <details className="raw-collapse">
+      <summary title="get_full_tick rows[0]">原始 tick 行（{row.length} 元）</summary>
+      <div className="raw-body">
+        <table className="kv-table">
+          <tbody>
+            {row.map((v, i) => (
+              <tr key={i}>
+                <td className="k mono" title={`row[${i}]`}>
+                  [{i}]
+                </td>
+                <td className="v">{v === null || v === undefined ? "null" : typeof v === "object" ? JSON.stringify(v) : String(v)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  );
+}
+
+function BodyView({ body }: { body: BodyVM }): ReactNode {
+  switch (body.kind) {
+    case "table":
+      return <TableView vm={body} />;
+    case "kv":
+      return <KvView vm={body} />;
+    case "kline":
+      return <KlineView vm={body} />;
+    case "quote":
+      return (
+        <Level1Book vm={body}>
+          {body.l2 && kvGroups(body.l2.groups)}
+          {body.rawRow && <RawRow row={body.rawRow} />}
+        </Level1Book>
       );
-    }
     default:
-      // sys.ping / sys.info / sys.dispatch_status / reconcile 等：通用键值
-      return isRecord(r) ? (
-        <KvTable rows={kvRows(r)} />
-      ) : r === null || r === undefined ? (
-        <div className="table-empty">无结果</div>
-      ) : (
-        <div className="table-empty">{JSON.stringify(r)}</div>
-      );
+      return <div className="table-empty">{body.text}</div>;
   }
 }
 
-const STATUS_LABEL = { OK: "OK", FAIL: "FAIL", SKIP: "SKIP" } as const;
+function NoticeBlock({ n }: { n: NoticeVM }): ReactNode {
+  return (
+    <div className={`notice notice-${n.tone}`}>
+      <Dot tone={n.tone === "skip" ? "skip" : "danger"} />
+      <span className="notice-title">{n.title}</span>
+      {n.code && (
+        <span className="mono notice-code" title="error.code">
+          {n.code}
+        </span>
+      )}
+      <span className="notice-msg" title={n.msg}>
+        {n.msg}
+      </span>
+    </div>
+  );
+}
+
+function StructuredView({ vm }: { vm: ProbeVM }): ReactNode {
+  const [tabId, setTabId] = useState<string>(vm.tabs[0]?.id ?? "");
+  const active = vm.tabs.find((t) => t.id === tabId) ?? vm.tabs[0];
+  return (
+    <>
+      {vm.notice && <NoticeBlock n={vm.notice} />}
+      <StatStrip items={vm.kpis} />
+      {vm.tabs.length > 1 && active && (
+        <div className="sub-tabs-bar">
+          <Tabs items={vm.tabs.map((t) => ({ id: t.id, label: t.label }))} active={active.id} onChange={setTabId} />
+        </div>
+      )}
+      {active ? (
+        <BodyView key={active.id} body={active.body} />
+      ) : (
+        !vm.notice && <div className="table-empty">无结果</div>
+      )}
+    </>
+  );
+}
 
 /** 模式 1 右上：结构化 / 原始 JSON 双视图。 */
 export function ResultPane({
   selection,
   sessionTag,
+  layout = "split",
+  onLayout,
 }: {
   selection: ProbeSelection | null;
   sessionTag: string | null;
+  layout?: RightLayout;
+  onLayout?: (l: RightLayout) => void;
 }): ReactNode {
   const [tab, setTab] = useState<"structured" | "raw">("structured");
   const resp = selection?.resp ?? null;
+  const vm = useMemo(() => (resp ? buildProbeView(resp, { sessionTag }) : null), [resp, sessionTag]);
+  const collapsed = layout === "loop-max";
+  const layoutBtn = resultLayoutButton(layout);
 
   return (
-    <div className="panel">
+    <div className={`panel result-pane${collapsed ? " collapsed" : ""}`}>
       <div className="panel-head">
         <span className="title">结果</span>
         {resp && (
           <>
-            <span className="status-inline">
+            <span className="status-inline" title={resp.status}>
               <Dot tone={resp.status === "OK" ? "ok" : resp.status === "FAIL" ? "danger" : "skip"} />
-              <span>{STATUS_LABEL[resp.status]}</span>
+              <span>{PROBE_STATUS[resp.status]}</span>
             </span>
-            <span className="muted">{resp.probe}</span>
-            <span className="num muted">{fmtUs(resp.latency_us)} ms</span>
+            <span className="probe-name">{PROBE_TITLE[resp.probe] ?? resp.probe}</span>
+            <span className="muted mono">{resp.probe}</span>
+            <span className="num muted" title="latency_us">
+              {fmtUsFloat(resp.latency_us)} ms
+            </span>
           </>
         )}
         <span className="spacer" />
-        <Tabs
-          items={[
-            { id: "structured", label: "结构化" },
-            { id: "raw", label: "原始 JSON" },
-          ]}
-          active={tab}
-          onChange={(id) => setTab(id as "structured" | "raw")}
-        />
+        {!collapsed && (
+          <Tabs
+            items={[
+              { id: "structured", label: "结构化" },
+              { id: "raw", label: "原始 JSON" },
+            ]}
+            active={tab}
+            onChange={(id) => setTab(id as "structured" | "raw")}
+          />
+        )}
+        {onLayout && (
+          <Button
+            size="sm"
+            variant="ghost"
+            aria-label={layoutBtn.ariaLabel}
+            title={layoutBtn.title}
+            onClick={() => onLayout(layoutBtn.next)}
+          >
+            {layoutBtn.label}
+          </Button>
+        )}
       </div>
       {resp && (
         <div className="result-summary">
-          <span>{resp.summary}</span>
+          <span className="rs-summary" title={resp.summary}>
+            {resp.summary}
+          </span>
           {resp.error && (
-            <span className="err-text">
+            <span className="err-text" title={`${resp.error.code}: ${resp.error.msg}`}>
               {resp.error.code}: {resp.error.msg}
             </span>
           )}
           {resp.steps.length > 0 && (
-            <span className="muted">
-              steps:{" "}
-              {resp.steps.map((s) => `${s.name} ${fmtUs(s.latency_us)}ms`).join(" / ")}
+            <span className="muted rs-steps">
+              <span title="steps">阶段耗时：</span>
+              {resp.steps.map((s, i) => (
+                <span key={`${s.name}:${i}`} title={s.name}>
+                  {i > 0 ? " / " : ""}
+                  {stepZh(s.name)} {fmtUsFloat(s.latency_us)} ms
+                </span>
+              ))}
             </span>
           )}
         </div>
       )}
-      <div className={`panel-body${tab === "raw" ? " flush" : ""}`}>
+      <div className={`panel-body flush${tab === "structured" ? " result-body" : ""}`}>
         {selection === null ? (
           <div className="table-empty">运行左侧点测后在此查看结果</div>
         ) : tab === "structured" ? (
-          resp ? (
-            <Structured resp={resp} sessionTag={sessionTag} />
+          vm && resp ? (
+            <StructuredView key={`${resp.probe}:${resp.started_us}`} vm={vm} />
           ) : (
             <div className="table-empty">请求失败（HTTP 级）</div>
           )

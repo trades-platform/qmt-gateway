@@ -25,7 +25,6 @@ export function KlineMini({ bars, tickE4 }: { bars: KBar[]; tickE4: number | nul
     const tick = tickE4 ?? 1;
     const chart = createChart(el, {
       autoSize: true,
-      height: 240,
       layout: {
         background: { type: ColorType.Solid, color: "transparent" },
         textColor: "#8b949e",
@@ -80,5 +79,6 @@ export function KlineMini({ bars, tickE4 }: { bars: KBar[]; tickE4: number | nul
     return () => chart.remove();
   }, [bars, tickE4]);
 
-  return <div ref={containerRef} style={{ height: 240, width: "100%" }} />;
+  // 高度由外层 .kline-chart-slot 决定（分栏 clamp / 仅图撑满），autoSize 跟随容器
+  return <div ref={containerRef} className="kline-chart" />;
 }
