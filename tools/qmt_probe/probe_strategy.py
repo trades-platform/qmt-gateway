@@ -26,6 +26,7 @@ API_CANDIDATES = (
     "cancel",
     "can_cancel_order",
     "get_trade_detail_data",
+    "get_unclosed_compacts",
     "get_etf_iopv",
     "get_etf_info",
     "get_sector_list",
@@ -36,6 +37,27 @@ API_CANDIDATES = (
     "get_deal_callback_cache",
     "get_ordererror_callback_cache",
 )
+# Spelling variants normalize.py's debt table must arbitrate (VERIFY-11, #11)
+_DEBT_ALIAS_NAMES = (
+    "m_strCompactId",
+    "m_strCompactID",
+    "m_eCompactStatus",
+    "m_eCompactRenewalStatus",
+    "m_nRetEndDate",
+    "m_nRetendDate",
+    "m_dRealCompactFare",
+    "m_dRealCompactInterest",
+)
+
+
+def _has_attr(obj, name):
+    try:
+        getattr(obj, name)
+    except AttributeError:
+        return False
+    except Exception:
+        return True  # present but unreadable (e.g. corrupt GBK)
+    return True
 
 
 def _dump_attrs(label, obj):
@@ -158,6 +180,25 @@ def _probe_p2b(ContextInfo, g):
     ext_cs = g.get("EXTCompactStatus")
     if ext_cs is not None:
         print("[PROBE_P2B][V-02] EXTCompactStatus members=%s" % [n for n in dir(ext_cs) if not n.startswith("_")][:40])
+
+    # V-02 / VERIFY-11 (#11): "COMPACT" is not a get_trade_detail_data datatype (real terminals return []);
+    # credit debts come from the dedicated G-layer get_unclosed_compacts(acc, "CREDIT") -> [CStkUnclosedCompacts]
+    guc = g.get("get_unclosed_compacts")
+    print("[PROBE_P2B][V-02] get_unclosed_compacts=%s" % callable(guc))
+    if callable(guc):
+        for acc_id, acc_type in ACCOUNTS:
+            if acc_type != "CREDIT":
+                continue
+            try:
+                rows = guc(acc_id, acc_type) or []
+                print("[PROBE_P2B][V-02] get_unclosed_compacts arity=2 count=%d" % len(rows))
+                if rows:
+                    _dump_attrs("V02_UNCLOSED", rows[0])
+                    present = [n for n in _DEBT_ALIAS_NAMES if _has_attr(rows[0], n)]
+                    types = sorted(set(repr(getattr(r, "m_eCompactType", None)) for r in rows))
+                    print("[PROBE_P2B][V-02] unclosed aliases present=%s compact_types=%s" % (present, types))
+            except Exception as exc:
+                print("[PROBE_P2B][V-02] get_unclosed_compacts arity=2 err=%r" % (exc,))
 
     # V-03: EBrokerPriceType members
     ebpt = g.get("EBrokerPriceType")

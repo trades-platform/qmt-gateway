@@ -391,6 +391,14 @@ class MockQmtHost(object):
             lambda acc, atype, sysid: self._engine.can_cancel_order(acc, atype, sysid),
         )
         g["get_trade_detail_data"] = self._wrap("G", "get_trade_detail_data", (3, 4), _get_trade_detail_data)
+        if self._engine.has_api("get_unclosed_compacts"):
+            # Hosts predating the dedicated API (engine.disable_api) exercise the legacy COMPACT fallback (#11).
+            g["get_unclosed_compacts"] = self._wrap(
+                "G",
+                "get_unclosed_compacts",
+                (2,),
+                lambda acc, atype: self._engine.get_unclosed_compacts(acc, atype),
+            )
         g["get_etf_iopv"] = self._wrap("G", "get_etf_iopv", (1,), lambda sym: self._engine.get_etf_iopv(sym))
         g["get_etf_info"] = self._wrap("G", "get_etf_info", (1,), lambda sym: self._engine.get_etf_info(sym))
         g["get_sector_list"] = self._wrap("G", "get_sector_list", (1,), lambda cat: self._engine.get_sector_list(cat))
