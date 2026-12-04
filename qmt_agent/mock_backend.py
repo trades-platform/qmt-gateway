@@ -41,6 +41,8 @@ _ENUM_FIELDS = frozenset((
     "m_nDirection",
 ))
 
+_CLOSED_COMPACT_STATUSES = frozenset((50, 51, 52, 53, 2, 3, 4, 5))
+
 MOCK_CAPS = (
     "can_cancel_order",
     "download_history_data",
@@ -1178,6 +1180,20 @@ class MockQmtBackend(QmtBackend):
 
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
         return self.get_trade_detail_data(broker_account_id, account_type, "COMPACT")
+
+    def get_unclosed_compacts(self, broker_account_id, account_type="CREDIT"):
+        """Official get_unclosed_compacts(): open contracts only, no m_eCompactStatus, outstanding fees in
+        m_dRealCompactFare (V-02)."""
+        out = []
+        for d in self._debts.get(broker_account_id, []):
+            if d.get("m_eCompactStatus") in _CLOSED_COMPACT_STATUSES:
+                continue
+            row = dict(d)
+            row.pop("m_eCompactStatus", None)
+            if "m_dRealCompactInterest" in row:
+                row["m_dRealCompactFare"] = row.pop("m_dRealCompactInterest")
+            out.append(self._to_obj(row, kind="debt"))
+        return out
 
     def subscribe_quote(self, symbol, period, callback):
         with self._lock:

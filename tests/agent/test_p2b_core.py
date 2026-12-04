@@ -259,7 +259,95 @@ class TestPhase2BCore(unittest.TestCase):
         finally:
             eng.stop()
 
-    def test_p2b_04_credit_debts_compact_filter_and_single_arg_contract(self):
+    def test_p2b_04_credit_debts_use_get_unclosed_compacts(self):
+        # get_trade_detail_data has no "COMPACT" datatype on real terminals (V-02): the dedicated
+        # get_unclosed_compacts(acc, 'CREDIT') is the primary source and the legacy form is never called.
+        cfg = AgentConfig(_cfg_dict("p2b-04-debt"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        # Open compact with nothing left (zero vol / zero bal / no fare): returned by the dedicated API,
+        # then dropped by filter_open_compacts
+        eng._debts["8880002"].append(
+            {
+                "m_strCompactId": "ZERO-BOTH",
+                "m_eCompactType": 0,
+                "m_eCompactStatus": 48,
+                "m_strExchangeID": "SH",
+                "m_strInstrumentID": "600000",
+                "m_nRealCompactVol": 0,
+                "m_dRealCompactBalance": 0.0,
+            }
+        )
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        self.assertIn("get_unclosed_compacts", g)
+        res = ApiResolver(host.context_info, g)
+        be = RealQmtBackend(host.context_info, res, g, cfg)
+        rt = qmt_agent.AgentRuntime(cfg, be)
+        qa_fn = get_method("query_account").fn
+        spy_args = []
+        orig_gcd = be.get_credit_debts
+
+        def _spy_gcd(baid):
+            spy_args.append(baid)
+            return orig_gcd(baid)
+
+        be.get_credit_debts = _spy_gcd
+        try:
+            # Spy single-arg call contract on get_credit_debts
+            out = qa_fn(rt, {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True})
+            self.assertEqual(spy_args, ["8880002"])
+            ids = [d["compact_id"] for d in out["debts"]]
+            self.assertNotIn("ZERO-BOTH", ids)
+            self.assertIn("FIN-001", ids)
+            self.assertEqual(out["debts_closed_dropped"], 1)
+            fin = next(d for d in out["debts"] if d["compact_id"] == "FIN-001")
+            # Unclosed compacts carry no status and report outstanding fees in m_dRealCompactFare
+            self.assertIsNone(fin["compact_status"])
+            self.assertEqual(fin["real_compact_interest"], 100.0)
+
+            # Dedicated 2-arg call (acc, 'CREDIT'); the legacy COMPACT form is never used
+            dedicated = [c for c in host.call_log() if c[1] == "get_unclosed_compacts"]
+            self.assertEqual(len(dedicated), 1)
+            self.assertEqual(len(dedicated[0][2]), 2)
+            self.assertEqual(
+                [c for c in host.call_log() if c[1] == "get_trade_detail_data" and "'COMPACT'" in c[2]], []
+            )
+            self.assertEqual(be.credit_debts_source, "get_unclosed_compacts")
+
+            # STOCK account with include_debts=True must NOT call get_credit_debts
+            out_stk = qa_fn(rt, {"broker_account_id": "8880001", "account_type": "STOCK", "include_debts": True})
+            self.assertEqual(out_stk["debts"], [])
+            self.assertEqual(len(spy_args), 1)
+        finally:
+            eng.stop()
+
+    def test_p2b_04_credit_debt_shape_note_lists_raw_attribute_names(self):
+        # Rows that map to no remaining amount/volume trigger a one-shot WARNING naming the raw attributes
+        cfg = AgentConfig(_cfg_dict("p2b-04-shape"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        odd_cls = make_pybind_class("COddCompact", {"m_strCompactID": "X9", "m_dSomething": 12.5})
+        g["get_unclosed_compacts"] = PybindFunc("get_unclosed_compacts", (2,), lambda acc, atype: [odd_cls()])
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        rt = qmt_agent.AgentRuntime(cfg, be)
+        qa_fn = get_method("query_account").fn
+        req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+        qmt_agent.methods._credit_debt_notes.clear()
+        try:
+            with self.assertLogs("qmt_agent.agent.p2b-04-shape", level="WARNING") as cm:
+                out = qa_fn(rt, req)
+                qa_fn(rt, req)
+            self.assertEqual(len(out["debts"]), 1)
+            shape_notes = [m for m in cm.output if "raw attribute names" in m]
+            self.assertEqual(len(shape_notes), 1)
+            self.assertIn("'m_dSomething'", shape_notes[0])
+            self.assertIn("'m_strCompactID'", shape_notes[0])
+            self.assertNotIn("12.5", shape_notes[0])
+        finally:
+            eng.stop()
+
+    def test_p2b_04_credit_debts_legacy_compact_fallback_without_dedicated_api(self):
         cfg = AgentConfig(_cfg_dict("p2b-04-debt"))
         eng = MockQmtBackend(accounts=cfg.accounts)
         # Add a closed compact (status 50), a zero-vol/zero-bal compact, and an unknown-status compact
@@ -294,6 +382,7 @@ class TestPhase2BCore(unittest.TestCase):
         ])
         host = MockQmtHost(eng)
         g = host.make_globals()
+        g.pop("get_unclosed_compacts")  # host predates the dedicated API
         res = ApiResolver(host.context_info, g)
         be = RealQmtBackend(host.context_info, res, g, cfg)
 
@@ -308,45 +397,49 @@ class TestPhase2BCore(unittest.TestCase):
         be.get_credit_debts = _spy_gcd
         rt = qmt_agent.AgentRuntime(cfg, be)
         qa_fn = get_method("query_account").fn
+        req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+        qmt_agent.methods._credit_debt_notes.clear()
         try:
-            # CREDIT account calls get_credit_debts(baid) -> COMPACT 3-arg -> filters closed
-            out = qa_fn(rt, {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True})
-            self.assertEqual(spy_args, ["8880002"])
+            # Without the dedicated API the legacy COMPACT query serves and closed compacts are filtered
+            with self.assertLogs("qmt_agent.agent.p2b-04-debt", level="WARNING") as cm:
+                out = qa_fn(rt, req)
+                qa_fn(rt, req)
+            self.assertEqual(spy_args, ["8880002", "8880002"])
             ids = [d["compact_id"] for d in out["debts"]]
             self.assertNotIn("CLOSED-50", ids)
             self.assertNotIn("ZERO-BOTH", ids)
             self.assertIn("UNKNOWN-ST", ids)
             self.assertIn("FIN-001", ids)
             self.assertEqual(out["debts_closed_dropped"], 2)
-            # Verify 3-arg COMPACT call (V-02) in host call log
+            # Verify the legacy COMPACT call in the host call log (V-02: 3-arg, never the (…, C) form first)
             compact_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data" and "'COMPACT'" in c[2]]
-            self.assertEqual(len(compact_calls), 1)
-            self.assertEqual(len(compact_calls[0][2]), 3)
+            self.assertEqual(len(compact_calls), 2)
             gtd_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data"]
             self.assertTrue(gtd_calls)
             self.assertTrue(all(len(c[2]) == 3 for c in gtd_calls))  # never tries the 4-arg (…, C) form first
-
-            # STOCK account with include_debts=True must NOT call get_credit_debts
-            out_stk = qa_fn(rt, {"broker_account_id": "8880001", "account_type": "STOCK", "include_debts": True})
-            self.assertEqual(out_stk["debts"], [])
-            self.assertEqual(len(spy_args), 1)
-
-            # V-02 compat: a host build accepting only (acc, atype, dtype, C) still works via signature fallback
-            c_obj = object()
-            gtd4_calls = []
-
-            def _gtd4_impl(acc, atype, dtype, ctx):
-                gtd4_calls.append((acc, atype, dtype, ctx))
-                return [dtype]
-
-            gtd4 = PybindFunc("get_trade_detail_data", (4,), _gtd4_impl)
-            be4 = RealQmtBackend(c_obj, ApiResolver(None, {"get_trade_detail_data": gtd4}), {}, cfg)
-            self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "ORDER"), ["ORDER"])
-            self.assertEqual(be4._form_cache[("get_trade_detail_data", None)][1], 1)
-            self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "DEAL"), ["DEAL"])
-            self.assertEqual(gtd4_calls, [("8880001", "STOCK", "ORDER", c_obj), ("8880001", "STOCK", "DEAL", c_obj)])
+            self.assertEqual(be.credit_debts_source, "legacy_compact")
+            # One-shot WARNING: the fallback yields nothing on current terminals
+            legacy_notes = [m for m in cm.output if "get_unclosed_compacts unavailable" in m]
+            self.assertEqual(len(legacy_notes), 1)
         finally:
             eng.stop()
+
+    def test_p2b_04_get_trade_detail_data_falls_back_to_4_arg_only_host(self):
+        # V-02 compat: a host build accepting only (acc, atype, dtype, C) still works via signature fallback
+        cfg = AgentConfig(_cfg_dict("p2b-04-debt"))
+        c_obj = object()
+        gtd4_calls = []
+
+        def _gtd4_impl(acc, atype, dtype, ctx):
+            gtd4_calls.append((acc, atype, dtype, ctx))
+            return [dtype]
+
+        gtd4 = PybindFunc("get_trade_detail_data", (4,), _gtd4_impl)
+        be4 = RealQmtBackend(c_obj, ApiResolver(None, {"get_trade_detail_data": gtd4}), {}, cfg)
+        self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "ORDER"), ["ORDER"])
+        self.assertEqual(be4._form_cache[("get_trade_detail_data", None)][1], 1)
+        self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "DEAL"), ["DEAL"])
+        self.assertEqual(gtd4_calls, [("8880001", "STOCK", "ORDER", c_obj), ("8880001", "STOCK", "DEAL", c_obj)])
 
     def test_p2b_05_pybind_normalization_hardening(self):
         cfg = AgentConfig(_cfg_dict("p2b-05-norm"))

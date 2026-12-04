@@ -153,19 +153,21 @@ _ACCOUNT_ATTRS = (
     ("slo_fee", ("m_dSloFee", "slo_fee")),
 )
 
+# Candidate attribute names cover both shapes: the legacy "COMPACT" rows and CStkUnclosedCompacts returned by
+# get_unclosed_compacts() (no status; outstanding interest/fees live in m_dRealCompactFare, V-02).
 _DEBT_ATTRS = (
-    ("compact_id", ("m_strCompactId", "compact_id")),
+    ("compact_id", ("m_strCompactId", "m_strCompactID", "compact_id")),
     ("compact_type", ("m_eCompactType", "compact_type")),
     ("compact_status", ("m_eCompactStatus", "m_nCompactStatus", "compact_status")),
     ("exchange", ("m_strExchangeID", "exchange")),
     ("instrument", ("m_strInstrumentID", "instrument")),
     ("open_date", ("m_nOpenDate", "open_date")),
-    ("due_date", ("m_nRetEndDate", "due_date")),
+    ("due_date", ("m_nRetEndDate", "m_nRetendDate", "due_date")),
     ("business_vol", ("m_nBusinessVol", "business_vol")),
     ("real_compact_vol", ("m_nRealCompactVol", "real_compact_vol")),
     ("business_balance", ("m_dBusinessBalance", "business_balance")),
     ("real_compact_balance", ("m_dRealCompactBalance", "real_compact_balance")),
-    ("real_compact_interest", ("m_dRealCompactInterest", "real_compact_interest")),
+    ("real_compact_interest", ("m_dRealCompactInterest", "m_dRealCompactFare", "real_compact_interest")),
 )
 
 _ORDER_ERROR_ATTRS = (

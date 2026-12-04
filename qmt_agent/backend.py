@@ -189,6 +189,7 @@ class RealQmtBackend(QmtBackend):
         self._form_cache = {}
         self._seq_layer = {}
         self._bond2_idx = None
+        self.credit_debts_source = None  # "get_unclosed_compacts" | "legacy_compact", set by get_credit_debts()
 
     def _invoke(self, canonical, forms, layer=None, accept=None):
         """Sole host call gateway (D-05, T-STA-08): positional-only api.fn(*args) with cached form dispatch."""
@@ -316,6 +317,17 @@ class RealQmtBackend(QmtBackend):
         return list(r) if r else []
 
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
+        """Raw unclosed credit compacts.
+
+        Primary source is get_unclosed_compacts(acc, type): get_trade_detail_data has no "COMPACT" datatype on
+        real terminals (V-02), so the legacy get_trade_detail_data(acc, type, credit_compact_kind) form only
+        survives as a fallback for hosts that lack the dedicated function.
+        """
+        if self._resolver.has("get_unclosed_compacts"):
+            self.credit_debts_source = "get_unclosed_compacts"
+            r, _, _ = self._invoke("get_unclosed_compacts", ((broker_account_id, account_type),))
+            return list(r) if r else []
+        self.credit_debts_source = "legacy_compact"
         kind = self._cfg.credit_compact_kind if self._cfg is not None else "COMPACT"
         return self.get_trade_detail_data(broker_account_id, account_type, kind)
 

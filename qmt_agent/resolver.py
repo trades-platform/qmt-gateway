@@ -17,6 +17,7 @@ _API_SPECS = (
     ("cancel", ("cancel",), ("G",)),
     ("can_cancel_order", ("can_cancel_order",), ("G",)),
     ("get_trade_detail_data", ("get_trade_detail_data",), ("G",)),
+    ("get_unclosed_compacts", ("get_unclosed_compacts",), ("G",)),
     ("set_auto_trade_callback", ("set_auto_trade_callback",), ("G",)),
     ("get_order_callback_cache", ("get_order_callback_cache",), ("G",)),
     ("get_deal_callback_cache", ("get_deal_callback_cache",), ("G",)),

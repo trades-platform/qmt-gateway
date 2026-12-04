@@ -28,6 +28,7 @@ from qmt_agent.normalize import (
     _clean_int,
     _clean_str,
     _num,
+    _raw_dict,
     _safe_getattr,
     _unwrap_scalar,
     _yyyymmdd,
@@ -508,13 +509,37 @@ def m_query_account(rt, p):
     if p.get("include_debts", False):
         if p["account_type"] == "CREDIT":
             raw_debts = rt.backend.get_credit_debts(p["broker_account_id"]) or []
-            kept, dropped = filter_open_compacts([normalize_debt(d) for d in raw_debts])
+            debts = [normalize_debt(d) for d in raw_debts]
+            _note_credit_debt_source(rt, raw_debts, debts)
+            kept, dropped = filter_open_compacts(debts)
             out["debts"] = kept
             if dropped > 0:
                 out["debts_closed_dropped"] = dropped
         else:
             out["debts"] = []
     return out
+
+
+_credit_debt_notes = set()
+
+
+def _note_credit_debt_source(rt, raw_rows, rows):
+    """One-shot WARNING for the two credit-debt failure modes invisible in the result (V-02): the host lacks
+    get_unclosed_compacts (the legacy fallback yields nothing on current terminals), or rows whose remaining
+    amount/volume do not map (attribute names drifted)."""
+    notes = []
+    if getattr(rt.backend, "credit_debts_source", None) == "legacy_compact":
+        notes.append(("legacy", "get_unclosed_compacts unavailable on this host; using the legacy COMPACT query"))
+    if raw_rows and not any(
+        r.get("real_compact_balance") is not None or r.get("real_compact_vol") is not None for r in rows
+    ):
+        # Attribute names only, never values.
+        names = sorted(_raw_dict(raw_rows[0]).keys())
+        notes.append(("shape", "credit debt rows carry no remaining amount/volume; raw attribute names=%s" % names))
+    for key, msg in notes:
+        if key not in _credit_debt_notes:
+            _credit_debt_notes.add(key)
+            rt.log.warning("%s", msg)
 
 
 @rpc_method(

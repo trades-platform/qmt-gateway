@@ -1125,7 +1125,7 @@ QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type,
 | `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`（**3 参优先**；4 参 `(…, C)` 仅兼容回退——官方第 4 参为 `strategyName:str`，真机传 `C` 抛 `TypeError`，V-02）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
 | `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
 | `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
-| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`；CREDIT 负债走 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（默认 `"COMPACT"`，剔除已了结合约，状态未知保留） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
+| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`（3 参优先，同上）；CREDIT 负债走专用接口 `get_unclosed_compacts(acc, "CREDIT")`（G 层，2 参；真机已证实（VERIFY-11）`get_trade_detail_data` 无 `"COMPACT"` 数据类型，旧形态 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（参数形态随其自身探测）仅作无该接口主机的回退并打一次性 WARNING；剔除已了结合约，状态未知保留） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
 | `subscribe_quote` | 3 / main | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | 位置参数：`subscribe_quote(code, "tick", "none", "dict", cb)` 或 4 参回退（C/CTX 自动探测） | `{subscribed:{code:sub_id}, already:[...], failed?:{code:err}, aseq_at}` |
 | `unsubscribe_quote` | 3 / main | `symbols:[str]` | 同层 `unsubscribe_quote(sub_id)` | `{unsubscribed:[...], aseq_at}` |
 | `subscribe_whole_quote` | 3 / main | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | 位置参数：`subscribe_whole_quote(codes, whole_cb)`；`codes==[]` 表示释放 | `{sub_id, released?:bool, aseq_at}` |
@@ -1283,7 +1283,7 @@ class QmtBackend(object):                          # qmt_agent/backend.py
     def cancel(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError        # -> bool（与宿主参数顺序一致）
     def can_cancel_order(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError
     def get_trade_detail_data(self, broker_account_id, account_type, data_type): raise NotImplementedError
-    def get_credit_debts(self, broker_account_id, account_type="CREDIT"): raise NotImplementedError   # 返回原始 COMPACT 行
+    def get_credit_debts(self, broker_account_id, account_type="CREDIT"): raise NotImplementedError   # 返回原始未了结合约行（优先 get_unclosed_compacts；无该接口的主机回退 COMPACT 查询）
     # 行情
     def subscribe_quote(self, symbol, period, callback): raise NotImplementedError                     # -> int seq
     def subscribe_whole_quote(self, codes, callback): raise NotImplementedError                        # -> int seq
@@ -2744,8 +2744,8 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | frozen_volume / yesterday_volume / on_road_volume | m_nFrozenVolume / m_nYesterdayVolume / m_nOnRoadVolume | | slo_sell_balance / used / surplus | m_dSloSellBalance / m_dUsedSloSellBalance / m_dSurplusSloSellBalance |
 | open_price / position_cost | m_dOpenPrice / m_dPositionCost | | assure_enbuy_balance | m_dAssureEnbuyBalance |
 | last_price | m_dLastPrice, m_dSettlementPrice | | fin_fee / slo_fee | m_dFinFee / m_dSloFee |
-| compact_id / compact_type | m_strCompactId / m_eCompactType | | open_date / due_date | m_nOpenDate / m_nRetEndDate（int → "YYYYMMDD"） |
-| business_vol / real_compact_vol | m_nBusinessVol / m_nRealCompactVol | | business_balance / real_compact_balance / real_compact_interest | m_dBusinessBalance / m_dRealCompactBalance / m_dRealCompactInterest |
+| compact_id / compact_type | m_strCompactId（或 m_strCompactID）/ m_eCompactType（48/0 融资，49/1 融券） | | open_date / due_date | m_nOpenDate / m_nRetEndDate（int → "YYYYMMDD"） |
+| business_vol / real_compact_vol | m_nBusinessVol / m_nRealCompactVol | | business_balance / real_compact_balance / real_compact_interest | m_dBusinessBalance / m_dRealCompactBalance / m_dRealCompactInterest 或 m_dRealCompactFare（`CStkUnclosedCompacts` 的未还合约息费；该对象无 `m_eCompactStatus`，按未知状态保留） |
 
 全部候选名【VERIFY-9/10/11】；维持担保比例源值 scale 由 `maintenance_ratio_scale` 配置（默认源值为倍数，如 2.35）。
 
@@ -3190,7 +3190,7 @@ nssm start qmt-gateway
 | T-P2B-01 | U | `MockQmtHost` 上 `cancel(acc, type, sysid, C)` 实参顺序；旧错误顺序返回 False | 通过 |
 | T-P2B-02 | U | C 4 参 / CTX 5 参位置订阅、无效 seq 拒绝、部分失败回报 `failed`、全推更换 codes 与释放 | 通过 |
 | T-P2B-03 | U | 订阅释放、跨线程入孤儿账本、跨 `C` 丢弃、boot 2ms / stop 20ms 预算与 `on_tick_main` 渐进回收 | 通过 |
-| T-P2B-04 | U | 两融负债 `"COMPACT"` 3 参查询（V-02，绝不先试 `(…, C)`）、已了结合约过滤、未知状态保留、STOCK 不调宿主、`get_credit_debts` 单参契约 | 通过 |
+| T-P2B-04 | U | 两融负债优先走 `get_unclosed_compacts(acc, "CREDIT")` 2 参查询且不再调用 `"COMPACT"`、`m_dRealCompactFare` → `real_compact_interest`、无专用接口时回退 `"COMPACT"` 旧形态（3 参优先，V-02，绝不先试 `(…, C)`）并打一次性 WARNING、字段漂移诊断日志只列属性名、已了结合约过滤、未知状态保留、STOCK 不调宿主、`get_credit_debts` 单参契约、仅收 4 参的宿主经签名回退可用 | 通过 |
 | T-P2B-05 | U | pybind 对象无 `__dict__` 时 `_raw_dict`、`PybindEnum`、`PoisonAttr`、NaN 归空、`timetag` 回退 | 通过 |
 | T-P2B-06 | U | 经 sink 真实钩子的回测 fail-closed 拦截与回调过滤，不影响同名实盘运行时 | 通过 |
 | T-P2B-07 | U | `passorder` 期间 `strategyRemark` 同步与恢复、未注入时不新建、MockContextInfo 只读 | 通过 |
@@ -3248,7 +3248,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-8 | `run_time` 最小周期 | 探针 | `bridge_timer_period` 可配 |
 | VERIFY-9 | 委托/成交对象属性名、方向码、字符串编码 | `dir()` 导出 | 更新候选表 |
 | VERIFY-10 | 普通/信用资金字段、`get_trade_detail_data(acc,"CREDIT","ACCOUNT")`、维持担保比例单位 | 探针 | 更新候选表与 `maintenance_ratio_scale` |
-| VERIFY-11 | 两融负债合约 API 名称与字段 | 探针 | 更新 `get_credit_debts` |
+| VERIFY-11 | 两融负债合约 API 名称与字段 | 探针 | 真机（华泰 QMT 实盘 2.1.31.3，2026-12-04）：`get_trade_detail_data(…, "COMPACT")` 返回空列表；改用官方 `get_unclosed_compacts(acc, "CREDIT")`（G 层，`CStkUnclosedCompacts`）后返回全部未了结融资合约，`m_dRealCompactBalance` 汇总与资金接口的融资负债相差 <1%，`m_dRealCompactFare`（未还息费）有值，`m_nRealCompactVol ≤ m_nBusinessVol` 全部成立；融券负债无真机样本 |
 | VERIFY-12 | msgpack/pyzmq 的 cp36-win_amd64 wheel 版本；libzmq 是否提供 `EVENT_HANDSHAKE_SUCCEEDED`、`RECONNECT_IVL=-1` 语义 | PyPI 核对 + 探针 | 锁定版本；退回 `EVENT_CONNECTED`；或仅用 json/TCP |
 | VERIFY-13 | `subscribe_quote` 签名、`result_type`、回调线程、退订方式 | 探针 | 调整 methods 实现 |
 | VERIFY-14 | `get_instrumentdetail` 键与停牌字段语义 | 探针 | 更新映射 |
@@ -3268,7 +3268,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | ID | 待确认内容 | 未通过时的回退开关 |
 |---|---|---|
 | V-01 | C 与 `C.context` 上 `subscribe_quote` 的实际参数个数；回调 `datas` 的键是否带市场后缀 | `_invoke` 自动适配形态；裸代码键映射 |
-| V-02 | `get_trade_detail_data` 第 4 参是否接受 `C`；`"COMPACT"` 返回类型与 `dir()`；`EXTCompactStatus` 取值 | `credit_compact_kind`；回退 3 参形态 |
+| V-02 | `get_trade_detail_data` 第 4 参是否接受 `C`；`"COMPACT"` 返回类型与 `dir()`；`EXTCompactStatus` 取值 | `credit_compact_kind`；回退 3 参形态。第 4 参是否接受 `C` 见 §18.2；`"COMPACT"` 不是合法数据类型，真机返回空 → 负债改走 `get_unclosed_compacts`（VERIFY-11），`credit_compact_kind` 仅用于回退 |
 | V-03 | `EBrokerPriceType` 全部成员 | 市价单 `pr_type` 维持现状，只发告警 |
 | V-04 | `get_bond_*` 的参数形态；coupon/paymentdate 首参语义 | `_bond2_idx` 形态缓存；本期不接入异形首参函数 |
 | V-05 | 回调缓存与顶层钩子是否重复投递 | 保持 `trade_callback_mode="hooks"` |
@@ -3307,7 +3307,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-13 / V-01 | ✅ 形态 · ⏳ 回调 | `ContextInfo.subscribe_quote` 仅接受 4 参（5 参 `TypeError: incompatible function arguments`），模块全局 `C` 支持 5 参；`subscribe_quote(600000.SH)→269`、`(000001.SZ)→272`；阻塞 init 期间回调是否派发待盘中 (d) | `_invoke` 形态自适应 + 缓存；`get_full_tick` 保底 |
 | VERIFY-14 | ◐ | `get_instrumentdetail` 未设置 double（`SettlementPrice/LongMarginRatio/ShortMarginRatio`）= `DBL_MAX`；`FloatVolumn`（官方错拼）与 `FloatVolume` 并存；p50/p99 0.02/0.02ms | §5.8 哨兵规则；§12.6 双拼写 |
 | VERIFY-19 | ⏳ 未测 | 市价单保护价传递方式需盘中/券商仿真下市价单验证（V-03 只核验了枚举成员） | 维持配置化（`market_requires_protect_price`） |
-| V-02 | ✅ | `get_trade_detail_data(acc,atype,dtype,C)`→`TypeError`；3 参成功（ACCOUNT/DEAL/ORDER/POSITION p99 ≤0.08ms） | 3 参优先（§5.7） |
+| V-02 | ✅ | `get_trade_detail_data(acc,atype,dtype,C)`→`TypeError`；3 参成功（ACCOUNT/DEAL/ORDER/POSITION p99 ≤0.08ms）；`"COMPACT"` 不是合法 `strDatatype`，实盘真机返回空列表（#11） | 3 参优先（§5.7）；负债改走 `get_unclosed_compacts`（VERIFY-11） |
 | V-03 | ✅（名不可信） | `'76'.value=92`、`'92'.value=76`；`j=106,w=119,x=120,y=121,z=122` | §6.4.4 |
 | V-04 | ◐ 模拟盘未就绪 | `get_bond_facevalue('113050','SH')`/`('113050.SH','SH')→-1.0`；`get_bond_market→''` | 字段级/整体 `E_QMT_DATA_NOT_READY`；转股价值缺面值按 100 |
 | V-05 / #5 | ◐ | 三个 `get_*_callback_cache` 均 `fn(list, C)`，各 578 次 0 错误；`set_auto_trade_callback(C, True)` 接受（返回 None）；破坏式 vs 累积式未投票（无委托） | 待开盘模拟单冒烟 |
