@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import socket
@@ -43,6 +44,7 @@ from tests.web.conftest import (  # noqa: E402
     stop_demo_agent,
     wait_until,
 )
+from tools.workbench_demo_backend import _in_range, _range_bound, _recent_weekdays  # noqa: E402
 
 
 def _parse_sse_text(text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -1867,3 +1869,199 @@ async def test_p2b_review_stale_quote_probe_old_agent_skip_and_date_range_422(
     assert r_fail.status_code == 200
     assert r_fail.json()["status"] == "FAIL"
 
+
+
+# ---- Stage-2 (#9): bench targets & K-line probe range params ----
+
+
+async def test_s2_bench_new_targets(wb_env: WorkbenchEnv) -> None:
+    """T-P2B-24: bench query_positions / query_trades (account) and get_market_data (symbol, 1d x 120)."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+    for extra in (
+        {"target": "query_positions", "account_id": "htsc_stock_01"},
+        {"target": "query_trades", "account_id": "htsc_stock_01"},
+        {"target": "get_market_data", "symbol": "510300.SH"},
+    ):
+        r = await c.post(
+            "/api/v1/workbench/bench",
+            headers=hdrs,
+            json={"agent_id": "htsc-01", "warmup": 0, "rounds": 20, "interval_ms": 0, **extra},
+        )
+        assert r.status_code == 202, f"{extra}: {r.text}"
+        _, evs = await _read_sse(c, f"/api/v1/workbench/bench/{r.json()['bench_id']}/stream", hdrs)
+        fin = evs[-1][1]
+        assert fin["state"] == "DONE", f"{extra}: {fin}"
+        assert fin["stats"]["n"] == 20
+        assert fin["error_count"] == 0
+
+    for bad in ({"target": "query_positions"}, {"target": "get_market_data"}):
+        r_bad = await c.post(
+            "/api/v1/workbench/bench",
+            headers=hdrs,
+            json={"agent_id": "htsc-01", "warmup": 0, "rounds": 20, "interval_ms": 0, **bad},
+        )
+        assert r_bad.status_code == 422, f"{bad}: {r_bad.text}"
+        assert r_bad.json()["error"]["code"] == "E_INVALID_PARAM"
+
+
+async def test_s2_kline_probe_range_params(wb_env: WorkbenchEnv) -> None:
+    """T-P2B-24: K-line probe start_time/end_time validation and range-clipped bars (DemoQmtBackend)."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+    sh = timezone(timedelta(hours=8))
+
+    probes = (await c.get("/api/v1/workbench/probes", headers=hdrs)).json()["probes"]
+    kdef = next(p for p in probes if p["id"] == "get_market_data")
+    assert kdef["params_hint"] == {"period": "1d", "count": 120, "start_time": "", "end_time": ""}
+
+    async def _probe(params: dict[str, Any]) -> httpx.Response:
+        return await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={"probe": "get_market_data", "agent_id": "htsc-01", "symbol": "510300.SH", "params": params},
+        )
+
+    def _bar_days(body: dict[str, Any]) -> list[str]:
+        return [datetime.fromtimestamp(b["t_ms"] / 1000.0, tz=sh).strftime("%Y%m%d") for b in body["result"]["bars"]]
+
+    days = _recent_weekdays(20)
+    d5, d8, d10 = (days[i].strftime("%Y%m%d") for i in (5, 8, 10))
+    expect_6 = [d.strftime("%Y%m%d") for d in days[5:11]]
+
+    r = await _probe({"period": "1d", "start_time": d5, "end_time": d10, "count": -1})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "OK", body
+    assert _bar_days(body) == expect_6
+    assert body["result"]["n_bars"] == 6
+    assert body["result"]["truncated"] is False
+    assert body["result"]["start_time"] == d5 and body["result"]["end_time"] == d10
+    assert "[" in body["summary"]
+
+    r3 = await _probe({"period": "1d", "start_time": d5, "end_time": d10, "count": 3})
+    assert r3.status_code == 200, r3.text
+    assert _bar_days(r3.json()) == [d.strftime("%Y%m%d") for d in days[8:11]]
+    assert _bar_days(r3.json())[0] == d8
+
+    d1m = _recent_weekdays(2)[0].strftime("%Y%m%d")
+    r1m = await _probe({"period": "1m", "start_time": f"{d1m}100000", "end_time": f"{d1m}101000"})
+    assert r1m.status_code == 200, r1m.text
+    assert r1m.json()["status"] == "OK"
+    assert len(r1m.json()["result"]["bars"]) == 11
+
+    bad_params: list[dict[str, Any]] = [
+        {"start_time": "2026-12-01"},
+        {"start_time": "202612011"},
+        {"start_time": "20261301"},
+        {"start_time": "20261201246000"},
+        {"start_time": 20261201},
+        {"start_time": "20261202", "end_time": "20261201"},
+        {"start_time": "20000101", "end_time": "20261201"},
+        {"start_time": "\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff12"},  # full-width digits
+        {"start_time": "20261202\n"},
+        {"count": -1},
+        {"count": 0},
+        {"count": 501},
+        {"count": True},
+    ]
+    for bad in bad_params:
+        rb = await _probe({"period": "1d", **bad})
+        assert rb.status_code == 422, f"{bad}: {rb.status_code} {rb.text}"
+        assert rb.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    # 1d with same-day 14-digit bounds keeps that day's bar (sent as YYYYMMDD; demo compares day keys by day).
+    r1d14 = await _probe({"period": "1d", "start_time": f"{d5}093000", "end_time": f"{d5}150000"})
+    assert r1d14.status_code == 200, r1d14.text
+    assert _bar_days(r1d14.json()) == [d5]
+    assert r1d14.json()["result"]["start_time"] == d5 and r1d14.json()["result"]["end_time"] == d5
+
+    # Demo host: 8-digit day keys compare by calendar day; bounds accept ASCII digits only.
+    assert _in_range("20261202", "20261202093000", "20261202150000") is True
+    assert _in_range("20261202093000", "20261202093000", "20261202150000") is True
+    assert _in_range("20261202150100", "20261202093000", "20261202150000") is False
+    assert _range_bound("\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff12", is_end=False) is None
+
+    # count: null behaves like an absent count (range -> -1 = whole range, no range -> default 120).
+    rn = await _probe({"period": "1d", "start_time": d5, "end_time": d10, "count": None})
+    assert rn.status_code == 200, rn.text
+    assert rn.json()["result"]["count"] == -1
+    assert _bar_days(rn.json()) == expect_6
+    rn2 = await _probe({"period": "1d", "count": None})
+    assert rn2.status_code == 200, rn2.text
+    assert rn2.json()["result"]["count"] == 120
+
+
+async def test_s2_review_kline_probe_rpc_bounds_and_aligned_truncation(
+    wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Carbon P1-4/P1-5, Neon P1-2: period-normalized RPC bounds; bars/table truncated from the same source rows."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+    cols = ["time", "open", "high", "low", "close", "volume", "amount"]
+    sent: list[dict[str, Any]] = []
+    tables: list[dict[str, Any]] = []
+
+    async def _fake_diag_rpc(_ctx: Any, method: str, **kw: Any) -> Any:
+        assert method == "get_market_data"
+        sent.append(kw["params"])
+        tbl = tables.pop(0) if tables else {"columns": cols, "index": [], "rows": []}
+        return SimpleNamespace(payload={"data": {kw["params"]["symbols"][0]: tbl}})
+
+    monkeypatch.setattr(wb_env.svc, "diag_rpc", _fake_diag_rpc)
+
+    async def _probe(params: dict[str, Any]) -> dict[str, Any]:
+        r = await c.post(
+            "/api/v1/workbench/probe",
+            headers=hdrs,
+            json={"probe": "get_market_data", "agent_id": "htsc-01", "symbol": "510300.SH", "params": params},
+        )
+        assert r.status_code == 200, r.text
+        body: dict[str, Any] = r.json()
+        assert body["status"] == "OK", body
+        return body
+
+    mixed_1m = {"period": "1m", "start_time": "20261202093000", "end_time": "20261202"}
+    for params, want in (
+        (mixed_1m, ("20261202093000", "20261202235959")),
+        ({"period": "5m", "start_time": "20261202"}, ("20261202000000", "")),
+        ({"period": "1d", "start_time": "20261202093000", "end_time": "20261202150000"}, ("20261202", "20261202")),
+        ({"period": "1d", "end_time": "20261202"}, ("", "20261202")),
+        ({"period": "1d"}, ("", "")),
+    ):
+        await _probe(params)
+        assert (sent[-1]["start_time"], sent[-1]["end_time"]) == want, params
+    assert sent[-1]["count"] == 120
+
+    # > PROBE_KLINE_MAX_BARS valid bars, host order descending, dirty rows and a duplicate timestamp.
+    base_t, step = 1_700_000_000_000, 60_000
+    n_valid = 5003
+    rows: list[list[Any]] = [[base_t + k * step, 1.0, 1.0, 1.0, 1.0, 100, 1000.0] for k in range(n_valid)][::-1]
+    for pos in (10, 2000, 4000):
+        rows.insert(pos, [base_t + 7 * step + 1, None, 1.0, 1.0, 1.0, 1, 1.0])
+    rows.append([base_t + (n_valid - 1) * step, 2.0, 2.0, 2.0, 2.0, 200, 2000.0])  # duplicate newest: last wins
+    index = [str(r[0]) for r in rows]
+    tables.append({"columns": cols, "index": index, "rows": rows})
+    res = (await _probe({"period": "1m", "count": 500}))["result"]
+    assert res["n_bars"] == n_valid
+    assert res["truncated"] is True
+    bars, tbl = res["bars"], res["table"]
+    assert len(bars) == len(tbl["rows"]) == len(tbl["index"]) == 5000
+    assert [b["t_ms"] for b in bars] == [base_t + k * step for k in range(n_valid - 5000, n_valid)]
+    assert [r[0] for r in tbl["rows"]] == [b["t_ms"] for b in bars]
+    assert tbl["index"] == [str(r[0]) for r in tbl["rows"]]
+    assert bars[-1]["c_e4"] == 20_000 and tbl["rows"][-1][4] == 2.0
+    assert res["first_t_ms"] == base_t and res["last_t_ms"] == base_t + (n_valid - 1) * step
+
+    # Raw table over the limit but <= limit valid bars: table is still capped and row-aligned with bars.
+    good = [[base_t + k * step, 1.0, 1.0, 1.0, 1.0, 1, 1.0] for k in range(4000)]
+    junk = [[base_t + k * step + 1, 1.0, 1.0, 1.0, None, 1, 1.0] for k in range(2000)]
+    tables.append({"columns": cols, "index": ["x"] * 10, "rows": junk + good})
+    body = await _probe({"period": "1m", "count": 500})
+    res = body["result"]
+    assert res["n_bars"] == 4000
+    assert res["truncated"] is True
+    assert len(res["bars"]) == len(res["table"]["rows"]) == len(res["table"]["index"]) == 4000
+    assert [r[0] for r in res["table"]["rows"]] == [b["t_ms"] for b in res["bars"]]
+    assert res["table"]["index"] == [None] * 4000
+    assert "4000 bars 1m" in body["summary"] and "原始 6000 行" in body["summary"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.domain.enums import QuoteLevel
 from qmt_gateway.domain.models import InstrumentDetail, QuoteSnapshot
-from qmt_gateway.domain.money import float_to_e4
+from qmt_gateway.domain.money import INT64_MAX, float_to_e4
 from qmt_gateway.domain.symbols import classify_symbol, normalize_symbol, sanitize_limit_prices
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import FullTickRespDTO, QuoteBatchDTO
@@ -174,6 +175,32 @@ def decode_quote_row_v1(row: list[Any], recv_us: int) -> QuoteSnapshot | None:
     )
 
 
+_FLOAT_VOLUME_KEYS: tuple[str, ...] = ("FloatVolume", "FloatVolumn")
+_TOTAL_VOLUME_KEYS: tuple[str, ...] = ("TotalVolume", "TotalVolumn")
+
+
+def _share_count(raw: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    """First valid share count (0..INT64_MAX) among QMT spelling variants (official typo FloatVolumn, #6-4)."""
+    for key in keys:
+        v = raw.get(key)
+        if v is None or isinstance(v, bool):
+            continue
+        iv: int | None = None
+        if isinstance(v, int):
+            iv = v
+        elif isinstance(v, float):
+            # Range-check before int(): int(DBL_MAX) would materialize a 309-digit integer.
+            if math.isfinite(v) and 0.0 <= v <= float(INT64_MAX):
+                iv = int(v)
+        elif isinstance(v, str):
+            s = v.strip()
+            if s.isascii() and s.isdigit() and len(s) <= 19:
+                iv = int(s)
+        if iv is not None and 0 <= iv <= INT64_MAX:
+            return iv
+    return None
+
+
 def parse_instrument_detail(symbol: str, raw: dict[str, Any]) -> InstrumentDetail:
     canonical, _code, exch = normalize_symbol(symbol)
     inst_class = classify_symbol(canonical)
@@ -183,7 +210,7 @@ def parse_instrument_detail(symbol: str, raw: dict[str, Any]) -> InstrumentDetai
 
     inst_status = raw.get("InstrumentStatus")
     suspended: bool | None = None
-    if isinstance(inst_status, int):
+    if isinstance(inst_status, int) and not isinstance(inst_status, bool):
         suspended = inst_status != 0
     elif isinstance(raw.get("Suspended"), bool):
         suspended = bool(raw["Suspended"])
@@ -203,8 +230,8 @@ def parse_instrument_detail(symbol: str, raw: dict[str, Any]) -> InstrumentDetai
         up_limit_e4=up_ok,
         down_limit_e4=down_ok,
         pre_close_e4=float_to_e4(raw.get("PreClose")),
-        float_volume=int(raw["FloatVolume"]) if raw.get("FloatVolume") is not None else None,
-        total_volume=int(raw["TotalVolume"]) if raw.get("TotalVolume") is not None else None,
+        float_volume=_share_count(raw, _FLOAT_VOLUME_KEYS),
+        total_volume=_share_count(raw, _TOTAL_VOLUME_KEYS),
         open_date=_date_str(raw.get("OpenDate")),
         expire_date=_date_str(raw.get("ExpireDate")),
         suspended=suspended,

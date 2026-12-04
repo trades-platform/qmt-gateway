@@ -22,7 +22,12 @@ from qmt_gateway.constants import (
 from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import AgentStatus, GatewayService
-from qmt_gateway.web.probes import make_temp_quote_caller, unsubscribe_quote_quietly, wait_fresh_quote
+from qmt_gateway.web.probes import (
+    kline_rpc_params,
+    make_temp_quote_caller,
+    unsubscribe_quote_quietly,
+    wait_fresh_quote,
+)
 from qmt_gateway.web.views import (
     WORKBENCH_CALLER,
     BenchErrorItem,
@@ -41,13 +46,16 @@ VALID_BENCH_TARGETS: frozenset[str] = frozenset(
     {
         "sys.ping",
         "get_instrument_detail",
+        "get_market_data",
         "query_account",
+        "query_positions",
         "query_orders",
+        "query_trades",
         "lvc_snapshot",
     }
 )
-_ACCOUNT_TARGETS: frozenset[str] = frozenset({"query_account", "query_orders"})
-_SYMBOL_TARGETS: frozenset[str] = frozenset({"get_instrument_detail", "lvc_snapshot"})
+_ACCOUNT_TARGETS: frozenset[str] = frozenset({"query_account", "query_positions", "query_orders", "query_trades"})
+_SYMBOL_TARGETS: frozenset[str] = frozenset({"get_instrument_detail", "get_market_data", "lvc_snapshot"})
 VALID_ROUNDS: frozenset[int] = frozenset({20, 50, 100, 200, 500})
 MAX_CONSECUTIVE_ERRORS: int = 5
 MAX_STORED_ERRORS: int = 20
@@ -428,6 +436,21 @@ class BenchManager:
                 agent_id=run.agent_id,
                 account_id=run.account_id,
                 params={},
+            )
+        elif run.target == "query_positions":
+            assert run.account_id is not None
+            await self._svc.diag_rpc(
+                WORKBENCH_CALLER, "query_positions", agent_id=run.agent_id, account_id=run.account_id, params={}
+            )
+        elif run.target == "query_trades":
+            assert run.account_id is not None
+            await self._svc.diag_rpc(
+                WORKBENCH_CALLER, "query_trades", agent_id=run.agent_id, account_id=run.account_id, params={}
+            )
+        elif run.target == "get_market_data":
+            assert run.symbol is not None
+            await self._svc.diag_rpc(
+                WORKBENCH_CALLER, "get_market_data", agent_id=run.agent_id, params=kline_rpc_params(run.symbol)
             )
         elif run.target == "lvc_snapshot":
             assert run.symbol is not None

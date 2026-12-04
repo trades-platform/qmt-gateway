@@ -113,14 +113,15 @@ def make_context_class(c_funcs, ctx_obj, backtest):
         "context": property(lambda self: ctx_obj),
     }
     for name, fn in c_funcs.items():
-        ns[name] = fn
+        # Plain functions (e.g. get_market_data_ex) must not bind as methods; PybindFunc is already non-descriptor.
+        ns[name] = fn if isinstance(fn, PybindFunc) else staticmethod(fn)
     return type("MockContextInfo", (object,), ns)
 
 
 def _make_inner_context(ctx_funcs):
     ns = {"__slots__": ()}
     for name, fn in ctx_funcs.items():
-        ns[name] = fn
+        ns[name] = fn if isinstance(fn, PybindFunc) else staticmethod(fn)
     return type("MockInnerContext", (object,), ns)()
 
 

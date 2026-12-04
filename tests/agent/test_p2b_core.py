@@ -309,7 +309,7 @@ class TestPhase2BCore(unittest.TestCase):
         rt = qmt_agent.AgentRuntime(cfg, be)
         qa_fn = get_method("query_account").fn
         try:
-            # CREDIT account calls get_credit_debts(baid) -> COMPACT 4-arg -> filters closed
+            # CREDIT account calls get_credit_debts(baid) -> COMPACT 3-arg -> filters closed
             out = qa_fn(rt, {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True})
             self.assertEqual(spy_args, ["8880002"])
             ids = [d["compact_id"] for d in out["debts"]]
@@ -318,15 +318,33 @@ class TestPhase2BCore(unittest.TestCase):
             self.assertIn("UNKNOWN-ST", ids)
             self.assertIn("FIN-001", ids)
             self.assertEqual(out["debts_closed_dropped"], 2)
-            # Verify 4-arg COMPACT call in host call log
+            # Verify 3-arg COMPACT call (V-02) in host call log
             compact_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data" and "'COMPACT'" in c[2]]
             self.assertEqual(len(compact_calls), 1)
-            self.assertEqual(len(compact_calls[0][2]), 4)
+            self.assertEqual(len(compact_calls[0][2]), 3)
+            gtd_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data"]
+            self.assertTrue(gtd_calls)
+            self.assertTrue(all(len(c[2]) == 3 for c in gtd_calls))  # never tries the 4-arg (…, C) form first
 
             # STOCK account with include_debts=True must NOT call get_credit_debts
             out_stk = qa_fn(rt, {"broker_account_id": "8880001", "account_type": "STOCK", "include_debts": True})
             self.assertEqual(out_stk["debts"], [])
             self.assertEqual(len(spy_args), 1)
+
+            # V-02 compat: a host build accepting only (acc, atype, dtype, C) still works via signature fallback
+            c_obj = object()
+            gtd4_calls = []
+
+            def _gtd4_impl(acc, atype, dtype, ctx):
+                gtd4_calls.append((acc, atype, dtype, ctx))
+                return [dtype]
+
+            gtd4 = PybindFunc("get_trade_detail_data", (4,), _gtd4_impl)
+            be4 = RealQmtBackend(c_obj, ApiResolver(None, {"get_trade_detail_data": gtd4}), {}, cfg)
+            self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "ORDER"), ["ORDER"])
+            self.assertEqual(be4._form_cache[("get_trade_detail_data", None)][1], 1)
+            self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "DEAL"), ["DEAL"])
+            self.assertEqual(gtd4_calls, [("8880001", "STOCK", "ORDER", c_obj), ("8880001", "STOCK", "DEAL", c_obj)])
         finally:
             eng.stop()
 

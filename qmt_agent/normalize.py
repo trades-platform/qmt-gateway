@@ -10,6 +10,8 @@ import time
 from qmt_agent.constants import DEFAULT_SYSID_PLACEHOLDERS
 
 _MISSING = object()
+# Host C++ "unset" double sentinel: DBL_MAX (1.7976931348623157e308) plus negated/scaled variants (#6-3).
+_DBL_SENTINEL_ABS = 1.0e300
 _TIMETAG_RE = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$")
 _CLOSED_COMPACT_STATUS = frozenset((50, 51, 52, 53, 2, 3, 4, 5))
 
@@ -205,6 +207,13 @@ def _extract_table(obj, table):
     return out
 
 
+def _finite_float(f):
+    """Return float ``f`` unless it is NaN/±Inf or a host DBL_MAX-class sentinel (|f| >= 1e300) -> None."""
+    if math.isfinite(f) and -_DBL_SENTINEL_ABS < f < _DBL_SENTINEL_ABS:
+        return f
+    return None
+
+
 def _scalar(v):
     """Convert any host scalar (pybind enums, numpy scalars, Decimal, GBK bytes, NaN) into JSON-safe primitives."""
     if v is None or type(v) is bool or isinstance(v, str):
@@ -212,7 +221,7 @@ def _scalar(v):
     if isinstance(v, int):
         return v
     if isinstance(v, float):
-        return v if math.isfinite(v) else None
+        return _finite_float(v)
     if isinstance(v, (bytes, bytearray)):
         return bytes(v).decode("gbk", errors="replace")
     item_fn = getattr(v, "item", None)
@@ -225,8 +234,9 @@ def _scalar(v):
             return _scalar(iv)
     if hasattr(v, "__float__") and not hasattr(v, "__index__"):
         try:
-            fv = float(v)
-            return fv if math.isfinite(fv) else None
+            return _finite_float(float(v))
+        except OverflowError:
+            return None  # e.g. Decimal("1e400"): never fall through to a 400-digit int(v)
         except Exception:
             pass
     if hasattr(v, "__int__"):
@@ -245,8 +255,10 @@ def _num(v):
     if v is None or type(v) is bool:
         return None
     if isinstance(v, (int, float)):
-        f = float(v)
-        return f if math.isfinite(f) else None
+        try:
+            return _finite_float(float(v))
+        except OverflowError:
+            return None
     if not isinstance(v, (str, bytes, bytearray)):
         item_fn = getattr(v, "item", None)
         if callable(item_fn):
@@ -255,8 +267,10 @@ def _num(v):
             except Exception:
                 return None
             if type(iv) is not bool and isinstance(iv, (int, float)):
-                f = float(iv)
-                return f if math.isfinite(f) else None
+                try:
+                    return _finite_float(float(iv))
+                except OverflowError:
+                    return None
     return None
 
 
@@ -295,25 +309,30 @@ def sanitize_tree(obj, depth=4, max_items=20000):
 
 
 def _clean_float(val):
+    val = _unwrap_scalar(val)
     if val is None or type(val) is bool:
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(f):
-        return None
-    return f
+    return _finite_float(f)
 
 
 def _clean_int(val):
+    val = _unwrap_scalar(val)
     if val is None or type(val) is bool:
         return None
     try:
-        if isinstance(val, float) and not math.isfinite(val):
-            return None
+        if isinstance(val, float) or (
+            not isinstance(val, (int, str, bytes, bytearray))
+            and hasattr(val, "__float__")
+            and not hasattr(val, "__index__")
+        ):
+            if _finite_float(float(val)) is None:
+                return None
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -411,10 +430,10 @@ def _split_symbol(exchange_raw, instrument_raw):
 
 def _raw_dict(obj):
     if isinstance(obj, dict):
-        return dict(obj)
+        return sanitize_tree(obj, depth=2)
     d = _safe_getattr(obj, "__dict__")
     if isinstance(d, dict) and d:
-        return {k: v for k, v in d.items() if not k.startswith("__")}
+        return sanitize_tree({k: v for k, v in d.items() if not str(k).startswith("__")}, depth=2)
     out = {}
     try:
         names = [n for n in dir(obj) if not n.startswith("_")]
@@ -804,7 +823,7 @@ def _yyyymmdd(val):
         except (TypeError, ValueError):
             return None
     if isinstance(val, (int, float)):
-        if isinstance(val, float) and not math.isfinite(val):
+        if isinstance(val, float) and _finite_float(val) is None:
             return None
         try:
             iv = int(val)
@@ -856,6 +875,7 @@ def _date_to_ts_ms(yyyymmdd):
 
 
 def _clean_bool(val):
+    val = _unwrap_scalar(val)
     if val is None:
         return None
     if type(val) is bool:
@@ -909,7 +929,7 @@ def _parse_divid_key(key):
     if key is None or type(key) is bool:
         return None, None
     if isinstance(key, (int, float)):
-        if isinstance(key, float) and not math.isfinite(key):
+        if isinstance(key, float) and _finite_float(key) is None:
             return None, None
         try:
             iv = int(key)

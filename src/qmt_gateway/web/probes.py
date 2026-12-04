@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone, tzinfo
 import logging
+import math
 import re
 import time
 from typing import Any
@@ -25,7 +26,7 @@ from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.quotes import SnapshotEntry, decode_quote_row_v1, parse_instrument_detail
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, StockAsset
-from qmt_gateway.domain.money import float_to_e4
+from qmt_gateway.domain.money import INT64_MAX, INT64_MIN, float_to_e4
 from qmt_gateway.domain.symbols import classify_symbol, default_tick_e4, normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import AccountInfo, GatewayService
@@ -65,6 +66,9 @@ _P2B_PROBE_IDS: frozenset[str] = frozenset(
 )
 _MAX_DATE_RANGE_DAYS: int = 3660
 _DATE8_RE = re.compile(r"^\d{8}$")
+_KLINE_TIME_RE = re.compile(r"^(?:[0-9]{8}|[0-9]{14})\Z")  # ASCII only: \d would admit full-width digits
+_MAX_BAR_TIME_MS: float = 32503680000000.0  # 3000-01-01T00:00:00Z; rejects DBL_MAX-class sentinels as epoch ms
+_INT64_MAX_F: float = float(INT64_MAX)
 
 log = logging.getLogger("qmt_gateway.web.probes")
 
@@ -102,6 +106,32 @@ def _shanghai_tz() -> tzinfo:
 
 _SHANGHAI_TZ: tzinfo = _shanghai_tz()
 
+KLINE_FIELDS: tuple[str, ...] = ("time", "open", "high", "low", "close", "volume", "amount")
+DEFAULT_KLINE_PERIOD: str = "1d"
+DEFAULT_KLINE_COUNT: int = 120
+MAX_KLINE_COUNT: int = 500
+PROBE_KLINE_MAX_BARS: int = 5000
+
+
+def kline_rpc_params(
+    symbol: str,
+    *,
+    period: str = DEFAULT_KLINE_PERIOD,
+    count: int = DEFAULT_KLINE_COUNT,
+    start_time: str = "",
+    end_time: str = "",
+) -> dict[str, Any]:
+    """Agent `get_market_data` RPC params shared by the K-line probe and the bench target (§5.7)."""
+    return {
+        "symbols": [symbol],
+        "period": period,
+        "start_time": start_time,
+        "end_time": end_time,
+        "count": count,
+        "fields": list(KLINE_FIELDS),
+    }
+
+
 PROBE_CATALOG: tuple[ProbeDef, ...] = (
     ProbeDef(id="sys.ping", label="链路心跳", scope="agent", credit_only=False, needs_symbol=False, selftest=True),
     ProbeDef(id="sys.info", label="Agent 信息", scope="agent", credit_only=False, needs_symbol=False, selftest=True),
@@ -132,7 +162,15 @@ PROBE_CATALOG: tuple[ProbeDef, ...] = (
         needs_symbol=True,
         selftest=True,
     ),
-    ProbeDef(id="get_market_data", label="K 线", scope="symbol", credit_only=False, needs_symbol=True, selftest=True),
+    ProbeDef(
+        id="get_market_data",
+        label="K 线",
+        scope="symbol",
+        credit_only=False,
+        needs_symbol=True,
+        selftest=True,
+        params_hint={"period": DEFAULT_KLINE_PERIOD, "count": DEFAULT_KLINE_COUNT, "start_time": "", "end_time": ""},
+    ),
     ProbeDef(
         id="quote_snapshot", label="订阅+L1 五档", scope="symbol", credit_only=False, needs_symbol=True, selftest=True
     ),
@@ -245,11 +283,14 @@ _PROBE_BY_ID: dict[str, ProbeDef] = {p.id: p for p in PROBE_CATALOG}
 def _parse_bar_time_ms(raw_time: Any, raw_index: Any) -> int | None:
     if raw_time is not None and not isinstance(raw_time, bool):
         try:
-            val = int(float(raw_time))
+            fv = float(raw_time)
+        except (TypeError, ValueError, OverflowError):
+            fv = math.nan
+        # Guard before int(): NaN/Inf raise, DBL_MAX would become a 309-digit "timestamp".
+        if math.isfinite(fv) and 0.0 < fv < _MAX_BAR_TIME_MS:
+            val = int(fv)
             if val > 0:
                 return val
-        except (TypeError, ValueError):
-            pass
     if raw_index is None:
         return None
     s = str(raw_index).strip()
@@ -279,8 +320,51 @@ def _parse_bar_time_ms(raw_time: Any, raw_index: Any) -> int | None:
         return None
 
 
+def _bar_volume(raw_v: Any) -> int:
+    """Bar volume as int64; None/bool/NaN/Inf/DBL_MAX-class/unparsable -> 0 (never a 309-digit int)."""
+    if raw_v is None or isinstance(raw_v, bool):
+        return 0
+    if isinstance(raw_v, float) and not (math.isfinite(raw_v) and -_INT64_MAX_F <= raw_v <= _INT64_MAX_F):
+        return 0
+    try:
+        iv = int(raw_v)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return iv if INT64_MIN <= iv <= INT64_MAX else 0
+
+
+def _kline_bound(raw: Any, field_name: str, *, is_end: bool) -> str | None:
+    """Validate '' | YYYYMMDD | YYYYMMDDHHMMSS (None -> ''); return the inclusive 14-digit bound or None if empty."""
+    if raw is None:
+        raw = ""
+    if not isinstance(raw, str):
+        raise GatewayError(E_INVALID_PARAM, f"params.{field_name} must be '' | YYYYMMDD | YYYYMMDDHHMMSS")
+    if raw == "":
+        return None
+    if not _KLINE_TIME_RE.match(raw):
+        raise GatewayError(E_INVALID_PARAM, f"params.{field_name} must be '' | YYYYMMDD | YYYYMMDDHHMMSS")
+    try:
+        if len(raw) == 8:
+            datetime(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]))
+            return raw + ("235959" if is_end else "000000")
+        datetime(int(raw[0:4]), int(raw[4:6]), int(raw[6:8]), int(raw[8:10]), int(raw[10:12]), int(raw[12:14]))
+        return raw
+    except ValueError as exc:
+        raise GatewayError(E_INVALID_PARAM, f"params.{field_name} invalid calendar date/time: {raw!r}") from exc
+
+
+def _fmt_bar_ts(t_ms: int, period: str) -> str:
+    dt = datetime.fromtimestamp(t_ms / 1000.0, tz=_SHANGHAI_TZ)
+    return dt.strftime("%Y%m%d" if period == "1d" else "%Y%m%d %H:%M")
+
+
 def parse_kline_bars(table: dict[str, Any]) -> list[KBar]:
     """Convert Agent dataframe_to_table dict to strictly ascending, deduplicated KBar list (§6.2)."""
+    return [bar for bar, _ in _parse_kline_bars_indexed(table)]
+
+
+def _parse_kline_bars_indexed(table: dict[str, Any]) -> list[tuple[KBar, int]]:
+    """parse_kline_bars plus each surviving bar's source row number (last duplicate wins)."""
     cols = [str(c) for c in (table.get("columns") or [])]
     index = list(table.get("index") or [])
     rows = list(table.get("rows") or [])
@@ -297,7 +381,7 @@ def parse_kline_bars(table: dict[str, Any]) -> list[KBar]:
     if o_col is None or h_col is None or l_col is None or c_col is None:
         return []
 
-    by_t: dict[int, KBar] = {}
+    by_t: dict[int, tuple[KBar, int]] = {}
     for row_i, row in enumerate(rows):
         if not isinstance(row, list):
             continue
@@ -313,12 +397,9 @@ def parse_kline_bars(table: dict[str, Any]) -> list[KBar]:
         if o_e4 is None or h_e4 is None or l_e4 is None or c_e4 is None:
             continue
         raw_v = row[v_col] if (v_col is not None and v_col < len(row)) else None
-        try:
-            vol = int(raw_v) if (raw_v is not None and not isinstance(raw_v, bool)) else 0
-        except (TypeError, ValueError):
-            vol = 0
+        vol = _bar_volume(raw_v)
         a_e4 = float_to_e4(row[a_col]) if (a_col is not None and a_col < len(row)) else None
-        by_t[t_ms] = KBar(t_ms=t_ms, o_e4=o_e4, h_e4=h_e4, l_e4=l_e4, c_e4=c_e4, v=vol, a_e4=a_e4)
+        by_t[t_ms] = (KBar(t_ms=t_ms, o_e4=o_e4, h_e4=h_e4, l_e4=l_e4, c_e4=c_e4, v=vol, a_e4=a_e4), row_i)
 
     return [by_t[t] for t in sorted(by_t)]
 
@@ -445,12 +526,42 @@ async def run_probe(
         ):
             raise GatewayError(E_INVALID_PARAM, "params.keys must be a list of strings")
     elif req.probe == "get_market_data":
-        period = str(params.get("period", "1d"))
+        period = str(params.get("period", DEFAULT_KLINE_PERIOD))
         if period not in VALID_KLINE_PERIODS:
             raise GatewayError(E_INVALID_PARAM, f"invalid period {period!r}; expected one of 1d/5m/1m")
-        raw_count = params.get("count", 120)
-        if isinstance(raw_count, bool) or not isinstance(raw_count, int) or not (1 <= raw_count <= 500):
+        # NB: never `params.get(...) or ""` — that would silently accept 0; `_kline_bound` maps only None -> "".
+        raw_st = params.get("start_time", "")
+        raw_et = params.get("end_time", "")
+        lo = _kline_bound(raw_st, "start_time", is_end=False)
+        hi = _kline_bound(raw_et, "end_time", is_end=True)
+        has_range = lo is not None or hi is not None
+        if lo is not None and hi is not None:
+            if hi < lo:
+                raise GatewayError(E_INVALID_PARAM, "params.end_time must be >= start_time")
+            k_d0 = date(int(lo[0:4]), int(lo[4:6]), int(lo[6:8]))
+            k_d1 = date(int(hi[0:4]), int(hi[4:6]), int(hi[6:8]))
+            if (k_d1 - k_d0).days > _MAX_DATE_RANGE_DAYS:
+                raise GatewayError(E_INVALID_PARAM, f"date range exceeds {_MAX_DATE_RANGE_DAYS} days")
+        raw_count = params.get("count")
+        if raw_count is None:  # absent or JSON null
+            raw_count = -1 if has_range else DEFAULT_KLINE_COUNT
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            raise GatewayError(E_INVALID_PARAM, "params.count must be integer")
+        if has_range:
+            if not (raw_count == -1 or 1 <= raw_count <= MAX_KLINE_COUNT):
+                raise GatewayError(
+                    E_INVALID_PARAM, "params.count must be -1 or integer in 1..500 when start_time/end_time is set"
+                )
+        elif not (1 <= raw_count <= MAX_KLINE_COUNT):
             raise GatewayError(E_INVALID_PARAM, "params.count must be integer in 1..500")
+        # Normalize bounds per period: QMT parses minute-bar bounds as 14 digits (a bare YYYYMMDD end would mean
+        # 00:00:00 and drop the whole session), while day-bar keys are YYYYMMDD (a 14-digit start would drop the day).
+        validated_p = {
+            "period": period,
+            "count": raw_count,
+            "start_time": "" if lo is None else (lo[:8] if period == "1d" else lo),
+            "end_time": "" if hi is None else (hi[:8] if period == "1d" else hi),
+        }
     elif req.probe == "sys.logs":
         raw_limit = params.get("limit", 100)
         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 500):
@@ -660,33 +771,64 @@ async def run_probe(
 
         elif req.probe == "get_market_data":
             assert canon_sym is not None
-            period = str(params.get("period", "1d"))
-            count = int(params.get("count", 120))
+            period = str(validated_p["period"])
+            count = int(validated_p["count"])
+            st = str(validated_p["start_time"])
+            et = str(validated_p["end_time"])
             res = await svc.diag_rpc(
                 WORKBENCH_CALLER,
                 "get_market_data",
                 agent_id=req.agent_id,
-                params={
-                    "symbols": [canon_sym],
-                    "period": period,
-                    "count": count,
-                    "fields": ["time", "open", "high", "low", "close", "volume", "amount"],
-                },
+                params=kline_rpc_params(canon_sym, period=period, count=count, start_time=st, end_time=et),
             )
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="get_market_data", latency_us=dur))
             data_map = res.payload.get("data") or {}
             table = data_map.get(canon_sym) or {"columns": [], "index": [], "rows": []}
-            bars = parse_kline_bars(table)
-            tick_e4 = default_tick_e4(classify_symbol(canon_sym))
+            indexed = _parse_kline_bars_indexed(table)
+            bars_all = [bar for bar, _ in indexed]
+            n_total = len(indexed)
+            raw_index = list(table.get("index") or [])
+            raw_rows = list(table.get("rows") or [])
+            truncated = n_total > PROBE_KLINE_MAX_BARS or len(raw_rows) > PROBE_KLINE_MAX_BARS
+            table_out: dict[str, Any] = table
+            bars = bars_all
+            if truncated:
+                # bars and table rows come from the same kept source rows, so both views stay row-aligned.
+                kept = indexed[-PROBE_KLINE_MAX_BARS:]
+                bars = [bar for bar, _ in kept]
+                table_out = {
+                    "columns": list(table.get("columns") or []),
+                    "index": [raw_index[i] if i < len(raw_index) else None for _, i in kept] if raw_index else [],
+                    "rows": [raw_rows[i] for _, i in kept],
+                }
             result = {
                 "symbol": canon_sym,
                 "period": period,
-                "tick_e4": tick_e4,
+                "tick_e4": default_tick_e4(classify_symbol(canon_sym)),
+                "start_time": st,
+                "end_time": et,
+                "count": count,
+                "n_bars": n_total,
+                "truncated": truncated,
+                "first_t_ms": bars_all[0].t_ms if bars_all else None,
+                "last_t_ms": bars_all[-1].t_ms if bars_all else None,
                 "bars": bars,
-                "table": table,
+                "table": table_out,
             }
-            summary = f"{len(bars)} bars {period}"
+            if st or et:
+                span = (
+                    f"{_fmt_bar_ts(bars_all[0].t_ms, period)}..{_fmt_bar_ts(bars_all[-1].t_ms, period)}"
+                    if bars_all
+                    else f"{st or '-'}..{et or '-'}"
+                )
+                summary = f"{n_total} bars {period} [{span}]"
+            else:
+                summary = f"{n_total} bars {period}"
+            if n_total > PROBE_KLINE_MAX_BARS:
+                summary += f" (显示最近 {PROBE_KLINE_MAX_BARS})"
+            elif truncated:
+                summary += f" (原始 {len(raw_rows)} 行，表格仅保留有效 K 线)"
 
         elif req.probe == "quote_snapshot":
             assert canon_sym is not None

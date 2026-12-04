@@ -87,6 +87,27 @@ _BOND_FIELD_KEY_MAP = {
 }
 
 
+def _mock_in_range(item, lo, hi):
+    """Inclusive [lo, hi] clip; 8-digit day-bar keys compare by calendar day so a 14-digit bound keeps that day."""
+    key = item.strftime("%Y%m%d%H%M%S") if hasattr(item, "strftime") else str(item)
+    if len(key) == 8:
+        return (lo is None or key >= lo[:8]) and (hi is None or key <= hi[:8])
+    return (lo is None or key >= lo) and (hi is None or key <= hi)
+
+
+def _mock_ascii_digits(s):
+    return all("0" <= ch <= "9" for ch in s)
+
+
+def _mock_range_bound(raw, is_end):
+    s = str(raw or "").strip()
+    if len(s) == 8 and _mock_ascii_digits(s):
+        return s + ("235959" if is_end else "000000")
+    if len(s) == 14 and _mock_ascii_digits(s):
+        return s
+    return None
+
+
 class _Obj(object):
     """Simple attribute holder mimicking big-QMT C++ pybind objects."""
 
@@ -1250,6 +1271,9 @@ class MockQmtBackend(QmtBackend):
     ):
         cols = list(fields) if fields else ["time", "open", "high", "low", "close", "volume"]
         n = count if count and count > 0 else 2
+        # Synthesize ``count`` bars first, then clip to [start_time, end_time] (pass-through verification only, #9).
+        lo = _mock_range_bound(start_time, False)
+        hi = _mock_range_bound(end_time, True)
         out = {}
         with self._lock:
             ts_idx = self._timestamp_index_market_data
@@ -1273,6 +1297,10 @@ class MockQmtBackend(QmtBackend):
                         else:
                             row.append(0.0)
                     rows.append(row)
+                if lo is not None or hi is not None:
+                    kept = [(k, r) for k, r in zip(idx, rows) if _mock_in_range(k, lo, hi)]
+                    idx = [k for k, _ in kept]
+                    rows = [r for _, r in kept]
                 out[sym] = _FakeDataFrame(cols, idx, rows)
         return out
 

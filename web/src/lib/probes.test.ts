@@ -46,7 +46,7 @@ function def(
 }
 
 const CATALOG: ProbeDef[] = [
-  // 前 12 项：selftest=true、params_hint=None
+  // 前 12 项：selftest=true；除 get_market_data（#9 区间参数）外 params_hint=None
   def("sys.ping", { selftest: true }),
   def("sys.info", { selftest: true }),
   def("sys.dispatch_status", { selftest: true }),
@@ -56,7 +56,7 @@ const CATALOG: ProbeDef[] = [
   def("query_orders", { selftest: true }),
   def("query_trades", { selftest: true }),
   def("get_instrument_detail", { selftest: true }),
-  def("get_market_data", { selftest: true }),
+  def("get_market_data", { selftest: true, params_hint: { period: "1d", count: 120, start_time: "", end_time: "" } }),
   def("quote_snapshot", { selftest: true }),
   def("reconcile", { selftest: true }),
   // 新增 11 项

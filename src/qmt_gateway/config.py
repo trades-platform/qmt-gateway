@@ -47,6 +47,14 @@ class FlapConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     quarantine_s: int = 60
 
 
+class LinkChurnConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    enabled: bool = True
+    threshold: int = 4  # short-lived TCP/ZMQ link losses within window_s that raise AGENT_LINK_CHURN
+    window_s: int = 180
+    short_lived_s: int = 60  # register -> loss lifetime counted as "short-lived"
+    cooldown_s: int = 300  # min interval between AGENT_LINK_CHURN per agent; AGENT_OFFLINE coalesced meanwhile
+
+
 class RpcTimeoutsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     place_order: int = 3000
     cancel_order: int = 3000
@@ -93,6 +101,7 @@ class AgentListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     auth_fail_ban: AuthFailBanConfig = msgspec.field(default_factory=AuthFailBanConfig)
     duplicate_probe_timeout_ms: int = 500
     flap: FlapConfig = msgspec.field(default_factory=FlapConfig)
+    link_churn: LinkChurnConfig = msgspec.field(default_factory=LinkChurnConfig)
     rpc_timeouts_ms: RpcTimeoutsConfig = msgspec.field(default_factory=RpcTimeoutsConfig)
     npipe: NpipeListenConfig = msgspec.field(default_factory=NpipeListenConfig)
 
@@ -282,6 +291,17 @@ def _validate_npipe(np: NpipeListenConfig) -> None:
         raise ConfigError("agent_listen.npipe.sddl must be a printable SDDL string starting with D:, O: or G:")
 
 
+def _validate_link_churn(lc: LinkChurnConfig) -> None:
+    if not 2 <= lc.threshold <= 100:
+        raise ConfigError(f"agent_listen.link_churn.threshold must be in [2, 100], got {lc.threshold}")
+    if not 10 <= lc.window_s <= 3600:
+        raise ConfigError(f"agent_listen.link_churn.window_s must be in [10, 3600], got {lc.window_s}")
+    if not 1 <= lc.short_lived_s <= lc.window_s:
+        raise ConfigError(f"agent_listen.link_churn.short_lived_s must be in [1, window_s], got {lc.short_lived_s}")
+    if not 30 <= lc.cooldown_s <= 86400:
+        raise ConfigError(f"agent_listen.link_churn.cooldown_s must be in [30, 86400], got {lc.cooldown_s}")
+
+
 def validate_config(cfg: GatewayConfig) -> GatewayConfig:
     """Cross-validate parsed GatewayConfig according to §11.3."""
     if not _B36_SINGLE_RE.match(cfg.node_id):
@@ -316,6 +336,7 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
                 raise ConfigError(f"duplicate npipe endpoint name (case-insensitive): {ep_url!r}")
             seen_pipes.add(key)
     _validate_npipe(cfg.agent_listen.npipe)
+    _validate_link_churn(cfg.agent_listen.link_churn)
     if has_zmq:
         if importlib.util.find_spec("zmq") is None:
             raise ConfigError("pyzmq not installed")

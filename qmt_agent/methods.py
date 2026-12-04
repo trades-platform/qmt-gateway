@@ -25,11 +25,11 @@ from qmt_agent.constants import (
 )
 from qmt_agent.normalize import (
     _MISSING,
-    _clean_bool,
     _clean_int,
     _clean_str,
     _num,
     _safe_getattr,
+    _unwrap_scalar,
     _yyyymmdd,
     clean_sysid,
     dataframe_to_table,
@@ -77,6 +77,27 @@ _BOND_FIELDS = (
     ("is_municipal", "get_bond_is_municipalbond", "bool"),
     ("market", "get_bond_market", "str"),
 )
+
+
+def _bond_field_value(kind, raw_v):
+    """Normalize one get_bond_* host value; ``_MISSING`` marks an unset/simulation sentinel (#6-5)."""
+    if kind == "num":
+        v = _num(raw_v)
+        return v if (v is not None and v > 0) else _MISSING
+    if kind == "int":
+        v = _clean_int(raw_v)
+        return v if (v is not None and v > 0) else _MISSING
+    if kind == "date":
+        v = _yyyymmdd(raw_v)
+        return _MISSING if v is None else v
+    if kind == "bool":
+        raw_v = _unwrap_scalar(raw_v)
+        if type(raw_v) is bool:
+            return raw_v
+        iv = _clean_int(raw_v)
+        return _MISSING if (iv is None or iv < 0) else (iv != 0)
+    v = _clean_str(raw_v)
+    return v if v else _MISSING
 
 _PERMISSION_MARKERS = (
     "vip",
@@ -1107,6 +1128,7 @@ def m_get_bond_info(rt, p):
     errors = {}
     unavail_cnt = 0
     ok_cnt = 0
+    substantive_cnt = 0
     for out_key, canonical, kind in _BOND_FIELDS:
         if not rt.backend.has_api(canonical):
             errors[out_key] = E_QMT_API_UNAVAILABLE
@@ -1122,22 +1144,32 @@ def m_get_bond_info(rt, p):
         except Exception as exc:
             errors[out_key] = classify_host_exc(exc)
             continue
+        val = _bond_field_value(kind, raw_v)
+        if val is _MISSING:
+            errors[out_key] = E_QMT_DATA_NOT_READY
+            continue
+        bond[out_key] = val
         ok_cnt += 1
-        if kind == "num":
-            bond[out_key] = _num(raw_v)
-        elif kind == "date":
-            bond[out_key] = _yyyymmdd(raw_v)
-        elif kind == "int":
-            bond[out_key] = _clean_int(raw_v)
-        elif kind == "bool":
-            bond[out_key] = _clean_bool(raw_v)
-        else:
-            bond[out_key] = _clean_str(raw_v)
+        if out_key != "is_municipal":
+            substantive_cnt += 1
 
     if unavail_cnt == len(_BOND_FIELDS):
         raise RpcError(E_QMT_API_UNAVAILABLE, "no bond APIs available", {"api": "get_bond_*"})
-    if ok_cnt == 0:
-        raise RpcError(E_QMT_DATA_NOT_READY, "all bond field queries failed for %s" % sym, {"errors": errors})
+    # A lone is_municipal (simulation hosts answer 0/False while every other field is a sentinel) is not readiness.
+    if ok_cnt == 0 or substantive_cnt == 0:
+        err_codes = set(errors.values())
+        if E_QMT_DATA_NOT_READY not in err_codes:
+            # Host exceptions / permission errors must stay FAIL-able, never masked as not-ready (T-P2B-19).
+            for code in (E_QMT_EXCEPTION, E_QMT_PERMISSION):
+                if code in err_codes:
+                    raise RpcError(
+                        code, "bond metadata unavailable for %s (get_bond_* host errors)" % sym, {"errors": errors}
+                    )
+        raise RpcError(
+            E_QMT_DATA_NOT_READY,
+            "bond metadata not ready for %s (no valid get_bond_* field)" % sym,
+            {"errors": errors},
+        )
 
     cb = None
     if not include_cb:

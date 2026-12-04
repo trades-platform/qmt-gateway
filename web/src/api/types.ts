@@ -60,7 +60,7 @@ export interface AgentView {
   provider: string;
   connected: boolean;
   status: "ONLINE" | "DEGRADED" | "OFFLINE";
-  transport: "tcp" | "zmq+tcp" | null;
+  transport: "tcp" | "zmq+tcp" | "npipe" | null;
   dispatch_mode: "resident" | "bridge" | "direct" | null;
   instance_id: string | null;
   link_epoch: number;
@@ -251,7 +251,15 @@ export interface LoopView {
 }
 
 /* §6.4 延时基准压测 */
-export type BenchTarget = "sys.ping" | "get_instrument_detail" | "query_account" | "query_orders" | "lvc_snapshot";
+export type BenchTarget =
+  | "sys.ping"
+  | "get_instrument_detail"
+  | "get_market_data"
+  | "query_account"
+  | "query_positions"
+  | "query_orders"
+  | "query_trades"
+  | "lvc_snapshot";
 
 export interface BenchStartReq {
   target: BenchTarget;

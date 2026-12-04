@@ -117,11 +117,14 @@ function Structured({ resp, sessionTag }: { resp: ProbeResp; sessionTag: string 
       if (!isRecord(r) || !Array.isArray(r["bars"])) return null;
       const bars = r["bars"] as KBar[];
       const tick = typeof r["tick_e4"] === "number" ? (r["tick_e4"] as number) : null;
+      const nTotal = typeof r["n_bars"] === "number" ? (r["n_bars"] as number) : bars.length;
+      const truncated = r["truncated"] === true;
       return (
         <div style={{ padding: "8px 10px" }}>
           <KlineMini bars={bars} tickE4={tick} />
           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-            {bars.length} bars · {String(r["period"] ?? "")}
+            {nTotal} bars · {String(r["period"] ?? "")}
+            {truncated && nTotal > bars.length ? ` · 图表仅显示最近 ${bars.length} 根` : ""}
           </div>
         </div>
       );

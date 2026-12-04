@@ -57,6 +57,27 @@ _DEMO_POSITIONS: dict[tuple[str, str], list[tuple[str, int]]] = {
 }
 
 
+_DEMO_RANGE_DEPTH: int = 500  # emulated "local cache" depth when start_time/end_time is set (1d≈2y, 1m≈2 days, #9)
+
+
+def _range_bound(raw: str, *, is_end: bool) -> str | None:
+    s = (raw or "").strip()
+    if not (s.isascii() and s.isdigit()):
+        return None
+    if len(s) == 8:
+        return s + ("235959" if is_end else "000000")
+    if len(s) == 14:
+        return s
+    return None
+
+
+def _in_range(idx: str, lo: str | None, hi: str | None) -> bool:
+    """Inclusive [lo, hi] clip; 8-digit day-bar keys compare by calendar day so a 14-digit bound keeps that day."""
+    if len(idx) == 8:
+        return (lo is None or idx >= lo[:8]) and (hi is None or idx <= hi[:8])
+    return (lo is None or idx >= lo) and (hi is None or idx <= hi)
+
+
 def _round_tick(price: float, tick: float, dp: int) -> float:
     steps = round(price / tick)
     return round(max(tick, steps * tick), dp)
@@ -303,7 +324,11 @@ class DemoQmtBackend(MockQmtBackend):
         fill_data: bool,
     ) -> dict[str, Any]:
         cols = list(fields) if fields else ["time", "open", "high", "low", "close", "volume", "amount"]
-        n = count if count and count > 0 else 120
+        lo = _range_bound(start_time, is_end=False)
+        hi = _range_bound(end_time, is_end=True)
+        ranged = lo is not None or hi is not None
+        # Ranged: synthesize a fixed-depth "local cache", clip to [lo, hi], then keep the last `count` (host semantics).
+        n = _DEMO_RANGE_DEPTH if ranged else (count if count and count > 0 else 120)
         out: dict[str, Any] = {}
 
         for sym in symbols:
@@ -346,6 +371,10 @@ class DemoQmtBackend(MockQmtBackend):
             digest = hashlib.sha256(f"{self._seed}:{sym}:{period}".encode("utf-8")).digest()
             rng = random.Random(int.from_bytes(digest[:8], "big"))
 
+            if not dts:
+                out[sym] = _FakeDataFrame(cols, [], [])
+                continue
+
             # Walk backward from anchor_close so the final bar closes exactly at pre_close
             closes = [0.0] * len(dts)
             closes[-1] = anchor_close
@@ -386,6 +415,13 @@ class DemoQmtBackend(MockQmtBackend):
                     else:
                         row.append(0.0)
                 rows.append(row)
+
+            if ranged:
+                keep = [i for i, k in enumerate(idx) if _in_range(k, lo, hi)]
+                if count and count > 0:
+                    keep = keep[-count:]
+                idx = [idx[i] for i in keep]
+                rows = [rows[i] for i in keep]
 
             out[sym] = _FakeDataFrame(cols, idx, rows)
         return out

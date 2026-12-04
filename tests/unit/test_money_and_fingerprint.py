@@ -23,7 +23,7 @@ from qmt_gateway.domain.enums import (
 from qmt_gateway.domain.fingerprint import fingerprint_v1, fingerprint_v1_from_str
 from qmt_gateway.domain.mapping import OrderValidationPolicy, PlaceOrderCmd, normalize_and_validate_order
 from qmt_gateway.domain.models import Order
-from qmt_gateway.domain.money import avg_price_e4, e4_to_float, float_to_e4, to_e4
+from qmt_gateway.domain.money import avg_price_e4, e4_to_float, float_ratio_to_bp, float_to_e4, float_to_e8, to_e4
 from qmt_gateway.errors import GatewayError
 
 
@@ -36,6 +36,23 @@ def test_fix_01_to_e4_and_float_to_e4() -> None:
     assert float_to_e4(float("nan")) is None
     assert float_to_e4(float("inf")) is None
     assert e4_to_float(102300) == 10.23
+    # Host DBL_MAX "unset" sentinel from older Agents never becomes a 309-digit integer (#6)
+    assert float_to_e4(1.7976931348623157e308) is None
+    assert float_ratio_to_bp(1.7976931348623157e308) is None
+    assert float_ratio_to_bp(-1.7976931348623157e308) is None
+    assert float_ratio_to_bp(2.35) == 23500
+    # Huge ints / non-finite scale never raise, and DBL_MAX-scale results are range-checked before int()
+    assert float_ratio_to_bp(10**400) is None
+    assert float_ratio_to_bp(-(10**400)) is None
+    assert float_ratio_to_bp(2) == 20000
+    assert float_ratio_to_bp(235, scale=0.01) == 23500
+    assert float_ratio_to_bp(1.0, scale=float("inf")) is None
+    assert float_ratio_to_bp(1.0, scale=float("nan")) is None
+    assert float_to_e8(1.7976931348623157e308) is None
+    assert float_to_e8(-1.7976931348623157e308) is None
+    assert float_to_e8(10**400) is None
+    assert float_to_e4(9.2e14) == 9_200_000_000_000_000_000
+    assert float_to_e4(9.3e14) is None  # just past INT64_MAX in _e4
 
     # >4 decimals or float rejected by to_e4
     with pytest.raises(GatewayError):

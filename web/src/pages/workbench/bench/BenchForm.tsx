@@ -16,9 +16,12 @@ export interface BenchFormState {
 
 export const TARGET_DEFS: { value: BenchTarget; label: string; needsSymbol: boolean; needsAccount: boolean }[] = [
   { value: "sys.ping", label: "链路心跳 sys.ping", needsSymbol: false, needsAccount: false },
-  { value: "get_instrument_detail", label: "合约详情", needsSymbol: true, needsAccount: false },
   { value: "query_account", label: "资金查询", needsSymbol: false, needsAccount: true },
+  { value: "query_positions", label: "持仓查询", needsSymbol: false, needsAccount: true },
   { value: "query_orders", label: "委托查询", needsSymbol: false, needsAccount: true },
+  { value: "query_trades", label: "成交查询", needsSymbol: false, needsAccount: true },
+  { value: "get_instrument_detail", label: "合约详情", needsSymbol: true, needsAccount: false },
+  { value: "get_market_data", label: "K 线读取（1d × 120）", needsSymbol: true, needsAccount: false },
   { value: "lvc_snapshot", label: "L1 快照读取", needsSymbol: true, needsAccount: false },
 ];
 

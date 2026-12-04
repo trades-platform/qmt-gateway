@@ -21,9 +21,10 @@ const BUSY_TEXT: Record<NonNullable<AgentView["busy"]>, string> = {
   ORDER_LOOP: "闭环中",
 };
 
-function transportLabel(a: AgentView): string | null {
+export function transportLabel(a: Pick<AgentView, "transport">): string | null {
   if (a.transport === "tcp") return "TCP";
   if (a.transport === "zmq+tcp") return "ZMQ";
+  if (a.transport === "npipe") return "PIPE";
   return null;
 }
 
