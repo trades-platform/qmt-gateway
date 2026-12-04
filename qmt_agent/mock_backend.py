@@ -30,8 +30,9 @@ from qmt_agent.constants import (
     STATUS_SUCCEEDED,
     STATUS_UNREPORTED,
 )
-from qmt_agent.methods import RpcError
+from qmt_agent.methods import DEBTS_SRC_LEGACY, DEBTS_SRC_UNCLOSED, RpcError
 from qmt_agent.mock_host import PoisonAttr, PybindEnum, make_pybind_class
+from qmt_agent.normalize import _CLOSED_COMPACT_STATUS
 
 _ENUM_FIELDS = frozenset((
     "m_nAccountType",
@@ -67,6 +68,7 @@ MOCK_CAPS = (
     "get_sector_list",
     "get_stock_list_in_sector",
     "get_trading_dates",
+    "get_unclosed_compacts",
     "sys_logs",
     "whole_quote_release",
 )
@@ -1177,7 +1179,36 @@ class MockQmtBackend(QmtBackend):
         return []
 
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
+        if self.credit_debts_source() == DEBTS_SRC_UNCLOSED:
+            return self.get_unclosed_compacts(broker_account_id, account_type)
         return self.get_trade_detail_data(broker_account_id, account_type, "COMPACT")
+
+    def credit_debts_source(self):
+        return DEBTS_SRC_UNCLOSED if self.has_api("get_unclosed_compacts") else DEBTS_SRC_LEGACY
+
+    def get_unclosed_compacts(self, broker_account_id, account_type="CREDIT"):
+        """Official get_unclosed_compacts(acc, 'CREDIT') shape (#11): open compacts only, no m_eCompactStatus,
+        outstanding fees in m_dRealCompactFare."""
+        with self._lock:
+            if "get_unclosed_compacts" in self._disabled_apis:
+                raise RpcError(
+                    E_QMT_API_UNAVAILABLE,
+                    "QMT API unavailable: get_unclosed_compacts",
+                    {"api": "get_unclosed_compacts"},
+                )
+            if account_type != "CREDIT":
+                return []
+            out = []
+            for d in self._debts.get(broker_account_id, []):
+                if d.get("m_eCompactStatus") in _CLOSED_COMPACT_STATUS:
+                    continue
+                row = dict(d)
+                row.pop("m_eCompactStatus", None)
+                if "m_dRealCompactInterest" in row:
+                    interest_val = row.pop("m_dRealCompactInterest")
+                    row.setdefault("m_dRealCompactFare", interest_val)
+                out.append(self._to_obj(row, kind="debt"))
+            return out
 
     def subscribe_quote(self, symbol, period, callback):
         with self._lock:

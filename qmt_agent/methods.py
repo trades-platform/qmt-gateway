@@ -25,6 +25,7 @@ from qmt_agent.constants import (
 )
 from qmt_agent.normalize import (
     _MISSING,
+    _attr_names,
     _clean_int,
     _clean_str,
     _num,
@@ -45,6 +46,9 @@ from qmt_agent.normalize import (
     normalize_trading_dates,
     sanitize_tree,
 )
+
+DEBTS_SRC_UNCLOSED = "get_unclosed_compacts"
+DEBTS_SRC_LEGACY = "legacy_compact"
 
 _SYMBOL_RE = re.compile(r"^\d{6}\.(SH|SZ)$")
 _INSTRUMENT_RE = re.compile(r"^[0-9A-Za-z]{1,16}\.[A-Z]{2,4}$")
@@ -507,14 +511,78 @@ def m_query_account(rt, p):
     out = {"account": account, "aseq_at": aseq_at}
     if p.get("include_debts", False):
         if p["account_type"] == "CREDIT":
-            raw_debts = rt.backend.get_credit_debts(p["broker_account_id"]) or []
-            kept, dropped = filter_open_compacts([normalize_debt(d) for d in raw_debts])
+            raw_debts = list(rt.backend.get_credit_debts(p["broker_account_id"]) or [])
+            debts = [normalize_debt(d) for d in raw_debts]
+            _note_credit_debts(rt, raw_debts, debts, account=account)
+            kept, dropped = filter_open_compacts(debts)
             out["debts"] = kept
             if dropped > 0:
                 out["debts_closed_dropped"] = dropped
         else:
             out["debts"] = []
     return out
+
+
+def _note_credit_debts(rt, raw_rows, rows, account=None):
+    """One-shot (per AgentRuntime and reason) WARNING log + CREDIT_DEBTS_DEGRADED alert for the credit-debt failure
+    modes invisible in the result (#11, V-02/VERIFY-11). Type/attribute names only, never values, account numbers or
+    amounts; never fails the RPC."""
+    notes = getattr(rt, "_credit_debt_notes", None)
+    if notes is None:
+        return
+    try:
+        found = []
+        src = getattr(rt.backend, "credit_debts_source", None)
+        src_val = src() if callable(src) else None
+        if DEBTS_SRC_LEGACY not in notes and src_val == DEBTS_SRC_LEGACY:
+            found.append((
+                DEBTS_SRC_LEGACY,
+                "get_unclosed_compacts unavailable on this host; credit debts fall back to the legacy "
+                "get_trade_detail_data COMPACT query, which returns no rows on current terminals",
+                {"rows": len(raw_rows)},
+            ))
+        if (
+            "shape_drift" not in notes
+            and raw_rows
+            and not any(
+                r.get("real_compact_balance") is not None or r.get("real_compact_vol") is not None for r in rows
+            )
+        ):
+            sample, names = raw_rows[0], []
+            for cand in raw_rows[:8]:
+                names = _attr_names(cand)
+                if names:
+                    sample = cand
+                    break
+            row_type = type(sample).__name__
+            found.append((
+                "shape_drift",
+                "credit debt rows map no remaining amount/volume; row_type=%s raw attribute names=%s"
+                % (row_type, names),
+                {"attrs": names, "row_type": row_type, "rows": len(raw_rows)},
+            ))
+        if (
+            "empty_with_debt" not in notes
+            and not raw_rows
+            and isinstance(account, dict)
+            and any((account.get(k) or 0) > 0 for k in ("total_debt", "fin_debt", "slo_debt"))
+        ):
+            found.append((
+                "empty_with_debt",
+                "credit debt query returned no rows while the account reports outstanding debt (source=%s)"
+                % (src_val,),
+                {"source": src_val},
+            ))
+        for reason, msg, extra in found:
+            if reason in notes:
+                continue
+            notes.add(reason)
+            rt.log.warning("%s", msg)
+            data = {"reason": reason}
+            data.update(extra)
+            rt.queue_alert("CREDIT_DEBTS_DEGRADED", msg=msg, level="WARNING", data=data)
+    except Exception:
+        rt.log.debug("credit debt diagnostics failed", exc_info=True)
 
 
 @rpc_method(

@@ -259,9 +259,10 @@ class TestPhase2BCore(unittest.TestCase):
         finally:
             eng.stop()
 
-    def test_p2b_04_credit_debts_compact_filter_and_single_arg_contract(self):
+    def test_p2b_04_credit_debts_legacy_compact_fallback_without_dedicated_api(self):
         cfg = AgentConfig(_cfg_dict("p2b-04-debt"))
         eng = MockQmtBackend(accounts=cfg.accounts)
+        eng.disable_api("get_unclosed_compacts")  # host predates get_unclosed_compacts (#11)
         # Add a closed compact (status 50), a zero-vol/zero-bal compact, and an unknown-status compact
         eng._debts["8880002"].extend([
             {
@@ -294,8 +295,10 @@ class TestPhase2BCore(unittest.TestCase):
         ])
         host = MockQmtHost(eng)
         g = host.make_globals()
+        self.assertNotIn("get_unclosed_compacts", g)
         res = ApiResolver(host.context_info, g)
         be = RealQmtBackend(host.context_info, res, g, cfg)
+        self.assertEqual(be.credit_debts_source(), "legacy_compact")
 
         # Spy single-arg call contract on get_credit_debts
         spy_args = []
@@ -309,9 +312,15 @@ class TestPhase2BCore(unittest.TestCase):
         rt = qmt_agent.AgentRuntime(cfg, be)
         qa_fn = get_method("query_account").fn
         try:
-            # CREDIT account calls get_credit_debts(baid) -> COMPACT 3-arg -> filters closed
-            out = qa_fn(rt, {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True})
-            self.assertEqual(spy_args, ["8880002"])
+            # CREDIT account calls get_credit_debts(baid) -> legacy COMPACT 3-arg -> filters closed
+            req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+            with self.assertLogs("qmt_agent.agent.p2b-04-debt", level="WARNING") as cm:
+                out = qa_fn(rt, req)
+                qa_fn(rt, req)
+            self.assertEqual(spy_args, ["8880002", "8880002"])
+            self.assertEqual(len([m for m in cm.output if "get_unclosed_compacts unavailable" in m]), 1)
+            degraded = [a for a in rt._pending_alerts if a[0] == "CREDIT_DEBTS_DEGRADED"]
+            self.assertEqual([a[3] for a in degraded], [{"reason": "legacy_compact", "rows": 5}])
             ids = [d["compact_id"] for d in out["debts"]]
             self.assertNotIn("CLOSED-50", ids)
             self.assertNotIn("ZERO-BOTH", ids)
@@ -320,7 +329,7 @@ class TestPhase2BCore(unittest.TestCase):
             self.assertEqual(out["debts_closed_dropped"], 2)
             # Verify 3-arg COMPACT call (V-02) in host call log
             compact_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data" and "'COMPACT'" in c[2]]
-            self.assertEqual(len(compact_calls), 1)
+            self.assertEqual(len(compact_calls), 2)
             self.assertEqual(len(compact_calls[0][2]), 3)
             gtd_calls = [c for c in host.call_log() if c[1] == "get_trade_detail_data"]
             self.assertTrue(gtd_calls)
@@ -329,7 +338,7 @@ class TestPhase2BCore(unittest.TestCase):
             # STOCK account with include_debts=True must NOT call get_credit_debts
             out_stk = qa_fn(rt, {"broker_account_id": "8880001", "account_type": "STOCK", "include_debts": True})
             self.assertEqual(out_stk["debts"], [])
-            self.assertEqual(len(spy_args), 1)
+            self.assertEqual(len(spy_args), 2)
 
             # V-02 compat: a host build accepting only (acc, atype, dtype, C) still works via signature fallback
             c_obj = object()
@@ -345,6 +354,190 @@ class TestPhase2BCore(unittest.TestCase):
             self.assertEqual(be4._form_cache[("get_trade_detail_data", None)][1], 1)
             self.assertEqual(be4.get_trade_detail_data("8880001", "STOCK", "DEAL"), ["DEAL"])
             self.assertEqual(gtd4_calls, [("8880001", "STOCK", "ORDER", c_obj), ("8880001", "STOCK", "DEAL", c_obj)])
+        finally:
+            eng.stop()
+
+    def test_p2b_04_credit_debts_use_get_unclosed_compacts(self):
+        cfg = AgentConfig(_cfg_dict("p2b-04-unclosed"))
+        eng = MockQmtBackend(accounts=cfg.accounts, pybind_objects=True)
+        eng._debts["8880002"].extend([
+            {"m_strCompactId": "CLOSED-50", "m_eCompactType": 0, "m_eCompactStatus": 50, "m_strExchangeID": "SH",
+             "m_strInstrumentID": "600000", "m_nRealCompactVol": 100, "m_dRealCompactBalance": 1000.0},
+            {"m_strCompactId": "ZERO-BOTH", "m_eCompactType": 0, "m_eCompactStatus": 48, "m_strExchangeID": "SH",
+             "m_strInstrumentID": "600000", "m_nRealCompactVol": 0, "m_dRealCompactBalance": 0.0},
+            # A fixture supplying both fee spellings keeps its explicit m_dRealCompactFare
+            {"m_strCompactId": "FARE-KEEP", "m_eCompactType": 0, "m_eCompactStatus": 48, "m_strExchangeID": "SH",
+             "m_strInstrumentID": "600000", "m_nRealCompactVol": 100, "m_dRealCompactBalance": 1000.0,
+             "m_dRealCompactInterest": 99.0, "m_dRealCompactFare": 7.5},
+        ])
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        rt = qmt_agent.AgentRuntime(cfg, be)
+        rt_mock = qmt_agent.AgentRuntime(cfg, eng)
+        qa_fn = get_method("query_account").fn
+        req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+        try:
+            self.assertEqual(be.credit_debts_source(), "get_unclosed_compacts")
+            self.assertIn("get_unclosed_compacts", be.capabilities())
+            self.assertIn("get_unclosed_compacts", eng.capabilities())
+            out = qa_fn(rt, req)
+            # Only the dedicated G-layer 2-arg call; "COMPACT" is never queried
+            dedicated = [c for c in host.call_log() if c[1] == "get_unclosed_compacts"]
+            self.assertEqual([(c[0], c[2]) for c in dedicated], [("G", (repr("8880002"), repr("CREDIT")))])
+            self.assertEqual([c for c in host.call_log() if "'COMPACT'" in c[2]], [])
+            ids = [d["compact_id"] for d in out["debts"]]
+            self.assertEqual(ids, ["FIN-001", "SLO-001", "FARE-KEEP"])
+            self.assertEqual(out["debts_closed_dropped"], 1)  # ZERO-BOTH; CLOSED-50 never leaves the host
+            fin = out["debts"][0]
+            self.assertIsNone(fin["compact_status"])
+            self.assertEqual((fin["compact_type"], fin["real_compact_interest"]), (0, 100.0))
+            self.assertEqual(fin["due_date"], "20270601")
+            self.assertEqual(out["debts"][2]["real_compact_interest"], 7.5)
+            self.assertEqual([a for a in rt._pending_alerts if a[0] == "CREDIT_DEBTS_DEGRADED"], [])
+            # mock_backend and real_on_mock_host report identical debts
+            self.assertEqual(qa_fn(rt_mock, req)["debts"], out["debts"])
+            # A signature drift surfaces as E_QMT_EXCEPTION instead of silently falling back to "COMPACT"
+            g3 = dict(g)
+            g3["get_unclosed_compacts"] = PybindFunc("get_unclosed_compacts", (3,), lambda a, t, c: [])
+            be3 = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g3), g3, cfg)
+            n_before = len(host.call_log())
+            with self.assertRaises(RpcError) as ctx:
+                be3.get_credit_debts("8880002")
+            self.assertEqual(ctx.exception.code, E_QMT_EXCEPTION)
+            self.assertEqual(host.call_log()[n_before:], [])
+        finally:
+            eng.stop()
+
+    def test_p2b_04_debt_alias_priority_and_open_filter_on_unclosed_rows(self):
+        dbl = 1.7976931348623157e308
+        both = make_pybind_class("CStkUnclosedCompacts", {
+            "m_strCompactId": "", "m_strCompactID": "C123", "m_dRealCompactInterest": dbl,
+            "m_dRealCompactFare": 88.5, "m_nRetEndDate": 0, "m_nRetendDate": 20261231, "m_nRealCompactVol": 0,
+            "m_dRealCompactBalance": 0.0, "m_eCompactRenewalStatus": 50,
+        })()
+        d = normalize_debt(both)
+        self.assertEqual((d["compact_id"], d["real_compact_interest"], d["due_date"]), ("C123", 88.5, "20261231"))
+        self.assertIsNone(d["compact_status"])  # renewal status never maps to compact_status
+        self.assertEqual(filter_open_compacts([d]), ([d], 0))
+        # Official m_dRealCompactFare wins; a sentinel/NaN yields to the legacy spelling; 0.0 is a real value
+        self.assertEqual(normalize_debt({"m_dRealCompactFare": float("nan"), "m_dRealCompactInterest": 12.0})
+                         ["real_compact_interest"], 12.0)
+        self.assertEqual(normalize_debt({"m_dRealCompactFare": 0.0, "m_dRealCompactInterest": 12.0})
+                         ["real_compact_interest"], 0.0)
+        self.assertEqual(normalize_debt({"m_strCompactId": "  "})["compact_id"], "")
+        for raw, want in ((48, 48), (49, 49), (PybindEnum(48), 48), (PybindEnum(49), 49), (b"0", 0), ("1", 1)):
+            self.assertEqual(normalize_debt({"m_eCompactType": raw})["compact_type"], want)
+        rows = [
+            normalize_debt({"m_strCompactId": cid, "m_nRealCompactVol": v, "m_dRealCompactBalance": b,
+                            "m_dRealCompactFare": f})
+            for cid, v, b, f in (
+                ("BAL", 0, 500.0, 0.0), ("FARE", 0, 0.0, 3.2), ("SETTLED", 0, 0.0, 0.0),
+                ("SETTLED-NOFARE", 0, 0.0, None), ("DRIFT", None, None, None),
+            )
+        ]
+        kept, dropped = filter_open_compacts(rows)
+        self.assertEqual([r["compact_id"] for r in kept], ["BAL", "FARE", "DRIFT"])
+        self.assertEqual(dropped, 2)
+
+    def test_p2b_04_credit_debt_shape_note_names_only_one_shot_per_runtime(self):
+        cfg = AgentConfig(_cfg_dict("p2b-04-shape"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        owner_reads = []
+
+        def _owner(self):
+            owner_reads.append(1)
+            return "SECRET-777"
+
+        odd_base = make_pybind_class("COddCompact", {"m_strCompactID": "X9", "m_dSomething": 12.5,
+                                                     "m_strCorrupt": PoisonAttr()})
+        odd_cls = type("COddCompact", (odd_base,), {
+            "__slots__": (),
+            "m_strOwner": property(_owner),
+            "calcRisk": lambda self: "SECRET-777",
+        })
+        # The first sample has no public attributes; the diagnostic picks the first informative one
+        rows = [object(), odd_cls()]
+        g["get_unclosed_compacts"] = PybindFunc("get_unclosed_compacts", (2,), lambda acc, atype: list(rows))
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        qa_fn = get_method("query_account").fn
+        req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+        try:
+            rt1 = qmt_agent.AgentRuntime(cfg, be)
+            with self.assertLogs("qmt_agent.agent.p2b-04-shape", level="WARNING") as cm:
+                out = qa_fn(rt1, req)
+                qa_fn(rt1, req)
+            self.assertEqual([d["compact_id"] for d in out["debts"]], [None, "X9"])  # drifted rows are retained
+            notes = [m for m in cm.output if "raw attribute names" in m]
+            self.assertEqual(len(notes), 1)
+            self.assertIn("row_type=COddCompact", notes[0])
+            for name in ("'m_dSomething'", "'m_strCompactID'", "'m_strCorrupt'", "'m_strOwner'"):
+                self.assertIn(name, notes[0])
+            for leaked in ("calcRisk", "12.5", "X9", "SECRET-777"):
+                self.assertNotIn(leaked, notes[0])
+            self.assertEqual(owner_reads, [])  # names are classified on the class: no instance getter runs
+            alerts = [a for a in rt1._pending_alerts if a[0] == "CREDIT_DEBTS_DEGRADED"]
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0][3], {"reason": "shape_drift", "rows": 2, "row_type": "COddCompact",
+                                            "attrs": ["m_dSomething", "m_strCompactID", "m_strCorrupt", "m_strOwner"]})
+            # One-shot state is per AgentRuntime, not process-global
+            rt2 = qmt_agent.AgentRuntime(cfg, be)
+            rows[:] = [object()]  # no public attributes: names-only, never a repr/address
+            with self.assertLogs("qmt_agent.agent.p2b-04-shape", level="WARNING") as cm2:
+                qa_fn(rt2, req)
+            self.assertEqual(len(cm2.output), 1)
+            self.assertIn("row_type=object raw attribute names=[]", cm2.output[0])
+            self.assertNotIn("0x", cm2.output[0])
+        finally:
+            eng.stop()
+
+    def test_p2b_04_unclosed_compacts_non_sequence_host_return_yields_empty(self):
+        cfg = AgentConfig(_cfg_dict("p2b-04-nonseq"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        ret = [None]
+        g["get_unclosed_compacts"] = PybindFunc("get_unclosed_compacts", (2,), lambda acc, atype: ret[0])
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        try:
+            for bad in ({"m_strCompactId": "C1"}, -1, 0, True, False, 3.5, "C1", b"C1", None):
+                ret[0] = bad
+                self.assertEqual(be.get_credit_debts("8880002"), [], bad)
+            row = {"m_strCompactId": "C1"}
+            ret[0] = (row,)
+            self.assertEqual(be.get_credit_debts("8880002"), [row])
+        finally:
+            eng.stop()
+
+    def test_p2b_04_credit_debts_empty_with_debt_note_one_shot(self):
+        cfg = AgentConfig(_cfg_dict("p2b-04-emptydebt"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        g["get_unclosed_compacts"] = PybindFunc("get_unclosed_compacts", (2,), lambda acc, atype: [])
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        qa_fn = get_method("query_account").fn
+        req = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+        try:
+            rt = qmt_agent.AgentRuntime(cfg, be)
+            with self.assertLogs("qmt_agent.agent.p2b-04-emptydebt", level="WARNING") as cm:
+                out = qa_fn(rt, req)
+                qa_fn(rt, req)
+            self.assertGreater(out["account"]["total_debt"], 0)
+            self.assertEqual(out["debts"], [])
+            self.assertEqual(len(cm.output), 1)
+            self.assertIn("source=get_unclosed_compacts", cm.output[0])
+            for leaked in ("8880002", "200000", "150000", "50000"):
+                self.assertNotIn(leaked, cm.output[0])
+            alerts = [a for a in rt._pending_alerts if a[0] == "CREDIT_DEBTS_DEGRADED"]
+            self.assertEqual([a[3] for a in alerts], [{"reason": "empty_with_debt", "source": "get_unclosed_compacts"}])
+            # No outstanding debt on the account: an empty compact list is expected, not degraded
+            eng._assets[("8880002", "CREDIT")].update({"m_dTotalDebt": 0.0, "m_dFinDebt": 0.0, "m_dSloDebt": 0.0})
+            rt_zero = qmt_agent.AgentRuntime(cfg, be)
+            qa_fn(rt_zero, req)
+            self.assertEqual([a for a in rt_zero._pending_alerts if a[0] == "CREDIT_DEBTS_DEGRADED"], [])
         finally:
             eng.stop()
 

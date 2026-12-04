@@ -153,20 +153,24 @@ _ACCOUNT_ATTRS = (
     ("slo_fee", ("m_dSloFee", "slo_fee")),
 )
 
+# Candidates cover the legacy "COMPACT" rows and CStkUnclosedCompacts from get_unclosed_compacts() (#11): official
+# spellings first. CStkUnclosedCompacts has no m_eCompactStatus; m_eCompactRenewalStatus (48..54, 展期状态) must
+# never feed compact_status because 50..53 would read as closed.
 _DEBT_ATTRS = (
-    ("compact_id", ("m_strCompactId", "compact_id")),
+    ("compact_id", ("m_strCompactId", "m_strCompactID", "compact_id")),
     ("compact_type", ("m_eCompactType", "compact_type")),
     ("compact_status", ("m_eCompactStatus", "m_nCompactStatus", "compact_status")),
     ("exchange", ("m_strExchangeID", "exchange")),
     ("instrument", ("m_strInstrumentID", "instrument")),
     ("open_date", ("m_nOpenDate", "open_date")),
-    ("due_date", ("m_nRetEndDate", "due_date")),
+    ("due_date", ("m_nRetEndDate", "m_nRetendDate", "due_date")),
     ("business_vol", ("m_nBusinessVol", "business_vol")),
     ("real_compact_vol", ("m_nRealCompactVol", "real_compact_vol")),
     ("business_balance", ("m_dBusinessBalance", "business_balance")),
     ("real_compact_balance", ("m_dRealCompactBalance", "real_compact_balance")),
-    ("real_compact_interest", ("m_dRealCompactInterest", "real_compact_interest")),
+    ("real_compact_interest", ("m_dRealCompactFare", "m_dRealCompactInterest", "real_compact_interest")),
 )
+_DEBT_CANDS = dict(_DEBT_ATTRS)
 
 _ORDER_ERROR_ATTRS = (
     ("remark", ("remark", "userOrderId", "m_strRemark", "strRemark")),
@@ -205,6 +209,65 @@ def _extract_table(obj, table):
                     break
         out[std_key] = None if val is _MISSING else val
     return out
+
+
+def _pick_clean(obj, candidates, clean):
+    """``clean()`` of the first candidate yielding a usable value (#11).
+
+    A present but unusable spelling (DBL_MAX/NaN -> None, 0 date -> None, blank id -> "") no longer shadows a later
+    usable one; when none is usable the first present candidate's cleaned value is returned, as _extract_table did.
+    """
+    is_dict = isinstance(obj, dict)
+    first = _MISSING
+    for name in candidates:
+        if is_dict:
+            if name not in obj:
+                continue
+            val = obj[name]
+        else:
+            val = _safe_getattr(obj, name)
+            if val is _MISSING:
+                continue
+        cv = clean(val)
+        if cv is not None and cv != "":
+            return cv
+        if first is _MISSING:
+            first = cv
+    return None if first is _MISSING else first
+
+
+_ATTR_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _attr_names(obj, limit=64):
+    """Sorted public data-attribute names of a host row for shape diagnostics: names only, never values or repr.
+
+    Slotted/pybind11 rows are classified on the class (property/getset descriptors are not callable, methods are), so
+    no instance getter runs and unreadable fields (PoisonAttr) are still named; only names with no class attribute
+    (dynamic ``__getattr__``) fall back to probing the instance.
+    """
+    if isinstance(obj, dict):
+        names = list(obj.keys())
+    else:
+        d = _safe_getattr(obj, "__dict__")
+        if isinstance(d, dict) and d:
+            names = list(d.keys())
+        else:
+            try:
+                names = [n for n in dir(obj) if not n.startswith("_")]
+            except Exception:
+                names = []
+            cls = type(obj)
+            kept = []
+            for n in names[:256]:
+                cls_attr = _safe_getattr(cls, n)
+                if cls_attr is not _MISSING:
+                    if not callable(cls_attr):
+                        kept.append(n)
+                elif not callable(_safe_getattr(obj, n)):
+                    kept.append(n)
+            names = kept
+    return sorted(n for n in names if isinstance(n, str) and _ATTR_NAME_RE.match(n))[:limit]
 
 
 def _finite_float(f):
@@ -605,22 +668,25 @@ def normalize_account(obj, config=None, fallback_account_type=None):
 
 
 def normalize_debt(obj):
-    raw = _extract_table(obj, _DEBT_ATTRS)
-    exch, inst, sym = _split_symbol(raw["exchange"], raw["instrument"])
+    c = _DEBT_CANDS
+    exch, inst, sym = _split_symbol(
+        _pick_clean(obj, c["exchange"], _clean_str),
+        _pick_clean(obj, c["instrument"], _clean_str),
+    )
     return {
-        "compact_id": _clean_str(raw["compact_id"]),
-        "compact_type": _clean_int(raw["compact_type"]),
-        "compact_status": _clean_int(raw["compact_status"]),
+        "compact_id": _pick_clean(obj, c["compact_id"], _clean_str),
+        "compact_type": _pick_clean(obj, c["compact_type"], _clean_int),
+        "compact_status": _pick_clean(obj, c["compact_status"], _clean_int),
         "exchange": exch,
         "instrument": inst,
         "symbol": sym,
-        "open_date": normalize_date(raw["open_date"]),
-        "due_date": normalize_date(raw["due_date"]),
-        "business_vol": _clean_int(raw["business_vol"]),
-        "real_compact_vol": _clean_int(raw["real_compact_vol"]),
-        "business_balance": _clean_float(raw["business_balance"]),
-        "real_compact_balance": _clean_float(raw["real_compact_balance"]),
-        "real_compact_interest": _clean_float(raw["real_compact_interest"]),
+        "open_date": _pick_clean(obj, c["open_date"], normalize_date),
+        "due_date": _pick_clean(obj, c["due_date"], normalize_date),
+        "business_vol": _pick_clean(obj, c["business_vol"], _clean_int),
+        "real_compact_vol": _pick_clean(obj, c["real_compact_vol"], _clean_int),
+        "business_balance": _pick_clean(obj, c["business_balance"], _clean_float),
+        "real_compact_balance": _pick_clean(obj, c["real_compact_balance"], _clean_float),
+        "real_compact_interest": _pick_clean(obj, c["real_compact_interest"], _clean_float),
     }
 
 

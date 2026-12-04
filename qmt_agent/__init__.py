@@ -378,6 +378,7 @@ class AgentRuntime(object):
         self._console_cursor = 0
         self._pending_alerts_lock = threading.Lock()
         self._pending_alerts = []
+        self._credit_debt_notes = set()  # one-shot credit-debt diagnostics already reported (#11)
         self.orphan_subs_reclaimed = 0
         self.orphan_subs_discarded = 0
         self.boot_inline_unsub_us = 0

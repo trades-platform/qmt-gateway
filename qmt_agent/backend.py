@@ -5,7 +5,7 @@ import math
 import threading
 
 from qmt_agent.constants import E_QMT_API_UNAVAILABLE, E_QMT_EXCEPTION
-from qmt_agent.methods import RpcError
+from qmt_agent.methods import DEBTS_SRC_LEGACY, DEBTS_SRC_UNCLOSED, RpcError
 from qmt_agent.normalize import _DBL_SENTINEL_ABS, _clean_int, _unwrap_scalar
 from qmt_agent.resolver import LAYER_X
 
@@ -87,6 +87,10 @@ class QmtBackend(object):
 
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
         raise NotImplementedError
+
+    def credit_debts_source(self):
+        """Host source get_credit_debts() reads: methods.DEBTS_SRC_UNCLOSED | DEBTS_SRC_LEGACY | None (unknown)."""
+        return None
 
     # ---- Market Data ----
 
@@ -316,8 +320,20 @@ class RealQmtBackend(QmtBackend):
         return list(r) if r else []
 
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"):
+        """Raw unclosed credit compacts (#11): get_trade_detail_data has no "COMPACT" datatype (real terminals return
+        []), so the official 2-arg get_unclosed_compacts(acc, type) is the only source when the host has it; the
+        legacy credit_compact_kind query only serves hosts without it. Host errors propagate (no silent fallback)."""
+        if self.credit_debts_source() == DEBTS_SRC_UNCLOSED:
+            r, _, _ = self._invoke("get_unclosed_compacts", ((broker_account_id, account_type),))
+            # A buggy host returning a scalar/str/dict must not raise or yield dict keys as compact rows
+            if r is None or isinstance(r, (bool, int, float, str, bytes, bytearray, dict)):
+                return []
+            return list(r)
         kind = self._cfg.credit_compact_kind if self._cfg is not None else "COMPACT"
         return self.get_trade_detail_data(broker_account_id, account_type, kind)
+
+    def credit_debts_source(self):
+        return DEBTS_SRC_UNCLOSED if self._resolver.has("get_unclosed_compacts") else DEBTS_SRC_LEGACY
 
     # ---- Market Data ----
 
