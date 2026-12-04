@@ -14,7 +14,7 @@ import { SeqChart } from "./bench/SeqChart";
 import { StatsGrid } from "./bench/StatsGrid";
 import { OrderLoopCard } from "./inspector/OrderLoopCard";
 import { ProbeList, type ProbeSelection } from "./inspector/ProbeList";
-import { ResultPane } from "./inspector/ResultPane";
+import { ResultPane, type RightLayout } from "./inspector/ResultPane";
 
 const BENCH_TERMINAL = new Set(["DONE", "FAILED", "ABORTED"]);
 
@@ -23,15 +23,18 @@ function InspectorSection({ visible }: { visible: boolean }): ReactNode {
   const [selection, setSelection] = useState<ProbeSelection | null>(null);
   const [sessionTag, setSessionTag] = useState<string | null>(null);
 
+  // 右栏三态：两面板常驻挂载，仅 CSS 折叠 .panel-body，SSE 流与表单状态不重置
+  const [rightLayout, setRightLayout] = useState<RightLayout>("split");
+
   const handleSelect = useCallback((sel: ProbeSelection | null) => setSelection(sel), []);
   const handleRun = useCallback((tag: string | null) => setSessionTag(tag), []);
 
   return (
     <div className="wb-inspector" style={{ display: visible ? "grid" : "none" }}>
       <ProbeList onSelect={handleSelect} />
-      <div className="wb-inspector-right">
-        <ResultPane selection={selection} sessionTag={sessionTag} />
-        <OrderLoopCard onRun={handleRun} />
+      <div className="wb-inspector-right" data-layout={rightLayout}>
+        <ResultPane selection={selection} sessionTag={sessionTag} layout={rightLayout} onLayout={setRightLayout} />
+        <OrderLoopCard onRun={handleRun} layout={rightLayout} onLayout={setRightLayout} />
       </div>
     </div>
   );

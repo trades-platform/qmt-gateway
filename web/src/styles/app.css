@@ -90,7 +90,10 @@ button:disabled {
 .app-main {
   flex: 1;
   min-width: 0;
-  overflow: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto; /* 保留给非工作台页面整页滚动；工作台 .wb 自身锁高不外溢 */
 }
 
 /* TopBar 48px */
@@ -386,6 +389,14 @@ button:disabled {
   color: var(--danger);
   border-color: var(--danger);
 }
+.tag-ok {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.tag-unknown {
+  color: var(--unknown);
+  border-color: var(--unknown);
+}
 
 .segmented {
   display: inline-flex;
@@ -481,25 +492,46 @@ button:disabled {
   border-left-color: var(--danger);
 }
 
+/* 唯一滚动视口：DataTable 的直接父容器，单容器同时承担 X/Y 双轴滚动（sticky 的最近滚动祖先） */
+.table-scroll {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  position: relative;
+  padding: 0;
+  overscroll-behavior: contain;
+}
+
+/* separate 代替 collapse：sticky 时 th 底线不随网格滚走；所有底色不透明，杜绝透字 */
 .data-table {
-  width: 100%;
-  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 12px;
 }
 .data-table th,
 .data-table td {
+  display: table-cell; /* 压过全局 .num { display: inline-block }，否则数值列表头与数据列各自定宽、错位 */
   border-bottom: 1px solid var(--line);
-  padding: 4px 8px;
+  padding: 4px 10px;
   text-align: left;
   height: 28px;
   white-space: nowrap;
+  background: var(--panel);
 }
-.data-table th {
-  color: var(--fg2);
-  font-weight: 500;
+.data-table thead th {
   position: sticky;
   top: 0;
-  background: var(--panel);
+  z-index: 2;
+  color: var(--fg2);
+  font-weight: 500;
+  background: color-mix(in srgb, var(--bg) 35%, var(--panel));
+  border-bottom: none;
+  box-shadow:
+    inset 0 1px 0 var(--panel),
+    inset 0 -1px 0 var(--line);
 }
 .data-table td.num,
 .data-table th.num {
@@ -507,8 +539,66 @@ button:disabled {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
-.data-table tr.highlight td {
-  background: rgba(88, 166, 255, 0.1);
+.data-table td.mono {
+  font-family: var(--mono);
+}
+/* 冻结首列：td z-index 1 < th 2 < 左上角交汇 th 3 */
+.data-table th.sticky-left,
+.data-table td.sticky-left {
+  position: sticky;
+  left: 0;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+.data-table td.sticky-left {
+  z-index: 1;
+  background: var(--panel);
+}
+.data-table thead th.sticky-left {
+  z-index: 3;
+  box-shadow:
+    inset 0 1px 0 var(--panel),
+    inset -1px 0 0 var(--line),
+    inset 0 -1px 0 var(--line);
+}
+/* 悬停 / 本会话 broker_tag 高亮：不透明合成色（禁止半透明 rgba 导致冻结列透字） */
+.data-table tbody tr:hover td {
+  background: color-mix(in srgb, var(--fg) 4%, var(--panel));
+}
+.data-table tbody tr.highlight td {
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+.data-table tbody tr.highlight td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.data-table tbody tr.highlight td.sticky-left:first-child {
+  box-shadow:
+    inset 2px 0 0 var(--accent),
+    inset -1px 0 0 var(--line);
+}
+/* 长文本列（日志内容 / 错误说明 / 原始值）：弹性区间换行，表格收窄至视口宽度，剩余空间交给换行列 */
+.data-table.has-wrap {
+  width: 100%;
+}
+.data-table th.cell-wrap,
+.data-table td.cell-wrap {
+  min-width: 240px;
+  max-width: 600px;
+  width: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.data-table td.cell-wrap {
+  height: auto;
+  vertical-align: top;
+  padding-top: 5px;
+  padding-bottom: 5px;
+}
+/* 虚拟滚动占位行：禁边框 / 内边距 / 背景（须在 hover 规则之后） */
+.data-table tbody tr.vt-spacer td {
+  height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 .table-empty {
   color: var(--fg2);
@@ -518,13 +608,15 @@ button:disabled {
 
 .kv-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 12px;
 }
 .kv-table td {
   border-bottom: 1px solid var(--line);
-  padding: 4px 8px;
+  padding: 4px 10px;
   height: 28px;
+  background: var(--panel);
 }
 .kv-table td.k {
   color: var(--fg2);
@@ -534,6 +626,23 @@ button:disabled {
   text-align: right;
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+/* 分组头：每组一张表，组头 sticky 吸顶、滚出本组自然让位 */
+.kv-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 28px;
+  padding: 4px 10px;
+  text-align: left;
+  color: var(--fg);
+  font-weight: 600;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--bg) 35%, var(--panel));
+  box-shadow:
+    inset 0 1px 0 var(--panel),
+    inset 0 -1px 0 var(--line);
 }
 
 .num {
@@ -662,11 +771,14 @@ button:disabled {
 /* ---------- 工作台 ---------- */
 
 .wb {
+  flex: 1;
+  min-height: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
   padding: 8px;
   gap: 8px;
+  overflow: hidden; /* 工作台内所有滚动与 scrollIntoView 不外溢到 .app-main */
 }
 .wb-mode-bar {
   display: flex;
@@ -682,7 +794,8 @@ button:disabled {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 360px 1fr;
+  grid-template-columns: 360px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); /* 显式行高，杜绝隐式 auto 行撑破 */
   gap: 8px;
 }
 .wb-inspector-right {
@@ -692,11 +805,19 @@ button:disabled {
   min-height: 0;
   min-width: 0;
 }
+/* 右栏三态：被收起面板只剩 34px 头部，.panel-body 以 display:none 保活（SSE / 表单不重置） */
+.wb-inspector-right[data-layout="result-max"] {
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.wb-inspector-right[data-layout="loop-max"] {
+  grid-template-rows: auto minmax(0, 1fr);
+}
 .wb-bench {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 320px 1fr;
+  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 8px;
 }
 .wb-bench-right {
@@ -749,6 +870,12 @@ button:disabled {
 }
 .panel-body.flush {
   padding: 0;
+}
+.panel.collapsed > :not(.panel-head) {
+  display: none;
+}
+.panel.collapsed > .panel-head {
+  border-bottom: none;
 }
 
 /* ProbeList */
@@ -864,6 +991,240 @@ button:disabled {
   gap: 12px;
   align-items: center;
   flex: none;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.result-summary > * {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.result-pane .panel-head .probe-name {
+  color: var(--fg);
+}
+
+/* 结构化结果体：KPI 条 / 子标签 / 工具栏 flex:none，唯一滚动视口独占剩余高度 */
+.panel-body.result-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.view-pane {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.kv-scroll {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: 0;
+  overscroll-behavior: contain;
+}
+.kv-note {
+  padding: 8px 10px;
+  color: var(--fg2);
+  font-size: 12px;
+}
+.kpi-strip {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  font-size: 12px;
+}
+.kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+  min-width: 0;
+}
+.kpi-k {
+  color: var(--fg2);
+}
+.kpi-v {
+  color: var(--fg);
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.sub-tabs-bar {
+  flex: none;
+  padding: 0 4px;
+}
+.view-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-height: 36px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--fg2);
+}
+.view-toolbar .spacer {
+  flex: 1;
+}
+.view-toolbar .segmented button {
+  height: 22px;
+}
+.view-toolbar .vt-search {
+  width: 200px;
+  height: 24px;
+  font-size: 12px;
+}
+.vt-count {
+  color: var(--fg);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.vt-stats {
+  display: contents;
+}
+.chip-filters {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.filter-chip {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.filter-chip:hover {
+  color: var(--fg);
+  border-color: var(--fg2);
+}
+.filter-chip.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+}
+.notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  border-left: 2px solid var(--fg2);
+  font-size: 12px;
+  min-width: 0;
+}
+.notice-danger {
+  border-left-color: var(--danger);
+}
+.notice-title {
+  color: var(--fg);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.notice-code {
+  color: var(--fg2);
+  white-space: nowrap;
+}
+.notice-danger .notice-code {
+  color: var(--danger);
+}
+.notice-msg {
+  color: var(--fg2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* K 线：分栏 clamp 定高图 + 独立滚动表；仅图撑满 */
+.kline-chart-slot {
+  flex: none;
+  height: clamp(110px, 34%, 200px);
+  min-height: 0;
+  border-bottom: 1px solid var(--line);
+}
+.kline-chart-slot.fill {
+  flex: 1;
+  height: auto;
+  min-height: 0;
+  border-bottom: none;
+}
+.kline-chart {
+  width: 100%;
+  height: 100%;
+}
+.raw-collapse {
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  margin: 8px 10px;
+}
+.raw-collapse > summary {
+  padding: 6px 8px;
+  color: var(--fg2);
+  cursor: pointer;
+  font-size: 12px;
+}
+.raw-collapse > .raw-body {
+  border-top: 1px solid var(--line);
+  max-height: 40vh;
+  overflow: auto;
+}
+.chip-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+}
+.chip-count {
+  color: var(--fg2);
+}
+.chip-more > summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 11px;
+  text-align: right;
+}
+.mono {
+  font-family: var(--mono);
+}
+.tone-up {
+  color: var(--up);
+}
+.tone-down {
+  color: var(--down);
+}
+.tone-ok {
+  color: var(--ok);
+}
+.tone-warn {
+  color: var(--warn);
+}
+.tone-danger {
+  color: var(--danger);
+}
+.tone-accent {
+  color: var(--accent);
+}
+.tone-muted {
+  color: var(--fg2);
+}
+.tone-unknown {
+  color: var(--unknown);
 }
 
 /* Level1Book */
@@ -905,14 +1266,9 @@ button:disabled {
 .l1-bar {
   height: 100%;
 }
-.l1-meta {
-  padding: 0 10px 8px;
-  color: var(--fg2);
-  font-size: 12px;
-  display: flex;
-  gap: 14px;
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
+.kpi-strip.l1-foot {
+  border-top: 1px solid var(--line);
+  border-bottom: none;
 }
 
 /* OrderLoopCard */
@@ -960,10 +1316,12 @@ button:disabled {
   min-width: 0;
 }
 .guard-item .g-id {
-  font-family: var(--mono);
   color: var(--fg2);
-  width: 128px;
+  width: 96px;
   flex: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .guard-item .g-msg {
   color: var(--fg2);
@@ -1010,11 +1368,17 @@ button:disabled {
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  white-space: nowrap;
+}
+.step .s-raw {
+  font-size: 10px;
+  color: var(--fg2);
   font-family: var(--mono);
 }
 .step .s-times {
   display: flex;
-  gap: 8px;
+  flex-direction: column;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--fg2);
   font-family: var(--mono);
@@ -1042,6 +1406,36 @@ button:disabled {
   border-bottom: 1px dashed currentColor;
 }
 
+/* 闭环执行结果摘要：4 列等宽网格 */
+.loop-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.lsg-cell {
+  background: var(--bg);
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.lsg-k {
+  color: var(--fg2);
+  font-size: 11px;
+}
+.lsg-v {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* TagCheckView */
 .tag-check {
   font-family: var(--mono);
@@ -1053,7 +1447,17 @@ button:disabled {
 .tag-segments {
   display: flex;
   gap: 4px;
+  align-items: flex-end;
+}
+.tag-seg {
+  display: inline-flex;
+  flex-direction: column;
   align-items: center;
+  gap: 2px;
+}
+.tag-seg-k {
+  font-size: 10px;
+  color: var(--fg2);
 }
 .tag-segments .seg {
   border: 1px solid var(--line);
@@ -1068,20 +1472,37 @@ button:disabled {
   border-color: var(--danger);
   color: var(--danger);
 }
+.tag-compare-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tc-k {
+  width: 56px;
+  flex: none;
+  color: var(--fg2);
+  font-size: 11px;
+}
+.tc-v {
+  color: var(--fg);
+}
 .tag-compare {
   display: flex;
   gap: 1px;
   flex-wrap: wrap;
 }
+/* white-space: pre：柜台回声中的空格差异字符保留可见宽度（否则被 HTML 空白折叠成细缝） */
 .tag-compare .ch {
   padding: 0 1px;
+  white-space: pre;
 }
 .tag-compare .ch.bad {
   color: var(--danger);
-  background: rgba(248, 81, 73, 0.15);
+  background: color-mix(in srgb, var(--danger) 15%, var(--panel));
 }
 .tag-flags {
   display: flex;
+  flex-wrap: wrap;
   gap: 12px;
   color: var(--fg2);
   font-size: 11px;

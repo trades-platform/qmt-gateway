@@ -3,19 +3,19 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { api, ApiHttpError } from "../../../api/client";
 import { openSse } from "../../../api/sse";
 import type { Guard, LoopBiz, LoopView, PrefillResp, StageView } from "../../../api/types";
-import { e4ToInput, fmtE4, fmtUs, parseE4Input, priceDp } from "../../../lib/format";
+import { e4ToInput, fmtE4, parseE4Input, priceDp } from "../../../lib/format";
+import { guardLabel, loopStateBadge, loopSummary, stageDisplay } from "../../../lib/inspectorSchema";
+import { beginSeq, bumpSeq, loopLayoutButtons, type RightLayout } from "../../../lib/inspectorUi";
+import { ACCOUNT_TYPE, enumZh, INSTRUMENT_CLASS, LOOP_BIZ_LABEL } from "../../../lib/qmtEnums";
 import { useShell } from "../../../shell/context";
 import { Button } from "../../../ui/Button";
 import { Segmented } from "../../../ui/Segmented";
-import { Tag } from "../../../ui/Tag";
+import { Tag, type TagTone } from "../../../ui/Tag";
 import { toast } from "../../../ui/Toast";
+import { CellView } from "./CellView";
 import { TagCheckView } from "./TagCheckView";
 
-const BIZ_LABEL: Record<LoopBiz, string> = {
-  BUY: "买入",
-  COLLATERAL_BUY: "担保品买入",
-  MARGIN_BUY: "融资买入",
-};
+const BIZ_LABEL: Record<LoopBiz, string> = LOOP_BIZ_LABEL;
 
 const LOOP_TERMINAL = new Set(["PASSED", "FAILED", "ABORTED"]);
 
@@ -64,25 +64,39 @@ function mergeGuards(prefill: PrefillResp, priceE4: number | null): Guard[] {
 }
 
 function StageNode({ s }: { s: StageView }): ReactNode {
-  const icon = s.status === "DONE" ? "✓" : s.status === "FAILED" ? "✗" : s.status === "SKIPPED" ? "—" : "○";
+  const d = stageDisplay(s);
   const cls = s.status.toLowerCase();
   return (
-    <div className={`step ${cls}`} title={s.detail ?? s.stage}>
+    <div className={`step ${cls}`} title={d.title}>
       <span className="s-head">
-        <span className={s.implied && s.status === "DONE" ? "implied-check" : ""}>{icon}</span>
-        <span>{s.stage}</span>
+        <span className={s.implied && s.status === "DONE" ? "implied-check" : ""}>{d.icon}</span>
+        <span className="s-label">{d.label}</span>
       </span>
+      <span className="s-raw">{d.raw}</span>
       <span className="s-times">
-        <span>t {s.t_us !== null ? `${fmtUs(s.t_us)}ms` : "--"}</span>
-        <span>Δ {s.dt_us !== null ? `${fmtUs(s.dt_us)}ms` : "--"}</span>
+        <span title="t_us（距 t0 累计）">{d.cum}</span>
+        <span title="dt_us（距上一 DONE）">{d.step}</span>
       </span>
       {s.detail && <span className="s-detail">{s.detail}</span>}
     </div>
   );
 }
 
+function loopTagTone(state: string): TagTone {
+  const t = loopStateBadge(state).tone;
+  return t === "ok" || t === "accent" || t === "warn" || t === "danger" || t === "unknown" ? t : "default";
+}
+
 /** 模式 1 右下：6 阶段受控挂撤单闭环。 */
-export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => void }): ReactNode {
+export function OrderLoopCard({
+  onRun,
+  layout = "split",
+  onLayout,
+}: {
+  onRun: (brokerTag: string | null) => void;
+  layout?: RightLayout;
+  onLayout?: (l: RightLayout) => void;
+}): ReactNode {
   const { agent, account } = useShell();
   const [symbol, setSymbol] = useState("510300.SH");
   const [prefill, setPrefill] = useState<PrefillResp | null>(null);
@@ -98,6 +112,8 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
   const [startErr, setStartErr] = useState<{ code: string; msg: string } | null>(null);
   const [guardOverride, setGuardOverride] = useState<Guard[] | null>(null);
   const stepperRef = useRef<HTMLDivElement | null>(null);
+  // prefill 请求代数：换账户 / 改标的 / 重新评估时递增，迟到的旧响应与旧报错一律丢弃
+  const prefillSeqRef = useRef(0);
 
   // 换账户：清空确认与上次运行
   useEffect(() => {
@@ -109,6 +125,12 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
     setGuardOverride(null);
   }, [account?.account_id]);
 
+  // 换账户 / 改标的：作废在途 prefill，并释放「评估中…」以便立即对新输入重新评估
+  useEffect(() => {
+    bumpSeq(prefillSeqRef);
+    setPrefilling(false);
+  }, [account?.account_id, symbol]);
+
   const priceE4 = useMemo(() => parseE4Input(priceText), [priceText]);
   const guards = useMemo(
     () => guardOverride ?? (prefill ? mergeGuards(prefill, priceE4) : []),
@@ -118,18 +140,21 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
 
   const doPrefill = useCallback(async (): Promise<void> => {
     if (!account) return;
+    const isCurrent = beginSeq(prefillSeqRef);
     setPrefilling(true);
     setPrefillErr(null);
     setGuardOverride(null);
     try {
       const p = await api.prefill(account.account_id, symbol.trim());
+      if (!isCurrent()) return;
       setPrefill(p);
       setPriceText(e4ToInput(p.price_e4));
       setBiz(p.biz);
     } catch (e) {
+      if (!isCurrent()) return;
       setPrefillErr(e instanceof ApiHttpError ? `${e.code}: ${e.message}` : String(e));
     } finally {
-      setPrefilling(false);
+      if (isCurrent()) setPrefilling(false);
     }
   }, [account, symbol]);
 
@@ -253,20 +278,37 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
   };
 
   const dp = priceDp(prefill?.tick_e4 ?? null);
+  const collapsed = layout === "result-max";
+  const manualCancel = view !== null && !view.auto_cancel && running && acceptedDone;
+  const badge = view ? loopStateBadge(view.state) : null;
+  const layoutBtns = loopLayoutButtons(layout);
 
   return (
-    <div className="panel">
+    <div className={`panel loop-card${collapsed ? " collapsed" : ""}`}>
       <div className="panel-head">
         <span className="title">受控挂撤单闭环</span>
-        <span className="muted">strategy=wb_probe · LIMIT · 买入类 · 1 手 · 安全价</span>
+        <span className="muted" title="strategy=wb_probe · LIMIT · 买入类 · 1 手 · 安全价">
+          策略 wb_probe · 限价 1 手 · 安全价
+        </span>
         <span className="spacer" />
         {busyLoop && <span className="muted">闭环运行中（Agent 占用）</span>}
         {busyBench && <span className="muted">压测中（Agent 占用）</span>}
-        {view && (
-          <Tag tone={view.state === "PASSED" ? "accent" : view.state === "FAILED" ? "warn" : "default"}>
-            {view.state}
+        {view && badge && (
+          <Tag tone={loopTagTone(view.state)} title={view.state}>
+            {badge.label}
           </Tag>
         )}
+        {collapsed && manualCancel && (
+          <Button size="sm" variant="danger" onClick={() => void cancelNow()}>
+            立即撤单
+          </Button>
+        )}
+        {onLayout &&
+          layoutBtns.map((b) => (
+            <Button key={b.ariaLabel} size="sm" variant="ghost" aria-label={b.ariaLabel} title={b.title} onClick={() => onLayout(b.next)}>
+              {b.label}
+            </Button>
+          ))}
       </div>
       <div className="panel-body">
         <div className="loop-form">
@@ -301,26 +343,29 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
             <>
               <div className="loop-info">
                 <span>
-                  {prefill.name ?? prefill.symbol} <Tag>{prefill.instrument_class}</Tag>{" "}
-                  <Tag tone={prefill.account_type === "CREDIT" ? "accent" : "default"}>{prefill.account_type}</Tag>
+                  {prefill.name ?? prefill.symbol}{" "}
+                  <Tag title={prefill.instrument_class}>{enumZh(INSTRUMENT_CLASS, prefill.instrument_class).label}</Tag>{" "}
+                  <Tag tone={prefill.account_type === "CREDIT" ? "accent" : "default"} title={prefill.account_type}>
+                    {enumZh(ACCOUNT_TYPE, prefill.account_type).label}
+                  </Tag>
                 </span>
-                <span>
+                <span title="lot_qty">
                   1 手 = <span className="num">{prefill.lot_qty}</span> 股
                 </span>
-                <span>
+                <span title="down_limit_e4">
                   跌停 <span className="num">{fmtE4(prefill.down_limit_e4, dp)}</span>
                 </span>
-                <span>
+                <span title="up_limit_e4">
                   涨停 <span className="num">{fmtE4(prefill.up_limit_e4, dp)}</span>
                 </span>
-                <span>
+                <span title="last_e4">
                   最新 <span className="num">{fmtE4(prefill.last_e4, dp)}</span>
                 </span>
-                <span>
+                <span title="bid1_e4">
                   买一 <span className="num">{fmtE4(prefill.bid1_e4, dp)}</span>
                 </span>
-                <span>
-                  行情age <span className="num">{prefill.quote_age_ms ?? "--"}</span>ms
+                <span title="quote_age_ms">
+                  行情延迟 <span className="num">{prefill.quote_age_ms ?? "--"}</span> ms
                 </span>
               </div>
               {prefill.account_type === "CREDIT" && (
@@ -389,8 +434,12 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
                     <span style={{ color: g.ok ? "var(--ok)" : "var(--danger)", width: 14 }}>
                       {g.ok ? "✓" : "✗"}
                     </span>
-                    <span className="g-id">{g.id}</span>
-                    <span className="g-msg">{g.msg}</span>
+                    <span className="g-id" title={g.id}>
+                      {guardLabel(g.id)}
+                    </span>
+                    <span className="g-msg" title={g.msg}>
+                      {g.msg}
+                    </span>
                   </div>
                 ))}
               </div>
@@ -411,7 +460,7 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
             <Button variant="primary" disabled={!canSend} onClick={() => void send()}>
               {starting ? "发送中…" : "发送 1 手测试单"}
             </Button>
-            {view && !view.auto_cancel && running && acceptedDone && (
+            {manualCancel && (
               <Button variant="danger" onClick={() => void cancelNow()}>
                 立即撤单
               </Button>
@@ -436,22 +485,17 @@ export function OrderLoopCard({ onRun }: { onRun: (brokerTag: string | null) => 
                   {view.error.code}: {view.error.msg}
                 </div>
               )}
-              <div className="loop-info">
-                <span>
-                  run <span className="num">{view.run_id}</span>
-                </span>
-                <span>
-                  tag <span className="num">{view.broker_tag}</span>
-                </span>
-                <span>
-                  order_uid <span className="num">{view.order_uid}</span>
-                </span>
-                <span>
-                  state <span className="num">{String(view.order.state ?? "--")}</span>
-                </span>
-                <span>
-                  filled <span className="num">{view.order.filled_qty ?? "--"}</span>
-                </span>
+              <div className="loop-summary-grid">
+                {loopSummary(view).map((it) => (
+                  <div className="lsg-cell" key={it.rawKey}>
+                    <span className="lsg-k" title={it.rawKey}>
+                      {it.label}
+                    </span>
+                    <span className="lsg-v">
+                      <CellView cell={it.value} />
+                    </span>
+                  </div>
+                ))}
               </div>
             </>
           )}
