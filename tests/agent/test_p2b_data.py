@@ -6,25 +6,32 @@ from decimal import Decimal
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 
 import qmt_agent
-from qmt_agent.backend import RealQmtBackend
-from qmt_agent.codec import decode_envelope
+from qmt_agent.backend import RealQmtBackend, _valid_bond_value
+from qmt_agent.codec import decode_envelope, encode_envelope, sanitize_for_wire
 from qmt_agent.compat import mono
 from qmt_agent.config import AgentConfig
-from qmt_agent.constants import E_QMT_PERMISSION
+from qmt_agent.constants import E_QMT_DATA_NOT_READY, E_QMT_EXCEPTION, E_QMT_PERMISSION, PROTOCOL_VERSION
 from qmt_agent.link import Conn
-from qmt_agent.methods import RpcError, _cb_underlying, get_method
-from qmt_agent.mock_backend import MockQmtBackend, _FakeDataFrame
+from qmt_agent.methods import _BOND_FIELDS, RpcError, _bond_field_value, _cb_underlying, get_method
+from qmt_agent.mock_backend import MockQmtBackend, _FakeDataFrame, _mock_in_range, _mock_range_bound
 from qmt_agent.mock_host import MockQmtHost, PybindFunc, make_ext_module
 from qmt_agent.normalize import (
+    _clean_bool,
+    _clean_float,
+    _clean_int,
+    _num,
     _parse_divid_key,
+    _raw_dict,
     _scalar,
     _yyyymmdd,
     normalize_divid_factors,
     normalize_quote_row,
     normalize_trading_dates,
+    sanitize_tree,
 )
 from qmt_agent.resolver import ApiResolver
 from qmt_agent.sched import ThreadedDualPriorityScheduler
@@ -440,6 +447,238 @@ class TestPhase2BDataRpcs(unittest.TestCase):
         self.assertIs(_scalar(_NpBool(True)), True)
         self.assertIs(_scalar(_NpBool(False)), False)
         self.assertAlmostEqual(_scalar(Decimal("3.981")), 3.981, places=3)
+
+    def test_s2_dbl_max_sentinel_and_int_passthrough(self):
+        """T-P2B-21: host DBL_MAX "unset" sentinel (+negated/scaled) -> None; ints never coerced through float."""
+        dbl_max = float("1.7976931348623157e308")
+
+        class _ItemDblMax(object):
+            def item(self):
+                return dbl_max
+
+        for f in (dbl_max, -dbl_max, dbl_max / 100.0, 1e300, -1e300, float("nan"), float("inf"), float("-inf")):
+            self.assertIsNone(_scalar(f), f)
+            self.assertIsNone(_num(f), f)
+            self.assertIsNone(_clean_float(f), f)
+            self.assertIsNone(_clean_int(f), f)
+        self.assertEqual(_scalar(1e299), 1e299)
+        self.assertEqual(_num(1e299), 1e299)
+        self.assertEqual(_clean_float(-1e299), -1e299)
+        self.assertEqual(_scalar(10 ** 20), 10 ** 20)
+        self.assertEqual(_scalar(1764639000500), 1764639000500)
+        self.assertIsNone(_num(10 ** 400))
+        self.assertIsNone(_clean_float(10 ** 400))
+        self.assertIsNone(_scalar(_ItemDblMax()))
+        self.assertIsNone(_num(_ItemDblMax()))
+        self.assertEqual(
+            sanitize_tree({"SettlementPrice": dbl_max, "PriceTick": 0.01, "FloatVolumn": 1.5e9}),
+            {"SettlementPrice": None, "PriceTick": 0.01, "FloatVolumn": 1.5e9},
+        )
+        # Wire-level defense in depth: raw dicts / tables bypassing sanitize_tree still never carry DBL_MAX.
+        self.assertEqual(
+            sanitize_for_wire({"raw": {"m_dPrice": dbl_max, "n": 10 ** 20}, "rows": [[-dbl_max, 1.5, 1e300]]}),
+            {"raw": {"m_dPrice": None, "n": 10 ** 20}, "rows": [[None, 1.5, None]]},
+        )
+        frame = encode_envelope({"v": PROTOCOL_VERSION, "t": "x", "ts_us": 1, "p": {"x": _ItemDblMax()}})
+        env, _ = decode_envelope(frame)
+        self.assertIsNone(env["p"]["x"])
+
+    def test_s2_bond_unready_sentinels(self):
+        """T-P2B-22: simulation-mode bond sentinels -> per-field/whole E_QMT_DATA_NOT_READY; forms never cached."""
+        for bad in (-1.0, 0, 0.0, float("1.7976931348623157e308"), float("nan"), "", "  ", None, True, 10 ** 400):
+            self.assertFalse(_valid_bond_value(bad), repr(bad))
+        self.assertTrue(_valid_bond_value(100.0))
+        self.assertTrue(_valid_bond_value("SH"))
+
+        cfg = AgentConfig(_cfg_dict("s2-bond"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        unready = {
+            "face_value": -1.0,
+            "issue_price": -1.0,
+            "due_date": 0,
+            "ipo_date": 0,
+            "rating": "",
+            "bond_type": "",
+            "industry": "",
+            "payments_per_year": -1,
+            "circulation": 0,
+            "exch_city": "",
+            "is_municipal": -1,
+            "market": "",
+        }
+        eng.set_bond("113050.SH", fields=unready)
+        lone_bool = dict(unready)
+        lone_bool["is_municipal"] = 0  # simulation hosts answer 0/False while every other field is a sentinel
+        eng.set_bond("113053.SH", fields=lone_bool)
+        eng.set_bond("113051.SH", fields={"face_value": -1.0, "rating": "AA+", "is_municipal": False})
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        rt = qmt_agent.AgentRuntime(cfg, be)
+        bond_fn = get_method("get_bond_info").fn
+        try:
+            for sym in ("113050.SH", "113053.SH"):
+                with self.assertRaises(RpcError) as cm:
+                    bond_fn(rt, {"symbol": sym, "include_cb": True, "strict_cb": False})
+                self.assertEqual(cm.exception.code, E_QMT_DATA_NOT_READY, sym)
+                errs = cm.exception.data["errors"]
+                self.assertEqual(errs["face_value"], E_QMT_DATA_NOT_READY)
+                self.assertEqual(errs["market"], E_QMT_DATA_NOT_READY)
+                self.assertEqual(errs["circulation"], E_QMT_DATA_NOT_READY)
+            self.assertIsNone(be._bond2_idx)
+            # No get_bond_* sentinel (not just facevalue/market) may pin a form in the cache.
+            self.assertEqual(be._form_cache, {})
+            self.assertFalse([c for c in host.call_log() if c[1] == "get_cb_info"])
+
+            res = bond_fn(rt, {"symbol": "113051.SH", "include_cb": False})
+            self.assertNotIn("face_value", res["bond"])
+            self.assertEqual(res["bond"]["rating"], "AA+")
+            self.assertIs(res["bond"]["is_municipal"], False)
+            self.assertEqual(res["errors"]["face_value"], E_QMT_DATA_NOT_READY)
+            self.assertEqual(res["errors"]["issue_price"], E_QMT_DATA_NOT_READY)
+            self.assertNotIn("rating", res["errors"])
+            self.assertEqual(be._bond2_idx, 0)  # pinned by the first real value (rating), not only by facevalue
+            self.assertEqual(set(be._form_cache), {("get_bond_level", None)})
+        finally:
+            eng.stop()
+
+    def test_s2_review_bond_symbol_form_partial_ready_and_error_codes(self):
+        """Carbon P1-2/P1-3: (symbol, mkt)-only hosts keep partial-ready fields; host errors stay FAIL-able."""
+        num_apis = ("get_bond_facevalue", "get_bond_issueprice")
+        calls = []
+
+        def _host(values, only_suffixed=True, exc=None):
+            def _mk(name):
+                def _impl(code, mkt):
+                    calls.append((name, code, mkt))
+                    if exc is not None and name != "get_bond_is_municipalbond":
+                        raise exc
+                    if only_suffixed and not str(code).endswith("." + mkt):
+                        return None
+                    return values.get(name, -1.0 if name in num_apis else None)
+
+                return PybindFunc(name, (2,), _impl)
+
+            g = dict((name, _mk(name)) for _, name, _ in _BOND_FIELDS if name != "get_bond_market")
+            return RealQmtBackend(None, ApiResolver(None, g), g, None)
+
+        bond_fn = get_method("get_bond_info").fn
+
+        def _rt(be):
+            return SimpleNamespace(link=SimpleNamespace(aseq_head=lambda: 7), backend=be)
+
+        be = _host({"get_bond_level": "AA+", "get_bond_is_municipalbond": False})
+        res = bond_fn(_rt(be), {"symbol": "113051.SH", "include_cb": False})
+        self.assertEqual(res["bond"], {"rating": "AA+", "is_municipal": False})
+        self.assertEqual(res["errors"]["face_value"], E_QMT_DATA_NOT_READY)
+        self.assertEqual(be._bond2_idx, 1)
+        layer = be._resolver.all("get_bond_level")[0].layer
+        self.assertEqual(be._form_cache, {("get_bond_level", None): (layer, 0)})
+        del calls[:]
+        res = bond_fn(_rt(be), {"symbol": "113051.SH", "include_cb": False})
+        self.assertEqual(res["bond"]["rating"], "AA+")
+        self.assertTrue(calls)
+        self.assertTrue(all(code == "113051.SH" for _, code, _ in calls), calls)  # single pinned form only
+        self.assertEqual(be._form_cache, {("get_bond_level", None): (layer, 0)})
+
+        for exc, code in ((RuntimeError("host boom"), E_QMT_EXCEPTION), (RuntimeError("权限不足"), E_QMT_PERMISSION)):
+            be = _host({"get_bond_is_municipalbond": False}, only_suffixed=False, exc=exc)  # lone bool + errors
+            with self.assertRaises(RpcError) as cm:
+                bond_fn(_rt(be), {"symbol": "113050.SH", "include_cb": False})
+            self.assertEqual(cm.exception.code, code)
+            self.assertEqual(cm.exception.data["errors"]["face_value"], code)
+
+        be = _host({"get_bond_issueprice": 0.0}, only_suffixed=False)  # all sentinels -> NOT_READY, nothing cached
+        with self.assertRaises(RpcError) as cm:
+            bond_fn(_rt(be), {"symbol": "113050.SH", "include_cb": False})
+        self.assertEqual(cm.exception.code, E_QMT_DATA_NOT_READY)
+        self.assertEqual(be._form_cache, {})
+
+    def test_s2_review_scalar_hardening(self):
+        """Neon P1-4 / Carbon P2-3: numpy-like / Decimal / bytes scalars and _raw_dict DBL_MAX are sanitized."""
+        dbl_max = float("1.7976931348623157e308")
+
+        class _NpScalar(object):
+            def __init__(self, v):
+                self._v = v
+
+            def item(self):
+                return self._v
+
+            def __float__(self):
+                return float(self._v)
+
+            def __int__(self):
+                return int(self._v)
+
+        class _HugeNum(object):
+            def __float__(self):
+                raise OverflowError("int too large to convert to float")
+
+            def __int__(self):
+                return 10 ** 400
+
+        class _Order(object):
+            def __init__(self):
+                self.m_dPrice = dbl_max
+                self.m_nVolume = 5
+                self.m_dCost = Decimal("1.5")
+
+        for bad in (
+            _NpScalar(-1.0), _NpScalar(0.0), _NpScalar(float("nan")), _NpScalar(-1), _NpScalar(False),
+            _NpScalar(dbl_max), Decimal("-1.0"), Decimal("0"), Decimal("NaN"), b"", b"  ", bytearray(b" "),
+        ):
+            self.assertFalse(_valid_bond_value(bad), repr(bad))
+        for good in (_NpScalar(100.0), _NpScalar(3), Decimal("100.0"), b"AA+", _NpScalar("SH")):
+            self.assertTrue(_valid_bond_value(good), repr(good))
+
+        self.assertIsNone(_clean_int(Decimal("1.7976931348623157e308")))
+        self.assertIsNone(_clean_int(Decimal("NaN")))
+        self.assertIsNone(_clean_int(_NpScalar(dbl_max)))
+        self.assertIsNone(_clean_int(_NpScalar(True)))
+        self.assertIsNone(_clean_float(_NpScalar(True)))
+        self.assertEqual(_clean_int(_NpScalar(7)), 7)
+        self.assertEqual(_clean_int(Decimal("12.7")), 12)
+        self.assertEqual(_clean_float(_NpScalar(2.5)), 2.5)
+        self.assertIs(_clean_bool(_NpScalar(True)), True)
+        self.assertIs(_bond_field_value("bool", _NpScalar(False)), False)
+        self.assertIsNone(_scalar(_HugeNum()))
+        self.assertIsNone(_yyyymmdd(dbl_max))
+        self.assertEqual(_parse_divid_key(-dbl_max), (None, None))
+
+        self.assertEqual(
+            _raw_dict({"p": dbl_max, "d": Decimal("1.5"), "n": {"x": float("nan"), "b": b"ok"}}),
+            {"p": None, "d": 1.5, "n": {"x": None, "b": "ok"}},
+        )
+        self.assertEqual(_raw_dict(_Order()), {"m_dPrice": None, "m_nVolume": 5, "m_dCost": 1.5})
+
+    def test_s2_market_data_range_passthrough(self):
+        """T-P2B-24: start_time/end_time reach get_market_data_ex via MockQmtHost (staticmethod fix) and clip bars."""
+        cfg = AgentConfig(_cfg_dict("s2-kline"))
+        eng = MockQmtBackend(accounts=cfg.accounts)
+        host = MockQmtHost(eng)
+        g = host.make_globals()
+        be = RealQmtBackend(host.context_info, ApiResolver(host.context_info, g), g, cfg)
+        rt = qmt_agent.AgentRuntime(cfg, be)
+        md_fn = get_method("get_market_data").fn
+        base = {"symbols": ["600000.SH"], "period": "1m", "count": 5, "fields": ["time", "close"]}
+        try:
+            p = dict(base, start_time="20261202093100", end_time="20261202093300")
+            tbl = md_fn(rt, p)["data"]["600000.SH"]
+            self.assertEqual(tbl["index"], ["20261202093100", "20261202093200", "20261202093300"])
+            self.assertEqual(len(tbl["rows"]), 3)
+            self.assertEqual(md_fn(rt, dict(base, start_time="20261203"))["data"]["600000.SH"]["rows"], [])
+            self.assertEqual(len(md_fn(rt, dict(base, end_time="20261202"))["data"]["600000.SH"]["rows"]), 5)
+            self.assertEqual(len(md_fn(rt, dict(base))["data"]["600000.SH"]["rows"]), 5)
+            self.assertTrue([c for c in host.call_log() if c[1] == "get_market_data_ex"])
+        finally:
+            eng.stop()
+        # 8-digit day keys compare by calendar day; bounds accept ASCII digits only (Carbon P1-5, Neon P2-3).
+        self.assertTrue(_mock_in_range("20261202", "20261202093000", "20261202150000"))
+        self.assertTrue(_mock_in_range(datetime(2026, 12, 2, 9, 30), "20261202093000", None))
+        self.assertFalse(_mock_in_range("20261202093000", "20261202093100", None))
+        self.assertIsNone(_mock_range_bound("\uff12\uff10\uff12\uff16\uff11\uff12\uff10\uff12", False))
+        self.assertEqual(_mock_range_bound("20261202", True), "20261202235959")
 
     def test_p2b_review_downloader_over_50_all_fail_is_failed_and_iopv_tick_order(self):
         """Opus P2-1 (>50 all-fail -> FAILED), Opus P1-1 (tick after NAV), Carbon P2-5.1/5.2 (bond/CB)."""

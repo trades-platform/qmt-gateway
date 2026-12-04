@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import time
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -29,6 +30,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.codec import CODEC_JSON, CODEC_MSGPACK, decode_envelope, decode_payload_dict, encode_envelope
+from qmt_gateway.protocol.handshake import ChurnVerdict, LinkChurnTracker, is_link_loss
 from qmt_gateway.service import GatewayService
 from qmt_gateway.transport.registry import create_client
 from qmt_gateway.transport.spi import ClientTransport, Prio, TransportOptions
@@ -403,9 +405,138 @@ async def test_aut_08_09_10_duplicate_probe_lock_replace_and_quarantine(tmp_path
         assert eq.e.data["retry_after_ms"] > 0
         # Existing live session c_new2 remains active!
         assert svc._app.agents.current_link("htsc-01") is not None
+        flaps = [a for a in svc._app.agents.alerts.recent(1000) if a.code == "AGENT_FLAPPING"]
+        assert len(flaps) == 1
+        assert flaps[0].data is not None
+        assert flaps[0].data["transport"] == scheme
+        assert flaps[0].data["hint"] == "utils!isAllowedIP"
+        assert "npipe://" in flaps[0].msg
         c_q.close()
         c_new2.close()
     finally:
         for cl in clients:
             cl.close()
         await svc.stop()
+
+
+async def test_link_churn_alert_coalesces_offline_and_skips_npipe(tmp_path: Path) -> None:
+    """T-P2B-23: 4 short-lived TCP register->loss cycles -> one AGENT_LINK_CHURN; cooldown coalesces AGENT_OFFLINE."""
+    clock = FakeClock()
+    cfg = _make_gw_config(tmp_path / "gw_churn.db", scheme="tcp")
+    svc = await GatewayService.start(cfg, clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False)
+    url = svc.bound_addresses[0]
+    agents = svc._app.agents
+
+    def _count(code: str) -> int:
+        return sum(1 for a in agents.alerts.recent(1000) if a.code == code)
+
+    async def _short_lived_cycle() -> None:
+        cl = _ScriptedClient(url)
+        try:
+            await cl.connect()
+            cl.send(t=MSG_REGISTER, id=1, p=_reg_payload(instance_id="inst-A"))
+            await cl.recv_type(MSG_REGISTER_ACK)
+            await _wait_until(lambda: agents.current_link("htsc-01") is not None)
+        finally:
+            cl.close()
+        # Must wait for on_disconnect, otherwise the next register takes the duplicate-probe/supersede path.
+        await _wait_until(lambda: agents.current_link("htsc-01") is None)
+
+    try:
+        for _ in range(4):
+            await _short_lived_cycle()
+        churn = [a for a in agents.alerts.recent(1000) if a.code == "AGENT_LINK_CHURN"]
+        assert len(churn) == 1
+        assert churn[0].level == "ERROR"
+        assert churn[0].data is not None
+        assert churn[0].data["transport"] == "tcp"
+        assert churn[0].data["drops"] == 4
+        assert churn[0].data["hint"] == "utils!isAllowedIP"
+        assert is_link_loss("tcp", churn[0].data["last_reason"])  # eof or conn_error:* (RST on unread data)
+        assert "npipe://" in churn[0].msg
+        assert _count("AGENT_OFFLINE") == 3
+
+        await _short_lived_cycle()  # inside cooldown: no new churn alert, OFFLINE coalesced
+        assert _count("AGENT_LINK_CHURN") == 1
+        assert _count("AGENT_OFFLINE") == 3
+
+        clock.advance(301.0)  # cooldown and window expired -> back to per-loss AGENT_OFFLINE
+        await _short_lived_cycle()
+        assert _count("AGENT_LINK_CHURN") == 1
+        assert _count("AGENT_OFFLINE") == 4
+        offline = [a for a in agents.alerts.recent(1000) if a.code == "AGENT_OFFLINE"]
+        assert offline[-1].data is not None
+        assert offline[-1].data["suppressed_offline"] == 1  # the coalesced loss is settled, not silently dropped
+
+        for _ in range(3):  # a fresh churn episode must not inherit the previous episode's coalesced count
+            await _short_lived_cycle()
+        churn = [a for a in agents.alerts.recent(1000) if a.code == "AGENT_LINK_CHURN"]
+        assert len(churn) == 2
+        assert churn[-1].data is not None
+        assert churn[-1].data["drops"] == 4
+        assert churn[-1].data["suppressed_offline"] == 0
+        offline = [a for a in agents.alerts.recent(1000) if a.code == "AGENT_OFFLINE"]
+        assert len(offline) == 6
+        assert all("suppressed_offline" not in (a.data or {}) for a in offline[-2:])
+
+        # npipe replacements still quarantine (AGENT_FLAPPING) but never carry the TCP enforcement hint.
+        for i in range(agents.flap.max_replacements):
+            stub = SimpleNamespace(
+                agent_id="htsc-01",
+                session=SimpleNamespace(
+                    peer_id=f"np-{i}", transport_name="npipe", remote_ip=None, close=lambda reason: None
+                ),
+                rpc=SimpleNamespace(fail_all=lambda code, msg: None),
+            )
+            agents._replace_old_link(cast(Any, stub), "replaced")
+        flaps = [a for a in agents.alerts.recent(1000) if a.code == "AGENT_FLAPPING"]
+        assert len(flaps) == 1
+        assert flaps[0].data is not None
+        assert flaps[0].data["transport"] == "npipe"
+        assert "hint" not in flaps[0].data
+        assert "alt_transport" not in flaps[0].data
+        assert "isAllowedIP" not in flaps[0].msg
+    finally:
+        await svc.stop()
+
+    assert is_link_loss("npipe", "eof") is False
+    assert is_link_loss(None, "eof") is False
+    assert is_link_loss("tcp", "gateway_stop") is False
+    assert is_link_loss("tcp", "peer_bye") is False
+    assert is_link_loss("tcp", "conn_error:ConnectionResetError") is True
+    assert is_link_loss("zmq+tcp", "hb_timeout") is True
+
+
+def test_link_churn_tracker_cooldown_settlement() -> None:
+    """T-P2B-23: cooldown_s <= window_s must not re-trigger on alerted drops; coalesced counts settle exactly once."""
+    clock = FakeClock()
+    tr = LinkChurnTracker(threshold=4, window_s=600.0, short_lived_s=60.0, cooldown_s=60.0, clock=clock)
+
+    first = [tr.record_loss("a", lifetime_s=1.0) for _ in range(4)]
+    assert [v.emit for v in first] == [False, False, False, True]
+    assert [v.suppress_offline for v in first] == [False, False, False, True]
+    assert first[-1].suppressed_offline == 0
+
+    clock.advance(10.0)
+    v = tr.record_loss("a", lifetime_s=1.0)  # inside cooldown -> coalesced
+    assert (v.emit, v.suppress_offline, v.suppressed_offline) == (False, True, 1)
+
+    v = tr.record_loss("a", lifetime_s=120.0)  # long-lived loss: not counted, settles the coalesced count
+    assert (v.emit, v.suppress_offline, v.suppressed_offline, v.drops_in_window) == (False, False, 1, 1)
+
+    v = tr.record_loss("a", lifetime_s=1.0)  # still inside cooldown -> coalesced again, count restarted
+    assert (v.emit, v.suppress_offline, v.suppressed_offline) == (False, True, 1)
+
+    clock.advance(55.0)  # cooldown (60s) over, window (600s) still holds every drop since t0
+    v = tr.record_loss("a", lifetime_s=1.0)  # isolated loss after cooldown: alerted drops must not re-trigger
+    assert (v.emit, v.suppress_offline, v.suppressed_offline, v.drops_in_window) == (False, False, 1, 3)
+
+    v = tr.record_loss("a", lifetime_s=1.0)  # sustained churn re-triggers on post-alert drops only
+    assert (v.emit, v.suppress_offline, v.suppressed_offline, v.drops_in_window) == (True, True, 0, 4)
+
+    clock.advance(61.0)
+    v = tr.record_loss("a", lifetime_s=61.0)  # long-lived loss after cooldown: nothing coalesced, not counted
+    assert (v.emit, v.suppress_offline, v.suppressed_offline, v.drops_in_window) == (False, False, 0, 0)
+
+    off = LinkChurnTracker(enabled=False, threshold=1, clock=clock)
+    assert off.record_loss("a", lifetime_s=0.0) == ChurnVerdict(0, False, False, 0)

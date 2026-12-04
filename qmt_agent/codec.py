@@ -10,10 +10,10 @@ except ImportError:
     _msgpack = None
 
 from qmt_agent.constants import PROTOCOL_VERSION
+from qmt_agent.normalize import _DBL_SENTINEL_ABS
 
 CODEC_JSON = "json"
 CODEC_MSGPACK = "msgpack"
-_INF = float("inf")
 
 
 class CodecError(Exception):
@@ -43,8 +43,8 @@ def _json_default(o):
                 return sanitize_for_wire(tolist())
             raise TypeError("not JSON serializable: %s" % type(o).__name__)
         if v is None or isinstance(v, (bool, int, float, str)):
-            if isinstance(v, float) and (v != v or v == _INF or v == -_INF):
-                return None
+            if isinstance(v, float):
+                return _wire_float(v)
             return v
         iso2 = getattr(v, "isoformat", None)
         return iso2() if iso2 is not None else str(v)
@@ -60,14 +60,19 @@ def _json_default(o):
     raise TypeError("not JSON serializable: %s" % type(o).__name__)
 
 
+def _wire_float(f):
+    """NaN/±Inf and host DBL_MAX-class sentinels (|f| >= 1e300, #6) never reach the wire."""
+    if not (-_DBL_SENTINEL_ABS < f < _DBL_SENTINEL_ABS):  # NaN compares False; ±Inf is out of range
+        return None
+    return f
+
+
 def sanitize_for_wire(obj):
-    """Recursively replace non-finite floats with None and normalize fallback types."""
+    """Recursively replace non-finite / DBL_MAX-sentinel floats with None and normalize fallback types."""
     if obj is None or type(obj) is bool or isinstance(obj, (int, str)):
         return obj
     if isinstance(obj, float):
-        if obj != obj or obj == _INF or obj == -_INF:
-            return None
-        return obj
+        return _wire_float(obj)
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():

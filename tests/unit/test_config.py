@@ -23,6 +23,19 @@ def test_cfg_01_example_yaml_and_unknown_keys() -> None:
     cfg = load_config(REPO_ROOT / "config" / "gateway.example.yaml", env=env)
     assert cfg.node_id == "1"
     assert len(cfg.accounts) == 3
+    assert cfg.agent_listen.link_churn.threshold == 4
+
+    with pytest.raises(ConfigError, match="link_churn.threshold"):
+        load_config_text(
+            """
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+  link_churn: {threshold: 1}
+agents: {}
+accounts: {}
+"""
+        )
 
     for bad_key in ("shared_token: x", "admin: {}", "strategies: {}", "strategy_channels: {}"):
         bad = f"""

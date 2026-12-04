@@ -28,6 +28,7 @@ from qmt_gateway.constants import (
     E_UNSUPPORTED_QUOTE_LEVEL,
 )
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.quotes import parse_instrument_detail
 from qmt_gateway.domain.enums import OrderBiz, PriceType, QuoteLevel
 from qmt_gateway.domain.mapping import PlaceOrderCmd, normalize_and_validate_order
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, InstrumentDetail, Position, QuoteSnapshot
@@ -381,3 +382,23 @@ async def test_qte_01_04_08_and_svc_02_04_05(tmp_path: Path) -> None:
         assert not stop_ev.is_set()
     finally:
         await svc.stop()
+
+
+def test_parse_instrument_detail_dual_spelling_and_sentinels() -> None:
+    """T-P2B-21: FloatVolume/FloatVolumn (official typo) first-valid pick; bool/NaN/DBL_MAX/negative skipped."""
+    dbl_max = 1.7976931348623157e308
+    raw = {"FloatVolumn": 1.5e9, "TotalVolume": 2_000_000_000, "InstrumentStatus": True}
+    d = parse_instrument_detail("600000.SH", raw)
+    assert d.float_volume == 1_500_000_000
+    assert d.total_volume == 2_000_000_000
+    assert d.suspended is None  # bool InstrumentStatus is not an int status code
+    assert d.raw == raw
+    assert parse_instrument_detail("600000.SH", {"FloatVolume": None, "FloatVolumn": 7}).float_volume == 7
+    assert parse_instrument_detail("600000.SH", {"FloatVolume": dbl_max, "FloatVolumn": 9}).float_volume == 9
+    assert parse_instrument_detail("600000.SH", {"TotalVolume": -1, "TotalVolumn": "12"}).total_volume == 12
+    both = {"FloatVolume": 5, "FloatVolumn": 6}
+    d2 = parse_instrument_detail("600000.SH", both)
+    assert d2.float_volume == 5
+    assert d2.raw == both
+    for bad in (True, -1, float("nan"), dbl_max, -dbl_max, "abc", "²", "1.5e9"):
+        assert parse_instrument_detail("600000.SH", {"FloatVolume": bad}).float_volume is None, bad

@@ -9,7 +9,7 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import QuotesConfig
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.quotes import QuoteHub
-from qmt_gateway.core.refdata import RefDataHub
+from qmt_gateway.core.refdata import RefDataHub, _opt_int
 from qmt_gateway.domain.money import conv_value_e4, float_to_e8, ratio_bp
 
 
@@ -253,3 +253,104 @@ async def test_p2b_review_bond_static_cache_skips_degraded_or_errored_dto() -> N
     r4 = await hub.bond_info("113050.SH")
     assert r4.cb_state == "OK"
     assert bond_calls == 3
+
+
+async def test_s2_bond_face_value_fallback_for_valuation() -> None:
+    """T-P2B-22: unset face value (field NOT_READY or old-Agent -1.0) stays None but valuation uses statutory 100."""
+    clock = FakeClock()
+    clock.set_dt(datetime(2026, 12, 2, 10, 0, 0))
+    alerts = AlertSink(clock=clock)
+    quotes = QuoteHub(QuotesConfig(source_agents=["htsc-01"]), alerts, clock=clock)
+    cb = {"conv_price": 8.5, "underlying_symbol": "600000.SH"}
+    responses: list[dict[str, Any]] = [
+        {
+            "bond": {"issue_price": 100.0},
+            "errors": {"face_value": "E_QMT_DATA_NOT_READY"},
+            "cb": cb,
+            "cb_state": "OK",
+            "aseq_at": 1,
+        },
+        {
+            "bond": {"face_value": -1.0, "issue_price": -1.0, "payments_per_year": -1, "circulation": 0},
+            "errors": {},
+            "cb": cb,
+            "cb_state": "OK",
+            "aseq_at": 2,
+        },
+        {
+            "bond": {"face_value": 100.0, "issue_price": 100.0, "payments_per_year": 1, "circulation": 5_000_000},
+            "errors": {},
+            "cb": cb,
+            "cb_state": "OK",
+            "aseq_at": 4,
+        },
+    ]
+    bond_calls = 0
+
+    async def _rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        nonlocal bond_calls
+        if method == "get_bond_info":
+            res = responses[min(bond_calls, len(responses) - 1)]
+            bond_calls += 1
+            return res
+        if method == "get_full_tick":
+            return {
+                "f": 1,
+                "rows": [
+                    [s, 1764639000500, 110.0 if s.startswith("11") else 9.0, 10.0, 10.0, 10.0, 10.0, 100, 1000.0,
+                     [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0], 0]
+                    for s in params["symbols"]
+                ],
+                "missing": [],
+                "aseq_at": 3,
+            }
+        raise AssertionError(f"unexpected {method}")
+
+    quotes.bind_agent_bridge(
+        rpc_caller=_rpc,
+        is_agent_ready=lambda aid: aid == "htsc-01",
+        agent_subs_getter=lambda aid: (set(), False),
+        agent_caps_getter=lambda aid: frozenset({"get_full_tick"}),
+    )
+    hub = RefDataHub(
+        rpc_caller=_rpc, source_selector=quotes.require_source_agent, quotes=quotes, clock=clock, alerts=alerts
+    )
+    expected = conv_value_e4(1_000_000, 90_000, 85_000)
+    assert expected is not None
+
+    r1 = await hub.bond_info("113050.SH")
+    assert r1.face_value_e4 is None
+    assert r1.issue_price_e4 == 1_000_000
+    assert r1.conv_value_e4 == expected
+    assert r1.field_errors == {"face_value": "E_QMT_DATA_NOT_READY"}
+
+    r2 = await hub.bond_info("113050.SH")  # field error above -> not cached -> refetch (old Agent sentinels)
+    assert bond_calls == 2
+    assert r2.face_value_e4 is None
+    assert r2.issue_price_e4 is None
+    assert r2.payments_per_year is None
+    assert r2.circulation is None
+    assert r2.conv_value_e4 == expected
+
+    r3 = await hub.bond_info("113050.SH")  # old-Agent sentinels (no field errors) were not cached for the day
+    assert bond_calls == 3
+    assert r3.face_value_e4 == 1_000_000
+    assert r3.payments_per_year == 1
+    assert r3.circulation == 5_000_000
+
+    r4 = await hub.bond_info("113050.SH")  # clean response is cached
+    assert bond_calls == 3
+    assert r4.face_value_e4 == 1_000_000
+
+
+def test_s2_opt_int_rejects_sentinels_and_overflow() -> None:
+    assert _opt_int(True) is None
+    assert _opt_int(float("inf")) is None
+    assert _opt_int(float("nan")) is None
+    assert _opt_int(1.7976931348623157e308) is None
+    assert _opt_int(2**63) is None
+    assert _opt_int(-(2**63) - 1) is None
+    assert _opt_int(float(2**63)) is None
+    assert _opt_int("12") == 12
+    assert _opt_int(12.9) == 12
+    assert _opt_int(-(2**63)) == -(2**63)

@@ -64,7 +64,14 @@ from qmt_gateway.protocol.dto import (
 )
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
 from qmt_gateway.protocol.errors import BadFrameError, UnsupportedVersionError
-from qmt_gateway.protocol.handshake import Authenticator, FlapTracker
+from qmt_gateway.protocol.handshake import (
+    TCP_LIKE_TRANSPORTS,
+    Authenticator,
+    ChurnVerdict,
+    FlapTracker,
+    LinkChurnTracker,
+    is_link_loss,
+)
 from qmt_gateway.protocol.rpc import RpcChannel
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
@@ -72,6 +79,9 @@ from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.spi import PeerSession, Prio, ServerHandler
 
 log = logging.getLogger("qmt_gateway.core.agent_manager")
+
+_ENFORCEMENT_HINT = "utils!isAllowedIP"  # QMT TCP enforcement that kills non-whitelisted strategy sockets (#7)
+_ALT_TRANSPORT = "npipe://"
 
 ReliableEventHandler = Callable[["AgentLink", Envelope, str], None]
 RegisteredCallback = Callable[["AgentLink"], Coroutine[Any, Any, None]]
@@ -137,6 +147,7 @@ class AgentLink:
     last_hb_us: int | None = None
     caps: list[str] = field(default_factory=list)
     missing_api: list[str] = field(default_factory=list)
+    registered_mono: float = 0.0
 
     def p_acc(self, acct: AccountRef) -> dict[str, str]:
         return {
@@ -191,6 +202,15 @@ class AgentManager(ServerHandler):
             max_replacements=config.agent_listen.flap.max_replacements,
             window_s=float(config.agent_listen.flap.window_s),
             quarantine_s=float(config.agent_listen.flap.quarantine_s),
+            clock=self._clock,
+        )
+        lc = config.agent_listen.link_churn
+        self.churn = LinkChurnTracker(
+            enabled=lc.enabled,
+            threshold=lc.threshold,
+            window_s=float(lc.window_s),
+            short_lived_s=float(lc.short_lived_s),
+            cooldown_s=float(lc.cooldown_s),
             clock=self._clock,
         )
 
@@ -434,11 +454,20 @@ class AgentManager(ServerHandler):
             self._links.pop(link.agent_id, None)
             for acct in self.router.accounts_for_agent(link.agent_id):
                 self.set_account_state(acct.account_id, AccountReadiness.OFFLINE, reason=reason)
-            self.alerts.emit(
-                "AGENT_OFFLINE",
-                msg=f"agent {link.agent_id} offline ({reason})",
-                data={"agent_id": link.agent_id, "reason": reason},
-            )
+            verdict = self._record_link_churn(link, reason)
+            if verdict is not None and verdict.emit:
+                self._emit_link_churn(link, reason, verdict)
+            if verdict is not None and verdict.suppress_offline:
+                log.info("agent %s offline (%s); AGENT_OFFLINE coalesced during link churn", link.agent_id, reason)
+            else:
+                offline_data: dict[str, Any] = {"agent_id": link.agent_id, "reason": reason}
+                if verdict is not None and verdict.suppressed_offline > 0:
+                    offline_data["suppressed_offline"] = verdict.suppressed_offline
+                self.alerts.emit(
+                    "AGENT_OFFLINE",
+                    msg=f"agent {link.agent_id} offline ({reason})",
+                    data=offline_data,
+                )
             self._spawn(self.quotes.on_agent_disconnected(link.agent_id), name=f"quote-disc-{link.agent_id}")
             if self._on_disconnected is not None:
                 self._spawn(self._on_disconnected(link.agent_id), name=f"agent-disc-{link.agent_id}")
@@ -657,6 +686,7 @@ class AgentManager(ServerHandler):
                 last_hb_sent_mono=now_m,
                 caps=list(reg.caps),
                 missing_api=list(reg.missing_api),
+                registered_mono=now_m,
             )
             link_ref.append(link)
 
@@ -705,12 +735,58 @@ class AgentManager(ServerHandler):
         old.rpc.fail_all(E_AGENT_OFFLINE, reason)
         old.session.close(reason)
         if self.flap.record_replacement(old.agent_id):
-            self.alerts.emit(
-                "AGENT_FLAPPING",
-                level="CRITICAL",
-                msg=f"agent {old.agent_id} flapping; quarantined for {self.flap.quarantine_s}s",
-                data={"agent_id": old.agent_id},
-            )
+            transport = old.session.transport_name
+            msg = f"agent {old.agent_id} flapping; quarantined for {self.flap.quarantine_s:g}s"
+            data: dict[str, Any] = {
+                "agent_id": old.agent_id,
+                "transport": transport,
+                "remote_ip": old.session.remote_ip,
+                "reason": reason,
+            }
+            if transport in TCP_LIKE_TRANSPORTS:
+                msg += (
+                    f"（{transport} 链路 {self.flap.window_s:g}s 内被顶替 {self.flap.max_replacements} 次："
+                    f"若非人为反复重跑策略，疑似 QMT TCP 执法 {_ENFORCEMENT_HINT} 掐断外连，"
+                    f"请确认 Hook 启动器已运行，或改用同机 {_ALT_TRANSPORT} 通道）"
+                )
+                data["hint"] = _ENFORCEMENT_HINT
+                data["alt_transport"] = _ALT_TRANSPORT
+            self.alerts.emit("AGENT_FLAPPING", level="CRITICAL", msg=msg, data=data)
+
+    def _record_link_churn(self, link: AgentLink, reason: str) -> ChurnVerdict | None:
+        if not is_link_loss(link.session.transport_name, reason):
+            return None
+        lifetime_s = max(0.0, self._clock.mono() - link.registered_mono)
+        return self.churn.record_loss(link.agent_id, lifetime_s=lifetime_s)
+
+    def _emit_link_churn(self, link: AgentLink, reason: str, verdict: ChurnVerdict) -> None:
+        transport = link.session.transport_name
+        window_s = int(self.churn.window_s)
+        short_s = int(self.churn.short_lived_s)
+        self.alerts.emit(
+            "AGENT_LINK_CHURN",
+            level="ERROR",
+            msg=(
+                f"agent {link.agent_id} 的 {transport} 链路 {window_s}s 内 {verdict.drops_in_window} 次注册后短时断开"
+                f"（每次存活≤{short_s}s，最近一次 {reason}），疑似 QMT TCP 执法 {_ENFORCEMENT_HINT} 掐断策略外连："
+                f"请确认已用 Hook 启动器启动 QMT（xt*.exe），"
+                f"或改用同机 {_ALT_TRANSPORT} 通道（不经 Winsock，不受该校验影响）"
+            ),
+            data={
+                "agent_id": link.agent_id,
+                "transport": transport,
+                "remote_ip": link.session.remote_ip,
+                "drops": verdict.drops_in_window,
+                "window_s": window_s,
+                "short_lived_s": short_s,
+                "last_reason": reason,
+                "last_lifetime_ms": int(max(0.0, self._clock.mono() - link.registered_mono) * 1000),
+                "link_epoch": link.link_epoch,
+                "suppressed_offline": verdict.suppressed_offline,
+                "hint": _ENFORCEMENT_HINT,
+                "alt_transport": _ALT_TRANSPORT,
+            },
+        )
 
     # ---- Active Frame Dispatch ----
 

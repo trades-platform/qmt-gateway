@@ -14,7 +14,7 @@ from qmt_gateway.constants import E_INVALID_PARAM, E_QMT_DATA_NOT_READY
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.quotes import QuoteHub, decode_quote_row_v1
 from qmt_gateway.domain.models import BondDetail, DividendFactor, EtfInfo, EtfValuation
-from qmt_gateway.domain.money import conv_value_e4, float_to_e4, float_to_e8, ratio_bp
+from qmt_gateway.domain.money import INT64_MAX, INT64_MIN, conv_value_e4, float_to_e4, float_to_e8, ratio_bp
 from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import (
@@ -34,15 +34,25 @@ _NAV_CACHE_MAX = 4096
 _TRADING_DATES_LRU_MAX = 64
 _TRADING_DATES_TTL_S = 3600.0
 _ETF_IOPV_CHUNK = 200
+_CB_DEFAULT_FACE_VALUE_E4: int = 1_000_000  # SH/SZ convertible & exchangeable bonds: statutory face value 100 CNY
+_INT64_MAX_F: float = float(INT64_MAX)
 
 
 def _opt_int(v: Any) -> int | None:
     if v is None or isinstance(v, bool):
         return None
-    try:
-        return int(v)
-    except (TypeError, ValueError):
+    if isinstance(v, float) and not (math.isfinite(v) and -_INT64_MAX_F <= v <= _INT64_MAX_F):
         return None
+    try:
+        iv = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if INT64_MIN <= iv <= INT64_MAX else None
+
+
+def _opt_pos_int(v: Any) -> int | None:
+    iv = _opt_int(v)
+    return iv if iv is not None and iv > 0 else None
 
 
 def _opt_str(v: Any) -> str | None:
@@ -341,7 +351,23 @@ class RefDataHub:
 
         bond = dto.bond
         face_value_e4 = float_to_e4(bond.get("face_value"))
+        if face_value_e4 is not None and face_value_e4 <= 0:
+            face_value_e4 = None  # old-Agent -1.0 sentinel guard (#6-5)
         issue_price_e4 = float_to_e4(bond.get("issue_price"))
+        if issue_price_e4 is not None and issue_price_e4 <= 0:
+            issue_price_e4 = None
+        payments_per_year = _opt_pos_int(bond.get("payments_per_year"))
+        circulation = _opt_pos_int(bond.get("circulation"))
+        # Old Agents ship simulation sentinels (-1/0/DBL_MAX) without field errors: never cache them for the day.
+        sentinel_hit = any(
+            bond.get(key) is not None and cleaned is None
+            for key, cleaned in (
+                ("face_value", face_value_e4),
+                ("issue_price", issue_price_e4),
+                ("payments_per_year", payments_per_year),
+                ("circulation", circulation),
+            )
+        )
 
         cb_state = dto.cb_state
         conv_price_e4: int | None = None
@@ -357,7 +383,7 @@ class RefDataHub:
                 conv_price_e4 = None
                 under = None
 
-        if fetched_fresh and cb_state in ("OK", "SKIPPED") and not dto.errors:
+        if fetched_fresh and cb_state in ("OK", "SKIPPED") and not dto.errors and not sentinel_hit:
             self._bond_static_cache[(canon, day)] = dto
 
         bond_last_e4: int | None = None
@@ -368,7 +394,8 @@ class RefDataHub:
             snaps = await self._quotes.fetch_ticks([canon, under])
             bond_last_e4 = snaps[canon].last_e4 if canon in snaps else None
             underlying_last_e4 = snaps[under].last_e4 if under in snaps else None
-            cval_e4 = conv_value_e4(face_value_e4, underlying_last_e4, conv_price_e4)
+            face_for_val = face_value_e4 if face_value_e4 is not None else _CB_DEFAULT_FACE_VALUE_E4
+            cval_e4 = conv_value_e4(face_for_val, underlying_last_e4, conv_price_e4)
             if cval_e4 is not None and bond_last_e4 is not None and bond_last_e4 > 0:
                 premium_bp = ratio_bp(bond_last_e4 - cval_e4, cval_e4)
 
@@ -391,8 +418,8 @@ class RefDataHub:
             industry=_opt_str(bond.get("industry")),
             exch_city=_opt_str(bond.get("exch_city")),
             underlying_symbol=under,
-            payments_per_year=_opt_int(bond.get("payments_per_year")),
-            circulation=_opt_int(bond.get("circulation")),
+            payments_per_year=payments_per_year,
+            circulation=circulation,
             is_municipal=_opt_bool(bond.get("is_municipal")),
             field_errors=dict(dto.errors) if dto.errors else None,
         )

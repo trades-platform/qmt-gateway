@@ -5,6 +5,8 @@ export interface PopoverProps {
   onClose: () => void;
   /** 面板对齐触发元素的哪一侧 */
   align?: "left" | "right";
+  /** 浮层无障碍名称（role="dialog" 的 aria-label） */
+  ariaLabel?: string;
   children: ReactNode;
 }
 
@@ -12,7 +14,7 @@ export interface PopoverProps {
  * 轻量锚定浮层：父元素需 `position: relative`（`.popover-wrap`）。
  * 点击外部或 Esc 关闭。
  */
-export function Popover({ open, onClose, align = "left", children }: PopoverProps): ReactNode {
+export function Popover({ open, onClose, align = "left", ariaLabel, children }: PopoverProps): ReactNode {
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -39,7 +41,12 @@ export function Popover({ open, onClose, align = "left", children }: PopoverProp
 
   if (!open) return null;
   return (
-    <div ref={ref} className={`popover-panel${align === "right" ? " right" : ""}`} role="dialog">
+    <div
+      ref={ref}
+      className={`popover-panel${align === "right" ? " right" : ""}`}
+      role="dialog"
+      aria-label={ariaLabel}
+    >
       {children}
     </div>
   );

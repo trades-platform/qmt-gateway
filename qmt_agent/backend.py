@@ -6,7 +6,7 @@ import threading
 
 from qmt_agent.constants import E_QMT_API_UNAVAILABLE, E_QMT_EXCEPTION
 from qmt_agent.methods import RpcError
-from qmt_agent.normalize import _clean_int
+from qmt_agent.normalize import _DBL_SENTINEL_ABS, _clean_int, _unwrap_scalar
 from qmt_agent.resolver import LAYER_X
 
 _SIG_MARKERS = (
@@ -34,14 +34,22 @@ def _is_sig_mismatch(exc):
 
 
 def _valid_bond_value(v):
-    if v is None or type(v) is bool:
-        return False
-    if isinstance(v, (int, float)):
-        return math.isfinite(float(v)) and v != 0
-    if isinstance(v, str):
-        return bool(v.strip())
+    """Form-discovery ``accept`` for get_bond_*: reject None/bool, non-positive/sentinel numbers, blank strings."""
     if isinstance(v, (list, tuple, dict, set)):
         return len(v) > 0
+    v = _unwrap_scalar(v)
+    if v is None or type(v) is bool:
+        return False
+    if isinstance(v, (bytes, bytearray)):
+        return bool(bytes(v).decode("gbk", errors="replace").strip())
+    if isinstance(v, str):
+        return bool(v.strip())
+    if isinstance(v, (int, float)) or (hasattr(v, "__float__") and not hasattr(v, "__index__")):
+        try:
+            f = float(v)
+        except (OverflowError, TypeError, ValueError):
+            return False
+        return math.isfinite(f) and 0.0 < f < _DBL_SENTINEL_ABS
     return True
 
 
@@ -297,11 +305,12 @@ class RealQmtBackend(QmtBackend):
         return bool(r)
 
     def get_trade_detail_data(self, broker_account_id, account_type, data_type):
+        # V-02 (#6): official 4th positional is ``strategyName: str``; real Big-QMT rejects ``C`` there (TypeError).
         r, _, _ = self._invoke(
             "get_trade_detail_data",
             (
-                (broker_account_id, account_type, data_type, self._C),
                 (broker_account_id, account_type, data_type),
+                (broker_account_id, account_type, data_type, self._C),
             ),
         )
         return list(r) if r else []
@@ -438,20 +447,19 @@ class RealQmtBackend(QmtBackend):
         if canonical == "get_bond_market":
             r, _, _ = self._invoke(canonical, ((symbol,), (inst,)), accept=_valid_bond_value)
             return r
-        if canonical == "get_bond_facevalue":
-            r, _, idx = self._invoke(
-                canonical,
-                ((inst, mkt), (symbol, mkt)),
-                accept=_valid_bond_value,
-            )
+        with self._lock:
+            bidx = self._bond2_idx
+        if bidx is None:
+            # Any get_bond_* with a real value pins the 2-arg form; sentinels never reach _form_cache.
+            r, api, idx = self._invoke(canonical, ((inst, mkt), (symbol, mkt)), accept=_valid_bond_value)
             if _valid_bond_value(r):
                 with self._lock:
                     self._bond2_idx = idx
+                    # Later calls pass the single pinned form, so its cached position is 0.
+                    self._form_cache[(canonical, None)] = (api.layer, 0)
             return r
-        with self._lock:
-            bidx = self._bond2_idx
         args = (symbol, mkt) if bidx == 1 else (inst, mkt)
-        r, _, _ = self._invoke(canonical, (args,))
+        r, _, _ = self._invoke(canonical, (args,), accept=_valid_bond_value)
         return r
 
     def get_cb_info(self, symbol):

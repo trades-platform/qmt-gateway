@@ -214,9 +214,14 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
               {selected === def.id && def.params_hint ? (
                 <textarea
                   className="probe-params"
-                  rows={3}
+                  rows={Math.min(7, Math.max(3, (paramsText[def.id] ?? hintText(def)).split("\n").length))}
                   spellCheck={false}
                   aria-label={`${def.id} params`}
+                  title={
+                    def.id === "get_market_data"
+                      ? "start_time/end_time: '' | YYYYMMDD | YYYYMMDDHHMMSS；设区间后将 count 改为 -1 或 null 取区间内全部 K 线（否则仅取最近 count 根）"
+                      : undefined
+                  }
                   value={paramsText[def.id] ?? hintText(def)}
                   onChange={(e) => setParamsText((p) => ({ ...p, [def.id]: e.target.value }))}
                   onClick={(e) => e.stopPropagation()}

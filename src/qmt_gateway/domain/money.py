@@ -16,6 +16,16 @@ _DEC_ONE = Decimal("1")
 MAX_VALID_LIMIT_PRICE_E4: int = 1_000_000 * E4
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
+_DEC_INT64_MIN = Decimal(INT64_MIN)
+_DEC_INT64_MAX = Decimal(INT64_MAX)
+
+
+def _dec_to_int64(dec: Decimal) -> int | None:
+    """ROUND_HALF_UP a finite Decimal into int64; range-checked as Decimal so DBL_MAX never builds a 313-digit int."""
+    q = dec.to_integral_value(rounding=ROUND_HALF_UP)
+    if q < _DEC_INT64_MIN or q > _DEC_INT64_MAX:
+        return None
+    return int(q)
 
 
 def to_e4(value: str | Decimal) -> int:
@@ -50,11 +60,7 @@ def float_to_e4(value: float | int | None) -> int | None:
         return res
     if not math.isfinite(value):
         return None
-    dec = Decimal(repr(float(value))) * _DEC_E4
-    res = int(dec.to_integral_value(rounding=ROUND_HALF_UP))
-    if res < INT64_MIN or res > INT64_MAX:
-        return None
-    return res
+    return _dec_to_int64(Decimal(repr(float(value))) * _DEC_E4)
 
 
 def e4_to_float(value_e4: int) -> float:
@@ -100,11 +106,23 @@ def float_ratio_to_bp(value: float | int | None, scale: float = 1.0) -> int | No
     """Convert broker maintenance ratio float with scale to basis points (2.35 -> 23500)."""
     if value is None or isinstance(value, bool):
         return None
-    fv = float(value)
-    if not math.isfinite(fv):
+    try:
+        fscale = float(scale)
+    except (TypeError, ValueError, OverflowError):
         return None
-    dec = Decimal(repr(fv)) * Decimal(repr(float(scale))) * _DEC_E4
-    return int(dec.to_integral_value(rounding=ROUND_HALF_UP))
+    if not math.isfinite(fscale):
+        return None
+    if isinstance(value, int):
+        dec_v = Decimal(value)
+    else:
+        try:
+            fv = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(fv):
+            return None
+        dec_v = Decimal(repr(fv))
+    return _dec_to_int64(dec_v * Decimal(repr(fscale)) * _DEC_E4)
 
 
 def float_to_e8(value: float | int | None) -> int | None:
@@ -118,11 +136,7 @@ def float_to_e8(value: float | int | None) -> int | None:
         return res
     if not math.isfinite(value):
         return None
-    dec = Decimal(repr(float(value))) * _DEC_E8
-    res = int(dec.to_integral_value(rounding=ROUND_HALF_UP))
-    if res < INT64_MIN or res > INT64_MAX:
-        return None
-    return res
+    return _dec_to_int64(Decimal(repr(float(value))) * _DEC_E8)
 
 
 def ratio_bp(delta_e4: int, base_e4: int) -> int | None:
