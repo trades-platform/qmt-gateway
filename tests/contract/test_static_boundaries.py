@@ -58,14 +58,13 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
                     attr_arg = node.args[1]
                     if not isinstance(attr_arg, ast.Constant):
                         # Only permitted in normalize.py constant table iteration, compat/sockopts constant tuples,
-                        # transport_zmq constant option tuples, __init__.py collect_api, resolver.py, and mock_host.py
+                        # transport_zmq constant option tuples, __init__.py collect_api, and resolver.py
                         assert p.name in (
                             "normalize.py",
                             "sockopts.py",
                             "transport_zmq.py",
                             "__init__.py",
                             "resolver.py",
-                            "mock_host.py",
                         ), f"non-constant getattr in {p}:{node.lineno}"
 
 

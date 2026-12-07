@@ -54,7 +54,7 @@ def _valid_bond_value(v):
 
 
 class QmtBackend(object):
-    """Abstract QMT host API backend (implemented by RealQmtBackend and MockQmtBackend)."""
+    """Abstract QMT host API backend (implemented by RealQmtBackend)."""
 
     # ---- Trading ----
 

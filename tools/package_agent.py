@@ -12,7 +12,7 @@ import re
 from typing import Any
 import zipfile
 
-BUNDLE_EXCLUDE = frozenset(("mock_backend.py", "mock_host.py", "entry_template.py"))
+BUNDLE_EXCLUDE = frozenset(("entry_template.py",))
 _STRATEGY_BEGIN = "# --- QGW-STRATEGY-BEGIN ---"
 _STRATEGY_END = "# --- QGW-STRATEGY-END ---"
 

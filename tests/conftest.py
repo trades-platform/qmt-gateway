@@ -18,7 +18,7 @@ if sys.platform == "win32":
 
 @pytest.fixture(autouse=True)
 def _isolate_process_state() -> Iterator[None]:
-    """Restore sys.getswitchinterval(), clean up sys._qgw_agents, and warn on leaked threads."""
+    """Restore sys.getswitchinterval(), clean up sys._qgw_agents, and warn on leaked agent threads."""
     before_iv = sys.getswitchinterval()
     yield
     reg = getattr(sys, "_qgw_agents", None)
@@ -33,14 +33,10 @@ def _isolate_process_state() -> Iterator[None]:
     if sys.getswitchinterval() != before_iv:
         sys.setswitchinterval(before_iv)
 
-    leaked = [
-        t
-        for t in threading.enumerate()
-        if t.is_alive() and (t.name.startswith("qgw-") or t.name.startswith("mock-"))
-    ]
+    leaked = [t for t in threading.enumerate() if t.is_alive() and t.name.startswith("qgw-")]
     if leaked:
         for t in leaked:
             t.join(2.0)
         still_alive = [t.name for t in leaked if t.is_alive()]
         if still_alive:
-            warnings.warn(f"Leaked agent/mock threads after test: {still_alive}", RuntimeWarning, stacklevel=1)
+            warnings.warn(f"Leaked agent threads after test: {still_alive}", RuntimeWarning, stacklevel=1)
