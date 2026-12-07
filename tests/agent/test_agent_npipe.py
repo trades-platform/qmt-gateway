@@ -7,23 +7,17 @@ sentinels, fault injection); Windows additionally drives the real ``_winapi`` ba
 
 import gc
 import os
-import socket
 import sys
 import threading
 import time
 import unittest
 from unittest import mock
 
-import qmt_agent
-from qmt_agent import link as qmt_link
 from qmt_agent import transport_npipe
-from qmt_agent.codec import decode_envelope, encode_envelope
-from qmt_agent.compat import mono, now_us, parse_gateway_endpoint, parse_gateway_url
+from qmt_agent.compat import mono, parse_gateway_endpoint, parse_gateway_url
 from qmt_agent.config import AgentConfig, AgentConfigError
-from qmt_agent.constants import E_AUTH_FAILED, PROTOCOL_VERSION
 from qmt_agent.framing import ConnectError, FrameDecoder, TransportClosed, encode_frame
-from qmt_agent.link import Conn, GatewayFailover
-from qmt_agent.mock_backend import MockQmtBackend
+from qmt_agent.link import GatewayFailover
 from qmt_agent.transport_npipe import SyncNamedPipeTransport, set_default_pipe_io
 from tests.agent.fake_npfs import FakeAgentPipeIo, FakeNpfs, FakePipeServer
 from tests.agent.npipe_cases import NPIPE_URI_ACCEPT, NPIPE_URI_REJECT
@@ -48,39 +42,6 @@ def _cfg(agent_id, url, **overrides):
     }
     base.update(overrides)
     return base
-
-
-def _ack_env():
-    return {
-        "v": PROTOCOL_VERSION,
-        "t": "register_ack",
-        "id": 1,
-        "ts_us": now_us(),
-        "p": {
-            "session_id": "s-np",
-            "link_epoch": 3,
-            "instance_gen": 1,
-            "codec": "json",
-            "last_aseq": 0,
-            "hb_interval_ms": 1000,
-            "hb_timeout_ms": 5000,
-            "max_frame_bytes": 33554432,
-            "server_us": now_us(),
-            "node_id": "1",
-        },
-    }
-
-
-def _auth_fail_env(code=E_AUTH_FAILED):
-    return {"v": PROTOCOL_VERSION, "t": "auth_fail", "ts_us": now_us(), "e": {"code": code, "msg": "nope"}}
-
-
-def _dead_tcp_url():
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return "tcp://127.0.0.1:%d" % port
 
 
 def _unique(prefix):
@@ -545,248 +506,6 @@ class TestSyncNamedPipeTransport(_NpipeTestBase):
             t.connect(0.1)
         self.assertIn("require Windows", str(ctx.exception))
         self.assertTrue(t.is_closed())
-
-
-class _ResidentHarness(_NpipeTestBase):
-    def setUp(self):
-        _NpipeTestBase.setUp(self)
-        npfs = self.npfs
-        set_default_pipe_io(lambda: FakeAgentPipeIo(npfs, pid=777))
-        self._bes = []
-
-    def tearDown(self):
-        try:
-            _NpipeTestBase.tearDown(self)
-        finally:
-            for be in self._bes:
-                be.stop()
-
-    def boot(self, agent_id, url, **ov):
-        be = MockQmtBackend(accounts=[dict(a) for a in ACCOUNTS])
-        self._bes.append(be)
-        return qmt_agent.boot(None, AgentConfig(_cfg(agent_id, url, **ov)), backend=be)
-
-    def pump_until(self, rt, pred, timeout_s=5.0):
-        deadline = mono() + timeout_s
-        while mono() < deadline:
-            rt.pump_once(0.005)
-            if pred():
-                return True
-        return False
-
-
-class _EnvReader(object):
-    """Non-blocking envelope reader over a FakeServerConn with a persistent frame decoder."""
-
-    def __init__(self, conn):
-        self.conn = conn
-        self.dec = FrameDecoder(1 << 26)
-        self.envs = []
-
-    def poll(self):
-        while True:
-            chunk = self.conn.recv(1 << 20, 0.005)
-            if not chunk:
-                break
-            self.dec.feed(chunk)
-        while True:
-            payload = self.dec.pop_frame()
-            if payload is None:
-                break
-            self.envs.append(decode_envelope(payload)[0])
-        return self.envs
-
-    def has(self, pred):
-        return any(pred(e) for e in self.poll())
-
-
-def _try_accept(srv, box):
-    if not any(op is None or op.st.done for _h, op in srv.listeners):
-        return False
-    box.append(srv.accept(timeout_s=0.0))
-    return True
-
-
-class TestFailoverResident(_ResidentHarness):
-    def test_failover_tcp_to_npipe_after_three_connect_failures(self):
-        name = _unique("np-fo")
-        srv = self.server(name)
-        url = "npipe://./pipe/%s" % name
-        rt = self.boot("np-fo", _dead_tcp_url(), gateway_fallback_urls=[url])
-        box = []
-        self.assertTrue(self.pump_until(rt, lambda: _try_accept(srv, box), timeout_s=15.0))
-        conn = box[0]
-        self.assertEqual(rt.link.failover.failovers, 1)
-        self.assertEqual(rt.link.failover.current_url(), url)
-        rd = _EnvReader(conn)
-        self.assertTrue(self.pump_until(rt, lambda: rd.has(lambda e: e.get("t") == "register")))
-        conn.send(encode_frame(encode_envelope(_ack_env())))
-        self.assertTrue(self.pump_until(rt, lambda: rt.link.current is not None and rt.link.current.live))
-        is_alert = lambda e: e.get("t") == "alert" and e["p"].get("code") == "TRANSPORT_FAILOVER"  # noqa: E731
-        self.assertTrue(self.pump_until(rt, lambda: rd.has(is_alert)))
-        alert = [e for e in rd.envs if is_alert(e)][-1]["p"]
-        self.assertEqual(alert["level"], "INFO")
-        self.assertEqual(alert["data"]["to"], url)
-        info = rt.sys_info()
-        self.assertEqual((info["gateway_url_active"], info["transport_failovers"]), (url, 1))
-
-    def test_preauth_disconnects_trigger_failover_but_auth_fail_does_not(self):
-        name = _unique("np-auth")
-        alt = _unique("np-alt")
-        srv = self.server(name, backlog=2)
-        alt_srv = self.server(alt)
-        rt = self.boot("np-auth", "npipe://./pipe/%s" % name, gateway_fallback_urls=["npipe://./pipe/%s" % alt])
-        for _ in range(4):
-            box = []
-            self.assertTrue(self.pump_until(rt, lambda: _try_accept(srv, box)))
-            conn = box[0]
-            rd = _EnvReader(conn)
-            self.assertTrue(self.pump_until(rt, lambda: rd.has(lambda e: e.get("t") == "register")))
-            conn.send(encode_frame(encode_envelope(_auth_fail_env())))
-            self.assertTrue(self.pump_until(rt, lambda: rt.pump.last_disconnect_reason == "auth_fail"))
-            rt.pump.last_disconnect_reason = None
-            rt.pump.backoff_until = 0.0
-            conn.close()
-        self.assertEqual(rt.link.failover.failovers, 0)
-        for _ in range(3):
-            box = []
-            self.assertTrue(self.pump_until(rt, lambda: _try_accept(srv, box)))
-            box[0].close()
-            self.assertTrue(self.pump_until(rt, lambda: rt.pump.conn is None))
-        self.assertTrue(self.pump_until(rt, lambda: rt.link.failover.failovers == 1))
-        box = []
-        self.assertTrue(self.pump_until(rt, lambda: _try_accept(alt_srv, box)))
-        self.assertEqual(rt.link.failover.current_url(), "npipe://./pipe/%s" % alt)
-
-
-class TestFailoverOutage(_ResidentHarness):
-    def test_full_outage_keeps_backoff_growing_and_merges_failover_alerts(self):
-        primary = _dead_tcp_url()
-        missing = "npipe://./pipe/%s" % _unique("np-gone")
-        rt = self.boot("np-outage", primary, gateway_fallback_urls=[missing])
-        fo = rt.link.failover
-        self.assertTrue(self.pump_until(rt, lambda: fo.failovers >= 4, timeout_s=15.0))
-        # Only the first switch (to the untried npipe) resets the backoff; after wrapping around it keeps growing
-        # towards reconnect.cap_s instead of cycling attempt 0..2 at the 50ms floor.
-        self.assertGreaterEqual(rt.link._backoff.attempt, 6)
-        pending = [a for a in rt._pending_alerts if a[0] == "TRANSPORT_FAILOVER"]
-        self.assertEqual(len(pending), 1)
-        _code, msg, level, data = pending[0]
-        self.assertEqual(level, "INFO")
-        self.assertEqual((data["initial_from"], data["to"]), (primary, fo.current_url()))
-        self.assertEqual(data["switches"], fo.failovers)
-        self.assertIn("%d switches while offline" % fo.failovers, msg)
-
-    def test_register_ack_hi_overflow_still_marks_endpoint_reachable(self):
-        rt = self.boot("np-ackovf", _dead_tcp_url(), gateway_fallback_urls=["npipe://./pipe/%s" % _unique("np-x")])
-        link = rt.link
-        link.failover.streak = 2
-        closed = []
-
-        class _Transport(object):
-            def set_max_frame_bytes(self, n):
-                pass
-
-            def close(self, reason):
-                closed.append(reason)
-
-        class _FullSched(object):
-            def push_hi(self, item, size):
-                return False
-
-        conn = Conn(99, _Transport(), _FullSched(), 65536)
-        with link.emit_lock:
-            link.retx.append((1, "order_update", {}))
-        link._handle_register_ack(conn, _ack_env())
-        self.assertEqual(closed, ["hi_overflow"])
-        self.assertFalse(conn.live)
-        # A local RetxBuffer replay overflow is not a transport failure: the ack proved the endpoint reachable.
-        self.assertTrue(conn.acked)
-        self.assertEqual(link.failover.streak, 0)
-
-
-class TestFailoverThreaded(_ResidentHarness):
-    def _direct_rt(self, agent_id, url, **ov):
-        be = MockQmtBackend(accounts=[dict(a) for a in ACCOUNTS])
-        self._bes.append(be)
-        ov.setdefault("gil_switch_interval_s", None)
-        cfg = AgentConfig(_cfg(agent_id, url, dispatch_mode="direct", subscribe_thread="any", **ov))
-        rt = qmt_agent.AgentRuntime(cfg, be)
-        be.attach_runtime(rt)
-        return rt
-
-    def test_direct_mode_handshake_timeout_fails_over_from_silent_gateway(self):
-        silent = _unique("np-silent")
-        alt = _unique("np-alt")
-        self.server(silent, backlog=3)  # accepts at the pipe level but never answers register
-        alt_srv = self.server(alt)
-        alt_url = "npipe://./pipe/%s" % alt
-        rt = self._direct_rt("np-hs", "npipe://./pipe/%s" % silent, gateway_fallback_urls=[alt_url])
-        with mock.patch.object(qmt_link, "HANDSHAKE_TIMEOUT_S", 0.2):
-            rt.start()
-            try:
-                conn = alt_srv.accept(timeout_s=20.0)
-                self.assertEqual(decode_envelope(conn.recv_frame(timeout_s=3.0))[0]["t"], "register")
-                conn.send_frame(encode_envelope(_ack_env()))
-                deadline = mono() + 5.0
-                while mono() < deadline and not (rt.link.current is not None and rt.link.current.live):
-                    time.sleep(0.01)
-                self.assertTrue(rt.link.current is not None and rt.link.current.live)
-                self.assertEqual((rt.link.failover.current_url(), rt.link.failover.failovers), (alt_url, 1))
-            finally:
-                rt.stop_sync("test_done", timeout_s=3.0)
-
-    def test_direct_mode_local_stop_during_connect_is_not_a_transport_failure(self):
-        name = _unique("np-stopc")
-        self.server(name, backlog=1)
-        occupant = self.client(name)
-        occupant.connect(1.0)  # the only instance is taken: the agent's connect() spins on PIPE_BUSY
-        rt = self._direct_rt(
-            "np-stopc", "npipe://./pipe/%s" % name, io_timeout_s=3.0, gateway_fallback_urls=[_dead_tcp_url()]
-        )
-        rt.start()
-        try:
-            deadline = mono() + 2.0
-            while rt.link._active_transport is None and mono() < deadline:
-                time.sleep(0.005)
-            self.assertIsNotNone(rt.link._active_transport)
-            time.sleep(0.1)
-        finally:
-            rt.stop_sync("test_done", timeout_s=3.0)
-        rt.link.link_thread.join(3.0)
-        self.assertFalse(rt.link.link_thread.is_alive())
-        self.assertEqual(rt.link.failover.streak, 0)
-        self.assertEqual([a for a in rt._pending_alerts if a[0] == "TRANSPORT_FAILOVER"], [])
-
-    def test_direct_mode_link_loop_failover_to_npipe(self):
-        name = _unique("np-direct")
-        srv = self.server(name)
-        url = "npipe://./pipe/%s" % name
-        be = MockQmtBackend(accounts=[dict(a) for a in ACCOUNTS])
-        self._bes.append(be)
-        cfg = AgentConfig(_cfg("np-direct", _dead_tcp_url(), dispatch_mode="direct", subscribe_thread="any",
-                               gil_switch_interval_s=None, gateway_fallback_urls=[url]))
-        rt = qmt_agent.AgentRuntime(cfg, be)
-        be.attach_runtime(rt)
-        rt.start()
-        try:
-            conn = srv.accept(timeout_s=15.0)
-            frame = decode_envelope(conn.recv_frame(timeout_s=3.0))[0]
-            self.assertEqual(frame["t"], "register")
-            conn.send_frame(encode_envelope(_ack_env()))
-            deadline = mono() + 5.0
-            while mono() < deadline and not (rt.link.current is not None and rt.link.current.live):
-                time.sleep(0.01)
-            self.assertTrue(rt.link.current is not None and rt.link.current.live)
-            self.assertEqual(rt.link.failover.failovers, 1)
-            seen = []
-            while mono() < deadline and not seen:
-                env = decode_envelope(conn.recv_frame(timeout_s=3.0))[0]
-                if env.get("t") == "alert" and env["p"].get("code") == "TRANSPORT_FAILOVER":
-                    seen.append(env)
-            self.assertTrue(seen)
-        finally:
-            rt.stop_sync("test_done", timeout_s=3.0)
 
 
 class _FakeProbeOv(object):

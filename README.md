@@ -81,16 +81,7 @@ uv run python -m qmt_gateway -c config/gateway.example.yaml
 
 ## Web Workbench (Phase 2A)
 
-The optional Web Workbench runs on the same process and asyncio loop as `GatewayService` (requires the `[web]` extra).
-
-### One-Command Demo (Dual Mock Agents + Live Simulated Quotes)
-
-```bash
-uv sync --all-extras --dev
-uv run --extra web python tools/run_workbench_demo.py
-```
-
-Open the printed `http://127.0.0.1:8780/#token=...` URL (or run `npm --prefix web run dev` for Vite hot reload against `127.0.0.1:8780`).
+The optional Web Workbench runs on the same process and asyncio loop as `GatewayService` (requires the `[web]` extra). It always talks to real big-QMT Agents; there is no mock/demo backend.
 
 ### Production CLI (`qmt-gateway-web`)
 
@@ -102,3 +93,5 @@ npm --prefix web ci && npm --prefix web run build
 QGW_WEB_TOKEN="replace_with_32_char_random_secret_token" \
   uv run --extra web qmt-gateway-web -c config/gateway.example.yaml --port 8780
 ```
+
+Open `http://127.0.0.1:8780/#token=<QGW_WEB_TOKEN>` (or run `npm --prefix web run dev` for Vite hot reload proxied to `127.0.0.1:8780`).

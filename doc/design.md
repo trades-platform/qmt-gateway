@@ -17,14 +17,14 @@
 | `UdsTransport`、行情 `ZmqXPubQuotePublisher`、策略侧 `multiplexed/split` 监听器 | | ✔ |
 | 协议层：`register` 鉴权、心跳、RPC、Agent 事件（`order_update/trade/order_error/quote`） | ✔ | |
 | 协议层：策略 `hello`、网络重放会话、策略心跳 | | ✔ |
-| 执行调度层 `qmt_agent/`（Py3.6 零依赖）+ `MockQmtBackend` | ✔ | |
+| 执行调度层 `qmt_agent/`（Py3.6 零依赖） | ✔ | |
 | 领域与核心层：AgentManager（账户四元组路由）、OMS、RiskEngine、EventBus、Reconciler、QuoteHub(Level-1 LVC)、SQLite WAL | ✔ | |
 | 管理与接入层：`GatewayService` Python async 服务接口（下单、撤单、行情订阅/快照/流、合约、K 线、账户事件查询与流、风控开关、对账） | ✔ | |
 | FastAPI / uvicorn 管理与调试 HTTP 接口、管理页 | | ✔ |
 | `StrategyHub`、`StrategyClient` SDK、策略断线撤单 | | ✔ |
 | 正式设计文档 `doc/design.md`（本文） | ✔ | |
 
-Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/ZMQ) → qmt_agent → MockQmtBackend / 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。
+Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/ZMQ) → qmt_agent → 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。仓库不提供任何 Mock/Demo QMT 后端或模拟行情/持仓数据，涉及宿主的验收一律在真实大 QMT 上进行。
 
 ### 0.2 术语表（消歧约定）
 
@@ -229,7 +229,7 @@ qmt-gateway/
 │   ├── sched.py                   # 线程版 DualPriorityScheduler
 │   ├── link.py                    # 连接代际、register、心跳、RetxBuffer、emit_lock
 │   ├── journal.py / dispatcher.py / methods.py / normalize.py
-│   ├── backend.py / mock_backend.py
+│   ├── backend.py
 │   └── entry_template.py          # 粘贴进 QMT 策略编辑器的入口
 ├── tests/
 │   ├── unit/ component/ agent/ e2e/ contract/ perf/
@@ -237,7 +237,7 @@ qmt-gateway/
 │   └── fixtures/wire_golden/      # 语言中立黄金向量（§12.8）
 ├── typings/_overlapped.pyi        # typeshed 缺失的 _overlapped 最小 stub（mypy --platform win32）
 ├── tools/
-│   ├── run_mock_agent.py / package_agent.py / gen_token.py
+│   ├── package_agent.py / gen_token.py
 │   ├── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
 │   └── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
 └── deploy/
@@ -1272,7 +1272,7 @@ def stop(ContextInfo):          # ContextInfo 校验：延迟到达的旧 stop �
 7. 核对宿主注入的 `account`/`accountType` 面板账户与 `config.accounts`，不一致时排入 `ACCOUNT_PANEL_MISMATCH` 告警。
 8. 输出部署指纹（#7）：`[qmt_agent] boot agent_id=… mode=… bundle_sha=<单文件 SHA 前 12 位，包模式为 pkg> version=… lease_gen=… accounts=<掩码>`，写入日志并在 `log_console_level != "OFF"` 时打印到 QMT 日志窗口，运维据此核对引擎未运行缓存的旧策略文件。
 
-### 5.11 `QmtBackend` 抽象与 `MockQmtBackend` / `MockQmtHost`
+### 5.11 `QmtBackend` 抽象与 `RealQmtBackend`
 
 ```python
 class QmtBackend(object):                          # qmt_agent/backend.py
@@ -1315,14 +1315,7 @@ class QmtBackend(object):                          # qmt_agent/backend.py
 ```
 `RealQmtBackend(context_info, resolver, g_ns, cfg)` 通过唯一通道 `_invoke()` 以纯位置参数调用宿主函数并缓存已确认形态（`set_auto_trade_callback` 兼容 `(C, enabled)`/`(enabled)`；`get_*_callback_cache` 兼容原地填充 `(list, C)` 与返回列表的 `(C)`）（唯一例外是 `get_market_data` 调用 Python 包装层 kwargs）：仅当 `resolver.all(canonical)` 为空时抛 `E_QMT_API_UNAVAILABLE`(3108)；已解析但所有形态签名不匹配时抛 `E_QMT_EXCEPTION`(3103)；缓存命中后只调用一次且异常原样上抛。`passorder` 在 `sync_strategy_remark=True` 且宿主已注入 `strategyRemark` 时同步设置并在 `finally` 恢复。`get_trade_detail_data` 形态序 `(acc, type, kind)` → `(acc, type, kind, C)`（V-02）；全部 11 个二参 `get_bond_*` 在 `_bond2_idx` 未定时均依次探测 `(inst, mkt)`/`(symbol, mkt)`，任一字段首个有效值即锁定 `_bond2_idx`（其后只传锁定的单一形态）；包括单参 `get_bond_market` 在内的全部 `get_bond_*` 均以 `_valid_bond_value`（先解包 numpy/Decimal/bytes 标量，再要求有限且 `0 < x < 1e300`、非空串）为 `accept`，哨兵结果不写入形态缓存。`get_credit_debts` 由无状态 `credit_debts_source()`（`resolver.has("get_unclosed_compacts")`）选源：有专用接口时仅以 `(acc, type)` 单一形态调用，异常原样上抛，非序列返回值（`None`/标量/字符串/dict）归一为 `[]`；否则回退 `get_trade_detail_data(acc, type, credit_compact_kind)`。
 
-`MockQmtBackend` 与 `MockQmtHost`（离线高保真双模式验证核心）：
-* **resident 仿真**：`MockQmtHost.run_init()` 检测到 resident 阻塞配置时改走 `start_resident()`：`init` 在 `mock-main` 上阻塞运行泵，引擎侧撮合/成交/回调改由 `mock-broker` 线程推进；`callback_delivery` 取 `cache_only`（默认，hook 永不派发）| `both` | `hooks_only`；`run_stop()` 从调用方线程（模拟 UI 线程）调用 `stop()` 并等待 `init` 返回。`MockQmtBackend.freeze_full_tick_time()` 固定 `get_full_tick` 时间戳用于指纹测试。
-* **M 线程仿真与宿主钩子注入**：`mock-main` 单线程串行投递全部回调与 `qgw_bridge_tick`。通过 `set_host_cb_sink` 绑定 `MockQmtHost` 后，引擎事件全部在 `mock-main` 线程上以只读 `__slots__=()` 的 `MockContextInfo` 调用策略命名空间真实钩子（`order_callback` 等），驱动真实 `RealQmtBackend`；未绑定时保持直连模式。
-* **pybind 仿真原语（`qmt_agent/mock_host.py`）**：`PybindFunc`（拒 kwargs、严格检查位置参个数）、`make_pybind_class`（无 `__dict__`）、`PybindEnum`（非 `int` 子类）、`PoisonAttr`（读属性抛 `UnicodeDecodeError`）。`MockContextInfo` 上的普通 Python 函数（如 `get_market_data_ex` 包装层）以 `staticmethod` 挂载，避免被绑定为实例方法。
-* **K 线区间**：`MockQmtBackend.get_market_data` 先按 `count` 生成合成 bar，仅在给出 `start_time/end_time`（`YYYYMMDD` 补 `000000`/`235959` 或 14 位）时再按闭区间裁剪（用于验证区间透传；仅接受 ASCII 数字，8 位日线索引按自然日比较）；未给区间时行为不变。
-* **撮合、两融与参考数据**：限价/市价撮合、分笔成交、`force_fill`、两融 8 业务及已了结合约保留（`m_eCompactStatus=50`）；`get_unclosed_compacts` 按官方形态只返回未了结合约、去掉 `m_eCompactStatus`、息费更名 `m_dRealCompactFare`（夹具显式给出 `m_dRealCompactFare` 时保留原值），`MockQmtBackend.get_credit_debts` 与 `MockQmtHost` 同源；`disable_api("get_unclosed_compacts")` 后宿主不注入该函数以仿真旧终端的 COMPACT 回退；`can_cancel_order`、ETF/板块/复权/日历/债券/转债/下载夹具与 hybrid 回调缓存。
-* **故障注入 API**（线程安全）：`drop_next`、`delay`、`duplicate`、`reorder_deal_before_order`、`passorder_raises`、`passorder_hang`、`order_error_next`、`junk_next`、`set_remark_max_len`、`hide_from_query`、`lose_after_passorder`、`cancel_returns`、`cancellable_returns`、`cancel_rejected_by_exchange`、`trade_amount_zero`、`same_sysid_cross_exchange`、`poison_attr`、`disconnect_link`、`crash_agent`、`timestamp_index_market_data`。
-* 可进程内运行，或经 `tools/run_mock_agent.py --host-mode {backend,pybind}` 及 `tools/run_sandbox_agent.py --mode {S1,S2}` 独立进程运行。
+`RealQmtBackend` 是唯一实现：仓库不提供 `MockQmtBackend` / `MockQmtHost` / Demo 后端（及原 `tools/run_mock_agent.py`、`tools/run_sandbox_agent.py`、`tools/run_workbench_demo.py`），也不内置任何模拟行情或持仓数据。凡依赖 QMT 宿主行为（撮合、回调、两融、参考数据、resident 泵与宿主线程模型）的验证一律在真实大 QMT 上进行（§18.1 `V-01..V-14` 与 `tools/qmt_probe/`）；离线测试只覆盖不依赖宿主的纯逻辑、协议、存储、传输、静态边界与打包。
 
 ### 5.12 Agent 配置（`agent.json` 或 `INLINE_CONFIG`，标准库 json 解析）
 
@@ -2957,7 +2950,9 @@ nssm start qmt-gateway
 
 ## 17. 测试矩阵（仅 Phase 1）与需求追溯
 
-层级：U=单元，C=组件（真实 socket/SQLite，进程内），E=端到端（`GatewayService` + 真 `qmt_agent` + `MockQmtBackend`），K=契约（黄金向量），P=性能，S=静态检查。时间相关用例使用可注入假时钟。端到端驱动方是 `GatewayService`（不依赖任何 Web 框架或策略 SDK）。
+层级：U=单元，C=组件（真实 socket/SQLite，进程内），E=端到端（`GatewayService` + 真 `qmt_agent` + 真实大 QMT，实机执行），K=契约（黄金向量），P=性能，S=静态检查。时间相关用例使用可注入假时钟。端到端驱动方是 `GatewayService`（不依赖任何 Web 框架或策略 SDK）。
+
+> 注：Mock/Demo QMT 后端及依赖它的离线用例已全部移除。下表中凡以 Mock 宿主执行的用例（T-AGT、T-ACC、T-E2E、T-P2B 等引用 Mock 的条目）改为在真实大 QMT 上实机验收，表内“通过”为移除前的历史记录。
 
 ### 17.1 静态与契约
 
@@ -3204,7 +3199,7 @@ nssm start qmt-gateway
 | T-P2B-13 | C | 撤单返回 `cancellable=False` 触发 `Reconciler._probe_order_at_broker` 收敛终态（零 `sys.dispatch_status`）、`cancel_precheck="off"` 反例、HTTP 403/503/501 映射 | 通过 |
 | T-P2B-14 | E | `test_e2e_full` 关键用例按 `{mock_backend, real_on_mock_host}` 双模式参数化全通 | 通过 |
 | T-P2B-15 | E | 沙箱子进程（S1 受限 `__builtins__` / S2 补丁 file I/O）加载单文件包完成下单成交、`log_mode=="memory"`、`SANDBOX_FILEIO_DISABLED`、零 token 泄漏 | 通过 |
-| T-P2B-16 | U | 单文件包可复现、Py3.6 AST 合法、无 `sys.path`/mock、无函数体内 `qmt_agent` 导入、子进程 Finder 去重 | 通过 |
+| T-P2B-16 | U | 单文件包可复现、Py3.6 AST 合法、无 `sys.path`、无函数体内 `qmt_agent` 导入、子进程 Finder 去重 | 通过 |
 | T-P2B-17 | C | Workbench 23 项探针契约（17 selftest + 6 手动固定夹具）与前端 vitest | 通过 |
 | T-P2B-18 | U | `_needs_main_timer()` 6 条件全覆盖、direct+any+WARNING 在 M 线程打印 stdout、`download_thread="main"` 在 M 线程执行 | 通过 |
 | T-P2B-19 | U/C | `_invoke` 空解析 3108 / 签名全不匹配 3103 / 缓存命中零重试 / 语义 TypeError 上抛 / accept 回退；Workbench 3108→SKIP vs 3103→FAIL | 通过 |
@@ -3340,7 +3335,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | M0 | 本文经复审 `APPROVED` 后发布为 `doc/design.md` | 文档入库；6 张 Mermaid 图渲染通过 |
 | M1 | `domain`（枚举、money、accounts、mapping、symbols、broker_tag、fingerprint、state_machine）、`storage`（DDL、UoW 双钩子、repos）、`transport/framing+sched` | T-MAP、T-FIX、T-TAG-01/05、T-OSM、T-FRM、T-SCH、T-DB-01/02 绿 |
 | M2 | 传输层 TCP + ZMQ（含连接上限）、协议层（信封、编解码、握手、重复实例探测、RPC、心跳、aseq） | T-TRN、T-ZMQ、T-PRO、T-AUT 绿 |
-| M3 | `qmt_agent` 全部（连接代际、调度器、RetxBuffer、投递日志、分派器、方法、规范化、注册表）+ `MockQmtBackend` + Py3.6 校验 | T-AGT 全绿；vermin 通过；python:3.6 容器通过 |
+| M3 | `qmt_agent` 全部（连接代际、调度器、RetxBuffer、投递日志、分派器、方法、规范化、注册表）+ Py3.6 校验 | T-AGT 全绿；vermin 通过；python:3.6 容器通过 |
 | M4 | AgentManager（四元组路由、就绪状态机）、OMS、EventBus、Reconciler（增量短路、宽限期、EOD） | T-ACC、T-SEQ、T-REC、T-DB-03/04/06/07、T-E2E-01/02 绿 |
 | M5 | RiskEngine、QuoteHub、`GatewayService`、配置加载与主入口 | T-RSK、T-QTE、T-SVC、T-CFG、T-E2E-03/04/05/08 绿 |
 | M6 | 契约黄金向量、混沌测试、性能基准、部署脚本（systemd/NSSM）、`tools/package_agent.py` | T-CON、T-STA、T-E2E-06/07、T-PERF 达标 |

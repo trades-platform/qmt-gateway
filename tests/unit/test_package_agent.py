@@ -1,4 +1,4 @@
-"""Unit tests for tools/package_agent.py single-file bundle & Finder deduplication (T-P2B-16)."""
+"""Unit tests for tools/package_agent.py zip package, single-file bundle & Finder deduplication (T-P2B-16)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,25 @@ import hashlib
 from pathlib import Path
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
-from tools.package_agent import BUNDLE_EXCLUDE, build_singlefile
+from tools.package_agent import BUNDLE_EXCLUDE, build_singlefile, package_agent
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AGENT_DIR = REPO_ROOT / "qmt_agent"
+
+
+def test_tools_package_agent(tmp_path: Path) -> None:
+    out_zip = tmp_path / "qmt_agent.zip"
+    package_agent(REPO_ROOT, out_zip)
+    assert out_zip.exists()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+    assert "qmt_agent/__init__.py" in names
+    assert "qmt_agent/transport_zmq.py" in names
+    assert "agent.example.json" in names
 
 
 def test_p2b_16_singlefile_reproducible_py36_and_clean(tmp_path: Path) -> None:
@@ -30,7 +42,7 @@ def test_p2b_16_singlefile_reproducible_py36_and_clean(tmp_path: Path) -> None:
     # Must parse cleanly under Python 3.6 grammar
     ast.parse(src1, filename="qmt_agent_singlefile.py", feature_version=(3, 6))
 
-    # Must not touch sys.path and must not embed mock modules or entry_template
+    # Must not touch sys.path and must not embed entry_template
     assert "sys.path" not in src1
     for excluded in BUNDLE_EXCLUDE:
         mod_stem = excluded[:-3]
