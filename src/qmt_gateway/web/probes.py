@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone, tzinfo
 import logging
 import math
@@ -13,6 +13,8 @@ from typing import Any
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import msgspec
+
 from qmt_gateway.constants import (
     E_INVALID_PARAM,
     E_METHOD_NOT_FOUND,
@@ -20,6 +22,7 @@ from qmt_gateway.constants import (
     E_QMT_DATA_NOT_READY,
     E_QMT_EXCEPTION,
     E_QMT_PERMISSION,
+    E_QUOTE_SOURCE_UNAVAILABLE,
     E_TIMEOUT,
 )
 from qmt_gateway.core.caller import CallerContext
@@ -476,6 +479,120 @@ def _has_ctrl_char(s: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in s)
 
 
+_NAME_LOOKUP_CONCURRENCY: int = 16
+_NAME_LOOKUP_CAP: int = 500
+_ETF_CODE_KEYS: tuple[str, ...] = ("symbol", "code", "stock_code", "componentCode", "stockCode")
+_ETF_NAME_KEYS: tuple[str, ...] = ("componentName", "name", "stockName")
+
+
+def _canon_or_none(raw_sym: Any) -> str | None:
+    if not isinstance(raw_sym, str) or not raw_sym.strip():
+        return None
+    try:
+        canon, _, _ = normalize_symbol(raw_sym)
+        return canon
+    except GatewayError:
+        return None
+
+
+def _row_symbol(row: dict[str, Any]) -> str | None:
+    sym = row.get("symbol")
+    if isinstance(sym, str) and sym.strip():
+        return sym.strip()
+    inst = row.get("instrument")
+    exch = row.get("exchange")
+    if isinstance(inst, str) and inst.strip() and isinstance(exch, str) and exch.strip():
+        return f"{inst.strip()}.{exch.strip()}"
+    return None
+
+
+def _etf_missing_constituent_symbols(constituents_raw: dict[str, Any]) -> list[str]:
+    existing = constituents_raw.get("names")
+    known_names = existing if isinstance(existing, dict) else {}
+    stocks = constituents_raw.get("stocks")
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_code: Any) -> None:
+        canon = _canon_or_none(raw_code)
+        if canon is None or canon in seen:
+            return
+        if isinstance(known_names.get(canon), str) and known_names[canon].strip():
+            return
+        seen.add(canon)
+        out.append(canon)
+
+    if isinstance(stocks, dict):
+        for k, v in stocks.items():
+            if isinstance(v, dict) and any(isinstance(v.get(nk), str) and v[nk].strip() for nk in _ETF_NAME_KEYS):
+                continue
+            _add(k)
+    elif isinstance(stocks, list):
+        for item in stocks:
+            if isinstance(item, str):
+                _add(item)
+            elif isinstance(item, dict):
+                if any(isinstance(item.get(nk), str) and item[nk].strip() for nk in _ETF_NAME_KEYS):
+                    continue
+                for ck in _ETF_CODE_KEYS:
+                    if isinstance(item.get(ck), str) and item[ck].strip():
+                        _add(item[ck])
+                        break
+    return out
+
+
+async def _lookup_one_name(
+    svc: GatewayService,
+    agent_id: str,
+    canon_sym: str,
+    sem: asyncio.Semaphore,
+) -> tuple[str, str | None]:
+    async with sem:
+        try:
+            detail = await svc.get_instrument_detail(WORKBENCH_CALLER, canon_sym)
+            if detail.name:
+                return canon_sym, detail.name
+        except GatewayError as exc:
+            if exc.code != E_QUOTE_SOURCE_UNAVAILABLE:
+                return canon_sym, None
+        except Exception:
+            return canon_sym, None
+
+        try:
+            res = await svc.diag_rpc(
+                WORKBENCH_CALLER,
+                "get_instrument_detail",
+                agent_id=agent_id,
+                params={"symbol": canon_sym},
+            )
+            detail = parse_instrument_detail(canon_sym, res.payload.get("detail") or {})
+            return canon_sym, detail.name or None
+        except Exception:
+            return canon_sym, None
+
+
+async def _resolve_symbol_names(
+    svc: GatewayService,
+    agent_id: str,
+    symbols: Iterable[str],
+) -> dict[str, str]:
+    """Best-effort batch name lookup for canonical/raw symbols missing names; never raises."""
+    todo: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        canon = _canon_or_none(raw)
+        if canon is not None and canon not in seen:
+            seen.add(canon)
+            todo.append(canon)
+            if len(todo) >= _NAME_LOOKUP_CAP:
+                break
+    if not todo:
+        return {}
+    sem = asyncio.Semaphore(_NAME_LOOKUP_CONCURRENCY)
+    pairs = await asyncio.gather(*(_lookup_one_name(svc, agent_id, s, sem) for s in todo))
+    return {sym: nm for sym, nm in pairs if nm}
+
+
 def _resolve_account(svc: GatewayService, agent_id: str, account_id: str | None) -> AccountInfo:
     if not account_id:
         raise GatewayError(E_INVALID_PARAM, "account_id is required for this probe")
@@ -705,6 +822,16 @@ async def run_probe(
             positions = await svc.get_positions(WORKBENCH_CALLER, acct.account_id, max_age_ms=-1)
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="query_positions", latency_us=dur))
+            missing_pos_syms = [p.symbol for p in positions if not p.name and p.symbol]
+            if missing_pos_syms:
+                pos_names = await _resolve_symbol_names(svc, req.agent_id, missing_pos_syms)
+                if pos_names:
+                    positions = [
+                        msgspec.structs.replace(p, name=pos_names[p.symbol])
+                        if (not p.name and p.symbol in pos_names)
+                        else p
+                        for p in positions
+                    ]
             result = {"positions": positions}
             summary = f"{len(positions)} positions"
 
@@ -713,6 +840,16 @@ async def run_probe(
             debts = await svc.get_debts(WORKBENCH_CALLER, acct.account_id, max_age_ms=-1)
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="query_debts", latency_us=dur))
+            missing_debt_syms = [d.symbol for d in debts if not d.name and d.symbol]
+            if missing_debt_syms:
+                debt_names = await _resolve_symbol_names(svc, req.agent_id, missing_debt_syms)
+                if debt_names:
+                    debts = [
+                        msgspec.structs.replace(d, name=debt_names[canon])
+                        if (not d.name and d.symbol and (canon := _canon_or_none(d.symbol)) and canon in debt_names)
+                        else d
+                        for d in debts
+                    ]
             result = {"debts": debts}
             summary = f"{len(debts)} debts"
 
@@ -725,13 +862,26 @@ async def run_probe(
             steps.append(ProbeStep(name="query_orders", latency_us=dur))
             raw_orders = res.payload.get("orders") or []
             enriched_orders: list[dict[str, Any]] = []
+            missing_order_syms: list[str] = []
             for item in raw_orders:
                 if isinstance(item, dict):
                     row = dict(item)
                     row["price_e4"] = float_to_e4(row.get("price"))
                     row["traded_price_e4"] = float_to_e4(row.get("traded_price"))
                     row["traded_amount_e4"] = float_to_e4(row.get("traded_amount"))
+                    if not row.get("name"):
+                        rsym = _row_symbol(row)
+                        if rsym:
+                            missing_order_syms.append(rsym)
                     enriched_orders.append(row)
+            if missing_order_syms:
+                order_names = await _resolve_symbol_names(svc, req.agent_id, missing_order_syms)
+                if order_names:
+                    for row in enriched_orders:
+                        if not row.get("name"):
+                            canon = _canon_or_none(_row_symbol(row))
+                            if canon and canon in order_names:
+                                row["name"] = order_names[canon]
             count = int(res.payload.get("count", len(enriched_orders)))
             total_seen = int(res.payload.get("total_seen", len(enriched_orders)))
             result = {"count": count, "total_seen": total_seen, "orders": enriched_orders}
@@ -746,13 +896,26 @@ async def run_probe(
             steps.append(ProbeStep(name="query_trades", latency_us=dur))
             raw_trades = res.payload.get("trades") or []
             enriched_trades: list[dict[str, Any]] = []
+            missing_trade_syms: list[str] = []
             for item in raw_trades:
                 if isinstance(item, dict):
                     row = dict(item)
                     row["price_e4"] = float_to_e4(row.get("price"))
                     row["amount_e4"] = float_to_e4(row.get("amount"))
                     row["commission_e4"] = float_to_e4(row.get("commission"))
+                    if not row.get("name"):
+                        rsym = _row_symbol(row)
+                        if rsym:
+                            missing_trade_syms.append(rsym)
                     enriched_trades.append(row)
+            if missing_trade_syms:
+                trade_names = await _resolve_symbol_names(svc, req.agent_id, missing_trade_syms)
+                if trade_names:
+                    for row in enriched_trades:
+                        if not row.get("name"):
+                            canon = _canon_or_none(_row_symbol(row))
+                            if canon and canon in trade_names:
+                                row["name"] = trade_names[canon]
             count = int(res.payload.get("count", len(enriched_trades)))
             total_seen = int(res.payload.get("total_seen", len(enriched_trades)))
             result = {"count": count, "total_seen": total_seen, "trades": enriched_trades}
@@ -906,11 +1069,26 @@ async def run_probe(
 
         elif req.probe == "etf_info":
             assert canon_sym is not None
-            info = await svc.get_etf_info(
-                WORKBENCH_CALLER, canon_sym, include_stocks=bool(validated_p["include_stocks"])
-            )
+            inc_stocks = bool(validated_p["include_stocks"])
+            info = await svc.get_etf_info(WORKBENCH_CALLER, canon_sym, include_stocks=inc_stocks)
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="etf_info", latency_us=dur))
+            if inc_stocks and isinstance(info.constituents_raw, dict):
+                missing_etf_syms = _etf_missing_constituent_symbols(info.constituents_raw)
+                if missing_etf_syms:
+                    etf_names = await _resolve_symbol_names(svc, req.agent_id, missing_etf_syms)
+                    if etf_names:
+                        merged_etf_names: dict[str, str] = {}
+                        prev_names = info.constituents_raw.get("names")
+                        if isinstance(prev_names, dict):
+                            merged_etf_names.update(
+                                {str(k): str(v) for k, v in prev_names.items() if isinstance(v, str) and v}
+                            )
+                        merged_etf_names.update(etf_names)
+                        info = msgspec.structs.replace(
+                            info,
+                            constituents_raw={**info.constituents_raw, "names": merged_etf_names},
+                        )
             result = info
             nav_s = f"{info.nav_e4 / 10000:.4f}" if info.nav_e4 is not None else "--"
             summary = f"{canon_sym} nav={nav_s} stocks={info.stocks_count}"
@@ -927,8 +1105,20 @@ async def run_probe(
             res = await svc.diag_rpc(WORKBENCH_CALLER, "get_sector_stocks", agent_id=req.agent_id, params=validated_p)
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="sector_stocks", latency_us=dur))
-            result = res.payload
-            syms = res.payload.get("symbols") or []
+            sec_payload = dict(res.payload)
+            syms = [str(s) for s in (sec_payload.get("symbols") or [])]
+            raw_sec_names = sec_payload.get("names")
+            sec_names: dict[str, str] = (
+                {str(k): str(v) for k, v in raw_sec_names.items() if isinstance(v, str) and v}
+                if isinstance(raw_sec_names, dict)
+                else {}
+            )
+            missing_sec_syms = [s for s in syms if s not in sec_names]
+            if missing_sec_syms:
+                sec_names.update(await _resolve_symbol_names(svc, req.agent_id, missing_sec_syms))
+            if sec_names:
+                sec_payload["names"] = sec_names
+            result = sec_payload
             summary = f"{validated_p['sector']} {len(syms)} symbols"
 
         elif req.probe == "divid_factors":
@@ -992,9 +1182,14 @@ async def run_probe(
             )
             dur = max(1, (time.perf_counter_ns() - t_all) // 1_000)
             steps.append(ProbeStep(name="download_history", latency_us=dur))
+            failed_syms = [str(entry[0]) for entry in job.failed if entry and entry[0]]
+            failed_names = await _resolve_symbol_names(svc, req.agent_id, failed_syms) if failed_syms else {}
             if job.state == "FAILED":
-                raise GatewayError(E_QMT_EXCEPTION, f"download job {job.job_id} failed", data={"failed": job.failed})
-            result = job
+                err_data: dict[str, Any] = {"failed": job.failed}
+                if failed_names:
+                    err_data["names"] = failed_names
+                raise GatewayError(E_QMT_EXCEPTION, f"download job {job.job_id} failed", data=err_data)
+            result = {**msgspec.to_builtins(job), "names": failed_names} if failed_names else job
             summary = f"{job.state} {job.done}/{job.total}"
 
         else:

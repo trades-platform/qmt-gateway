@@ -1151,6 +1151,13 @@ function buildPositions(r: unknown): Parts {
       sort: (x) => strSort(x["symbol"]),
       cell: (x) => textCell(x["symbol"], { mono: true }),
     },
+    {
+      id: "name",
+      title: "名称",
+      width: 100,
+      sort: (x) => strSort(x["name"]),
+      cell: (x) => textCell(x["name"]),
+    },
     { id: "total_qty", title: "总持仓", numeric: true, width: 88, sort: (x) => num(x["total_qty"]), cell: (x) => intCell(x["total_qty"]) },
     { id: "available_qty", title: "可用", numeric: true, width: 88, sort: (x) => num(x["available_qty"]), cell: (x) => intCell(x["available_qty"]) },
     { id: "frozen_qty", title: "冻结", numeric: true, width: 72, sort: (x) => num(x["frozen_qty"]), cell: (x) => intCell(x["frozen_qty"]) },
@@ -1189,8 +1196,8 @@ function buildPositions(r: unknown): Parts {
     hidden: ["account_id"],
     rowKey: (x, i) => `${String(x["account_id"] ?? "")}:${String(x["symbol"] ?? "")}#${i}`,
     sortableExtras: true,
-    searchPlaceholder: "搜索标的",
-    searchText: (x) => String(x["symbol"] ?? ""),
+    searchPlaceholder: "搜索标的 / 名称",
+    searchText: (x) => `${String(x["symbol"] ?? "")} ${String(x["name"] ?? "")}`,
     stats: [
       stat("总市值(元)", "Σ market_value_e4", mv === null ? dash() : amt(mv)),
       stat("总浮动盈亏(元)", "Σ unrealized_pnl_e4", pnl === null ? dash() : e4Cell(pnl, 2, { signed: true, tone: "sign" })),
@@ -1222,6 +1229,7 @@ function buildDebts(r: unknown): Parts {
     rows,
     [
       { id: "symbol", title: "标的", mono: true, sticky: true, width: 104, cell: (x) => textCell(x["symbol"], { mono: true }) },
+      { id: "name", title: "名称", width: 100, cell: (x) => textCell(x["name"]) },
       { id: "kind", title: "类型", width: 64, cell: (x) => enumCell(DEBT_KIND, x["kind"], { as: "tag" }) },
       { id: "compact_id", title: "合约编号", mono: true, width: 128, cell: (x) => textCell(x["compact_id"], { mono: true }) },
       { id: "open_date", title: "开仓日期", numeric: true, width: 96, cell: (x) => date8Cell(x["open_date"]) },
@@ -1233,8 +1241,8 @@ function buildDebts(r: unknown): Parts {
       { id: "interest_e4", title: "未还息费(元)", numeric: true, width: 112, cell: (x) => amt(x["interest_e4"]) },
     ],
     {
-      searchPlaceholder: "搜索标的 / 合约号",
-      searchText: (x) => `${String(x["symbol"] ?? "")} ${String(x["compact_id"] ?? "")}`,
+      searchPlaceholder: "搜索标的 / 名称 / 合约号",
+      searchText: (x) => `${String(x["symbol"] ?? "")} ${String(x["name"] ?? "")} ${String(x["compact_id"] ?? "")}`,
       facets: (x) => ({ kind: debtKind(x["kind"]) }),
       chips: [
         { id: "all", label: "全部" },
@@ -1343,6 +1351,13 @@ function buildOrders(r: unknown, ctx: BuildCtx): Parts {
       cell: symbolOf,
     },
     {
+      id: "name",
+      title: "名称",
+      width: 100,
+      consumes: ["name", "instrument_name"],
+      cell: (x) => textCell(x["name"] ?? x["instrument_name"]),
+    },
+    {
       id: "insert_time",
       title: "委托时间",
       rawKey: "insert_date / insert_time",
@@ -1423,9 +1438,9 @@ function buildOrders(r: unknown, ctx: BuildCtx): Parts {
   ];
   const table = buildTable(rows, defs, {
     hidden: ["raw", "broker_account_id", "account_type"],
-    searchPlaceholder: "搜索标的 / 合同号 / 备注",
+    searchPlaceholder: "搜索标的 / 名称 / 合同号 / 备注",
     searchText: (x) =>
-      `${String(x["symbol"] ?? x["instrument"] ?? "")} ${String(x["order_sys_id"] ?? "")} ${String(x["remark"] ?? "")}`,
+      `${String(x["symbol"] ?? x["instrument"] ?? "")} ${String(x["name"] ?? x["instrument_name"] ?? "")} ${String(x["order_sys_id"] ?? "")} ${String(x["remark"] ?? "")}`,
     facets: (x) => ({
       status: String(x["status"] ?? ""),
       session: remarkMatchesTag(x["remark"], tag) ? "1" : "0",
@@ -1466,6 +1481,13 @@ function buildTrades(r: unknown, ctx: BuildCtx): Parts {
       width: 104,
       consumes: ["symbol", "instrument", "exchange"],
       cell: symbolOf,
+    },
+    {
+      id: "name",
+      title: "名称",
+      width: 100,
+      consumes: ["name", "instrument_name"],
+      cell: (x) => textCell(x["name"] ?? x["instrument_name"]),
     },
     {
       id: "trade_time",
@@ -1529,9 +1551,9 @@ function buildTrades(r: unknown, ctx: BuildCtx): Parts {
   const fee = sumInt(rows, "commission_e4");
   const table = buildTable(rows, defs, {
     hidden: ["raw", "broker_account_id", "account_type"],
-    searchPlaceholder: "搜索标的 / 合同号 / 成交号 / 备注",
+    searchPlaceholder: "搜索标的 / 名称 / 合同号 / 成交号 / 备注",
     searchText: (x) =>
-      `${String(x["symbol"] ?? x["instrument"] ?? "")} ${String(x["order_sys_id"] ?? "")} ${String(x["trade_id"] ?? "")} ${String(x["remark"] ?? "")}`,
+      `${String(x["symbol"] ?? x["instrument"] ?? "")} ${String(x["name"] ?? x["instrument_name"] ?? "")} ${String(x["order_sys_id"] ?? "")} ${String(x["trade_id"] ?? "")} ${String(x["remark"] ?? "")}`,
     facets: (x) => ({ session: remarkMatchesTag(x["remark"], tag) ? "1" : "0" }),
     highlight: (x) => remarkMatchesTag(x["remark"], tag),
     chips: tag !== null ? [{ id: "all", label: "全部" }, ...sessionChips(tag)] : undefined,
@@ -1931,6 +1953,7 @@ const ETFI_CU: KvDef[] = [
 ];
 
 const ETF_CODE_KEYS = ["symbol", "code", "stock_code", "componentCode", "stockCode"] as const;
+const ETF_NAME_KEYS = ["componentName", "name", "stockName"] as const;
 const ETF_ALIASES: readonly {
   id: string;
   title: string;
@@ -1939,7 +1962,6 @@ const ETF_ALIASES: readonly {
   width: number;
   cell: (v: unknown) => Cell;
 }[] = [
-  { id: "name", title: "名称", keys: ["componentName", "name", "stockName"], width: 100, cell: (v) => textCell(v) },
   { id: "volume", title: "成份股数量", keys: ["volume", "componentVolume", "qty"], numeric: true, width: 96, cell: (v) => intCell(v) },
   {
     id: "flag",
@@ -2001,7 +2023,14 @@ function aliasValue(row: Rec, keys: readonly string[]): unknown {
   return undefined;
 }
 
-function buildEtfConstituentsTable(rows: Rec[]): TableVM {
+function buildEtfConstituentsTable(rows: Rec[], namesMap?: Rec): TableVM {
+  const presentNameKeys = ETF_NAME_KEYS.filter((k) => rows.some((r) => k in r));
+  const resolveName = (x: Rec): unknown => {
+    const inline = aliasValue(x, ETF_NAME_KEYS);
+    if (inline !== undefined && inline !== null && inline !== "") return inline;
+    const sym = str(x["symbol"]);
+    return sym && namesMap ? namesMap[sym] : undefined;
+  };
   const defs: ColDef[] = [
     {
       id: "symbol",
@@ -2012,12 +2041,18 @@ function buildEtfConstituentsTable(rows: Rec[]): TableVM {
       consumes: [...ETF_CODE_KEYS],
       cell: (x) => textCell(x["symbol"], { mono: true }),
     },
+    {
+      id: "name",
+      title: "名称",
+      rawKey: presentNameKeys.length > 0 ? presentNameKeys.join(" / ") : "names[symbol]",
+      consumes: ETF_NAME_KEYS,
+      width: 100,
+      cell: (x) => textCell(resolveName(x)),
+    },
   ];
-  let nameKeys: readonly string[] = [];
   for (const a of ETF_ALIASES) {
     const present = a.keys.filter((k) => rows.some((r) => k in r));
     if (present.length === 0) continue;
-    if (a.id === "name") nameKeys = present;
     defs.push({
       id: a.id,
       title: a.title,
@@ -2031,7 +2066,7 @@ function buildEtfConstituentsTable(rows: Rec[]): TableVM {
   return buildTable(rows, defs, {
     rowKey: (x, i) => `${String(x["symbol"])}#${i}`,
     searchPlaceholder: "搜索代码 / 名称",
-    searchText: (x) => `${String(x["symbol"])} ${String(aliasValue(x, nameKeys) ?? "")}`,
+    searchText: (x) => `${String(x["symbol"])} ${String(resolveName(x) ?? "")}`,
     unit: "只",
     empty: "无成份股",
   });
@@ -2041,6 +2076,7 @@ function buildEtfInfo(r: unknown): Parts {
   if (!isRecord(r)) return unrecognized();
   const raw = r["constituents_raw"];
   const stocks = parseEtfConstituents(isRecord(raw) ? raw["stocks"] : undefined);
+  const stockNames = isRecord(raw) && isRecord(raw["names"]) ? raw["names"] : undefined;
   const kpis = [
     stat("标的", "symbol", textCell(r["symbol"], { mono: true })),
     stat("单位净值 NAV", "nav_e4", e4Cell(r["nav_e4"], 4)),
@@ -2064,7 +2100,7 @@ function buildEtfInfo(r: unknown): Parts {
   );
   const tabs: SubTabVM[] = [{ id: "overview", label: "申赎概况", body: overview }];
   if (stocks.length > 0) {
-    tabs.push({ id: "stocks", label: `成份股清单 (${stocks.length})`, body: buildEtfConstituentsTable(stocks) });
+    tabs.push({ id: "stocks", label: `成份股清单 (${stocks.length})`, body: buildEtfConstituentsTable(stocks, stockNames) });
   }
   return { kpis, tabs };
 }
@@ -2098,23 +2134,31 @@ function marketOf(sym: string): Cell {
 function buildSectorStocks(r: unknown): Parts {
   if (!isRecord(r)) return unrecognized();
   const syms = strList(r["symbols"]);
+  const names = isRecord(r["names"]) ? r["names"] : {};
   const sh = syms.filter((s) => s.endsWith(".SH")).length;
   const sz = syms.filter((s) => s.endsWith(".SZ")).length;
-  const rows: Rec[] = syms.map((symbol, i) => ({ idx: i + 1, symbol }));
+  const rows: Rec[] = syms.map((symbol, i) => ({ idx: i + 1, symbol, name: str(names[symbol]) }));
   const table = buildTable(
     rows,
     [
       idxCol,
       { id: "symbol", title: "标的代码", rawKey: "symbols[i]", mono: true, width: 120, cell: (x) => textCell(x["symbol"], { mono: true }) },
+      { id: "name", title: "名称", rawKey: "names[symbols[i]]", width: 100, cell: (x) => textCell(x["name"]) },
       { id: "market", title: "市场", rawKey: "symbols[i] 后缀", consumes: [], width: 96, cell: (x) => marketOf(String(x["symbol"])) },
     ],
-    { noExtras: true, searchPlaceholder: "按代码 / .SH / .SZ 过滤", searchText: (x) => String(x["symbol"]), unit: "只", empty: "无成份股" },
+    {
+      noExtras: true,
+      searchPlaceholder: "按代码 / 名称 / .SH / .SZ 过滤",
+      searchText: (x) => `${String(x["symbol"])} ${String(x["name"] ?? "")}`,
+      unit: "只",
+      empty: "无成份股",
+    },
   );
   const kpis = [
     stat("板块", "sector", textCell(r["sector"], { tone: "accent" })),
     stat("上交所 / 深交所", "symbols 后缀", { text: `${fmtInt(sh)} / ${fmtInt(sz)}` }),
     stat("当前序号", "aseq_at", intCell(r["aseq_at"])),
-    ...extraStats(r, new Set(["sector", "symbols", "aseq_at"])),
+    ...extraStats(r, new Set(["sector", "symbols", "names", "aseq_at"])),
   ];
   return single(table, kpis);
 }
@@ -2299,10 +2343,20 @@ function buildCanCancel(r: unknown, _ctx: BuildCtx, resp: ProbeResp): Parts {
 }
 
 /* #23 download_history */
-export function buildFailedTable(failed: unknown): TableVM {
-  const rows: Rec[] = (Array.isArray(failed) ? failed : []).map((e) =>
-    Array.isArray(e) ? { symbol: e[0], code: e[1], msg: e[2] } : isRecord(e) ? e : { symbol: e },
-  );
+export function buildFailedTable(failed: unknown, names?: unknown): TableVM {
+  const nameMap = isRecord(names) ? names : {};
+  const rows: Rec[] = (Array.isArray(failed) ? failed : []).map((e) => {
+    const base: Rec = Array.isArray(e)
+      ? { symbol: e[0], code: e[1], msg: e[2], ...(e.length > 3 && typeof e[3] === "string" ? { name: e[3] } : {}) }
+      : isRecord(e)
+        ? { ...e }
+        : { symbol: e };
+    const sym = str(base["symbol"]);
+    if ((base["name"] === undefined || base["name"] === null || base["name"] === "") && sym && sym in nameMap) {
+      base["name"] = nameMap[sym];
+    }
+    return base;
+  });
   return buildTable(
     rows,
     [
@@ -2317,6 +2371,14 @@ export function buildFailedTable(failed: unknown): TableVM {
         cell: (x) => textCell(x["symbol"], { mono: true }),
       },
       {
+        id: "name",
+        title: "名称",
+        rawKey: "names[symbol]",
+        consumes: ["name"],
+        width: 100,
+        cell: (x) => textCell(x["name"]),
+      },
+      {
         id: "code",
         title: "错误码",
         rawKey: "failed[i][1]",
@@ -2327,7 +2389,12 @@ export function buildFailedTable(failed: unknown): TableVM {
       },
       { id: "msg", title: "失败原因", rawKey: "failed[i][2]", consumes: ["msg"], wrap: true, cell: (x) => textCell(x["msg"]) },
     ],
-    { searchPlaceholder: "搜索标的 / 错误", searchText: (x) => `${String(x["symbol"])} ${String(x["code"])} ${String(x["msg"])}`, unit: "项", empty: "无失败明细" },
+    {
+      searchPlaceholder: "搜索标的 / 名称 / 错误",
+      searchText: (x) => `${String(x["symbol"] ?? "")} ${String(x["name"] ?? "")} ${String(x["code"] ?? "")} ${String(x["msg"] ?? "")}`,
+      unit: "项",
+      empty: "无失败明细",
+    },
   );
 }
 
@@ -2362,6 +2429,7 @@ function buildDownload(r: unknown): Parts {
   ];
   const known = keysOf(DL_DEFS);
   known.add("failed");
+  known.add("names");
   const tabs: SubTabVM[] = [
     {
       id: "job",
@@ -2375,7 +2443,7 @@ function buildDownload(r: unknown): Parts {
       ]),
     },
   ];
-  if (failed.length > 0) tabs.push({ id: "failed", label: `失败明细 (${failed.length})`, body: buildFailedTable(failed) });
+  if (failed.length > 0) tabs.push({ id: "failed", label: `失败明细 (${failed.length})`, body: buildFailedTable(failed, r["names"]) });
   return { kpis, tabs };
 }
 
@@ -2421,9 +2489,9 @@ export function buildProbeView(resp: ProbeResp, ctx: BuildCtx = { sessionTag: nu
     const data = resp.error?.data;
     if (resp.status === "FAIL" && isRecord(data)) {
       if (Array.isArray(data["failed"])) {
-        tabs.push({ id: "failed", label: `失败明细 (${(data["failed"] as unknown[]).length})`, body: buildFailedTable(data["failed"]) });
+        tabs.push({ id: "failed", label: `失败明细 (${(data["failed"] as unknown[]).length})`, body: buildFailedTable(data["failed"], data["names"]) });
       }
-      const rest = extraGroup(data, new Set(["failed"]), "错误详情（error.data）");
+      const rest = extraGroup(data, new Set(["failed", "names"]), "错误详情（error.data）");
       if (rest) tabs.push({ id: "error_data", label: "错误详情", body: kvView([rest]) });
     }
     const vm: ProbeVM = { kpis: [], tabs };

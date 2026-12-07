@@ -131,6 +131,7 @@ class AckPayload(msgspec.Struct, kw_only=True, omit_defaults=True):
 class Position(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_id: str
     symbol: str
+    name: str | None = None
     total_qty: int
     available_qty: int
     frozen_qty: int | None = None
@@ -189,6 +190,7 @@ class CreditDebt(msgspec.Struct, kw_only=True, omit_defaults=True):
     compact_id: str | None = None
     kind: str  # "FIN" | "SLO"
     symbol: str | None = None
+    name: str | None = None
     open_date: str | None = None
     due_date: str | None = None
     orig_qty: int | None = None

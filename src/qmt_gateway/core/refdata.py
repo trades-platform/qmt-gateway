@@ -235,6 +235,16 @@ class RefDataHub:
         raw = await self._rpc(src, "get_etf_info", {"symbol": canon, "include_stocks": include_stocks})
         dto = msgspec.convert(raw, EtfInfoRespDTO, strict=False)
         info = dto.info
+        constituents_raw: dict[str, Any] | None = None
+        if include_stocks:
+            constituents_raw = {"stocks": info.get("stocks", {})}
+            raw_names = info.get("stock_names")
+            if isinstance(raw_names, dict) and raw_names:
+                clean_names = {
+                    str(k): str(v) for k, v in raw_names.items() if isinstance(v, str) and v
+                }
+                if clean_names:
+                    constituents_raw["names"] = clean_names
         model = EtfInfo(
             symbol=canon,
             exchange=exch,
@@ -251,7 +261,7 @@ class RefDataHub:
             redemption_limit_qty=_opt_int(info.get("redemption_limit")),
             enable_creation=_opt_bool(info.get("enable_creation")),
             enable_redemption=_opt_bool(info.get("enable_redemption")),
-            constituents_raw={"stocks": info.get("stocks", {})} if include_stocks else None,
+            constituents_raw=constituents_raw,
         )
         if not include_stocks:
             self._etf_info_cache[(canon, day)] = model

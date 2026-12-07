@@ -100,6 +100,7 @@ class BrokerOrderDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     exchange: str | None = None
     instrument: str | None = None
     symbol: str | None = None
+    name: str | None = None
     status: int | None = None
     price: float | None = None
     volume: int | None = None
@@ -128,6 +129,7 @@ class BrokerTradeDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     exchange: str | None = None
     instrument: str | None = None
     symbol: str | None = None
+    name: str | None = None
     amount: float | None = None
     commission: float | None = None
     trade_date: str | None = None
@@ -158,6 +160,7 @@ class BrokerPositionDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     symbol: str
     volume: int
     can_use_volume: int
+    name: str | None = None
     account_type: str | None = None
     frozen_volume: int | None = None
     yesterday_volume: int | None = None
@@ -208,6 +211,7 @@ class BrokerDebtDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     exchange: str | None = None
     instrument: str | None = None
     symbol: str | None = None
+    name: str | None = None
     open_date: str | None = None
     due_date: str | None = None
     business_vol: int | None = None
@@ -257,6 +261,7 @@ class SectorListRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
 class SectorStocksRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     sector: str
     symbols: list[str]
+    names: dict[str, str] | None = None
     aseq_at: int = 0
 
 

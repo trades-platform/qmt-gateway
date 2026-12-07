@@ -310,3 +310,155 @@ async def test_s2_probe_and_bench_param_validation(wb_env: WorkbenchEnv) -> None
         assert r_bad.json()["error"]["code"] == "E_INVALID_PARAM"
 
 
+async def test_probe_symbol_name_enrichment_and_skip_when_present() -> None:
+    """run_probe backfills missing symbol names via get_instrument_detail and skips RPC when already named."""
+    from qmt_gateway.domain.enums import AccountReadiness, AccountType
+    from qmt_gateway.domain.models import CreditDebt, DownloadJob, EtfInfo, InstrumentDetail, Position
+    from qmt_gateway.service import AccountInfo
+    from qmt_gateway.web.probes import run_probe
+    from qmt_gateway.web.views import ProbeReq
+
+    detail_calls: list[str] = []
+    inst_names = {"510300.SH": "沪深300ETF", "600000.SH": "浦发银行", "000001.SZ": "平安银行"}
+
+    class _ProbeStubSvc:
+        def now_us(self) -> int:
+            return 1_796_390_000_000_000
+
+        def accounts_overview(self, _ctx: Any) -> list[AccountInfo]:
+            return [
+                AccountInfo(
+                    account_id="acct_credit",
+                    agent_id="a1",
+                    provider="htsc",
+                    account_type=AccountType.CREDIT,
+                    broker_account_id="8880002",
+                    readiness=AccountReadiness.READY,
+                )
+            ]
+
+        async def get_instrument_detail(self, _ctx: Any, symbol: str) -> InstrumentDetail:
+            detail_calls.append(symbol)
+            return InstrumentDetail(symbol=symbol, exchange=symbol.split(".")[1], name=inst_names.get(symbol), raw={})
+
+        async def get_positions(self, _ctx: Any, account_id: str, max_age_ms: int = 1000) -> list[Position]:
+            assert max_age_ms == -1
+            return [
+                Position(
+                    account_id=account_id,
+                    symbol="510300.SH",
+                    name="已有名称",
+                    total_qty=100,
+                    available_qty=100,
+                    obs_us=1,
+                ),
+                Position(account_id=account_id, symbol="600000.SH", total_qty=200, available_qty=200, obs_us=1),
+            ]
+
+        async def get_debts(self, _ctx: Any, _account_id: str, max_age_ms: int = 1000) -> list[CreditDebt]:
+            assert max_age_ms == -1
+            return [CreditDebt(compact_id="D1", kind="FIN", symbol="000001.SZ")]
+
+        async def get_etf_info(self, _ctx: Any, symbol: str, *, include_stocks: bool = False) -> EtfInfo:
+            stocks = {"600000.SH": {"volume": 100}, "510300.SH": {"componentName": "内置名", "volume": 50}}
+            return EtfInfo(
+                symbol=symbol,
+                exchange="SH",
+                stocks_count=2,
+                constituents_raw={"stocks": stocks} if include_stocks else None,
+            )
+
+        async def download_history_data(self, *_a: Any, **_kw: Any) -> DownloadJob:
+            return DownloadJob(
+                job_id="j1",
+                agent_id="a1",
+                state="PARTIAL",
+                total=2,
+                done=2,
+                failed=[["000001.SZ", "E_QMT_EXCEPTION", "failed"]],
+                queued_us=1,
+            )
+
+        async def diag_rpc(self, _ctx: Any, method: str, **_kw: Any) -> Any:
+            if method == "query_orders":
+                return SimpleNamespace(
+                    payload={"orders": [{"symbol": "600000.SH", "price": 10.0}], "count": 1, "total_seen": 1}
+                )
+            if method == "query_trades":
+                return SimpleNamespace(
+                    payload={
+                        "trades": [{"symbol": "000001.SZ", "price": 11.0, "volume": 100}],
+                        "count": 1,
+                        "total_seen": 1,
+                    }
+                )
+            if method == "get_sector_stocks":
+                return SimpleNamespace(
+                    payload={
+                        "sector": "沪深300",
+                        "symbols": ["510300.SH", "600000.SH"],
+                        "names": {"510300.SH": "预填名"},
+                    }
+                )
+            raise AssertionError(f"unexpected diag_rpc {method}")
+
+    svc: Any = _ProbeStubSvc()
+    no_tags = lambda _a, _n: []  # noqa: E731
+
+    r_pos = await run_probe(
+        svc,
+        ProbeReq(probe="query_positions", agent_id="a1", account_id="acct_credit"),
+        recent_tags_getter=no_tags,
+    )
+    assert [p.name for p in r_pos.result["positions"]] == ["已有名称", "浦发银行"]
+    assert detail_calls == ["600000.SH"]  # 510300.SH already had name -> 0 extra detail calls
+
+    r_debt = await run_probe(
+        svc,
+        ProbeReq(probe="query_debts", agent_id="a1", account_id="acct_credit"),
+        recent_tags_getter=no_tags,
+    )
+    assert r_debt.result["debts"][0].name == "平安银行"
+
+    r_ord = await run_probe(
+        svc,
+        ProbeReq(probe="query_orders", agent_id="a1", account_id="acct_credit"),
+        recent_tags_getter=no_tags,
+    )
+    assert r_ord.result["orders"][0]["name"] == "浦发银行"
+
+    r_trd = await run_probe(
+        svc,
+        ProbeReq(probe="query_trades", agent_id="a1", account_id="acct_credit"),
+        recent_tags_getter=no_tags,
+    )
+    assert r_trd.result["trades"][0]["name"] == "平安银行"
+
+    r_sec = await run_probe(
+        svc,
+        ProbeReq(probe="sector_stocks", agent_id="a1", params={"sector": "沪深300"}),
+        recent_tags_getter=no_tags,
+    )
+    assert r_sec.result["names"] == {"510300.SH": "预填名", "600000.SH": "浦发银行"}
+
+    detail_calls.clear()
+    r_etf = await run_probe(
+        svc,
+        ProbeReq(probe="etf_info", agent_id="a1", symbol="510300.SH", params={"include_stocks": True}),
+        recent_tags_getter=no_tags,
+    )
+    assert r_etf.result.constituents_raw["names"] == {"600000.SH": "浦发银行"}
+    assert detail_calls == ["600000.SH"]
+
+    r_dl = await run_probe(
+        svc,
+        ProbeReq(
+            probe="download_history",
+            agent_id="a1",
+            symbol="000001.SZ",
+            params={"period": "1d", "start_date": "20261101", "end_date": "20261130"},
+        ),
+        recent_tags_getter=no_tags,
+    )
+    assert r_dl.result["names"] == {"000001.SZ": "平安银行"}
+
