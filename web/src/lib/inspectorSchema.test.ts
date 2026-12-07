@@ -6,6 +6,7 @@ import {
   type Cell,
   changeBp,
   type ChipDef,
+  compareSortValues,
   filterRows,
   genericCell,
   guardLabel,
@@ -14,6 +15,7 @@ import {
   loopStateBadge,
   loopSummary,
   maintenanceTone,
+  nextSort,
   orderRows,
   parseApiLayers,
   parseEtfConstituents,
@@ -23,6 +25,8 @@ import {
   type QuoteVM,
   remarkMatchesTag,
   resolveChip,
+  resolveSort,
+  sortRows,
   stageDisplay,
   sumInt,
   type TableVM,
@@ -562,6 +566,95 @@ describe("持仓 / 负债 / 资金", () => {
     expect(cell(t, 2, "account_id").text).toBe("A2");
   });
 
+  it("query_positions 列排序：数值列默认降序、文本列默认升序、缺失值恒置底、同值保持稳定次序", () => {
+    const positions = [
+      {
+        account_id: "A10",
+        symbol: "600000.SH",
+        total_qty: 500,
+        available_qty: 500,
+        frozen_qty: null,
+        cost_price_e4: 100_000,
+        last_price_e4: 100_000,
+        market_value_e4: 50_000_000, // 5,000.00（字符序 > "22,000.00"，数值序 < 22,000.00）
+        unrealized_pnl_e4: 0,
+        obs_us: 0,
+      },
+      {
+        account_id: "A2",
+        symbol: "000001.SZ",
+        total_qty: 200,
+        available_qty: 100,
+        frozen_qty: 100,
+        cost_price_e4: 120_000,
+        last_price_e4: 110_000,
+        market_value_e4: 220_000_000, // 22,000.00
+        unrealized_pnl_e4: -2_000_000,
+        obs_us: OBS_US + 1000,
+      },
+      {
+        account_id: "A2",
+        symbol: "510300.SH",
+        total_qty: 1000,
+        available_qty: 1000,
+        frozen_qty: 0,
+        cost_price_e4: 39_000,
+        last_price_e4: 39_850,
+        market_value_e4: null,
+        unrealized_pnl_e4: 850_000,
+        obs_us: OBS_US,
+      },
+      {
+        account_id: "A1",
+        symbol: "159915.SZ",
+        total_qty: 500,
+        available_qty: 500,
+        frozen_qty: null,
+        market_value_e4: null,
+        unrealized_pnl_e4: null,
+        obs_us: OBS_US,
+      },
+    ];
+    const t = table(view("query_positions", { positions }));
+    const byCol = Object.fromEntries(t.columns.map((c) => [c.id, c.defaultSort]));
+    expect(byCol["symbol"]).toBe("asc");
+    expect(byCol["account_id"]).toBe("asc");
+    for (const numCol of [
+      "total_qty",
+      "available_qty",
+      "frozen_qty",
+      "yesterday_qty",
+      "today_qty",
+      "on_road_qty",
+      "cost_price_e4",
+      "last_price_e4",
+      "market_value_e4",
+      "unrealized_pnl_e4",
+      "obs_us",
+    ]) {
+      expect(byCol[numCol], numCol).toBe("desc");
+    }
+
+    const syms = (s: { key: string; dir: "asc" | "desc" } | null): string[] =>
+      sortRows(t.rows, s).map((r) => r.cells["symbol"]!.text);
+
+    // 未排序返回同一引用
+    expect(sortRows(t.rows, null)).toBe(t.rows);
+    // 市值：按定点整数而非千分位字符串排序，null 升/降序均置底且同为 null 保持原次序
+    expect(syms({ key: "market_value_e4", dir: "desc" })).toEqual(["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"]);
+    expect(syms({ key: "market_value_e4", dir: "asc" })).toEqual(["600000.SH", "000001.SZ", "510300.SH", "159915.SZ"]);
+    // 浮动盈亏：正 > 0 > 负，null 恒置底
+    expect(syms({ key: "unrealized_pnl_e4", dir: "desc" })).toEqual(["510300.SH", "600000.SH", "000001.SZ", "159915.SZ"]);
+    expect(syms({ key: "unrealized_pnl_e4", dir: "asc" })).toEqual(["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"]);
+    // 总持仓：同为 500 的两行保持输入相对顺序（600000.SH 在 159915.SZ 前）
+    expect(syms({ key: "total_qty", dir: "desc" })).toEqual(["510300.SH", "600000.SH", "159915.SZ", "000001.SZ"]);
+    // 观测时间：obs_us <= 0 哨兵同 "--" 归入缺失值置底
+    expect(syms({ key: "obs_us", dir: "asc" })).toEqual(["510300.SH", "159915.SZ", "000001.SZ", "600000.SH"]);
+    // 标的 / 账户字符串排序（含自然数字序 A1 < A2 < A10）
+    expect(syms({ key: "symbol", dir: "asc" })).toEqual(["000001.SZ", "159915.SZ", "510300.SH", "600000.SH"]);
+    expect(syms({ key: "account_id", dir: "asc" })).toEqual(["159915.SZ", "000001.SZ", "510300.SH", "600000.SH"]);
+  });
+
   it("query_debts：类型徽章 + 融资/融券芯片 + 汇总", () => {
     const t = table(view("query_debts"));
     expect(cell(t, 0, "kind")).toMatchObject({ text: "融资", as: "tag", tone: "accent", title: "FIN" });
@@ -965,6 +1058,29 @@ describe("表格交互纯函数", () => {
     expect(resolveChip(cleared.chips, "session")).toEqual({ chip: null, activeId: "all" });
     expect(filterRows(cleared.rows, "", resolveChip(cleared.chips, "session").chip)).toBe(cleared.rows);
     expect(resolveChip(undefined, "session")).toEqual({ chip: null, activeId: null });
+  });
+
+  it("nextSort / resolveSort / compareSortValues：三态切换、换列重置、列消失兜底、无 -0", () => {
+    // 数值列：null -> desc -> asc -> null
+    const s1 = nextSort(null, "market_value_e4", "desc");
+    expect(s1).toEqual({ key: "market_value_e4", dir: "desc" });
+    const s2 = nextSort(s1, "market_value_e4", "desc");
+    expect(s2).toEqual({ key: "market_value_e4", dir: "asc" });
+    expect(nextSort(s2, "market_value_e4", "desc")).toBeNull();
+    // 换列直接进入新列默认方向
+    expect(nextSort(s2, "symbol", "asc")).toEqual({ key: "symbol", dir: "asc" });
+    expect(nextSort({ key: "symbol", dir: "asc" }, "symbol", "asc")).toEqual({ key: "symbol", dir: "desc" });
+    expect(nextSort({ key: "symbol", dir: "desc" }, "symbol", "asc")).toBeNull();
+
+    // 多账户 -> 单账户隐藏 account_id 列时回退 null
+    const singleCols = table(view("query_positions")).columns;
+    expect(resolveSort(singleCols, { key: "account_id", dir: "asc" })).toBeNull();
+    expect(resolveSort(singleCols, { key: "market_value_e4", dir: "desc" })).toEqual({ key: "market_value_e4", dir: "desc" });
+    expect(resolveSort(singleCols, null)).toBeNull();
+
+    // 相等比较恒返回 +0（避免 Object.is(-0, 0) === false）
+    expect(compareSortValues(10, 10, "desc")).toBe(0);
+    expect(compareSortValues(null, undefined, "desc")).toBe(0);
   });
 
   it("nextScrollTop：函数式归约，同批次快滚离开再滚回不会被吞（虚拟视口不留白）", () => {

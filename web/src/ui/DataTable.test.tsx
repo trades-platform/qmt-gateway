@@ -28,4 +28,26 @@ describe("DataTable 换行表 / 定宽列", () => {
     expect(wrapped).toContain('<th class="cell-wrap" style="min-width:240px">值</th>');
     expect(render(false)).toContain('<th class="" style="width:240px;min-width:240px">值</th>');
   });
+
+  it("可排序表头：渲染按钮、aria-sort 与固定指示符；未传 onSort 时保持纯文本表头", () => {
+    const cols: Column<Row>[] = [
+      { key: "k", title: "标的", sticky: "left", sortable: true, render: (r) => r.k },
+      { key: "v", title: "市值(元)", numeric: true, sortable: true, render: (r) => r.v },
+    ];
+    const rows = [{ k: "510300.SH", v: "3,985.00" }];
+    const unsorted = renderToStaticMarkup(<DataTable columns={cols} rows={rows} rowKey={(r) => r.k} onSort={() => undefined} />);
+    expect(unsorted).toContain('aria-sort="none"');
+    expect(unsorted).toContain('<span class="th-sort-icon" aria-hidden="true">↕</span>');
+
+    const desc = renderToStaticMarkup(
+      <DataTable columns={cols} rows={rows} rowKey={(r) => r.k} sort={{ key: "v", dir: "desc" }} onSort={() => undefined} />,
+    );
+    expect(desc).toContain('<th class="num sortable sorted" aria-sort="descending">');
+    expect(desc).toContain('<span class="th-sort-icon" aria-hidden="true">↓</span>');
+    expect(desc).toContain('<th class="sticky-left sortable" aria-sort="none">');
+
+    const passive = renderToStaticMarkup(<DataTable columns={cols} rows={rows} rowKey={(r) => r.k} />);
+    expect(passive).not.toContain("th-sort-btn");
+    expect(passive).not.toContain("aria-sort");
+  });
 });

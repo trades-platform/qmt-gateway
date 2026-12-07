@@ -49,4 +49,17 @@ describe("ResultPane", () => {
     expect(render(resp, "loop-max")).toContain('aria-label="展开结果面板"');
     expect(render(resp, "split")).not.toContain("收起结果面板");
   });
+
+  it("query_positions 表头挂载可点击排序按钮并保留冻结首列与原始键 title", () => {
+    const html = render(
+      mkResp("query_positions", {
+        positions: [
+          { account_id: "A1", symbol: "510300.SH", total_qty: 1000, available_qty: 1000, market_value_e4: 39_850_000, obs_us: 1_796_390_000_000_000 },
+        ],
+      }),
+    );
+    expect(html).toContain('class="mono sticky-left sortable"');
+    expect(html).toContain('title="market_value_e4" aria-sort="none"');
+    expect(html).toContain('class="th-sort-btn"');
+  });
 });
