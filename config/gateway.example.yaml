@@ -17,7 +17,8 @@ agent_listen:
   flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
   link_churn: {threshold: 4, window_s: 180, short_lived_s: 60, cooldown_s: 300}   # TCP/ZMQ 注册后短时断开告警（疑似 utils!isAllowedIP 执法）；npipe 不计
   rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
-                    query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+                    query_positions: 5000, query_account: 5000, get_market_data: 30000,
+                    subscribe_quote: 15000, unsubscribe_quote: 15000, subscribe_whole_quote: 15000, default: 5000}
   npipe: {backlog: 4, buffer_bytes: 65536, sddl: "", close_linger_ms: 2000}   # 仅 npipe:// 端点生效；sddl 空=自动
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}

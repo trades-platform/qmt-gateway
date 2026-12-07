@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field
 import logging
 import math
+import re
 import time
 from typing import Any, Literal
 import uuid
@@ -17,8 +18,12 @@ from qmt_gateway.constants import (
     E_INTERNAL,
     E_INVALID_PARAM,
     E_NOT_FOUND,
+    E_QMT_API_UNAVAILABLE,
+    E_QMT_DATA_NOT_READY,
     E_QUOTE_SOURCE_UNAVAILABLE,
 )
+from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.domain.models import QuoteSnapshot
 from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import AgentStatus, GatewayService
@@ -30,6 +35,7 @@ from qmt_gateway.web.probes import (
 )
 from qmt_gateway.web.views import (
     WORKBENCH_CALLER,
+    ApiError,
     BenchErrorItem,
     BenchProgress,
     BenchStartReq,
@@ -37,11 +43,13 @@ from qmt_gateway.web.views import (
     BenchView,
     HbPeak,
     HbView,
+    L1SubMetrics,
     hb_to_view,
 )
 
 log = logging.getLogger("qmt_gateway.web.bench")
 
+L1_SUB_TARGET: str = "l1_subscribe_300"
 VALID_BENCH_TARGETS: frozenset[str] = frozenset(
     {
         "sys.ping",
@@ -52,6 +60,7 @@ VALID_BENCH_TARGETS: frozenset[str] = frozenset(
         "query_orders",
         "query_trades",
         "lvc_snapshot",
+        L1_SUB_TARGET,
     }
 )
 _ACCOUNT_TARGETS: frozenset[str] = frozenset({"query_account", "query_positions", "query_orders", "query_trades"})
@@ -62,6 +71,14 @@ MAX_STORED_ERRORS: int = 20
 MAX_RETAINED_BENCHES: int = 10
 HB_POLL_INTERVAL_S: float = 0.25
 HB_AFTER_WAIT_S: float = 3.0
+
+L1_DEFAULT_SECTOR: str = "沪深300"
+L1_DEFAULT_SYMBOL_COUNT: int = 300
+L1_MAX_SYMBOL_COUNT: int = 500  # one subscribe_quote / get_full_tick RPC carries <= 500 symbols
+L1_MAX_SECTOR_LEN: int = 128
+L1_SETUP_STEPS: int = 3  # resolve sector -> batch subscribe -> LVC prefill
+L1_SECTOR_RPC_TIMEOUT_S: float = 15.0  # Agent resolves constituent names on a cold cache (N host calls)
+_A_SHARE_RE = re.compile(r"^[0-9]{6}\.(?:SH|SZ)\Z")  # ASCII only: \d would admit full-width digits
 
 
 def compute_stats(samples_us: list[int], wall_us: int) -> BenchStats | None:
@@ -93,6 +110,154 @@ def compute_stats(samples_us: list[int], wall_us: int) -> BenchStats | None:
     )
 
 
+def validate_l1_params(sector: str | None, symbol_count: int | None) -> tuple[str, int]:
+    """Validate/default the l1_subscribe_300 sector name and subscription cap (raises E_INVALID_PARAM)."""
+    sec = L1_DEFAULT_SECTOR if sector is None else sector.strip()
+    if not sec or len(sec) > L1_MAX_SECTOR_LEN or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in sec):
+        raise GatewayError(
+            E_INVALID_PARAM, f"sector must be 1..{L1_MAX_SECTOR_LEN} chars without control characters"
+        )
+    cnt = L1_DEFAULT_SYMBOL_COUNT if symbol_count is None else symbol_count
+    if isinstance(cnt, bool) or not isinstance(cnt, int) or not (1 <= cnt <= L1_MAX_SYMBOL_COUNT):
+        raise GatewayError(E_INVALID_PARAM, f"symbol_count must be an integer in 1..{L1_MAX_SYMBOL_COUNT}")
+    return sec, cnt
+
+
+def select_sector_symbols(raw: Any, limit: int) -> tuple[list[str], int, int]:
+    """Keep unique SH/SZ A-share codes from QMT sector constituents in order, capped at ``limit``.
+
+    Returns ``(symbols, raw_total, valid_count)`` where ``valid_count`` is measured before the cap.
+    """
+    items: list[Any] = raw if isinstance(raw, list) else []
+    seen: set[str] = set()
+    valid: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        sym = item.strip().upper()
+        if sym in seen or not _A_SHARE_RE.match(sym):
+            continue
+        seen.add(sym)
+        valid.append(sym)
+    return valid[:limit], len(items), len(valid)
+
+
+class _PushCounter:
+    """Push-only QuoteSink counting Agent-pushed L1 rows for the benchmark symbols inside an armed window."""
+
+    def __init__(self, symbols: Iterable[str]) -> None:
+        self._symbols: set[str] = set(symbols)
+        self._armed: bool = False
+        self._last_ts_ms: dict[str, int] = {}
+        self.rows: int = 0
+        self.updates: int = 0
+        self.updated_symbols: set[str] = set()
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def arm(self, baseline_ts_ms: dict[str, int]) -> None:
+        """Start counting; a push is an update only if it advances the LVC exchange timestamp at arm time."""
+        self._last_ts_ms = dict(baseline_ts_ms)
+        self.rows = 0
+        self.updates = 0
+        self.updated_symbols.clear()
+        self._armed = True
+
+    def disarm(self) -> None:
+        self._armed = False
+
+    def on_quote(self, snapshot: QuoteSnapshot) -> None:
+        if not self._armed or snapshot.symbol not in self._symbols:
+            return
+        self.rows += 1
+        if snapshot.exch_ts_ms > self._last_ts_ms.get(snapshot.symbol, 0):
+            self._last_ts_ms[snapshot.symbol] = snapshot.exch_ts_ms
+            self.updates += 1
+            self.updated_symbols.add(snapshot.symbol)
+
+    def drop(self, symbols: Iterable[str]) -> int:
+        self._symbols.difference_update(symbols)
+        return 0
+
+    def close(self) -> None:
+        self._armed = False
+
+
+@dataclass(slots=True)
+class _L1State:
+    caller: CallerContext
+    sub_mode: str
+    counter: _PushCounter | None = None
+    symbols: list[str] = field(default_factory=list)
+    newly: frozenset[str] = frozenset()
+    rejected: frozenset[str] = frozenset()  # QMT-rejected subscriptions (never held upstream)
+    registered: bool = False  # owners may exist in QuoteHub: teardown must release
+    subscribe_completed: bool = False
+    quote_source_agent_id: str | None = None
+    sector_total: int = 0
+    valid_count: int = 0
+    sector_resolve_us: int | None = None
+    subscribe_us: int | None = None
+    prefill_us: int | None = None
+    lvc_covered_count: int = 0
+    lvc_fresh_count: int = 0
+    push_rows: int = 0
+    push_updates: int = 0
+    push_symbols: int = 0
+    push_per_s: float = 0.0
+    push_window_us: int | None = None
+    unsubscribe_us: int | None = None
+    released_count: int = 0
+    deferred_count: int = 0
+    prefill_error: ApiError | None = None
+    teardown_error: ApiError | None = None
+
+    def release_plan(self) -> tuple[list[str], list[str]]:
+        """(exclusive, shared): exclusive symbols skip linger; unknown exclusivity releases everything now."""
+        if not self.subscribe_completed:
+            return list(self.symbols), []
+        exclusive = [s for s in self.symbols if s in self.newly]
+        shared = [s for s in self.symbols if s not in self.newly]
+        return exclusive, shared
+
+    def view(self) -> L1SubMetrics:
+        return L1SubMetrics(
+            quote_source_agent_id=self.quote_source_agent_id,
+            sub_mode=self.sub_mode,
+            sector_total=self.sector_total,
+            valid_count=self.valid_count,
+            requested_count=len(self.symbols),
+            subscribed_count=len(self.symbols) - len(self.rejected) if self.subscribe_completed else 0,
+            newly_subscribed_count=len(self.newly),
+            subscribe_failed_count=len(self.rejected),
+            sector_resolve_us=self.sector_resolve_us,
+            subscribe_us=self.subscribe_us,
+            prefill_us=self.prefill_us,
+            lvc_covered_count=self.lvc_covered_count,
+            lvc_fresh_count=self.lvc_fresh_count,
+            push_rows=self.push_rows,
+            push_updates=self.push_updates,
+            push_symbols=self.push_symbols,
+            push_per_s=self.push_per_s,
+            push_window_us=self.push_window_us,
+            unsubscribe_us=self.unsubscribe_us,
+            released_count=self.released_count,
+            deferred_count=self.deferred_count,
+            prefill_error=self.prefill_error,
+            teardown_error=self.teardown_error,
+        )
+
+
+class _BenchFatalError(GatewayError):
+    """Round error that invalidates the whole benchmark (fails immediately, no consecutive-error budget)."""
+
+
+def _elapsed_us(t0_ns: int) -> int:
+    return max(1, (time.perf_counter_ns() - t0_ns) // 1_000)
+
+
 @dataclass(slots=True)
 class _BenchRun:
     bench_id: str
@@ -115,13 +280,18 @@ class _BenchRun:
     hb_after: HbView | None = None
     hb_after_fresh: bool = False
     hb_peak: HbPeak | None = None
-    phase: Literal["WARMUP", "MEASURE"] = "WARMUP"
+    phase: Literal["SETUP", "WARMUP", "MEASURE", "TEARDOWN"] = "WARMUP"
     done: int = 0
     total: int = 0
     published_n: int = 0
     last_flush_mono: float = 0.0
+    sector: str | None = None
+    symbol_count: int | None = None
+    l1: _L1State | None = None
+    cancel_requested: bool = False
     task: asyncio.Task[None] | None = None
     hb_task: asyncio.Task[None] | None = None
+    teardown_task: asyncio.Task[None] | None = None
     subscribers: set[asyncio.Queue[tuple[str, Any]]] = field(default_factory=set)
 
     def view(self) -> BenchView:
@@ -146,6 +316,9 @@ class _BenchRun:
             hb_after=self.hb_after,
             hb_after_fresh=self.hb_after_fresh,
             hb_peak=self.hb_peak,
+            sector=self.sector,
+            symbol_count=self.symbol_count,
+            l1=self.l1.view() if self.l1 is not None else None,
         )
 
     def flush_measure_progress(self, *, force: bool = False) -> None:
@@ -176,9 +349,33 @@ class _BenchRun:
             done=self.done,
             total=self.total,
             reset=True,
-            new_samples_us=list(self.samples_us[: self.published_n]) if self.phase == "MEASURE" else [],
+            new_samples_us=(
+                list(self.samples_us[: self.published_n]) if self.phase in ("MEASURE", "TEARDOWN") else []
+            ),
             error_count=self.error_count,
         )
+
+    def publish_phase(self, phase: Literal["SETUP", "TEARDOWN"], done: int, total: int) -> None:
+        self.phase = phase
+        self.done = done
+        self.total = total
+        self.publish(
+            "progress",
+            BenchProgress(
+                bench_id=self.bench_id,
+                phase=phase,
+                done=done,
+                total=total,
+                reset=False,
+                new_samples_us=[],
+                error_count=self.error_count,
+            ),
+        )
+
+    def record_error(self, i: int, code: str, msg: str) -> None:
+        self.error_count += 1
+        if len(self.errors) < MAX_STORED_ERRORS:
+            self.errors.append(BenchErrorItem(i=i, code=code, msg=msg))
 
     def publish(self, event: str, payload: Any) -> None:
         for q in list(self.subscribers):
@@ -217,11 +414,15 @@ class BenchManager:
         tasks: list[asyncio.Task[None]] = []
         for run in list(self._runs.values()):
             if run.task is not None and not run.task.done():
-                run.task.cancel()
+                if not run.cancel_requested:
+                    run.cancel_requested = True
+                    run.task.cancel()
                 tasks.append(run.task)
             if run.hb_task is not None and not run.hb_task.done():
                 run.hb_task.cancel()
                 tasks.append(run.hb_task)
+            if run.teardown_task is not None and not run.teardown_task.done():
+                tasks.append(run.teardown_task)  # never cancelled: quote release must complete
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         for run in list(self._runs.values()):
@@ -233,6 +434,34 @@ class BenchManager:
             if st.agent_id == agent_id:
                 return st
         return None
+
+    def _require_quote_source(self, agent_id: str) -> str:
+        """The selected Agent must be the active QuoteHub source, else HB load and subscriptions diverge."""
+        qs = self._svc.quote_source_status()
+        if agent_id not in qs.source_agents:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"agent {agent_id!r} is not a configured quote source (quotes.source_agents={qs.source_agents})",
+                data={"quote_source_agent_id": qs.active_agent_id, "source_agents": list(qs.source_agents)},
+            )
+        if qs.active_agent_id is None:
+            raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
+        if qs.active_agent_id != agent_id:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"QuoteHub subscribes on active quote source {qs.active_agent_id!r}, not {agent_id!r}; "
+                f"run the L1 subscribe benchmark on {qs.active_agent_id!r}",
+                data={"quote_source_agent_id": qs.active_agent_id, "source_agents": list(qs.source_agents)},
+            )
+        return qs.sub_mode
+
+    def _require_full_tick(self, agent_id: str) -> None:
+        """Prefill and every measured round are batch get_full_tick calls; refuse before subscribing anything."""
+        if "get_full_tick" not in self._svc.agent_caps(WORKBENCH_CALLER, agent_id):
+            raise GatewayError(
+                E_QMT_API_UNAVAILABLE,
+                f"agent {agent_id!r} does not expose get_full_tick (required by the L1 subscribe benchmark)",
+            )
 
     def start_bench(self, req: BenchStartReq) -> BenchView:
         # Synchronous validation and atomic reservation BEFORE any await (P1-3)
@@ -272,6 +501,15 @@ class BenchManager:
         elif req.symbol:
             canon_sym, _, _ = normalize_symbol(req.symbol)
 
+        sector: str | None = None
+        symbol_count: int | None = None
+        sub_mode = ""
+        if req.target == L1_SUB_TARGET:
+            sector, symbol_count = validate_l1_params(req.sector, req.symbol_count)
+            sub_mode = self._require_quote_source(req.agent_id)
+            self._require_full_tick(req.agent_id)
+            canon_sym = None
+
         if self.has_any_running():
             raise GatewayError(E_BUSY, "another benchmark is already running")
         if self._is_agent_order_looping(req.agent_id):
@@ -279,8 +517,13 @@ class BenchManager:
 
         bench_id = uuid.uuid4().hex[:12]
         hb_before = hb_to_view(st.last_hb, st.last_hb_us)
-        initial_phase: Literal["WARMUP", "MEASURE"] = "WARMUP" if req.warmup > 0 else "MEASURE"
+        initial_phase: Literal["SETUP", "WARMUP", "MEASURE"] = "WARMUP" if req.warmup > 0 else "MEASURE"
         initial_total = req.warmup if req.warmup > 0 else req.rounds
+        l1: _L1State | None = None
+        if req.target == L1_SUB_TARGET:
+            initial_phase = "SETUP"
+            initial_total = L1_SETUP_STEPS
+            l1 = _L1State(caller=make_temp_quote_caller(f"bench-{bench_id}"), sub_mode=sub_mode)
         run = _BenchRun(
             bench_id=bench_id,
             state="RUNNING",
@@ -296,6 +539,9 @@ class BenchManager:
             phase=initial_phase,
             done=0,
             total=initial_total,
+            sector=sector,
+            symbol_count=symbol_count,
+            l1=l1,
         )
         self._store_run(run)
         loop = asyncio.get_running_loop()
@@ -318,7 +564,10 @@ class BenchManager:
         if run.state != "RUNNING":
             return run.view()
         if run.task is not None and not run.task.done():
-            run.task.cancel()
+            if not run.cancel_requested:
+                # A second cancel would interrupt the in-flight quote release of l1_subscribe_300.
+                run.cancel_requested = True
+                run.task.cancel()
             await asyncio.gather(run.task, return_exceptions=True)
         # If task was cancelled before entering _execute's try block, finalize ABORTED here
         if run.state == "RUNNING":
@@ -455,6 +704,21 @@ class BenchManager:
         elif run.target == "lvc_snapshot":
             assert run.symbol is not None
             await self._svc.get_snapshot(WORKBENCH_CALLER, [run.symbol])
+        elif run.target == L1_SUB_TARGET:
+            assert run.l1 is not None
+            src = self._svc.quote_source_status().active_agent_id
+            if src != run.agent_id:
+                raise _BenchFatalError(
+                    E_QUOTE_SOURCE_UNAVAILABLE,
+                    f"quote source moved from {run.agent_id!r} to {src!r} during the benchmark",
+                )
+            # Read-only end-to-end batch read through the Agent pump; never writes the LVC (keeps push counts pure).
+            await self._svc.diag_rpc(
+                WORKBENCH_CALLER,
+                "get_full_tick",
+                agent_id=run.agent_id,
+                params={"symbols": list(run.l1.symbols)},
+            )
 
     async def _execute(self, run: _BenchRun) -> None:
         measure_wall_t0_ns: int | None = None
@@ -463,101 +727,107 @@ class BenchManager:
         quote_subscribed = False
 
         try:
-            # Pre-subscribe and wait for fresh quote for lvc_snapshot (<=4500ms)
-            if run.target == "lvc_snapshot":
-                assert run.symbol is not None
-                assert quote_caller is not None
-                quote_subscribed = True
-                try:
-                    await wait_fresh_quote(
-                        self._svc,
-                        run.symbol,
-                        caller=quote_caller,
-                        auto_unsubscribe=False,
-                    )
-                except GatewayError as exc:
-                    run.error_count += 1
-                    run.errors.append(
-                        BenchErrorItem(i=0, code=E_QUOTE_SOURCE_UNAVAILABLE, msg=exc.msg)
-                    )
-                    failed = True
-
-            # Warmup phase
-            if not failed and run.warmup > 0:
-                run.phase = "WARMUP"
-                run.done = 0
-                run.total = run.warmup
-                consec_err = 0
-                last_flush = time.perf_counter()
-                since_flush = 0
-                for i in range(run.warmup):
+            try:
+                # Pre-subscribe and wait for fresh quote for lvc_snapshot (<=4500ms)
+                if run.target == "lvc_snapshot":
+                    assert run.symbol is not None
+                    assert quote_caller is not None
+                    quote_subscribed = True
                     try:
-                        await self._invoke_target(run)
-                        consec_err = 0
-                    except GatewayError as exc:
-                        consec_err += 1
-                        run.error_count += 1
-                        if len(run.errors) < MAX_STORED_ERRORS:
-                            run.errors.append(BenchErrorItem(i=i, code=exc.code, msg=exc.msg))
-                        if consec_err >= MAX_CONSECUTIVE_ERRORS:
-                            failed = True
-                            break
-                    run.done = i + 1
-                    since_flush += 1
-                    now_m = time.perf_counter()
-                    if since_flush >= 10 or (now_m - last_flush) >= 0.1 or run.done == run.warmup:
-                        run.publish(
-                            "progress",
-                            BenchProgress(
-                                bench_id=run.bench_id,
-                                phase="WARMUP",
-                                done=run.done,
-                                total=run.warmup,
-                                reset=False,
-                                new_samples_us=[],
-                                error_count=run.error_count,
-                            ),
+                        await wait_fresh_quote(
+                            self._svc,
+                            run.symbol,
+                            caller=quote_caller,
+                            auto_unsubscribe=False,
                         )
-                        since_flush = 0
-                        last_flush = now_m
-                    if run.interval_ms > 0 and (i + 1) < run.warmup:
-                        await asyncio.sleep(run.interval_ms / 1000.0)
-
-            # Measure phase
-            if not failed:
-                run.phase = "MEASURE"
-                run.done = 0
-                run.total = run.rounds
-                run.published_n = 0
-                run.last_flush_mono = time.perf_counter()
-                consec_err = 0
-                measure_wall_t0_ns = time.perf_counter_ns()
-                for i in range(run.rounds):
-                    t0 = time.perf_counter_ns()
-                    try:
-                        await self._invoke_target(run)
-                        dt_us = max(1, (time.perf_counter_ns() - t0) // 1_000)
-                        run.samples_us.append(dt_us)
-                        consec_err = 0
                     except GatewayError as exc:
-                        consec_err += 1
-                        run.error_count += 1
-                        if len(run.errors) < MAX_STORED_ERRORS:
-                            run.errors.append(BenchErrorItem(i=i, code=exc.code, msg=exc.msg))
-                        if consec_err >= MAX_CONSECUTIVE_ERRORS:
-                            failed = True
-                            break
-                    run.done = i + 1
-                    now_m = time.perf_counter()
-                    unflushed = len(run.samples_us) - run.published_n
-                    if unflushed >= 10 or (now_m - run.last_flush_mono) >= 0.1 or run.done == run.rounds:
-                        run.flush_measure_progress(force=True)
-                    if run.interval_ms > 0 and (i + 1) < run.rounds:
-                        await asyncio.sleep(run.interval_ms / 1000.0)
+                        run.record_error(0, E_QUOTE_SOURCE_UNAVAILABLE, exc.msg)
+                        failed = True
 
-                run.flush_measure_progress(force=False)
-                run.wall_us = max(1, (time.perf_counter_ns() - measure_wall_t0_ns) // 1_000)
-                measure_wall_t0_ns = None
+                # l1_subscribe_300: resolve sector -> batch subscribe -> LVC prefill (never waits for a live tick)
+                if not failed and run.l1 is not None:
+                    failed = not await self._l1_setup(run)
+
+                # Warmup phase
+                if not failed and run.warmup > 0:
+                    run.phase = "WARMUP"
+                    run.done = 0
+                    run.total = run.warmup
+                    consec_err = 0
+                    last_flush = time.perf_counter()
+                    since_flush = 0
+                    for i in range(run.warmup):
+                        try:
+                            await self._invoke_target(run)
+                            consec_err = 0
+                        except GatewayError as exc:
+                            consec_err += 1
+                            run.record_error(i, exc.code, exc.msg)
+                            if isinstance(exc, _BenchFatalError) or consec_err >= MAX_CONSECUTIVE_ERRORS:
+                                failed = True
+                                break
+                        run.done = i + 1
+                        since_flush += 1
+                        now_m = time.perf_counter()
+                        if since_flush >= 10 or (now_m - last_flush) >= 0.1 or run.done == run.warmup:
+                            run.publish(
+                                "progress",
+                                BenchProgress(
+                                    bench_id=run.bench_id,
+                                    phase="WARMUP",
+                                    done=run.done,
+                                    total=run.warmup,
+                                    reset=False,
+                                    new_samples_us=[],
+                                    error_count=run.error_count,
+                                ),
+                            )
+                            since_flush = 0
+                            last_flush = now_m
+                        if run.interval_ms > 0 and (i + 1) < run.warmup:
+                            await asyncio.sleep(run.interval_ms / 1000.0)
+
+                # Measure phase
+                if not failed:
+                    run.phase = "MEASURE"
+                    run.done = 0
+                    run.total = run.rounds
+                    run.published_n = 0
+                    run.last_flush_mono = time.perf_counter()
+                    consec_err = 0
+                    if run.l1 is not None:
+                        await self._l1_arm_push(run)
+                    measure_wall_t0_ns = time.perf_counter_ns()
+                    for i in range(run.rounds):
+                        t0 = time.perf_counter_ns()
+                        try:
+                            await self._invoke_target(run)
+                            run.samples_us.append(_elapsed_us(t0))
+                            consec_err = 0
+                        except GatewayError as exc:
+                            consec_err += 1
+                            run.record_error(i, exc.code, exc.msg)
+                            if isinstance(exc, _BenchFatalError) or consec_err >= MAX_CONSECUTIVE_ERRORS:
+                                failed = True
+                                break
+                        run.done = i + 1
+                        now_m = time.perf_counter()
+                        unflushed = len(run.samples_us) - run.published_n
+                        if unflushed >= 10 or (now_m - run.last_flush_mono) >= 0.1 or run.done == run.rounds:
+                            run.flush_measure_progress(force=True)
+                        if run.interval_ms > 0 and (i + 1) < run.rounds:
+                            await asyncio.sleep(run.interval_ms / 1000.0)
+
+                    run.flush_measure_progress(force=False)
+                    run.wall_us = _elapsed_us(measure_wall_t0_ns)
+                    measure_wall_t0_ns = None
+            finally:
+                # l1_subscribe_300 always releases its subscriptions before the run is finalized (DONE/FAILED/ABORTED)
+                if run.l1 is not None:
+                    if measure_wall_t0_ns is not None and run.wall_us is None:
+                        run.wall_us = _elapsed_us(measure_wall_t0_ns)
+                    self._l1_close_push(run)
+                    await self._l1_teardown_shielded(run)
 
             run.stats = compute_stats(run.samples_us, run.wall_us or 0)
             run.ended_us = self._svc.now_us()
@@ -575,11 +845,9 @@ class BenchManager:
             await self._finalize_aborted(run, measure_wall_t0_ns=measure_wall_t0_ns)
         except Exception:
             log.exception("unexpected error in benchmark %s", run.bench_id)
-            run.error_count += 1
-            if len(run.errors) < MAX_STORED_ERRORS:
-                run.errors.append(BenchErrorItem(i=run.done, code=E_INTERNAL, msg="internal benchmark error"))
+            run.record_error(run.done, E_INTERNAL, "internal benchmark error")
             if measure_wall_t0_ns is not None and run.wall_us is None:
-                run.wall_us = max(1, (time.perf_counter_ns() - measure_wall_t0_ns) // 1_000)
+                run.wall_us = _elapsed_us(measure_wall_t0_ns)
             run.stats = compute_stats(run.samples_us, run.wall_us or 0)
             run.ended_us = self._svc.now_us()
             await self._stop_hb_watcher(run)
@@ -591,6 +859,172 @@ class BenchManager:
         finally:
             if quote_subscribed and quote_caller is not None and run.symbol is not None:
                 await unsubscribe_quote_quietly(self._svc, run.symbol, caller=quote_caller)
+
+    # ---- l1_subscribe_300 ----
+
+    async def _l1_setup(self, run: _BenchRun) -> bool:
+        l1 = run.l1
+        assert l1 is not None and run.sector is not None and run.symbol_count is not None
+        svc = self._svc
+
+        # 1) Constituents from real QMT get_sector_stocks on the selected Agent (validated == quote source)
+        run.publish_phase("SETUP", 0, L1_SETUP_STEPS)
+        t0 = time.perf_counter_ns()
+        try:
+            res = await svc.diag_rpc(
+                WORKBENCH_CALLER,
+                "get_sector_stocks",
+                agent_id=run.agent_id,
+                params={"sector": run.sector},
+                timeout_s=L1_SECTOR_RPC_TIMEOUT_S,
+            )
+        except GatewayError as exc:
+            run.record_error(0, exc.code, f"get_sector_stocks({run.sector!r}) failed: {exc.msg}")
+            return False
+        l1.sector_resolve_us = _elapsed_us(t0)
+        symbols, l1.sector_total, l1.valid_count = select_sector_symbols(
+            res.payload.get("symbols"), run.symbol_count
+        )
+        if not symbols:
+            run.record_error(
+                0,
+                E_QMT_DATA_NOT_READY,
+                f"sector {run.sector!r} has no SH/SZ A-share constituents ({l1.sector_total} raw entries)",
+            )
+            return False
+        l1.symbols = symbols
+        l1.counter = _PushCounter(symbols)
+        run.publish_phase("SETUP", 1, L1_SETUP_STEPS)
+
+        # 2) One batch subscribe through QuoteHub (ref-counted under a per-run caller)
+        src = svc.quote_source_status().active_agent_id
+        if src != run.agent_id:
+            run.record_error(0, E_QUOTE_SOURCE_UNAVAILABLE, f"active quote source is {src!r}, not {run.agent_id!r}")
+            return False
+        try:
+            self._require_full_tick(run.agent_id)
+        except GatewayError as exc:
+            run.record_error(0, exc.code, exc.msg)
+            return False
+        svc.attach_quote_sink(l1.caller, l1.counter, push_only=True)
+        l1.registered = True
+        t0 = time.perf_counter_ns()
+        try:
+            # prefill=False: step 3 is the only (timed) get_full_tick prefill; no concurrent background duplicate
+            sub = await svc.subscribe_quotes(l1.caller, symbols, prefill=False)
+        except GatewayError as exc:
+            l1.subscribe_us = _elapsed_us(t0)
+            run.record_error(0, exc.code, f"subscribe_quote x{len(symbols)} failed: {exc.msg}")
+            return False
+        l1.subscribe_us = _elapsed_us(t0)
+        l1.subscribe_completed = True
+        l1.newly = frozenset(sub.newly_subscribed)
+        l1.rejected = frozenset(sub.failed) & frozenset(symbols)
+        l1.quote_source_agent_id = sub.source_agent_id
+        if sub.source_agent_id != run.agent_id:
+            run.record_error(
+                0,
+                E_QUOTE_SOURCE_UNAVAILABLE,
+                f"subscriptions landed on quote source {sub.source_agent_id!r}, not {run.agent_id!r}",
+            )
+            return False
+        if len(l1.rejected) == len(symbols):
+            code = sub.failed[symbols[0]]
+            run.record_error(0, code, f"QMT rejected all {len(symbols)} subscriptions")
+            return False
+        run.publish_phase("SETUP", 2, L1_SETUP_STEPS)
+
+        # 3) LVC prefill via get_full_tick; off-hours brings no incremental tick, so never wait for one
+        t0 = time.perf_counter_ns()
+        try:
+            await svc.fetch_ticks(l1.caller, symbols)
+        except GatewayError as exc:
+            l1.prefill_error = ApiError(code=exc.code, msg=exc.msg)
+        l1.prefill_us = _elapsed_us(t0)
+        snaps = await svc.get_snapshot(l1.caller, symbols)
+        l1.lvc_covered_count = sum(1 for e in snaps.values() if e.quote is not None)
+        l1.lvc_fresh_count = sum(1 for e in snaps.values() if e.quote is not None and not e.stale)
+        run.publish_phase("SETUP", 3, L1_SETUP_STEPS)
+        return True
+
+    async def _l1_arm_push(self, run: _BenchRun) -> None:
+        l1 = run.l1
+        assert l1 is not None and l1.counter is not None
+        snaps = await self._svc.get_snapshot(l1.caller, l1.symbols)
+        l1.counter.arm({s: e.quote.exch_ts_ms for s, e in snaps.items() if e.quote is not None})
+
+    def _l1_close_push(self, run: _BenchRun) -> None:
+        l1 = run.l1
+        if l1 is None or l1.counter is None or not l1.counter.armed:
+            return
+        l1.counter.disarm()
+        window_us = run.wall_us
+        l1.push_rows = l1.counter.rows
+        l1.push_updates = l1.counter.updates
+        l1.push_symbols = len(l1.counter.updated_symbols)
+        l1.push_window_us = window_us
+        l1.push_per_s = round(l1.push_updates / (window_us / 1_000_000.0), 2) if window_us else 0.0
+
+    async def _l1_teardown_shielded(self, run: _BenchRun) -> None:
+        """Run the quote release to completion even if this task is cancelled (again) meanwhile.
+
+        Cancels arriving while releasing are absorbed and re-raised only after the release has recorded its metrics,
+        so the run never finalizes (``end`` / mutex release) ahead of the upstream unsubscribe.
+        """
+        task = asyncio.get_running_loop().create_task(self._l1_teardown(run), name=f"wb-bench-release-{run.bench_id}")
+        run.teardown_task = task
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError()
+
+    async def _l1_teardown(self, run: _BenchRun) -> None:
+        l1 = run.l1
+        assert l1 is not None
+        run.publish_phase("TEARDOWN", 0, 1)
+        if l1.counter is not None:
+            self._svc.detach_quote_sink(l1.counter)
+            l1.counter.close()
+        if l1.registered:
+            exclusive, shared = l1.release_plan()
+            errors: list[ApiError] = []
+            t0 = time.perf_counter_ns()
+            if exclusive:
+                try:
+                    rel = await self._svc.release_quotes_now(l1.caller, exclusive)
+                    l1.released_count = len(rel.released)
+                    l1.deferred_count = len(rel.deferred)
+                    if rel.deferred:
+                        errors.append(
+                            ApiError(
+                                code=E_QUOTE_SOURCE_UNAVAILABLE,
+                                msg=f"{len(rel.deferred)} unowned symbols not released upstream (no ready quote "
+                                "source); kept lingering until a source recovers",
+                            )
+                        )
+                except GatewayError as exc:
+                    errors.append(ApiError(code=exc.code, msg=f"{exc.msg} (unowned symbols are retried by the ticker)"))
+                except Exception:
+                    log.exception("benchmark %s: releasing %d quote subscriptions failed", run.bench_id, len(exclusive))
+                    errors.append(ApiError(code=E_INTERNAL, msg="quote release failed"))
+            if shared:
+                try:
+                    await self._svc.unsubscribe_quotes(l1.caller, shared)
+                except GatewayError as exc:
+                    errors.append(ApiError(code=exc.code, msg=exc.msg))
+                except Exception:
+                    log.exception("benchmark %s: unsubscribing %d shared quotes failed", run.bench_id, len(shared))
+                    errors.append(ApiError(code=E_INTERNAL, msg="quote unsubscribe failed"))
+            l1.unsubscribe_us = _elapsed_us(t0)
+            l1.teardown_error = errors[0] if errors else None
+        run.publish_phase("TEARDOWN", 1, 1)
 
     async def _capture_hb_after(self, run: _BenchRun, *, wait_fresh: bool) -> None:
         ended_us = run.ended_us or self._svc.now_us()

@@ -906,6 +906,52 @@ async def test_carbon_p1_3_quotes_whole_market_empty_and_degraded_failover(tmp_p
         await svc.stop()
 
 
+
+async def test_single_source_degraded_defers_release_and_recovery_resyncs(tmp_path: Path) -> None:
+    """Review P1-1 / R2-P2-1: with the only quote source DEGRADED, release_quotes_now defers (queued for unsubscribe)
+    instead of pretending success; DEGRADED -> READY re-syncs held subscriptions without re-subscribing the
+    released symbol, which the Ticker then reclaims."""
+    clock = FakeClock()
+    svc = await GatewayService.start(
+        _cfg(tmp_path / "q_rec.db", sub_mode="per_symbol"),
+        clock=clock,
+        auth_fail_delay_range=(0.0, 0.01),
+        run_ticker=False,
+    )
+    holder = CallerContext.internal("holder")
+    bench = CallerContext.internal("bench")
+    cli = await _connect_ready_agent(svc)  # gj-01 never connects: htsc-01 is the only source
+    try:
+        await svc.subscribe_quotes(holder, ["600000.SH"])
+        await svc.subscribe_quotes(bench, ["000001.SZ"])
+        cli.send(t=MSG_HB, p=_hb_payload(degraded=True))
+        await _wait_until(lambda: any(r[1] == "unsubscribe_quote" for r in cli.rpc_reqs))
+        assert svc.quote_source_status().active_agent_id is None
+        cli.rpc_reqs.clear()
+
+        rel = await svc.release_quotes_now(bench, ["000001.SZ"])
+        assert (rel.released, rel.deferred, rel.retained) == ([], ["000001.SZ"], [])
+        assert "000001.SZ" in svc._app.quotes._pending_unsub
+        assert "000001.SZ" not in svc._app.quotes._desired_symbols()
+        assert not any(r[1] == "unsubscribe_quote" for r in cli.rpc_reqs)
+
+        cli.send(t=MSG_HB, p=_hb_payload(degraded=False))
+        await _wait_until(
+            lambda: any(r[1] == "subscribe_quote" and "600000.SH" in r[2]["symbols"] for r in cli.rpc_reqs)
+        )
+        assert svc.quote_source_status().active_agent_id == "htsc-01"
+        assert not any(r[1] == "subscribe_quote" and "000001.SZ" in r[2]["symbols"] for r in cli.rpc_reqs)
+
+        clock.advance(2.0)  # past the retry backoff max(1.0, unsubscribe_linger_s=1)
+        svc._app.quotes.tick()
+        await _wait_until(
+            lambda: any(r[1] == "unsubscribe_quote" and r[2]["symbols"] == ["000001.SZ"] for r in cli.rpc_reqs)
+        )
+        assert "000001.SZ" not in svc._app.quotes._pending_unsub
+    finally:
+        cli.close()
+        await svc.stop()
+
 async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_preauth_and_ring(tmp_path: Path) -> None:
     """Regression coverage for Carbon P2-1/P2-2 and Opus P2-2/P2-3/P2-5/P2-9/P2-10/P2-11/P2-14."""
     clock = FakeClock()
