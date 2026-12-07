@@ -1163,8 +1163,8 @@ DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()
 |---|---|---|---|
 | broker_account_id / account_type | m_strAccountID / m_nAccountType | broker_account_id / account_type | m_strAccountID / m_nAccountType |
 | order_sys_id | m_strOrderSysID | trade_id | m_strTradeID |
-| exchange / instrument | m_strExchangeID / m_strInstrumentID | order_sys_id | m_strOrderSysID |
-| status | m_nOrderStatus | exchange / instrument | m_strExchangeID / m_strInstrumentID |
+| exchange / instrument / name | m_strExchangeID / m_strInstrumentID / m_strInstrumentName | order_sys_id | m_strOrderSysID |
+| status | m_nOrderStatus | exchange / instrument / name | m_strExchangeID / m_strInstrumentID / m_strInstrumentName |
 | price | m_dLimitPrice | price | m_dPrice |
 | volume / traded_volume / left_volume | m_nVolumeTotalOriginal / m_nVolumeTraded / m_nVolumeTotal | volume | m_nVolume |
 | traded_price / traded_amount | m_dTradedPrice / m_dTradeAmount | amount | m_dTradeAmount |
@@ -2714,12 +2714,12 @@ Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其
 | `RegisterAck` | `session_id, link_epoch:int, instance_gen:int, codec, last_aseq:int, hb_interval_ms:int, hb_timeout_ms:int, max_frame_bytes:int, server_us:int, node_id` |
 | `HbAgent` / `HbGateway` | §4.6 |
 | `DispatchStatus` | `instance_id, evicted:int, boot_us:int, entries:{key:{state, err_code?, err_msg?, sid:int, t_recv_us:int, t_done_us?:int}}` |
-| `BrokerOrder` | `broker_account_id, account_type?, order_sys_id?, exchange?, instrument?, symbol?, status?:int, price?:float, volume?:int, traded_volume?:int, left_volume?:int, traded_price?:float, traded_amount?:float, price_type?:int, op_type?:int, op_name?, side?, remark?, cancel_info?, insert_date?, insert_time?, raw?:object` |
-| `BrokerTrade` | `broker_account_id, account_type?, trade_id, order_sys_id?, exchange?, instrument?, symbol?, price:float, volume:int, amount?:float, commission?:float, trade_date?, trade_time?, remark?, op_type?:int, op_name?, side?, raw?` |
+| `BrokerOrder` | `broker_account_id, account_type?, order_sys_id?, exchange?, instrument?, symbol?, name?, status?:int, price?:float, volume?:int, traded_volume?:int, left_volume?:int, traded_price?:float, traded_amount?:float, price_type?:int, op_type?:int, op_name?, side?, remark?, cancel_info?, insert_date?, insert_time?, raw?:object` |
+| `BrokerTrade` | `broker_account_id, account_type?, trade_id, order_sys_id?, exchange?, instrument?, symbol?, name?, price:float, volume:int, amount?:float, commission?:float, trade_date?, trade_time?, remark?, op_type?:int, op_name?, side?, raw?` |
 | `BrokerOrderError` | `broker_account_id?, account_type?, symbol?, remark?, op_type?:int, volume?:number, price?:float, err_msg, raw:object` |
-| `BrokerPosition` | `broker_account_id, account_type?, exchange, instrument, symbol, volume:int, can_use_volume:int, frozen_volume?, yesterday_volume?, on_road_volume?, open_price?, position_cost?, market_value?, last_price?, position_profit?` |
+| `BrokerPosition` | `broker_account_id, account_type?, exchange, instrument, symbol, name?, volume:int, can_use_volume:int, frozen_volume?, yesterday_volume?, on_road_volume?, open_price?, position_cost?, market_value?, last_price?, position_profit?` |
 | `BrokerAccount` | `broker_account_id, account_type, total_asset?, available?, frozen?, market_value?, withdrawable?, position_profit?, commission?` + CREDIT 扩展字段（§12.5） |
-| `BrokerDebt` | `compact_id?, compact_type?:int, compact_status?:int（get_unclosed_compacts 行恒为 null）, exchange?, instrument?, symbol?, open_date?, due_date?, business_vol?, real_compact_vol?, business_balance?, real_compact_balance?, real_compact_interest?` |
+| `BrokerDebt` | `compact_id?, compact_type?:int, compact_status?:int（get_unclosed_compacts 行恒为 null）, exchange?, instrument?, symbol?, name?, open_date?, due_date?, business_vol?, real_compact_vol?, business_balance?, real_compact_balance?, real_compact_interest?` |
 
 Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、float→e4 转换（§6.2）、`traded_amount` 回退、四元组入站翻译。
 

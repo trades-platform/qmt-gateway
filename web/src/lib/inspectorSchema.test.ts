@@ -112,13 +112,13 @@ const FIXTURES = {
   query_account: { account_id: "A1", account_type: "STOCK", total_asset_e4: 1_000_000_000, available_cash_e4: 500_000_000, obs_us: OBS_US },
   query_positions: {
     positions: [
-      { account_id: "A1", symbol: "510300.SH", total_qty: 1000, available_qty: 1000, cost_price_e4: 39_000, last_price_e4: 39_850, market_value_e4: 39_850_000, unrealized_pnl_e4: 850_000, obs_us: OBS_US },
-      { account_id: "A1", symbol: "000001.SZ", total_qty: 200, available_qty: 100, cost_price_e4: 120_000, last_price_e4: 110_000, market_value_e4: 22_000_000, unrealized_pnl_e4: -2_000_000, obs_us: OBS_US },
+      { account_id: "A1", symbol: "510300.SH", name: "沪深300ETF", total_qty: 1000, available_qty: 1000, cost_price_e4: 39_000, last_price_e4: 39_850, market_value_e4: 39_850_000, unrealized_pnl_e4: 850_000, obs_us: OBS_US },
+      { account_id: "A1", symbol: "000001.SZ", name: "平安银行", total_qty: 200, available_qty: 100, cost_price_e4: 120_000, last_price_e4: 110_000, market_value_e4: 22_000_000, unrealized_pnl_e4: -2_000_000, obs_us: OBS_US },
     ],
   },
   query_debts: {
     debts: [
-      { compact_id: "C1", kind: "FIN", symbol: "600000.SH", open_date: "20261101", due_date: "20270501", orig_qty: 1000, remaining_qty: 1000, orig_amount_e4: 100_000_000, remaining_amount_e4: 80_000_000, interest_e4: 1_000_000 },
+      { compact_id: "C1", kind: "FIN", symbol: "600000.SH", name: "浦发银行", open_date: "20261101", due_date: "20270501", orig_qty: 1000, remaining_qty: 1000, orig_amount_e4: 100_000_000, remaining_amount_e4: 80_000_000, interest_e4: 1_000_000 },
       { compact_id: "C2", kind: "SLO", symbol: "000001.SZ", orig_qty: 500, remaining_qty: 500, remaining_amount_e4: 20_000_000, interest_e4: 500_000 },
     ],
   },
@@ -127,7 +127,7 @@ const FIXTURES = {
     total_seen: 5,
     orders: [
       {
-        broker_account_id: "88001", account_type: "STOCK", order_sys_id: "1001", exchange: "SH", instrument: "510300", symbol: "510300.SH",
+        broker_account_id: "88001", account_type: "STOCK", order_sys_id: "1001", exchange: "SH", instrument: "510300", symbol: "510300.SH", name: "沪深300ETF",
         status: 50, price: 3.585, price_e4: 35_850, volume: 100, traded_volume: 0, left_volume: 100, traded_price: 0, traded_price_e4: 0,
         traded_amount: 0, traded_amount_e4: 0, price_type: 11, op_type: 23, op_name: "买入", side: "BUY", remark: "Q10AB0001Z7",
         cancel_info: "", insert_date: "20261204", insert_time: "93005", raw: { m_nOrderStatus: 50 }, future_field: 42,
@@ -145,7 +145,7 @@ const FIXTURES = {
     trades: [
       {
         broker_account_id: "88001", account_type: "STOCK", trade_id: "SYNTH:1001:1", order_sys_id: "1001", exchange: "SH", instrument: "510300",
-        symbol: "510300.SH", price: 3.585, price_e4: 35_850, volume: 100, amount: 358.5, amount_e4: 3_585_000, commission: 0.1, commission_e4: 1000,
+        symbol: "510300.SH", name: "沪深300ETF", price: 3.585, price_e4: 35_850, volume: 100, amount: 358.5, amount_e4: 3_585_000, commission: 0.1, commission_e4: 1000,
         trade_date: "20261204", trade_time: "093010", remark: "Q10AB0001Z7", op_type: 23, op_name: "买入", side: "BUY",
       },
     ],
@@ -186,7 +186,7 @@ const FIXTURES = {
   },
   etf_info: { symbol: "510300.SH", exchange: "SH", stocks_count: 300, nav_e4: 39_800, report_unit_qty: 900_000, enable_creation: true, enable_redemption: false },
   sector_list: { sectors: ["沪深300", "上证50", "创业板指"], aseq_at: 5 },
-  sector_stocks: { sector: "沪深300", symbols: ["600000.SH", "000001.SZ", "000002.SZ"], aseq_at: 5 },
+  sector_stocks: { sector: "沪深300", symbols: ["600000.SH", "000001.SZ", "000002.SZ"], names: { "600000.SH": "浦发银行", "000001.SZ": "平安银行" }, aseq_at: 5 },
   divid_factors: {
     symbol: "600000.SH",
     factors: [
@@ -413,12 +413,12 @@ describe("query_orders：去重、中文枚举、本会话高亮、扩展字段"
 
   it("隐藏浮点重复列与冗余列，保留 _e4", () => {
     const ids = colIds(table(view("query_orders", FIXTURES.query_orders, TAG)));
-    for (const hidden of ["price", "traded_price", "traded_amount", "exchange", "instrument", "op_name", "insert_date", "raw", "broker_account_id", "account_type"]) {
+    for (const hidden of ["price", "traded_price", "traded_amount", "exchange", "instrument", "instrument_name", "op_name", "insert_date", "raw", "broker_account_id", "account_type"]) {
       expect(ids).not.toContain(hidden);
       expect(ids).not.toContain(`x:${hidden}`);
     }
-    expect(ids.slice(0, 15)).toEqual([
-      "symbol", "insert_time", "side", "op_type", "status", "price_type", "price_e4", "volume", "traded_volume",
+    expect(ids.slice(0, 16)).toEqual([
+      "symbol", "name", "insert_time", "side", "op_type", "status", "price_type", "price_e4", "volume", "traded_volume",
       "left_volume", "traded_price_e4", "traded_amount_e4", "order_sys_id", "remark", "cancel_info",
     ]);
   });
@@ -492,6 +492,9 @@ describe("query_orders：去重、中文枚举、本会话高亮、扩展字段"
     expect(filterRows(t.rows, "", byId("junk")).map((r) => r.cells["order_sys_id"]!.text)).toEqual(["1002"]);
     expect(filterRows(t.rows, "", byId("filled"))).toHaveLength(0);
     expect(filterRows(t.rows, "000001", byId("all"))).toHaveLength(1);
+    expect(filterRows(t.rows, "沪深300", byId("all"))).toHaveLength(1);
+    expect(cell(t, 0, "name").text).toBe("沪深300ETF");
+    expect(cell(t, 1, "name").text).toBe("--");
     expect(filterRows(t.rows, "manual", null)).toHaveLength(1);
     expect(t.stats.map((s) => [s.label, s.value.text])).toEqual([
       ["返回", "2 条"],
@@ -530,10 +533,13 @@ describe("query_trades", () => {
   it("隐藏浮点重复列；合成成交号带说明；本会话高亮；整数汇总", () => {
     const t = table(view("query_trades", FIXTURES.query_trades, "Q10AB0001Z7"));
     const ids = colIds(t);
-    for (const hidden of ["price", "amount", "commission", "trade_date", "op_name", "exchange", "instrument"]) {
+    for (const hidden of ["price", "amount", "commission", "trade_date", "op_name", "exchange", "instrument", "instrument_name"]) {
       expect(ids).not.toContain(hidden);
       expect(ids).not.toContain(`x:${hidden}`);
     }
+    expect(ids.slice(0, 2)).toEqual(["symbol", "name"]);
+    expect(cell(t, 0, "name").text).toBe("沪深300ETF");
+    expect(filterRows(t.rows, "沪深300", null)).toHaveLength(1);
     expect(cell(t, 0, "price_e4").text).toBe("3.585");
     expect(cell(t, 0, "amount_e4").text).toBe("358.50");
     expect(cell(t, 0, "commission_e4").text).toBe("0.10");
@@ -545,16 +551,19 @@ describe("query_trades", () => {
 });
 
 describe("持仓 / 负债 / 资金", () => {
-  it("query_positions：单账户隐藏账户列，统一价格精度，带符号盈亏着色，整数汇总", () => {
+  it("query_positions：单账户隐藏账户列，含名称列，统一价格精度，带符号盈亏着色，整数汇总", () => {
     const t = table(view("query_positions"));
-    expect(colIds(t)[0]).toBe("symbol");
+    expect(colIds(t).slice(0, 2)).toEqual(["symbol", "name"]);
     expect(t.columns[0]!.sticky).toBe(true);
+    expect(cell(t, 0, "name").text).toBe("沪深300ETF");
+    expect(cell(t, 1, "name").text).toBe("平安银行");
     expect(cell(t, 0, "cost_price_e4").text).toBe("3.900");
     expect(cell(t, 1, "cost_price_e4").text).toBe("12.000");
     expect(cell(t, 0, "unrealized_pnl_e4")).toEqual({ text: "+85.00", tone: "up" });
     expect(cell(t, 1, "unrealized_pnl_e4")).toEqual({ text: "-200.00", tone: "down" });
     expect(t.stats.map((s) => s.value.text)).toEqual(["6,185.00", "-115.00"]);
     expect(filterRows(t.rows, "510300", null)).toHaveLength(1);
+    expect(filterRows(t.rows, "平安银行", null)).toHaveLength(1);
   });
 
   it("query_positions 多账户：账户列置尾，首列恒为冻结的「标的」", () => {
@@ -618,6 +627,7 @@ describe("持仓 / 负债 / 资金", () => {
     const t = table(view("query_positions", { positions }));
     const byCol = Object.fromEntries(t.columns.map((c) => [c.id, c.defaultSort]));
     expect(byCol["symbol"]).toBe("asc");
+    expect(byCol["name"]).toBe("asc");
     expect(byCol["account_id"]).toBe("asc");
     for (const numCol of [
       "total_qty",
@@ -655,8 +665,12 @@ describe("持仓 / 负债 / 资金", () => {
     expect(syms({ key: "account_id", dir: "asc" })).toEqual(["159915.SZ", "000001.SZ", "510300.SH", "600000.SH"]);
   });
 
-  it("query_debts：类型徽章 + 融资/融券芯片 + 汇总", () => {
+  it("query_debts：名称列 + 类型徽章 + 融资/融券芯片 + 汇总", () => {
     const t = table(view("query_debts"));
+    expect(colIds(t).slice(0, 2)).toEqual(["symbol", "name"]);
+    expect(cell(t, 0, "name").text).toBe("浦发银行");
+    expect(cell(t, 1, "name").text).toBe("--");
+    expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
     expect(cell(t, 0, "kind")).toMatchObject({ text: "融资", as: "tag", tone: "accent", title: "FIN" });
     expect(cell(t, 0, "open_date")).toEqual({ text: "2026-11-01", title: "20261101" });
     expect(cell(t, 1, "open_date").text).toBe("--");
@@ -790,15 +804,22 @@ describe("ETF / 债券", () => {
     expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
   });
 
-  it("etf_info 成份股：array 形态（字符串 + 对象）", () => {
+  it("etf_info 成份股：array 形态（字符串 + 对象，即使行内无名称仍保留名称列并支持 names 映射）", () => {
     expect(parseEtfConstituents(["600000.SH", { code: "000001.SZ", volume: 3 }, 7])).toEqual([
       { symbol: "600000.SH" },
       { code: "000001.SZ", volume: 3, symbol: "000001.SZ" },
     ]);
-    const vm = view("etf_info", { ...FIXTURES.etf_info, constituents_raw: { stocks: ["600000.SH", { code: "000001.SZ", volume: 3 }] } });
+    const vm = view("etf_info", {
+      ...FIXTURES.etf_info,
+      constituents_raw: { stocks: ["600000.SH", { code: "000001.SZ", volume: 3 }], names: { "600000.SH": "浦发银行" } },
+    });
     const t = table(vm, 1);
+    expect(t.columns.map((c) => c.title)).toEqual(["成份股代码", "名称", "成份股数量"]);
     expect(t.rows).toHaveLength(2);
+    expect(cell(t, 0, "name").text).toBe("浦发银行");
+    expect(cell(t, 1, "name").text).toBe("--");
     expect(cell(t, 1, "volume").text).toBe("3");
+    expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
     expect(parseEtfConstituents(undefined)).toEqual([]);
   });
 
@@ -940,15 +961,20 @@ describe("quote_snapshot / get_full_tick 复用五档视图", () => {
 });
 
 describe("板块 / 交易日 / 对账 / 可撤 / 心跳", () => {
-  it("sector_list / sector_stocks：序号 + 中文列 + 市场推导", () => {
+  it("sector_list / sector_stocks：序号 + 名称列 + 中文列 + 市场推导", () => {
     const sl = table(view("sector_list"));
     expect(sl.columns.map((c) => c.title)).toEqual(["序号", "板块名称"]);
     expect(sl.unit).toBe("个板块");
     const vm = view("sector_stocks");
     const ss = table(vm);
+    expect(ss.columns.map((c) => c.title)).toEqual(["序号", "标的代码", "名称", "市场"]);
+    expect(cell(ss, 0, "name").text).toBe("浦发银行");
+    expect(cell(ss, 2, "name").text).toBe("--");
+    expect(filterRows(ss.rows, "平安", null)).toHaveLength(1);
     expect(cell(ss, 0, "market")).toEqual({ text: "上交所", title: "SH" });
     expect(cell(ss, 1, "market").text).toBe("深交所");
     expect(kpi(vm, "symbols 后缀").text).toBe("1 / 2");
+    expect(vm.kpis.some((s) => s.rawKey === "names")).toBe(false);
   });
 
   it("trading_dates：星期列 + 年月过滤（2026-11 / 202611）", () => {
@@ -994,23 +1020,31 @@ describe("SKIP / FAIL 提示与 error.data 结构化", () => {
     expect(vm.tabs).toEqual([]);
   });
 
-  it("download_history FAIL：error.data.failed 渲染失败明细表", () => {
+  it("download_history FAIL：error.data.failed 渲染失败明细表（含名称列且 names 不进错误详情）", () => {
     const vm = buildProbeView(
       mkResp("download_history", null, {
         status: "FAIL",
         error: {
           code: "E_QMT_EXCEPTION",
           msg: "download job j failed",
-          data: { failed: [["000001.SZ", "E_X", "no data"], ["600000.SH", "E_Y", "timeout"]], hint: "retry" },
+          data: {
+            failed: [["000001.SZ", "E_X", "no data"], ["600000.SH", "E_Y", "timeout"]],
+            names: { "000001.SZ": "平安银行" },
+            hint: "retry",
+          },
         },
       }),
     );
     expect(vm.notice).toMatchObject({ tone: "danger", code: "E_QMT_EXCEPTION", msg: "download job j failed" });
     expect(vm.tabs.map((t) => t.label)).toEqual(["失败明细 (2)", "错误详情"]);
     const t = table(vm);
-    expect(t.columns.map((c) => c.title)).toEqual(["标的", "错误码", "失败原因"]);
+    expect(t.columns.map((c) => c.title)).toEqual(["标的", "名称", "错误码", "失败原因"]);
+    expect(cell(t, 0, "name").text).toBe("平安银行");
+    expect(cell(t, 1, "name").text).toBe("--");
     expect(cell(t, 1, "msg").text).toBe("timeout");
+    expect(filterRows(t.rows, "平安", null)).toHaveLength(1);
     expect(kvItem(kv(vm, 1), "hint").text).toBe("retry");
+    expect(kv(vm, 1).groups.flatMap((g) => g.items).some((i) => i.rawKey === "names")).toBe(false);
   });
 
   it("download_history OK 且有失败项：第 2 标签「失败明细」", () => {

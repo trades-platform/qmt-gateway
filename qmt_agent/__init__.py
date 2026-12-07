@@ -385,6 +385,7 @@ class AgentRuntime(object):
         self.main_timer = False
         self.main_timer_reused = False
         self.etf_nav_cache = {}
+        self.inst_name_cache = {}
         self.downloader = DownloadWorker(self)
         self._cb_backlog = deque()
         self._cb_dedup = OrderedDict()

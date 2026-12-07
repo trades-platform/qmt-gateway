@@ -43,6 +43,7 @@ def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: 
     return Position(
         account_id=acct.account_id,
         symbol=dto.symbol,
+        name=dto.name,
         total_qty=total,
         available_qty=avail,
         frozen_qty=dto.frozen_volume,
@@ -128,6 +129,7 @@ def broker_debt_to_domain(
         compact_id=dto.compact_id,
         kind=kind,
         symbol=dto.symbol,
+        name=dto.name,
         open_date=dto.open_date,
         due_date=dto.due_date,
         orig_qty=dto.business_vol,

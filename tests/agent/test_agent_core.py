@@ -15,8 +15,14 @@ from qmt_agent.constants import (
     E_UNSUPPORTED_QUOTE_LEVEL,
     PROTOCOL_VERSION,
 )
-from qmt_agent.methods import RpcError, get_method, list_methods, validate
-from qmt_agent.normalize import normalize_order, normalize_quote_row, normalize_trade
+from qmt_agent.methods import RpcError, _etf_missing_name_symbols, get_method, list_methods, validate
+from qmt_agent.normalize import (
+    normalize_debt,
+    normalize_order,
+    normalize_position,
+    normalize_quote_row,
+    normalize_trade,
+)
 
 
 class _DummyScalar(object):
@@ -311,6 +317,62 @@ class TestAgentCore(unittest.TestCase):
         self.assertTrue(t1["trade_id"].startswith("SYNTH:"))
         self.assertTrue(t2["trade_id"].startswith("SYNTH:"))
         self.assertNotEqual(t1["trade_id"], t2["trade_id"])
+
+    def test_normalize_instrument_name_and_etf_missing_symbols(self):
+        cfg = _make_cfg()
+        gbk_name = "浦发银行".encode("gbk")
+        pos = normalize_position(
+            {
+                "m_strAccountID": "8880001",
+                "m_nAccountType": 2,
+                "m_strExchangeID": "SH",
+                "m_strInstrumentID": "600000",
+                "m_strInstrumentName": gbk_name,
+                "m_nVolume": 500,
+                "m_nCanUseVolume": 500,
+            },
+            config=cfg,
+        )
+        self.assertEqual(pos["symbol"], "600000.SH")
+        self.assertEqual(pos["name"], "浦发银行")
+
+        ord_blank = normalize_order(
+            {
+                "m_strAccountID": "8880001",
+                "m_nAccountType": 2,
+                "m_strExchangeID": "SH",
+                "m_strInstrumentID": "600000",
+                "m_strInstrumentName": "   ",
+            },
+            config=cfg,
+        )
+        self.assertIsNone(ord_blank["name"])
+
+        debt = normalize_debt(
+            {
+                "m_strCompactId": "C1",
+                "m_eCompactType": 0,
+                "m_strExchangeID": "SZ",
+                "m_strInstrumentID": "000001",
+                "m_strInstrumentName": "平安银行",
+            }
+        )
+        self.assertEqual(debt["symbol"], "000001.SZ")
+        self.assertEqual(debt["name"], "平安银行")
+
+        self.assertEqual(
+            _etf_missing_name_symbols(
+                {
+                    "600000.SH": {"componentName": "浦发银行", "volume": 100},
+                    "000001.sz": {"volume": 200},
+                }
+            ),
+            ["000001.SZ"],
+        )
+        self.assertEqual(
+            _etf_missing_name_symbols(["510300.sh", {"code": "159915.SZ"}, {"code": "600000.SH", "name": "浦发银行"}]),
+            ["510300.SH", "159915.SZ"],
+        )
 
 
 if __name__ == "__main__":

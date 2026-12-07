@@ -61,6 +61,68 @@ _ASCII_32_RE = re.compile(r"^[\x20-\x7E]{1,32}$")
 _VALID_DL_PERIODS = frozenset(("tick", "1m", "5m", "1d"))
 _NAV_CACHE_TTL_S = 300.0
 _NAV_CACHE_MAX = 4096
+_INST_NAME_CACHE_MAX = 16384
+_ETF_STOCK_CODE_KEYS = ("symbol", "code", "stock_code", "componentCode", "stockCode")
+_ETF_STOCK_NAME_KEYS = ("componentName", "name", "stockName")
+
+
+def _lookup_inst_name(rt, sym):
+    """Best-effort cached InstrumentName lookup for canonical symbol; never raises."""
+    if not sym or not isinstance(sym, str) or not _INSTRUMENT_RE.match(sym):
+        return None
+    cache = getattr(rt, "inst_name_cache", None)
+    if isinstance(cache, dict) and sym in cache:
+        return cache[sym]
+    if not rt.backend.has_api("get_instrument_detail"):
+        return None
+    name = None
+    try:
+        detail = rt.backend.get_instrument_detail(sym)
+        if isinstance(detail, dict):
+            name = _clean_str(detail.get("InstrumentName")) or None
+    except Exception:
+        return None
+    if isinstance(cache, dict):
+        if len(cache) >= _INST_NAME_CACHE_MAX:
+            cache.clear()
+        cache[sym] = name
+    return name
+
+
+def _etf_missing_name_symbols(stocks):
+    out = []
+    seen = set()
+    if isinstance(stocks, dict):
+        for k, v in stocks.items():
+            if isinstance(v, dict) and any(_clean_str(v.get(nk)) for nk in _ETF_STOCK_NAME_KEYS):
+                continue
+            sym = _clean_str(k)
+            if sym:
+                sym_u = sym.upper()
+                if sym_u not in seen:
+                    seen.add(sym_u)
+                    out.append(sym_u)
+    elif isinstance(stocks, list):
+        for item in stocks:
+            if isinstance(item, str):
+                sym = _clean_str(item)
+                if sym:
+                    sym_u = sym.upper()
+                    if sym_u not in seen:
+                        seen.add(sym_u)
+                        out.append(sym_u)
+            elif isinstance(item, dict):
+                if any(_clean_str(item.get(nk)) for nk in _ETF_STOCK_NAME_KEYS):
+                    continue
+                for ck in _ETF_STOCK_CODE_KEYS:
+                    sym = _clean_str(item.get(ck))
+                    if sym:
+                        sym_u = sym.upper()
+                        if sym_u not in seen:
+                            seen.add(sym_u)
+                            out.append(sym_u)
+                        break
+    return out
 
 _MARKET_ANCHOR = {
     "SH": "000001.SH",
@@ -414,15 +476,16 @@ def m_query_orders(rt, p):
                 hit = True
             if not hit:
                 continue
-        orders.append(
-            normalize_order(
-                obj,
-                config=rt.config,
-                fallback_account_type=p["account_type"],
-                placeholders=placeholders,
-                include_raw=rt.config.normalize_include_raw,
-            )
+        norm_ord = normalize_order(
+            obj,
+            config=rt.config,
+            fallback_account_type=p["account_type"],
+            placeholders=placeholders,
+            include_raw=rt.config.normalize_include_raw,
         )
+        if not norm_ord.get("name") and norm_ord.get("symbol"):
+            norm_ord["name"] = _lookup_inst_name(rt, norm_ord["symbol"])
+        orders.append(norm_ord)
     return {"orders": orders, "count": len(orders), "total_seen": total_seen, "aseq_at": aseq_at}
 
 
@@ -463,6 +526,8 @@ def m_query_trades(rt, p):
             placeholders=placeholders,
             include_raw=rt.config.normalize_include_raw,
         )
+        if not norm.get("name") and norm.get("symbol"):
+            norm["name"] = _lookup_inst_name(rt, norm["symbol"])
         if norm["trade_id"].startswith("SYNTH:"):
             skey = (norm.get("order_sys_id") or "", norm["trade_id"])
             cnt = synth_seen.get(skey, 0) + 1
@@ -483,10 +548,12 @@ def m_query_trades(rt, p):
 def m_query_positions(rt, p):
     aseq_at = rt.link.aseq_head()
     raw_list = rt.backend.get_trade_detail_data(p["broker_account_id"], p["account_type"], "POSITION") or []
-    positions = [
-        normalize_position(obj, config=rt.config, fallback_account_type=p["account_type"])
-        for obj in raw_list
-    ]
+    positions = []
+    for obj in raw_list:
+        pos = normalize_position(obj, config=rt.config, fallback_account_type=p["account_type"])
+        if not pos.get("name") and pos.get("symbol"):
+            pos["name"] = _lookup_inst_name(rt, pos["symbol"])
+        positions.append(pos)
     return {"positions": positions, "aseq_at": aseq_at}
 
 
@@ -515,6 +582,9 @@ def m_query_account(rt, p):
             debts = [normalize_debt(d) for d in raw_debts]
             _note_credit_debts(rt, raw_debts, debts, account=account)
             kept, dropped = filter_open_compacts(debts)
+            for d in kept:
+                if not d.get("name") and d.get("symbol"):
+                    d["name"] = _lookup_inst_name(rt, d["symbol"])
             out["debts"] = kept
             if dropped > 0:
                 out["debts_closed_dropped"] = dropped
@@ -757,8 +827,14 @@ def m_subscribe_whole_quote(rt, p):
 )
 def m_get_instrument_detail(rt, p):
     aseq_at = rt.link.aseq_head()
-    detail = rt.backend.get_instrument_detail(p["symbol"])
+    sym = p["symbol"]
+    detail = rt.backend.get_instrument_detail(sym)
     clean = sanitize_tree(detail) if isinstance(detail, dict) else {}
+    cache = getattr(rt, "inst_name_cache", None)
+    if isinstance(cache, dict) and isinstance(clean, dict):
+        if len(cache) >= _INST_NAME_CACHE_MAX:
+            cache.clear()
+        cache[sym] = _clean_str(clean.get("InstrumentName")) or None
     return {"detail": clean, "aseq_at": aseq_at}
 
 
@@ -1061,8 +1137,18 @@ def m_get_etf_info(rt, p):
             "ETF info not ready for %s" % p["symbol"],
             {"symbol": p["symbol"]},
         )
+    include_stocks = p.get("include_stocks", False)
+    info = normalize_etf_info(raw, include_stocks=include_stocks)
+    if include_stocks:
+        stock_names = {}
+        for sym in _etf_missing_name_symbols(info.get("stocks")):
+            nm = _lookup_inst_name(rt, sym)
+            if nm:
+                stock_names[sym] = nm
+        if stock_names:
+            info["stock_names"] = stock_names
     return {
-        "info": normalize_etf_info(raw, include_stocks=p.get("include_stocks", False)),
+        "info": info,
         "aseq_at": aseq_at,
     }
 
@@ -1103,7 +1189,15 @@ def m_get_sector_stocks(rt, p):
         if s and s not in seen:
             seen.add(s)
             symbols.append(s)
-    return {"sector": sector, "symbols": symbols, "aseq_at": aseq_at}
+    names = {}
+    for sym in symbols:
+        nm = _lookup_inst_name(rt, sym)
+        if nm:
+            names[sym] = nm
+    out = {"sector": sector, "symbols": symbols, "aseq_at": aseq_at}
+    if names:
+        out["names"] = names
+    return out
 
 
 def _post_validate_divid_dates(p):
