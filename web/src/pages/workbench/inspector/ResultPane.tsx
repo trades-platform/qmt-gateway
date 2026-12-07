@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useMemo, useState, type ReactNode } from "react";
 
 import { fmtInt, fmtUsFloat } from "../../../lib/format";
 import {
@@ -9,11 +9,15 @@ import {
   type KlineVM,
   type KvGroupVM,
   type KvVM,
+  nextSort,
   type NoticeVM,
   orderRows,
   type ProbeVM,
   resolveChip,
+  resolveSort,
   type RowVM,
+  sortRows,
+  type SortState,
   type TableVM,
 } from "../../../lib/inspectorSchema";
 import { resultLayoutButton, type RightLayout } from "../../../lib/inspectorUi";
@@ -48,6 +52,7 @@ function toColumns(cols: readonly ColSpec[]): Column<RowVM>[] {
     width: c.width,
     sticky: c.sticky ? "left" : undefined,
     wrap: c.wrap,
+    sortable: c.defaultSort !== undefined,
     render: (row: RowVM) => <CellView cell={row.cells[c.id]} />,
   }));
 }
@@ -67,9 +72,24 @@ function TableView({
   const [query, setQuery] = useState("");
   const [chipId, setChipId] = useState<string | null>(vm.chips?.[0]?.id ?? null);
   const [order, setOrder] = useState<"asc" | "desc">(vm.order?.default ?? "asc");
+  const [sort, setSort] = useState<SortState | null>(null);
   const { chip, activeId } = resolveChip(vm.chips, chipId);
+  const activeSort = resolveSort(vm.columns, sort);
+  const hasSortable = useMemo(() => vm.columns.some((c) => c.defaultSort !== undefined), [vm.columns]);
   const columns = useMemo(() => toColumns(vm.columns), [vm.columns]);
-  const shown = useMemo(() => orderRows(filterRows(vm.rows, query, chip), order), [vm.rows, query, chip, order]);
+  const shown = useMemo(() => {
+    const filteredRows = filterRows(vm.rows, query, chip);
+    return activeSort ? sortRows(filteredRows, activeSort) : orderRows(filteredRows, order);
+  }, [vm.rows, query, chip, activeSort, order]);
+  const handleSort = useCallback(
+    (colKey: string) => {
+      const col = vm.columns.find((c) => c.id === colKey);
+      if (!col?.defaultSort) return;
+      const initialDir = col.defaultSort;
+      setSort((prev) => nextSort(resolveSort(vm.columns, prev), colKey, initialDir));
+    },
+    [vm.columns],
+  );
   const total = vm.rows.length;
   const filtered = shown.length !== total;
 
@@ -105,7 +125,10 @@ function TableView({
               { value: "asc", label: vm.order.asc },
             ]}
             value={order}
-            onChange={setOrder}
+            onChange={(o) => {
+              setSort(null);
+              setOrder(o);
+            }}
           />
         )}
         {vm.searchPlaceholder && !hideTable && (
@@ -128,6 +151,8 @@ function TableView({
           highlight={(r) => r.highlight}
           empty={filtered ? "无匹配行" : vm.empty}
           virtualize={vm.virtualize}
+          sort={activeSort}
+          onSort={hasSortable ? handleSort : undefined}
         />
       )}
     </div>

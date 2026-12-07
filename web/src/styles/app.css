@@ -560,6 +560,67 @@ button:disabled {
     inset -1px 0 0 var(--line),
     inset 0 -1px 0 var(--line);
 }
+/* 可排序表头：全格点击区 + 固定宽排序箭头（切态零抖动），悬停与激活均走不透明合成色防冻结列透字 */
+.data-table thead th.sortable {
+  padding: 0;
+}
+.data-table thead th.sortable:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 6%, var(--panel));
+}
+.data-table thead th.sorted {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.data-table thead th.sorted:hover {
+  background: color-mix(in srgb, var(--accent) 15%, var(--panel));
+}
+.th-sort-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  white-space: inherit;
+  cursor: pointer;
+  user-select: none;
+}
+.data-table thead th.num .th-sort-btn {
+  justify-content: flex-end;
+}
+.th-sort-btn:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+.th-sort-icon {
+  display: inline-block;
+  width: 10px;
+  flex: none;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--fg2);
+  opacity: 0.45;
+}
+.data-table thead th.sortable:hover .th-sort-icon {
+  color: var(--fg);
+  opacity: 0.85;
+}
+.data-table thead th.sorted .th-sort-icon {
+  color: var(--accent);
+  opacity: 1;
+}
 /* 悬停 / 本会话 broker_tag 高亮：不透明合成色（禁止半透明 rgba 导致冻结列透字） */
 .data-table tbody tr:hover td {
   background: color-mix(in srgb, var(--fg) 4%, var(--panel));

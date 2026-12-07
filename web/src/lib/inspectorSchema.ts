@@ -75,6 +75,14 @@ export interface Cell {
   mono?: boolean;
 }
 
+export type SortDir = "asc" | "desc";
+export type SortValue = number | string | null;
+
+export interface SortState {
+  key: string;
+  dir: SortDir;
+}
+
 export interface ColSpec {
   id: string;
   /** 中文表头 */
@@ -88,6 +96,8 @@ export interface ColSpec {
   sticky?: boolean;
   wrap?: boolean;
   width?: number;
+  /** 可排序列的首次点击默认方向（数值列先 desc，文本列先 asc） */
+  defaultSort?: SortDir;
   /** 未登记 schema 的扩展列（表头即原始键名） */
   extra?: boolean;
 }
@@ -100,6 +110,8 @@ export interface RowVM {
   search: string;
   /** 筛选芯片维度值 */
   facets: Record<string, string>;
+  /** 可排序列的原始比较值（缺失为 null，排序时恒置底） */
+  sortValues?: Record<string, SortValue>;
 }
 
 export interface ChipDef {
@@ -221,6 +233,23 @@ function num(v: unknown): number | null {
 function str(v: unknown): string | null {
   if (typeof v === "string") return v;
   if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return null;
+}
+
+function strSort(v: unknown): string | null {
+  const s = str(v)?.trim() ?? "";
+  return s === "" ? null : s;
+}
+
+function epochSort(v: unknown): number | null {
+  const n = num(v);
+  return n !== null && n > 0 ? n : null;
+}
+
+function extraSort(v: unknown): SortValue {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (typeof v === "string") return strSort(v);
   return null;
 }
 
@@ -473,6 +502,9 @@ interface ColDef {
   sticky?: boolean;
   wrap?: boolean;
   width?: number;
+  /** 可排序列：原始比较值提取器；省略 defaultSort 时数值列先 desc、文本列先 asc */
+  sort?: (row: Rec) => SortValue;
+  defaultSort?: SortDir;
   /** 本列承载的原始键（排除出扩展列）；缺省 = [rawKey ?? id] */
   consumes?: readonly string[];
   cell: (row: Rec, i: number) => Cell;
@@ -493,6 +525,8 @@ interface TableOpts {
   virtualize?: boolean;
   /** 关闭扩展列追加（行本身是合成结构时） */
   noExtras?: boolean;
+  /** 未登记标量扩展列一并启用排序 */
+  sortableExtras?: boolean;
 }
 
 function collectExtraKeys(rows: readonly Rec[], known: ReadonlySet<string>): string[] {
@@ -521,23 +555,42 @@ function buildTable(rows: readonly Rec[], defs: readonly ColDef[], opts: TableOp
     if (d.sticky) c.sticky = true;
     if (d.wrap) c.wrap = true;
     if (d.width !== undefined) c.width = d.width;
+    if (d.sort) c.defaultSort = d.defaultSort ?? (d.numeric ? "desc" : "asc");
     return c;
   });
   for (const k of extraKeys) {
-    columns.push({ id: `x:${k}`, title: k, rawKey: k, extra: true, numeric: rows.some((r) => typeof r[k] === "number") });
+    const numeric = rows.some((r) => typeof r[k] === "number");
+    const extraCol: ColSpec = { id: `x:${k}`, title: k, rawKey: k, extra: true, numeric };
+    if (opts.sortableExtras && rows.some((r) => extraSort(r[k]) !== null)) {
+      extraCol.defaultSort = numeric ? "desc" : "asc";
+    }
+    columns.push(extraCol);
   }
+
+  const hasSort = columns.some((c) => c.defaultSort !== undefined);
 
   const vmRows: RowVM[] = rows.map((row, i) => {
     const cells: Record<string, Cell> = {};
     for (const d of defs) cells[d.id] = d.cell(row, i);
     for (const k of extraKeys) cells[`x:${k}`] = genericCell(k, row[k]);
-    return {
+    const vmRow: RowVM = {
       key: opts.rowKey ? opts.rowKey(row, i) : String(i),
       cells,
       highlight: opts.highlight?.(row) ?? false,
       search: opts.searchText ? opts.searchText(row).toLowerCase() : "",
       facets: opts.facets?.(row) ?? {},
     };
+    if (hasSort) {
+      const sortValues: Record<string, SortValue> = {};
+      for (const d of defs) {
+        if (d.sort) sortValues[d.id] = d.sort(row);
+      }
+      for (const c of columns) {
+        if (c.extra && c.defaultSort) sortValues[c.id] = extraSort(row[c.rawKey]);
+      }
+      vmRow.sortValues = sortValues;
+    }
+    return vmRow;
   });
 
   const vm: TableVM = {
@@ -556,6 +609,52 @@ function buildTable(rows: readonly Rec[], defs: readonly ColDef[], opts: TableOp
 }
 
 /* ---------- 表格交互（检索 / 芯片 / 排序 / 虚拟窗口）纯函数 ---------- */
+
+const STR_COLLATOR = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "variant" });
+
+function isMissingSort(v: SortValue | undefined): v is null | undefined {
+  return v === null || v === undefined || v === "" || (typeof v === "number" && !Number.isFinite(v));
+}
+
+/** 单列值比较：缺失值（null / "--"）在升序与降序下恒置底；相等返回 0 交由稳定排序保持原相对次序。 */
+export function compareSortValues(a: SortValue | undefined, b: SortValue | undefined, dir: SortDir): number {
+  const aMissing = isMissingSort(a);
+  const bMissing = isMissingSort(b);
+  if (aMissing && bMissing) return 0;
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+  let cmp: number;
+  if (typeof a === "number" && typeof b === "number") {
+    cmp = a < b ? -1 : a > b ? 1 : 0;
+  } else if (typeof a === "string" && typeof b === "string") {
+    const c = STR_COLLATOR.compare(a, b);
+    cmp = c !== 0 ? c : a < b ? -1 : a > b ? 1 : 0;
+  } else {
+    cmp = typeof a === "number" ? -1 : 1;
+  }
+  if (cmp === 0) return 0;
+  return dir === "asc" ? cmp : -cmp;
+}
+
+/** 三态点击循环：未排序/换列 → initialDir → 反向 → null（恢复默认顺序）。 */
+export function nextSort(prev: SortState | null, key: string, initialDir: SortDir = "asc"): SortState | null {
+  if (!prev || prev.key !== key) return { key, dir: initialDir };
+  const opposite: SortDir = initialDir === "asc" ? "desc" : "asc";
+  return prev.dir === initialDir ? { key, dir: opposite } : null;
+}
+
+/** 列集合变更（如多账户 → 单账户隐藏账户列）时，若被排序列已不存在或不可排则回退 null。 */
+export function resolveSort(columns: readonly ColSpec[], sort: SortState | null): SortState | null {
+  if (!sort) return null;
+  return columns.some((c) => c.id === sort.key && c.defaultSort !== undefined) ? sort : null;
+}
+
+/** 按列稳定排序；sort=null 时原样返回同一引用（避免无谓重置滚动）。 */
+export function sortRows(rows: RowVM[], sort: SortState | null): RowVM[] {
+  if (!sort) return rows;
+  const { key, dir } = sort;
+  return [...rows].sort((ra, rb) => compareSortValues(ra.sortValues?.[key], rb.sortValues?.[key], dir));
+}
 
 /** 检索词（小写包含）+ 芯片维度过滤；无条件时原样返回同一引用（避免无谓重置滚动）。 */
 export function filterRows(rows: RowVM[], query: string, chip: ChipDef | null | undefined): RowVM[] {
@@ -1043,31 +1142,53 @@ function buildPositions(r: unknown): Parts {
   const multi = distinctCount(rows, "account_id") > 1;
   const pxDp = inferE4Dp(rows.flatMap((x) => [num(x["cost_price_e4"]), num(x["last_price_e4"])]));
   const defs: ColDef[] = [
-    { id: "symbol", title: "标的", mono: true, sticky: true, width: 104, cell: (x) => textCell(x["symbol"], { mono: true }) },
-    { id: "total_qty", title: "总持仓", numeric: true, width: 88, cell: (x) => intCell(x["total_qty"]) },
-    { id: "available_qty", title: "可用", numeric: true, width: 88, cell: (x) => intCell(x["available_qty"]) },
-    { id: "frozen_qty", title: "冻结", numeric: true, width: 72, cell: (x) => intCell(x["frozen_qty"]) },
-    { id: "yesterday_qty", title: "昨仓", numeric: true, width: 88, cell: (x) => intCell(x["yesterday_qty"]) },
-    { id: "today_qty", title: "今仓", numeric: true, width: 72, cell: (x) => intCell(x["today_qty"]) },
-    { id: "on_road_qty", title: "在途", numeric: true, width: 72, cell: (x) => intCell(x["on_road_qty"]) },
-    { id: "cost_price_e4", title: "成本价", numeric: true, width: 88, cell: (x) => e4Cell(x["cost_price_e4"], pxDp) },
-    { id: "last_price_e4", title: "最新价", numeric: true, width: 88, cell: (x) => e4Cell(x["last_price_e4"], pxDp) },
-    { id: "market_value_e4", title: "市值(元)", numeric: true, width: 120, cell: (x) => amt(x["market_value_e4"]) },
+    {
+      id: "symbol",
+      title: "标的",
+      mono: true,
+      sticky: true,
+      width: 104,
+      sort: (x) => strSort(x["symbol"]),
+      cell: (x) => textCell(x["symbol"], { mono: true }),
+    },
+    { id: "total_qty", title: "总持仓", numeric: true, width: 88, sort: (x) => num(x["total_qty"]), cell: (x) => intCell(x["total_qty"]) },
+    { id: "available_qty", title: "可用", numeric: true, width: 88, sort: (x) => num(x["available_qty"]), cell: (x) => intCell(x["available_qty"]) },
+    { id: "frozen_qty", title: "冻结", numeric: true, width: 72, sort: (x) => num(x["frozen_qty"]), cell: (x) => intCell(x["frozen_qty"]) },
+    { id: "yesterday_qty", title: "昨仓", numeric: true, width: 88, sort: (x) => num(x["yesterday_qty"]), cell: (x) => intCell(x["yesterday_qty"]) },
+    { id: "today_qty", title: "今仓", numeric: true, width: 72, sort: (x) => num(x["today_qty"]), cell: (x) => intCell(x["today_qty"]) },
+    { id: "on_road_qty", title: "在途", numeric: true, width: 72, sort: (x) => num(x["on_road_qty"]), cell: (x) => intCell(x["on_road_qty"]) },
+    { id: "cost_price_e4", title: "成本价", numeric: true, width: 88, sort: (x) => num(x["cost_price_e4"]), cell: (x) => e4Cell(x["cost_price_e4"], pxDp) },
+    { id: "last_price_e4", title: "最新价", numeric: true, width: 88, sort: (x) => num(x["last_price_e4"]), cell: (x) => e4Cell(x["last_price_e4"], pxDp) },
+    { id: "market_value_e4", title: "市值(元)", numeric: true, width: 120, sort: (x) => num(x["market_value_e4"]), cell: (x) => amt(x["market_value_e4"]) },
     {
       id: "unrealized_pnl_e4",
       title: "浮动盈亏(元)",
       numeric: true,
       width: 120,
+      sort: (x) => num(x["unrealized_pnl_e4"]),
       cell: (x) => e4Cell(x["unrealized_pnl_e4"], 2, { signed: true, tone: "sign" }),
     },
-    { id: "obs_us", title: "观测时间", numeric: true, width: 80, cell: (x) => epochUsCell(x["obs_us"], "time") },
+    { id: "obs_us", title: "观测时间", numeric: true, width: 92, sort: (x) => epochSort(x["obs_us"]), cell: (x) => epochUsCell(x["obs_us"], "time") },
     // 多账户列置尾（与委托 / 成交一致），保证首列恒为冻结的「标的」
-    ...(multi ? [{ id: "account_id", title: "账户", mono: true, width: 120, cell: (x: Rec) => textCell(x["account_id"], { mono: true }) }] : []),
+    ...(multi
+      ? [
+          {
+            id: "account_id",
+            title: "账户",
+            mono: true,
+            width: 120,
+            sort: (x: Rec) => strSort(x["account_id"]),
+            cell: (x: Rec) => textCell(x["account_id"], { mono: true }),
+          },
+        ]
+      : []),
   ];
   const mv = sumInt(rows, "market_value_e4");
   const pnl = sumInt(rows, "unrealized_pnl_e4");
   const table = buildTable(rows, defs, {
     hidden: ["account_id"],
+    rowKey: (x, i) => `${String(x["account_id"] ?? "")}:${String(x["symbol"] ?? "")}#${i}`,
+    sortableExtras: true,
     searchPlaceholder: "搜索标的",
     searchText: (x) => String(x["symbol"] ?? ""),
     stats: [
