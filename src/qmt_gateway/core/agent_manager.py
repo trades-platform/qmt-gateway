@@ -925,6 +925,23 @@ class AgentManager(ServerHandler):
                     self.set_account_state(acct.account_id, AccountReadiness.READY, reason="hb_recovered")
             if hb.degraded:
                 self._spawn(self.quotes.on_agent_degraded(link.agent_id), name=f"quote-deg-{link.agent_id}")
+            else:
+                # Recovered: re-align remote quote subs / whole-market filter (degrade cleanup may have dropped them)
+                self._spawn(self._resync_quotes_after_recovery(link.agent_id), name=f"quote-rec-{link.agent_id}")
+
+    async def _resync_quotes_after_recovery(self, agent_id: str) -> None:
+        try:
+            await self.quotes.sync_after_ready(agent_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("quote resync after %s recovered from DEGRADED failed: %s", agent_id, exc)
+            self.alerts.emit(
+                "QUOTE_SYNC_FAILED",
+                level="WARNING",
+                msg=f"quote sync failed after {agent_id} recovered: {exc}",
+                data={"agent_id": agent_id},
+            )
 
     # ---- Periodic Ticker Maintenance (§1.3, §4.5, §4.6) ----
 

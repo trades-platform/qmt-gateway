@@ -888,6 +888,15 @@ button:disabled {
   min-height: 0;
   min-width: 0;
 }
+.wb-bench-right.has-extra {
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+}
+.wb-bench-extra {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
 .wb-charts {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1626,6 +1635,59 @@ button:disabled {
   font-variant-numeric: tabular-nums;
   font-size: 15px;
   text-align: right;
+}
+.l1-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+}
+.l1-head .title,
+.l1-head .sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.l1-head .title {
+  flex: 0 1 auto;
+}
+.l1-head .sub {
+  flex: 1 1 0;
+  text-align: right;
+}
+.l1-grid .stat-cell .v {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.l1-issues {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-top: 1px solid var(--line);
+}
+.bench-err-list {
+  margin: 0;
+  padding: 4px 10px;
+  list-style: none;
+  max-height: 120px;
+  overflow: auto;
+  font-size: 12px;
+}
+.bench-err-list li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  min-width: 0;
+  line-height: 20px;
+}
+.bench-err-list code {
+  font-family: var(--mono);
+  flex: none;
+}
+.bench-err-list .msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .chart-box {
   position: relative;

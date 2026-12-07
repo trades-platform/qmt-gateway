@@ -25,7 +25,14 @@ from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import EventRecord, QueueEventSubscriber, StreamMarker
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
-from qmt_gateway.core.quotes import MarketDataQuery, MarketDataResult, SnapshotEntry, SubscribeResult
+from qmt_gateway.core.quotes import (
+    MarketDataQuery,
+    MarketDataResult,
+    QuoteSink,
+    ReleaseResult,
+    SnapshotEntry,
+    SubscribeResult,
+)
 from qmt_gateway.core.reconciler import ReconResult as ReconResult
 from qmt_gateway.core.risk import RiskContrib
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderState, QuoteLevel
@@ -112,6 +119,13 @@ class RiskStatus:
     switches: list[RiskSwitchRow]
     accumulators: dict[str, RiskContrib]
     safe_mode: bool
+
+
+@dataclass(frozen=True, slots=True)
+class QuoteSourceStatus:
+    active_agent_id: str | None  # agent that would serve quotes now (pure peek, no failover side effects)
+    source_agents: list[str]
+    sub_mode: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,8 +408,11 @@ class GatewayService:
         ctx: CallerContext,
         symbols: list[str],
         level: QuoteLevel = QuoteLevel.LEVEL_1,
+        *,
+        prefill: bool = True,
     ) -> SubscribeResult:
-        return await self._app.quotes.subscribe(ctx, symbols, level=level)
+        """``prefill=False`` skips the background LVC prefill (the caller fetches ticks itself)."""
+        return await self._app.quotes.subscribe(ctx, symbols, level=level, prefill=prefill)
 
     async def unsubscribe_quotes(
         self,
@@ -404,6 +421,33 @@ class GatewayService:
         level: QuoteLevel = QuoteLevel.LEVEL_1,
     ) -> list[str]:
         return await self._app.quotes.unsubscribe(ctx, symbols, level=level)
+
+    async def release_quotes_now(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+    ) -> ReleaseResult:
+        """Unsubscribe ``ctx`` skipping the linger debounce; symbols other callers still hold stay subscribed.
+
+        ``deferred`` lists unowned symbols that could not be released upstream for lack of a ready quote source.
+        """
+        return await self._app.quotes.release_now(ctx, symbols, level=level)
+
+    def quote_source_status(self) -> QuoteSourceStatus:
+        cfg = self._app.config.quotes
+        return QuoteSourceStatus(
+            active_agent_id=self._app.quotes.peek_source_agent(),
+            source_agents=list(cfg.source_agents),
+            sub_mode=cfg.sub_mode,
+        )
+
+    def attach_quote_sink(self, ctx: CallerContext, sink: QuoteSink, *, push_only: bool = False) -> None:
+        """Attach a QuoteSink to the LVC fan-out; ``push_only`` skips rows written by pulled refreshes."""
+        self._app.quotes.add_sink(sink, push_only=push_only)
+
+    def detach_quote_sink(self, sink: QuoteSink) -> None:
+        self._app.quotes.remove_sink(sink)
 
     async def get_snapshot(
         self,

@@ -2477,11 +2477,13 @@ def apply_delta(self, old: Order | None, new: Order) -> None:   # after_commit_s
 
 * **级别**：本期只实现 `LEVEL_1`。所有行情入口（订阅、退订、快照、流）带 `level: QuoteLevel = LEVEL_1` 参数；传入 `LEVEL_2` 立即返回 `E_UNSUPPORTED_QUOTE_LEVEL`（不触达 Agent）。`QuoteSnapshot` DTO 带 `level` 字段并预留 Level-2 扩展字段位（§12.6）。
 * **LVC**：`lvc: dict[symbol, LvcEntry{q: QuoteSnapshot, updated_us, stale}]`；Agent `quote` 批帧逐行（§12.6 固定布局 `f=1`）解码、float→e4 转换、O(1) 更新。
-* **订阅聚合**：按 `subscriber_id` 引用计数（Phase 1 订阅者为服务调用方 `ctx.caller_id` 与配置 `static_symbols` 的 `"config"`）；0→1 时向行情源 Agent 批量 `subscribe_quote`（≤500/次）；1→0 时延迟 `unsubscribe_linger_s`（60s）再退订（防抖），同时对所有本地流订阅者执行 `drop_lo(symbols)`。
+* **订阅聚合**：按 `subscriber_id` 引用计数（Phase 1 订阅者为服务调用方 `ctx.caller_id` 与配置 `static_symbols` 的 `"config"`）；0→1 时向行情源 Agent 批量 `subscribe_quote`（≤500/次，`SubscribeResult.newly_subscribed` 列出本次 0→1 标的、`failed` 汇总 QMT 逐只拒绝）；1→0 时延迟 `unsubscribe_linger_s`（60s）再退订（防抖），同时对所有本地流订阅者执行 `drop_lo(symbols)`——**仅限 1→0 标的**，其他调用方仍持有的同标的流不受影响。`release_now(ctx, symbols)`（`GatewayService.release_quotes_now`，返回 `ReleaseResult{released, deferred, retained}`）对调用方独占（释放后无持有者）的标的跳过 linger 立即上游退订、共享标的仅减引用。防抖期内的 linger 标的仍属期望集合；防抖到期或被 `release_now` 立即释放后转入独立的**待退订队列** `_pending_unsub`（**不属于**期望集合，重同步绝不会把它们重新 `subscribe_quote`，远端残留反而经 `reported − desired` 立即退订并出队；新订阅同一标的时出队并重新上游订阅）。上游退订永不因一次失败而丢弃：未发出且仍无持有者的标的写回待退订队列——内联刷新立即重试、Ticker 后台按 `max(1s, min(5s, unsubscribe_linger_s))` 退避重试并告警 `QUOTE_UNSUB_FAILED`；无 READY 行情源（如唯一源 `DEGRADED`）时不发 RPC、不假装成功（`deferred`）。超过 500 只分片退订时每片发出前重检，前一片在途期间被重新订阅 / 重新进入防抖 / 重新排队的标的不会被误退（`sync_after_ready` 的补订 / 退订分片同样按实时期望集合重检）。`on_agent_degraded`、`on_agent_disconnected`、`sync_after_ready` 及订阅时的换源对齐经 `_sync_lock` 串行化（内部调用走不加锁的 `_sync_after_ready_locked`，避免重入死锁）：Agent 由 `DEGRADED` 恢复（HB `degraded` true→false）触发的重同步必定在在途的降级清理完成并更新本地远端订阅状态之后执行；降级事件若在 Agent 已恢复后才处理则不做任何降级清理。
+* **订阅预填**：`subscribe(..., prefill=True)` 默认按 `prefill_on_subscribe` 后台 `get_full_tick` 预填 LVC；调用方自行计时预填时传 `prefill=False` 避免重复的批量拉取。
+* **QuoteSink 挂载**：`GatewayService.attach_quote_sink(ctx, sink, push_only=…)` / `detach_quote_sink(sink)`；`push_only=True` 的 sink 只接收 Agent 推送帧写入 LVC 的更新，不含 `get_full_tick` 等主动拉取刷新（Workbench 推送计数用）。`quote_source_status()` 无副作用地返回当前（或即将选中的）行情源、`source_agents` 与 `sub_mode`。
 * **订阅模式静态配置**：`quotes.sub_mode: per_symbol | whole_market`（不做运行期双向切换）。`whole_market`：行情源 READY 后一次 `subscribe_whole_quote(["SH","SZ"], filter_symbols=当前聚合集合)`，过滤集合变化时只更新过滤表。
 * **重连差量对齐（N-N2）**：行情源 Agent 转 READY 后，以 `register.active_quote_subs` 为实际集合 A、聚合集合为期望集合 D：`subscribe(D − A)`、`unsubscribe(A − D)`；`whole_market` 模式下 `whole_quote_active=false` 则重新全推订阅。Agent 退订时同步 `drop_lo` 本连接调度器中该标的的残留行。
 * **行情源选择与故障切换**：`quotes.source_agents` 优先级列表中首个 READY 的 Agent；源断线 → 全部 LVC 条目置 `stale`，切到下一个源并重放订阅集合；恢复后不回切（避免抖动）。无可用源 → `E_QUOTE_SOURCE_UNAVAILABLE`。
-* **快照**：`get_snapshot` 返回 `{q, age_ms, stale}`；`fallback=true` 且 LVC 缺失 → 向源 Agent `get_market_data(period="tick", count=1)` 即查并回填。
+* **快照**：`get_snapshot` 返回 `{q, age_ms, stale}`；`fallback=true` 且 LVC 缺失 → 源 Agent 有 `get_full_tick` 时按 ≤500 批量拉取，否则 `get_market_data(period="tick", count=1)` 按 ≤50 只分片即查并回填（对齐 Agent 单次上限）。
 * **流式**：`stream_quotes()`（§10）为每个调用方建立一个 `LatestValueQueue`（按 symbol 覆盖合并，与 LO 语义一致）；〔P2+〕策略网络推送实现同一 `QuoteSink` 接口。
 * 行情不分配 seq、不持久化、不补发（有损语义，以 LVC 与快照恢复）。
 
@@ -2577,7 +2579,8 @@ agent_listen:
   flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
   link_churn: {threshold: 4, window_s: 180, short_lived_s: 60, cooldown_s: 300}   # TCP/ZMQ 注册后短时断开告警（疑似 utils!isAllowedIP 执法）；npipe 不计
   rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
-                    query_positions: 5000, query_account: 5000, get_market_data: 30000, default: 5000}
+                    query_positions: 5000, query_account: 5000, get_market_data: 30000,
+                    subscribe_quote: 15000, unsubscribe_quote: 15000, subscribe_whole_quote: 15000, default: 5000}
   npipe: {backlog: 4, buffer_bytes: 65536, sddl: "", close_linger_ms: 2000}   # 仅 npipe:// 端点生效；sddl 空=自动
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
@@ -3208,6 +3211,7 @@ nssm start qmt-gateway
 | T-P2B-22 | U | 债券哨兵（`-1.0`/`''`/`0`/`-1`）字段级 `E_QMT_DATA_NOT_READY`、全未就绪整体 `E_QMT_DATA_NOT_READY`、形态不缓存；Gateway 缺面值按 100 估值 | 通过 |
 | T-P2B-23 | C | TCP 注册后短时断开 4 次 → `AGENT_LINK_CHURN` 单条、冷却期合并 `AGENT_OFFLINE`、`npipe` 不计 | 通过 |
 | T-P2B-24 | C | Workbench：bench `query_positions/query_trades/get_market_data`；K 线探针区间参数校验与区间过滤；前端告警中心纯函数 vitest | 通过 |
+| T-P2B-25 | C | Workbench bench `l1_subscribe_300`：板块/数量校验、行情源一致性与 `get_full_tick` 能力前置守卫（422/503/501）、成分股规范化截取、建链/推送/退订指标（QMT 拒绝订阅不计入持有数）、真实 QuoteHub 下建链仅 1 次 `get_full_tick`、退订期间重复取消/中止/关停必等退订落盘后才发 `end` 并释放互斥、中止与源切换后独占订阅立即释放且共享订阅不受影响、无源时延迟回收如实上报；`QuoteHub.release_now`、1→0 才 `drop`、push-only sink、待退订队列不入期望集合且重同步只退不补、退订失败退避重试（含在途重订阅不误退）、跨 500 分片在途重订不误退、降级清理与恢复重同步串行化、`get_market_data` 回退 50 分片、唯一源 `DEGRADED` 恢复后重同步；前端 vitest（含错误条） | 通过 |
 
 ### 17.8 需求追溯（RB → 设计 → 验收）
 

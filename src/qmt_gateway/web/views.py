@@ -296,6 +296,9 @@ class BenchStartReq(msgspec.Struct, kw_only=True):
     warmup: int = 5
     rounds: int = 100
     interval_ms: int = 0
+    # l1_subscribe_300 only: QMT sector to resolve (default 沪深300) and subscription cap (default 300, 1..500).
+    sector: str | None = None
+    symbol_count: int | None = None
 
 
 class BenchStats(msgspec.Struct, kw_only=True):
@@ -323,6 +326,34 @@ class BenchErrorItem(msgspec.Struct, kw_only=True):
     msg: str
 
 
+class L1SubMetrics(msgspec.Struct, kw_only=True):
+    """l1_subscribe_300 setup / load / teardown metrics (None = stage not reached)."""
+
+    quote_source_agent_id: str | None
+    sub_mode: str
+    sector_total: int  # raw constituents returned by QMT get_sector_stocks
+    valid_count: int  # unique ^[0-9]{6}.(SH|SZ)$ symbols before the symbol_count cap
+    requested_count: int  # symbols resolved for this run (subscribe / prefill / per-round get_full_tick batch)
+    subscribed_count: int  # symbols this benchmark holds upstream (QMT-rejected subscriptions excluded)
+    newly_subscribed_count: int  # inactive -> active symbols that needed an upstream subscribe
+    subscribe_failed_count: int  # per-symbol failures reported by QMT subscribe_quote
+    sector_resolve_us: int | None
+    subscribe_us: int | None
+    prefill_us: int | None
+    lvc_covered_count: int  # symbols with an LVC quote after prefill
+    lvc_fresh_count: int  # ... of which not stale
+    push_rows: int  # Agent-pushed rows for the symbols during MEASURE (incl. unchanged first frames)
+    push_updates: int  # pushed rows that advanced the exchange timestamp
+    push_symbols: int  # distinct symbols with >= 1 push update
+    push_per_s: float
+    push_window_us: int | None
+    unsubscribe_us: int | None
+    released_count: int  # symbols unsubscribed upstream immediately at teardown
+    deferred_count: int  # unowned symbols whose upstream release was deferred (no ready quote source)
+    prefill_error: ApiError | None = None
+    teardown_error: ApiError | None = None
+
+
 class BenchView(msgspec.Struct, kw_only=True):
     bench_id: str
     state: Literal["RUNNING", "DONE", "FAILED", "ABORTED"]
@@ -344,11 +375,14 @@ class BenchView(msgspec.Struct, kw_only=True):
     hb_after: HbView | None
     hb_after_fresh: bool
     hb_peak: HbPeak | None
+    sector: str | None = None
+    symbol_count: int | None = None
+    l1: L1SubMetrics | None = None
 
 
 class BenchProgress(msgspec.Struct, kw_only=True):
     bench_id: str
-    phase: Literal["WARMUP", "MEASURE"]
+    phase: Literal["SETUP", "WARMUP", "MEASURE", "TEARDOWN"]
     done: int
     total: int
     reset: bool

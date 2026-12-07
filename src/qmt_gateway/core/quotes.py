@@ -7,7 +7,7 @@ import logging
 import math
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from qmt_gateway.clock import Clock, SystemClock
@@ -29,6 +29,8 @@ from qmt_gateway.protocol.dto import FullTickRespDTO, QuoteBatchDTO
 import msgspec
 
 log = logging.getLogger("qmt_gateway.core.quotes")
+
+MARKET_DATA_MAX_SYMBOLS: int = 50  # Agent get_market_data accepts 1..50 symbols per call
 
 AgentQuoteCaller = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 ReadyCheck = Callable[[str], bool]
@@ -65,6 +67,17 @@ class SnapshotEntry:
 class SubscribeResult:
     subscribed: list[str]
     source_agent_id: str | None
+    # Symbols that went inactive -> active on this call (no owner and not lingering before it).
+    newly_subscribed: list[str] = field(default_factory=list)
+    # Per-symbol upstream failures reported by the source Agent (`subscribe_quote` result `failed`).
+    failed: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseResult:
+    released: list[str]  # left without owners and unsubscribed upstream now
+    deferred: list[str]  # left without owners but no ready source: kept lingering, reclaimed on retry / resync
+    retained: list[str]  # still held by other subscribers (only the caller's reference was dropped)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,8 +268,14 @@ class QuoteHub:
 
         self.lvc: dict[str, LvcEntry] = {}
         self._sub_owners: dict[str, set[str]] = {}  # symbol -> set[subscriber_id]
-        self._linger_deadlines: dict[str, float] = {}  # symbol -> mono deadline to unsubscribe
+        self._linger_deadlines: dict[str, float] = {}  # symbol -> mono deadline to unsubscribe (debounce: desired)
+        # Unowned symbols past debounce (or released immediately) still awaiting an upstream unsubscribe / retry.
+        # Never part of _desired_symbols(): a resync must not re-subscribe them.
+        self._pending_unsub: dict[str, float] = {}  # symbol -> mono time of the next unsubscribe attempt
+        # Serializes source failover / demoted cleanup / diff-sync so they never interleave across awaits.
+        self._sync_lock = asyncio.Lock()
         self._sinks: set[QuoteSink] = set()
+        self._push_sinks: set[QuoteSink] = set()  # fed only by Agent-pushed rows (never pulled refreshes)
         self._instruments: dict[str, tuple[InstrumentDetail, int]] = {}  # symbol -> (detail, fetched_us)
 
         self.active_source_agent_id: str | None = None
@@ -344,6 +363,31 @@ class QuoteHub:
     def _select_source_agent(self) -> str | None:
         src, _prev = self._select_source_agent_ex()
         return src
+
+    def peek_source_agent(self) -> str | None:
+        """Agent that would serve quotes right now, without switching sources or emitting failover alerts."""
+        if self._is_agent_ready is None or self._rpc_caller is None:
+            return None
+        if self.active_source_agent_id is not None and self._is_agent_ready(self.active_source_agent_id):
+            return self.active_source_agent_id
+        for aid in self.config.source_agents:
+            if self._is_agent_ready(aid):
+                return aid
+        return None
+
+    def add_sink(self, sink: QuoteSink, *, push_only: bool = False) -> None:
+        """Register a QuoteSink; ``push_only`` sinks never see LVC writes from pulled refreshes."""
+        (self._push_sinks if push_only else self._sinks).add(sink)
+
+    def remove_sink(self, sink: QuoteSink) -> None:
+        self._sinks.discard(sink)
+        self._push_sinks.discard(sink)
+
+    def _drop_from_sinks(self, symbols: list[str]) -> None:
+        if not symbols:
+            return
+        for sink in list(self._sinks) + list(self._push_sinks):
+            sink.drop(symbols)
 
     def _mark_lvc_stale(self) -> None:
         for entry in self.lvc.values():
@@ -450,6 +494,9 @@ class QuoteHub:
             ingested[snap.symbol] = snap
             for sink in list(self._sinks):
                 sink.on_quote(snap)
+            if not pulled:
+                for sink in list(self._push_sinks):
+                    sink.on_quote(snap)
         return ingested
 
     def on_quote_batch(self, agent_id: str, batch: QuoteBatchDTO) -> None:
@@ -466,34 +513,42 @@ class QuoteHub:
 
     async def on_agent_disconnected(self, agent_id: str) -> None:
         self._remote_whole_filter.pop(agent_id, None)
-        if self.active_source_agent_id != agent_id:
-            return
-        self._mark_lvc_stale()
-        next_src = self._select_source_agent()
-        if next_src is not None:
-            await self.sync_after_ready(next_src)
+        async with self._sync_lock:
+            if self.active_source_agent_id != agent_id:
+                return
+            self._mark_lvc_stale()
+            next_src = self._select_source_agent()
+            if next_src is not None:
+                await self._sync_after_ready_locked(next_src)
 
     async def on_agent_degraded(self, agent_id: str) -> None:
         """Failover away from a DEGRADED active source agent and diff-sync the backup (Carbon P1-3)."""
-        if self.active_source_agent_id != agent_id:
-            return
-        self._mark_lvc_stale()
-        next_src, _prev = self._select_source_agent_ex()
-        await self._cleanup_demoted_source(agent_id)
-        if next_src is not None and next_src != agent_id:
-            try:
-                await self.sync_after_ready(next_src)
-            except Exception as exc:
-                log.warning("quote failover sync to %s failed: %s", next_src, exc)
-                self.alerts.emit(
-                    "QUOTE_SYNC_FAILED",
-                    level="WARNING",
-                    msg=f"quote failover sync to {next_src} failed: {exc}",
-                    data={"agent_id": next_src},
-                )
+        async with self._sync_lock:
+            if self.active_source_agent_id != agent_id:
+                return
+            next_src, _prev = self._select_source_agent_ex()
+            if next_src == agent_id:
+                return  # recovered before this ran: nothing to demote (the recovery resync realigns)
+            self._mark_lvc_stale()
+            await self._cleanup_demoted_source(agent_id)
+            if next_src is not None:
+                try:
+                    await self._sync_after_ready_locked(next_src)
+                except Exception as exc:
+                    log.warning("quote failover sync to %s failed: %s", next_src, exc)
+                    self.alerts.emit(
+                        "QUOTE_SYNC_FAILED",
+                        level="WARNING",
+                        msg=f"quote failover sync to {next_src} failed: {exc}",
+                        data={"agent_id": next_src},
+                    )
 
     async def sync_after_ready(self, agent_id: str) -> None:
         """Diff-sync desired subscriptions vs Agent's reported active_quote_subs upon READY (§9)."""
+        async with self._sync_lock:
+            await self._sync_after_ready_locked(agent_id)
+
+    async def _sync_after_ready_locked(self, agent_id: str) -> None:
         src, prev_demoted = self._select_source_agent_ex()
         if prev_demoted is not None and prev_demoted != src:
             await self._cleanup_demoted_source(prev_demoted)
@@ -511,6 +566,7 @@ class QuoteHub:
             # filter state is unknown or differs from desired.
             known_filter = self._remote_whole_filter.get(agent_id)
             if (not whole_active) or (known_filter != desired):
+                cleared = {sym: due for sym, due in self._pending_unsub.items() if sym not in desired}
                 await self._rpc_caller(
                     agent_id,
                     "subscribe_whole_quote",
@@ -523,12 +579,17 @@ class QuoteHub:
                 self._remote_whole_filter[agent_id] = set(desired)
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(agent_id, whole_active=True)
+                self._clear_pending(cleared)
             return
 
         to_sub = sorted(desired - reported_subs)
         to_unsub = sorted(reported_subs - desired)
+        # Each chunk is re-checked against the live desired set: ownership may change during earlier awaits.
         for i in range(0, len(to_sub), 500):
-            chunk = to_sub[i : i + 500]
+            desired_now = self._desired_symbols()
+            chunk = [sym for sym in to_sub[i : i + 500] if sym in desired_now]
+            if not chunk:
+                continue
             await self._rpc_caller(
                 agent_id,
                 "subscribe_quote",
@@ -537,10 +598,21 @@ class QuoteHub:
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(agent_id, added=chunk)
         for i in range(0, len(to_unsub), 500):
-            chunk = to_unsub[i : i + 500]
+            desired_now = self._desired_symbols()
+            chunk = [sym for sym in to_unsub[i : i + 500] if sym not in desired_now]
+            if not chunk:
+                continue
+            pending_at_send = {sym: self._pending_unsub[sym] for sym in chunk if sym in self._pending_unsub}
             await self._rpc_caller(agent_id, "unsubscribe_quote", {"symbols": chunk})
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(agent_id, removed=chunk)
+            self._clear_pending(pending_at_send)
+
+    def _clear_pending(self, sent: dict[str, float]) -> None:
+        """Drop pending unsubscribes satisfied by an RPC; entries re-queued meanwhile (new deadline) are kept."""
+        for sym, due in sent.items():
+            if self._pending_unsub.get(sym) == due:
+                del self._pending_unsub[sym]
 
     async def subscribe(
         self,
@@ -548,7 +620,9 @@ class QuoteHub:
         symbols: list[str],
         *,
         level: QuoteLevel = QuoteLevel.LEVEL_1,
+        prefill: bool = True,
     ) -> SubscribeResult:
+        """``prefill=False`` skips the background get_full_tick LVC prefill (caller prefills itself)."""
         self._check_level(level)
         if not symbols:
             raise GatewayError(E_INVALID_PARAM, "symbols must not be empty")
@@ -558,11 +632,17 @@ class QuoteHub:
             canon_syms.append(canon)
 
         newly_needed: list[str] = []
+        popped_linger: dict[str, float] = {}
+        popped_pending: dict[str, float] = {}
         for sym in canon_syms:
             owners = self._sub_owners.setdefault(sym, set())
             was_active = bool(owners) or (sym in self._linger_deadlines)
             owners.add(ctx.caller_id)
-            self._linger_deadlines.pop(sym, None)
+            if (dl := self._linger_deadlines.pop(sym, None)) is not None:
+                popped_linger[sym] = dl
+            # A pending unsubscribe may already have reached the Agent: treat as inactive and re-subscribe.
+            if (due := self._pending_unsub.pop(sym, None)) is not None:
+                popped_pending[sym] = due
             if not was_active:
                 newly_needed.append(sym)
 
@@ -574,13 +654,19 @@ class QuoteHub:
                     sym_owners.discard(ctx.caller_id)
                     if not sym_owners:
                         self._sub_owners.pop(sym, None)
+                        if sym in popped_linger:
+                            self._linger_deadlines[sym] = popped_linger[sym]
+                        elif sym in popped_pending:
+                            self._pending_unsub[sym] = popped_pending[sym]
             raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
 
         assert self._rpc_caller is not None
+        failed: dict[str, str] = {}
         if prev_demoted is not None and prev_demoted != src:
             # Source switched (e.g. primary went DEGRADED): full diff-sync on new source + clean old (Carbon P1-3)
-            await self.sync_after_ready(src)
-            await self._cleanup_demoted_source(prev_demoted)
+            async with self._sync_lock:
+                await self._sync_after_ready_locked(src)
+                await self._cleanup_demoted_source(prev_demoted)
         elif self.config.sub_mode == "whole_market":
             desired = self._desired_symbols()
             await self._rpc_caller(
@@ -598,15 +684,18 @@ class QuoteHub:
         elif newly_needed:
             for i in range(0, len(newly_needed), 500):
                 chunk = newly_needed[i : i + 500]
-                await self._rpc_caller(
+                res = await self._rpc_caller(
                     src,
                     "subscribe_quote",
                     {"symbols": chunk, "period": "tick", "level": QuoteLevel.LEVEL_1.value},
                 )
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(src, added=chunk)
+                chunk_failed = res.get("failed")
+                if isinstance(chunk_failed, dict):
+                    failed.update({str(k): str(v) for k, v in chunk_failed.items()})
 
-        if self.config.prefill_on_subscribe and "get_full_tick" in self._caps_for(src):
+        if prefill and self.config.prefill_on_subscribe and "get_full_tick" in self._caps_for(src):
             now_us = self._clock.now_us()
             to_prefill = [
                 s
@@ -616,7 +705,12 @@ class QuoteHub:
             if to_prefill:
                 self._spawn(self._prefill(src, to_prefill), name="quote-prefill")
 
-        return SubscribeResult(subscribed=canon_syms, source_agent_id=src)
+        return SubscribeResult(
+            subscribed=canon_syms,
+            source_agent_id=src,
+            newly_subscribed=newly_needed,
+            failed=failed,
+        )
 
     async def _prefill(self, src: str, symbols: list[str]) -> None:
         if self._rpc_caller is None:
@@ -661,6 +755,31 @@ class QuoteHub:
         snaps = await self.get_snapshot(canon, fallback=True)
         return {s: entry.quote for s, entry in snaps.items() if entry.quote is not None}
 
+    def _release_owner(
+        self, ctx: CallerContext, canon_syms: list[str], *, linger_s: float
+    ) -> tuple[list[str], list[str]]:
+        """Drop ``ctx`` from each symbol's owner set; returns (dropped, orphaned = no owner left).
+
+        Orphaned symbols linger (debounce, still desired) when ``linger_s > 0``; otherwise they go straight to the
+        pending-unsubscribe queue (not desired).
+        """
+        dropped: list[str] = []
+        orphaned: list[str] = []
+        now_m = self._clock.mono()
+        for sym in canon_syms:
+            owners = self._sub_owners.get(sym)
+            if owners is not None and ctx.caller_id in owners:
+                owners.discard(ctx.caller_id)
+                dropped.append(sym)
+                if not owners:
+                    self._sub_owners.pop(sym, None)
+                    if linger_s > 0:
+                        self._linger_deadlines[sym] = now_m + linger_s
+                    else:
+                        self._pending_unsub[sym] = now_m
+                    orphaned.append(sym)
+        return dropped, orphaned
+
     async def unsubscribe(
         self,
         ctx: CallerContext,
@@ -670,34 +789,48 @@ class QuoteHub:
     ) -> list[str]:
         self._check_level(level)
         canon_syms = [normalize_symbol(s)[0] for s in symbols]
-        dropped: list[str] = []
-        now_m = self._clock.mono()
-
-        for sym in canon_syms:
-            owners = self._sub_owners.get(sym)
-            if owners is not None and ctx.caller_id in owners:
-                owners.discard(ctx.caller_id)
-                dropped.append(sym)
-                if not owners:
-                    self._sub_owners.pop(sym, None)
-                    if self.config.unsubscribe_linger_s <= 0:
-                        self._linger_deadlines[sym] = now_m
-                    else:
-                        self._linger_deadlines[sym] = now_m + self.config.unsubscribe_linger_s
-
-        if dropped:
-            for sink in list(self._sinks):
-                sink.drop(dropped)
-
+        dropped, orphaned = self._release_owner(ctx, canon_syms, linger_s=self.config.unsubscribe_linger_s)
+        # Only symbols left without any owner (1 -> 0, §9) leave local streams; shared ones keep flowing.
+        self._drop_from_sinks(orphaned)
         await self.flush_expired_lingers()
         return dropped
 
+    async def release_now(
+        self,
+        ctx: CallerContext,
+        symbols: list[str],
+        *,
+        level: QuoteLevel = QuoteLevel.LEVEL_1,
+    ) -> ReleaseResult:
+        """Drop ``ctx``'s ownership and unsubscribe upstream right away (no linger) the symbols left without owners.
+
+        Symbols still held by other subscribers are untouched. Without a ready quote source the unowned symbols stay
+        queued for unsubscribe (``deferred``, never re-subscribed by a resync) and are reclaimed by the Ticker retry
+        or the post-recovery resync. Upstream RPC failures raise after re-queueing the unsent symbols.
+        """
+        self._check_level(level)
+        canon_syms = [normalize_symbol(s)[0] for s in symbols]
+        dropped, orphaned = self._release_owner(ctx, canon_syms, linger_s=0.0)
+        self._drop_from_sinks(orphaned)
+        flushed, deferred = await self._flush_expired_now()
+        flushed_set, deferred_set = set(flushed), set(deferred)
+        orphan_set = set(orphaned)
+        return ReleaseResult(
+            released=[s for s in orphaned if s in flushed_set],
+            deferred=[s for s in orphaned if s in deferred_set],
+            retained=[s for s in dropped if s not in orphan_set],
+        )
+
     def _pop_expired_lingers(self) -> list[str]:
+        """Pop due debounce lingers and due pending unsubscribes (disjoint sets)."""
         now_m = self._clock.mono()
         expired = [sym for sym, dl in self._linger_deadlines.items() if now_m >= dl]
         for sym in expired:
             self._linger_deadlines.pop(sym, None)
-        return expired
+        due = [sym for sym, at in self._pending_unsub.items() if now_m >= at and sym not in self._linger_deadlines]
+        for sym in due:
+            self._pending_unsub.pop(sym, None)
+        return expired + due
 
     def tick(self) -> None:
         """Non-blocking Ticker hook (Opus P0-2): computes expired lingers synchronously and spawns RPC task."""
@@ -706,24 +839,47 @@ class QuoteHub:
             return
         self._spawn(self._flush_expired_guarded(expired), name="quote-linger-flush")
 
+    def _retry_backoff_s(self) -> float:
+        return max(1.0, min(5.0, self.config.unsubscribe_linger_s or 1.0))
+
+    def _requeue_unsent(self, expired: list[str], sent: list[str], *, delay_s: float) -> None:
+        """Queue still-unowned, unsent symbols for another unsubscribe attempt (never back into the debounce)."""
+        due = self._clock.mono() + max(0.0, delay_s)
+        sent_set = set(sent)
+        for sym in expired:
+            if sym in sent_set or self._sub_owners.get(sym) or sym in self._linger_deadlines:
+                continue
+            self._pending_unsub.setdefault(sym, due)
+
     async def _flush_expired_guarded(self, expired: list[str]) -> None:
+        sent: list[str] = []
         try:
-            await self._flush_expired_rpc(expired)
+            has_source = await self._flush_expired_rpc(expired, sent)
         except asyncio.CancelledError:
+            self._requeue_unsent(expired, sent, delay_s=0.0)
             raise
         except Exception as exc:
-            log.warning("background quote linger flush failed: %s", exc)
+            backoff_s = self._retry_backoff_s()
+            self._requeue_unsent(expired, sent, delay_s=backoff_s)
+            log.warning("background quote linger flush failed (retry in %.0fs): %s", backoff_s, exc)
             self.alerts.emit(
                 "QUOTE_UNSUB_FAILED",
                 level="WARNING",
                 msg=f"quote linger unsubscribe failed: {exc}",
-                data={"count": len(expired)},
+                data={"count": len(expired) - len(sent), "retry_in_s": backoff_s},
             )
+            return
+        if not has_source:
+            self._requeue_unsent(expired, sent, delay_s=self._retry_backoff_s())
 
-    async def _flush_expired_rpc(self, expired: list[str]) -> None:
+    async def _flush_expired_rpc(self, expired: list[str], sent: list[str]) -> bool:
+        """Unsubscribe ``expired`` upstream, appending what was actually sent to ``sent``.
+
+        Returns False when no quote source is ready (nothing sent).
+        """
         src = self._select_source_agent()
         if src is None or self._rpc_caller is None:
-            return
+            return False
         if self.config.sub_mode == "whole_market":
             desired = self._desired_symbols()
             await self._rpc_caller(
@@ -738,19 +894,46 @@ class QuoteHub:
             self._remote_whole_filter[src] = set(desired)
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(src, whole_active=True)
+            sent.extend(sym for sym in expired if sym not in desired)
         else:
             for i in range(0, len(expired), 500):
-                chunk = expired[i : i + 500]
+                # Re-check right before each chunk: symbols re-subscribed / re-lingered / re-queued while an earlier
+                # chunk was in flight must not be unsubscribed by this (now stale) flush.
+                chunk = [
+                    sym
+                    for sym in expired[i : i + 500]
+                    if not self._sub_owners.get(sym)
+                    and sym not in self._linger_deadlines
+                    and sym not in self._pending_unsub
+                ]
+                if not chunk:
+                    continue
                 await self._rpc_caller(src, "unsubscribe_quote", {"symbols": chunk})
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(src, removed=chunk)
+                sent.extend(chunk)
+        return True
 
-    async def flush_expired_lingers(self) -> list[str]:
+    async def _flush_expired_now(self) -> tuple[list[str], list[str]]:
+        """Flush due lingers / pending unsubscribes inline; returns (sent upstream, deferred for lack of source)."""
         expired = self._pop_expired_lingers()
         if not expired:
-            return []
-        await self._flush_expired_rpc(expired)
-        return expired
+            return [], []
+        sent: list[str] = []
+        try:
+            has_source = await self._flush_expired_rpc(expired, sent)
+        except BaseException:
+            # Still subscribed upstream: queue the unsent ones so the Ticker retries instead of orphaning them.
+            self._requeue_unsent(expired, sent, delay_s=0.0)
+            raise
+        if not has_source:
+            self._requeue_unsent(expired, sent, delay_s=self._retry_backoff_s())
+            return [], expired
+        return sent, []
+
+    async def flush_expired_lingers(self) -> list[str]:
+        sent, _deferred = await self._flush_expired_now()
+        return sent
 
     async def get_snapshot(
         self,
@@ -796,49 +979,55 @@ class QuoteHub:
             if not missing:
                 return out
 
-            res = await self._rpc_caller(
-                src,
-                "get_market_data",
-                {
-                    "symbols": missing,
-                    "period": "tick",
-                    "count": 1,
-                    "fields": ["time", "lastPrice", "open", "high", "low", "lastClose", "volume", "amount"],
-                },
-            )
-            data_map = res.get("data") or {}
-            fetch_us = self._clock.now_us()
-            for sym in missing:
-                tbl = data_map.get(sym)
-                if not isinstance(tbl, dict):
-                    continue
-                cols = tbl.get("columns") or []
-                rows = tbl.get("rows") or []
-                if not rows:
-                    continue
-                row_map = dict(zip(cols, rows[-1]))
-                snap = QuoteSnapshot(
-                    symbol=sym,
-                    level=QuoteLevel.LEVEL_1.value,
-                    exch_ts_ms=int(row_map.get("time") or 0),
-                    recv_us=fetch_us,
-                    last_e4=float_to_e4(row_map.get("lastPrice", row_map.get("close"))),
-                    open_e4=float_to_e4(row_map.get("open")),
-                    high_e4=float_to_e4(row_map.get("high")),
-                    low_e4=float_to_e4(row_map.get("low")),
-                    pre_close_e4=float_to_e4(row_map.get("lastClose")),
-                    volume=int(row_map["volume"]) if row_map.get("volume") is not None else None,
-                    amount_e4=float_to_e4(row_map.get("amount")),
-                    bid_px_e4=[0, 0, 0, 0, 0],
-                    bid_vol=[0, 0, 0, 0, 0],
-                    ask_px_e4=[0, 0, 0, 0, 0],
-                    ask_vol=[0, 0, 0, 0, 0],
-                    stale=False,
+            for i in range(0, len(missing), MARKET_DATA_MAX_SYMBOLS):
+                chunk = missing[i : i + MARKET_DATA_MAX_SYMBOLS]
+                res = await self._rpc_caller(
+                    src,
+                    "get_market_data",
+                    {
+                        "symbols": chunk,
+                        "period": "tick",
+                        "count": 1,
+                        "fields": ["time", "lastPrice", "open", "high", "low", "lastClose", "volume", "amount"],
+                    },
                 )
-                self.lvc[sym] = LvcEntry(quote=snap, updated_us=fetch_us, stale=False)
-                out[sym] = SnapshotEntry(quote=snap, age_ms=0, stale=False)
+                self._ingest_market_data_ticks(chunk, res.get("data") or {}, out)
 
         return out
+
+    def _ingest_market_data_ticks(
+        self, symbols: list[str], data_map: dict[str, Any], out: dict[str, SnapshotEntry]
+    ) -> None:
+        fetch_us = self._clock.now_us()
+        for sym in symbols:
+            tbl = data_map.get(sym)
+            if not isinstance(tbl, dict):
+                continue
+            cols = tbl.get("columns") or []
+            rows = tbl.get("rows") or []
+            if not rows:
+                continue
+            row_map = dict(zip(cols, rows[-1]))
+            snap = QuoteSnapshot(
+                symbol=sym,
+                level=QuoteLevel.LEVEL_1.value,
+                exch_ts_ms=int(row_map.get("time") or 0),
+                recv_us=fetch_us,
+                last_e4=float_to_e4(row_map.get("lastPrice", row_map.get("close"))),
+                open_e4=float_to_e4(row_map.get("open")),
+                high_e4=float_to_e4(row_map.get("high")),
+                low_e4=float_to_e4(row_map.get("low")),
+                pre_close_e4=float_to_e4(row_map.get("lastClose")),
+                volume=int(row_map["volume"]) if row_map.get("volume") is not None else None,
+                amount_e4=float_to_e4(row_map.get("amount")),
+                bid_px_e4=[0, 0, 0, 0, 0],
+                bid_vol=[0, 0, 0, 0, 0],
+                ask_px_e4=[0, 0, 0, 0, 0],
+                ask_vol=[0, 0, 0, 0, 0],
+                stale=False,
+            )
+            self.lvc[sym] = LvcEntry(quote=snap, updated_us=fetch_us, stale=False)
+            out[sym] = SnapshotEntry(quote=snap, age_ms=0, stale=False)
 
     async def stream_quotes(
         self,

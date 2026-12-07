@@ -66,6 +66,10 @@ class RpcTimeoutsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     get_full_tick: int = 3000
     get_instrument_detail: int = 5000
     get_market_data: int = 30000
+    # One RPC carries up to 500 symbols, each a sequential QMT host call on the Agent main thread.
+    subscribe_quote: int = 15000
+    unsubscribe_quote: int = 15000
+    subscribe_whole_quote: int = 15000
     get_etf_iopv: int = 5000
     get_etf_info: int = 5000
     get_sector_list: int = 5000

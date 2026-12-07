@@ -259,7 +259,8 @@ export type BenchTarget =
   | "query_positions"
   | "query_orders"
   | "query_trades"
-  | "lvc_snapshot";
+  | "lvc_snapshot"
+  | "l1_subscribe_300";
 
 export interface BenchStartReq {
   target: BenchTarget;
@@ -269,6 +270,8 @@ export interface BenchStartReq {
   warmup: number /* 0..50，默认 5 */;
   rounds: 20 | 50 | 100 | 200 | 500;
   interval_ms: number /* 0..1000，默认 0 */;
+  sector?: string | null /* 仅 l1_subscribe_300：板块名，默认 沪深300 */;
+  symbol_count?: number | null /* 仅 l1_subscribe_300：1..500，默认 300 */;
 }
 
 export interface BenchStats {
@@ -288,6 +291,33 @@ export interface HbPeak {
   gil_lag_p99_ms: number;
   disp_busy_ms: number;
   disp_q: number;
+}
+
+/** l1_subscribe_300 建链 / 负载 / 退订指标；null = 该阶段未到达。 */
+export interface L1SubMetrics {
+  quote_source_agent_id: string | null;
+  sub_mode: string;
+  sector_total: number /* QMT get_sector_stocks 原始成分数 */;
+  valid_count: number /* 去重后合法沪深 A 股数（截取前） */;
+  requested_count: number /* 本次解析出的标的数（订阅 / 预填 / 逐轮 get_full_tick 批量） */;
+  subscribed_count: number /* 实际持有的上游订阅数（扣除 QMT 拒绝） */;
+  newly_subscribed_count: number /* 本次新增上游订阅数（其余为已有订阅/linger 复用） */;
+  subscribe_failed_count: number;
+  sector_resolve_us: number | null;
+  subscribe_us: number | null;
+  prefill_us: number | null;
+  lvc_covered_count: number;
+  lvc_fresh_count: number;
+  push_rows: number /* 正式阶段推送行数（含未变化首帧） */;
+  push_updates: number /* 推进交易所时间戳的有效更新 */;
+  push_symbols: number;
+  push_per_s: number;
+  push_window_us: number | null;
+  unsubscribe_us: number | null;
+  released_count: number /* 退订时立即上游释放的独占标的数 */;
+  deferred_count: number /* 无可用行情源而延迟回收的独占标的数 */;
+  prefill_error?: ApiError | null;
+  teardown_error?: ApiError | null;
 }
 
 export interface BenchView {
@@ -311,11 +341,16 @@ export interface BenchView {
   hb_after: HbView | null;
   hb_after_fresh: boolean;
   hb_peak: HbPeak | null;
+  sector?: string | null;
+  symbol_count?: number | null;
+  l1?: L1SubMetrics | null;
 }
+
+export type BenchPhase = "SETUP" | "WARMUP" | "MEASURE" | "TEARDOWN";
 
 export interface BenchProgress {
   bench_id: string;
-  phase: "WARMUP" | "MEASURE";
+  phase: BenchPhase;
   done: number;
   total: number;
   reset: boolean /* true: 客户端以 new_samples_us 整体替换缓冲 */;

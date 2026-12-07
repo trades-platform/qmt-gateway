@@ -309,6 +309,26 @@ async def test_s2_probe_and_bench_param_validation(wb_env: WorkbenchEnv) -> None
         assert r_bad.status_code == 422, f"{bad_bench}: {r_bad.text}"
         assert r_bad.json()["error"]["code"] == "E_INVALID_PARAM"
 
+    # l1_subscribe_300: sector / symbol_count are validated before any quote-source lookup or Agent RPC
+    l1_base: dict[str, Any] = {"target": "l1_subscribe_300", "agent_id": "htsc-01", "warmup": 0, "rounds": 20}
+    for bad_l1 in (
+        {"sector": ""},
+        {"sector": "沪深\u0001300"},
+        {"sector": "x" * 129},
+        {"symbol_count": 0},
+        {"symbol_count": 501},
+        {"symbol_count": True},
+        {"symbol_count": "300"},
+    ):
+        r_l1 = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, **bad_l1})
+        assert r_l1.status_code == 422, f"{bad_l1}: {r_l1.text}"
+        assert r_l1.json()["error"]["code"] == "E_INVALID_PARAM"
+    # Valid params but the configured quote source Agent is offline -> 503, nothing started
+    r_src = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, "sector": "沪深300"})
+    assert r_src.status_code == 503, r_src.text
+    assert r_src.json()["error"]["code"] == "E_QUOTE_SOURCE_UNAVAILABLE"
+    assert not wb_env.app.state.benches.has_any_running()
+
 
 async def test_probe_symbol_name_enrichment_and_skip_when_present() -> None:
     """run_probe backfills missing symbol names via get_instrument_detail and skips RPC when already named."""

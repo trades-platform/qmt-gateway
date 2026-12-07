@@ -4,12 +4,15 @@ import { useSearchParams } from "react-router-dom";
 import { api, ApiHttpError } from "../../api/client";
 import { openSse } from "../../api/sse";
 import type { BenchProgress, BenchView } from "../../api/types";
+import { L1_DEFAULT_SECTOR, L1_DEFAULT_SYMBOL_COUNT, L1_TARGET } from "../../lib/bench";
 import { useShell } from "../../shell/context";
 import { Segmented } from "../../ui/Segmented";
 import { toast } from "../../ui/Toast";
+import { BenchErrors } from "./bench/BenchErrors";
 import { BenchForm, TARGET_DEFS, type BenchFormState } from "./bench/BenchForm";
 import { HbCompare } from "./bench/HbCompare";
 import { HistChart } from "./bench/HistChart";
+import { L1Metrics } from "./bench/L1Metrics";
 import { SeqChart } from "./bench/SeqChart";
 import { StatsGrid } from "./bench/StatsGrid";
 import { OrderLoopCard } from "./inspector/OrderLoopCard";
@@ -49,6 +52,8 @@ function BenchSection({ visible }: { visible: boolean }): ReactNode {
     warmup: 5,
     rounds: 100,
     intervalMs: 0,
+    sector: L1_DEFAULT_SECTOR,
+    symbolCount: L1_DEFAULT_SYMBOL_COUNT,
   });
   const [bench, setBench] = useState<BenchView | null>(null);
   const [samples, setSamples] = useState<number[]>([]);
@@ -127,6 +132,7 @@ function BenchSection({ visible }: { visible: boolean }): ReactNode {
         warmup: form.warmup,
         rounds: form.rounds,
         interval_ms: form.intervalMs,
+        ...(def.needsSector ? { sector: form.sector.trim(), symbol_count: form.symbolCount } : {}),
       })
       .then(({ data }) => setBench(data))
       .catch((e) => {
@@ -148,12 +154,21 @@ function BenchSection({ visible }: { visible: boolean }): ReactNode {
   }, [bench]);
 
   const stats = bench?.stats ?? null;
+  // 有结果时按结果目标展示 L1 面板；尚无结果时跟随表单选择
+  const showL1 = (bench?.target ?? form.target) === L1_TARGET;
+  const showErrors = (bench?.errors.length ?? 0) > 0;
 
   return (
     <div className="wb-bench" style={{ display: visible ? "grid" : "none" }}>
       <BenchForm form={form} onChange={patchForm} onStart={start} onAbort={abort} running={running} progress={progress} />
-      <div className="wb-bench-right">
+      <div className={showL1 || showErrors ? "wb-bench-right has-extra" : "wb-bench-right"}>
         <StatsGrid stats={stats} />
+        {(showL1 || showErrors) && (
+          <div className="wb-bench-extra">
+            {showL1 && <L1Metrics bench={bench} sector={form.sector} />}
+            <BenchErrors bench={bench} />
+          </div>
+        )}
         <div className="wb-charts">
           <div className="panel">
             <div className="panel-head">
