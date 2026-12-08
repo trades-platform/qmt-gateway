@@ -121,6 +121,35 @@ def _write_buffer_limits(opts: TransportOptions) -> tuple[int, int]:
     return high, low
 
 
+async def _quiesce_accepts(server: asyncio.AbstractServer) -> None:
+    """Stop taking connections off the listening sockets, then give accepts already taken one loop turn to attach.
+
+    The selector loops hand every accepted socket to a task whose transport attaches to the server; once
+    ``Server.close()`` ran that attach fails and the accepted socket leaks (open, silent) until the GC finds it.
+    Connections still in the kernel backlog are reset when ``close()`` closes the listening socket. The reader removal
+    is a no-op where the loop does not register its listeners as readers (uvloop)."""
+    loop = asyncio.get_running_loop()
+    for sock in getattr(server, "sockets", None) or ():
+        try:
+            loop.remove_reader(sock.fileno())
+        except (NotImplementedError, RuntimeError, ValueError, OSError):
+            pass
+    await asyncio.sleep(0)
+
+
+async def _wait_server_closed(server: asyncio.AbstractServer) -> None:
+    """After ``close()``: wait for the connections still attached to a CPython ``Server`` too (the 3.12.1+ meaning of
+    ``wait_closed()``). CPython 3.11's ``wait_closed()`` returns at once once ``close()`` ran, which would skip the
+    drain-then-abort step of :meth:`TcpServerTransport.stop`. Servers without that state (uvloop) keep their own."""
+    waiters = getattr(server, "_waiters", None)
+    if isinstance(waiters, list):
+        waiter = asyncio.get_running_loop().create_future()
+        waiters.append(waiter)  # resolved by Server._wakeup() once closed and the last connection detached
+        await waiter
+        return
+    await server.wait_closed()
+
+
 class TcpPeerSession(PeerSession, asyncio.Protocol):
     """Single TCP-family connection managed on the asyncio event loop thread."""
 
@@ -1123,8 +1152,10 @@ class TcpServerTransport(ServerTransport):
             raise
 
     async def stop(self, grace_s: float = 1.0) -> None:
-        if self._server is not None:
-            self._server.close()
+        server = self._server
+        if server is not None:
+            await _quiesce_accepts(server)
+            server.close()
         gate_tasks = list(self._inflight.values())
         for t in gate_tasks:
             t.cancel()
@@ -1135,9 +1166,9 @@ class TcpServerTransport(ServerTransport):
         sessions = list(self._sessions)
         for session in sessions:
             session.close("server_stop")
-        if self._server is not None:
+        if server is not None:
             try:
-                await asyncio.wait_for(self._server.wait_closed(), timeout=max(0.1, grace_s))
+                await asyncio.wait_for(_wait_server_closed(server), timeout=max(0.1, grace_s))
             except asyncio.TimeoutError:
                 for session in list(self._sessions):
                     session._abort_transport()

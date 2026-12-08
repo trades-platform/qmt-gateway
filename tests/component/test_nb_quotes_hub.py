@@ -200,14 +200,17 @@ def _lo_keys(s: NbSession) -> list[str]:
 
 
 async def _clog(h: NbHarness, cli: NbTestClient, s: NbSession, syms: list[str], *, max_rounds: int = 400) -> None:
-    """Pause the client and flood ``syms`` until the server's LO queue stays backed up (socket buffers full)."""
+    """Pause the client and flood ``syms`` until the server's LO queue stays backed up: three rounds in a row in which
+    the writer could not take a single LO frame (socket buffers and the paused reader's receive window full). A queue
+    that merely lags still drains while the reader is paused, as the receive window keeps opening for a while."""
     cli.pause_reading()
-    backed_up = 0
+    stalled = 0
     for _ in range(max_rounds):
         _push(h, *syms)
+        queued = s.peer.stats().lo_keys
         await asyncio.sleep(0.01)
-        backed_up = backed_up + 1 if s.peer.stats().lo_keys > 0 else 0
-        if backed_up >= 3:
+        stalled = stalled + 1 if queued > 0 and s.peer.stats().lo_keys == queued else 0
+        if stalled >= 3:
             return
     raise AssertionError("the server-side LO queue never backed up")
 

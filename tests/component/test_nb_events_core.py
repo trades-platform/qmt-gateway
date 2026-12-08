@@ -15,6 +15,7 @@ import hashlib
 import io
 import os
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
@@ -717,15 +718,16 @@ async def test_nb_evt_31_rotation_refused_while_gateway_running(tmp_path: Path) 
         before = _dump(db)
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT), env.get("PYTHONPATH", "")])
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(REPO_ROOT / "tools" / "rotate_seq_epoch.py"),
-            str(db),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        # Off the loop thread: the Windows selector loop (tests/conftest.py) has no subprocess support.
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, str(REPO_ROOT / "tools" / "rotate_seq_epoch.py"), str(db)],
+            capture_output=True,
             env=env,
+            timeout=30,
+            check=False,
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+        out, err = proc.stdout, proc.stderr
         assert proc.returncode == rotate_seq_epoch.EXIT_IN_USE, err
         assert b"database is in use" in err and out == b""
         assert _dump(db) == before

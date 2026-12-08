@@ -1006,6 +1006,9 @@ async def test_nb_tls_31_raw_lost_sockopts_and_handoff_failures(pki: PkiMaterial
 
 
 async def test_nb_tls_34_pem_ca_bundle_crl_versioned_symlink_reload(pki: PkiMaterial, tmp_path: Path) -> None:
+    # D5: the atomic versioned-directory switch (os.replace over a directory symlink) is POSIX-only; on Windows
+    # ``current`` is a plain directory updated through the manual flow (files replaced, then an explicit reload).
+    posix = sys.platform != "win32"
     c34_cert, c34_key = pki.issue_client(tmp_path, "qgw-client-34")
 
     def version(name: str, revoked: tuple[Path, ...]) -> Path:
@@ -1016,12 +1019,19 @@ async def test_nb_tls_34_pem_ca_bundle_crl_versioned_symlink_reload(pki: PkiMate
         return d
 
     def switch(name: str) -> None:
+        if not posix:
+            for f in ("ca.pem", "crl.pem"):
+                os.replace(tmp_path / name / f, tmp_path / "current" / f)
+            return
         tmp_link = tmp_path / f".current-{name}"
         os.symlink(name, tmp_link)
         os.replace(tmp_link, tmp_path / "current")  # atomic switch of the versioned directory
 
     version("v1", ())
-    os.symlink("v1", tmp_path / "current")
+    if posix:
+        os.symlink("v1", tmp_path / "current")
+    else:
+        shutil.copytree(tmp_path / "v1", tmp_path / "current")
     settings = _settings(
         pki,
         client_auth="required",
@@ -1048,6 +1058,8 @@ async def test_nb_tls_34_pem_ca_bundle_crl_versioned_symlink_reload(pki: PkiMate
         await rig.settled()
         assert rig.tls_fail("ssl_error") == 1
         assert await _probe(rig.port, ctx_ok)
+        if not posix:
+            return  # the capture-time switch below needs the atomic directory symlink (POSIX-only, D5)
 
         # The symlink flips to v3 (revokes client_ok only) between reading and re-stat'ing the files.
         v3 = version("v3", (pki.client_ok_cert,))

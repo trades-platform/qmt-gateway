@@ -597,8 +597,21 @@ async def test_nb_sdk_30_windows_lock_path(tmp_path: Path) -> None:
     assert b.open() is None
     st = StoreState("alpha1", "qgw-fake", False, EPOCH_A, {STOCK: AccountRecord(EPOCH_A, 3)})
     assert await b.write(lambda: st)
-    b.close()
     assert _read(path)["accounts"][STOCK]["seq"] == 3 and _tmp_files(path) == []
+
+    # A reader holding the store open without FILE_SHARE_DELETE (plain open()) makes os.replace fail with
+    # WinError 5/32: a short hold is ridden out by the bounded retry, one outlasting it fails the write.
+    with open(path, "rb"):
+        writing = asyncio.create_task(b.write(lambda: _state(4)))
+        await asyncio.sleep(0.15)
+        assert not writing.done()
+    assert await asyncio.wait_for(writing, 5) is True
+    assert _read(path)["accounts"][STOCK]["seq"] == 4 and _tmp_files(path) == []
+    with open(path, "rb"):
+        with pytest.raises(SeqStoreError):
+            await asyncio.wait_for(b.write(lambda: _state(5)), 10)
+    b.close()
+    assert _read(path)["accounts"][STOCK]["seq"] == 4 and _tmp_files(path) == []
 
 
 def _state(seq: int) -> StoreState:

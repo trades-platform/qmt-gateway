@@ -119,7 +119,10 @@ class NorthboundHandle:
         await self._cancel(self._aux)
         budget = grace_s + STOP_EXTRA_BUDGET_S
         try:
-            await asyncio.wait_for(self.hub.stop(grace_s), timeout=budget)
+            # Not wait_for(): on CPython 3.11 it runs hub.stop() in an extra, unnamed task; the timeout scope keeps
+            # the whole ordered stop inside this nb-stop / nb-rollback task on every version.
+            async with asyncio.timeout(budget):
+                await self.hub.stop(grace_s)
             return
         except TimeoutError:
             log.error("northbound stop exceeded its %.1f s budget; aborting the listeners", budget)

@@ -260,7 +260,9 @@ class _TlsCaptureServer:
         app = bytearray()
         self.conns.append(app)
         try:
-            await asyncio.wait_for(writer.start_tls(self.ctx), _IO_TIMEOUT)
+            # Awaited inline (not via wait_for): on CPython 3.11 wait_for wraps the coroutine in a new task, and
+            # that extra loop hop lets the ClientHello land in the StreamReader before start_tls() pauses reading.
+            await writer.start_tls(self.ctx, ssl_handshake_timeout=_IO_TIMEOUT)
             if writer.transport is None:  # connection lost during the handshake
                 return
             answered = False
