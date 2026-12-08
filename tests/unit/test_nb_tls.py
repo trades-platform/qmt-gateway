@@ -516,12 +516,16 @@ async def test_nb_tls_22_path_aba_loaded_bytes_equal_hashed_bytes(
     def aba_after_capture(attempt: int) -> None:
         attempts.append(attempt)
         if attempt == 0:
-            keep = os.open(cert, os.O_RDONLY)  # pin the original inode so the final A cannot reuse it
+            # POSIX: pin the original inode so the final A cannot reuse it. Windows needs no pin (NTFS file IDs
+            # carry a reuse sequence number) and must not hold one: a handle without FILE_SHARE_DELETE fails the
+            # os.replace of _install.
+            keep = os.open(cert, os.O_RDONLY) if sys.platform != "win32" else None
             try:
                 _install(pki.server_b_cert, cert, 0o644)
                 _install(pki.server_a_cert, cert, 0o644)
             finally:
-                os.close(keep)
+                if keep is not None:
+                    os.close(keep)
 
     staged.clear()
     holder.after_capture_hook = aba_after_capture

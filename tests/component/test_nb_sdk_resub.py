@@ -167,6 +167,8 @@ async def test_nb_sdk_37_resubscribe_1200_in_batches_live_not_waiting(tmp_path: 
         assert sess is not None and sess.ctx is not None
         caller = sess.ctx.caller_id
         await wait_until(lambda: sum(caller in o for o in _qh(h)._sub_owners.values()) == 1200)
+        # The owners are held inside the facade call; the session joins the fan-out index only once it returned.
+        await wait_until(lambda: sess.quote_symbols >= set(SYMS_1200))
         _push(h, SYMS_1200[0], SYMS_1200[-1])
         await wait_until(lambda: sorted(got) == [SYMS_1200[0], SYMS_1200[-1]])
         await hc.close()

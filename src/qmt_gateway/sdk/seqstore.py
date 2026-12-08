@@ -7,7 +7,10 @@
   verified ``hello_ack``. A record whose epoch differs from ``latest_epoch`` is sent as ``-2`` on the next ``hello``.
 * Writes are serialized by one ``asyncio.Lock`` (single writer) and run in a worker thread: unique temp file
   ``<path>.tmp-<pid>-<n>`` created with ``O_CREAT|O_EXCL`` (0600) → write → flush → ``fsync`` → ``os.replace`` →
-  (POSIX) ``fsync`` of the directory. The writer lock is held until the thread really finished, also when the
+  (POSIX) ``fsync`` of the directory. On Windows ``os.replace`` fails while anyone holds ``<path>`` open without
+  ``FILE_SHARE_DELETE`` (a plain ``open()`` reader, an antivirus or indexer scan): that transient sharing conflict
+  (``WinError`` 5/32) is retried with a short bounded backoff (about 1 s in total) before it counts as a write
+  failure. The writer lock is held until the thread really finished, also when the
   writing coroutine is cancelled, so a late ``os.replace`` of an older snapshot can never overwrite a newer one.
   Any write failure marks the store failed (the client fails closed).
 * ``<path>.lock`` is held exclusively from ``open()`` to ``close()``: ``fcntl.flock(LOCK_EX|LOCK_NB)`` on POSIX,
@@ -24,6 +27,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -38,6 +42,9 @@ _EPOCH_RE = re.compile(r"(db-[0-9a-f]{32})?")
 _GATEWAY_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _INT64_MAX = 2**63 - 1
 _TMP_ATTEMPTS = 16
+# Windows os.replace: sleeps between attempts on a transient sharing conflict (≈1 s in total, then it fails).
+_REPLACE_RETRY_DELAYS_S = (0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.3)
+_WIN_SHARING_ERRORS = frozenset({5, 32})  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
 
 # Process-wide registry of held lock files: a second client of the same process conflicts deterministically.
 _HELD_LOCKS: set[str] = set()
@@ -296,7 +303,7 @@ class SeqStore:
                 self._hook("fsync")
                 os.fsync(fh.fileno())
             self._hook("replace")
-            os.replace(tmp, path)
+            _replace(tmp, path)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -319,6 +326,19 @@ class SeqStore:
             except FileExistsError:
                 continue
         raise FileExistsError("no unique temporary file name available")
+
+
+def _replace(src: str, dst: str) -> None:
+    """``os.replace`` riding out a transient Windows sharing conflict on ``dst`` (bounded retries, then it raises)."""
+    for delay in _REPLACE_RETRY_DELAYS_S:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) not in _WIN_SHARING_ERRORS:
+                raise
+        time.sleep(delay)
+    os.replace(src, dst)
 
 
 __all__ = ["AccountRecord", "STORE_VERSION", "SeqStore", "StoreState", "WriteHook", "decode_state", "encode_state"]

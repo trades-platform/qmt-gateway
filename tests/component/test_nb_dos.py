@@ -8,6 +8,7 @@ scenario (remote slow connections, heavy gate saturation, quote flood) bounded t
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from qmt_gateway.northbound.rpc import NB_METHODS
 from qmt_gateway.northbound.session import NbSession, NbState
 from qmt_gateway.transport.tls import TlsClientSettings
 from tests.helpers.nb_client import Frame, NbTestClient
-from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
+from tests.helpers.nb_harness import CREDIT, STOCK, FakeNpipe, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, place
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.scripted_agent import ScriptedAgent
@@ -344,7 +345,8 @@ async def test_nb_dos_07_cache_hits_take_no_permit(tmp_path: Path) -> None:
         peak = light.peak
         agent.hold("get_instrument_detail")
         stuck = cli.send_rpc("get_instrument_detail", {"symbol": SYM})
-        await h.wait_until(lambda: light.in_use == 1)
+        # The permit is taken before the request reaches the Agent: count only once the Agent holds it.
+        await h.wait_until(lambda: light.in_use == 1 and agent.outstanding() == 1)
         calls0 = len(agent.agent.rpc_reqs)
         for m, p in [*warm, ("get_snapshot", {"symbols": [SYM]})]:
             f = await cli.rpc(
@@ -556,6 +558,19 @@ async def test_nb_dos_12_permit_held_until_agent_request_ends(tmp_path: Path) ->
             assert rounds < 500
         # every subscribe returned while the first prefill is still held: the others only queued behind it
         assert tick_peak[0] == 1 and agent.outstanding(frozenset({"get_full_tick"})) == 1
+        # One more subscribe answered while that prefill is in flight: its symbol must wait for a second batch, however
+        # the earlier subscribes were batched (all of them may have made it into the first get_full_tick).
+        late = clients[0].send_rpc("subscribe_quotes", {"symbols": ["300750.SZ"]})
+        ids[clients[0]].append(late)
+        while not _answered(clients[0], [late]):
+            assert agent.max_outstanding <= bound, agent.max_outstanding
+            agent.release("subscribe_quote", n=1)
+            await asyncio.sleep(0.01)
+            rounds += 1
+            assert rounds < 500
+        assert agent.calls("get_full_tick") == 1 and agent.outstanding(frozenset({"get_full_tick"})) == 1
+        agent.release("get_full_tick", n=1)
+        await h.wait_until(lambda: agent.calls("get_full_tick") >= 2)
         while agent.outstanding():
             assert agent.max_outstanding <= bound and tick_peak[0] <= 1, (agent.max_outstanding, tick_peak[0])
             for m in sorted(GATED_AGENT_METHODS):
@@ -613,11 +628,13 @@ async def test_nb_dos_13_local_strategy_survives_mixed_pressure(tmp_path: Path, 
     """T-NB-DOS-13: with 32 slow connections filling the ``remote`` pool (TLS done, never a ``hello``), two sessions
     holding the ``heavy`` gate with queued queries and 20 sessions × 300 symbols under a continuous quote flood, a
     local ``unix`` strategy that loses its connection reconnects within 2 s and its ``cancel_order`` is answered within
-    500 ms (real time; 300-row quote pushes every ~5 ms are injected at the hub's single ``QuoteSink``)."""
-    sock = tmp_path / "nb.sock"
+    500 ms (real time; 300-row quote pushes every ~5 ms are injected at the hub's single ``QuoteSink``). ``unix://`` is
+    POSIX-only: on Windows the local strategy uses npipe (fake NPFS)."""
+    fake = FakeNpipe() if sys.platform == "win32" else None
+    local_url = "npipe://./pipe/qgw-nb-dos13" if fake is not None else f"unix://{(tmp_path / 'nb.sock').as_posix()}"
     tls = {"cert_file": str(pki.server_a_cert), "key_file": str(pki.server_a_key)}
     listeners = [
-        {"url": f"unix://{sock.as_posix()}"},
+        {"url": local_url},
         {"url": "tcp://127.0.0.1:0"},
         {"url": "tls://127.0.0.1:0", "exposure": "lan", "tls": tls},
     ]
@@ -630,7 +647,15 @@ async def test_nb_dos_13_local_strategy_survives_mixed_pressure(tmp_path: Path, 
         },
         "auth_fail_ban": {"max_failures": 1000},
     }
-    async with NbHarness(tmp_path, listeners=listeners, strategies=strategies, northbound=nb) as h:
+    async with NbHarness(
+        tmp_path,
+        listeners=listeners,
+        strategies=strategies,
+        northbound=nb,
+        server_factory=fake.server_factory if fake is not None else None,
+    ) as h:
+        ipc_url = h.url(0)
+        local_tf = None if fake is None else (lambda c: fake.client(ipc_url, c))
         agent = AgentScript(h.agent)  # type: ignore[arg-type]
         agent.hold("get_market_data")
         client_tls = TlsClientSettings(ca_file=str(pki.ca_cert))
@@ -654,7 +679,7 @@ async def test_nb_dos_13_local_strategy_survives_mixed_pressure(tmp_path: Path, 
             *(c.rpc("subscribe_quotes", {"symbols": syms}, timeout=10.0) for c in quote_clients)
         )
         assert all(f.e is None and len(f.p["subscribed"]) == 300 for f in subs)
-        local = await h.connect(SID, listener=0)
+        local = await h.connect(SID, listener=0, transport_factory=local_tf)
         uid = (await place(local, "dos-13")).p["order"]["order_uid"]
         stop = asyncio.Event()
         pushed = [0]
@@ -674,7 +699,7 @@ async def test_nb_dos_13_local_strategy_survives_mixed_pressure(tmp_path: Path, 
             local.close()
             await h.wait_until(lambda: SID not in h.hub.active, timeout=2.0)
             t0 = time.perf_counter()
-            local2 = await h.connect(SID, listener=0, client_instance_id="inst-local-0002")
+            local2 = await h.connect(SID, listener=0, transport_factory=local_tf, client_instance_id="inst-local-0002")
             reconnect_s = time.perf_counter() - t0
             t1 = time.perf_counter()
             f = await local2.rpc("cancel_order", {"account_id": STOCK, "order_uid": uid}, timeout=2.0)

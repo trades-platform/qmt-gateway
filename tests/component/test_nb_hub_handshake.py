@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -660,10 +661,12 @@ async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """T-NB-AUTH-27: ``allowed_ips: ["local"]`` rejects loopback TCP (E_AUTH_FAILED) and accepts unix and npipe;
-    loopback TCP needs an explicit ``127.0.0.1/32``."""
-    sock = tmp_path_factory.mktemp("u") / "nb.sock"
+    loopback TCP needs an explicit ``127.0.0.1/32``. ``unix://`` is POSIX-only: on Windows npipe is the IPC leg."""
+    with_unix = sys.platform != "win32"
     fake = FakeNpipe()
-    listeners = [{"url": "tcp://127.0.0.1:0"}, {"url": f"unix://{sock}"}, {"url": "npipe://./pipe/qgw-nb-auth27"}]
+    listeners = [{"url": "tcp://127.0.0.1:0"}, {"url": "npipe://./pipe/qgw-nb-auth27"}]
+    if with_unix:
+        listeners.append({"url": f"unix://{(tmp_path_factory.mktemp('u') / 'nb.sock').as_posix()}"})
     strategies = {"ipc": {"allowed_ips": ["local"]}, "tcpok": {"allowed_ips": ["127.0.0.1/32"]}}
     async with NbHarness(tmp_path, strategies=strategies, listeners=listeners, server_factory=fake.server_factory) as h:
         tcp = h.client(0)
@@ -674,13 +677,14 @@ async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
 
         assert (await h.connect("tcpok", listener=0)).hello_ack is not None
 
-        unix = await h.connect("ipc", listener=1)
-        s = h.hub.active["ipc"]
-        assert s.security.local_ipc and s.security.transport == "unix" and unix.hello_ack is not None
-        unix.close()
-        await h.wait_until(lambda: "ipc" not in h.hub.active)
+        if with_unix:
+            unix = await h.connect("ipc", listener=2)
+            s = h.hub.active["ipc"]
+            assert s.security.local_ipc and s.security.transport == "unix" and unix.hello_ack is not None
+            unix.close()
+            await h.wait_until(lambda: "ipc" not in h.hub.active)
 
-        url = h.url(2)
+        url = h.url(1)
         npipe = h.client(url=url, transport=None, transport_factory=lambda c: fake.client(url, c, pid=4321))
         await npipe.connect()
         await npipe.handshake("ipc", h.secret("ipc"))
@@ -691,14 +695,16 @@ async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
 
 async def test_nb_auth_28_pinned_strategy_requires_matching_client_cert(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-AUTH-28: a strategy with ``tls_client_cert_sha256`` is rejected over one-way TLS, mTLS without a
-    certificate, unix and the trusted proxy (E_AUTH_FAILED, reason pin); only the pinned client cert succeeds."""
-    sock = tmp_path / "p.sock"
+    certificate, unix and the trusted proxy (E_AUTH_FAILED, reason pin); only the pinned client cert succeeds.
+    ``unix://`` is POSIX-only: on Windows the same-host IPC leg is npipe (fake NPFS)."""
+    fake = FakeNpipe() if sys.platform == "win32" else None
+    ipc_url = "npipe://./pipe/qgw-nb-auth28" if fake is not None else f"unix://{(tmp_path / 'p.sock').as_posix()}"
     tls_one_way = {"cert_file": str(pki.server_a_cert), "key_file": str(pki.server_a_key)}
     tls_mtls = {**tls_one_way, "client_auth": "optional", "client_ca_file": str(pki.ca_cert)}
     listeners = [
         {"url": "tls://127.0.0.1:0", "exposure": "lan", "tls": tls_one_way},
         {"url": "tls://127.0.0.1:0", "exposure": "lan", "tls": tls_mtls},
-        {"url": f"unix://{sock}"},
+        {"url": ipc_url},
         {"url": "ws://127.0.0.1:0/qgw", "exposure": "lan",
          "proxy": {"trusted": ["127.0.0.1/32"], "secret": PROXY_SECRET}},
     ]  # fmt: skip
@@ -708,16 +714,23 @@ async def test_nb_auth_28_pinned_strategy_requires_matching_client_cert(tmp_path
     with_cert = TlsClientSettings(
         ca_file=str(pki.ca_cert), cert_file=str(pki.client_ok_cert), key_file=str(pki.client_ok_key)
     )
-    async with NbHarness(tmp_path, strategies=strategies, listeners=listeners, northbound=RELAXED) as h:
+    factory = fake.server_factory if fake is not None else None
+    async with NbHarness(
+        tmp_path, strategies=strategies, listeners=listeners, northbound=RELAXED, server_factory=factory
+    ) as h:
         attempts: list[NbTestClient] = []
         for listener, tls in ((0, ca_only), (0, with_cert), (1, ca_only)):
             cli = h.client(listener, tls=tls)
             await cli.connect()
             assert cli.challenge is not None and cli.challenge["cb_type"] == "qgw-cert-sha256"
             attempts.append(cli)
-        unix = h.client(2)
-        await unix.connect()
-        attempts.append(unix)
+        if fake is None:
+            local = h.client(2)
+        else:
+            url = h.url(2)
+            local = h.client(url=url, transport_factory=lambda c: fake.client(url, c))
+        await local.connect()
+        attempts.append(local)
         proxied = _proxied(h, "203.0.113.7", 3)
         await proxied.connect()
         attempts.append(proxied)
