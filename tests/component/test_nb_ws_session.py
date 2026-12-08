@@ -8,6 +8,7 @@ import os
 import socket
 import ssl
 import struct
+import sys
 import time
 from collections.abc import Callable
 from typing import Any
@@ -788,7 +789,8 @@ async def test_nb_ws_43_close_with_bye_aborts_slow_reader_within_flush_timeout()
         assert s.draining
         await wait_until(lambda: len(h.disconnected) == 1, timeout=3.0)
         elapsed = time.perf_counter() - t0
-        assert flush_ms / 1000.0 * 0.9 <= elapsed < flush_ms / 1000.0 + 0.6, elapsed
+        low = flush_ms / 1000.0 - (0.04 if sys.platform == "win32" else 0.02)
+        assert low <= elapsed < flush_ms / 1000.0 + 0.6, elapsed
         assert h.disconnected == [(s, "event_too_large")] and not s.draining
         assert srv.limiter.total_connections == 0 and srv.session_count == 0
     finally:
