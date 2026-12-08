@@ -1,0 +1,10 @@
+# Rejected: can_trade is mandatory (no default).
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:GOLDEN_AGENT_TOKEN}"}
+accounts:
+  htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+strategies:
+  alpha1: {secret: "${ENV:GOLDEN_STRAT_SECRET}", allowed_accounts: [htsc_stock_01]}

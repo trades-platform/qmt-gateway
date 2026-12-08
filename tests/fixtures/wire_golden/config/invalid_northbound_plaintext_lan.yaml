@@ -1,0 +1,13 @@
+# Rejected: plaintext ws listener on a non-loopback address.
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:GOLDEN_AGENT_TOKEN}"}
+accounts:
+  htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+northbound:
+  listeners:
+    - url: "ws://192.168.1.5:7280/qgw"
+strategies:
+  alpha1: {secret: "${ENV:GOLDEN_STRAT_SECRET}", allowed_accounts: [htsc_stock_01], can_trade: false}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import re
 
 import msgspec
@@ -22,6 +24,12 @@ def _struct_subclasses(mod: object) -> list[type[msgspec.Struct]]:
 
 
 GATEWAY_DOMAIN_DTOS = _struct_subclasses(domain_models)
+# Northbound wire DTOs are reflected automatically once qmt_gateway.domain.nb_wire exists (tasks §1.6).
+NB_WIRE_DTOS = (
+    _struct_subclasses(importlib.import_module("qmt_gateway.domain.nb_wire"))
+    if importlib.util.find_spec("qmt_gateway.domain.nb_wire") is not None
+    else []
+)
 PROTOCOL_DTOS = _struct_subclasses(proto_env) + _struct_subclasses(proto_dto)
 
 TIME_KEYWORDS = ("_time", "_at", "timestamp", "created", "updated", "terminal", "sent", "dispatched", "obs", "recv")
@@ -52,13 +60,18 @@ MONEY_KEYWORDS = (
 
 ALLOWED_NON_SUFFIX_TIME = {"trade_time", "insert_time", "open_date", "due_date", "expire_date", "trading_day"}
 ALLOWED_NON_SUFFIX_MONEY = {"price_type", "open_date", "account_type", "limit"}
+# Exact northbound exemptions, applied to nb_wire only: `last_seq_map` is not money ("last"), `observe_all` is not
+# a timestamp ("obs"). domain.models keeps the unchanged rule set.
+NB_WIRE_EXEMPT = {"last_seq_map", "observe_all"}
 
 
 @pytest.mark.contract
 def test_gateway_dto_field_naming() -> None:
-    for cls in GATEWAY_DOMAIN_DTOS:
+    for cls in GATEWAY_DOMAIN_DTOS + NB_WIRE_DTOS:
         for f in msgspec.structs.fields(cls):
             name = f.encode_name
+            if cls in NB_WIRE_DTOS and name in NB_WIRE_EXEMPT:
+                continue
             # 1) Never bare 'ts'
             assert name != "ts", f"{cls.__name__}.{name} must have _us or _ms suffix"
             # 2) Timestamp fields end with _us or _ms

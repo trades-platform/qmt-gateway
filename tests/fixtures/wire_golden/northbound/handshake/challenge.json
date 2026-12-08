@@ -1,0 +1,1 @@
+{"v":1,"t":"challenge","ts_us":1765000000000001,"p":{"proto":"qgw-nb/1","gateway_id":"qgw-1","server_nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8","codecs":["msgpack","json"],"cb_type":"qgw-cert-sha256","auth":["hmac-sha256"]}}

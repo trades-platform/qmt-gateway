@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":16,"m":"get_market_data","p":{"symbols":["600000.SH"],"period":"1d","start_time":"20261101","end_time":"20261202","fields":["open","close"],"dividend_type":"front"}}

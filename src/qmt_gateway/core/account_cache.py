@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 import msgspec
 
@@ -17,6 +19,8 @@ from qmt_gateway.domain.money import float_ratio_to_bp, float_to_e4
 from qmt_gateway.protocol.dto import BrokerAccountDTO, BrokerDebtDTO, BrokerPositionDTO
 
 AgentRpcCaller = Callable[[AccountRef, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+_T = TypeVar("_T")
 
 
 @dataclass(slots=True)
@@ -170,9 +174,36 @@ class AccountCache:
         self._alerts = alerts
         self._entries: dict[str, _AccountCacheEntry] = {}
         self._rpc_caller: AgentRpcCaller | None = None
+        # (account_id, kind) -> cache-owned refresh task shared by every concurrent caller (single-flight).
+        self._inflight: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
     def set_rpc_caller(self, caller: AgentRpcCaller) -> None:
         self._rpc_caller = caller
+
+    async def _single_flight(self, account_id: str, kind: str, fetch: Callable[[], Awaitable[_T]]) -> _T:
+        """Coalesce concurrent refreshes of one ``(account_id, kind)`` into one Agent request.
+
+        The request runs in a cache-owned task; each caller awaits it through ``asyncio.shield`` so a cancelled or
+        timed-out caller never cancels the shared request for the others.
+        """
+        key = (account_id, kind)
+        task = self._inflight.get(key)
+        if task is None:
+
+            async def _run() -> _T:
+                return await fetch()
+
+            task = asyncio.get_running_loop().create_task(_run(), name=f"account-refresh-{kind}-{account_id}")
+            self._inflight[key] = task
+            task.add_done_callback(functools.partial(self._refresh_done, key))
+        result: _T = await asyncio.shield(task)
+        return result
+
+    def _refresh_done(self, key: tuple[str, str], task: asyncio.Task[Any]) -> None:
+        if self._inflight.get(key) is task:
+            del self._inflight[key]
+        if not task.cancelled():
+            task.exception()  # retrieved here: every waiter may have left before the request finished
 
     def _entry(self, account_id: str) -> _AccountCacheEntry:
         e = self._entries.get(account_id)
@@ -286,20 +317,65 @@ class AccountCache:
         pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res_pos.get("positions", [])]
         self.replace_positions(acct, pos_dtos)
 
+    async def _fetch_asset(self, acct: AccountRef) -> None:
+        assert self._rpc_caller is not None
+        res = await self._rpc_caller(
+            acct,
+            "query_account",
+            {"include_debts": acct.account_type is AccountType.CREDIT},
+        )
+        dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
+        self.update_asset(acct, dto)
+        if "debts" in res:
+            self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
+
+    async def _fetch_positions(self, acct: AccountRef) -> list[Position]:
+        assert self._rpc_caller is not None
+        res = await self._rpc_caller(acct, "query_positions", {})
+        pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res.get("positions", [])]
+        return self.replace_positions(acct, pos_dtos)
+
+    async def _fetch_debts(self, acct: AccountRef) -> list[CreditDebt]:
+        assert self._rpc_caller is not None
+        res = await self._rpc_caller(acct, "query_account", {"include_debts": True})
+        if "account" in res:
+            dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
+            self.update_asset(acct, dto)
+        debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res.get("debts", [])]
+        return self.replace_debts(acct, debt_dtos)
+
+    def _age_ms(self, obs_us: int) -> int:
+        return (self._clock.now_us() - obs_us) // 1000
+
+    def peek_asset(self, acct: AccountRef, max_age_ms: int) -> StockAsset | CreditAsset | None:
+        """The asset ``get_asset(acct, max_age_ms)`` would return without an Agent request, else ``None``."""
+        e = self._entries.get(acct.account_id)
+        if e is None or e.asset is None or self._age_ms(e.asset_obs_us) > max_age_ms:
+            return None
+        return e.asset
+
+    def peek_positions(self, acct: AccountRef, max_age_ms: int) -> list[Position] | None:
+        """The positions ``get_positions(acct, max_age_ms)`` would return without an Agent request, else ``None``."""
+        e = self._entries.get(acct.account_id)
+        if e is None or not e.has_position_snapshot or self._age_ms(e.positions_obs_us) > max_age_ms:
+            return None
+        return list(e.positions.values())
+
+    def peek_debts(self, acct: AccountRef, max_age_ms: int) -> list[CreditDebt] | None:
+        """The debts ``get_debts(acct, max_age_ms)`` would return without an Agent request, else ``None``."""
+        if acct.account_type is not AccountType.CREDIT:
+            return []
+        e = self._entries.get(acct.account_id)
+        if e is None or e.debts_obs_us == 0 or self._age_ms(e.debts_obs_us) > max_age_ms:
+            return None
+        return list(e.debts)
+
     async def get_asset(self, acct: AccountRef, max_age_ms: int = 1000) -> StockAsset | CreditAsset:
         e = self._entry(acct.account_id)
         age_ms = (self._clock.now_us() - e.asset_obs_us) // 1000 if e.asset is not None else max_age_ms + 1
         if e.asset is None or age_ms > max_age_ms:
             if self._rpc_caller is not None:
-                res = await self._rpc_caller(
-                    acct,
-                    "query_account",
-                    {"include_debts": acct.account_type is AccountType.CREDIT},
-                )
-                dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
-                self.update_asset(acct, dto)
-                if "debts" in res:
-                    self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
+                await self._single_flight(acct.account_id, "asset", functools.partial(self._fetch_asset, acct))
         if e.asset is None:
             obs = self._clock.now_us()
             return (
@@ -314,9 +390,10 @@ class AccountCache:
         age_ms = (self._clock.now_us() - e.positions_obs_us) // 1000 if e.has_position_snapshot else max_age_ms + 1
         if not e.has_position_snapshot or age_ms > max_age_ms:
             if self._rpc_caller is not None:
-                res = await self._rpc_caller(acct, "query_positions", {})
-                pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res.get("positions", [])]
-                return self.replace_positions(acct, pos_dtos)
+                rows = await self._single_flight(
+                    acct.account_id, "positions", functools.partial(self._fetch_positions, acct)
+                )
+                return list(rows)
         return list(e.positions.values())
 
     async def get_debts(self, acct: AccountRef, max_age_ms: int = 1000) -> list[CreditDebt]:
@@ -326,10 +403,6 @@ class AccountCache:
         age_ms = (self._clock.now_us() - e.debts_obs_us) // 1000 if e.debts_obs_us > 0 else max_age_ms + 1
         if e.debts_obs_us == 0 or age_ms > max_age_ms:
             if self._rpc_caller is not None:
-                res = await self._rpc_caller(acct, "query_account", {"include_debts": True})
-                if "account" in res:
-                    dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
-                    self.update_asset(acct, dto)
-                debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res.get("debts", [])]
-                return self.replace_debts(acct, debt_dtos)
+                debts = await self._single_flight(acct.account_id, "debts", functools.partial(self._fetch_debts, acct))
+                return list(debts)
         return list(e.debts)

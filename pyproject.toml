@@ -30,6 +30,8 @@ dev = [
   "vermin>=1.6",
   "import-linter>=2.0",
   "coverage[toml]>=7.5",
+  "websockets>=13",
+  "cryptography>=42",
 ]
 
 [build-system]
@@ -74,6 +76,7 @@ name = "layers"
 type = "layers"
 layers = [
   "qmt_gateway.web",
+  "qmt_gateway.northbound",
   "qmt_gateway.service",
   "qmt_gateway.core",
   "qmt_gateway.storage",
@@ -91,6 +94,8 @@ source_modules = [
   "qmt_gateway.protocol",
   "qmt_gateway.service",
   "qmt_gateway.web",
+  "qmt_gateway.northbound",
+  "qmt_gateway.sdk",
 ]
 forbidden_modules = ["zmq"]
 
@@ -110,8 +115,10 @@ source_modules = [
   "qmt_gateway.constants",
   "qmt_gateway.errors",
   "qmt_gateway.__main__",
+  "qmt_gateway.northbound",
+  "qmt_gateway.sdk",
 ]
-forbidden_modules = ["fastapi", "starlette", "uvicorn", "pydantic"]
+forbidden_modules = ["fastapi", "starlette", "uvicorn", "pydantic", "websockets", "cryptography"]
 
 [[tool.importlinter.contracts]]
 name = "web-through-service-facade"
@@ -130,3 +137,59 @@ forbidden_modules = [
   "qmt_gateway.core.risk",
   "pydantic",
 ]
+
+[[tool.importlinter.contracts]]
+name = "northbound-through-service-facade"
+type = "forbidden"
+allow_indirect_imports = "True"
+source_modules = ["qmt_gateway.northbound"]
+forbidden_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.storage",
+  "qmt_gateway.core.agent_manager",
+  "qmt_gateway.core.account_cache",
+  "qmt_gateway.core.reconciler",
+  "qmt_gateway.core.refdata",
+  "qmt_gateway.core.risk",
+  "qmt_gateway.sdk",
+]
+
+[[tool.importlinter.contracts]]
+name = "sdk-client-boundary"
+type = "forbidden"
+source_modules = ["qmt_gateway.sdk"]
+forbidden_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.config",
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.storage",
+  "qmt_gateway.northbound",
+  "qmt_gateway.web",
+  "qmt_gateway.__main__",
+  "fastapi",
+  "starlette",
+  "uvicorn",
+  "pydantic",
+  "zmq",
+  "websockets",
+  "cryptography",
+]
+
+[[tool.importlinter.contracts]]
+name = "gateway-runtime-no-sdk"
+type = "forbidden"
+source_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.config",
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.domain",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol",
+  "qmt_gateway.transport",
+  "qmt_gateway.northbound",
+  "qmt_gateway.web",
+  "qmt_gateway.__main__",
+]
+forbidden_modules = ["qmt_gateway.sdk"]

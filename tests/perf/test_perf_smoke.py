@@ -120,8 +120,8 @@ quotes:
         transport_name = "tcp"
         closed = False
 
-        def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None:
-            pass
+        def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> bool:
+            return True
 
         def drop_lo(self, keys: object) -> int:
             return 0

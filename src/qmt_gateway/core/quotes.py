@@ -13,8 +13,10 @@ from typing import Any, Protocol
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import QuotesConfig
 from qmt_gateway.constants import (
+    E_AGENT_OFFLINE,
     E_INVALID_PARAM,
     E_QUOTE_SOURCE_UNAVAILABLE,
+    E_TIMEOUT,
     E_UNSUPPORTED_QUOTE_LEVEL,
     QUOTE_ROW_FORMAT_V1,
 )
@@ -78,6 +80,33 @@ class ReleaseResult:
     released: list[str]  # left without owners and unsubscribed upstream now
     deferred: list[str]  # left without owners but no ready source: kept lingering, reclaimed on retry / resync
     retained: list[str]  # still held by other subscribers (only the caller's reference was dropped)
+
+
+@dataclass(frozen=True, slots=True)
+class _UpstreamOutcome:
+    """Result of one shared upstream ``0 -> 1`` step (a ``subscribe_quote`` chunk or a whole-market filter update).
+
+    Futures always carry an outcome (never an exception): every waiter re-raises the same ``error`` itself.
+    """
+
+    failed: dict[str, str] = field(default_factory=dict)  # per-symbol rejections of the chunk
+    reported: frozenset[str] = frozenset()  # keys recorded via ``agent_subs_updater(added=...)``
+    error: BaseException | None = None  # whole-step failure
+    unknown: bool = False  # upstream state unknown (timeout / link loss / aborted / source changed meanwhile)
+    filter_symbols: frozenset[str] | None = None  # whole_market: filter set applied upstream
+    # Source epoch the step ran under (None: not tied to a source). A result whose epoch is no longer current came
+    # from a replaced source: it never confirms anything for the current one and its waiters re-check (D14).
+    epoch: int | None = None
+
+
+_SOURCE_RECHECK_ROUNDS: int = 3  # subscribe rounds when replies keep coming from a replaced source
+
+
+def _outcome_unknown(exc: BaseException) -> bool:
+    """Timeouts and link losses leave the upstream state unknown; other replies are explicit failures."""
+    if isinstance(exc, GatewayError):
+        return exc.code in (E_TIMEOUT, E_AGENT_OFFLINE)
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +301,27 @@ class QuoteHub:
         # Unowned symbols past debounce (or released immediately) still awaiting an upstream unsubscribe / retry.
         # Never part of _desired_symbols(): a resync must not re-subscribe them.
         self._pending_unsub: dict[str, float] = {}  # symbol -> mono time of the next unsubscribe attempt
+        # Keys the *current* quote source confirmed (subscribe_quote ok and not in `failed`, or covered by a successful
+        # whole-market filter update / ready resync). Only these count as subscribed and may linger (§9, D14);
+        # `_sub_owners` is holding intent only and never proves an upstream success.
+        self._confirmed_upstream: set[str] = set()
+        self._upstream_rejected: dict[str, str] = {}  # per-symbol rejections by the current source (never confirmed)
+        self._source_epoch: int = 0  # bumped whenever the confirmation state is invalidated
+        # Shared 0 -> 1 upstream subscriptions in flight, executed by Hub-owned tasks (waiters await via shield).
+        self._upstream_inflight: dict[str, asyncio.Future[_UpstreamOutcome]] = {}
+        # Source epoch each in-flight subscribe_quote step was launched under: only current-epoch steps are joined.
+        self._step_epoch: dict[asyncio.Future[_UpstreamOutcome], int] = {}
+        # First-frame LVC prefill: symbols waiting for the single Hub-owned get_full_tick worker (D16: at most one
+        # prefill RPC in flight on top of the light/heavy gates).
+        self._prefill_pending: dict[str, None] = {}
+        self._prefill_task: asyncio.Task[Any] | None = None
+        # In-flight symbol -> waiting calls with rollback_failed=False (they keep per-symbol `failed` keys).
+        self._legacy_waiters: dict[str, int] = {}
+        # whole_market filter updates: serialized by one Hub-owned runner; a request with generation g is served by
+        # the first update round whose target generation >= g.
+        self._filter_gen: int = 0
+        self._filter_waiters: list[tuple[int, asyncio.Future[_UpstreamOutcome]]] = []
+        self._filter_task: asyncio.Task[Any] | None = None
         # Serializes source failover / demoted cleanup / diff-sync so they never interleave across awaits.
         self._sync_lock = asyncio.Lock()
         self._sinks: set[QuoteSink] = set()
@@ -320,11 +370,13 @@ class QuoteHub:
         return task
 
     async def shutdown(self) -> None:
+        self._prefill_pending.clear()
         if self._bg_tasks:
             for t in list(self._bg_tasks):
                 t.cancel()
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
             self._bg_tasks.clear()
+        self._prefill_task = None
 
     @staticmethod
     def _check_level(level: QuoteLevel | str) -> None:
@@ -338,6 +390,17 @@ class QuoteHub:
     def _desired_symbols(self) -> set[str]:
         return {sym for sym, owners in self._sub_owners.items() if owners} | set(self._linger_deadlines.keys())
 
+    def _set_active_source(self, aid: str | None) -> None:
+        if aid != self.active_source_agent_id:
+            self.active_source_agent_id = aid
+            self._invalidate_confirmed()
+
+    def _invalidate_confirmed(self) -> None:
+        """Source changed / lost: nothing counts as subscribed until a resync or a subscribe confirms it again."""
+        self._confirmed_upstream.clear()
+        self._upstream_rejected.clear()
+        self._source_epoch += 1
+
     def _select_source_agent_ex(self) -> tuple[str | None, str | None]:
         """Select active source agent; returns (selected_id, demoted_prev_id_if_switched)."""
         if self._is_agent_ready is None:
@@ -348,7 +411,7 @@ class QuoteHub:
         prev = self.active_source_agent_id
         for aid in self.config.source_agents:
             if self._is_agent_ready(aid):
-                self.active_source_agent_id = aid
+                self._set_active_source(aid)
                 if prev is not None and prev != aid:
                     self.alerts.emit(
                         "QUOTE_SOURCE_FAILOVER",
@@ -357,7 +420,7 @@ class QuoteHub:
                     )
                     return aid, prev
                 return aid, None
-        self.active_source_agent_id = None
+        self._set_active_source(None)
         return None, prev
 
     def _select_source_agent(self) -> str | None:
@@ -513,9 +576,12 @@ class QuoteHub:
 
     async def on_agent_disconnected(self, agent_id: str) -> None:
         self._remote_whole_filter.pop(agent_id, None)
+        if self.active_source_agent_id == agent_id:
+            self._invalidate_confirmed()
         async with self._sync_lock:
             if self.active_source_agent_id != agent_id:
                 return
+            self._invalidate_confirmed()
             self._mark_lvc_stale()
             next_src = self._select_source_agent()
             if next_src is not None:
@@ -555,6 +621,7 @@ class QuoteHub:
         if src != agent_id or self._rpc_caller is None:
             return
         desired = self._desired_symbols()
+        epoch = self._source_epoch
         reported_subs: set[str] = set()
         whole_active = False
         if self._agent_subs_getter is not None:
@@ -580,8 +647,12 @@ class QuoteHub:
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(agent_id, whole_active=True)
                 self._clear_pending(cleared)
+            if epoch == self._source_epoch:
+                self._confirmed_upstream.update(desired & self._desired_symbols())
             return
 
+        # Locally tracked reports may still list keys the source rejected (legacy holders): never confirm those.
+        self._confirmed_upstream.update(s for s in reported_subs & desired if s not in self._upstream_rejected)
         to_sub = sorted(desired - reported_subs)
         to_unsub = sorted(reported_subs - desired)
         # Each chunk is re-checked against the live desired set: ownership may change during earlier awaits.
@@ -590,23 +661,44 @@ class QuoteHub:
             chunk = [sym for sym in to_sub[i : i + 500] if sym in desired_now]
             if not chunk:
                 continue
-            await self._rpc_caller(
+            res = await self._rpc_caller(
                 agent_id,
                 "subscribe_quote",
                 {"symbols": chunk, "period": "tick", "level": QuoteLevel.LEVEL_1.value},
             )
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(agent_id, added=chunk)
+            if epoch == self._source_epoch:
+                chunk_failed = self._reply_failed(res)
+                desired_now = self._desired_symbols()
+                for sym in chunk:
+                    if sym in chunk_failed:
+                        self._upstream_rejected[sym] = chunk_failed[sym]
+                    elif sym in desired_now:
+                        self._confirmed_upstream.add(sym)
+                        self._upstream_rejected.pop(sym, None)
         for i in range(0, len(to_unsub), 500):
             desired_now = self._desired_symbols()
-            chunk = [sym for sym in to_unsub[i : i + 500] if sym not in desired_now]
+            chunk = [
+                sym
+                for sym in to_unsub[i : i + 500]
+                if sym not in desired_now and sym not in self._upstream_inflight
+            ]
             if not chunk:
                 continue
             pending_at_send = {sym: self._pending_unsub[sym] for sym in chunk if sym in self._pending_unsub}
             await self._rpc_caller(agent_id, "unsubscribe_quote", {"symbols": chunk})
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(agent_id, removed=chunk)
+            self._confirmed_upstream.difference_update(chunk)
             self._clear_pending(pending_at_send)
+
+    @staticmethod
+    def _reply_failed(res: Any) -> dict[str, str]:
+        raw = res.get("failed") if isinstance(res, dict) else None
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw.items()}
 
     def _clear_pending(self, sent: dict[str, float]) -> None:
         """Drop pending unsubscribes satisfied by an RPC; entries re-queued meanwhile (new deadline) are kept."""
@@ -621,8 +713,19 @@ class QuoteHub:
         *,
         level: QuoteLevel = QuoteLevel.LEVEL_1,
         prefill: bool = True,
+        rollback_failed: bool = False,
     ) -> SubscribeResult:
-        """``prefill=False`` skips the background get_full_tick LVC prefill (caller prefills itself)."""
+        """Hold ``symbols`` for ``ctx.caller_id`` and make sure the current source has them subscribed (§9, D14).
+
+        A symbol counts as subscribed only when the current source confirmed it (``_confirmed_upstream``); otherwise
+        the call joins the shared in-flight ``0 -> 1`` upstream step or starts a real one (run by a Hub-owned task, so
+        a cancelled caller never cancels it). Whole-call failures (no source, upstream error, cancellation) roll back
+        only the owners this call added (``added_by_this_call``), restoring popped linger / pending deadlines.
+        ``rollback_failed=True`` also rolls back added symbols in the per-symbol ``failed`` map, keeps them out of
+        ``agent_subs_updater(added=)`` and drops every ``failed`` key from ``subscribed`` / ``newly_subscribed``;
+        the default keeps them held (legacy Workbench semantics).
+        ``prefill=False`` skips the background get_full_tick LVC prefill (caller prefills itself).
+        """
         self._check_level(level)
         if not symbols:
             raise GatewayError(E_INVALID_PARAM, "symbols must not be empty")
@@ -630,102 +733,417 @@ class QuoteHub:
         for s in symbols:
             canon, _, _ = normalize_symbol(s)
             canon_syms.append(canon)
+        uniq = list(dict.fromkeys(canon_syms))
+        caller = ctx.caller_id
 
-        newly_needed: list[str] = []
+        added: list[str] = []  # added_by_this_call: the caller did not hold these before
         popped_linger: dict[str, float] = {}
         popped_pending: dict[str, float] = {}
-        for sym in canon_syms:
+        active_before: set[str] = set()  # confirmed or already in flight: no 0 -> 1 attributable to this call
+        for sym in uniq:
             owners = self._sub_owners.setdefault(sym, set())
-            was_active = bool(owners) or (sym in self._linger_deadlines)
-            owners.add(ctx.caller_id)
+            if caller not in owners:
+                owners.add(caller)
+                added.append(sym)
             if (dl := self._linger_deadlines.pop(sym, None)) is not None:
                 popped_linger[sym] = dl
             # A pending unsubscribe may already have reached the Agent: treat as inactive and re-subscribe.
             if (due := self._pending_unsub.pop(sym, None)) is not None:
                 popped_pending[sym] = due
-            if not was_active:
-                newly_needed.append(sym)
+            if sym in self._confirmed_upstream or self._current_inflight(sym) is not None:
+                active_before.add(sym)
 
-        src, prev_demoted = self._select_source_agent_ex()
-        if src is None:
-            for sym in canon_syms:
-                sym_owners = self._sub_owners.get(sym)
-                if sym_owners is not None:
-                    sym_owners.discard(ctx.caller_id)
-                    if not sym_owners:
-                        self._sub_owners.pop(sym, None)
-                        if sym in popped_linger:
-                            self._linger_deadlines[sym] = popped_linger[sym]
-                        elif sym in popped_pending:
-                            self._pending_unsub[sym] = popped_pending[sym]
-            raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
-
-        assert self._rpc_caller is not None
+        src: str | None = None
+        waits: dict[str, asyncio.Future[_UpstreamOutcome]] = {}  # symbol -> shared upstream step it depends on
         failed: dict[str, str] = {}
-        if prev_demoted is not None and prev_demoted != src:
-            # Source switched (e.g. primary went DEGRADED): full diff-sync on new source + clean old (Carbon P1-3)
-            async with self._sync_lock:
-                await self._sync_after_ready_locked(src)
-                await self._cleanup_demoted_source(prev_demoted)
-        elif self.config.sub_mode == "whole_market":
-            desired = self._desired_symbols()
-            await self._rpc_caller(
-                src,
-                "subscribe_whole_quote",
-                {
-                    "codes": ["SH", "SZ"],
-                    "filter_symbols": sorted(desired),
-                    "level": QuoteLevel.LEVEL_1.value,
-                },
+        resynced = False
+        try:
+            pending = uniq
+            for attempt in range(_SOURCE_RECHECK_ROUNDS):
+                src, prev_demoted = self._select_source_agent_ex()
+                if src is None or self._rpc_caller is None:
+                    raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
+                switched = prev_demoted is not None and prev_demoted != src
+                if switched:
+                    assert prev_demoted is not None
+                    # Source switched (e.g. primary went DEGRADED): full diff-sync on new source + clean old
+                    resynced = True
+                    async with self._sync_lock:
+                        await self._sync_after_ready_locked(src)
+                        await self._cleanup_demoted_source(prev_demoted)
+                need = [s for s in pending if s not in self._confirmed_upstream]
+                round_waits: dict[str, asyncio.Future[_UpstreamOutcome]] = {}
+                own_steps: list[asyncio.Future[_UpstreamOutcome]] = []  # upstream steps started this round
+                if self.config.sub_mode == "whole_market":
+                    if need or (not switched and attempt == 0):
+                        step = self._request_filter_update()
+                        own_steps.append(step)
+                        for s in need:
+                            round_waits[s] = self._upstream_inflight.setdefault(s, step)
+                else:
+                    to_launch: list[str] = []
+                    for s in need:
+                        if switched and s in self._upstream_rejected:
+                            # Just rejected by the switch resync: report it instead of asking again.
+                            if rollback_failed:
+                                failed[s] = self._upstream_rejected[s]
+                            continue
+                        inflight = self._current_inflight(s)
+                        if inflight is not None:
+                            round_waits[s] = inflight
+                        else:
+                            to_launch.append(s)
+                    if to_launch:
+                        for chunk, step in self._launch_upstream_subscribe(src, to_launch):
+                            own_steps.append(step)
+                            for s in chunk:
+                                round_waits[s] = step
+                waits.update(round_waits)
+                await self._await_upstream(own_steps, round_waits, keep_failed=not rollback_failed)
+                for step in own_steps:
+                    if not self._is_stale(step.result()):
+                        failed.update(step.result().failed)
+                recheck: list[str] = []
+                for s, step in round_waits.items():
+                    outcome = step.result()
+                    if not self._is_stale(outcome):
+                        code = outcome.failed.get(s)
+                        if code is not None:
+                            failed.setdefault(s, code)
+                    elif s in self._confirmed_upstream:
+                        continue  # the current source confirmed it meanwhile (failover resync)
+                    elif s in self._upstream_rejected:
+                        failed.setdefault(s, self._upstream_rejected[s])
+                    else:
+                        recheck.append(s)  # answered by a replaced source: confirm on the current one
+                if not recheck:
+                    break
+                pending = recheck
+            else:
+                raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "quote source changed while subscribing")
+            src = self.active_source_agent_id or src  # stale replies were judged against the current source
+        except BaseException:
+            self._rollback_owners(caller, added, popped_linger, popped_pending, waits, resynced=resynced)
+            raise
+        assert src is not None
+
+        subscribed = canon_syms
+        newly = [s for s in uniq if s not in active_before]
+        if rollback_failed and failed:
+            self._rollback_owners(
+                caller, [s for s in added if s in failed], popped_linger, popped_pending, waits, resynced=resynced
             )
-            self._remote_whole_filter[src] = set(desired)
-            if self._agent_subs_updater is not None:
-                self._agent_subs_updater(src, whole_active=True)
-        elif newly_needed:
-            for i in range(0, len(newly_needed), 500):
-                chunk = newly_needed[i : i + 500]
-                res = await self._rpc_caller(
-                    src,
-                    "subscribe_quote",
-                    {"symbols": chunk, "period": "tick", "level": QuoteLevel.LEVEL_1.value},
-                )
-                if self._agent_subs_updater is not None:
-                    self._agent_subs_updater(src, added=chunk)
-                chunk_failed = res.get("failed")
-                if isinstance(chunk_failed, dict):
-                    failed.update({str(k): str(v) for k, v in chunk_failed.items()})
+            subscribed = [s for s in canon_syms if s not in failed]
+            newly = [s for s in newly if s not in failed]
 
         if prefill and self.config.prefill_on_subscribe and "get_full_tick" in self._caps_for(src):
             now_us = self._clock.now_us()
             to_prefill = [
                 s
-                for s in canon_syms
+                for s in subscribed
                 if (e := self.lvc.get(s)) is None or self._entry_is_stale(e, now_us)
             ]
             if to_prefill:
-                self._spawn(self._prefill(src, to_prefill), name="quote-prefill")
+                self._queue_prefill(to_prefill)
 
         return SubscribeResult(
-            subscribed=canon_syms,
+            subscribed=subscribed,
             source_agent_id=src,
-            newly_subscribed=newly_needed,
+            newly_subscribed=newly,
             failed=failed,
         )
 
-    async def _prefill(self, src: str, symbols: list[str]) -> None:
-        if self._rpc_caller is None:
-            return
+    def _is_stale(self, outcome: _UpstreamOutcome) -> bool:
+        return outcome.epoch is not None and outcome.epoch != self._source_epoch
+
+    def _current_inflight(self, sym: str) -> asyncio.Future[_UpstreamOutcome] | None:
+        """The in-flight ``subscribe_quote`` step for ``sym`` if it runs against the current source epoch."""
+        step = self._upstream_inflight.get(sym)
+        if step is None:
+            return None
+        launched = self._step_epoch.get(step)
+        if launched is not None and launched != self._source_epoch:
+            return None
+        return step
+
+    async def _await_upstream(
+        self,
+        own_steps: list[asyncio.Future[_UpstreamOutcome]],
+        waits: dict[str, asyncio.Future[_UpstreamOutcome]],
+        *,
+        keep_failed: bool,
+    ) -> None:
+        """Wait (shielded) for every upstream step; the first whole-step error of a current-source step is re-raised
+        to this caller (an error of a replaced source is re-checked against the current source instead)."""
+        if keep_failed:
+            for s in waits:
+                self._legacy_waiters[s] = self._legacy_waiters.get(s, 0) + 1
         try:
-            for i in range(0, len(symbols), 500):
-                chunk = symbols[i : i + 500]
-                raw = await self._rpc_caller(src, "get_full_tick", {"symbols": chunk})
+            for step in dict.fromkeys([*waits.values(), *own_steps]):
+                outcome = await asyncio.shield(step)
+                if outcome.error is not None and not self._is_stale(outcome):
+                    raise outcome.error
+        finally:
+            if keep_failed:
+                for s in waits:
+                    left = self._legacy_waiters.get(s, 0) - 1
+                    if left > 0:
+                        self._legacy_waiters[s] = left
+                    else:
+                        self._legacy_waiters.pop(s, None)
+
+    def _rollback_owners(
+        self,
+        caller_id: str,
+        syms: list[str],
+        popped_linger: dict[str, float],
+        popped_pending: dict[str, float],
+        waits: dict[str, asyncio.Future[_UpstreamOutcome]],
+        *,
+        resynced: bool,
+    ) -> None:
+        """Undo this call's owner registrations; an owner set left empty gets its prior linger / pending back."""
+        for sym in syms:
+            owners = self._sub_owners.get(sym)
+            if owners is None or caller_id not in owners:
+                continue  # already released (e.g. release_caller while in flight)
+            owners.discard(caller_id)
+            if owners:
+                continue
+            del self._sub_owners[sym]
+            if sym in popped_linger:
+                self._linger_deadlines[sym] = popped_linger[sym]
+            elif sym in popped_pending:
+                self._enter_pending(sym, popped_pending[sym])
+            elif sym in self._confirmed_upstream:
+                self._enter_linger(sym, self.config.unsubscribe_linger_s)
+            elif sym in self._upstream_inflight:
+                pass  # the shared upstream step settles it on completion
+            else:
+                step = waits.get(sym)
+                outcome = step.result() if step is not None and step.done() else None
+                if (resynced if outcome is None else outcome.unknown or sym in outcome.reported):
+                    self._enter_pending(sym, self._clock.mono())
+
+    def _enter_linger(self, sym: str, linger_s: float) -> None:
+        if linger_s > 0:
+            self._linger_deadlines[sym] = self._clock.mono() + linger_s
+        else:
+            self._enter_pending(sym, self._clock.mono())
+
+    def _enter_pending(self, sym: str, due: float) -> None:
+        """Queue an idempotent upstream unsubscribe: from now on the key is neither desired nor confirmed."""
+        self._confirmed_upstream.discard(sym)
+        self._upstream_rejected.pop(sym, None)
+        self._pending_unsub[sym] = due
+
+    def _on_last_owner_left(self, sym: str, linger_s: float) -> None:
+        """1 -> 0: debounce confirmed keys, let an in-flight step decide, queue anything else for unsubscribe."""
+        if sym in self._confirmed_upstream:
+            self._enter_linger(sym, linger_s)
+        elif sym not in self._upstream_inflight:
+            self._enter_pending(sym, self._clock.mono())
+
+    def _settle_upstream(
+        self, syms: Iterable[str], step: asyncio.Future[_UpstreamOutcome], outcome: _UpstreamOutcome
+    ) -> None:
+        """Finish a shared upstream step: clear its in-flight keys, settle the ones nobody holds, wake the waiters."""
+        now_m = self._clock.mono()
+        for sym in syms:
+            if self._upstream_inflight.get(sym) is not step:
+                continue
+            del self._upstream_inflight[sym]
+            if self._sub_owners.get(sym) or sym in self._linger_deadlines or sym in self._pending_unsub:
+                continue
+            if sym in self._confirmed_upstream:
+                self._enter_linger(sym, self.config.unsubscribe_linger_s)
+            elif outcome.unknown or sym in outcome.reported:
+                self._enter_pending(sym, now_m)
+        self._step_epoch.pop(step, None)
+        if not step.done():
+            step.set_result(outcome)
+
+    def _launch_upstream_subscribe(
+        self, src: str, syms: list[str]
+    ) -> list[tuple[list[str], asyncio.Future[_UpstreamOutcome]]]:
+        loop = asyncio.get_running_loop()
+        batches: list[tuple[list[str], asyncio.Future[_UpstreamOutcome]]] = []
+        for i in range(0, len(syms), 500):
+            chunk = syms[i : i + 500]
+            step: asyncio.Future[_UpstreamOutcome] = loop.create_future()
+            for sym in chunk:
+                self._upstream_inflight[sym] = step
+            self._step_epoch[step] = self._source_epoch
+            batches.append((chunk, step))
+        self._spawn(self._run_upstream_subscribe(src, self._source_epoch, batches), name="quote-upstream-subscribe")
+        return batches
+
+    async def _run_upstream_subscribe(
+        self, src: str, epoch: int, batches: list[tuple[list[str], asyncio.Future[_UpstreamOutcome]]]
+    ) -> None:
+        rpc = self._rpc_caller
+        sent = 0
+        try:
+            for chunk, step in batches:
+                assert rpc is not None
+                sent += 1
+                try:
+                    res = await rpc(
+                        src,
+                        "subscribe_quote",
+                        {"symbols": chunk, "period": "tick", "level": QuoteLevel.LEVEL_1.value},
+                    )
+                except Exception as exc:
+                    self._settle_upstream(
+                        chunk, step, _UpstreamOutcome(error=exc, unknown=_outcome_unknown(exc), epoch=epoch)
+                    )
+                    for rest, rest_step in batches[sent:]:  # never sent: nothing to undo upstream
+                        self._settle_upstream(rest, rest_step, _UpstreamOutcome(error=exc, epoch=epoch))
+                    return
+                self._settle_upstream(chunk, step, self._record_subscribe_reply(src, epoch, chunk, res))
+        finally:
+            for i, (chunk, step) in enumerate(batches):
+                if not step.done():
+                    aborted = GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "upstream quote subscription aborted")
+                    self._settle_upstream(chunk, step, _UpstreamOutcome(error=aborted, unknown=i < sent, epoch=epoch))
+
+    def _record_subscribe_reply(
+        self, src: str, epoch: int, chunk: list[str], res: dict[str, Any]
+    ) -> _UpstreamOutcome:
+        failed = self._reply_failed(res)
+        # Failed keys are reported as added only while a legacy (rollback_failed=False) caller keeps holding them.
+        reported = [s for s in chunk if s not in failed or self._legacy_waiters.get(s, 0) > 0]
+        if self._agent_subs_updater is not None and reported:
+            self._agent_subs_updater(src, added=reported)
+        current = epoch == self._source_epoch
+        if current:
+            for sym in chunk:
+                if sym in failed:
+                    self._upstream_rejected[sym] = failed[sym]
+                else:
+                    self._confirmed_upstream.add(sym)
+                    self._upstream_rejected.pop(sym, None)
+        return _UpstreamOutcome(failed=failed, reported=frozenset(reported), unknown=not current, epoch=epoch)
+
+    def _request_filter_update(self) -> asyncio.Future[_UpstreamOutcome]:
+        """Ask for a whole-market filter update covering everything desired from now on (returns its step)."""
+        self._filter_gen += 1
+        step: asyncio.Future[_UpstreamOutcome] = asyncio.get_running_loop().create_future()
+        self._filter_waiters.append((self._filter_gen, step))
+        if self._filter_task is None or self._filter_task.done():
+            self._filter_task = self._spawn(self._run_filter_updates(), name="quote-filter-update")
+        return step
+
+    async def _run_filter_updates(self) -> None:
+        batch: list[asyncio.Future[_UpstreamOutcome]] = []
+        try:
+            while self._filter_waiters:
+                target = self._filter_gen
+                batch = [step for gen, step in self._filter_waiters if gen <= target]
+                self._filter_waiters = [(gen, step) for gen, step in self._filter_waiters if gen > target]
+                outcome = await self._apply_filter_update(set(batch))
+                self._settle_filter_batch(batch, outcome)
+                batch = []
+        finally:
+            queued = [step for _gen, step in self._filter_waiters]
+            self._filter_waiters = []
+            aborted = GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "whole-market filter update aborted")
+            if batch:
+                self._settle_filter_batch(batch, _UpstreamOutcome(error=aborted, unknown=True))
+            if queued:
+                self._settle_filter_batch(queued, _UpstreamOutcome(error=aborted))
+
+    def _settle_filter_batch(self, batch: list[asyncio.Future[_UpstreamOutcome]], outcome: _UpstreamOutcome) -> None:
+        bound: dict[asyncio.Future[_UpstreamOutcome], list[str]] = {}
+        batch_set = set(batch)
+        for sym, step in self._upstream_inflight.items():
+            if step in batch_set:
+                bound.setdefault(step, []).append(sym)
+        for step in batch:
+            self._settle_upstream(bound.get(step, []), step, outcome)
+
+    async def _apply_filter_update(self, batch: set[asyncio.Future[_UpstreamOutcome]]) -> _UpstreamOutcome:
+        async with self._sync_lock:
+            src, prev_demoted = self._select_source_agent_ex()
+            rpc = self._rpc_caller
+            if src is None or rpc is None:
+                return _UpstreamOutcome(
+                    error=GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
+                )
+            bound = {sym for sym, step in self._upstream_inflight.items() if step in batch}
+            epoch = self._source_epoch
+            try:
+                if prev_demoted is not None and prev_demoted != src:
+                    await self._sync_after_ready_locked(src)
+                    await self._cleanup_demoted_source(prev_demoted)
+                    return _UpstreamOutcome(
+                        filter_symbols=frozenset(self._remote_whole_filter.get(src) or ()), epoch=epoch
+                    )
+                epoch = self._source_epoch
+                desired = self._desired_symbols()
+                await rpc(
+                    src,
+                    "subscribe_whole_quote",
+                    {
+                        "codes": ["SH", "SZ"],
+                        "filter_symbols": sorted(desired),
+                        "level": QuoteLevel.LEVEL_1.value,
+                    },
+                )
+                self._remote_whole_filter[src] = set(desired)
+                if self._agent_subs_updater is not None:
+                    self._agent_subs_updater(src, whole_active=True)
+            except Exception as exc:
+                return _UpstreamOutcome(error=exc, unknown=_outcome_unknown(exc), epoch=epoch)
+            current = epoch == self._source_epoch
+            if current:
+                self._confirmed_upstream.update(desired & (self._desired_symbols() | bound))
+            return _UpstreamOutcome(filter_symbols=frozenset(desired), unknown=not current, epoch=epoch)
+
+    def _queue_prefill(self, symbols: list[str]) -> None:
+        """Queue first-frame prefill; one Hub-owned worker drains the deduplicated set (one RPC in flight max)."""
+        for s in symbols:
+            self._prefill_pending[s] = None
+        if self._prefill_task is None or self._prefill_task.done():
+            self._prefill_task = self._spawn(self._run_prefill(), name="quote-prefill")
+
+    def _prefill_wanted(self, sym: str, now_us: int) -> bool:
+        if not self._sub_owners.get(sym):
+            return False
+        entry = self.lvc.get(sym)
+        return entry is None or self._entry_is_stale(entry, now_us)
+
+    async def _run_prefill(self) -> None:
+        while self._prefill_pending:
+            now_us = self._clock.now_us()
+            batch: list[str] = []
+            for s in list(self._prefill_pending):
+                if len(batch) >= 500:
+                    break
+                del self._prefill_pending[s]
+                if self._prefill_wanted(s, now_us):
+                    batch.append(s)
+            if not batch:
+                continue
+            src = self.peek_source_agent()
+            rpc = self._rpc_caller
+            if src is None or rpc is None or "get_full_tick" not in self._caps_for(src):
+                continue
+            epoch = self._source_epoch
+            try:
+                raw = await rpc(src, "get_full_tick", {"symbols": batch})
                 dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
-                if dto.f == QUOTE_ROW_FORMAT_V1 and dto.rows:
-                    self.ingest_rows(src, dto.rows, self._clock.now_us(), pulled=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.debug("subscribe prefill get_full_tick(%s) failed", symbols[:3], exc_info=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.debug("subscribe prefill get_full_tick(%s) failed", batch[:3], exc_info=True)
+                continue
+            if epoch != self._source_epoch or self.active_source_agent_id != src:
+                continue  # the source changed meanwhile: its rows must not seed the new source's LVC
+            if dto.f == QUOTE_ROW_FORMAT_V1 and dto.rows:
+                rows = [r for r in dto.rows if r and self._sub_owners.get(str(r[0]))]
+                if rows:
+                    self.ingest_rows(src, rows, self._clock.now_us(), pulled=True)
 
     async def fetch_ticks(self, symbols: list[str]) -> dict[str, QuoteSnapshot]:
         """Actively fetch 5-level snapshots via get_full_tick when supported; fall back to get_snapshot (§5.3.5)."""
@@ -756,27 +1174,24 @@ class QuoteHub:
         return {s: entry.quote for s, entry in snaps.items() if entry.quote is not None}
 
     def _release_owner(
-        self, ctx: CallerContext, canon_syms: list[str], *, linger_s: float
+        self, caller_id: str, canon_syms: list[str], *, linger_s: float
     ) -> tuple[list[str], list[str]]:
-        """Drop ``ctx`` from each symbol's owner set; returns (dropped, orphaned = no owner left).
+        """Drop ``caller_id`` from each symbol's owner set; returns (dropped, orphaned = no owner left).
 
-        Orphaned symbols linger (debounce, still desired) when ``linger_s > 0``; otherwise they go straight to the
-        pending-unsubscribe queue (not desired).
+        Purely local: orphaned upstream-confirmed symbols linger (debounce, still desired) when ``linger_s > 0``;
+        never-confirmed ones (and every orphan when ``linger_s <= 0``) go to the pending-unsubscribe queue (not
+        desired); symbols whose shared ``0 -> 1`` step is still in flight are settled when that step completes.
         """
         dropped: list[str] = []
         orphaned: list[str] = []
-        now_m = self._clock.mono()
         for sym in canon_syms:
             owners = self._sub_owners.get(sym)
-            if owners is not None and ctx.caller_id in owners:
-                owners.discard(ctx.caller_id)
+            if owners is not None and caller_id in owners:
+                owners.discard(caller_id)
                 dropped.append(sym)
                 if not owners:
                     self._sub_owners.pop(sym, None)
-                    if linger_s > 0:
-                        self._linger_deadlines[sym] = now_m + linger_s
-                    else:
-                        self._pending_unsub[sym] = now_m
+                    self._on_last_owner_left(sym, linger_s)
                     orphaned.append(sym)
         return dropped, orphaned
 
@@ -787,12 +1202,25 @@ class QuoteHub:
         *,
         level: QuoteLevel = QuoteLevel.LEVEL_1,
     ) -> list[str]:
+        """Local release only: upstream unsubscribes of expired lingers run in ``tick()`` and never fail this call."""
         self._check_level(level)
         canon_syms = [normalize_symbol(s)[0] for s in symbols]
-        dropped, orphaned = self._release_owner(ctx, canon_syms, linger_s=self.config.unsubscribe_linger_s)
+        dropped, orphaned = self._release_owner(
+            ctx.caller_id, canon_syms, linger_s=self.config.unsubscribe_linger_s
+        )
         # Only symbols left without any owner (1 -> 0, §9) leave local streams; shared ones keep flowing.
         self._drop_from_sinks(orphaned)
-        await self.flush_expired_lingers()
+        return dropped
+
+    def release_caller(self, caller_id: str) -> list[str]:
+        """Synchronously drop every symbol ``caller_id`` holds, subscribed or still in flight (local only).
+
+        In-flight shared upstream steps are not cancelled; a subscribe of this caller still waiting keeps no owner.
+        Returns the released symbols.
+        """
+        held = [sym for sym, owners in self._sub_owners.items() if caller_id in owners]
+        dropped, orphaned = self._release_owner(caller_id, held, linger_s=self.config.unsubscribe_linger_s)
+        self._drop_from_sinks(orphaned)
         return dropped
 
     async def release_now(
@@ -810,7 +1238,7 @@ class QuoteHub:
         """
         self._check_level(level)
         canon_syms = [normalize_symbol(s)[0] for s in symbols]
-        dropped, orphaned = self._release_owner(ctx, canon_syms, linger_s=0.0)
+        dropped, orphaned = self._release_owner(ctx.caller_id, canon_syms, linger_s=0.0)
         self._drop_from_sinks(orphaned)
         flushed, deferred = await self._flush_expired_now()
         flushed_set, deferred_set = set(flushed), set(deferred)
@@ -822,18 +1250,26 @@ class QuoteHub:
         )
 
     def _pop_expired_lingers(self) -> list[str]:
-        """Pop due debounce lingers and due pending unsubscribes (disjoint sets)."""
+        """Pop due debounce lingers and due pending unsubscribes (disjoint sets).
+
+        Popped lingers leave ``_confirmed_upstream`` right here, before any asynchronous upstream unsubscribe, so a
+        re-subscribe from now on always reaches the source again.
+        """
         now_m = self._clock.mono()
         expired = [sym for sym, dl in self._linger_deadlines.items() if now_m >= dl]
         for sym in expired:
             self._linger_deadlines.pop(sym, None)
+            self._confirmed_upstream.discard(sym)
         due = [sym for sym, at in self._pending_unsub.items() if now_m >= at and sym not in self._linger_deadlines]
         for sym in due:
             self._pending_unsub.pop(sym, None)
         return expired + due
 
     def tick(self) -> None:
-        """Non-blocking Ticker hook (Opus P0-2): computes expired lingers synchronously and spawns RPC task."""
+        """Non-blocking Ticker hook (Opus P0-2): computes expired lingers synchronously and spawns RPC task.
+
+        The only path that unsubscribes expired lingers upstream; failures are re-queued and never raised.
+        """
         expired = self._pop_expired_lingers()
         if not expired:
             return
@@ -847,9 +1283,15 @@ class QuoteHub:
         due = self._clock.mono() + max(0.0, delay_s)
         sent_set = set(sent)
         for sym in expired:
-            if sym in sent_set or self._sub_owners.get(sym) or sym in self._linger_deadlines:
+            if (
+                sym in sent_set
+                or self._sub_owners.get(sym)
+                or sym in self._linger_deadlines
+                or sym in self._pending_unsub
+                or sym in self._upstream_inflight
+            ):
                 continue
-            self._pending_unsub.setdefault(sym, due)
+            self._enter_pending(sym, due)
 
     async def _flush_expired_guarded(self, expired: list[str]) -> None:
         sent: list[str] = []
@@ -881,20 +1323,12 @@ class QuoteHub:
         if src is None or self._rpc_caller is None:
             return False
         if self.config.sub_mode == "whole_market":
-            desired = self._desired_symbols()
-            await self._rpc_caller(
-                src,
-                "subscribe_whole_quote",
-                {
-                    "codes": ["SH", "SZ"],
-                    "filter_symbols": sorted(desired),
-                    "level": QuoteLevel.LEVEL_1.value,
-                },
-            )
-            self._remote_whole_filter[src] = set(desired)
-            if self._agent_subs_updater is not None:
-                self._agent_subs_updater(src, whole_active=True)
-            sent.extend(sym for sym in expired if sym not in desired)
+            # Filter shrinks share the serialized filter-update runner with subscribes (monotonic filter_gen).
+            outcome = await asyncio.shield(self._request_filter_update())
+            if outcome.error is not None:
+                raise outcome.error
+            applied = outcome.filter_symbols or frozenset()
+            sent.extend(sym for sym in expired if sym not in applied)
         else:
             for i in range(0, len(expired), 500):
                 # Re-check right before each chunk: symbols re-subscribed / re-lingered / re-queued while an earlier
@@ -905,6 +1339,7 @@ class QuoteHub:
                     if not self._sub_owners.get(sym)
                     and sym not in self._linger_deadlines
                     and sym not in self._pending_unsub
+                    and sym not in self._upstream_inflight
                 ]
                 if not chunk:
                     continue

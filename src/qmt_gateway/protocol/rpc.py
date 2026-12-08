@@ -80,7 +80,11 @@ class RpcChannel:
         req_id: int | None = None,
         deliver_late: bool = False,
     ) -> tuple[int, asyncio.Future[dict[str, Any]]]:
-        """Synchronously register pending RPC and enqueue rpc_req frame."""
+        """Synchronously register pending RPC and enqueue rpc_req frame.
+
+        Raises ``E_AGENT_OFFLINE`` (pending entry removed, no future returned) when the session reports the frame was
+        not enqueued (``send() is False``: closed/closing, or this HI enqueue overflowed ``hi_queue_max_bytes``).
+        """
         if self.session.closed:
             raise GatewayError(E_AGENT_OFFLINE, "agent session is closed")
         if len(self._pending) >= self.max_inflight:
@@ -96,16 +100,24 @@ class RpcChannel:
             future=fut,
             deliver_late=deliver_late,
         )
-        frame = encode_envelope(
-            t=MSG_RPC_REQ,
-            ts_us=self._clock.now_us(),
-            codec=self.codec,
-            id=rid,
-            sid=self.link_epoch,
-            m=method,
-            p=params,
-        )
-        self.session.send(frame, prio=Prio.HI)
+        try:
+            frame = encode_envelope(
+                t=MSG_RPC_REQ,
+                ts_us=self._clock.now_us(),
+                codec=self.codec,
+                id=rid,
+                sid=self.link_epoch,
+                m=method,
+                p=params,
+            )
+            enqueued = self.session.send(frame, prio=Prio.HI)
+        except BaseException:
+            self._pending.pop(rid, None)
+            raise
+        # ``None`` (legacy sessions without a result) counts as enqueued.
+        if enqueued is False:
+            self._pending.pop(rid, None)
+            raise GatewayError(E_AGENT_OFFLINE, "agent session closed before the request was enqueued")
         return rid, fut
 
     async def call(

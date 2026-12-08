@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":21,"p":{"bond":{"symbol":"113050.SH","exchange":"SH","obs_us":1765000000000001,"cb_state":"TRADING","face_value_e4":1000000,"conv_price_e4":63600,"bond_last_e4":1185000,"conv_premium_ratio_bp":1520,"due_date":"20270615"}}}

@@ -19,11 +19,15 @@ def test_cfg_01_example_yaml_and_unknown_keys() -> None:
     env = {
         "QGW_AGENT_HTSC01_TOKEN": "htsc01_example_token_at_least_32_characters_long",
         "QGW_AGENT_GJ01_TOKEN": "gj01_example_token_at_least_32_characters_long_x",
+        "QGW_STRAT_ALPHA1_SECRET": "Alpha1-example_SECRET_0123456789abcdefghijKLMN",
     }
     cfg = load_config(REPO_ROOT / "config" / "gateway.example.yaml", env=env)
     assert cfg.node_id == "1"
     assert len(cfg.accounts) == 3
     assert cfg.agent_listen.link_churn.threshold == 4
+    assert cfg.northbound is not None
+    assert [lc.url for lc in cfg.northbound.listeners] == ["tcp://127.0.0.1:7201"]
+    assert cfg.strategies["alpha1"].secret == env["QGW_STRAT_ALPHA1_SECRET"]
 
     with pytest.raises(ConfigError, match="link_churn.threshold"):
         load_config_text(
@@ -37,7 +41,7 @@ accounts: {}
 """
         )
 
-    for bad_key in ("shared_token: x", "admin: {}", "strategies: {}", "strategy_channels: {}"):
+    for bad_key in ("shared_token: x", "admin: {}", "strategy_channels: {}"):
         bad = f"""
 node_id: "1"
 {bad_key}
@@ -48,6 +52,65 @@ accounts: {{}}
 """
         with pytest.raises(ConfigError):
             load_config_text(bad)
+
+    # `strategies: {}` without `northbound` is valid (northbound disabled).
+    empty = load_config_text(
+        """
+node_id: "1"
+strategies: {}
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents: {}
+accounts: {}
+"""
+    )
+    assert empty.strategies == {} and empty.northbound is None
+
+    nb_base = """
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents:
+  a1: {{provider: htsc, auth_token: "agent_token_must_be_at_least_32_chars_long"}}
+accounts:
+  acc_1: {{agent_id: a1, broker_account_id: "8880001", account_type: STOCK}}
+northbound:
+{extra}  listeners:
+    - {listener}
+strategies:
+  alpha1: {{{strategy}}}
+"""
+    tcp = '{url: "tcp://127.0.0.1:7201"}'
+    good = 'secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}", allowed_accounts: [acc_1], can_trade: true'
+    assert load_config_text(nb_base.format(extra="", listener=tcp, strategy=good), env=env).strategies
+    for extra, listener, strategy in (
+        ("", '{url: "tcp://127.0.0.1:7201", bogus: 1}', good),  # unknown key inside northbound.listeners[]
+        ("  shared_token: x\n", tcp, good),  # unknown key inside northbound
+        ("", tcp, good + ", role: admin"),  # unknown keys inside strategies.alpha1
+        ("", tcp, good + ", auth_token: x"),
+        ("", tcp, 'secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}", allowed_accounts: [acc_1]'),  # missing can_trade
+    ):
+        with pytest.raises(ConfigError):
+            load_config_text(nb_base.format(extra=extra, listener=listener, strategy=strategy), env=env)
+
+    # Golden config samples: every valid_* loads, every invalid_* is rejected.
+    golden_env = {
+        "GOLDEN_SPECIAL_TOKEN": 'a#b:c"d*e!f_0123456789_0123456789_xyz',
+        "GOLDEN_AGENT_TOKEN": "golden_agent_token_at_least_32_characters",
+        "GOLDEN_STRAT_SECRET": "Golden-strategy_SECRET_0123456789abcdefghijk",
+        "GOLDEN_PROXY_SECRET": "Golden-proxy_SECRET_0123456789abcdefghijklmn",
+    }
+    samples = sorted((REPO_ROOT / "tests" / "fixtures" / "wire_golden" / "config").glob("*.yaml"))
+    assert any(p.name.startswith("valid_northbound") for p in samples)
+    assert sum(p.name.startswith("invalid_northbound") or p.name.startswith("invalid_strategy") for p in samples) >= 4
+    for sample in samples:
+        if sample.name.startswith("valid_"):
+            for plat in ("linux", "win32"):
+                load_config(sample, env=golden_env, platform=plat)
+        else:
+            assert sample.name.startswith("invalid_"), sample.name
+            with pytest.raises(ConfigError):
+                load_config(sample, env=golden_env)
 
 
 def test_cfg_02_post_parse_env_expansion_special_chars_and_no_leak() -> None:

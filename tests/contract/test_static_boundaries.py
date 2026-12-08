@@ -69,7 +69,7 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
 
 @pytest.mark.contract
 def test_sta_03_no_threading_in_core_domain_storage() -> None:
-    for sub in ("core", "domain", "storage", "web"):
+    for sub in ("core", "domain", "storage", "web", "northbound", "sdk"):
         for p in _py_files(SRC_DIR / sub):
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
             for mod in _import_modules(tree):
@@ -103,7 +103,8 @@ def test_sta_04_core_runtime_boundaries() -> None:
                 f"web dep found in non-web extra {extra_name}: {dep_names}"
             )
 
-    # Future modules and removed transports must not exist.
+    # Forbidden future modules and removed transports must not exist: the northbound layer lands only as
+    # qmt_gateway.northbound (UDS as transport/unix.py, SDK as qmt_gateway.sdk); legacy draft locations stay forbidden.
     for forbidden_path in (
         REPO_ROOT / "sdk",
         SRC_DIR / "admin",
@@ -757,3 +758,245 @@ def test_sta_14_agent_creates_no_threads_and_has_no_legacy_dispatch() -> None:
         "x = rt.bridge_queue\n",
     ):
         assert _resident_only_violations(ast.parse(bad), "bad.py"), f"expected T-STA-14 violation for {bad!r}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Northbound static gates (T-NB-STA-02..06, design D1/D24)
+# ---------------------------------------------------------------------------------------------------------------
+
+NB_DIR = SRC_DIR / "northbound"
+SDK_DIR = SRC_DIR / "sdk"
+
+
+@pytest.mark.contract
+def test_nb_sta_02_runtime_never_imports_websockets_or_cryptography() -> None:
+    for p in _py_files(SRC_DIR):
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for mod in _import_modules(tree):
+            assert mod.split(".")[0] not in ("websockets", "cryptography"), f"dev-only dependency {mod} in {p}"
+
+
+@pytest.mark.contract
+def test_nb_sta_03_northbound_and_sdk_never_touch_app_internals() -> None:
+    for directory in (NB_DIR, SDK_DIR):
+        for p in _py_files(directory):
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "_app":
+                    raise AssertionError(f"{p}:{node.lineno} must not access ._app")
+
+
+PRIVATE_KEY_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+@pytest.mark.contract
+def test_nb_sta_04_no_private_key_in_tracked_files() -> None:
+    # Self-check on synthetic samples (built at runtime so this file never contains a contiguous key header).
+    begin = b"-----" + b"BEGIN "
+    for sample in (b"PRIVATE KEY-----", b"EC PRIVATE KEY-----", b"RSA PRIVATE KEY-----", b"ENCRYPTED PRIVATE KEY-----"):
+        assert PRIVATE_KEY_RE.search(b"x\n" + begin + sample + b"\nMIIB")
+    assert not PRIVATE_KEY_RE.search(begin + b"CERTIFICATE-----")
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=str(REPO_ROOT), capture_output=True, check=False, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("git not available")
+    if proc.returncode != 0:
+        pytest.skip("not a git work tree")
+    offenders = []
+    for rel in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not rel:
+            continue
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
+        if PRIVATE_KEY_RE.search(path.read_bytes()):
+            offenders.append(rel)
+    assert offenders == [], f"tracked files contain PEM private keys: {offenders}"
+
+
+NB_CORE_IMPORT_WHITELIST: dict[str, frozenset[str]] = {
+    "qmt_gateway.core.caller": frozenset({"CallerContext"}),
+    "qmt_gateway.core.event_bus": frozenset({"EventSubscriber", "StoredEvent", "StreamState"}),
+    "qmt_gateway.core.quotes": frozenset({"QuoteSink", "MarketDataQuery"}),
+    "qmt_gateway.core.oms": frozenset({"OrderQuery", "TradeQuery"}),
+}
+
+
+def _nb_core_import_violations(tree: ast.AST) -> list[str]:
+    """T-NB-STA-05: northbound/ may import only whitelisted *symbols* from qmt_gateway.core.* and has no dynamic
+    import bypasses (importlib, __import__, getattr on an imported name)."""
+    out: list[str] = []
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported_names.add((alias.asname or alias.name).split(".")[0])
+                if alias.name == "importlib" or alias.name.startswith("importlib."):
+                    out.append(f"importlib import line {node.lineno}")
+                if alias.name == "qmt_gateway.core" or alias.name.startswith("qmt_gateway.core."):
+                    out.append(f"module import {alias.name} line {node.lineno}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                imported_names.add(alias.asname or alias.name)
+            if mod == "importlib" or mod.startswith("importlib."):
+                out.append(f"importlib import line {node.lineno}")
+            if mod == "qmt_gateway" and any(a.name == "core" for a in node.names):
+                out.append(f"module import qmt_gateway.core line {node.lineno}")
+            if mod == "qmt_gateway.core" or mod.startswith("qmt_gateway.core."):
+                allowed = NB_CORE_IMPORT_WHITELIST.get(mod, frozenset())
+                for alias in node.names:
+                    if alias.name not in allowed:
+                        out.append(f"non-whitelisted {mod}.{alias.name} line {node.lineno}")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "__import__":
+                out.append(f"__import__ call line {node.lineno}")
+            if node.func.id == "getattr" and node.args:
+                target = node.args[0]
+                if isinstance(target, ast.Name) and target.id in imported_names:
+                    out.append(f"getattr on imported name {target.id} line {node.lineno}")
+    return out
+
+
+@pytest.mark.contract
+def test_nb_sta_05_northbound_core_import_whitelist() -> None:
+    for p in _py_files(NB_DIR):
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        assert _nb_core_import_violations(tree) == [], f"T-NB-STA-05 violations in {p}"
+    ok = (
+        "from qmt_gateway.core.caller import CallerContext\n"
+        "from qmt_gateway.core.event_bus import EventSubscriber, StoredEvent, StreamState\n"
+        "from qmt_gateway.core.quotes import QuoteSink, MarketDataQuery\n"
+        "from qmt_gateway.core.oms import OrderQuery, TradeQuery\n"
+        "from qmt_gateway.service import GatewayService\n"
+        "x = getattr(obj, 'attr', None)\n"
+    )
+    assert _nb_core_import_violations(ast.parse(ok)) == []
+    for bad in (
+        "from qmt_gateway.core.oms import OMS\n",
+        "from qmt_gateway.core.agent_manager import AgentManager\n",
+        "import qmt_gateway.core.oms\n",
+        "from qmt_gateway import core\n",
+        "import importlib\nm = importlib.import_module('qmt_gateway.core.oms')\n",
+        "m = __import__('qmt_gateway.core.risk')\n",
+        "from qmt_gateway.core import quotes\nhub = getattr(quotes, 'QuoteHub')\n",
+    ):
+        assert _nb_core_import_violations(ast.parse(bad)), f"expected T-NB-STA-05 violation for {bad!r}"
+
+
+POSIX_ONLY_NAMES = frozenset({"fcntl", "AF_UNIX", "SO_PEERCRED", "SIGHUP", "O_DIRECTORY", "O_NOFOLLOW", "geteuid"})
+WIN32_ONLY_NAMES = frozenset({"msvcrt"})
+
+
+def _platform_test(test: ast.expr) -> str | None:
+    """'posix' if the If-test implies non-win32, 'win32' if it implies win32, else None."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        kinds = {k for k in (_platform_test(v) for v in test.values) if k is not None}
+        return kinds.pop() if len(kinds) == 1 else None
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute) and test.func.attr == "startswith":
+        base = test.func.value
+        if (
+            isinstance(base, ast.Attribute)
+            and base.attr == "platform"
+            and isinstance(base.value, ast.Name)
+            and base.value.id == "sys"
+            and test.args
+            and isinstance(test.args[0], ast.Constant)
+            and isinstance(test.args[0].value, str)
+            and test.args[0].value in ("linux", "darwin", "freebsd")
+        ):
+            return "posix"
+        return None
+    if not (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Attribute)
+        and test.left.attr == "platform"
+        and isinstance(test.left.value, ast.Name)
+        and test.left.value.id == "sys"
+        and len(test.ops) == 1
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+    ):
+        return None
+    value = test.comparators[0].value
+    if isinstance(test.ops[0], ast.Eq):
+        return "win32" if value == "win32" else ("posix" if value in ("linux", "darwin") else None)
+    if isinstance(test.ops[0], ast.NotEq) and value == "win32":
+        return "posix"
+    return None
+
+
+def _platform_guard_violations(tree: ast.AST) -> list[str]:
+    """T-NB-STA-06: POSIX-only names only under non-win32 branches; msvcrt only under win32 branches."""
+    out: list[str] = []
+
+    def names_of(node: ast.AST) -> list[str]:
+        found: list[str] = []
+        if isinstance(node, ast.Name):
+            found.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            found.append(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                found.extend(node.module.split("."))
+            for alias in node.names:
+                found.extend(alias.name.split("."))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found.append(node.value)
+        return found
+
+    def visit(node: ast.AST, ctx: str | None) -> None:
+        if isinstance(node, ast.If):
+            kind = _platform_test(node.test)
+            visit(node.test, ctx)
+            other = {"posix": "win32", "win32": "posix"}.get(kind or "", None)
+            for child in node.body:
+                visit(child, kind or ctx)
+            for child in node.orelse:
+                visit(child, other or ctx)
+            return
+        for name in names_of(node):
+            line = getattr(node, "lineno", "?")
+            if name in POSIX_ONLY_NAMES and ctx != "posix":
+                out.append(f"{name} outside a non-win32 branch line {line}")
+            if name in WIN32_ONLY_NAMES and ctx != "win32":
+                out.append(f"{name} outside a win32 branch line {line}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, ctx)
+
+    visit(tree, None)
+    return out
+
+
+@pytest.mark.contract
+def test_nb_sta_06_platform_specific_names_are_guarded() -> None:
+    files: list[Path] = []
+    for sub in ("transport", "northbound", "sdk"):
+        files.extend(_py_files(SRC_DIR / sub))
+    files.extend([SRC_DIR / "storage" / "db.py", SRC_DIR / "__main__.py", WEB_DIR / "__main__.py"])
+    for p in files:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        assert _platform_guard_violations(tree) == [], f"T-NB-STA-06 violations in {p}"
+    ok = (
+        "import sys\n"
+        "if sys.platform != 'win32':\n    import fcntl\n    s = socket.AF_UNIX\n"
+        "else:\n    import msvcrt\n"
+        "if sys.platform == 'win32':\n    msvcrt.locking(0, 0, 1)\nelse:\n    os.geteuid()\n"
+        "def f():\n    if sys.platform != 'win32' and x:\n        signal.SIGHUP\n"
+    )
+    assert _platform_guard_violations(ast.parse(ok)) == []
+    for bad in (
+        "import fcntl\n",
+        "s = socket.socket(socket.AF_UNIX)\n",
+        "o = os.O_NOFOLLOW\n",
+        "import sys\nif sys.platform == 'win32':\n    os.geteuid()\n",
+        "import sys\nif sys.platform != 'win32':\n    pass\nelse:\n    signal.SIGHUP\n",
+        "opt = getattr(socket, 'SO_PEERCRED', None)\n",
+        "import msvcrt\n",
+        "import sys\nif sys.platform != 'win32':\n    import msvcrt\n",
+        "from os import O_DIRECTORY\n",
+    ):
+        assert _platform_guard_violations(ast.parse(bad)), f"expected T-NB-STA-06 violation for {bad!r}"

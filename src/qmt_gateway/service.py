@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -23,8 +23,17 @@ from qmt_gateway.core.agent_manager import AccountStatusEvent as AccountStatusEv
 from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.core.event_bus import EventRecord, QueueEventSubscriber, StreamMarker
+from qmt_gateway.core.event_bus import (
+    EventCursor,
+    EventRecord,
+    EventSubscriber,
+    QueueEventSubscriber,
+    StoredEvent,
+    StreamMarker,
+)
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
+from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
+from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
     MarketDataResult,
@@ -182,6 +191,16 @@ class GatewayService:
     def bound_addresses(self) -> list[str]:
         return self._app.bound_addresses
 
+    @property
+    def clock(self) -> Clock:
+        """The Clock this service runs on (``start_northbound`` reuses it by default, D20)."""
+        return self._app.clock
+
+    @property
+    def seq_epoch(self) -> str:
+        """Event seq epoch (``meta.db_uuid``); changes only after ``tools/rotate_seq_epoch.py`` (D13)."""
+        return self._app.db_uuid
+
     # ---- Trading ----
 
     async def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
@@ -204,6 +223,7 @@ class GatewayService:
             strategy_id=strategy_id,
             client_order_id=client_order_id,
             client_cancel_id=client_cancel_id,
+            source=self._cancel_source(ctx),
         )
 
     async def cancel_all(
@@ -214,11 +234,17 @@ class GatewayService:
         strategy_id: str | None = None,
         symbol: str | None = None,
     ) -> CancelAllResult:
+        # Trade permission and an explicit account are checked before scanning or auditing anything (D11).
+        if not ctx.can_trade:
+            raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} does not have trade permission")
+        if account_id is not None:
+            ctx.check_account(account_id)
         res = self._app.oms.cancel_all(
             ctx,
             account_id=account_id,
             strategy_id=strategy_id,
             symbol=symbol,
+            source=self._cancel_source(ctx),
         )
         with UnitOfWork(self._app.db) as uow:
             self._app.repo.insert_audit(
@@ -236,18 +262,62 @@ class GatewayService:
             )
         return res
 
+    @staticmethod
+    def _cancel_source(ctx: CallerContext) -> str:
+        return "STRATEGY" if ctx.caller_kind == "strategy" else "CALLER"
+
+    def cancel_orders_on_disconnect(self, sid: str, allowed_accounts: Collection[str]) -> DisconnectCancelReport:
+        """Synchronous grace-expiry cancel decision for strategy ``sid`` (D15; no await, safe inside a sync segment).
+
+        ``allowed_accounts`` is the strategy's *configured* account set. Every non-terminal order owned by ``sid`` is
+        classified as ``existing`` / ``sent`` (enqueued on the Agent link) / ``deferred`` / ``skipped{code}``
+        (``out_of_scope`` for accounts outside ``allowed_accounts``); cancels use source ``DISCONNECT`` under a
+        restricted context. Writes one ``DISCONNECT_CANCEL`` audit row; ``report.data()`` is the alert payload.
+        """
+        report = self._app.oms.cancel_orders_on_disconnect(sid, allowed_accounts)
+        with UnitOfWork(self._app.db) as uow:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=f"internal:nb-disconnect:{sid}",
+                action="DISCONNECT_CANCEL",
+                target=sid,
+                detail={"strategy_id": sid, **report.data()},
+            )
+        return report
+
+    def open_order_counts_by_strategy(self, scopes: Mapping[str, Collection[str]] | None = None) -> dict[str, int]:
+        """Non-terminal order count per owner ``strategy_id`` (owners with none are omitted); ``scopes`` =
+        ``{strategy_id: configured accounts}`` restricts both owners and accounts (startup grace, D15)."""
+        return self._app.oms.open_order_counts_by_strategy(scopes)
+
     async def get_order(self, ctx: CallerContext, order_uid: int) -> OrderSnapshot:
         order = self._app.oms.get_or_load(order_uid)
-        if order is None:
-            raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not found")
-        ctx.check_account(order.account_id)
-        if not ctx.can_see_owner(order.strategy_id):
-            raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not visible")
+        # Missing, outside the caller's accounts and invisible are indistinguishable (D11 existence hiding).
+        if (
+            order is None
+            or (ctx.allowed_accounts is not None and order.account_id not in ctx.allowed_accounts)
+            or not ctx.can_see_owner(order.strategy_id)
+        ):
+            raise GatewayError(E_ORDER_NOT_FOUND, "order not found")
         return order.snapshot()
+
+    @staticmethod
+    def _owner_pushdown(ctx: CallerContext, requested: str | None) -> tuple[bool, frozenset[str] | None]:
+        """``(empty, strategy_ids)``: with ``observe_all=false`` the caller's own owners go into SQL; asking for any
+        other ``strategy_id`` yields ``[]``."""
+        if ctx.observe_all or ctx.allowed_owners is None:
+            return False, None
+        if requested is not None and requested not in ctx.allowed_owners:
+            return True, None
+        return False, ctx.allowed_owners
 
     async def query_orders(self, ctx: CallerContext, q: OrderQuery) -> list[OrderSnapshot]:
         if q.account_id is not None:
             ctx.check_account(q.account_id)
+        empty, owners = self._owner_pushdown(ctx, q.strategy_id)
+        if empty:
+            return []
         states_str = [s.value for s in q.states] if q.states else None
         orders = self._app.repo.query_orders(
             account_id=q.account_id,
@@ -257,6 +327,8 @@ class GatewayService:
             states=states_str,
             limit=q.limit,
             offset=q.offset,
+            account_ids=ctx.allowed_accounts if q.account_id is None else None,
+            strategy_ids=owners,
         )
         out: list[OrderSnapshot] = []
         for o in orders:
@@ -270,6 +342,9 @@ class GatewayService:
     async def query_trades(self, ctx: CallerContext, q: TradeQuery) -> list[TradeReport]:
         if q.account_id is not None:
             ctx.check_account(q.account_id)
+        empty, owners = self._owner_pushdown(ctx, q.strategy_id)
+        if empty:
+            return []
         trades = self._app.repo.query_trades(
             account_id=q.account_id,
             order_uid=q.order_uid,
@@ -278,6 +353,9 @@ class GatewayService:
             trading_day=q.trading_day,
             limit=q.limit,
             offset=q.offset,
+            account_ids=ctx.allowed_accounts if q.account_id is None else None,
+            strategy_ids=owners,
+            linked_only=ctx.caller_kind == "strategy",
         )
         out: list[TradeReport] = []
         for t in trades:
@@ -350,6 +428,21 @@ class GatewayService:
         acct = self._app.router.get(account_id)
         return await self._app.cache.get_debts(acct, max_age_ms=max_age_ms)
 
+    def peek_asset(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> StockAsset | CreditAsset | None:
+        """Cache-only ``get_asset``: the value it would return without an Agent request, else ``None``."""
+        ctx.check_account(account_id)
+        return self._app.cache.peek_asset(self._app.router.get(account_id), max_age_ms)
+
+    def peek_positions(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> list[Position] | None:
+        """Cache-only ``get_positions`` (``None`` = the call would query the Agent)."""
+        ctx.check_account(account_id)
+        return self._app.cache.peek_positions(self._app.router.get(account_id), max_age_ms)
+
+    def peek_debts(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> list[CreditDebt] | None:
+        """Cache-only ``get_debts`` (``None`` = the call would query the Agent)."""
+        ctx.check_account(account_id)
+        return self._app.cache.peek_debts(self._app.router.get(account_id), max_age_ms)
+
     async def reconcile(self, ctx: CallerContext, account_id: str) -> ReconResult:
         ctx.check_account(account_id)
         acct = self._app.router.get(account_id)
@@ -374,6 +467,7 @@ class GatewayService:
         limit: int = 500,
         owner: str | None = None,
     ) -> list[EventRecord]:
+        ctx.check_account(account_id)  # before the existence check: unauthorized == unknown (D11)
         self._app.router.get(account_id)
         return self._app.bus.read_events(ctx, account_id, after_seq, limit=limit, owner=owner)
 
@@ -401,6 +495,48 @@ class GatewayService:
                 attach_task.cancel()
             await asyncio.gather(attach_task, return_exceptions=True)
 
+    # ---- Account Events: subscriber facade for the northbound hub (D13) ----
+
+    def attach_event_subscriber_sync(
+        self, ctx: CallerContext, sub: EventSubscriber, account_id: str, after_seq: int
+    ) -> Literal["live", "replaying"]:
+        """``check_account`` + ``EventBus.begin_attach`` with no await, so a hub can attach every session account
+        in the same loop turn as ``hello_ack``. ``after_seq < 0``: live only (``replay_done{head}`` now);
+        ``after_seq >= 0``: replay ``seq > after_seq`` (``resync{retention_low}`` first when below the bound).
+        Epoch/cursor decisions (``resync{head+1}`` for stale epochs, ``N > head``, ``N == -2``) stay with the
+        caller, using :meth:`event_cursor` and :attr:`seq_epoch`."""
+        ctx.check_account(account_id)
+        self._app.router.get(account_id)
+        return self._app.bus.begin_attach(sub, account_id, after_seq)
+
+    async def continue_event_replay(
+        self,
+        sub: EventSubscriber,
+        account_id: str,
+        *,
+        max_batches: int | None = None,
+        max_bytes: int | None = None,
+        frame_size: Callable[[StoredEvent], int] | None = None,
+    ) -> Literal["live", "replaying", "detached"]:
+        """Replay batches for an attached ``"replaying"`` account (re-checks the retention bound before every
+        batch, awaits ``sub.wait_capacity()`` after it). ``max_batches=1`` gives one round-robin step;
+        ``max_bytes`` + ``frame_size`` enforce the pre-send per-batch byte budget."""
+        return await self._app.bus.continue_replay(
+            sub, account_id, max_batches=max_batches, max_bytes=max_bytes, frame_size=frame_size
+        )
+
+    def detach_event_subscriber(self, sub: EventSubscriber, reason: str = "closed") -> None:
+        """Remove ``sub`` from every account and call ``sub.on_detach(reason)`` (on every call)."""
+        self._app.bus.detach(sub, reason=reason)
+
+    def event_cursor(self, account_id: str) -> EventCursor:
+        """``(head, retention_low)`` of ``account_id`` read in one synchronous step (``(0, 1)`` when empty)."""
+        return self._app.bus.cursor(account_id)
+
+    def owner_head(self, account_id: str, owner_strategy_id: str | None) -> int:
+        """Latest ``seq`` of ``owner_strategy_id`` on ``account_id`` (0 when none)."""
+        return self._app.bus.owner_head(account_id, owner_strategy_id)
+
     # ---- Quotes (Level-1) ----
 
     async def subscribe_quotes(
@@ -410,9 +546,16 @@ class GatewayService:
         level: QuoteLevel = QuoteLevel.LEVEL_1,
         *,
         prefill: bool = True,
+        rollback_failed: bool = False,
     ) -> SubscribeResult:
-        """``prefill=False`` skips the background LVC prefill (the caller fetches ticks itself)."""
-        return await self._app.quotes.subscribe(ctx, symbols, level=level, prefill=prefill)
+        """``prefill=False`` skips the background LVC prefill (the caller fetches ticks itself).
+
+        ``rollback_failed=True`` (northbound) also releases the newly added symbols the source rejected per symbol,
+        so ``subscribed`` and ``failed`` are disjoint; the default keeps them held (Workbench semantics, §9).
+        """
+        return await self._app.quotes.subscribe(
+            ctx, symbols, level=level, prefill=prefill, rollback_failed=rollback_failed
+        )
 
     async def unsubscribe_quotes(
         self,
@@ -420,7 +563,16 @@ class GatewayService:
         symbols: list[str],
         level: QuoteLevel = QuoteLevel.LEVEL_1,
     ) -> list[str]:
+        """Local release only; the linger-expiry upstream unsubscribe runs later in the Ticker and never fails this."""
         return await self._app.quotes.unsubscribe(ctx, symbols, level=level)
+
+    def release_quote_caller(self, ctx: CallerContext) -> list[str]:
+        """Synchronously release every quote symbol held by ``ctx.caller_id`` (subscribed or still in flight).
+
+        Local only (linger / pending unsubscribe as for ``unsubscribe_quotes``); in-flight shared upstream subscribes
+        are not cancelled. Returns the released symbols.
+        """
+        return self._app.quotes.release_caller(ctx.caller_id)
 
     async def release_quotes_now(
         self,
@@ -500,6 +652,10 @@ class GatewayService:
 
     async def get_etf_info(self, ctx: CallerContext, symbol: str, *, include_stocks: bool = False) -> EtfInfo:
         return await self._app.refdata.etf_info(symbol, include_stocks=include_stocks)
+
+    def peek_etf_info(self, ctx: CallerContext, symbol: str) -> EtfInfo | None:
+        """Cache-only ``get_etf_info(include_stocks=False)``: the intraday-cached value, else ``None``."""
+        return self._app.refdata.peek_etf_info(symbol)
 
     async def list_sectors(self, ctx: CallerContext, category: str = "") -> list[str]:
         return await self._app.refdata.sectors(category)
@@ -726,6 +882,21 @@ class GatewayService:
 
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]:
         return self._app.agents.account_status_changes()
+
+    def emit_alert(
+        self,
+        code: str,
+        *,
+        level: str = "WARNING",
+        msg: str = "",
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit an operational alert into the AlertSink (log line + `health().recent_alerts` ring buffer).
+
+        `msg` and `data` are recursively redacted (Agent/strategy/proxy secrets and derived keys) before storage
+        (D22); callers still pass only fixed text, identifiers, counts and reason codes.
+        """
+        self._app.alerts.emit(code, level=level, msg=msg, data=data)
 
     def health(self) -> Health:
         statuses = self._app.agents.agents_status()

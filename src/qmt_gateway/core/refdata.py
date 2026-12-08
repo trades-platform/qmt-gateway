@@ -224,6 +224,12 @@ class RefDataHub:
             recv_us=recv_us,
         )
 
+    def peek_etf_info(self, symbol: str) -> EtfInfo | None:
+        """The intraday-cached ``etf_info(symbol, include_stocks=False)`` result, or ``None`` (no Agent request)."""
+        canon, _, _ = normalize_symbol(symbol)
+        day = self._ensure_day_caches()
+        return self._etf_info_cache.get((canon, day))
+
     async def etf_info(self, symbol: str, *, include_stocks: bool = False) -> EtfInfo:
         canon, _, exch = normalize_symbol(symbol)
         day = self._ensure_day_caches()

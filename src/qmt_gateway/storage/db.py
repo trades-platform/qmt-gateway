@@ -1,17 +1,121 @@
-"""SQLite WAL Database wrapper and two-phase UnitOfWork (§7.1)."""
+"""SQLite WAL Database wrapper, two-phase UnitOfWork (§7.1) and database lifecycle lock (§7.11)."""
 
 from __future__ import annotations
 
 import logging
 import os
 import sqlite3
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Literal
 
+from qmt_gateway.errors import ConfigError
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock_fd(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock_fd(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+    def _is_lock_busy(err: OSError) -> bool:
+        return True
+
+else:
+    import fcntl
+
+    def _lock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_fd(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _is_lock_busy(err: OSError) -> bool:
+        return isinstance(err, BlockingIOError)
+
+
 log = logging.getLogger("qmt_gateway.storage")
+
+
+class DatabaseInUseError(ConfigError):
+    """Another Gateway (or tools/rotate_seq_epoch.py) holds the database lifecycle lock."""
+
+
+class DbLifecycleLock:
+    """Exclusive non-blocking ``<db>.lock`` held from before the database is opened until after it is closed."""
+
+    def __init__(self, lock_path: Path | None, fd: int | None) -> None:
+        self.lock_path = lock_path
+        self._fd = fd
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
+
+    def release(self) -> None:
+        """Idempotent; the lock file itself is kept (unlinking it would race with a concurrent acquirer)."""
+        fd = self._fd
+        if fd is None:
+            return
+        self._fd = None
+        try:
+            _unlock_fd(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def canonical_db_path(path: str | Path) -> Path:
+    """Real filesystem identity of a database path: one lock (and one SQLite open) per database file.
+
+    A final symbolic link is resolved (``realpath``); a not-yet-existing file keeps its name under the real parent,
+    so every alias spelling of the same database contends on the same ``<real_db_path>.lock``.
+    """
+    raw = os.fspath(path)
+    if os.path.lexists(raw):
+        return Path(os.path.realpath(raw))
+    parent, name = os.path.split(raw)
+    return Path(os.path.realpath(parent or ".")) / name
+
+
+def db_lock_path(path: str | Path) -> Path:
+    p = canonical_db_path(path)
+    return p.with_name(p.name + ".lock")
+
+
+def acquire_db_lifecycle_lock(path: str | Path) -> DbLifecycleLock:
+    """Take the lifecycle lock of the database at ``path`` or raise :class:`DatabaseInUseError`.
+
+    The lock file sits next to the canonical (symlink-resolved) database path, see :func:`canonical_db_path`.
+    POSIX uses ``flock`` (per open file description, so a second acquirer in the same process also fails);
+    Windows locks the first byte with ``msvcrt.locking``. ``:memory:`` databases need no lock.
+    """
+    if str(path) == ":memory:":
+        return DbLifecycleLock(None, None)
+    lock_path = db_lock_path(path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT
+    if sys.platform == "win32":
+        flags |= os.O_BINARY
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        _lock_fd(fd)
+    except OSError as err:
+        os.close(fd)
+        if _is_lock_busy(err):
+            raise DatabaseInUseError(
+                f"database is in use by another gateway or tool: {Path(path)} (lock file {lock_path} is held)"
+            ) from None
+        raise
+    return DbLifecycleLock(lock_path, fd)
 
 
 class Database:
@@ -23,8 +127,11 @@ class Database:
         *,
         on_safe_mode: Callable[[str], None] | None = None,
         on_index_rebuild: Callable[[], None] | None = None,
+        lifecycle_lock: DbLifecycleLock | None = None,
     ) -> None:
         self.path = Path(path)
+        # Acquired by the owner before constructing the Database; released by close() after the connection closes.
+        self.lifecycle_lock = lifecycle_lock
         self.in_tx: bool = False
         self.safe_mode: bool = False
         self.safe_mode_reason: str | None = None
@@ -109,7 +216,11 @@ class Database:
         }
 
     def close(self) -> None:
-        self.conn.close()
+        try:
+            self.conn.close()
+        finally:
+            if self.lifecycle_lock is not None:
+                self.lifecycle_lock.release()
 
 
 class UnitOfWork:
@@ -117,12 +228,14 @@ class UnitOfWork:
 
     Invariants:
     - No await inside a UnitOfWork (INV-2).
+    - before_commit hooks run inside the transaction right before COMMIT (one per key, last registration wins).
     - after_commit_state hooks execute strictly before after_commit_io hooks (INV-3).
     - Rollback executes on_rollback hooks in reverse order.
     """
 
     def __init__(self, db: Database) -> None:
         self.db = db
+        self._pre: dict[Hashable, Callable[[], None]] = {}
         self._state: list[Callable[[], None]] = []
         self._io: list[Callable[[], None]] = []
         self._undo: list[Callable[[], None]] = []
@@ -136,6 +249,7 @@ class UnitOfWork:
         if self.db.in_tx:
             raise RuntimeError("nested UnitOfWork is forbidden")
         self.db.in_tx = True
+        self._pre = {}
         self._state = []
         self._io = []
         self._undo = []
@@ -152,6 +266,10 @@ class UnitOfWork:
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> sqlite3.Cursor:
         return self.db.conn.execute(sql, params)
+
+    def before_commit(self, key: Hashable, fn: Callable[[], Any]) -> None:
+        """Register (or replace) the in-transaction hook for ``key``; a failing hook rolls the UoW back."""
+        self._pre[key] = fn
 
     def after_commit_state(self, fn: Callable[[], Any]) -> None:
         self._state.append(fn)
@@ -180,6 +298,14 @@ class UnitOfWork:
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> Literal[False]:
+        if exc_type is None and self._pre:
+            try:
+                for pre in self._pre.values():
+                    pre()
+            except BaseException:
+                self.db.in_tx = False
+                self._rollback()
+                raise
         self.db.in_tx = False
         if exc_type is not None:
             self._rollback()

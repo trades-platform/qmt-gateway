@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from qmt_gateway.clock import Clock, SystemClock
+from qmt_gateway.redaction import SecretRedactor
 
 log = logging.getLogger("qmt_gateway.alerts")
 
@@ -23,10 +24,21 @@ class AlertRecord:
 
 
 class AlertSink:
-    """In-memory bounded alert buffer plus structured logging."""
+    """In-memory bounded alert buffer plus structured logging.
 
-    def __init__(self, clock: Clock | None = None, maxlen: int = 1000) -> None:
+    With a `redactor`, `msg` and `data` are recursively redacted before the record is stored, logged or handed to
+    hooks, so every read path (`recent()`, `health().recent_alerts`, Workbench) only sees redacted content (D22).
+    """
+
+    def __init__(
+        self,
+        clock: Clock | None = None,
+        maxlen: int = 1000,
+        *,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
         self._clock = clock or SystemClock()
+        self._redactor = redactor
         self._recent: deque[AlertRecord] = deque(maxlen=maxlen)
         self._hooks: list[Callable[[AlertRecord], None]] = []
 
@@ -38,6 +50,11 @@ class AlertSink:
         msg: str = "",
         data: dict[str, Any] | None = None,
     ) -> AlertRecord:
+        red = self._redactor
+        if red:
+            msg = red.redact_text(msg)
+            if data is not None:
+                data = red.redact_value(data)
         rec = AlertRecord(
             ts_us=self._clock.now_us(),
             code=code,

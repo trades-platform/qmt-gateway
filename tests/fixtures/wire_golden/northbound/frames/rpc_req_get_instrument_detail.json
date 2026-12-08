@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":15,"m":"get_instrument_detail","p":{"symbol":"600000.SH","max_age_s":600}}
