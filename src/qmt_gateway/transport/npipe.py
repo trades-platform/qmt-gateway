@@ -51,6 +51,7 @@ from qmt_gateway.transport.spi import (
     Prio,
     ServerHandler,
     ServerTransport,
+    SessionSecurity,
     TransportOptions,
 )
 from qmt_gateway.transport.tcp import TcpPeerSession, _TcpClientProtocol, _write_buffer_limits
@@ -1007,10 +1008,40 @@ class NpipePeerSession(TcpPeerSession):
         handler: ServerHandler,
         limiter: ConnectionLimiter,
         on_session_closed: Callable[[TcpPeerSession], None] | None = None,
+        *,
+        on_admitted: Callable[[TcpPeerSession], None] | None = None,
+        clock: Clock | None = None,
+        record_failure: Callable[[str, str], bool] | None = None,
     ) -> None:
-        super().__init__(opts, handler, limiter, on_session_closed=on_session_closed)
+        super().__init__(
+            opts, handler, limiter, on_session_closed=on_session_closed, on_admitted=on_admitted, clock=clock
+        )
         self.peer_id = f"npipe-{uuid.uuid4().hex[:12]}"
         self.transport_name = "npipe"
+        self._record_failure_fn = record_failure
+
+    def record_auth_failure(self, kind: str) -> bool:
+        """Like TCP: counted once per connection through the server, which raises ``AUTH_FAIL_BAN`` on a new ban."""
+        fn = self._record_failure_fn
+        if fn is None:
+            return super().record_auth_failure(kind)
+        if self.auth_fail_recorded:
+            return False
+        self.auth_fail_recorded = True
+        t = self._ticket
+        if t is None or t.counted_key is None:
+            return False
+        return fn(t.counted_key, kind)
+
+    def _build_security(self, tr: asyncio.Transport) -> SessionSecurity:
+        pid = tr.get_extra_info("client_pid")
+        return SessionSecurity(
+            transport="npipe",
+            local_ipc=True,
+            effective_ip=None,
+            peer_pid=pid if isinstance(pid, int) else None,
+            limiter_key=self.limiter_key,
+        )
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         super().connection_made(transport)
@@ -1107,6 +1138,10 @@ class NpipeServerTransport(ServerTransport):
     def bound_address(self) -> str:
         return f"npipe://./pipe/{self.ep.path}"
 
+    def tick(self, now_mono: float) -> None:
+        for session in list(self._sessions):
+            session.tick(now_mono)
+
     # ---- reactor sink (loop thread) ----
 
     def pipe_accepted(self, cid: int, remote_key: str, pid: int | None, credit: RxCredit) -> None:
@@ -1123,8 +1158,16 @@ class NpipeServerTransport(ServerTransport):
         if self._stopping:
             tr.abort()
             return
-        session = NpipePeerSession(self.opts, self.handler, self.limiter, on_session_closed=self._sessions.discard)
-        self._sessions.add(session)
+        # Ticketed admission: rejected connections are never registered as sessions.
+        session = NpipePeerSession(
+            self.opts,
+            self.handler,
+            self.limiter,
+            on_session_closed=self._sessions.discard,
+            on_admitted=self._sessions.add,
+            clock=self._clock,
+            record_failure=self._record_failure,
+        )
         tr.set_protocol(session)
         session.connection_made(tr)
 
@@ -1156,6 +1199,24 @@ class NpipeServerTransport(ServerTransport):
         tr._on_closed()
         if isinstance(proto, TcpPeerSession):
             self._sessions.discard(proto)
+
+    def _record_failure(self, key: str, kind: str) -> bool:
+        """Northbound auth failure of a pipe client (pool ``local``); a new ban raises ``AUTH_FAIL_BAN`` exactly as on
+        TCP/WS/UDS listeners (the Agent link accounts its failures on the limiter directly, never through here)."""
+        newly = self.limiter.record_auth_failure(key)
+        if newly:
+            fn = self.alert_fn
+            if fn is not None:
+                try:
+                    fn(
+                        "AUTH_FAIL_BAN",
+                        "WARNING",
+                        "northbound source banned after repeated authentication failures",
+                        {"listener": "northbound", "pool": "local", "stage": kind},
+                    )
+                except Exception:
+                    log.exception("AUTH_FAIL_BAN alert failed")
+        return newly
 
     def pipe_squatted(self) -> None:
         fn = self.alert_fn
@@ -1242,13 +1303,25 @@ class NpipeClientTransport(ClientTransport):
         reactor.start()
         proto.connection_made(tr)
 
-    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None:
-        if self._proto is not None:
-            self._proto.send(frame, prio=prio, coalesce_key=coalesce_key)
+    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> bool:
+        if self._proto is None:
+            return False
+        return self._proto.send(frame, prio=prio, coalesce_key=coalesce_key)
 
     def close(self, reason: str) -> None:
         if self._proto is not None:
             self._proto.close(reason)
+
+    def pause_reading(self) -> None:
+        if self._proto is not None:
+            self._proto.pause_reading()
+
+    def resume_reading(self) -> None:
+        if self._proto is not None:
+            self._proto.resume_reading()
+
+    def security(self) -> SessionSecurity:
+        return SessionSecurity(transport="npipe", local_ipc=True)
 
     @property
     def closed(self) -> bool:

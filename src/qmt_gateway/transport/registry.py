@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from urllib.parse import urlparse
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.errors import ConfigError
@@ -14,6 +15,7 @@ from qmt_gateway.transport.spi import (
     ServerHandler,
     ServerTransport,
     TransportOptions,
+    is_canonical_loopback_literal,
 )
 
 ServerFactory = Callable[
@@ -46,12 +48,34 @@ def _ensure_builtin_registered() -> None:
 
     from qmt_gateway.transport.tcp import TcpClientTransport, TcpServerTransport
 
+    for tcp_scheme in ("tcp", "tls"):
+        register_scheme(
+            tcp_scheme,
+            lambda ep, opts, handler, limiter, clock: TcpServerTransport(
+                ep, opts, handler, limiter=limiter, clock=clock
+            ),
+            lambda ep, opts, handler, clock: TcpClientTransport(ep, opts, handler, clock=clock),
+        )
+
+    from qmt_gateway.transport.ws import WsClientTransport, WsServerTransport
+
+    for ws_scheme in ("ws", "wss"):
+        register_scheme(
+            ws_scheme,
+            lambda ep, opts, handler, limiter, clock: WsServerTransport(
+                ep, opts, handler, limiter=limiter, clock=clock
+            ),
+            lambda ep, opts, handler, clock: WsClientTransport(ep, opts, handler, clock=clock),
+        )
+
+    from qmt_gateway.transport.unix import UnixClientTransport, UnixServerTransport
+
     register_scheme(
-        "tcp",
-        lambda ep, opts, handler, limiter, clock: TcpServerTransport(
+        "unix",
+        lambda ep, opts, handler, limiter, clock: UnixServerTransport(
             ep, opts, handler, limiter=limiter, clock=clock
         ),
-        lambda ep, opts, handler, clock: TcpClientTransport(ep, opts, handler, clock=clock),
+        lambda ep, opts, handler, clock: UnixClientTransport(ep, opts, handler, clock=clock),
     )
 
     from qmt_gateway.transport.npipe import NpipeClientTransport, NpipeServerTransport
@@ -67,6 +91,27 @@ def _ensure_builtin_registered() -> None:
         )
 
 
+def _check_allowed_scheme(url: str, allowed_schemes: Collection[str] | None) -> None:
+    """Whitelist check on the raw scheme, before parsing or any dynamic import can happen."""
+    if allowed_schemes is None:
+        return
+    scheme = urlparse(url).scheme.lower()
+    if scheme not in allowed_schemes:
+        if scheme.startswith("zmq"):
+            raise ConfigError("northbound does not support zmq")
+        raise ConfigError(f"transport scheme not allowed here: {scheme or '<none>'}")
+
+
+def _parse(url: str, allowed_schemes: Collection[str] | None) -> Endpoint:
+    """Invalid URLs raise ``ConfigError``; whitelisted (northbound) callers get it without the exception chain."""
+    try:
+        return Endpoint.parse(url)
+    except ValueError as exc:
+        if allowed_schemes is None:
+            raise ConfigError(str(exc)) from exc
+        raise ConfigError(str(exc)) from None
+
+
 def create_server(
     url: str,
     opts: TransportOptions,
@@ -74,12 +119,11 @@ def create_server(
     *,
     limiter: ConnectionLimiter | None = None,
     clock: Clock | None = None,
+    allowed_schemes: Collection[str] | None = None,
 ) -> ServerTransport:
+    _check_allowed_scheme(url, allowed_schemes)
     _ensure_builtin_registered()
-    try:
-        ep = Endpoint.parse(url)
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
+    ep = _parse(url, allowed_schemes)
     factory = _SERVERS.get(ep.scheme)
     if factory is None:
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")
@@ -93,12 +137,14 @@ def create_client(
     handler: ClientHandler,
     *,
     clock: Clock | None = None,
+    allowed_schemes: Collection[str] | None = None,
 ) -> ClientTransport:
+    _check_allowed_scheme(url, allowed_schemes)
     _ensure_builtin_registered()
-    try:
-        ep = Endpoint.parse(url)
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
+    ep = _parse(url, allowed_schemes)
+    if allowed_schemes is not None and ep.scheme in ("tcp", "ws") and not is_canonical_loopback_literal(ep.host):
+        # Northbound plaintext clients never leave the host (D6).
+        raise ConfigError("plaintext northbound clients may only connect to canonical loopback IP literals")
     factory = _CLIENTS.get(ep.scheme)
     if factory is None:
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")

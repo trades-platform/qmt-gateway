@@ -1,0 +1,162 @@
+{
+  "description": "RFC 6455 example frames and handshake values (design D4, doc §20.5). Byte-exact.",
+  "accept": [
+    {
+      "key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "accept": "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+      "source": "RFC 6455 section 1.3"
+    },
+    {
+      "key": "AAAAAAAAAAAAAAAAAAAAAA==",
+      "accept": "ICX+Yqv66kxgM0FcWaLWlFLwTAI="
+    }
+  ],
+  "upgrade_response": [
+    {
+      "key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "subprotocol": "qgw.nb.v1",
+      "response": "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: qgw.nb.v1\r\n\r\n"
+    }
+  ],
+  "frames": [
+    {
+      "name": "rfc6455_text_unmasked_hello",
+      "opcode": 1,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "48656c6c6f",
+      "frame_hex": "810548656c6c6f"
+    },
+    {
+      "name": "rfc6455_text_masked_hello",
+      "opcode": 1,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "48656c6c6f",
+      "frame_hex": "818537fa213d7f9f4d5158"
+    },
+    {
+      "name": "rfc6455_fragment_1_unmasked",
+      "opcode": 1,
+      "fin": false,
+      "mask_hex": null,
+      "payload_hex": "48656c",
+      "frame_hex": "010348656c"
+    },
+    {
+      "name": "rfc6455_fragment_2_unmasked",
+      "opcode": 0,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "6c6f",
+      "frame_hex": "80026c6f"
+    },
+    {
+      "name": "rfc6455_ping_unmasked_hello",
+      "opcode": 9,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "48656c6c6f",
+      "frame_hex": "890548656c6c6f"
+    },
+    {
+      "name": "rfc6455_pong_masked_hello",
+      "opcode": 10,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "48656c6c6f",
+      "frame_hex": "8a8537fa213d7f9f4d5158"
+    },
+    {
+      "name": "rfc6455_binary_256_unmasked",
+      "opcode": 2,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "frame_hex": "827e0100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    },
+    {
+      "name": "binary_256_masked",
+      "opcode": 2,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "frame_hex": "82fe010037fa213d37fb233e33ff273a3ff32b363bf72f3227eb332e23ef372a2fe33b262be73f2217db031e13df071a1fd30b161bd70f1207cb130e03cf170a0fc31b060bc71f0277bb637e73bf677a7fb36b767bb76f7267ab736e63af776a6fa37b666ba77f62579b435e539f475a5f934b565b974f52478b534e438f574a4f835b464b875f42b77ba3beb37fa7babf73abb6bb77afb2a76bb3aea36fb7aaaf63bba6ab67bfa2975b839e935f879a9f538b969b578f92874b938e834f978a8f439b868b479f82f73be3fef33fe7faff33ebf6fb37eff2e72bf3eee32ff7eaef23fbe6eb27ffe2d71bc3ded31fc7dadf13cbd6db17cfd2c70bd3cec30fd7cacf03dbc6cb07dfc2"
+    },
+    {
+      "name": "close_1000_unmasked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "03e8",
+      "frame_hex": "880203e8"
+    },
+    {
+      "name": "close_1000_masked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "03e8",
+      "frame_hex": "888237fa213d3412"
+    },
+    {
+      "name": "close_1001_unmasked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "03e9",
+      "frame_hex": "880203e9"
+    },
+    {
+      "name": "close_1001_masked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "03e9",
+      "frame_hex": "888237fa213d3413"
+    },
+    {
+      "name": "close_1008_unmasked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "03f0",
+      "frame_hex": "880203f0"
+    },
+    {
+      "name": "close_1008_masked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "03f0",
+      "frame_hex": "888237fa213d340a"
+    },
+    {
+      "name": "close_1009_unmasked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": null,
+      "payload_hex": "03f1",
+      "frame_hex": "880203f1"
+    },
+    {
+      "name": "close_1009_masked",
+      "opcode": 8,
+      "fin": true,
+      "mask_hex": "37fa213d",
+      "payload_hex": "03f1",
+      "frame_hex": "888237fa213d340b"
+    }
+  ],
+  "large_frames": [
+    {
+      "name": "rfc6455_binary_65536_unmasked",
+      "opcode": 2,
+      "fin": true,
+      "mask_hex": null,
+      "payload_len": 65536,
+      "payload_byte": "0x00 (all zero)",
+      "frame_head_hex": "827f0000000000010000"
+    }
+  ]
+}

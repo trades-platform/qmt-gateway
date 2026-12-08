@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":15,"p":{"detail":{"symbol":"600000.SH","exchange":"SH","name":"浦发银行","instrument_class":"MAIN","price_tick_e4":100,"up_limit_e4":111300,"down_limit_e4":91100,"pre_close_e4":101200,"total_volume":29352000000,"open_date":"19991110","suspended":false}}}

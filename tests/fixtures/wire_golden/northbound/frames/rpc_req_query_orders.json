@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":5,"m":"query_orders","p":{"account_id":"htsc_stock_01","symbol":"600000.SH","trading_day":"20261202","states":["ACCEPTED","PARTIALLY_FILLED"],"limit":50}}

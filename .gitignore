@@ -31,3 +31,15 @@ htmlcov/
 # Web Workbench frontend & local QMT reference notes
 web/node_modules/
 doc/qmt*.md
+
+# OpenSpec specs, changes, and generated tool integrations
+/openspec/
+/.agents/skills/.openspec-target
+/.agents/skills/openspec-*/
+/.github/agents/openspec.agent.md
+/.github/prompts/opsx-*.prompt.md
+/.github/skills/openspec-*/
+/.github/workflows/copilot-setup-steps.yml
+/.claude/commands/opsx/
+/.claude/skills/openspec-*/
+/.codex/skills/openspec-*/

@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":10,"p":{"accounts":[{"account_id":"htsc_credit_01","account_type":"CREDIT","readiness":"RECONCILING","state_ver":2,"ts_us":1765000000000001},{"account_id":"htsc_stock_01","account_type":"STOCK","readiness":"READY","state_ver":5,"ts_us":1765000000000001}]}}

@@ -10,19 +10,25 @@
 
 ### 0.1 交付范围：Phase 1 实现 vs Phase 2+ 预留（RB §1.0）
 
-| 能力 | Phase 1（本期编码） | Phase 2+（仅设计预留，§13） |
-|---|:-:|:-:|
-| 传输层 SPI + `TcpTransport`（Gateway 服务端 / Agent 同步客户端） | ✔ | |
-| `NpipeTransport`（Windows 同机命名管道，§3.10） | ✔ | |
-| `UdsTransport`、行情 `ZmqXPubQuotePublisher`、策略侧 `multiplexed/split` 监听器 | | ✔ |
-| 协议层：`register` 鉴权、心跳、RPC、Agent 事件（`order_update/trade/order_error/quote`） | ✔ | |
-| 协议层：策略 `hello`、网络重放会话、策略心跳 | | ✔ |
-| 执行调度层 `qmt_agent/`（Py3.6 零依赖） | ✔ | |
-| 领域与核心层：AgentManager（账户四元组路由）、OMS、RiskEngine、EventBus、Reconciler、QuoteHub(Level-1 LVC)、SQLite WAL | ✔ | |
-| 管理与接入层：`GatewayService` Python async 服务接口（下单、撤单、行情订阅/快照/流、合约、K 线、账户事件查询与流、风控开关、对账） | ✔ | |
-| FastAPI / uvicorn 管理与调试 HTTP 接口、管理页 | | ✔ |
-| `StrategyHub`、`StrategyClient` SDK、策略断线撤单 | | ✔ |
-| 正式设计文档 `doc/design.md`（本文） | ✔ | |
+| 能力 | Phase 1（本期编码） | Phase 2C 北向（§20） | Phase 2+（仅设计预留，§13） |
+|---|:-:|:-:|:-:|
+| 传输层 SPI + `TcpTransport`（Gateway 服务端 / Agent 同步客户端） | ✔ | | |
+| `NpipeTransport`（Windows 同机命名管道，§3.10） | ✔ | | |
+| 北向传输：`unix://`（`UnixServerTransport`）、`npipe://`、回环 `tcp://`/`ws://`、`tls://`、`wss://`、同机受信代理（§3.11–§3.14、§20.2–§20.6） | | ✔ | |
+| 北向准入：`local`/`remote` 准入实例、准入票据、统一预鉴权截止、每轮入站工作预算（§3.6、§20.7） | | ✔ | |
+| 行情 `ZmqXPubQuotePublisher`、策略侧 `split` 双通道 | | ✘（不做，线上保留 `channel_mode`） | ✔ |
+| 北向 `zmq+tcp` | | ✘（否决，§20.2） | |
+| 协议层：`register` 鉴权、心跳、RPC、Agent 事件（`order_update/trade/order_error/quote`） | ✔ | | |
+| 北向协议层：质询-应答 HMAC 握手、会话与补发、策略心跳（§20.8–§20.9） | | ✔ | |
+| 执行调度层 `qmt_agent/`（Py3.6 零依赖） | ✔ | | |
+| 领域与核心层：AgentManager（账户四元组路由）、OMS、RiskEngine、EventBus、Reconciler、QuoteHub(Level-1 LVC)、SQLite WAL | ✔ | | |
+| 管理与接入层：`GatewayService` Python async 服务接口（下单、撤单、行情订阅/快照/流、合约、K 线、账户事件查询与流、风控开关、对账） | ✔ | | |
+| FastAPI / uvicorn 管理与调试 HTTP 接口、管理页 | | | ✔ |
+| `NorthboundHub`（原 `StrategyHub`）、策略断线撤单、北向运行时与入口装配（§20.8–§20.10） | | ✔ | |
+| `GatewayClient` SDK：连接校验与通道绑定、重连退避、至少一次投递与游标存储、类型化 RPC 与 `not_sent`/`unknown` 语义（§20.11） | | ✔ | |
+| 正式设计文档 `doc/design.md`（本文） | ✔ | | |
+
+图例：✔ 已实现；✘ 明确不做。北向（策略侧）不复用 §13 的草案，以 §20 为准。
 
 Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/npipe) → qmt_agent → 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。仓库不提供任何 Mock/Demo QMT 后端或模拟行情/持仓数据，涉及宿主的验收一律在真实大 QMT 上进行。
 
@@ -49,7 +55,7 @@ Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本�
 
 | ID | 不变量 | 保障机制 |
 |---|---|---|
-| INV-1 | 领域与核心层、协议层不得 import `zmq`/`socket`/具体传输类，只依赖传输层 SPI（〔P2+〕XPUB 亦仅限传输层） | import-linter 契约 |
+| INV-1 | 领域与核心层、协议层、北向层（`qmt_gateway.northbound`）与 SDK（`qmt_gateway.sdk`）不得 import `zmq`/`socket`/具体传输类，只依赖传输层 SPI；北向 Hub 与 SDK 只经带 scheme 白名单（`NB_SCHEMES`）的 `registry.create_server/create_client(..., allowed_schemes=)` 构造传输；〔P2+〕XPUB 亦仅限传输层 | import-linter 契约（§2.2）+ 白名单先于动态导入（§20.1） |
 | INV-2 | Gateway 单进程单 asyncio 事件循环；领域状态只在 loop 线程变更；领域处理函数为同步 `def`，UoW 内禁止 `await` | 同步 `UnitOfWork` |
 | INV-3 | 先落库（`SUBMITTING`）再发 Agent；先提交再扇出；`after_commit_state` 先于 `after_commit_io` | UoW 双钩子（§7.1） |
 | INV-4 | 每个 `account_id` 的 `seq` 严格 +1、无空洞、提交后可见；扇出顺序 == seq 顺序 | 单线程分配 + 回滚恢复 |
@@ -59,11 +65,14 @@ Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本�
 | INV-8 | 网关推断的状态永远可被柜台事实覆盖；柜台事实之间按 `ObsKey` 裁决；非单调转移必须观测更新 | §7.3 |
 | INV-9 | Agent 只执行 `@rpc_method` 白名单；无 `eval/exec/getattr(外部字符串)` | 注册表 + AST 检查 |
 | INV-10 | `qmt_agent/` 仅依赖 Python 3.6 标准库即可运行；msgpack 为可选插件 | vermin + python:3.6 容器 |
-| INV-11 | 未鉴权连接不得触达业务处理器；预鉴权连接数受限 | 握手状态门 + 连接上限 |
+| INV-11 | 未鉴权连接不得触达业务处理器；预鉴权连接数受限；北向预鉴权（TLS 握手、WS 升级、`hello`）共享自 accept 起的唯一截止时间，北向 `local`/`remote` 准入实例相互隔离且与 Agent 链路准入实例互不影响 | 握手状态门 + 连接上限 + 准入票据 + `tick()` 统一截止（§3.6、§20.7） |
 | INV-12 | 金额/价格/敞口在核心与 SQLite 中一律 int64 `_e4`；float 只出现在 Agent 边界一跳 | §6.2 |
 | INV-13 | 线协议、配置与 SQLite 语言中立（JSON 数据模型子集、显式单位后缀、`payload_json TEXT`），Gateway 可被 Rust 零侵入替换 | §12 + 黄金向量测试 |
 | INV-14 | OMS/RiskEngine/QuoteHub/EventBus 只接收 `CallerContext` 与纯数据命令 | §7.4 |
-| INV-15 | 每个主体（Agent；〔P2+〕管理面令牌与策略）独立口令且互不相同；无共享口令 | 配置校验 |
+| INV-15 | 每个主体（Agent、北向策略、同机代理口令 `proxy.secret`、Web 令牌 `QGW_WEB_TOKEN`）独立口令且两两不同；无共享口令 | 配置校验 |
+| INV-16 | 跨主机北向流量必须加密（`tls`/`wss`，或同机边缘终止 TLS 后经回环 `ws` 上游）；明文 `tcp`/`ws` 监听只允许回环字面量且无放宽开关；口令永不上线（只传输 HMAC 证明） | 配置期明文暴露守卫（§20.2）+ 质询-应答握手（§20.8） |
+| INV-17 | 策略只以自身 `strategy_id` 为 owner 交易；运维方法（`pause/resume/reconcile/...`）不经北向暴露 | 每会话 `CallerContext(allowed_owners={sid})` + 北向静态方法目录（§20.9） |
+| INV-18 | 同一 `db_uuid` 内每个账户的 `seq` 跨裁剪与重启严格单调（不复用已发布序号） | 裁剪保留水位行 + `meta ev_low:*`/`seq_head:*` 纪元守卫 + 数据库生命周期锁（§7.7、§20.9） |
 
 ### 0.4 v1 → v2 主要变化
 
@@ -84,9 +93,9 @@ Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本�
 
 ```mermaid
 flowchart LR
-  subgraph P2["策略集群（Phase 2+ 预留）"]
-    S1["策略进程 A<br/>StrategyClient SDK"]
-    S2["策略进程 B<br/>StrategyClient SDK"]
+  subgraph P2["策略进程（Phase 2C 北向）"]
+    S1["本机策略 A<br/>GatewayClient SDK"]
+    S2["跨机策略 B<br/>GatewayClient SDK"]
   end
   OPS["运维人员 / 浏览器<br/>（Phase 2+）"]
   TEST["集成测试 / 同进程嵌入脚本<br/>（Phase 1）"]
@@ -94,7 +103,7 @@ flowchart LR
     subgraph GW["qmt-gateway：单进程、单 asyncio 事件循环"]
       SVC["GatewayService<br/>Python async 服务接口（Phase 1）"]
       ADM["FastAPI 管理控制面<br/>Phase 2+ 预留"]
-      SH["StrategyHub<br/>Phase 2+ 预留"]
+      SH["NorthboundHub<br/>northbound（Phase 2C）<br/>会话 / 鉴权 / RPC / 补发 / 行情扇出"]
       CORE["领域与核心层<br/>OMS / RiskEngine / EventBus<br/>QuoteHub / Reconciler"]
       AM["AgentManager<br/>账户四元组路由"]
       DB[("SQLite WAL<br/>gateway.db")]
@@ -114,14 +123,15 @@ flowchart LR
   A2 -->|"tcp:// 7101"| AM
   OPS -.->|"Phase 2+：REST + Bearer"| ADM
   ADM -.-> SVC
-  S1 -.->|"Phase 2+：tcp / unix<br/>multiplexed 或 split（行情可选 XPUB）"| SH
-  S2 -.-> SH
-  SH -.-> SVC
+  S1 -->|"unix:// | npipe:// | tcp://127.0.0.1<br/>local 准入池"| SH
+  S2 -->|"tls:// | wss://（或同机代理 ws://）<br/>remote 准入池"| SH
+  SH -->|"只经门面 + 会话级 CallerContext"| SVC
 ```
 
 * 图中两家券商使用了相同的柜台资金号 `8880001`：通过逻辑账户 `htsc_stock_01` 与 `gj_stock_01` 隔离（§6.3）。
 * 一个大 QMT 终端运行一个 Agent（一个 `agent_id`），可承载该终端已登录的多个资金账号（普通 + 信用）。
 * 纯单机部署：Gateway 以 NSSM 服务运行，Agent 连 `tcp://127.0.0.1:7101`（§15）。
+* 北向（Phase 2C，§20）：策略进程以 `qmt_gateway.sdk.GatewayClient` 接入 `NorthboundHub`；本机走 `unix://`/`npipe://`/回环 `tcp://`，跨机走 `tls://`/`wss://`（或同机反向代理后的回环 `ws://`），口令永不上线（HMAC 挑战应答）。北向与 Agent 链路使用独立的准入实例，Hub 只经 `GatewayService` 门面访问核心；省略 `northbound` 配置时没有任何北向监听。
 
 ### 1.2 五层解耦架构（图 2）
 
@@ -129,11 +139,18 @@ flowchart LR
 flowchart LR
   subgraph GWS["中心 Gateway（Python 3.11+；可被 Rust 零侵入替换）"]
     direction TB
-    G5["管理与接入层<br/>GatewayService Python async 接口（Phase 1）<br/>FastAPI 管理面 / StrategyHub / SDK（Phase 2+ 预留）"]
+    G5["管理与接入层<br/>GatewayService Python async 门面（Phase 1）<br/>北向 NorthboundHub（Phase 2C）· Web Workbench（Phase 2A）"]
     G4["领域与核心层<br/>OMS · RiskEngine · EventBus · QuoteHub<br/>Reconciler · AgentManager · SQLite WAL"]
-    G2["协议层<br/>信封 · 编解码协商 · register 鉴权<br/>RPC 关联 · 心跳 · aseq 去重"]
-    G1["传输层<br/>Transport SPI · TcpTransport · NpipeTransport<br/>双优先级发送调度"]
+    G2["协议层<br/>信封 · 编解码协商 · register 鉴权<br/>RPC 关联 · 心跳 · aseq 去重 · 北向握手转录 nb_auth"]
+    G1["传输层<br/>Transport SPI · tcp · npipe<br/>北向 tls · unix · ws · wss · 受信代理<br/>双优先级发送调度"]
     G5 --> G4 --> G2 --> G1
+  end
+  subgraph SDKS["策略进程内 qmt_gateway.sdk（Phase 2C）"]
+    direction TB
+    K3["GatewayClient<br/>重连 · 游标持久化 · 缺口检测 · 处理器"]
+    K2["协议层<br/>nb_auth 握手 · 信封 · nb_wire DTO"]
+    K1["传输层<br/>tcp · unix · npipe · tls · wss 客户端"]
+    K3 --> K2 --> K1
   end
   subgraph AGS["大 QMT 内 qmt_agent（Python 3.6，零第三方依赖）"]
     direction TB
@@ -144,6 +161,7 @@ flowchart LR
     A1 --> A2 --> A3 --> A4
   end
   G1 <-->|"uint32_be 长度前缀帧<br/>JSON 或 MessagePack"| A1
+  K1 <-->|"北向帧（同一信封；WS 子集或长度前缀）"| G1
 ```
 
 | 层 | Gateway 侧模块 | Agent 侧模块 | 职责 |
@@ -152,7 +170,9 @@ flowchart LR
 | 协议层 | `qmt_gateway.protocol` | `qmt_agent.codec`、`link`、`retx` | 信封、编解码、握手鉴权、RPC 关联、心跳、aseq 可靠事件 |
 | 执行调度层 | —（不在 Gateway） | `qmt_agent.dispatcher`、`pump`、`driver`、`methods`、`journal`、`normalize` | 白名单调度、resident 单线程泵、异常隔离、对象规范化 |
 | 领域与核心层 | `qmt_gateway.domain`、`core`、`storage` | — | 账户路由、状态机、seq、对账、风控、LVC、持久化 |
-| 管理与接入层 | `qmt_gateway.service`（〔P2+〕`admin`、`strategy_hub`、`sdk`） | — | Python async 服务门面；〔P2+〕REST 管理面与策略接入 |
+| 管理与接入层 | `qmt_gateway.service`、`northbound`（Phase 2C）、`web`（Phase 2A）（〔P2+〕`admin`） | — | Python async 服务门面；北向策略接入（会话、鉴权、RPC、事件补发、行情扇出、断线策略，只经门面访问核心）；Workbench |
+
+北向客户端 SDK `qmt_gateway.sdk` 运行在策略进程内，只依赖 `protocol`、`domain`、`transport`（import-linter `sdk-client-boundary`），Gateway 运行时任何模块都不导入它（`gateway-runtime-no-sdk`）；北向线上 DTO 在 `domain/nb_wire.py`、握手转录与 HMAC 在 `protocol/nb_auth.py`（§20.1）。
 
 ### 1.3 Gateway 并发模型
 
@@ -167,13 +187,15 @@ flowchart LR
 
 ### 2.1 目录树（只含 Phase 1 文件）
 
+Phase 2C 北向新增或承担北向职责的文件以〔2C〕标注（§20），〔2A〕为 Web Workbench。
+
 ```
 qmt-gateway/
 ├── pyproject.toml / uv.lock / README.md
 ├── doc/
 │   └── design.md                  # 本文（APPROVED 后发布）
 ├── config/
-│   ├── gateway.example.yaml       # §11
+│   ├── gateway.example.yaml       # §11（含 northbound/strategies 示例：只启用回环 tcp，其余以注释给出）
 │   └── agent.example.json         # §5.12
 ├── src/qmt_gateway/
 │   ├── __init__.py / __main__.py  # `python -m qmt_gateway -c gateway.yaml`
@@ -181,6 +203,7 @@ qmt-gateway/
 │   ├── config.py                  # YAML 安全解析 → AST 环境变量展开 → msgspec 严格转换 → 交叉校验
 │   ├── clock.py                   # Clock 接口（可注入假时钟）、now_us()、trading_day()
 │   ├── constants.py               # 协议常量（与 qmt_agent/constants.py 一致性测试）
+│   ├── redaction.py               # 〔2C〕终态文本日志脱敏过滤器（Agent/策略/代理口令与派生密钥，D22、§14）
 │   ├── transport/
 │   │   ├── spi.py                 # Endpoint, Prio, PeerSession, ServerTransport, ServerHandler, ClientTransport
 │   │   ├── framing.py             # encode_frame / FrameDecoder（uint32_be 长度前缀）
@@ -189,11 +212,16 @@ qmt-gateway/
 │   │   ├── npipe.py               # NpipeReactor / NpipeServerTransport / NpipeClientTransport（§3.10，平台无关）
 │   │   ├── npipe_backend.py       # PipeServerBackend 协议、PipeError、Win32 错误码（平台无关）
 │   │   ├── npipe_win.py           # WinIocpBackend（_overlapped + 私有 ctypes WinDLL；仅 win32 守卫块内）
-│   │   ├── limits.py              # 连接总数 / 预鉴权 / 单 IP 上限与封禁表
-│   │   ├── sockopts.py / backoff.py / registry.py
+│   │   ├── limits.py              # 连接总数 / 预鉴权 / 单 IP 上限与封禁表；〔2C〕准入票据、admission_open、IPv6 /64 分桶
+│   │   ├── tls.py                 # 〔2C〕TlsContextHolder / ProxyCertHolder 暂存快照热加载、吊销集合、客户端上下文（§20.4）
+│   │   ├── ws.py                  # 〔2C〕RFC 6455 子集：升级解析、帧状态机、WsServer/ClientTransport（§20.5）
+│   │   ├── unix.py                # 〔2C〕UnixServer/ClientTransport：锚定安全绑定、无覆盖发布、对端凭据（§20.3，仅 POSIX）
+│   │   ├── proxy.py               # 〔2C〕受信代理纯函数：CIDR、XFF 最右不受信、代理口令比较（§20.6）
+│   │   ├── sockopts.py / backoff.py / registry.py   # registry：〔2C〕tls/unix/ws/wss 与 allowed_schemes 白名单
 │   ├── protocol/
 │   │   ├── envelope.py / codec.py / errors.py / rpc.py / handshake.py
-│   │   └── dto.py                 # §12 全部线上 DTO（msgspec.Struct，map 编码）
+│   │   ├── dto.py                 # §12 全部线上 DTO（msgspec.Struct，map 编码）
+│   │   └── nb_auth.py             # 〔2C〕北向握手转录、密钥派生与 HMAC 证明（§20.8，与 nb_wire 互不导入）
 │   ├── domain/                    # 纯逻辑，零 I/O
 │   │   ├── enums.py               # AccountType, OrderBiz, RiskClass, Side, PriceType, OrderState, CancelState, QuoteLevel
 │   │   ├── money.py               # _e4 定点转换、tick 校验、均价
@@ -203,6 +231,7 @@ qmt-gateway/
 │   │   ├── broker_tag.py          # 生成/解析/校验
 │   │   ├── fingerprint.py         # req_fingerprint v1
 │   │   ├── models.py              # Order, Trade, Position, StockAsset, CreditAsset, CreditDebt
+│   │   ├── nb_wire.py             # 〔2C〕北向线上 DTO：challenge/hello/hello_ack、RPC 参数与结果、bye 组合
 │   │   └── state_machine.py       # ObsKey、apply_order_obs、apply_trade（纯函数）
 │   ├── storage/
 │   │   ├── db.py                  # Database、PRAGMA、UnitOfWork（after_commit_state / after_commit_io）
@@ -217,6 +246,21 @@ qmt-gateway/
 │   │   ├── quotes.py              # QuoteHub（Level-1 LVC、订阅聚合、重连差量同步）
 │   │   └── account_cache.py       # 资金/持仓/负债缓存
 │   ├── service.py                 # GatewayService：Python async 服务门面（管理与接入层，§10）
+│   ├── northbound/                # 〔2C〕北向接入层（只经 GatewayService 门面访问核心，§20）
+│   │   ├── hub.py                 # NorthboundHub：ServerHandler、会话表、握手与重复会话移交、心跳、tick()、stop()
+│   │   ├── session.py             # NbSession 状态机、终态种类、NbSessionStatus
+│   │   ├── handshake.py           # challenge、hello 解析与证明校验、授权、hello_ack / auth_fail
+│   │   ├── rpc.py                 # 静态方法表 NB_METHODS 与 NbRpcDispatcher（限额、授权、南向闸门、结果大小）
+│   │   ├── errors.py              # 错误出口：固定文本与 data 白名单
+│   │   ├── limits.py              # 每会话令牌桶与在途额度、light/heavy 南向闸门
+│   │   ├── events.py              # 事件帧缓存、每会话事件汇、纪元表与补发泵、hb 边界
+│   │   ├── fanout.py              # 行情扇出与订阅生命周期、账户状态投影
+│   │   ├── policy.py              # 断线与启动宽限撤单（DisconnectPolicy）
+│   │   ├── tlsops.py              # TLS 热加载与证书吊销处置（reload_tls / close_sessions / clear_revoked）
+│   │   ├── metrics.py             # D22 指标目录与标签编码
+│   │   └── runtime.py             # start_northbound / NorthboundHandle：原子启动、停止栅栏、停止顺序、ticker、SIGHUP
+│   ├── sdk/                       # 〔2C〕策略侧 GatewayClient（只依赖 protocol/domain/transport，§20.11）
+│   ├── web/                       # 〔2A〕Web Workbench；__main__.py = `qmt-gateway-web`（可选 [web] 依赖）
 │   └── errors.py                  # GatewayError(code, msg, data)
 ├── qmt_agent/                     # ★ 可整目录拷入大 QMT（Py3.6 + 零依赖，单线程 resident）
 │   ├── __init__.py                # boot(), shutdown(), on_* 钩子
@@ -233,10 +277,12 @@ qmt-gateway/
 ├── tests/
 │   ├── unit/ component/ agent/ e2e/ contract/ perf/
 │   ├── agent/fake_npfs.py         # 假 NPFS 内核（Py3.6）：Agent PipeIo + Gateway IOCP 后端，UAF/句柄泄漏探针（§3.10.6）
+│   ├── helpers/                   # 〔2C〕nb_client.py（北向测试客户端）、nb_harness.py（FakeClock Hub 装置）、pki.py（运行期测试 PKI）
 │   └── fixtures/wire_golden/      # 语言中立黄金向量（§12.8）
 ├── typings/_overlapped.pyi        # typeshed 缺失的 _overlapped 最小 stub（mypy --platform win32）
 ├── tools/
-│   ├── package_agent.py / gen_token.py
+│   ├── package_agent.py / gen_token.py   # gen_token：Agent / 策略 / 代理口令
+│   ├── rotate_seq_epoch.py        # 〔2C〕事件纪元轮换（备份恢复、降级后再升级，§15.5）
 │   ├── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
 │   ├── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
 │   ├── qmt_probe/probe_coop_timer.py  # Phase 0 主探针：协作定时器与非阻塞 I/O
@@ -246,7 +292,7 @@ qmt-gateway/
     └── linux/qmt-gateway.service
 ```
 
-〔P2+〕不在本期目录中的模块：`admin/`（FastAPI 管理面）、`core/strategy_hub.py`、`core/policies.py`（策略断线撤单）、`transport/uds.py`、`transport/zmq_pubsub.py`、`sdk/`。
+〔P2+〕不在本期目录中的模块：`admin/`（FastAPI 管理面）。早期草案中的 `core/strategy_hub.py`、`core/policies.py`（策略断线撤单）、`transport/uds.py`、`transport/zmq_pubsub.py` 与仓库根 `sdk/` 不会出现（`T-STA-04` 断言其不存在）：北向层在 `src/qmt_gateway/northbound/`（断线策略为 `northbound/policy.py`），客户端 SDK 在 `src/qmt_gateway/sdk/`，UDS 在 `transport/unix.py`（§20.1）。
 
 ### 2.2 `pyproject.toml`
 
@@ -273,6 +319,8 @@ dev = [
   "hypothesis>=6.100",
   "ruff>=0.5", "mypy>=1.10", "vermin>=1.6", "import-linter>=2.0",
   "coverage[toml]>=7.5",
+  "websockets>=13",                     # 仅 dev：北向 WebSocket 互通基准（T-NB-WS-39），运行时禁止导入
+  "cryptography>=42",                   # 仅 dev：测试 PKI 动态生成（tests/helpers/pki.py），运行时禁止导入
 ]
 
 [build-system]
@@ -301,26 +349,137 @@ packages = ["qmt_gateway"]
 [[tool.mypy.overrides]]
 module = ["uvloop", "uvloop.*"]
 ignore_missing_imports = true
+```
 
+**import-linter 契约全文**（与仓库 `pyproject.toml` 的 `[tool.importlinter]` 段逐字一致；北向变更在 `layers` 中插入 `qmt_gateway.northbound`，新增 `northbound-through-service-facade`、`sdk-client-boundary`、`gateway-runtime-no-sdk`，并把 `qmt_gateway.northbound`、`qmt_gateway.sdk` 追加进 `no-zmq-above-transport` 与 `core-runtime-no-web-deps` 的 `source_modules`；`websockets`、`cryptography` 只在 dev 组，被 `core-runtime-no-web-deps`、`sdk-client-boundary` 与 `T-NB-STA-02` 禁止导入）：
+
+```toml
 [tool.importlinter]
 root_packages = ["qmt_gateway"]
 include_external_packages = true
+
 [[tool.importlinter.contracts]]
 name = "layers"
 type = "layers"
 layers = [
   "qmt_gateway.web",
+  "qmt_gateway.northbound",
   "qmt_gateway.service",
   "qmt_gateway.core",
   "qmt_gateway.storage",
   "qmt_gateway.protocol | qmt_gateway.domain",
   "qmt_gateway.transport",
 ]
+
 [[tool.importlinter.contracts]]
 name = "no-zmq-above-transport"
 type = "forbidden"
-source_modules = ["qmt_gateway.core", "qmt_gateway.domain", "qmt_gateway.storage", "qmt_gateway.protocol", "qmt_gateway.service", "qmt_gateway.web"]
+source_modules = [
+  "qmt_gateway.core",
+  "qmt_gateway.domain",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol",
+  "qmt_gateway.service",
+  "qmt_gateway.web",
+  "qmt_gateway.northbound",
+  "qmt_gateway.sdk",
+]
 forbidden_modules = ["zmq"]
+
+[[tool.importlinter.contracts]]
+name = "core-runtime-no-web-deps"
+type = "forbidden"
+source_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.config",
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.domain",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol",
+  "qmt_gateway.transport",
+  "qmt_gateway.clock",
+  "qmt_gateway.constants",
+  "qmt_gateway.errors",
+  "qmt_gateway.__main__",
+  "qmt_gateway.northbound",
+  "qmt_gateway.sdk",
+]
+forbidden_modules = ["fastapi", "starlette", "uvicorn", "pydantic", "websockets", "cryptography"]
+
+[[tool.importlinter.contracts]]
+name = "web-through-service-facade"
+type = "forbidden"
+allow_indirect_imports = "True"
+source_modules = ["qmt_gateway.web"]
+forbidden_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.storage",
+  "qmt_gateway.transport",
+  "qmt_gateway.protocol",
+  "qmt_gateway.core.agent_manager",
+  "qmt_gateway.core.account_cache",
+  "qmt_gateway.core.reconciler",
+  "qmt_gateway.core.refdata",
+  "qmt_gateway.core.risk",
+  "pydantic",
+]
+
+[[tool.importlinter.contracts]]
+name = "northbound-through-service-facade"
+type = "forbidden"
+allow_indirect_imports = "True"
+source_modules = ["qmt_gateway.northbound"]
+forbidden_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.storage",
+  "qmt_gateway.core.agent_manager",
+  "qmt_gateway.core.account_cache",
+  "qmt_gateway.core.reconciler",
+  "qmt_gateway.core.refdata",
+  "qmt_gateway.core.risk",
+  "qmt_gateway.sdk",
+]
+
+[[tool.importlinter.contracts]]
+name = "sdk-client-boundary"
+type = "forbidden"
+source_modules = ["qmt_gateway.sdk"]
+forbidden_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.config",
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.storage",
+  "qmt_gateway.northbound",
+  "qmt_gateway.web",
+  "qmt_gateway.__main__",
+  "fastapi",
+  "starlette",
+  "uvicorn",
+  "pydantic",
+  "zmq",
+  "websockets",
+  "cryptography",
+]
+
+[[tool.importlinter.contracts]]
+name = "gateway-runtime-no-sdk"
+type = "forbidden"
+source_modules = [
+  "qmt_gateway.app",
+  "qmt_gateway.config",
+  "qmt_gateway.service",
+  "qmt_gateway.core",
+  "qmt_gateway.domain",
+  "qmt_gateway.storage",
+  "qmt_gateway.protocol",
+  "qmt_gateway.transport",
+  "qmt_gateway.northbound",
+  "qmt_gateway.web",
+  "qmt_gateway.__main__",
+]
+forbidden_modules = ["qmt_gateway.sdk"]
 ```
 
 常用命令：`uv sync`；`uv run pytest -m "not perf"`；`uv run vermin -t=3.6- --no-tips --violations qmt_agent/`；`docker run --rm -v $PWD:/w -w /w python:3.6-slim python -m unittest discover -s tests/agent`。
@@ -350,12 +509,17 @@ forbidden_modules = ["zmq"]
 
 | URL | 插件 | 阶段 | 说明 |
 |---|---|:-:|---|
-| `tcp://0.0.0.0:7101` | `TcpServerTransport` / Agent `SyncTcpTransport` | P1 | 原生 TCP + 4B 帧，零依赖 |
-| `npipe://./pipe/qgw` | `NpipeServerTransport` / Agent `SyncNamedPipeTransport` | P1 | Windows 同机命名管道，零依赖；不经 Winsock/Hook；仅本机 `.`（§3.10） |
-| `unix:///run/qgw/s.sock` | `UdsServerTransport` | 〔P2+〕 | 策略同机接入 |
-| `zmqpub+tcp://…` / `zmqpub+ipc://…` | `ZmqXPubQuotePublisher` | 〔P2+〕 | split 行情通道 |
+| `tcp://0.0.0.0:7101` | `TcpServerTransport` / Agent `SyncTcpTransport` | P1 | 原生 TCP + 4B 帧，零依赖；北向 `tcp://` 只允许回环字面量（`local` 池，§20.2） |
+| `npipe://./pipe/qgw` | `NpipeServerTransport` / Agent `SyncNamedPipeTransport` | P1 | Windows 同机命名管道，零依赖；不经 Winsock/Hook；仅本机 `.`（§3.10）；北向复用（`local` 池） |
+| `unix:///run/qgw/nb.sock` | `UnixServerTransport` / `UnixClientTransport` | 2C | 北向 Linux/POSIX 同机最低延迟；安全绑定与对端凭据（§3.13、§20.3）；win32 导出占位类，`start()/connect()` 抛 `ConfigError`（Windows 用 `npipe://`） |
+| `tls://10.8.0.5:7443` | `TcpServerTransport`（经 `_TlsAcceptGate`）/ `TcpClientTransport` | 2C | 北向长度前缀流 + TLS1.3（可 mTLS），ALPN `qgw-nb/1`（§3.11、§20.4）；`remote` 池 |
+| `ws://127.0.0.1:7280/qgw` | `WsServerTransport` / `WsClientTransport` | 2C | 北向 RFC 6455 最小子集（子协议 `qgw.nb.v1`，§3.12、§20.5）；只允许回环；无 `proxy` 时 `local` 池，配置同机受信代理时 `remote` 池（§3.14、§20.6） |
+| `wss://0.0.0.0:8443/qgw` | `WsServerTransport`（经 `_TlsAcceptGate`）/ `WsClientTransport` | 2C | 北向公网直连（TLS1.3 + `exposure: wan` 强制 mTLS）；禁止 `proxy`；`remote` 池 |
+| `zmqpub+tcp://…` / `zmqpub+ipc://…` | `ZmqXPubQuotePublisher` | 〔P2+〕 | split 行情通道（北向本期不做） |
 
-`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler)`。`zmq+*` 端点已于 2026-12 移除；旧配置及直接调用传输工厂均报 `ConfigError`（消息含 `removed`）。`npipe` 始终注册（不覆盖测试注入的工厂）；默认后端在非 Windows 上 `start()` 抛 `ConfigError("npipe:// endpoints require Windows")`，因此 Linux 上可做配置校验与 Fake 后端测试。
+`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler, *, limiter=, clock=, allowed_schemes=)` / `create_client(url, opts, handler, *, clock=, allowed_schemes=)`。`allowed_schemes` 非空时（北向传 `NB_SCHEMES = {"unix","npipe","tcp","ws","tls","wss"}`）白名单外 scheme 在任何动态导入之前即 `ConfigError`（`T-NB-EP-09`：`zmq` 不会被导入），且北向明文 `tcp`/`ws` 客户端只接受规范回环字面量。`zmq+*` 端点已于 2026-12 移除；旧配置及直接调用传输工厂均报 `ConfigError`（消息含 `removed`）；北向配置 `zmq+*` 报 `ConfigError("… northbound does not support zmq")`。`npipe` 始终注册（不覆盖测试注入的工厂）；默认后端在非 Windows 上 `start()` 抛 `ConfigError("npipe:// endpoints require Windows")`，因此 Linux 上可做配置校验与 Fake 后端测试。
+
+`Endpoint.parse` 北向增量（`T-NB-EP-01..08`）：支持 `tls`、`ws`、`wss`、`unix` 与 IPv6 方括号主机（`bound_address` 对 IPv6 同样加方括号）；拒绝 URL userinfo、IPv6 zone、非规范 IP 字面量、查询/片段/参数；WS 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段；`unix` 为绝对路径、无点段与空段、≤ 100 字节（监听另受 §3.13 的 92 字节预算约束）；`tls` 不带路径；客户端 `tls`/`wss` 允许 DNS 主机名（SNI 与主机名校验所需）。服务端监听 host 的"规范 IP 字面量"与明文回环规则由配置层执行（§20.2）；既有 `tcp`/`npipe` 解析结果逐字段不变。
 
 ### 3.2 异步 SPI（Gateway，Python 3.11+）
 
@@ -379,13 +543,27 @@ class TransportOptions:
     max_total_connections: int = 256          # §3.6
     max_preauth_connections: int = 32
     max_connections_per_ip: int = 16
+    # ---- 北向增量（全部默认"关闭"，Agent 链路行为不变；§20）----
+    auth_timeout_ms: int | None = None        # 自 accept 起的统一预鉴权截止（TLS 握手 + WS 升级 + hello）；None = Agent 链路
+    inbound_frames_per_turn: int | None = None   # 每会话每轮入站工作预算（§20.7）；None = 不启用
+    inbound_bytes_per_turn: int | None = None
+    close_flush_timeout_ms: int = 1000        # 有序优雅关闭的冲刷上限
+    early_data_cap: int | None = None         # TLS 闸门早到字节上限；None = min(preauth_max_frame_bytes, ws.max_handshake_bytes)
+    exposure: str = "local"                   # local | lan | wan（运维声明，§20.2）
+    tls: TlsServerSettings | None = None      # §20.4
+    tls_client: TlsClientSettings | None = None
+    ws: WsSettings | None = None              # §20.5
+    proxy: ProxySettings | None = None        # §20.6，仅回环 ws
+    unix: UnixSettings | None = None          # §20.3
 
 class PeerSession(abc.ABC):
     """一条逻辑连接（TCP 连接或命名管道实例）。仅在 loop 线程使用。"""
     peer_id: str; remote_ip: str; transport_name: str
+    accepted_mono: float = 0.0                # accept 时刻单调钟（统一截止起点）；无此概念的传输为 0.0
     @abc.abstractmethod
-    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None:
-        """非阻塞入队（frame 为不含 4B 头的 payload）。已关闭 → 丢弃并计数；HI 超限 → 内部 close('slow_consumer')。"""
+    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> bool:
+        """非阻塞入队（frame 为不含 4B 头的 payload）。True = 已入队；False = 会话已关闭/关闭中，
+        或本次 HI 入队超过 hi_queue_max_bytes 而内部 close('slow_consumer')。既有调用方可忽略返回值。"""
     @abc.abstractmethod
     def drop_lo(self, keys: Iterable[str]) -> int: """退订时清理尚未写出的 LO 残留"""
     @abc.abstractmethod
@@ -395,15 +573,21 @@ class PeerSession(abc.ABC):
     @abc.abstractmethod
     def set_max_frame_bytes(self, n: int) -> None: """握手成功后放宽"""
     @abc.abstractmethod
-    def close(self, reason: str) -> None: """幂等；最终恰好触发一次 handler.on_disconnect"""
+    def close(self, reason: str, terminal: bytes | None = None) -> None:
+        """幂等；最终恰好触发一次 handler.on_disconnect。terminal（auth_fail/bye）作为最后一个 HI 帧
+        冲刷后才关闭传输（有序优雅关闭，受 close_flush_timeout_ms 约束，§20.5）"""
     @property
     @abc.abstractmethod
     def closed(self) -> bool: ...
     @abc.abstractmethod
     def hi_backlog_bytes(self) -> int: ...
     @abc.abstractmethod
-    async def wait_hi_below(self, nbytes: int) -> None: """流控；会话关闭抛 SessionClosed"""
+    async def wait_hi_below(self, nbytes: int) -> None: """流控；总让出至少一次事件循环；会话关闭抛 SessionClosed"""
     def stats(self) -> SessionStats: ...
+    def mark_authenticated(self) -> None: """通知准入实例：本会话离开预鉴权（票据 mark_authenticated）"""
+    @property
+    def limiter_key(self) -> str: """准入来源键（单来源计数/封禁），默认 = remote_ip"""
+    def security(self) -> SessionSecurity: """只读安全上下文（非抽象默认：明文、按 remote_ip 推断回环）"""
 
 class ServerHandler(Protocol):
     def on_connect(self, s: PeerSession) -> None: ...
@@ -412,17 +596,46 @@ class ServerHandler(Protocol):
 
 class ServerTransport(abc.ABC):
     def __init__(self, ep: Endpoint, opts: TransportOptions, handler: ServerHandler): ...
-    async def start(self) -> None: ...
+    async def start(self) -> None: ...        # 返回时已在 OS 层服务；是否接纳由准入开关 admission_open 决定
     async def stop(self, grace_s: float = 1.0) -> None: ...
     @property
     def bound_address(self) -> str: ...
+    def tick(self, now_mono: float) -> None: """关闭超过统一截止仍未交给协议层的连接（默认空操作）"""
 
-class ClientTransport(abc.ABC):          # Phase 1 仅供测试与工具；〔P2+〕SDK 复用
+class ClientTransport(abc.ABC):          # Phase 1 仅供测试与工具；北向 SDK 复用
     async def connect(self, timeout_s: float) -> None: ...
     def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None: ...
     def close(self, reason: str) -> None: ...
+    def security(self) -> SessionSecurity: ...   # 默认 transport="unknown"
+    def pause_reading(self) -> None: ...         # 默认空操作；tcp/tls/ws/wss/unix/npipe 客户端真实委托
+    def resume_reading(self) -> None: ...
 ```
 重连不在传输插件内部实现：每次重连都是 **新会话**，必须重新 `register`（TCP 与 npipe 语义一致）。
+
+**北向 SPI 增量（Phase 2C）**：北向协议层只面向 `ServerHandler`/`PeerSession`/`ClientTransport` 与只读 `SessionSecurity`，对 6 种传输无条件分支（安全策略除外）。`SessionSecurity` 把准入来源键与有效客户端 IP 设计为两个独立字段（IPC 会话有效 IP 为空；`remote` 池的 IPv6 键是 `/64` 桶；经代理会话的键在重绑定后改为有效 IP 桶）：
+
+```python
+@dataclass(frozen=True, slots=True)
+class SessionSecurity:
+    transport: str                         # tcp | tls | ws | wss | unix | npipe
+    encrypted: bool = False                # tls/wss = True
+    local_ipc: bool = False                # unix/npipe = True
+    loopback: bool = False
+    effective_ip: str | None = None        # allowed_ips 判定所用；IPC 为 None；经代理 = XFF 有效 IP
+    proxied: bool = False
+    tls_version: str | None = None         # 如 "TLSv1.3"
+    alpn: str | None = None                # tls 为 "qgw-nb/1"；wss 为 "http/1.1" 或 None
+    cb_type: str = "none"                  # 直连 tls/wss 与配置 proxy.cert_files 的代理监听为 "qgw-cert-sha256"
+    cb_candidates: tuple[bytes, ...] = ()  # 证书端点绑定候选（服务端叶证书 DER 的 SHA-256 原始 32 字节）
+    client_cert_sha256: str | None = None  # 经验证的客户端证书指纹（小写十六进制）；经代理恒为 None
+    unix_uid: int | None = None            # SO_PEERCRED
+    peer_pid: int | None = None
+    limiter_key: str | None = None         # 准入来源键（unix:pid=<pid> / npipe:pid=<pid> / IP 或 /64 桶）
+    tls_gen: int | None = None             # 握手所用快照代次（只与同一持有者比较，§20.4）
+    tls_holder: TlsGenSource | None = None
+```
+
+`npipe` 会话报告 `local_ipc=True`、`effective_ip=None`、`limiter_key="npipe:pid=<pid>"`（`T-NB-TRN-01`）。既有 `T-TRN-*`、`T-NP-*` 不改动全部通过。
 
 ### 3.3 常驻单线程传输 SPI（大 QMT Agent，Python 3.6）
 
@@ -480,6 +693,8 @@ payload 首字节：0x7B '{' → JSON（禁止前导空白）；0x80–0x8F / 0x
 | `auth_fail_ban` | 60s 内 5 次 → 封禁 300s | 封禁期 accept 即关 |
 
 npipe 监听端（§3.10）与 TCP 共用同一个 `ConnectionLimiter`；其 `remote_ip` 为 `npipe:pid=<GetNamedPipeClientProcessId>`（取不到时 `npipe:pid=?`），与 `127.0.0.1` 命名空间隔离：一个 token 配错的 npipe Agent 不会封禁回环 TCP Agent，Hook 引起的 TCP 封禁也不会波及 npipe 兜底链路。PID 可被同信任域进程伪造，只作公平性计数桶，不作身份。
+
+**北向准入（Phase 2C，详见 §20.7）**：北向使用与 Agent 链路实例互不影响的两个独立 `ConnectionLimiter` 实例——`local`（`unix`、`npipe`、无 `proxy` 的回环 `tcp`/`ws`；默认 64/16/16）与 `remote`（`tls`、`wss`、有 `proxy` 的 `ws`；默认 256/32/8，另每监听预鉴权子上限 `max_preauth_per_listener=16`，非回环 IPv6 按 `/64` 分桶）。每个连接持有唯一 `AdmissionTicket`（`admit → [rebind] → [mark_authenticated] → release`，释放恰好生效一次，只递减实际计入的来源键）；`exempt=True` 只由**该连接所在监听**的 `proxy.trusted` 匹配直接对端时传入（不计单来源、不查封禁），代理流水线以 `rebind(ticket, 有效IP桶)` 补做封禁与单来源检查，不存在跨监听的全局豁免。`admission_open` 开关为 `False` 时 `admit`/`try_accept` 一律以 `admission_closed` 拒绝（不计失败）；`_failures`（LRU）与 `_banned_until` 各至多 `max_tracked_sources`（默认 16384）项，过期清理摊还（每次插入 ≤ 64 项、每秒 `tick()` ≤ 1024 项）。旧签名 `try_accept(ip)`/`release(ip, was_authenticated=)` 保留为票据 API 的兼容包装，Agent 链路与 `T-TRN-07` 行为不变（`T-NB-LIM-01..11`）。
 
 ### 3.7 重连退避（指数 + Full Jitter）
 
@@ -645,6 +860,42 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
 
 `tests/agent/fake_npfs.py`（Py3.6 语法）是一份假 NPFS 内核：同时提供 Agent 侧 `FakeAgentPipeIo`（复刻 W1–W4）与网关侧 `FakeServerBackend`（IOCP 完成包语义），带配额的字节队列、`PIPE_BUSY`/`WaitNamedPipe`、抢注、断开、`force_pending`、`max_read_chunk` 半包、`delay_completion_ms`、`spurious_abort`、`cancel_stuck`、0 长度写、`fold_eof_tail`（109 携带尾包）等注入；每个 op 注册 `weakref.finalize`，内核仍持有时被回收即记为 UAF，Agent 带在途 op 关句柄、完成端口带未完成 op 关闭与句柄泄漏都会在 `assert_clean()` 中失败。Linux 跑全部 Fake 用例（T-NP-01..18），Windows CI 另跑真内核管道、Selector/Proactor 双 loop（T-NP-11）、200 次建连句柄数回归（T-NP-12）与 S1/S2 沙箱（T-NP-15）。实机准入：`tools/qmt_probe/probe_resident_init.py` 的 `(h) npipe_selftest` 在 QMT 进程内完成一次本地管道回环，PASS 后才能宣称"Hook 失效可由 npipe 兜底"；探针异常路径同样遵守 W6（未完成的 `ConnectNamedPipe`/读写 op 先 cancel → 等待 → `GetOverlappedResult` 再 CloseHandle，2s 内无法确认则连同句柄收入 `_PROBE_PARKED` 永不关闭）。
 
+### 3.11 北向 TLS 传输（`tls://`、`wss://` 共用，Phase 2C）
+
+`transport/tls.py` + `tcp.py` 的 `_TlsAcceptGate`，完整规则见 §20.4。要点：
+
+* **不把业务会话交给 `loop.start_tls()`**：accept 时由闸门对象 `_TlsAcceptGate` 取准入票据、同步 `pause_reading()`、设置 TCP 选项、记录当时的上下文快照与 `tls_gen`，以统一截止的剩余预算 `start_tls(..., ssl_handshake_timeout=剩余)`；握手期间早到的已解密字节有界暂存；成功且复核截止/传输/票据/代次/吊销集合/ALPN 均通过后才 `set_protocol` + `connection_made` 移交给 `TcpPeerSession`/`WsPeerSession` 并按序重放暂存字节。票据由闸门对象持有，经 `task.add_done_callback` 触发的幂等 `finalize()` 释放（覆盖首次调度前即被取消的任务）。
+* **服务端上下文**：TLS1.3 默认（TLS1.2 只允许 `exposure: lan` 显式选择，套件限 `ECDHE+AESGCM:ECDHE+CHACHA20`）、禁压缩/重协商、无会话票据（`num_tickets=0`）；`client_auth: none|optional|required`（mTLS）+ `client_ca_file`；`crl_file` 启用叶证书 CRL 检查。ALPN：`tls` 必须选中 `qgw-nb/1`；`wss` 接受 `http/1.1` 或 `None`。
+* **快照一致热加载**：每个 `tls`/`wss` 监听一个 `TlsContextHolder`，以**父目录句柄锚定捕获**一次取得全部材料字节：配置路径不做 `abspath`/`normpath` 前置词法归一化（以分隔符结尾或最终组件为空/`.`/`..` 即 `ConfigError`），按原字符串拆为 `raw_parent = os.path.dirname(p) or "."` 与 `name`，捕获、复核与轮询都只对原字符串做系统调用（由内核解析符号链接与 `..`）。POSIX 上以 `raw_parent` **原字符串**为锚点键，先于任何材料对每个不同字符串恰好一次 `os.open(raw_parent, O_RDONLY|O_DIRECTORY)`（不做跨字符串的 inode 归并），再按 `(raw_parent, name)` 去重以 `O_NOFOLLOW|O_NONBLOCK` 相对打开各材料（合并 PEM 只读一次）、在已打开 fd 上 `fstat`（常规文件；`key_file` 槽位 fd 做私钥属主/权限检查），全部读完后复核每个材料的 `(st_dev, st_ino, st_size, st_mtime_ns)` 与每个 `raw_parent` 恰一次的 `os.stat == fstat(dir_fd)`，任一变化整组重试（≤ 3 次）——同一 `raw_parent` 字符串下的材料必为同一版本。**捕获边界**：复核之前的替换重试或失败保旧，复核通过之后磁盘再切换则本次以已验证字节发布、由下一轮变化检测收敛。Windows 以二进制 `open(p, "rb")` + `os.fstat(fh.fileno())` 与前后路径 `stat` 比对（不拒绝最终组件链接）。随后写入私有 `0700` 暂存目录后只按路径从副本加载，指纹由同一份字节计算；`asyncio.to_thread` 单线程串行、请求合并、只发布最新代次、停止后丢弃迟到结果；失败保留旧快照并发 `TLS_RELOAD_FAILED`（同一错误 60 s 限一次）；轮询对原路径 `os.stat` 并以已发布快照的捕获身份为基线；代理监听的 `ProxyCertHolder` 复用同一捕获函数与 `tls_reload_timeout_s`（§20.4）。
+* **自动原子多文件轮换的前提**：同组材料置于同一版本目录、以**完全相同的 `raw_parent` 字符串**配置（如统一 `/etc/qgw/tls/current/<name>`）并原子切换目录符号链接。`raw_parent` 字符串不同（不同目录，或 `…/current` 与 `…/./current` 等价别名）视为跨父目录材料、不作同代承诺；这类联动更新以及 Windows 上任何多文件更新都走手动流程：`tls_reload_check_s: 0` 关闭轮询 → 写完全部材料并确认落盘稳定 → 显式 `reload_tls()`（POSIX 亦可 `SIGHUP`；Windows 无 `SIGHUP`，或重启进程）（§20.4）。
+* **滚动轮换 vs 吊销处置**：常规重载不中断已建立会话；吊销以 `reload_tls(revoke_inflight=True)` 提升本持有者的 `min_admissible_tls_gen` 并清扫旧代 pre-ACTIVE 连接，`close_sessions(client_cert_sha256=…)` 把指纹加入上限 4096、从不淘汰的吊销集合（§20.4）。
+* POSIX 私钥须属运行用户或 root 且至多 `0640`（`(st_mode & 0o037) == 0`）；Windows 依赖 NTFS ACL（§15.4 `icacls` 基线）。
+
+### 3.12 北向 WebSocket 传输（`ws://`、`wss://`，Phase 2C）
+
+`transport/ws.py` 以标准库实现 RFC 6455 最小子集（`websockets` 只在 dev 组作互通基准），完整规则见 §20.5。要点：
+
+* **对称状态机**：`WsPeerSession(TcpPeerSession)` 只覆写入站字节处理（`_on_bytes`）、出站成帧（`_wire_bytes`，每个 payload 一条 `FIN=1, opcode=0x2` 无掩码帧）与 Close 尾帧，HI/LO 调度、写水位、慢消费者、统计全部复用；状态 `UPGRADING → OPEN → CLOSING → CLOSED`，协议层只在写出 `101` 之后才看到会话。
+* **升级解析器**：按首个 `\r\n\r\n` 的结束位置限长（默认 8 KiB）、请求行 ≤ 2048 字节、头部行 ≤ 64、单值头重复与任何请求体头即 `400`，路径精确匹配、子协议 `qgw.nb.v1`、`Origin` 白名单（`403` 不计失败）；错误响应固定格式且从不回显任何请求头。
+* **帧规则与关闭码**：协议违规 `1002`、非法 UTF-8 `1007`、策略违规/超时/控制帧与 ping 洪泛 `1008`、过大 `1009`（§20.5 关闭码表与 `T-NB-WS-13..27` 一一对应）；预鉴权控制帧 ≤ 8、鉴权后 ping ≤ 20/s（突发 40）、分片 ≤ 128、组帧期限 30 s。
+* **有序优雅关闭**：终止帧（`bye`/`auth_fail`）冲刷后才写 Close 帧，Close 之后不再写任何数据帧；`slow_consumer`/`flood` 直接中止。
+
+### 3.13 北向 UDS 传输（`unix://`，Phase 2C）
+
+`transport/unix.py` 的 `UnixServerTransport(TcpServerTransport)` 与 `UnixClientTransport`，完整算法与步骤 ↔ `T-NB-UDS-01..20` 对照表见 §20.3。要点：
+
+* **安全绑定**：URL 路径 ≤ 92 字节、`realpath` 后最终路径与暂存路径 ≤ 103 字节（否则 `ConfigError`）；父目录以 `O_DIRECTORY | O_NOFOLLOW` 打开并以 `(st_dev, st_ino)` 锚定，父目录属运行用户或 root 且组/其他不可写，祖先可写时必须带粘滞位；`<name>.lock` 独占 `flock` 持有到停止；残留套接字只有在存活探测被拒且 inode 未变时才删除；在私有 `0700` 暂存目录中 `bind → chmod → listen` 后以 `os.link` **无覆盖**发布；任一步失败逆序清理；停止时 inode 一致才删除发布名。
+* **对端凭据**：Linux `SO_PEERCRED` → `(pid, uid, gid)`；`unix.allowed_uids` 非空时其余 uid 在预鉴权前关闭且不计失败；准入键 `unix:pid=<pid>`（取不到时连接级 `unix:conn=<序号>`）只是短期计数桶，从不作为鉴权主体。
+* **部署**：推荐专用目录 `/run/qgw`（`0750`，属 Gateway 运行用户），套接字默认 `0600`；Windows 无 UDS 实现——同名占位类 `start()/connect()` 抛 `ConfigError("unix:// endpoints require POSIX")`，同机接入改用 `npipe://`（§3.10）。
+
+### 3.14 同机受信反向代理（回环 `ws://` + `proxy`，Phase 2C）
+
+`transport/proxy.py`（纯函数）+ `WsPeerSession` 代理流水线，完整规则、受支持拓扑表与 Nginx/Caddy 示例见 §20.6。要点：
+
+* `proxy` 段只允许出现在回环 `ws://` 监听上（`tls`/`wss`/`tcp`/`unix`/`npipe` 配置 `proxy` 即 `ConfigError`），`proxy.trusted` 只能是回环 CIDR，`proxy.secret` 必填高熵口令且与全部 Agent/策略口令两两不同。
+* 升级时依次：直接对端 ∉ `proxy.trusted` → `403`（不解析任何转发头）；`X-QGW-Proxy-Secret` 常量时间比较不符 → `403`（告警 `NB_PROXY_SECRET_MISMATCH`，60 s 限一次）；`X-Forwarded-For` 缺失/空项/超过 16 项/非法字面量/全受信 → `400`；有效 IP = 自右向左第一个不受信项，`rebind` 被封 → `403`、超限 → `503`；全部在 `101` 之前完成。
+* Gateway 只认证**同机最后一跳**：边缘必须**覆盖写**单项 `X-Forwarded-For`；追加未验证 XFF 链的部署不受支持（§20.6 拓扑表 P1/P2）。
+
 ## 4. 协议层（Protocol Layer）
 
 ### 4.1 统一信封与线协议硬规则
@@ -711,7 +962,7 @@ class Envelope(msgspec.Struct, omit_defaults=True):   # map 编码；未知字�
 
 Phase 1A 的 `order_update`、`trade` 和 `order_error` 载荷可携带字符串 `order_id`（宿主本地委托标识）。`order_error` 还可携带 `order_sys_id`（柜台委托标识）、`exchange`（市场）和 `insert_date`（`YYYYMMDD`）。这些字段可省略；成交与错单的去重仍基于回填前的归一化字段。
 
-〔P2+〕面向策略的消息（`hello`、`ack`、事件推送、`replay_done` 等）见 §13.3.3。
+北向（策略侧）消息（`challenge`、`hello`、`hello_ack`、事件推送、`replay_done` 等）属北向协议层，见 §20（握手 §20.8、消息目录 §20.9）。
 
 ### 4.4 握手与鉴权
 
@@ -847,6 +1098,15 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 | `E_RISK_RATE` / `E_RISK_CANCEL_RATE` | 4002 / 4012 | 429 | 是（瞬时，不落库） | 频率 |
 
 **订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)。
+
+**北向专用错误码**（独立表 `constants.NB_ERROR_CODE_NUMBERS`；不并入 Gateway↔Agent 共享的 `ERROR_CODE_NUMBERS`，不进入 T-CON-08 常量一致性清单，`qmt_agent` 不感知；两表数值不相交，`T-NB-STA-01`）：
+
+| code | 数值 | 可重试 | 含义 |
+|---|---|:-:|---|
+| `E_DUPLICATE_SESSION` | 1017 | 是（退避） | 同一 `strategy_id` 的另一实例存活（`duplicate_session: reject` 存活探测成功），或该策略已有探测进行中的握手（§20.10） |
+| `E_SESSION_QUARANTINED` | 1018 | 是（按 `e.data.retry_after_ms`） | 会话翻动隔离中：`flap.window_s` 内取代次数达到上限（§20.10） |
+
+`GatewayError.numeric_code` 的查找顺序固定：先查共享表 `ERROR_CODE_NUMBERS`，未命中再查 `NB_ERROR_CODE_NUMBERS`，仍未命中取 `1099`。因此 `GatewayError("E_DUPLICATE_SESSION").numeric_code == 1017`，而既有码的数值与 Agent 侧完全不变。北向错误一律为 `e={code, msg, data}`，`data` 的形状按错误码固定（§20.9 错误数据表）。
 
 ### 4.8 Agent→Gateway 可靠事件（aseq）
 
@@ -1528,7 +1788,7 @@ class CreditDebt(msgspec.Struct, kw_only=True):
     renewal_status: int | None                         # 展期状态原始码 48..54（可申请…已取消），独立于合约状态，不参与了结/风控
     defer_times: int | None                            # 展期次数（0..999，越界 → None）
 ```
-缺失字段为 `None`，不臆造；两融净持仓 = 担保品多头持仓 − `CreditDebt(kind=SLO).remaining_qty`。`AccountCache` 由状态型通知与查询刷新，`max_age_ms` 控制是否穿透到 Agent。
+缺失字段为 `None`，不臆造；两融净持仓 = 担保品多头持仓 − `CreditDebt(kind=SLO).remaining_qty`。`AccountCache` 由状态型通知与查询刷新，`max_age_ms` 控制是否穿透到 Agent；穿透刷新按 `(account_id, kind)`（`asset` / `positions` / `debts`）single-flight：并发调用方共享一次由缓存自有任务执行的 Agent 请求，各自 `await asyncio.shield(shared)`，单个调用方被取消或超时不会取消该请求。
 
 ---
 
@@ -1556,10 +1816,14 @@ class UnitOfWork:                         # 同步上下文管理器（INV-2）
         assert not self.db.in_tx; self.db.in_tx = True
         self.db.conn.execute("BEGIN IMMEDIATE"); self._state, self._io, self._undo = [], [], []
         return self
+    def before_commit(self, key, fn): self._pre[key] = fn      # 事务内、COMMIT 前执行；同键后注册者覆盖（如 seq_head）
     def after_commit_state(self, fn): self._state.append(fn)   # 纯内存：索引、订单对象替换、风控差值、事件环
     def after_commit_io(self, fn): self._io.append(fn)         # 副作用：事件投递、发往 Agent、告警
     def on_rollback(self, fn): self._undo.append(fn)
     def __exit__(self, et, ev, tb):
+        if et is None:
+            try: [fn() for fn in self._pre.values()]           # 抛错 → 回滚（不进 SAFE_MODE），异常上抛
+            except BaseException: self.db.in_tx = False; self._rollback(); raise
         self.db.in_tx = False
         if et is not None: self._rollback(); return False
         try: self.db.conn.execute("COMMIT")
@@ -2071,7 +2335,8 @@ def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResul
           or self.repo.find_uid_by_cid(cmd.strategy_id, cmd.client_order_id)
     if uid is not None:
         o = self.orders.get_or_load(uid)
-        if o.req_fingerprint != fp: raise GatewayError("E_IDEMPOTENCY_CONFLICT", data=o.snapshot())
+        if o.req_fingerprint != fp:                   # 旧单不在 ctx 账户范围或不可见 → data 只有 {"reason":"conflict_out_of_scope"}
+            raise GatewayError("E_IDEMPOTENCY_CONFLICT", data=o.snapshot() if in_scope(ctx, o) else OUT_OF_SCOPE)
         return PlaceOrderResult(order=o.snapshot(), ack_seq=o.ack_seq, duplicate=True)    # 绝不重复报单
     self._check_available(acct)                       # E_SAFE_MODE / E_AGENT_OFFLINE / E_ACCOUNT_NOT_READY / E_AGENT_DEGRADED / E_BUSY
     decision = self.risk.check(acct, norm)            # 瞬时类 E_RISK_PAUSED / E_RISK_RATE 直接抛出（不落库）
@@ -2098,16 +2363,19 @@ def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResul
 
 ### 7.5 撤单
 
-1. 归属校验（`allowed_owners`）；终态 → `E_ORDER_TERMINAL`；`cancel_state ∈ {SENT, ACCEPTED}` 且距上次发送 < `cancel_resend_ms`(3000；≥ 实测柜台撤单传播 ~1.9s，Issue #4) → 幂等返回；`client_cancel_id` 唯一索引保证重试幂等。
-2. UoW：插入 `cancel_requests`；有合同编号且账户 READY/DEGRADED → `SENT`，否则 `DEFERRED`；emit `ack(kind="cancel")`；`after_commit_io` 发送 `cancel_order{broker_order_id, cancel_key=str(cancel_uid)}`。
+1. 检查顺序（固定）：账户范围 → 订单查找（不存在/账户不符 → `E_ORDER_NOT_FOUND`）→ `check_trade`（`can_trade`、`allowed_accounts`、`allowed_owners`；仅 `KILL` 跳过）→ **`client_cancel_id` 幂等查找**（同键同单返回首次 `cancel_uid` 与当前订单快照，不新建请求、不消耗也不受频控、订单已因该撤单终态亦然；同键异单 → `E_IDEMPOTENCY_CONFLICT`，旧单账户不在调用方范围或不可见时 `data` 只有 `{"reason":"conflict_out_of_scope"}`，否则 `{existing_order_uid, cancel_uid}`）→ 撤单频控 `check_cancel_rate`（来源 `KILL` 与 `DISCONNECT` 豁免——`DISCONNECT`（北向断线宽限到期撤单）**只**免频控，`check_trade` 照常）→ 终态 → `E_ORDER_TERMINAL` → `cancel_state ∈ {SENT, ACCEPTED}` 且距上次发送 < `cancel_resend_ms`(3000；≥ 实测柜台撤单传播 ~1.9s，Issue #4) → 返回 `cancel_uid=0`（已有在途撤单，未新建）。来源：内部/运维调用方 `CALLER`，策略调用方（`caller_kind="strategy"`）`STRATEGY`，暂停联动 `KILL`，断线宽限 `DISCONNECT`。
+2. UoW：插入 `cancel_requests`；有合同编号且账户 READY/DEGRADED → `SENT`（同一 UoW 写投递目标锚点 `meta('cancel_target:<cancel_uid>') = "<instance_id>:<instance_gen>"`，离开 `SENT` 的 UoW 删除），否则 `DEFERRED`；emit `ack(kind="cancel")`；`after_commit_io` 发送 `cancel_order{broker_order_id, cancel_key=str(cancel_uid)}`。帧未能入队（链路已关闭、在途达 `max_inflight`、本次 HI 入队触发 `hi_queue_max_bytes` 关闭——`PeerSession.send()` 返回 `False` 时 `send_request` 移除 pending 并抛 `E_AGENT_OFFLINE`）→ 后续 UoW 把请求与订单转回 `DEFERRED` 并发 `order_update`（该 UoW 失败时记入内存待回退集合，由周期任务先重做），返回值的 `cancel_state` 为 `DEFERRED`。
 3. Agent 返回 `accepted=true` → `ACCEPTED`（等待 51/54）；`false` 或异常 → `FAILED`（`E_QMT_CANCEL_FAILED`）+ order_update。
-4. DEFERRED 触发点：认领合同编号的事务、账户转 READY；订单已终态 → `ABANDONED`。
+4. DEFERRED 触发点：认领合同编号的事务、账户转 READY、1 s 周期任务（READY/DEGRADED 账户、链路在途未满）；订单已终态 → `ABANDONED`。
+5. **崩溃恢复（启动时仍为 `SENT`）**：结局不确定，绝不直接转回 `DEFERRED`。`load_from_db()` 只结算终态订单上的 `SENT`（`CANCELLED` → `DONE`，其余 → `ABANDONED`）；未终态订单上的 `SENT` 登记待核实，在 register 对账之后由 READY 钩子（先于 DEFERRED 冲刷）与 1 s 周期任务核实：订单终态 → 结算并删锚点；`CANCEL_PENDING` → 保持；锚点缺失（升级前遗留）或与当前链路 `instance_id:instance_gen` 不一致 → 不确定；一致时查 `sys.dispatch_status(["C:<cancel_uid>"])`：无条目且 `evicted == 0` → 删锚点、转 `DEFERRED` 以原 `cancel_uid` 重派发（若该订单此时已有更新的撤单请求——例如重启后新建并在 READY 时先行冲刷——则按"最新者胜"把旧请求置 `ABANDONED`、不重发，订单 `cancel_state` 交由更新的请求决定）；`DONE_ERR`/`DROPPED_STALE` → `FAILED`（`err_msg` 取条目或 `"agent queue full"`），不重发；`DONE_OK`（无结果字段）、`RECEIVED/DISPATCHING` 超过 `rpc_timeouts_ms.cancel_order`、`evicted > 0`、状态 RPC 连续失败、未知状态 → 不确定。不确定分支保持 `SENT` 与锚点、调用 `request_order_probe`、发一次 `CANCEL_OUTCOME_UNCERTAIN`（WARNING，`data={order_uid, cancel_uid, reason}`），之后只等订单终态再结算（每个 `cancel_uid` 一次性，不再查询、不再告警）。
 
 ### 7.6 seq 分配与事件总线
 
 ```python
-class EventSubscriber(Protocol):                     # Phase 1：QueueEventSubscriber；〔P2+〕StrategySession / SSE
+class EventSubscriber(Protocol):                     # Phase 1：QueueEventSubscriber；北向：StrategyEventSink（§20）
     subscriber_id: str
+    @property
+    def ctx(self) -> CallerContext: ...               # 可见性（read_range 下推到 SQL）；can_see 逐条复核
     def can_see(self, ev: "StoredEvent") -> bool: ...
     def is_live(self, account_id: str) -> bool: ...
     def deliver(self, ev: "StoredEvent") -> bool: ...   # False = 订阅者积压超限 → 总线将其摘除并关闭
@@ -2128,6 +2396,7 @@ class EventBus:
                     (acc, seq, owner, prev_owner, etype, order_uid, trading_day(), now_us(), text))
         self.head[acc] = seq; self.owner_last[(acc, owner)] = seq
         uow.on_rollback(lambda: self._restore(acc, owner, prev_head, prev_owner))
+        uow.before_commit(("seq_head", acc), lambda: upsert_meta(f"seq_head:{acc}", f"{seq}:{ts_us}"))  # 纪元守卫（§7.11）
         ev = StoredEvent(acc, seq, prev_owner, owner, etype, order_uid, text)
         uow.after_commit_state(lambda: self.ring[acc].append(ev))
         uow.after_commit_io(lambda: self._publish(ev))
@@ -2138,28 +2407,46 @@ class EventBus:
             if sub.can_see(ev) and sub.is_live(ev.account_id) and not sub.deliver(ev):
                 self.detach(sub, reason="overflow")
 ```
-单线程 + UoW 内无 await ⇒ seq 分配无锁且连续；回滚恢复计数器 ⇒ 无空洞。〔P2+〕向策略网络推送时由 `StoredEvent.frame(codec)` 按编码惰性缓存（每种编码只编码一次）。
+单线程 + UoW 内无 await ⇒ seq 分配无锁且连续；回滚恢复计数器 ⇒ 无空洞。向策略网络推送时由北向 Hub 级帧缓存 `(acc, seq, codec) → bytes`（按字节 LRU，§20.9）按编码只编码一次。
 
 ### 7.7 事件补发 → 实时的无锁原子衔接
 
-Phase 1 由 `GatewayService.stream_events()`（§10）使用；〔P2+〕策略 `hello(last_seq_map)` 复用同一算法。
+Phase 1 由 `GatewayService.stream_events()`（§10）使用；北向会话（§20）复用同一算法。`attach()` 拆为**纯同步**的 `begin_attach()` 与异步的 `continue_replay()`，`attach()` 保留为二者组合（`stream_events` 与 Workbench 行为不变）：
 
 ```python
-async def attach(self, sub: EventSubscriber, acc: str, after_seq: int) -> None:
-    st = sub.stream(acc); st.mode = "REPLAYING"; st.cursor = after_seq
-    while True:
-        head = self.head.get(acc, 0)                              # (a)
-        if st.cursor >= head:
-            st.mode = "LIVE"                                      # (b) 与 (a) 同一同步段
-            sub.deliver_marker("replay_done", acc, head); return
-        hi = min(head, st.cursor + 500)
-        for ev in self.read_range(acc, st.cursor + 1, hi, viewer=sub):   # 环形缓存或 DB，同步
-            if not sub.deliver(ev): self.detach(sub, "overflow"); return
-        st.cursor = hi                                            # 按扫描区间推进（含不可见事件）
-        await sub.wait_capacity()                                 # 流控，此处才让出 loop
+def begin_attach(self, sub, acc, after_seq) -> "live" | "replaying":     # 纯同步：返回前订阅者已登记
+    self.subs[acc].add(sub); st = sub.stream(acc); head = self.head.get(acc, 0)
+    if after_seq < 0: st.cursor = head; st.mode = "LIVE"; sub.deliver_marker("replay_done", acc, head); return "live"
+    st.mode = "REPLAYING"; st.cursor = after_seq; low = self.retention_low.get(acc, 1)
+    if head > 0 and after_seq + 1 < low: sub.deliver_marker("resync", acc, low); st.cursor = low - 1
+    if st.cursor >= head: st.mode = "LIVE"; sub.deliver_marker("replay_done", acc, head); return "live"
+    return "replaying"
+
+def replay_step(self, sub, acc, *, max_bytes=None, frame_size=None) -> "live" | "replaying" | "detached":
+    low = self.retention_low.get(acc, 1)                          # 每批开头复核保留下界
+    if st.cursor + 1 < low: sub.deliver_marker("resync", acc, low); st.cursor = low - 1
+    head = self.head.get(acc, 0)                                  # (a)
+    if st.cursor >= head:
+        st.mode = "LIVE"                                          # (b) 与 (a) 同一同步段
+        sub.deliver_marker("replay_done", acc, head); return "live"
+    hi = min(head, st.cursor + 500)
+    for ev in self.read_range(acc, st.cursor + 1, hi, viewer=sub, limit=500):   # 环形缓存或 DB（可见性下推 SQL）
+        if max_bytes and sent > 0 and sent + frame_size(ev) > max_bytes: hi = ev.seq - 1; break   # 发送前判定字节预算
+        if not sub.deliver(ev): self.detach(sub, "overflow"); return "detached"
+    st.cursor = hi                                                # 按扫描区间推进（含不可见事件）
+    return "replaying"
+
+async def continue_replay(self, sub, acc, *, max_batches=None, ...) -> "live" | "replaying" | "detached":
+    while (state := self.replay_step(sub, acc, ...)) == "replaying":
+        await sub.wait_capacity()                                 # 流控，此处才让出 loop（每批至少一次）
+        if max_batches reached: return "replaying"                # 轮转补发泵传 max_batches=1
+    return state
 ```
-**正确性**：(a)(b) 之间无 await，故不可能有事件在两者之间提交 ⇒ seq ≤ head 的事件由补发区间连续覆盖，seq > head 的事件由 `_publish` 实时推送（不漏）；REPLAYING 期间 `_publish` 跳过该订阅者（不重）；补发帧在 (b) 前按 seq 升序入队，实时帧在 (b) 后按提交序入队（不乱序）；正确性只依赖"单线程 + 同步段无 await"，无锁、无额外缓冲。
-可见性：`owner_strategy_id ∈ allowed_owners`（或 `observe_all`）；`after_seq = -1` 直接实时；`after_seq + 1 < retention_low` → 先投递 `resync` 标记再从保留下界补发。
+**正确性**：(a)(b) 之间无 await，故不可能有事件在两者之间提交 ⇒ seq ≤ head 的事件由补发区间连续覆盖，seq > head 的事件由 `_publish` 实时推送（不漏）；REPLAYING 期间 `_publish` 跳过该订阅者（不重）；补发帧在 (b) 前按 seq 升序入队，实时帧在 (b) 后按提交序入队（不乱序）；正确性只依赖"单线程 + 同步段无 await"，无锁、无额外缓冲。`begin_attach` 返回前订阅者已登记，因此调用方可在同一循环轮次内为全部账户登记（北向在发送握手应答的同一轮次内完成），其后提交的事件不会落在登记之前。裁剪在两批之间（`wait_capacity` 期间）越过游标时，下一批开头先投递 `resync{新下界}` 再继续，绝不静默跳过（§7.11）。
+可见性：`owner_strategy_id ∈ allowed_owners`（或 `observe_all`）；`EventSubscriber.ctx` 描述订阅者可见性，`read_range` 据此把 `owner_strategy_id IN (...)`/`IS NOT NULL` 下推到 SQL 并带 `LIMIT`（每批至多物化 500 行，稀疏可见的补发与 `read_events` 分页不再整段读取），`can_see` 仍逐条复核；`after_seq = -1` 直接实时；`after_seq + 1 < retention_low` → 先投递 `resync` 标记再从保留下界补发；`read_range`/`read_events` 的起点一律截断到 `retention_low`。
+门面（§10）：`attach_event_subscriber_sync(ctx, sub, acc, after_seq)`（`check_account` + `begin_attach`）、`continue_event_replay(sub, acc, *, max_batches, max_bytes, frame_size)`、`detach_event_subscriber(sub)`、`event_cursor(acc) -> (head, retention_low)`、`owner_head(acc, owner)`、`seq_epoch`（`meta.db_uuid`）；纪元与游标判定（`resync{head+1}`）由北向 Hub 在 `begin_attach` 之前的同一同步段完成（§20）。
+
+**北向会话的用法**（§20.9）：Hub 在发出 `hello_ack` 的同一同步段内为会话全部账户逐一做纪元判定并 `begin_attach`（同步注册），订阅者 `StrategyEventSink` 的 `deliver` = 取 Hub 级帧缓存后入会话 HI 队列（帧长超过客户端 `max_frame_bytes` → `bye{event_too_large}`；HI 溢出 → `slow_consumer`），`deliver_marker` 发 `replay_done{acc, seq=head, p.owner_head}`/`resync{acc, seq}`，`wait_capacity` = `wait_hi_below(replay_hi_watermark_bytes)`。每会话只有一个补发任务，按账户轮转调用 `continue_event_replay(max_batches=1, max_bytes=replay_batch_max_bytes, frame_size=帧长)`。`_publish` 在提交后同步入队、标记与 `hb` 在读取 head 的同一同步段入队，由此得到 HI 屏障：带 head `H` 的 `replay_done`/`hb` 之前，本会话可见、基线之上且 `seq ≤ H` 的事件都已入队；`resync` 规则表、查漏边界与流控上界见 §20.9。
 
 ### 7.8 Agent 事件摄取
 
@@ -2341,8 +2628,8 @@ async def reconcile(self, acct: AccountRef, trigger: str) -> None:
 
 ### 7.10 Gateway 重启恢复
 
-1. 打开 DB、校验 PRAGMA、迁移；读 `meta.db_uuid`；按配置同步 `accounts`（§6.3 重映射保护）。
-2. 加载：`risk_switches`、`head[acc]=MAX(seq)`、`owner_last`、`tag_alloc`、`agents`（link_epoch、instance_gen）、`agent_ingest`、`query_seq = MAX(last_obs_qseq)`、事件保留下界。
+1. 取得数据库生命周期锁 `<real_db_path>.lock`（锁文件位于解析最终符号链接后的真实数据库路径旁——不存在时为真实父目录下的同名路径；Gateway 与轮换工具共用同一规范化函数并以该真实路径打开 SQLite，经符号链接别名访问同一数据库也争用同一把锁；非阻塞独占，POSIX `flock`、Windows `msvcrt.locking` 首字节；第二个 Gateway 或 `tools/rotate_seq_epoch.py` 在此即以"database is in use"失败，不触碰数据库；`db.close()` 之后与构造失败路径中释放）；打开 DB、校验 PRAGMA、迁移；读 `meta.db_uuid`；按配置同步 `accounts`（§6.3 重映射保护）。
+2. 加载：`risk_switches`、`head[acc]=MAX(seq)`、`owner_last`（二者来自裁剪永不删除的水位行）、`tag_alloc`、`agents`（link_epoch、instance_gen）、`agent_ingest`、`query_seq = MAX(last_obs_qseq)`、事件保留下界（优先 `meta('ev_low:<acc>')`，缺失取 `MIN(seq)`）；加载前执行事件序号纪元守卫 G1–G3（§7.11），不通过即 `ConfigError` 拒绝启动、不打开任何监听。
 3. 加载非终态与当日订单到内存索引（`cid_index`、`by_tag`、`by_broker`、`pending_place`）；由当日订单/成交以纯函数重算风控累加器（§8.1）。
 4. 全部账户 OFFLINE；SUBMITTING 订单等待 Agent 注册后按 §7.9.4 裁决；GRACE 订单从持久化进入点继续。
 5. 启动顺序：Agent 监听 → Ticker；停止顺序相反，停止前向全部 Agent 会话发 `bye`。
@@ -2352,6 +2639,9 @@ async def reconcile(self, acct: AccountRef, trigger: str) -> None:
 ### 7.11 日切与收盘终对账
 
 * `trading_day` = 下单时刻 Asia/Shanghai 日期 `YYYYMMDD`；`day_rollover_time`（06:00）：风控日内统计换键、`cid_index` 收缩、`seen_trades/digest` 清空、按 `event_retention_days` 分批（每批 5,000 行一事务，批间让出 loop）清理事件、`wal_checkpoint(TRUNCATE)`。
+* **水位安全裁剪（零 DDL，只用既有 `meta`）**：`prune_old_events_batch` 只删除 `trading_day < cutoff` **且非水位行**的事件（水位行 = 每个 `(account_id, owner_strategy_id)` 分组中 `seq` 最大的行，`ix_events_owner` 支持查找），因此账户 head 与各 owner 末行永不删除，冷启动恢复的 `head`/`owner_last` 不回退，同一 `db_uuid` 内 `seq` 严格单调、`pseq` 链不断。同一事务写 `meta('ev_low:<acc>') = max(旧值, 本批该账户最大删除 seq + 1)`；**逐批** `after_commit_state` 上调内存 `retention_low` 并裁剪 ring，补发在两批之间即可看到新下界：每批开头复核，越过游标时先 `resync{新下界}`（§7.7）。`read_range`/`read_events` 截断到下界，下界以下残留的稀疏水位行对外不可见。
+* **事件序号纪元守卫**：写事件的 UoW 在同一事务内（提交前钩子，每账户每 UoW 一次，取最后一条）UPSERT `meta('seq_head:<acc>') = "<seq>:<ts_us>"`；首次以本版本打开（无 `meta('nb_seq_guard')`）时以各账户 head 行初始化并写 `nb_seq_guard='1'`。此后每次启动对有 `seq_head`/`ev_low` 的账户校验 **G1** 守卫行仍存在且 `ts_us` 一致、`head ≥ seq_g`；**G2** `ev_low ≤ head + 1`；**G3** `[ev_low, head]` 连续（`ev_low` 缺失取 `MIN(seq)`）。全部通过 → 以当前 head 行重写守卫（容忍旧版本只追加）；任一不符 → `ConfigError("event sequence guard mismatch: run tools/rotate_seq_epoch.py")`，不打开任何监听。它发现旧版本裁剪后从 1 重编（G1）、旧版本无视 `ev_low` 删除下界以上的行（G3）与下界越过 head（G2）。
+* **备份恢复与降级后再升级 → 轮换纪元**：恢复旧快照与其守卫自洽，守卫无法识别，运维**必须**在恢复后、启动前执行 `tools/rotate_seq_epoch.py <db>`；降级再升级时守卫 fail-closed 迫使执行同一工具（步骤见 §15.5）。工具持同一把生命周期锁，在 `BEGIN IMMEDIATE` 内逐账户令 `s` 为以 head 结尾的最长连续后缀起点、`ev_low' = max(s, min(L, head + 1))`（`L` 为原 `ev_low`，缺失取 `s`；空账户得 `head + 1`），以当前 head 重写 `seq_head:*`（无事件账户删除）与 `nb_seq_guard`、删除 `meta.db_uuid`，逐账户报告因下界上移而不可再补发的条数，不删除任何事件行；`COMMIT` 前复验 G1–G3，不通过即回滚并非零退出。下次启动生成新 `db_uuid`（新纪元），旧纪元游标的客户端收到纪元 `resync`，`earliest` 客户端从新下界补发。
 * **T4 终结（离线守卫，N-N1）**：只有本次全量 `query_orders/query_trades` **成功** 的账户才执行 `_eod_finalize`：柜台仍非终态的当日订单 → EXPIRED/GATEWAY(`E_EOD_EXPIRED`)，UNKNOWN → EXPIRED/GATEWAY(`E_RECON_NOT_FOUND_EOD`)。Agent 离线或查询失败的账户 **不做任何终结**，只发 `EOD_RECON_SKIPPED_OFFLINE` 告警；其 `trading_day < today` 的非终态订单在下一次成功的全量对账（任意触发）中按同一规则终结。所有 EOD 推断结果均可被柜台事实覆盖（次日柜台显示 54 → CANCELLED）。
 
 ---
@@ -2419,9 +2709,16 @@ def apply_delta(self, old: Order | None, new: Order) -> None:   # after_commit_s
 
 * **级别**：本期只实现 `LEVEL_1`。所有行情入口（订阅、退订、快照、流）带 `level: QuoteLevel = LEVEL_1` 参数；传入 `LEVEL_2` 立即返回 `E_UNSUPPORTED_QUOTE_LEVEL`（不触达 Agent）。`QuoteSnapshot` DTO 带 `level` 字段并预留 Level-2 扩展字段位（§12.6）。
 * **LVC**：`lvc: dict[symbol, LvcEntry{q: QuoteSnapshot, updated_us, stale}]`；Agent `quote` 批帧逐行（§12.6 固定布局 `f=1`）解码、float→e4 转换、O(1) 更新。
-* **订阅聚合**：按 `subscriber_id` 引用计数（Phase 1 订阅者为服务调用方 `ctx.caller_id` 与配置 `static_symbols` 的 `"config"`）；0→1 时向行情源 Agent 批量 `subscribe_quote`（≤500/次，`SubscribeResult.newly_subscribed` 列出本次 0→1 标的、`failed` 汇总 QMT 逐只拒绝）；1→0 时延迟 `unsubscribe_linger_s`（60s）再退订（防抖），同时对所有本地流订阅者执行 `drop_lo(symbols)`——**仅限 1→0 标的**，其他调用方仍持有的同标的流不受影响。`release_now(ctx, symbols)`（`GatewayService.release_quotes_now`，返回 `ReleaseResult{released, deferred, retained}`）对调用方独占（释放后无持有者）的标的跳过 linger 立即上游退订、共享标的仅减引用。防抖期内的 linger 标的仍属期望集合；防抖到期或被 `release_now` 立即释放后转入独立的**待退订队列** `_pending_unsub`（**不属于**期望集合，重同步绝不会把它们重新 `subscribe_quote`，远端残留反而经 `reported − desired` 立即退订并出队；新订阅同一标的时出队并重新上游订阅）。上游退订永不因一次失败而丢弃：未发出且仍无持有者的标的写回待退订队列——内联刷新立即重试、Ticker 后台按 `max(1s, min(5s, unsubscribe_linger_s))` 退避重试并告警 `QUOTE_UNSUB_FAILED`；无 READY 行情源（如唯一源 `DEGRADED`）时不发 RPC、不假装成功（`deferred`）。超过 500 只分片退订时每片发出前重检，前一片在途期间被重新订阅 / 重新进入防抖 / 重新排队的标的不会被误退（`sync_after_ready` 的补订 / 退订分片同样按实时期望集合重检）。`on_agent_degraded`、`on_agent_disconnected`、`sync_after_ready` 及订阅时的换源对齐经 `_sync_lock` 串行化（内部调用走不加锁的 `_sync_after_ready_locked`，避免重入死锁）：Agent 由 `DEGRADED` 恢复（HB `degraded` true→false）触发的重同步必定在在途的降级清理完成并更新本地远端订阅状态之后执行；降级事件若在 Agent 已恢复后才处理则不做任何降级清理。
+* **订阅聚合**：按 `subscriber_id` 引用计数（Phase 1 订阅者为服务调用方 `ctx.caller_id` 与配置 `static_symbols` 的 `"config"`）；0→1 时向行情源 Agent 批量 `subscribe_quote`（≤500/次，`SubscribeResult.newly_subscribed` 列出本次 0→1 标的、`failed` 汇总 QMT 逐只拒绝）；1→0 时（仅上游已确认的标的，见下条）延迟 `unsubscribe_linger_s`（60s）再退订（防抖），同时对所有本地流订阅者执行 `drop_lo(symbols)`——**仅限 1→0 标的**，其他调用方仍持有的同标的流不受影响。`release_now(ctx, symbols)`（`GatewayService.release_quotes_now`，返回 `ReleaseResult{released, deferred, retained}`）对调用方独占（释放后无持有者）的标的跳过 linger 立即上游退订、共享标的仅减引用。防抖期内的 linger 标的仍属期望集合；防抖到期或被 `release_now` 立即释放后转入独立的**待退订队列** `_pending_unsub`（**不属于**期望集合，重同步绝不会把它们重新 `subscribe_quote`，远端残留反而经 `reported − desired` 立即退订并出队；新订阅同一标的时出队并重新上游订阅）。上游退订永不因一次失败而丢弃：未发出且仍无持有者的标的写回待退订队列——内联刷新立即重试、Ticker 后台按 `max(1s, min(5s, unsubscribe_linger_s))` 退避重试并告警 `QUOTE_UNSUB_FAILED`；无 READY 行情源（如唯一源 `DEGRADED`）时不发 RPC、不假装成功（`deferred`）。超过 500 只分片退订时每片发出前重检，前一片在途期间被重新订阅 / 重新进入防抖 / 重新排队的标的不会被误退（`sync_after_ready` 的补订 / 退订分片同样按实时期望集合重检）。`on_agent_degraded`、`on_agent_disconnected`、`sync_after_ready` 及订阅时的换源对齐经 `_sync_lock` 串行化（内部调用走不加锁的 `_sync_after_ready_locked`，避免重入死锁）：Agent 由 `DEGRADED` 恢复（HB `degraded` true→false）触发的重同步必定在在途的降级清理完成并更新本地远端订阅状态之后执行；降级事件若在 Agent 已恢复后才处理则不做任何降级清理。
+* **订阅事务、共享单飞与上游确认（northbound D14）**：
+  * **上游确认** `_confirmed_upstream`：只有当前行情源确认成功的标的才算"已订阅"——`subscribe_quote` 成功且不在应答 `failed`、覆盖该键的 `whole_market` 过滤更新成功、`_sync_after_ready_locked` 中 `reported_subs ∩ desired`（排除当前源逐只拒绝过的键，故 legacy 调用方仍持有的被拒键不会因本地记账被误判）与本次同步 `subscribe_quote` 成功、不在 `failed` 且此刻仍在期望集合的键。行情源断开 / 降级 / 切换时整体清空（由随后的就绪同步重新确认）；`_pop_expired_lingers()` 弹出到期防抖键时（在 `tick()` 中同步、先于异步上游退订）与进入 `_pending_unsub` 时立即移除。订阅判定 `was_active = sym ∈ _confirmed_upstream`，**不看** `_sub_owners`（持有意图从不证明上游成功）：未确认时加入在途 Future 或发起真实上游订阅，因此他人保留的失败标的、换源后尚未重同步的标的、防抖到期退订（在途或已完成）或已排队退订的标的被再次订阅时都会真实触达上游。
+  * **共享 0→1 单飞**：每个正在上游 0→1 的标的登记 `_upstream_inflight[sym] → Future`，上游批次由 QuoteHub 自有任务执行（不运行在调用方任务中）；后来者登记 owner 后 `await asyncio.shield(future)` 与发起者得到同一结果（成功 → 都持有；整单异常 → 各自回滚并收到同一错误对象；逐只 `failed` → 各自按自己的 `rollback_failed` 处理）。任一调用方被取消只回滚它自己的 owner，不取消共享任务。`whole_market` 模式下过滤集更新由自有任务经 `_sync_lock` 串行执行并带单调 `filter_gen`：调用方等待第一个目标代次 ≥ 其请求代次的更新，失败 → 该批等待者回滚并收到错误；防抖到期的过滤缩减同样走该串行通道。
+  * **事务与回滚**：`subscribe(ctx, symbols, *, level, prefill, rollback_failed=False)` 记录 `added_by_this_call`（调用前 `ctx.caller_id` 不持有的标的）与被弹出的 linger / pending 截止；整单失败（无可用源、上游 RPC 异常、调用方被取消）只回滚 `added_by_this_call` 后重抛，调用前已持有的标的永不回滚，owner 因回滚变空时恢复原 linger / pending 截止。`rollback_failed=True`（北向经 `GatewayService.subscribe_quotes(..., rollback_failed=True)`）另回滚 `failed ∩ added_by_this_call`、不把 `failed` 键记入 `agent_subs_updater(added=)`，并从返回的 `subscribed` / `newly_subscribed` 剔除全部 `failed` 键（二者严格不相交）；默认 `False`（Workbench）保持原语义：失败标的继续持有并照常记入 `agent_subs_updater`，`release_now` 照常上游退订，单次调用的返回值与记账不变。
+  * **1→0 释放规则**：已确认 → 进入 linger 防抖；仍在途 → 暂不登记，由共享任务完成时决定（成功 → 确认并 linger；明确失败 → 不确认、不 linger，已记入 `agent_subs_updater` 的键进入 `_pending_unsub`；结果未知（超时 / 链路断开）→ `_pending_unsub` 尽力退订）；从未确认（如 legacy 保留的失败标的）→ 直接进入 `_pending_unsub`（幂等上游退订，不再属于期望集合）。
+  * **本地释放与上游解耦**：`unsubscribe()` 与新增的同步 `release_caller(caller_id) -> list[str]`（`GatewayService.release_quote_caller(ctx)`，释放该 owner 全部已订阅与在途等待的标的，会话关闭时调用；在途共享任务不受影响）只做本地引用变更并登记防抖 / 待退订；过期退订的上游 RPC 只由 `tick()` 异步执行，失败写回待退订队列并告警，从不使某次退订 / 释放失败（`release_now` 仍为内联立即退订）。
 * **订阅预填**：`subscribe(..., prefill=True)` 默认按 `prefill_on_subscribe` 后台 `get_full_tick` 预填 LVC；调用方自行计时预填时传 `prefill=False` 避免重复的批量拉取。
 * **QuoteSink 挂载**：`GatewayService.attach_quote_sink(ctx, sink, push_only=…)` / `detach_quote_sink(sink)`；`push_only=True` 的 sink 只接收 Agent 推送帧写入 LVC 的更新，不含 `get_full_tick` 等主动拉取刷新（Workbench 推送计数用）。`quote_source_status()` 无副作用地返回当前（或即将选中的）行情源、`source_agents` 与 `sub_mode`。
+* **北向扇出与会话级订阅（northbound D14，`northbound/fanout.py`，线上契约见 §20.9 "行情与账户状态"）**：北向 Hub 只挂载一个 `QuoteSink`（`NbQuoteFanout`，运行时启动第 ④ 步与账户状态消费任务一起注册，停止 / 启动回滚时解除），按自身的 `symbol → {会话}` 索引过滤，只推送会话经它订阅的标的——QuoteHub 的 `whole_market` 推送、行情源切换与 `static_symbols` 都不会把未订阅标的推给会话；每次 LVC 更新按编码（JSON / MessagePack）各编码一次，同编码会话共享同一帧字节，以 LO、合并键 `q:<symbol>` 入队；扇出异常只记日志，绝不传回 QuoteHub 的 sink 分发循环。订阅 owner 是会话的 `ctx.caller_id = "strategy:<sid>:<session_id>"`，旧会话的迟到清理不会释放新会话的订阅。每会话一把 `quote_lock` 串行化订阅变更：`subscribe_quotes` 在 RPC 任务内同步完成 `LEVEL_2` 拒绝 → 规范化去重 → 配额预留（`NbQuoteFanout.reserve`：`max_quote_symbols` 按 `已订阅 ∪ 在途预留` 计，超限 `E_FORBIDDEN{reason:"max_quote_symbols"}`），再按请求到达顺序取锁，只有门面 `subscribe_quotes(..., prefill=True, rollback_failed=True)` 调用本身占用 `light` 许可（D16）；`unsubscribe_quotes` 持锁按"移出索引 → `drop_lo(q:*)` → 本地释放（`unsubscribe_quotes`）→ 应答"执行，上游退订由 QuoteHub `tick()` 在防抖期满后异步完成。会话关闭（任何原因）同步移出索引并 `release_quote_caller`；在会话关闭后才完成的订阅由处理器再次释放、结果丢弃。
 * **订阅模式静态配置**：`quotes.sub_mode: per_symbol | whole_market`（不做运行期双向切换）。`whole_market`：行情源 READY 后一次 `subscribe_whole_quote(["SH","SZ"], filter_symbols=当前聚合集合)`，过滤集合变化时只更新过滤表。
 * **重连差量对齐（N-N2）**：行情源 Agent 转 READY 后，以 `register.active_quote_subs` 为实际集合 A、聚合集合为期望集合 D：`subscribe(D − A)`、`unsubscribe(A − D)`；`whole_market` 模式下 `whole_quote_active=false` 则重新全推订阅。Agent 退订时同步 `drop_lo` 本连接调度器中该标的的残留行。
 * **行情源选择与故障切换**：`quotes.source_agents` 优先级列表中首个 READY 的 Agent；源断线 → 全部 LVC 条目置 `stale`，切到下一个源并重放订阅集合；恢复后不回切（避免抖动）。无可用源 → `E_QUOTE_SOURCE_UNAVAILABLE`。
@@ -2437,10 +2734,19 @@ Phase 1 不引入任何 Web 依赖。`qmt_gateway/service.py` 提供干净的 as
 
 ```python
 class GatewayService:
-    # 生命周期
+    # 生命周期与时钟
     @classmethod
-    async def start(cls, config: GatewayConfig, *, clock: Clock | None = None) -> "GatewayService": ...
+    async def start(cls, config: GatewayConfig, *, clock: Clock | None = None, allow_account_remap: bool = False,
+                    auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
+                    run_ticker: bool = True) -> "GatewayService": ...
     async def stop(self, grace_s: float = 5.0) -> None: ...
+    @property
+    def bound_addresses(self) -> list[str]: ...            # Agent 链路实际监听地址
+    @property
+    def clock(self) -> Clock: ...                          # 服务时钟（只读）；北向 Hub 的截止/心跳/宽限计时取自它
+    @property
+    def seq_epoch(self) -> str: ...                        # 事件 seq 纪元（meta.db_uuid；仅纪元轮换后改变，§7.11）
+    def now_us(self) -> int: ...
     # 交易
     async def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult: ...
     async def cancel_order(self, ctx: CallerContext, account_id: str, *, order_uid: int | None = None,
@@ -2448,6 +2754,8 @@ class GatewayService:
                            client_cancel_id: str | None = None) -> CancelResult: ...
     async def cancel_all(self, ctx: CallerContext, *, account_id: str | None = None,
                          strategy_id: str | None = None, symbol: str | None = None) -> CancelAllResult: ...
+    def cancel_orders_on_disconnect(self, sid: str, allowed_accounts: Collection[str]) -> DisconnectCancelReport: ...
+    def open_order_counts_by_strategy(self, scopes: Mapping[str, Collection[str]] | None = None) -> dict[str, int]: ...
     async def get_order(self, ctx: CallerContext, order_uid: int) -> OrderSnapshot: ...
     async def query_orders(self, ctx: CallerContext, q: OrderQuery) -> list[OrderSnapshot]: ...
     async def query_trades(self, ctx: CallerContext, q: TradeQuery) -> list[TradeReport]: ...
@@ -2457,36 +2765,89 @@ class GatewayService:
     async def get_asset(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> StockAsset | CreditAsset: ...
     async def get_positions(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> list[Position]: ...
     async def get_debts(self, ctx: CallerContext, account_id: str, max_age_ms: int = 1000) -> list[CreditDebt]: ...
+    def peek_asset(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> StockAsset | CreditAsset | None: ...
+    def peek_positions(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> list[Position] | None: ...
+    def peek_debts(self, ctx: CallerContext, account_id: str, max_age_ms: int) -> list[CreditDebt] | None: ...
     async def reconcile(self, ctx: CallerContext, account_id: str) -> ReconResult: ...
+    def accounts_overview(self, ctx: CallerContext) -> list[AccountInfo]: ...
     # 账户事件（seq）
     async def read_events(self, ctx: CallerContext, account_id: str, after_seq: int,
                           limit: int = 500, owner: str | None = None) -> list[EventRecord]: ...
-    def stream_events(self, ctx: CallerContext, account_id: str, after_seq: int) -> AsyncIterator[EventRecord | StreamMarker]: ...
+    async def stream_events(self, ctx: CallerContext, account_id: str, after_seq: int, *,
+                            maxsize: int = 10_000) -> AsyncIterator[EventRecord | StreamMarker]: ...  # 异步生成器
+    def attach_event_subscriber_sync(self, ctx: CallerContext, sub: EventSubscriber, account_id: str,
+                                     after_seq: int) -> Literal["live", "replaying"]: ...
+    async def continue_event_replay(self, sub: EventSubscriber, account_id: str, *, max_batches: int | None = None,
+                                    max_bytes: int | None = None,
+                                    frame_size: Callable[[StoredEvent], int] | None = None,
+                                    ) -> Literal["live", "replaying", "detached"]: ...
+    def detach_event_subscriber(self, sub: EventSubscriber, reason: str = "closed") -> None: ...
+    def event_cursor(self, account_id: str) -> EventCursor: ...    # EventCursor(head, retention_low)
+    def owner_head(self, account_id: str, owner_strategy_id: str | None) -> int: ...
     # 行情（Level-1）
-    async def subscribe_quotes(self, ctx: CallerContext, symbols: list[str],
-                               level: QuoteLevel = QuoteLevel.LEVEL_1) -> SubscribeResult: ...
+    async def subscribe_quotes(self, ctx: CallerContext, symbols: list[str], level: QuoteLevel = QuoteLevel.LEVEL_1, *,
+                               prefill: bool = True, rollback_failed: bool = False) -> SubscribeResult: ...
     async def unsubscribe_quotes(self, ctx: CallerContext, symbols: list[str],
                                  level: QuoteLevel = QuoteLevel.LEVEL_1) -> list[str]: ...
+    def release_quote_caller(self, ctx: CallerContext) -> list[str]: ...
+    async def release_quotes_now(self, ctx: CallerContext, symbols: list[str],
+                                 level: QuoteLevel = QuoteLevel.LEVEL_1) -> ReleaseResult: ...
+    def quote_source_status(self) -> QuoteSourceStatus: ...
+    def attach_quote_sink(self, ctx: CallerContext, sink: QuoteSink, *, push_only: bool = False) -> None: ...
+    def detach_quote_sink(self, sink: QuoteSink) -> None: ...
     async def get_snapshot(self, ctx: CallerContext, symbols: list[str], level: QuoteLevel = QuoteLevel.LEVEL_1,
                            fallback: bool = False) -> dict[str, SnapshotEntry]: ...
     def stream_quotes(self, ctx: CallerContext, symbols: list[str],
                       level: QuoteLevel = QuoteLevel.LEVEL_1) -> AsyncIterator[QuoteSnapshot]: ...
+    async def fetch_ticks(self, ctx: CallerContext, symbols: list[str]) -> dict[str, QuoteSnapshot]: ...
+    # 参考数据与历史行情
     async def get_instrument_detail(self, ctx: CallerContext, symbol: str, max_age_s: int = 3600) -> InstrumentDetail: ...
     async def get_market_data(self, ctx: CallerContext, q: MarketDataQuery) -> MarketDataResult: ...
+    def agent_caps(self, ctx: CallerContext, agent_id: str | None = None) -> list[str]: ...
+    async def get_etf_valuations(self, ctx: CallerContext, symbols: list[str]) -> dict[str, EtfValuation]: ...
+    async def get_etf_iopv(self, ctx: CallerContext, symbol: str) -> EtfValuation: ...
+    async def get_etf_info(self, ctx: CallerContext, symbol: str, *, include_stocks: bool = False) -> EtfInfo: ...
+    def peek_etf_info(self, ctx: CallerContext, symbol: str) -> EtfInfo | None: ...
+    async def list_sectors(self, ctx: CallerContext, category: str = "") -> list[str]: ...
+    async def get_sector_symbols(self, ctx: CallerContext, sector: str) -> list[str]: ...
+    async def get_divid_factors(self, ctx: CallerContext, symbol: str, *, start_date: str | None = None,
+                                end_date: str | None = None) -> list[DividendFactor]: ...
+    async def get_trading_dates(self, ctx: CallerContext, market: str, start_date: str, end_date: str) -> list[str]: ...
+    async def get_bond_info(self, ctx: CallerContext, symbol: str) -> BondDetail: ...
+    async def download_history_data(self, ctx: CallerContext, symbols: list[str], period: str, start_date: str,
+                                    end_date: str = "", *, agent_id: str | None = None,
+                                    wait_s: float = 0.0) -> DownloadJob: ...
+    async def download_status(self, ctx: CallerContext, agent_id: str, job_id: str) -> DownloadJob: ...
     # 风控与运维
     async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False) -> None: ...
     async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None: ...
     def risk_status(self, ctx: CallerContext) -> RiskStatus: ...
     def agents_status(self) -> list[AgentStatus]: ...
+    async def diag_rpc(self, ctx: CallerContext, method: str, *, agent_id: str | None = None,
+                       account_id: str | None = None, params: dict[str, Any] | None = None,
+                       timeout_s: float | None = None) -> DiagRpcResult: ...
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]: ...
+    def emit_alert(self, code: str, *, level: str = "WARNING", msg: str = "",
+                   data: dict[str, Any] | None = None) -> None: ...
     def health(self) -> Health: ...
     def metrics_snapshot(self) -> dict[str, float]: ...
 ```
+* 上面的代码块是 `GatewayService` 公有方法的**完整清单**（名称、同步/异步/属性/类方法、参数名、仅关键字参数与缺省值的有无），由 `T-NB-SVC-11` 与反射逐项比对；新增或修改公有方法必须同步更新本节。
 * 错误统一抛出 `GatewayError(code: str, msg: str, data: Any = None)`（`code` 取 §4.7）；〔P2+〕REST 层把它映射为 HTTP 状态与统一错误包络（§13.2）。
 * `CallerContext.internal(name)` 工厂：全部账户、`can_trade=True`、`allowed_owners=None`；测试与运维脚本使用。
 * 变更类操作（`pause/resume/resolve_order/cancel_all/reconcile`）写 `audit_log(actor=ctx.caller_id)`。
 * `stream_events` 基于 `QueueEventSubscriber`（有界 10,000）+ §7.7 追赶式重放；积压超限时迭代器以 `GatewayError(E_BUSY)` 结束，调用方用最后 `seq` 重新订阅即可无缝续接。
 * 网关主入口 `python -m qmt_gateway -c gateway.yaml`：加载配置、`GatewayService.start()`、等待 SIGINT/SIGTERM（Windows：SIGINT/SIGBREAK）后 `stop()`。
+* **北向门面**（§20；北向层只经由下列公有方法访问网关，零 `._app` 访问，design D1）：
+  * `clock`：只读属性，返回服务启动时注入的同一 `Clock`（测试中为 `FakeClock`）；`seq_epoch`：只读属性，即 `meta.db_uuid`。
+  * `attach_event_subscriber_sync(ctx, sub, account_id, after_seq)`：先 `check_account` 再 `router.get`，随后同步 `EventBus.begin_attach()`（无 `await`；返回前订阅者已登记，同一轮次之后提交的事件实时投递，§7.7）；返回 `"live"` 或 `"replaying"`。`sub` 须提供只读 `ctx`（补发读取据此把可见性下推到 SQL）。
+  * `continue_event_replay(sub, account_id, *, max_batches, max_bytes, frame_size)`：异步补发泵一步或多步（北向按会话轮转时传 `max_batches=1`、`max_bytes=replay_batch_max_bytes`；每批开头复核 `retention_low`，越过游标时先投 `resync`）；返回 `"live"`/`"replaying"`/`"detached"`。`detach_event_subscriber(sub, reason="closed")` 幂等摘除并回调 `on_detach`。
+  * `event_cursor(account_id) -> EventCursor(head, retention_low)`（空账户为 `(0, 1)`）与 `owner_head(account_id, owner_strategy_id)`：纪元/游标校验、`replay_done.p.owner_head` 与 `hb.owner_heads` 的数据来源（§7.11）。
+  * `cancel_orders_on_disconnect(sid, allowed_accounts) -> DisconnectCancelReport`：同步；以受限上下文（`allowed_accounts`/`allowed_owners={sid}`，`check_trade` 照常执行）冻结并逐单处理该策略的未终态订单，逐单分类 `existing/sent/deferred/skipped{code}`，写审计 `DISCONNECT_CANCEL`；撤单来源 `DISCONNECT` 仅豁免撤单频控（§7.5）。告警由断线策略经 `emit_alert` 发出。`open_order_counts_by_strategy(scopes=None) -> dict[str, int]` 供宽限撤单与运维观察。
+  * `subscribe_quotes(..., rollback_failed=True)`：北向使用的整单回滚语义（失败 symbol 不持有、不计入 `subscribed`，§9）；`release_quote_caller(ctx)`：同步本地释放该调用方的全部订阅与在途订阅，上游退订只由 `tick()` 执行（§9）。
+  * `emit_alert(code, *, level="WARNING", msg="", data=None)`：写入 `AlertSink`（日志 + `health().recent_alerts`），`msg`/`data` 在保存前递归脱敏（design D22）。
+  * 查询与存在性隐藏：`query_orders/query_trades` 把 `allowed_accounts` 与（`observe_all=false` 时）`strategy_id=sid` 下推到 SQL，请求他人 `strategy_id` 返回 `[]`；`get_order` 对不存在/他账户/不可见订单统一 `E_ORDER_NOT_FOUND("order not found")`；`read_events` 先 `check_account` 后查账户。策略调用方（`caller_kind="strategy"`）的撤单来源记为 `STRATEGY`。
+  * 只读缓存探查 `peek_asset/peek_positions/peek_debts(ctx, account_id, max_age_ms)` 与 `peek_etf_info(ctx, symbol)`：同步、从不触达 Agent；返回对应 `get_*`（`get_etf_info` 为 `include_stocks=False`）在不发起 Agent 请求时会返回的缓存值，否则 `None`（`check_account` 与账户查找同 `get_*`）。北向据此实现"缓存命中不占用南向闸门"（§20.9，design D16）：命中直接作答，未命中才取 `light` 许可后调用 `get_*`。
 
 ---
 
@@ -2494,10 +2855,12 @@ class GatewayService:
 
 ### 11.1 解析流程
 
-1. `yaml.safe_load(text)` 得到纯数据树（仅 map/list/str/int/float/bool/null）。
-2. **在树上** 展开环境变量：只处理 **字符串标量值**（不处理键），把其中 `${ENV:NAME}` 替换为环境变量原文；不重新解析 YAML，因此口令中的 `#`、`:`、`"`、`*`、`!` 等字符不会破坏结构；变量缺失 → `ConfigError("missing env NAME")`（不输出值）。
-3. `msgspec.convert(tree, GatewayConfig)`：所有 Struct `forbid_unknown_fields=True`、`frozen=True`；未知键（含旧版 `shared_token`、Phase 2+ 的 `strategies`/`strategy_channels`/`admin`）一律拒绝。
-4. 交叉校验（§11.3），金额字符串转 e4。
+1. `yaml.safe_load(text)` 得到纯数据树（仅 map/list/str/int/float/bool/null）。语法错误 → `ConfigError("YAML parse error at line L, column C")`：只报行列号，不含 PyYAML 的问题描述与源行片段（该行可能是口令）。
+2. **在树上** 展开环境变量：只处理 **字符串标量值**（不处理键），把其中 `${ENV:NAME}` 替换为环境变量原文；不重新解析 YAML，因此口令中的 `#`、`:`、`"`、`*`、`!` 等字符不会破坏结构；变量缺失 → `ConfigError("missing env NAME")`（不输出值）。策略口令同样经此注入，例如 `secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}"`。
+3. `msgspec.convert(tree, GatewayConfig, strict=True)`：所有 Struct `forbid_unknown_fields=True`、`frozen=True`；`northbound`（§20）与 `strategies` 为已定义段（二者内部的未知键同样拒绝，`strategies.<id>.can_trade` 无默认值、缺失即错）；其余未知键（含旧版 `shared_token`、`admin`、`strategy_channels`）一律拒绝。schema 错误 → `ConfigError("config schema error at <字段路径>: expected <类型>, got <类型>")`（或 `missing required field '<键>'` / `unknown field`），只含字段路径、键名与期望类型，从不含取值；映射键只在为短标识符（≤ 31 字符，任何合法口令都更长）时出现在路径或"未知键"说明中。
+4. 交叉校验（§11.3），金额字符串转 e4；`load_config_text(text, *, env=None, platform=None)` 的 `platform` 缺省为 `sys.platform`（测试以 `"win32"`/`"linux"` 覆盖两个平台的校验分支）。
+
+**错误不回显输入**（D22）：步骤 1、3 的 `ConfigError` 在 `except` 块之外以 `from None` 抛出，`__cause__` 与 `__context__` 均为 `None`，不携带可能含源文本的异常链；交叉校验消息只含字段路径、主体标识（Agent/策略/账户 ID）与键名，从不回显取值（含口令、URL、地址与资金号）。加载发生在任何日志过滤器安装之前，因此不依赖过滤器；进程入口只打印 `str(exc)`、不打印回溯。
 
 ### 11.2 完整示例（`config/gateway.example.yaml`）
 
@@ -2578,11 +2941,100 @@ quotes:
   unsubscribe_linger_s: 60
   stale_after_ms: 10000
 logging: {dir: /var/log/qgw, level: INFO, json: true}
+northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
+  # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
+  listeners:
+    - url: "tcp://127.0.0.1:7201"          # 跨平台本机明文（只允许回环字面量；示例中唯一启用的监听）
+    # - url: "tls://10.8.0.5:7443"         # 局域网直连：显式启用，证书路径按部署替换
+    #   exposure: lan                      # tls/wss/带 proxy 的 ws 必填 lan | wan
+    #   tls:
+    #     cert_file: /etc/qgw/tls/server.crt
+    #     key_file: /etc/qgw/tls/server.key  # POSIX：属主为运行用户或 root，至多 0640
+    #     client_auth: optional              # none | optional | required（≠ none 时 client_ca_file 必填）
+    #     client_ca_file: /etc/qgw/tls/clients-ca.crt
+    #     crl_file: ""                       # 非空要求 client_auth ≠ none
+    #     min_version: TLSv1_3               # TLSv1_2 仅允许 exposure: lan
+    #     require_alpn: true
+    #   tuning: {sndbuf: 262144, lo_write_watermark: 65536, hi_write_watermark: 1048576}
+    # - url: "unix:///run/qgw/nb.sock"     # 仅 Linux/POSIX（win32 加载即拒绝）；父目录 0750 属 qgw 用户
+    #   unix: {mode: "0600", allowed_uids: []}   # mode 不得含 other 位
+    # - url: "npipe://./pipe/qgw-nb"       # 仅 Windows；npipe 段沿用 agent_listen.npipe 结构
+    #   npipe: {sddl: ""}
+    # - url: "wss://0.0.0.0:8443/qgw"      # 公网直连：exposure wan 强制 mTLS + TLS1.3，禁止 proxy
+    #   exposure: wan
+    #   tls: {cert_file: /etc/qgw/tls/server.crt, key_file: /etc/qgw/tls/server.key,
+    #         client_auth: required, client_ca_file: /etc/qgw/tls/clients-ca.crt}
+    #   tuning: {sndbuf: 65536, lo_write_watermark: 16384}
+    # - url: "ws://127.0.0.1:7280/qgw"     # 同机反向代理上游（proxy 只允许在回环 ws:// 监听）
+    #   exposure: wan
+    #   proxy:
+    #     trusted: ["127.0.0.1/32", "::1/128"]   # 非空且全为回环 CIDR
+    #     secret: "${ENV:QGW_PROXY_SECRET}"     # 规则同策略口令，且与全部 Agent/策略口令两两不同
+    #     cert_files: ["/etc/caddy/certs/gw.example.com.crt"]   # ≤ 4 个边缘证书
+    #   ws: {allowed_origins: [], max_handshake_bytes: 8192}
+  codec_preference: [msgpack, json]
+  hb_interval_ms: 1000                     # [200, 10000]
+  hb_timeout_ms: 10000                     # [3 × hb_interval_ms, 120000]
+  auth_timeout_ms: 5000                    # [1000, 30000]，自 accept 起
+  preauth_max_frame_bytes: 16384           # [4096, 65536]
+  max_frame_bytes: 1048576                 # [65536, 33554432]（入站）
+  limits:
+    local:  {max_total_connections: 64,  max_preauth_connections: 16, max_connections_per_source: 16}
+    remote: {max_total_connections: 256, max_preauth_connections: 32, max_connections_per_source: 8,
+             max_preauth_per_listener: 16}
+  auth_fail_ban: {max_failures: 5, window_s: 60, ban_s: 300, max_tracked_sources: 16384}
+  duplicate_probe_timeout_ms: 1500         # ≥ hb_interval_ms + 500
+  flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
+  session: {max_inflight_rpcs: 64, max_inflight_priority_rpcs: 16, rpc_rate_per_s: 200, rpc_burst: 400,
+            priority_rate_per_s: 50, priority_burst: 100, hi_queue_max_bytes: 16777216, lo_max_keys: 10000,
+            replay_hi_watermark_bytes: 1048576, replay_batch_max_bytes: 1048576,
+            inbound_frames_per_turn: 256, inbound_bytes_per_turn: 1048576,
+            inbound_misc_rate_per_s: 100, inbound_misc_burst: 200, close_flush_timeout_ms: 1000}
+  frame_cache_max_bytes: 16777216
+  agent_bound: {light_concurrency: 8, heavy_concurrency: 2}
+  min_account_refresh_ms: 1000
+  account_status_reconcile_s: 5            # [1, 60]
+  account_status_refresh_s: 30             # [5, 300]
+  startup_disconnect_grace_s: 30
+  tls_reload_check_s: 60                   # 0 = 关闭轮询（SIGHUP/API 仍可用）
+  tls_reload_timeout_s: 10
+strategies:                                # 北向调用方；northbound.listeners 非空时至少一个；strategies: {} 合法
+  alpha1:                                  # ^[A-Za-z][A-Za-z0-9_.-]{0,63}$，wb_ 前缀保留给 Workbench
+    secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}"  # tools/gen_token.py 生成；^[A-Za-z0-9_-]{43,256}$ 且 ≥ 16 种字符
+    allowed_accounts: [htsc_stock_01, htsc_credit_01]
+    can_trade: true                        # 必填，无默认
+    observe_all: false
+    allowed_ips: ["127.0.0.1/32", "::1/128", "local"]   # null = 不限；local 只匹配 unix/npipe；可加 "10.8.0.0/24"
+    tls_client_cert_sha256: []             # 非空即强制经验证客户端证书且指纹（64 位小写十六进制）匹配
+    cancel_on_disconnect: false            # true 要求 can_trade: true
+    disconnect_grace_ms: 3000              # [500, 600000]
+    duplicate_session: reject              # reject | replace
+    max_quote_symbols: 2000                # [0, 20000]
+    allow_download: false
 ```
+
+示例只启用本机 `tcp://127.0.0.1:7201`（无机器相关文件路径，Linux 与 Windows 均可加载并启动）；`tls`/`unix`/`npipe`/`wss`/受信代理 `ws` 以注释给出，启用时按部署替换证书路径与口令环境变量（`unix` 仅 POSIX，`npipe` 仅 Windows）。加载示例需注入 `QGW_AGENT_HTSC01_TOKEN`、`QGW_AGENT_GJ01_TOKEN` 与 `QGW_STRAT_ALPHA1_SECRET`。北向各段语义见 §20.2–§20.7。
 
 ### 11.3 交叉校验
 
-`node_id` 匹配 `^[0-9A-Z]$`；每个 `auth_token` ≥32 字符且全局互不相同；逻辑 `account_id` 匹配 `^[a-z0-9_]{1,32}$`；`(provider, broker_account_id, account_type)` 全局唯一；同一 Agent 内同一资金号只能出现一种类型；账户引用的 Agent 必须存在；`remark_max_len ≥ 11`；`zmq+*` 端点已移除，配置即报错，`agent_listen.zmq_allow_ips` 不再是合法键；`npipe://` 端点为规范形且管道名大小写不敏感去重，`agent_listen.npipe` 取值在范围内（§3.10.1）；`trading_hours` 格式正确且不重叠；`grace_ms ≥ 2 × requery_ms`；风控账户键必须是已配置的逻辑账户；金额字符串为非负十进制且 ≤4 位小数；`quotes.source_agents` 必须存在。
+`node_id` 匹配 `^[0-9A-Z]$`；每个 `auth_token` ≥32 字符且全局互不相同；逻辑 `account_id` 匹配 `^[a-z0-9_]{1,32}$`；`(provider, broker_account_id, account_type)` 全局唯一；同一 Agent 内同一资金号只能出现一种类型；账户引用的 Agent 必须存在；`remark_max_len ≥ 11`；`agent_listen.endpoints` 只接受 `tcp`/`npipe`（北向 `tls`/`ws`/`wss`/`unix` 出现即错）；`zmq+*` 端点已移除，配置即报错，`agent_listen.zmq_allow_ips` 不再是合法键；`npipe://` 端点为规范形且管道名大小写不敏感去重，`agent_listen.npipe` 取值在范围内（§3.10.1）；`trading_hours` 格式正确且不重叠；`grace_ms ≥ 2 × requery_ms`；风控账户键必须是已配置的逻辑账户；金额字符串为非负十进制且 ≤4 位小数；`quotes.source_agents` 必须存在。
+
+**北向监听（`northbound.listeners`，D6/D19，纯结构校验；文件存在性、权限与端口占用在 `start()` 时检查）**：
+
+- scheme 白名单 `NB_SCHEMES = {unix, npipe, tcp, ws, tls, wss}`；`zmq+*` → `ConfigError("… northbound does not support zmq")`；其他 scheme 拒绝。
+- 服务端 host 必须是规范 IP 字面量（`str(ip_address(h)) == h`）：拒绝主机名（含 `localhost`）、`127.1`/前导零、非规范 IPv6、IPv4 映射、zone、userinfo；`ws`/`wss` 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段。明文 `tcp`/`ws` 只允许 `127.0.0.0/8` 或 `::1`（无逃生开关）。
+- `exposure`：`tls`/`wss` 与带 `proxy` 的 `ws` 必填 `lan`/`wan`；其余监听恒 `local`（显式写 `lan`/`wan` 即错，写 `local` 允许）。`wan` ⇒ `tls.client_auth: required` 且 `tls.min_version: TLSv1_3`；`tls`/`wss` 必须有 `tls` 段且 `cert_file`/`key_file` 非空；`client_auth ∈ {none, optional, required}`，≠ `none` ⇒ `client_ca_file` 非空；`crl_file` 非空 ⇒ `client_auth ≠ none`；`min_version ∈ {TLSv1_2, TLSv1_3}`。
+- 段落归属：`tls` 只在 `tls`/`wss`，`ws` 只在 `ws`/`wss`，`proxy` 只在 `ws`（因此 `tls`/`wss`/`tcp` 带 `proxy` 即错），`unix` 只在 `unix`，`npipe` 只在 `npipe`（沿用 `agent_listen.npipe` 结构与范围），`tuning` 只在 `tcp`/`tls`/`ws`/`wss`。
+- `proxy.trusted` 非空且每项为回环 CIDR（`127.0.0.0/8` 内或 `::1/128`，拒绝映射地址）；`proxy.secret` 必填且满足策略口令规则；`proxy.cert_files` ≤ 4 项且非空路径。`ws.max_handshake_bytes ∈ [2048, 65536]`，`ws.allowed_origins` ≤ 64 项可打印 ASCII。
+- `unix`：win32 上加载即拒绝（提示改用 `npipe://`）；URL 路径为绝对路径、≤ 92 字节（§20.3）；`unix.mode` 匹配 `^0?[0-7]{3}$` 且无 other 位；`allowed_uids` 为非负 uid。
+- `tuning`：`sndbuf ∈ [16384, 8388608]`，`lo_write_watermark ∈ [1024, 16 MiB]`，`hi_write_watermark ∈ [lo_write_watermark, 64 MiB]`。
+- **端点冲突**：`agent_listen.endpoints` 与北向 TCP 类监听（`tcp`/`tls`/`ws`/`wss`）按 `(地址族, 端口)` 比较，同端口上地址相等或任一方为该族通配（`0.0.0.0`/`::`）即冲突；Agent 端点为主机名时与北向同端口一律冲突；北向内部同规则去重；端口 `0`（临时端口）不参与比较。`npipe` 名在 Agent 链路与北向之间大小写不敏感唯一；`unix` 路径唯一。南向既有端点解析不变。
+
+**北向全局数值**：`gateway_id` 匹配 `^[A-Za-z0-9_.-]{1,64}$`（缺省 `"qgw-" + node_id`）；`codec_preference` 1–2 项、去重、⊆ `{json, msgpack}`；`hb_interval_ms ∈ [200, 10000]`、`hb_timeout_ms ∈ [3 × hb_interval_ms, 120000]`、`auth_timeout_ms ∈ [1000, 30000]`、`preauth_max_frame_bytes ∈ [4096, 65536]`、`max_frame_bytes ∈ [65536, 33554432]`、`duplicate_probe_timeout_ms ∈ [hb_interval_ms + 500, 60000]`；`account_status_reconcile_s ∈ [1, 60]`、`account_status_refresh_s ∈ [5, 300]`；`auth_fail_ban`、`flap`、`agent_bound`（各 `[1, 64]`）、`min_account_refresh_ms ∈ [0, 60000]`、`startup_disconnect_grace_s ∈ [0, 3600]`、`tls_reload_check_s ∈ [0, 86400]`（0 = 关闭轮询）、`tls_reload_timeout_s ∈ [1, 300]` 为正的有界值；会话令牌桶速率 > 0、突发与在途上限 ≥ 1。
+
+**资源区间与依赖**（保证 D13/D16 的上界）：每个池 `max_preauth_connections ≤ max_total_connections`、`max_connections_per_source ≤ max_total_connections`；`remote.max_preauth_per_listener ≤ remote.max_preauth_connections`；`local.max_total_connections + remote.max_total_connections ≤ 2048`；`max_frame_bytes ≤ session.hi_queue_max_bytes`；`replay_hi_watermark_bytes + replay_batch_max_bytes ≤ hi_queue_max_bytes / 2`（二者各 ≥ 65536）；`frame_cache_max_bytes ∈ [replay_batch_max_bytes, 1 GiB]`；`lo_max_keys ∈ [100, 16384]`；`inbound_bytes_per_turn ∈ [65536, max(max_frame_bytes, 1048576)]`、`inbound_frames_per_turn ∈ [16, 4096]`；`hi_queue_max_bytes ∈ [1 MiB, 256 MiB]`。
+
+**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
 
 Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
 
@@ -2627,6 +3079,8 @@ timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mo
 ### 12.1 冻结范围
 
 未来以 Rust（`tokio + serde_json/rmp-serde + rusqlite`）重写中心 Gateway 时，**大 QMT Agent 与（〔P2+〕）策略端零改动**、**同一份 YAML 与同一个 `gateway.db` 直接复用**。为此冻结三类契约：线协议（§4.1 硬规则 + 本章 DTO）、配置（§11，纯 YAML 数据树 + 显式单位）、持久化（§7.2 DDL，只用 `INTEGER/TEXT`，JSON 列为 UTF-8 文本）。
+
+北向（策略接入）线协议同属冻结范围（§20.8–§20.9）：统一信封与 `own`、严格入站解码（深度 ≤ 32、任意深度重复键拒绝）、握手帧与规范转录 `T_c`/`T_s`（逐字节）、`bye` 原因组合、RPC 方法目录与全部北向 DTO。北向 DTO 位于 `qmt_gateway.domain.nb_wire`，其语言中立 JSON Schema（`northbound/nb_wire.schema.json`，由 `msgspec.json.schema_components()` 生成）是结果键、类型、必填/可选、默认值、`null` 可否、整数上下界与枚举值域的唯一权威；删除、改名或改变已有字段的类型与语义属破坏性变更，须提升协议版本，新增可选字段与新增 `t` 为兼容变更。
 
 ### 12.2 类型映射
 
@@ -2767,8 +3221,15 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | `broker_tag.csv` | (prefix, node, day, counter) → tag，及非法 tag 样本 |
 | `sample.db` | 执行 §7.2 DDL 并写入覆盖全部表的样本行的 SQLite 库 |
 | `config/*.yaml` | 合法配置与各类非法配置（含特殊字符口令） |
+| `northbound/frames/*.json`、`*.msgpack` | 北向会话期成对样本：事件帧（含 `own`/`pseq`）、`quote`、`account_status`、`replay_done`、`resync`、双向 `hb`、全部 `bye` 组合、26 个 RPC 方法各一对请求/成功响应、截断的 `cancel_all`、服务端发起的 `sys.ping`、典型错误应答（`data` 形状） |
+| `northbound/handshake/*` | 握手帧 JSON 正向样本（含真实 `proof`/`server_proof`）与必须得到 `E_BAD_FRAME` 的负向样本（MessagePack 握手帧、任意深度重复键、33 层嵌套） |
+| `northbound/manifest.json` | 每个北向帧样本的方向、`t`/`m`、`p` 与 `e.data` 的 schema 类型名、期望结果 |
+| `northbound/nb_auth_vectors.json` | 握手转录与证明（`K`、`params`、`T_c`、`proof`、`T_s`、`server_proof`）：全部转录字段单点变异、`null`≡省略、空纪元、`-1`/`-2` 游标、两个合成通道绑定候选、base64url 正负例（含非零尾比特） |
+| `northbound/ws_vectors.json` | RFC 6455 示例帧（掩码、分片、控制帧、126/127 长度头）、关闭帧、`Sec-WebSocket-Accept` 与 101 响应 |
+| `northbound/nb_wire.schema.json` | 全部北向线上类型的语言中立 JSON Schema（含嵌套复用的领域类型、方法与消息索引、错误 `data` 索引） |
+| `northbound/README.md` | 北向向量的比对方式与 schema 用法 |
 
-Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、msgpack 按解码后结构）通过；未来 Rust 实现以同一目录作为零侵入回归基线。
+Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、msgpack 按解码后结构）通过；未来 Rust 实现以同一目录作为零侵入回归基线。北向向量区分两种比对：转录、证明、base64url 与 WebSocket 成帧**逐字节**比对；常规 map 帧（JSON 与 MessagePack）按解码后的结构（键集合与取值）比对，不要求键序或整数宽度一致。向量中的通道绑定数据全部是合成字节（固定标签的 SHA-256），目录内不含任何证书或私钥（`T-NB-STA-04`）。`tools/gen_golden_vectors.py` 确定性生成全部文件（`sample.db` 的 `meta.db_uuid` 固定），重复运行不产生任何差异；`nb_wire.schema.json` 与 DTO 生成结果逐字节一致由 `T-NB-CON-08` 守护。
 
 ---
 
@@ -2781,8 +3242,8 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 | 组件 | 复用的 Phase 1 能力 | 新增依赖 |
 |---|---|---|
 | FastAPI 管理与调试面（§13.2） | `GatewayService` 全部方法、`CallerContext`、`GatewayError` | `fastapi`、`uvicorn` |
-| StrategyHub 策略接入层（§13.3） | `EventBus.attach`（§7.7）、`QuoteSink`、`DualPriorityScheduler`、传输层 SPI、协议层信封 | 无（UDS 用标准库） |
-| StrategyClient SDK（§13.3.5） | 协议层、传输层 SPI、DTO | `msgspec`（+ 可选 `pyzmq`，仅用于 split 的 XPUB 行情订阅，〔P2+〕） |
+| 北向策略接入层（Phase 2C，已移至 §20） | `EventBus.attach`（§7.7）、`QuoteSink`、`DualPriorityScheduler`、传输层 SPI、协议层信封 | 无（UDS/TLS/WebSocket 均用标准库；`websockets`/`cryptography` 仅 dev） |
+| 北向客户端 SDK（Phase 2C，§20.11） | 协议层、传输层 SPI、DTO | 无（`msgspec` 已是运行时依赖） |
 
 ### 13.2 管理面（FastAPI，Phase 2+）
 
@@ -2810,59 +3271,17 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 
 * REST 请求体中的价格/金额接受十进制字符串（如 `"10.23"`）或 `*_e4` 整数；响应只输出 `*_e4`。
 
-### 13.3 策略接入层（StrategyHub + SDK，Phase 2+）
+### 13.3 策略接入层（已移至 §20）
 
-#### 13.3.1 握手 `hello`
-
-```json
-{"v":1,"t":"hello","id":1,"ts_us":...,
- "p":{"strategy_id":"alpha1","auth_token":"...","client_instance_id":"c2a9...",
-      "accounts":["htsc_stock_01","htsc_credit_01"],
-      "last_seq_map":{"htsc_stock_01":1203,"htsc_credit_01":-1},"seq_epoch":"db-3b9e...",
-      "codecs":["msgpack","json"],"channel_mode":"multiplexed","sdk_version":"0.2.0"}}
-```
-* `last_seq`：`-1` 不补发；`0` 补发保留期内全部；`N` 补发 `seq > N`；`seq_epoch` 与 `meta.db_uuid` 不同 → 全部按 `-1` 处理并发 `resync`。
-* 校验：口令绑定 `strategy_id`；`accounts ⊆` 配置授权；同 `strategy_id` 已有会话按 `duplicate_session: replace|reject`。
-* 服务端构造 `CallerContext(caller_kind="strategy", allowed_accounts=配置, allowed_owners={strategy_id}, observe_all=配置)` 调用 Phase 1 领域服务，补发使用 `EventBus.attach`（§7.7），不需要任何新的一致性机制。
-
-#### 13.3.2 通道模式（见图 3）
-
-* `multiplexed`：单连接（`tcp://` 或 `unix://`），交易/回报 HI + 行情 LO 合并（§3.9）。
-* `split`：主通道为 `tcp://` 或 `unix://`，只承载 HI；行情通道二选一：① 原生 TCP/UDS 订阅流（第二条连接 `hello{role:"quote", session_id, quote_bind_token}` 绑定主会话，token 32B 随机、60s 有效、`compare_digest` 校验）；② ZMQ `XPUB/SUB`：两帧消息 `[b"q.<code>|", payload]`，心跳 `[b"q.__hb__|", …]` 每秒一次，尾部 `|` 防前缀误匹配；**不使用 `CONFLATE`**（全 socket 只留最后一条且不支持多帧，会丢其他标的）；`XPUB SNDHWM=20000` + SDK 消费侧合并。
-* **XPUB 安全**：未配置 CURVE 加密鉴权时只允许绑定 `127.0.0.1` 或 `zmqpub+ipc://`；权威订阅集合只来自已鉴权主通道的 `subscribe` RPC，XPUB 订阅消息仅作指标。
-* `QuoteStreamSink` SPI：`on_quote(snapshot)`、`drop(symbols)`、`close()`；`QuoteHub` 只面向该接口，不感知 XPUB/TCP 差异（ZMQ 细节封装在传输层插件内）。
+原 Phase 2+ 策略接入层草案（`hello` 握手、通道模式、策略消息目录、断线策略、SDK 接口与预留配置键）已整体作废，由 Phase 2C 北向设计取代，以 §20「北向协议层与传输层」为准：传输与端点暴露见 §20.1–§20.7，鉴权握手（服务端先发质询、全字段双向 HMAC、口令永不上线）见 §20.8，会话、消息目录与事件补发见 §20.9，断线策略、配置与运行时见 §20.10，客户端 SDK 见 §20.11。北向本期不做 `split` 双通道与 ZMQ XPUB（线上保留 `channel_mode` 字段），也不提供北向 `zmq+tcp`。原 `T2-HUB-*`/`T2-CH-*`/`T2-SDK-*`/`T2-DSC-*` 预留测试族由 `T-NB-*`（§17.9）取代；`T2-API-*` 仍随 §13.2 管理面预留。
 
 〔P2+〕若实现 `ZmqXPubQuotePublisher`，仅为独立行情通道引入新 extra（如 `quotes-zmq = ["pyzmq>=26"]`）。Gateway 的 ZMQ 实现限于 `qmt_gateway.transport.zmq_pubsub`，届时同步更新模块与 extra 的静态门禁并保留 `no-zmq-above-transport`。Windows 上仅配置 `zmqpub+*` 时才启用 Selector，并回归验证 TCP 服务端在该循环下的行为。未配置 CURVE 时仍限于回环地址或 IPC；Agent 无需安装 pyzmq。
-
-#### 13.3.3 策略消息目录
-
-| `t` | 方向 | 优先级 | seq | 说明 |
-|---|---|---|:-:|---|
-| `hello` / `hello_ack` | SDK↔GW | HI | | |
-| `ack` / `order_update` / `trade` | GW→SDK | HI | ✔ | `acc`、`seq`、`pseq` 信封字段；payload 见 §12.3 |
-| `replay_done` / `resync` | GW→SDK | HI | | 补发结束 / 需全量重建 |
-| `quote` | GW→SDK | LO（key=symbol） | | `QuoteSnapshot` |
-| `agent_status` / `risk_status` / `alert` | GW→SDK | HI | | 非持久化 |
-| `hb` | 双向 | HI | | GW→SDK 携带 `owner_heads:{acc: 该策略最后 seq}` 供端到端查漏 |
-| `rpc_req` / `rpc_resp` | 双向 | HI | | 方法与 §10 服务接口一一对应 |
-
-#### 13.3.4 策略断线策略
-
-默认 **只告警不撤单**（RB §1.7）；`strategies.<id>.cancel_on_disconnect: true` 时，断线 `disconnect_grace_ms`（3000）内未重连 → 以 `source=DISCONNECT` 撤销该策略自己的未终态订单（无合同编号者 DEFERRED）；会话被替换不触发；Gateway 重启后 `startup_disconnect_grace_s`（30）内未重连同样触发。
-
-#### 13.3.5 SDK 接口草案
-
-`GatewayClient(main_url, strategy_id, auth_token, accounts, channel_mode="auto", codecs=("msgpack","json"), seq_store_path=None)`：`start/close`、`place_order/cancel_order/cancel_all/query_*`、`subscribe(symbols, level="LEVEL_1")`、`get_snapshot`、回调 `on_order_update/on_trade/on_quote/on_ack/on_connection`；至少一次投递：先回调用户再推进并原子持久化 `last_seq_map`；`pseq` 链与 `hb.owner_heads` 双重查漏，异常即自动重连补发。
-
-#### 13.3.6 预留配置键与测试
-
-配置键 `strategies`、`strategy_channels`、`admin` 在 Phase 1 被 `forbid_unknown_fields` 拒绝，Phase 2+ 引入时以新的配置 Struct 版本加入。预留测试族：`T2-HUB-*`（hello、补发切换、重复会话）、`T2-CH-*`（`{tcp, uds} × {multiplexed, split}` 主通道矩阵、split 的 XPUB 主题隔离与安全绑定）、`T2-SDK-*`（至少一次、查漏自愈）、`T2-DSC-*`（断线撤单）、`T2-API-*`（REST 契约、错误包络、SSE 续传、`LEVEL_2` 400）。
 
 ---
 
 ## 14. 可观测性（Phase 1）
 
-* **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。
+* **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。Gateway 侧脱敏为终态文本过滤器（`qmt_gateway/redaction.py`，D22）：敏感集合 = Agent `auth_token`、策略 `secret`、`proxy.secret` 及各策略派生密钥 `K` 的 hex/base64url 形式；先渲染 `msg % args`、异常堆栈与 `stack_info` 再替换为 `***` 并写回；`GatewayApp.start()` 无论 `logging.dir` 是否为空都挂到根 logger、`qmt_gateway` 与 `qmt_gateway.*` 子 logger 的全部 handler 及 `logging.lastResort`，`stop()` 末步逐对移除；两个进程入口在配置加载后另装进程级过滤器，Web 入口在 uvicorn 配置日志后调用 `refresh_log_redaction()` 覆盖后加的 handler；JSON 格式器只输出固定字段（含脱敏后的 `exc`/`stack`）；`AlertSink` 保存前递归脱敏 `msg`/`data`。
 * **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
 * **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、资金报负债而合约为空、保留融资合约违反「合约 = 已还 + 未还」恒等式（金额/息费，容差 0.015 元）、或合约年利率越出 `[0, 1]`，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`/`identity_mismatch`/`rate_out_of_range`，每运行时实例每原因一次，只含计数与来源名）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
 * **Phase 1A Agent 隔离指标**：`sys.info` 返回 `foreign_account_events`、`stale_hook_drops`、`after_init_seen`、`accounts_claimed`（本实例当前认领数量）及 `abi`（1）。实例组件日志写入各自的日志与内存环，包级日志由进程当前日志所有者接收一次，交接后仍脱敏。
@@ -2879,7 +3298,8 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 ### 15.1 拓扑 A：Linux Gateway + Windows/VM 大 QMT（推荐）
 
 * Gateway：`uv sync [--extra uvloop]`；systemd 运行 `python -m qmt_gateway -c /etc/qgw/gateway.yaml`；Phase 1 **只开放 Agent 监听端口**（7101），没有任何 HTTP 端口。
-* 防火墙：7101 只允许 QMT 主机 IP；跨网段建议 WireGuard（首期不内建 TLS）。
+* 防火墙：7101 只允许 QMT 主机 IP；**Agent 链路**（Gateway↔`qmt_agent`）不内建 TLS，跨网段请用 WireGuard 等隧道承载（本条不因北向变更而改变）。
+* 北向（策略侧）跨主机接入与 Agent 链路无关，必须加密：局域网直连 `tls://`、公网直连 `wss://`（强制 mTLS + TLS1.3）或同机边缘代理终止 TLS 后经回环 `ws://` 上游，见 §20.4 与 §20.6；安全基线见 §15.4。
 * 时间：各机 NTP 同步仅影响日志对齐；正确性不依赖跨机时钟（TTL 用 Agent 本地单调钟，宽限期用 Gateway 时钟）。
 
 ### 15.2 拓扑 B：纯单机 Windows
@@ -2916,11 +3336,80 @@ nssm start qmt-gateway
 
 ### 15.4 安全基线
 
-口令仅经环境变量注入、每主体独立且互不相同；DB 文件 0600；日志脱敏；Agent 账户集合精确校验（防误登账户串单）；跨机 TCP 由防火墙或 WireGuard 限制访问，并保留鉴权失败封禁；预鉴权连接数与单 IP 连接数受限（§3.6）。
+口令仅经环境变量注入、每主体独立且互不相同（INV-15）；DB 文件 0600；日志脱敏；Agent 账户集合精确校验（防误登账户串单）；跨机 TCP 由防火墙或 WireGuard 限制访问，并保留鉴权失败封禁；预鉴权连接数与单 IP 连接数受限（§3.6）。
+
+**北向基线（Phase 2C，§20）**：
+
+* **加密与暴露**（INV-16）：明文 `tcp`/`ws` 只允许回环字面量；跨主机一律 `tls://`/`wss://` 或同机边缘终止 TLS。TLS1.3 为默认且是 `exposure: wan` 的唯一选择；TLS1.2（仅 ECDHE+AEAD 套件）只允许 `exposure: lan` 显式开启。`exposure: wan` 强制 `client_auth: required`（mTLS）；`lan` 可选 `none|optional|required`；`client_auth ≠ none` 须配 `client_ca_file`，吊销用 `crl_file`（要求 `client_auth ≠ none`）。公网可达主机上的直连监听必须声明 `wan` 并配合网络 ACL。
+* **口令与代理口令生成**：策略口令用 `uv run python tools/gen_token.py -n 1`；同机代理口令（`proxy.secret`，经 `X-QGW-Proxy-Secret` 携带）同样须高熵且与全部 Agent/策略口令两两不同，例如 `python -c "import secrets;print(secrets.token_urlsafe(32))"`，以环境变量（如 `QGW_PROXY_SECRET`）注入 Gateway 与边缘代理，永不写入仓库。
+* **证书生成**：所有证书与私钥都输出到**仓库外**目录（下例 `$HOME/qgw-pki`；生产建议 `/etc/qgw/tls`，属 Gateway 运行用户、`0700`），仓库中永不出现私钥（`T-NB-STA-04` 扫描全部已跟踪文件）。EC P-256、服务端 SAN 含 `127.0.0.1`、`::1`、`localhost`（按实际主机名/IP 追加）：
+
+```bash
+PKI="$HOME/qgw-pki"                      # 仓库外；生产可用 /etc/qgw/tls
+mkdir -p "$PKI" && chmod 700 "$PKI" && cd "$PKI"
+umask 077
+# 1) 私有 CA（同时作为 mTLS 客户端 CA）
+openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout ca.key -out ca.crt -days 3650 -subj "/CN=qgw-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+# 2) 服务端证书
+printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+  "extendedKeyUsage=serverAuth" "subjectAltName=IP:127.0.0.1,IP:::1,DNS:localhost" > server.ext
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout server.key -out server.csr -subj "/CN=qgw-server"
+openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out server.crt -days 825 -sha256 -extfile server.ext
+# 3) 客户端证书（mTLS，每个策略一张）
+printf '%s\n' "basicConstraints=critical,CA:FALSE" "keyUsage=critical,digitalSignature" \
+  "extendedKeyUsage=clientAuth" > client.ext
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout client.key -out client.csr -subj "/CN=alpha1"
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out client.crt -days 825 -sha256 -extfile client.ext
+# 4) 权限与核对
+chmod 600 ca.key server.key client.key && chmod 644 ca.crt server.crt client.crt
+openssl verify -CAfile ca.crt server.crt client.crt
+# 客户端证书指纹（strategies.<id>.tls_client_cert_sha256 / SDK 钉扎用，64 位小写十六进制）
+openssl x509 -in client.crt -outform DER | sha256sum | cut -d' ' -f1
+```
+
+`ca.key` 只用于签发，签发完成后应离线保存，不放在 Gateway 主机。按上述命令生成的材料已以 `T-NB-TLS-06` 同等流程核对：`tls://127.0.0.1` 监听（`client_auth: required`）接受 TLS1.3 + ALPN `qgw-nb/1` 的 mTLS 客户端、拒绝最高版本为 TLS1.2 的客户端。
+
+* **私钥权限**：POSIX 上 `key_file` 须属 Gateway 运行用户或 root 且至多 `0640`（`(st_mode & 0o037) == 0`，推荐 `chmod 600`），否则启动 `ConfigError`、重载 `TLS_RELOAD_FAILED`。Windows 不做模式检查，依赖 NTFS ACL，基线为"关闭继承，只保留 SYSTEM、Administrators 与 Gateway 服务账号"：
+
+```powershell
+$key = "C:\qgw\tls\server.key"           # 仓库外目录
+icacls $key /inheritance:r
+icacls $key /grant:r "*S-1-5-18:(R)" "*S-1-5-32-544:(F)" "$env:COMPUTERNAME\qgw-svc:(R)"   # SYSTEM、Administrators、服务账号
+icacls $key                              # 核对：只剩上述三项，无 Users/Everyone/Authenticated Users
+```
+
+* **证书轮换与吊销**：多文件更新经版本化目录符号链接原子切换（§20.4）；常规轮换 `kill -HUP <pid>` 或等待 `tls_reload_check_s`；吊销按"更新 CRL → `reload_tls(revoke_inflight=True)` → `close_sessions(client_cert_sha256=…)` → 新 CRL 覆盖后 `clear_revoked(...)`"顺序处置。
+* **反向代理**：只支持同机边缘（Nginx/Caddy）终止 TLS 后经回环 `ws://` 上游，边缘必须覆盖写单项 `X-Forwarded-For` 并携带 `X-QGW-Proxy-Secret`；示例与受支持拓扑见 §20.6。
+* **UDS**：套接字父目录专用（推荐 `/run/qgw`，`0750` 属运行用户），默认套接字权限 `0600`，可用 `unix.allowed_uids` 进一步限定对端 uid（§20.3）。
+
+### 15.5 运维手册：数据库备份恢复、降级后再升级与事件纪元轮换
+
+数据库真实路径（`database.path` 解析最终符号链接后）旁的 `<real_db_path>.lock` 是生命周期锁文件（运行期间被 Gateway 独占，勿删除；它不含数据，不必备份）。第二个 Gateway 或轮换工具在 Gateway 运行或启动期间一律以"database is in use"失败，不触碰数据库。
+
+**备份**：停机时复制 `gateway.db`（先确认已无 `-wal` 残留，或连同 `-wal`/`-shm` 一并复制）；在线备份用 `sqlite3 gateway.db ".backup /backup/gateway-YYYYMMDD.db"`。
+
+**从备份恢复（必须轮换纪元）**：旧快照与其事件序号守卫自洽，启动守卫无法识别；若不轮换，客户端持有的较新游标会在旧快照上静默跳过事件（这是"忘记轮换"的残余风险，只能由本流程消除）。步骤：
+
+```bash
+systemctl stop qmt-gateway                                   # Windows：nssm stop qmt-gateway
+cp /backup/gateway-YYYYMMDD.db /var/lib/qgw/gateway.db       # 同时删除目标处遗留的 gateway.db-wal / -shm
+uv run python tools/rotate_seq_epoch.py /var/lib/qgw/gateway.db   # 退出码 0 才继续
+systemctl start qmt-gateway
+```
+
+**降级到不含北向的旧版本后再升级**：旧版本的裁剪会删除 head 行、重启后从 `seq=1` 重编，或无视 `ev_low` 删除下界以上的行。再次升级时启动以 `ConfigError: event sequence guard mismatch: run tools/rotate_seq_epoch.py` 拒绝（任何北向客户端连上之前 fail-closed）；停机状态下执行同一工具后再启动。旧版本只追加、未裁剪时守卫自动通过并更新，不需要轮换。
+
+**工具行为**（`tools/rotate_seq_epoch.py <db>`）：持锁后在单个 `BEGIN IMMEDIATE` 事务内逐账户重算保留下界 `ev_low' = max(s, min(L, head + 1))`、重写 `seq_head:*` 与 `nb_seq_guard`、删除 `meta.db_uuid`，并在提交前复验守卫；从不删除事件行。输出逐账户一行 `<acc>: head=<head> ev_low <原值|-> -> <新值> no_longer_replayable=<n>`（`n` 为因下界上移而不可再补发的条数，非零时提示受影响策略以快照/查询对账）。退出码：`0` 成功；`2` 文件不存在或不是 Gateway 数据库；`3` 数据库被占用（先停 Gateway）；`4` 复验失败已回滚（数据库与纪元均未改变，保留现场并上报）。下次启动生成新纪元：旧纪元游标的客户端收到纪元 `resync{head+1}` 后只推送新事件，`earliest`（游标 0）客户端从新下界起补发。
 
 ---
 
-## 16. 性能预算（设计目标值，待 T-PERF 真机/基准验证）
+## 16. 性能预算（设计目标值，待 T-PERF / T-NB-PERF 真机/基准验证）
 
 | 阶段 | p50 | p99 |
 |---|---|---|
@@ -2933,6 +3422,23 @@ nssm start qmt-gateway
 | `resident timer` 驱动附加 | 距下一次定时拍的时间（华泰盘外实测 15.6ms 量化周期，§18.3） | |
 
 吞吐：Gateway 持续 ≥2000 单/秒（SQLite 约束）；Agent 行情上行 ≥20k 行/秒（批量成帧）。Agent 链路 HOL：行情洪泛 + Gateway 慢读取下，HI 帧入队到写出 p99 <5ms（TCP 与 npipe）。对账：10,000 委托 / 15,000 成交账户的周期对账，增量短路后每批主循环停顿 <5ms。
+
+### 16.1 北向性能冒烟（`T-NB-PERF-01..03`，Phase 2C）
+
+用例 `tests/perf/test_nb_perf.py`（`pytest -m perf -k nb_perf -s` 打印指标与测量边界）。**条件**：`GatewayService` + 北向 Hub（FakeClock、无 ticker，排除心跳/定时器干扰）+ 脚本化 Agent + 原始协议测试客户端（`tests/helpers/nb_client.py`，非 SDK）同进程、同一 asyncio 事件循环（默认 `_UnixSelectorEventLoop`，非 uvloop），经真实回环套接字通信——RTT 含两端 CPU、不含跨进程调度。**参考机实测**（2026-12-08）：AMD Ryzen 9 9900X（12C/24T）、Linux 7.0 x86_64、CPython 3.12.3、ext4/NVMe；区间为 6 次顺序运行与 4 进程并发运行的范围。目标值即 CI 断言阈值，取实测最差值的 3–5 倍（冒烟防回归，不是基准测试）。
+
+| ID | 指标 | 目标值（= 断言） | 参考机实测 | 测量边界 |
+|---|---|---|---|---|
+| T-NB-PERF-01 | 回环 `sys.ping` RTT p99（客户端发起：D17 优先通道、任何会话可调；D12 的服务端探测只在重复会话交接时出现，帧对相同、方向相反），预热 200 次后顺序 3000 次/传输 | `unix`、`tcp` 各 < 0.3 ms | `unix` p50 0.038 / p99 0.050–0.071 ms；`tcp` p50 0.040 / p99 0.055–0.073 ms；其中服务端份额 p99 0.016–0.024 ms | 客户端编码 `rpc_req` → 客户端 `on_frame` 解出对应 `rpc_resp`（同一 loop） |
+| T-NB-PERF-02 | `tls`（mTLS、TLSv1.3）`place_order` 网关内开销 p99，预热 100 单后顺序 1000 单，脚本化 Agent 并发回执 | < 1.5 ms（与上表"服务调用 → passorder p99 ≤1.5ms"一致） | p50 0.16 / p99 0.28–0.44 ms；其中北向自身（扣除 `GatewayService.place_order`）p50 0.035 / p99 0.07–0.10 ms，门面 p99 0.22–0.32 ms | 入站 `rpc_req` 信封解码完成（`NbRpcDispatcher.on_request` 入口）→ `rpc_resp` 入队（`NbSession.send` 返回）；含参数解码、检查、任务交接、OMS（校验/幂等/风控/SQLite 提交/写 Agent 链路）与结果编码；断言轮次暂停 WAL 自动检查点 |
+| 〃（生产 pragma，仅报告） | 同一路径，`wal_autocheckpoint=1000` | 不断言 | p50 0.15 / p99 4.4–4.9 ms：约 1.5% 请求（约每 48 单一次）在提交路径内承担 WAL 自动检查点 fsync（单次 4.4–4.8 ms）；偶发 gen2 GC 暂停 8–27 ms | 同上 |
+| T-NB-PERF-03 | 5 万事件补发吞吐：环形缓存清空（冷启动 SQL 路径，每批 ≤500 行，默认 1 MiB 补发预算），每编解码器各一次全量补发 | > 6,000 事件/s，且无漏、无重、有序 | json 22.9k–26.7k 事件/s；msgpack 45.5k–70k 事件/s | 客户端收到 `hello_ack` → 客户端解出 `replay_done`（含客户端逐帧解码） |
+| 〃 | 20 会话（10 json + 10 msgpack）× 300 symbol 行情扇出的编码次数 | 每次行情更新每编解码器恰 1 次（D14） | 900 次更新 → 1800 次编码（非按会话的 18000 次），18000 帧入队；同编解码器各会话收到的字节相同；各会话收敛到每个 symbol 最新值 | `QuoteHub.ingest_rows` → `NbQuoteFanout`（`encode_envelope` 计数） |
+| 〃 | 扇出同步开销（每次更新 → 20 个会话 LO 入队） | 每更新 < 0.14 ms（10 轮每轮 300 次更新均值的中位数） | 中位数 0.027–0.034 ms，最差轮 0.044 ms | `ingest_rows(300 行)` 墙钟 ÷ 300 |
+
+- **计时接缝**：`NbRpcDispatcher.timing_probe`（默认 `None`），非空时在 `"decoded"`（`on_request` 入口）与 `"enqueued"`（每个 `rpc_resp` 经 `NbSession.send` 入队后，含错误应答）两点回调 `probe(session, id, phase)`；生产路径每请求/应答只多一次属性判空。`nb_rpc_latency_us_p50/_p99`（D22）同样以 `on_request` 为起点，但用 Hub 时钟、在入队前取样。
+- **SQLite WAL 自动检查点**：`wal_autocheckpoint=1000` 页在提交路径上同步执行检查点（`synchronous=NORMAL` 下含 fsync），持续下单时约每 48 单一次、单次约 4–5 ms（参考机 NVMe）。上表"SQLite UoW 提交 p99 300µs"在持续下单时因此不成立，北向 `place_order` 的端到端 p99 随之由检查点决定；本变更不改动存储行为，由存储层后续评估（例如由 ticker 在空闲时执行 PASSIVE 检查点）。
+- **北向 HOL（估算，非验收项）**：`multiplexed` 单连接上，HI 帧前最多排着用户态 `lo_write_watermark` + 内核 `SO_SNDBUF`（+ TLS 记录缓冲），故 **HOL ≈ (`lo_write_watermark` + `sndbuf`) × 8 ÷ 链路带宽**（估算）。默认 64 KiB + 256 KiB、10 Mbps 链路约 262 ms；WAN 监听调为 `tuning: {lo_write_watermark: 16384, sndbuf: 65536}` 后约 66 ms。该式忽略内核实际缓冲（Linux 报告值为请求值的 2 倍）、TLS 记录、代理队列、已排队 HI、对端停读与重传，只作调参参考；验收只测可控边界：`T-NB-TRN-10`（LO 洪泛 + 慢读下 HI "入队 → 写入传输"进程内调度延迟 p99 < 5 ms，`tls`、`wss` 必测）。
 
 ---
 
@@ -3213,16 +3719,117 @@ nssm start qmt-gateway
 | §1.0 Phase 1 范围、`doc/design.md` 交付 | §0.1、§2、§10、§13、§19；本文 | T-STA-04、T-SVC-*、文档评审 |
 | §1.1 移除 miniQMT/xtquant | §2、§5 | T-STA-01 |
 | §1.2 传输层 SPI / 协议层 / 执行调度层、无慢定时器 | §3、§4、§5.3 | T-STA-02、T-TRN-*、T-AGT-05/11/12、T-PERF-01 |
-| §1.3 multiplexed / split、双优先级调度 | §3.9（Phase 1 用于 Agent 链路）、§13.3.2（策略链路） | T-SCH-*、T-TRN-05；〔P2+〕T2-CH-* |
+| §1.3 multiplexed / split、双优先级调度 | §3.9（Phase 1 用于 Agent 链路）、§20.7（北向 multiplexed；split 不做） | T-SCH-*、T-TRN-05；T-NB-TRN-10..13 |
 | §1.4 STOCK + CREDIT、opType 映射 | §6 | T-MAP-*、T-E2E-02 |
 | §1.5 部署与口令鉴权 | §4.4、§6.3、§15 | T-AUT-*、T-ACC-* |
 | §1.6 函数白名单 | §5.6、§5.7 | T-AGT-01/02/24 |
-| §1.7 风控、断线、Level-1 / Level-2 预留、分层命名 | §8、§9、§0.2、§13.3.4 | T-RSK-*、T-QTE-04、T-STA-05；〔P2+〕T2-DSC-* |
+| §1.7 风控、断线、Level-1 / Level-2 预留、分层命名 | §8、§9、§0.2、§20.10（北向断线策略） | T-RSK-*、T-QTE-04、T-STA-05；T-NB-DSC-* |
 | §2.1 下单幂等 | §7.4、§5.5 | T-DB-06、T-AGT-08、T-E2E-07 |
 | §2.2 先落库再转发、PRAGMA、重启恢复 | §7.1、§7.4、§7.10 | T-DB-01/03/04、T-REC-02 |
-| §2.3 账户 seq 与无损补发 | §7.6、§7.7、§13.3.1 | T-SEQ-*；〔P2+〕T2-HUB-* |
+| §2.3 账户 seq 与无损补发 | §7.6、§7.7、§20.9（北向补发） | T-SEQ-*；T-NB-EVT-* |
 | §2.4 broker_tag 认领、重连对账、防误判窗口 | §6.6、§6.7、§7.9 | T-TAG-*、T-REC-* |
 | §2.5 单 loop、Rust 零侵入替换契约 | §1.3、§4.1、§6.2、§11、§12 | T-STA-03、T-CON-*、T-FIX-* |
+
+
+### 17.9 北向协议层与传输层（Phase 2C，`T-NB-*`）
+
+测试函数名以小写 ID 开头（如 `test_nb_ws_35_bad_accept`），`pytest -k nb_ws_35` 恰好选中该用例；ID 语义以 `openspec/changes/northbound-protocol-transport/tasks.md` 为准。下表覆盖 `tasks.md` 中定义的全部 `T-NB-*` ID（传输、协议、握手、授权、事件、行情、断线策略、运行时、客户端 SDK（§20.11）、安全渗透、端到端与性能）；`T-NB-DOC-05` 以脚本校验追溯闭合，按 `tasks.md` 是否存在分两种模式且都不 skip：本地存在 `tasks.md` 时（完整模式）校验 `tasks.md` 定义、本表与 `pytest --collect-only` 三者 1:1 一致；`openspec/` 被 `.gitignore` 忽略，干净 Git 检出中没有 `tasks.md`（已跟踪模式），此时以本表展开后的 ID 集合为权威全集（非空、无重复）并与 `pytest --collect-only` 严格 1:1 比对。
+
+| ID | 级 | 用例 | 通过标准 |
+|---|---|---|---|
+| T-NB-STA-01 | S | `NB_ERROR_CODE_NUMBERS` 与 `ERROR_CODE_NUMBERS` 数值不相交、新增码不在 T-CON-08 清单；`E_DUPLICATE_SESSION`→1017、`E_SESSION_QUARANTINED`→1018 | 通过 |
+| T-NB-STA-02..06 | S | `02` `src/qmt_gateway/**` 不导入 `websockets`/`cryptography`；`03` `northbound/`、`sdk/` 无 `._app` 访问；`04` `git ls-files` 全部已跟踪文件无 PEM 私钥头；`05` `northbound/` 对 `core.*` 只导入 D1 白名单符号、无动态导入旁路（附违约样例）；`06` `fcntl/AF_UNIX/SO_PEERCRED/SIGHUP/O_DIRECTORY/O_NOFOLLOW/geteuid` 只在 `sys.platform != "win32"` 分支、`msvcrt` 只在 win32 分支（附违约样例） | 0 违例 |
+| T-NB-DOC-01 | S | §13.3 只含指向 §20 的摘要（无 `####` 子节）；任何代码块都不同时含 `hello` 与 `auth_token` | 通过 |
+| T-NB-DOC-06 | S | 文档代码块不含追加式 XFF 变量；每个 `nginx` 代理示例含 `proxy_set_header X-Forwarded-For $remote_addr;` 与 `X-QGW-Proxy-Secret`，每个 `caddyfile` 代理示例含覆盖写 XFF 与 `header_up X-QGW-Proxy-Secret`（附违约样例） | 通过 |
+| T-NB-PKI-01 | U | `tests/helpers/pki.py` 运行期生成的 EC P-256 CA/服务端/客户端/CRL 可被 `ssl.SSLContext` 加载、链校验通过、CRL 生效，无需 `openssl` CLI | 通过 |
+| T-NB-EP-01..08 | U | `Endpoint.parse`：`01` 合法矩阵、`02` IPv6 方括号与端口、`03` userinfo 拒绝、`04` zone 拒绝、`05` WS 路径 `..`/`//`/查询拒绝、`06` unix 路径规则、`07` 客户端 `tls`/`wss` 主机名允许、`08` 既有 `tcp`/`zmq+tcp`/`npipe` 解析逐字段不变 | 通过 |
+| T-NB-EP-09 | U | `allowed_schemes=NB_SCHEMES` 创建 `zmq+tcp` → `ConfigError` 且 `zmq` 未导入 | 通过 |
+| T-NB-LIM-01..11 | U | 准入票据：`01` 豁免只计总数与预鉴权、`02` 重绑定封禁/超限被拒且不计数、`03` 释放恰好一次、`04` 无跨监听豁免、`05` IPv6 `/64` 分桶不影响 `allowed_ips`、`06` 10 万伪造来源下两表 ≤ 16384、`07` 封禁与到期、`08` 旧 API 与 T-TRN-07 一致、`09` `admission_open=False` 拒绝且不计失败、`10` 每监听预鉴权子上限、`11` 单次插入清理 ≤ 64 项 | 通过 |
+| T-NB-TRN-01 | C | Fake npipe 会话安全上下文：`local_ipc=True`、`effective_ip=None`、`limiter_key="npipe:pid=<pid>"` | 通过 |
+| T-NB-TRN-02..06 | C | `02` `wait_hi_below` 总让出；`03` `tcp://[::1]:0` 收发且 `bound_address` 带方括号；`04` IPv4 映射地址规范化后进入 limiter；`05` FakeClock：未交接连接到期关闭、计一次失败、预鉴权归零；`06` `tcp` 与 Fake `npipe` 客户端 `pause_reading/resume_reading` | 通过 |
+| T-NB-TRN-07..09 | C | 跨传输矩阵（`unix`/`tcp`/`tls`/`ws`/`wss`/Fake `npipe`）：`07` 回调恰好一次且 payload 逐字节一致、`08` `set_max_frame_bytes` 生效、`09` 服务端读暂停/恢复 | 通过 |
+| T-NB-TRN-10..13 | C/P | `10` LO 洪泛 + 慢读下 HI "入队→写入传输"本地调度延迟 p99 < 5 ms（`tls`、`wss` 必测）、`11` 同键只保留最新、`12` HI 超限 `slow_consumer`、`13` 监听 `tuning` 水位生效 | 通过 |
+| T-NB-TRN-14 | C | Windows CI（Proactor 与 Selector）运行 `tls/ws/wss/npipe` 矩阵子集 | 通过 |
+| T-NB-TRN-15..18 | C | `15` 一次写入 10,000 个最小帧分多轮处理且他会话 `hb`/RPC 完成；`16` 带终止帧关闭按序写出后才关闭传输、之后 `send()` 丢弃；`17` 对端停读时 `close_flush_timeout_ms` 内中止；`18` 4 MiB 合法帧单轮完成、后续小帧按预算分轮 | 通过 |
+| T-NB-UDS-01..20 | C | UDS 安全绑定与对端凭据，逐 ID 与 §20.3 算法步骤对照（Linux；Windows 整组 skip） | 通过 |
+| T-NB-TLS-01..05、22、23 | U | `01` 上下文参数与无会话票据、`02` 指纹 = DER 的 SHA-256、`03` 私钥 0644 拒绝/0640 接受/Windows 跳过、`04` 重载失败保留旧快照且告警 60 s 限一次、`05` 读后身份复核之前替换证书被检测并整组重试、无证书/指纹错配；`22` 捕获后切换再切回：加载字节 = 被哈希字节；`23` 只发布最新代次、至多一个构建线程、`stop()` 后结果丢弃 | 通过 |
+| T-NB-TLS-06..17、24、28..31 | C | 接入闸门（§20.4）：`06` 默认拒 TLS1.2、`07` `lan` 允许 TLS1.2、`08` ALPN 缺失关闭且早到字节未处理、`09` required 无证书失败、`10` optional 无证书指纹为空、`11` CRL 吊销失败、`12` 握手超时计一次失败、`13` 零字节 EOF/重置不计、`14` 升级请求与 Finished 同飞行被完整处理、`15` 早到字节超限中止计失败、`16` 40 个失败握手后预鉴权归零、`17` 握手中停机计数归零；`24` 首次调度前取消票据恰好释放一次；`28` TLS 完成后零应用字节 EOF 不计失败；`29` 截止后、下一 `tick()` 前完成的握手不移交并计超时；`30` ALPN 规则（`wss` 接受 `None`、仅 `h2` 得 `400`、`tls` 未选中 `qgw-nb/1` 关闭）；`31` raw 首步前丢失 / 移交抛错时票据恰好释放 | 通过 |
+| T-NB-TLS-34 | C | PEM 多证书 CA 包 + PEM CRL 实际启动 `client_auth: required`；版本化目录符号链接切换到新 CRL 后重载生效；捕获期间切换触发重试、不发布混代快照 | 通过 |
+| T-NB-TLS-35 | U | 父目录句柄锚定捕获（§20.4；①–⑧ POSIX，⑨ 仅 Windows CI；版本目录 A/B 经 `current` 引用、四份材料同一父目录字符串 `…/current/<name>`、逐文件同尺寸，`cB` 只由 B 的 CA 签发、`cR` 只在 A 的 CRL 中吊销）：`①` 打开 A 的证书与私钥后切到 B、读完后复核前切回 A → 快照全为 A，A 的客户端证书握手成功、`cB` 与 `cR` 均失败；`②` 切到 B 并保持 → 锚点复核失败、整组重试 1 次后发布完整 B；`③` 证书 fd 打开后证书名被原子替换为同尺寸另一证书 → 复核失败重试，证书字节与指纹一致；`④` `key_file` 最终组件为符号链接或 FIFO → 启动 `ConfigError`、重载 `TLS_RELOAD_FAILED` 保旧，FIFO 不阻塞构建线程；`⑤` 打开前私钥名被换成 `0644` 同内容文件 → 按已打开 fd 拒绝；合并 PEM `0644` 启动 `ConfigError` 且只打开一次；`⑥` 切到同尺寸同 mtime（`cp -p`）的 B → 变化检测触发、重载后为 B；`⑦` `…/current/../client-ca.pem` 按内核真实解析（启动、重载与轮询一致）、同一 `raw_parent` 字符串恰一次 `O_DIRECTORY` 打开与一次读后 `os.stat`、`…/current` 与 `…/./current` 各自打开复核不归并、以 `/` 或 `/..` 结尾配置期 `ConfigError`；`⑧` 复核通过后（暂存加载期间）切到 B → 本次发布完整 A、下一次变化检测发布完整 B；`⑨` CRLF PEM 二进制捕获、长度等于文件大小、一次成功 | 通过 |
+| T-NB-TLS-18..21、25..27、32、33 | C | 热加载与吊销处置的 Hub 级 API（`reload_tls`、`close_sessions`、`clear_revoked`、`SIGHUP`）：轮换后新连接见新证书、错配私钥告警续服、代理证书候选重载、吊销关闭与入口拒绝、常规重载不影响在途、按监听隔离代次、吊销集合 4096 满 `E_BUSY` | 通过 |
+| T-NB-WS-01..12、40、41 | U | 升级解析（§20.5）：`01` 缺子协议 400、`02` Origin 403、`03` 路径 404、`04` 查询串 400、`05` 方法 405、`06` 版本 426、`07` 头部过大 431、`08` RFC 6455 Accept 示例向量、`09` 重复 `Origin`/`Host` 400、`10` 任何 `Content-Length`/`Transfer-Encoding` 400、`11` 扩展被忽略、`12` 缺 `Host` 400；`40` 9000 字节以终止符结尾的请求一次到达或任意切分均 431；`41` 错误响应不含任何请求头值（含代理口令） | 通过 |
+| T-NB-WS-13..30 | U | 帧状态机：`13..27` 见 §20.5 关闭码表；`28` 分片中插入 ping 回 pong 且正确重组、`29` 多个未答 ping 只回最近一个、`30` hypothesis 任意切分/变异不崩溃且行为一致 | 关闭码与 §20.5 一致 |
+| T-NB-WS-31..34、42..44 | C | `31` `wss` 经 TLS 闸门升级、`32` 预鉴权分片 16 KiB 上限、`33` 32 条慢速升级在截止时关闭各计一次失败、`34` 升级与数据帧同段到达时数据帧在 `on_connect` 后交付；`42` 待写事件、`bye`、Close(1009) 依序且 Close 后无帧（`auth_fail` 先于 Close(1008) 同理）；`43` 慢读时带 `bye` 的关闭在 `close_flush_timeout_ms` 内中止；`44` 升级完成恰在截止之后不写 `101` 并计超时 | 通过 |
+| T-NB-WS-35..39 | C | 客户端：`35` 错误 Accept 关闭、`36` 覆盖保留头/含 CR/LF 构造失败、`37` IPv6 `Host: [ip]:port`、`38` 钉扎不符时未写出任何应用字节、`39` 与 `websockets` 双向互通（含 1 MiB 消息与分片） | 通过 |
+| T-NB-PXY-01..08 | U | `transport/proxy.py`：`01` 最右不受信、`02` 缺失、`03` 空项、`04` 17 项、`05` 全受信均报错、`06` 非法字面量/端口/方括号/zone/主机名/前导零 IPv4 报错、`07` IPv4 映射与大写 IPv6 规范化、`08` 多个同名头按序拼接 | 通过 |
+| T-NB-PRO-01..04、36..38 | U/S | 北向信封与 codec：`own` 字段、严格入站解码（深度 ≤ 32、任意深度重复键）、`negotiate_codec_strict`、握手帧 `decode_json_strict_nodup`（§20.9） | 通过 |
+| T-NB-AUTH-01..08 | U | `protocol/nb_auth.py`：随机数与严格 base64url、`derive_key`、规范转录逐字节、证明与全候选常量时间校验（§20.8） | 通过 |
+| T-NB-CON-01..09、DOC-02、DOC-03 | S | `nb_wire` 契约、黄金向量与 JSON Schema、§20.9 样例帧严格解码、§11.2 示例 YAML 可加载 | 通过 |
+| T-NB-CFG-01..24、26、28、29 | U | `northbound`/`strategies` 配置交叉校验（D6/D19 全表）、`unix` 平台参数化、错误消息不回显取值（§11.3） | 通过 |
+| T-NB-CFG-25、27 | C | 示例配置以 `start_northbound` 启动且只绑定回环；取消注释的 `tls://` 段以临时 PKI 启动并以 `GatewayClient`（`channel_binding="required"`、`expected_gateway_id`）完成握手进入 `LIVE` | 通过 |
+| T-NB-EVT-01..06、27..31、36..38 | C | `begin_attach`/`continue_replay`、水位安全裁剪、纪元守卫 G1–G3、轮换工具与数据库生命周期锁；03/06/27/37 另以真实北向会话核验线上 `resync`（§7.7、§15.5） | 通过 |
+| T-NB-SVC-01..16 | C | 门面修正：查询下推、存在性统一、幂等冲突脱敏、`DISCONNECT` 撤单频控豁免、撤单 `DEFERRED` 回退与崩溃恢复核实（§7.5、§10） | 通过 |
+| T-NB-QTE-01..03、18..20、24 | C | `QuoteHub` 回滚范围、跨会话上游单飞与 `_confirmed_upstream`、`release_caller`；`account_cache` single-flight（§9） | 通过 |
+| T-NB-SEC-01、02、22..25 | C | 终态文本脱敏覆盖面、口令/派生密钥不入日志、入口 `ConfigError` 净化（§14） | 通过 |
+| T-NB-PRO-05..13 | C | 会话：`challenge` 立即下发、PREAUTH 截止恰计一次失败、关闭后缓冲帧不处理、`admission_closed`；心跳周期、`hb_timeout`、未知 `t` 计数、迟到 `rpc_resp`、`id` 越界 `bad_frame`（§20.8） | 通过 |
+| T-NB-AUTH-09..29、41..43 | C | 握手（§20.8 校验顺序表）：合法/重放/篡改、未知策略与错误口令等价工作量、结构错误 `E_BAD_FRAME`、失败延迟与恰好一次记账、授权错误不计失败、来源与钉扎、`fail_at` 时序 | 错误码与 §20.8 一致 |
+| T-NB-AUTH-30..40、44 | C | 重复会话与代际栅栏（§20.8）：reject/replace/supersede、存活探测、`E_DUPLICATE_SESSION`、翻动隔离、身份栅栏、提交点单次读钟与不可失败提交 | 通过 |
+| T-NB-PRO-14..27、39、40 | C/S | RPC 目录（§20.9）：乱序、在途重复 `id`、参数边界与值域、区间上限、`E_PAYLOAD_TOO_LARGE`、`cancel_all` 截断、未知方法；下单幂等 23..26；文档方法表反射比对 27 | 通过 |
+| T-NB-AUZ-01..17 | C | 授权与错误出口（D11）：owner 强制、交易权限先于查找、存在性隐藏逐字节相同、运维方法不暴露、下载作业映射、`observe_all` 只读、固定 `msg` 与 `data` 白名单 | 通过 |
+| T-NB-DOS-01..13 | C | 会话限额（D16）：`E_BUSY{rate/inflight/agent_busy}`、优先通道、`light`/`heavy` 许可持有到 Agent 请求结束、刷新合并、配额在途预留、`flood`、混合压力下本机策略重连与撤单时延 | 通过 |
+| T-NB-EVT-07..26、32..35 | C | 事件（§7.7、§20.9）：帧缓存字节一致与上限、`event_too_large`、纪元规则表、同轮次注册、单一轮转补发泵与发送前字节预算、HI 屏障、`owner_heads`/`account_heads` 仅 LIVE；`10` 服务端 `bye{event_too_large}` 且 SDK 进入 `FAILED` 不再重连 | 通过 |
+| T-NB-QTE-04..17、21..23 | C | 行情扇出与账户状态（§9、§20.9）：每编码一次编码、`q:<symbol>`、串行化订阅与回滚、本地释放、配额、`LEVEL_2`、`state_ver` 单调收敛与周期重发；`22` SDK 接受更大 `state_ver`、去重按会话重置 | 通过 |
+| T-NB-DSC-01..20 | C | 断线与启动宽限撤单（§20.10）：`deadline_mono` 唯一判据、先决策后激活、冻结集合、`existing/sent/deferred/skipped` 入队后判定、停机栅栏、吊销关闭计时 | 通过 |
+| T-NB-PRO-28..34、41..44 | C | 运行时（§20.10）：原子开放准入与回滚、停止顺序、ticker 子步骤隔离、手动 `tick()`、指标键集合有界、停机栅栏 `E_BUSY{stopping}`；入口 Web 令牌唯一性、端口占用逆序清理、SIGTERM 慢排空不撤单 | 通过 |
+| T-NB-PXY-09..16 | C | 代理流水线（§20.6）：`09` 非受信对端 403 且不解析转发头、`10` 口令缺失/错误 403 且告警限频、日志不含口令、`11` 合法链得到有效 IP、`12` 有效 IP 被封 403、`13` 超限 503、`14` 经代理安全上下文与通道绑定候选、`15` 同一边缘两访客封禁互不影响、`16` 代理监听 16 条慢速升级占满子上限后直连 `tls` mTLS 客户端仍被接纳 | 通过 |
+| T-NB-SDK-01..09 | C | SDK 连接校验：`01` 明文远程 URL 构造即失败、`02` 平台不支持 scheme 构造失败且运行期配置错误不重连、`03` 默认拒绝仅 TLS1.2 服务端且零应用字节、`04` 钉扎不符（tls/wss）零应用字节无升级请求、`05` 网关标识不符不发 hello、`06` challenge 重复键中止、`07` required 下 cb none 中止、`08` allow_none 放行、`09` server_proof 错误或 hello_ack 被篡改 → server_auth_failed 且纪元不持久化 | 通过 |
+| T-NB-SDK-10..14 | C | 任务模型：`10` 异步处理器阻塞且队列未满时 500 ms 内应答 sys.ping、`11` 空闲 30 s 不触发 hb_timeout（伪服务端与真实 Hub；无入站帧时对照触发）、`12` 读暂停 15 s 不自断且持续发 hb、恢复后存活计时重置、`13` 队列满（条数/字节/大量小帧）暂停读取且无事件丢失、`14` 行情处理器阻塞不延迟 order_update 且每 symbol 只收最新行情 | 通过 |
+| T-NB-SDK-15..19 | C | `15` 真实 Hub 三次断线（含他策略事件）不丢不重、`16` 自有链断裂（含会话首事件 pseq>base）重连、`17` 补发尾部缺失不推进到 H 并最终补齐、`18` hb.owner_heads 尾部缺失重连且 hb 按序比较、`19` -1 只要实时（含 observe_all）不误报 | 通过 |
+| T-NB-SDK-20..23 | C | `20` observe_all 他人事件缺失按连续性检出（事件与 hb.account_heads）、`21` observe_all replay_done.seq≠游标（大于/小于）检出、`22` resync 先回调 (acc,S,"server_resync")（三位置参数）后交付事件且游标为 S-1、纪元持久化、`23` observe_all 双向变化对每个已存账户回调 visibility_changed 且先于 on_event，之后才持久化 | 通过 |
+| T-NB-SDK-24..30 | C | 游标存储：`24` 崩溃后按持久化值补发（伪服务端与真实 Hub）、`25` 纪元切换中途崩溃后发 -2 并 on_resync、`26` 定时/replay_done/close 刷新串行且最终最新、`27` 他进程与同进程第二客户端锁冲突、`28` 损坏或身份不符启动失败不覆盖、`29` 写失败 FAILED、`30` Windows 首字节锁 | 通过（30 仅 Windows CI） |
+| T-NB-SDK-31..35 | C | `31` 默认 live 发 -1 且不补发历史（真实 Hub）、`32` earliest 省略纪元发 0 全量补发、`33` 真实 Hub 口令错误 240 s 内任意 60 s 尝试 ≤2、退避 30–32 s、从未被封禁、`34` 隔离按 retry_after_ms 等待、`35` bye{replaced}/{superseded} 进入 REPLACED 不再重连（含真实 Hub replace），鉴权前 bye 仅 revoked/server_stop 生效、其余按协议错误普通退避 | 通过 |
+| T-NB-SDK-36..39 | C | `36` on_event 异常 FAILED、游标不推进、不重连，重启后重投（另含 on_account_status 异常）、`37` 1200 symbol 按 500/500/200 重订阅且 LIVE 不等待（伪服务端与真实 Hub）、`38` 真实 Hub 行情源不可用时重订阅 E_QUOTE_SOURCE_UNAVAILABLE 回调、会话保持 LIVE，恢复后自动完成、`39` 未知 t（REPLAYING/LIVE）被忽略 | 通过 |
+| T-NB-SDK-40..45 | C | `40` BACKOFF 期间查询恢复后返回、`41` 下单断线 unknown 含自动 client_order_id 不重发且重试 duplicate、`42` 撤单本地超时 unknown 迟到响应丢弃、`43` FAILED 时交易 not_sent、`44` 重复 close 立即返回且任务与锁释放、`45` 两账户 replay_done 后 LIVE（伪服务端与真实 Hub） | 通过 |
+| T-NB-SDK-46 | C | 仅 msgspec/pyyaml 的隔离 venv 中导入 SDK 成功且不加载运行时模块 | 通过 |
+| T-NB-SDK-47..50 | C | `47` 队列达软上限时处理器内 get_positions 在响应后 1 s 内返回、`48` 1000×64 KiB 帧按 32 MiB 暂停且不超硬上限；有在途 RPC 时超硬上限以 client_overflow 重连、未推进游标补发不丢不重、`49` 消费任务检出缺口（事件/hb）后监督任务 join 本代再开下一代无自等待、`50` REPLAYING 期间 on_resync 内 query_orders 立即发出并返回，on_event 内 wait_ready/close/wait_closed 立即 SdkUsageError | 通过 |
+| T-NB-SDK-51..54 | C | `51` A 完成 B 未完成时崩溃（处理器异常与进程镜像两种）observe_all 不变、重启后 A、B 再次回调、`52` observe_all+earliest 无存储首连 seq=1 与空账户 replay_done{0} 进 LIVE（伪服务端与真实 Hub）、`53` -2 账户缺 resync 的 replay_done 不推进游标/纪元、普通退避后重连、`54` 真实 Hub 纪元变化：旧纪元账户 server_resync、新增 earliest 账户从 seq=1 补发 | 通过 |
+| T-NB-SDK-55 | C | 写线程替换期间取消：新写入等待旧写入结束、最终为新快照；close 返回前在途写入结束 | 通过 |
+| T-NB-SDK-56 | C | 鉴权前 E_SESSION_QUARANTINED{86400000} 至多等待 120.5 s；字符串/小数/负数/越界/布尔/缺失/多键按协议错误普通退避 | 通过 |
+| T-NB-SDK-57 | C | 补发阶段同一游标连续 3 次确定性失败（超长长度前缀、WS 超长帧/1009/1002、同一 seq 缺口）→ FAILED("no_progress") 且停止重连；bye{event_too_large} 立即 FAILED | 通过 |
+| T-NB-SDK-58 | C | 后台重订阅批次在途时退订 600000.SH，批次失败重试不再订阅且不再收到其行情；整体拒绝不移除此前已订阅 symbol | 通过 |
+| T-NB-SDK-59 | C | cancel_all 入队后断线 unknown、重连不重发；文档不宣称可安全重复 | 通过 |
+| T-NB-SDK-60 | C | 无进展精确计数：LIVE 后断网 5 次、hello_ack 后 replay_done 前断开 5 次均不计数；确定性失败间夹普通断线第 3 次才 FAILED；replay_done 通过清零；A/B 账户与纪元切换前后不合并；-1 账户断线从不计数；统计列表有界 | 通过 |
+| T-NB-SDK-61 | C | max_frame_bytes=8 MiB：4 MiB 事件帧完整交付，随后 rpc_resp 在下一轮完成，300 小帧分轮（≤256 帧/1 MiB）全部处理，无进展计数不变 | 通过 |
+| T-NB-SDK-62 | C | 公开参数 `ws_headers`（§20.11）：`tls://`/`tcp://`/`unix://` 传非空值构造即 `ConfigError` 且不重连；保留头大小写变体（`Sec-WebSocket-*`、`Origin`、`Host`）、`X-QGW-Proxy-Secret`、值含 CR/LF/NUL、其他控制字符（`\x01`、`\x7f`）或非 ASCII（全角破折号、`é`、零宽空格）、裸 `str`/`bytes` 容器、非二元组元素或非 `str` 键值 → 构造即 `ConfigError`（`str`/`repr` 不含头值）且未发起连接，直接构造 `WsClientTransport` 同样拒绝；`Bearer\tabc 123` 等可见 ASCII + SP + HTAB 值构造成功并逐字节出现在升级请求中；`wss` 钉扎匹配时首连与断线重连的升级请求都携带全部自定义头，钉扎不符时服务端在 TLS 握手后未收到任何应用字节；`repr(client)` 与日志不含头值 | 通过 |
+| T-NB-SEC-03 | C | WireCapture 捕获 unix/tls/wss 完整握手、RPC 与心跳（原始客户端与 SDK 各一轮）的应用层明文帧并扫描口令与 K | 各腿帧序列非空且两端一致；口令与 K 的原文/hex/base64/base64url（含任意对齐）均不出现 |
+| T-NB-SEC-04 | C | 反射/伪服务端：伪 Gateway 把客户端 proof 原样作为 server_proof，或以他口令密钥计算；服务端侧以截获 server_proof 或服务端标签 HMAC 作为 proof | SDK server_auth_failed、关闭连接、不进入 REPLAYING、纪元不持久化（正确密钥对照 LIVE）；服务端 E_AUTH_FAILED |
+| T-NB-SEC-05 | C | 受信伪造 CA 证书中间人终止 tls/wss 并转发到真实服务端 | E_AUTH_FAILED（proof）、无会话；中继明文无口令/K；重放截获 hello 失败；透明中继对照成功 |
+| T-NB-SEC-06 | C | 中间人把 challenge.cb_type 改写为 none（直连 tls/wss 与代理边缘之前） | 服务端按自身 cb_type 与候选校验，E_AUTH_FAILED；轮换重叠期边缘证书对照成功 |
+| T-NB-SEC-07 | C | 代理证书轮换重叠期（cert_files 新旧两张），SDK 经边缘 A/B 连接 | 两者均 LIVE；proof 与 server_proof 仅对所见候选成立；列表外证书 E_AUTH_FAILED |
+| T-NB-SEC-08 | C | allow_none 经边缘之后的篡改中继逐一改写 hello_ack 受保护字段（含 server_proof） | SDK 全部 server_auth_failed、无会话、伪造与真实纪元均不持久化；改 server_us 与未篡改对照 LIVE |
+| T-NB-SEC-09 | C | 同一来源连续 5 次错误证明 | 封禁并告警 AUTH_FAIL_BAN{northbound,local}，封禁期 accept 即关、到期恢复；同机 Agent 链路保持、重连被接纳、订单可达 |
+| T-NB-SEC-10 | C | 受信代理后单访客连续失败 | 该访客升级 403、无会话；同代理其他访客鉴权成功、既有会话不受影响；代理本机地址未被封 |
+| T-NB-SEC-11 | C | 钉扎策略口令泄露但无钉扎证书（单向 TLS、他证书 mTLS、unix、经代理） | 均 E_AUTH_FAILED，与错误口令响应除 ts_us 外一致、同延迟、计入失败；钉扎证书对照成功 |
+| T-NB-SEC-12 | C | 慢速 TLS / WS 升级 / hello 三阶段持续推进 | 截止前 1 ms 均存活，统一截止时同时关闭（无 101/auth_fail），各计一次失败且不重复 |
+| T-NB-SEC-13 | C | 预鉴权超大帧（tcp/unix/tls/ws/wss，含 4 GiB 与 2^40 声明长度） | 仅凭帧头立即关闭（WS 1009），计一次 bad_frame；后随 8 MiB 时堆峰值增长 < 2 MiB |
+| T-NB-SEC-14 | C | 32 条慢速连接占满 remote 预鉴权池时本机 unix 策略断线重连 | 第 33 条 remote 被拒；本机重连成功；越过宽限仍无断线撤单、Agent 无撤单 |
+| T-NB-SEC-15 | C | 同一 /64 内 IPv6 地址轮换 | 共享单来源上限（第 9 个 503）与失败计数（封整个 /64，403）；allowed_ips 仍按 128 位；其他 /64 不受影响 |
+| T-NB-SEC-16 | C | 同机进程无代理口令伪造 XFF / Forwarded / X-Real-IP | 固定 403、无会话、不计失败、告警限流；改走本地监听按真实地址鉴权失败；真实边缘成功 |
+| T-NB-SEC-17..20 | C | 配置层渗透：非回环明文、主机名/非规范/映射/zone/userinfo；wan 无强制 mTLS 或降级 TLS；口令格式/多样性/重复；tls/wss/tcp 配 proxy | 真实入口退出码 2、单行净化消息、无端口绑定、消息与异常链不含口令；运行期 wan 只放行 mTLS1.3，直连监听忽略转发头 |
+| T-NB-SEC-21 | C | umask 0022 新进程：运行期 PKI + TLS 组件流程 + T-NB-STA-04 | 私钥 0600、0644 私钥被拒、mTLS 握手与 RPC 成功、跟踪文件无私钥；Windows CI 跳过模式检查 |
+| T-NB-E2E-01..04、06 | E | 真实栈（GatewayService + 北向 + 脚本柜台 Agent + SDK）分别经 `01` unix、`02` npipe(Fake)、`03` tcp、`04` tls（mTLS）、`06` wss（`05` 经 P1 边缘代理见下行，共用同一故事驱动）跑完整故事：鉴权 → 下单 → 回报（ack/order_update/trade）→ 撤单 → 断开 → 期间产生事件 → 重连补发 → 游标持久化 → 新 SDK 实例续传 → Gateway 重启（同库同地址）续传 | 两个 SDK 实例与重启全程事件 seq 恰好一次、与库中本策略事件一致且 1..N 连续；每次 hello 携带已处理游标与同一纪元；存储末值 = N；无 resync；各传输会话安全上下文符合预期 |
+| T-NB-E2E-05 | E | P1 拓扑：SDK 以 wss 连测试内边缘（运行期 PKI、仅 TLS1.3），边缘覆盖写单项 XFF 并注入代理口令转发至回环 ws 代理监听（cert_files = 边缘证书） | required 通道绑定成功（候选 = 边缘叶证书）；SDK 从不持有代理口令；客户端伪造 XFF/Forwarded/X-Real-IP/口令不被采信，会话地址 = 边缘所见真实地址（allowed_ips 精确放行）；TLS1.2 客户端被边缘拒绝 |
+| T-NB-E2E-07 | E | cancel_on_disconnect 策略在 wss 上被强制断网（双向 RST） | 宽限前 1 ms 无撤单；到期 tick 决策并撤单、柜台恰收一次（来源 DISCONNECT）；重连补发含该撤单 ack（cancel_uid 一致）与 CANCELLED，无漏无重 |
+| T-NB-E2E-08 | E | 有未结订单时 Gateway 重启（同库） | server_stop 不武装断线宽限；新进程准入时武装 startup 计时；到期前无撤单、到期撤单一次；SDK 补发看到撤单 ack 与 CANCELLED |
+| T-NB-E2E-09 | E | 次交易日全量裁剪（仅余水位行）并重启 | head 保持、新事件 seq 接续（重启对账的 EXPIRED 事件经补发送达）；SDK 续传无 resync、1..N 无漏无重；无存储 earliest 客户端得 resync{low}（对照） |
+| T-NB-E2E-10 | E | cancel_all 撤销 A 后响应丢失（注入断线），随后下单 B | SDK 报 outcome=unknown 且不自动重发（请求计数 1、柜台只撤 A），B 保持 ACCEPTED；调用方显式再调 cancel_all 才撤 B |
+| T-NB-E2E-11 | E | cancel_order{client_cancel_id} 响应丢失后以同一键重试（撤单未完成时与完成后） | unknown 含 client_cancel_id；重试均返回首个 cancel_uid，撤单记录仅一行，柜台只收到一次撤单 |
+| T-NB-PERF-01 | P | 回环 `unix`/`tcp` 上客户端发起 `sys.ping` RTT p99（顺序 3000 次；边界：客户端编码请求 → 客户端解出应答，同一 loop） | 各传输 p99 < 0.3 ms 并打印指标 |
+| T-NB-PERF-02 | P | `tls`（mTLS）上 `place_order` 网关内开销 p99（边界：入站帧解码完成 → `rpc_resp` 入队，`NbRpcDispatcher.timing_probe`；WAL 自动检查点不在断言窗口内，生产 pragma 结果另行打印） | p99 < 1.5 ms 并打印指标 |
+| T-NB-PERF-03 | P | 5 万事件冷补发吞吐（json/msgpack）与 20 会话 × 300 symbol 行情扇出编码次数 | 补发 > 6000 事件/s 且无漏无重；每次更新每编解码器恰 1 次编码；扇出每更新中位数 < 0.14 ms |
+| T-NB-DOC-04 | C | README SDK 示例按注释中的替换规则（URL/口令环境变量/工作目录）在回环 `tcp://` 上原样执行：wait_ready 进入 LIVE、下单到达脚本 Agent、close 写出游标文件 | 通过 |
+| T-NB-DOC-05 | S | `tools/check_nb_traceability.py` 双模式（均不 skip、缺少 `tasks.md` 不报错）：**完整模式**（本地存在 `tasks.md`）[a] tasks.md 每个 `T-NB-*` 恰定义一次、引用均已定义、族清单一致，[b] §17 表行恰覆盖全部 ID 且无多余/重复，[c] `--collect-only -q` 每个 ID 恰一个 `test_<id>_` 函数且 `-k` 只选中它、无未知 ID 测试，[d] tasks.md `-k` 无方括号/正则/范围写法；**已跟踪模式**（干净 Git 检出无 `openspec/`）以本表展开集合为全集（非空、每 ID 恰一次）并与收集到的 `T-NB-*` 测试 1:1 相等；两种模式各以合成违约样例自证检出缺漏/孤儿/重复，并以同一次收集结果在只含已跟踪 `doc/design.md` 的模拟干净检出目录中实跑已跟踪模式 | 0 违例 |
+| T-NB-PRO-35 | C | 未配置 `northbound` 经生产入口（`load_entry_config` → `run_gateway`）启动：进程监听套接字只增加 Agent 端点（Linux `/proc` inode 匹配，其余平台 `SO_ACCEPTCONN`）、无 unix 监听/套接字文件；新增 asyncio 任务与变更前基线（仅 `qgw-ticker`）及裸 `GatewayService.start` 逐名一致、无 `nb-*`/northbound 协程；`start_northbound` 返回 `None` 且未构造 Hub/Handle、未装 `SIGHUP`；停止后全部释放 | 通过 |
 
 ---
 
@@ -3394,3 +4001,975 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | M5 | RiskEngine、QuoteHub、`GatewayService`、配置加载与主入口 | T-RSK、T-QTE、T-SVC、T-CFG、T-E2E-03/04/05/08 绿 |
 | M6 | 契约黄金向量、混沌测试、性能基准、部署脚本（systemd/NSSM）、`tools/package_agent.py` | T-CON、T-STA、T-E2E-06/07、T-PERF 达标 |
 | M7 | `tools/qmt_probe` 在目标券商大 QMT 实测，关闭 VERIFY 项并定型默认配置（历史：后续 T-23 已收敛为 resident-only） | VERIFY 清单逐项结论入库 |
+
+---
+
+## 20. 北向协议层与传输层
+
+本章是 Phase 2C 北向（策略侧）接入的定稿设计，取代 §13.3 的作废草案。设计依据为 OpenSpec 变更 `northbound-protocol-transport`（`design.md` D1–D25 与 `specs/northbound-{transport,security,protocol,client-sdk}`）；`Dnn` 指该设计的决策编号。§20.1–§20.10（传输层、端点暴露与准入、握手、会话与消息、断线策略与运行时）与 §20.11（客户端 SDK）均已实现。
+
+### 20.1 架构与分层
+
+```mermaid
+flowchart LR
+  subgraph HOST["Gateway 主机"]
+    subgraph GW["qmt-gateway 单进程单 loop"]
+      NB["northbound.NorthboundHub<br/>会话/鉴权/RPC/补发/行情扇出/断线策略"]
+      SVC["GatewayService（门面）"]
+      CORE["core：OMS · EventBus · QuoteHub · RiskEngine · AgentManager"]
+      NB --> SVC --> CORE
+    end
+    L1["本机策略<br/>GatewayClient"] -->|"unix:// | npipe:// | tcp://127.0.0.1 | ws://127.0.0.1（local 准入池）"| NB
+    RP["同机边缘 Nginx / Caddy<br/>终止 TLS（TLS1.3/可选 mTLS）<br/>覆盖写单项 X-Forwarded-For"] -->|"ws://127.0.0.1:7280/qgw<br/>X-QGW-Proxy-Secret + 单项 X-Forwarded-For（remote 准入池）"| NB
+  end
+  LAN["局域网策略机"] -->|"tls://gw:7443（TLS1.3，可选 mTLS；remote 准入池）"| NB
+  WAN1["公网策略机"] -->|"wss://gw:8443/qgw（TLS1.3 + 强制 mTLS；remote 准入池）"| NB
+  WAN2["公网策略机（拓扑 P1）"] -->|"wss://gw.example.com/qgw"| RP
+  CORE -->|"既有 Agent 链路（零改动，独立准入实例）"| AG["qmt_agent（Py3.6）"]
+```
+
+**分层**（import-linter `layers` 契约全文见 §2.2）：`web → northbound → service → core → storage → (protocol | domain) → transport`。
+
+* `qmt_gateway.northbound` 位于 `web` 与 `service` 之间：Hub 必须经 `GatewayService` 门面（审计、可见性、`get_order`/`read_events` 校验）访问核心，`northbound-through-service-facade` 契约禁止其导入 `app`、`storage`、`core.agent_manager/account_cache/reconciler/refdata/risk` 与 `sdk`；对 `core.*` 的符号级白名单由 `T-NB-STA-05` 以 AST 补足。
+* `qmt_gateway.sdk` 不在 `layers` 中，只依赖 `protocol`、`domain`、`transport`（`sdk-client-boundary`）；Gateway 运行时任何模块都不得导入 `sdk`（`gateway-runtime-no-sdk`）。
+* 北向线上 DTO 放 `domain/nb_wire.py`，握手转录与 HMAC 放 `protocol/nb_auth.py`，二者互不导入（§20.8）。
+* 运行时依赖仍只有 `msgspec`、`pyyaml`：TLS 用标准库 `ssl`，WebSocket 为自实现 RFC 6455 子集；`websockets`、`cryptography` 只在 dev 组（互通基准、测试 PKI），被 `core-runtime-no-web-deps`、`sdk-client-boundary` 与 `T-NB-STA-02` 禁止导入。`northbound`、`sdk` 禁止 `threading`（`T-STA-03`）；平台相关名字只在对应 `sys.platform` 分支出现（`T-NB-STA-06`）。
+* Hub 与 SDK 只经 `registry.create_server/create_client(..., allowed_schemes=NB_SCHEMES)` 构造传输，白名单外 scheme 在任何动态导入之前 `ConfigError`，北向运行路径不可能加载 ZMQ（`T-NB-EP-09`）。
+
+**传输层模块**（北向变更新增或修改）：
+
+| 模块 | 职责 |
+|---|---|
+| `transport/spi.py` | `Endpoint.parse` 北向 scheme 与 IPv6；`SessionSecurity`；`PeerSession.send -> bool`、`close(reason, terminal=)`、`accepted_mono`/`limiter_key`/`security()`；`ServerTransport.tick()`；`ClientTransport.security()/pause_reading()/resume_reading()`；`TransportOptions` 北向字段（§3.2） |
+| `transport/limits.py` | `AdmissionTicket` 与 `admit/rebind/mark_authenticated/release/record_auth_failure/bucket`；`admission_open`；每监听预鉴权子上限；IPv6 `/64` 分桶；有界失败/封禁表（§20.7） |
+| `transport/tcp.py` | `_on_bytes()`/`_wire_bytes()` 钩子；票据化准入；按地址族建 socket（IPv6 `V6ONLY`、`bound_address` 加方括号）；`_TlsAcceptGate`（§20.4）；入站每轮工作预算；有序优雅关闭；`wait_hi_below()` 总让出；`tick()` 预就绪连接截止 |
+| `transport/tls.py` | `TlsServerSettings`、`TlsContextHolder`、`ProxyCertHolder`、`RevokedFingerprints`、`TlsClientSettings`、`build_client_context()`、指纹工具（§20.4） |
+| `transport/ws.py` | 升级解析器、帧编解码状态机、`WsPeerSession`、`WsServerTransport`、`WsClientTransport`（§20.5） |
+| `transport/unix.py` | `UnixServerTransport`、`UnixClientTransport`；win32 同名占位类（§20.3） |
+| `transport/proxy.py` | CIDR 集合、XFF 条目解析与规范化、严格最右不受信、代理口令常量时间比较（纯函数，§20.6） |
+| `transport/npipe.py` | `NpipePeerSession.security()`（`local_ipc=True`、`limiter_key="npipe:pid=<pid>"`）、票据化准入、客户端真实 `pause_reading/resume_reading` |
+| `transport/registry.py` | 注册 `tls`、`unix`、`ws`、`wss`；`allowed_schemes` 白名单 |
+
+### 20.2 端点与暴露
+
+**scheme 矩阵**（`NB_SCHEMES = {"unix","npipe","tcp","ws","tls","wss"}`；北向配置出现 `zmq+*` 即 `ConfigError("northbound does not support zmq")`；`agent_listen.endpoints` 仍只接受 `tcp`/`npipe`）：
+
+| scheme | 服务端 | 客户端 | 机密性 | 准入池 | `exposure` | 典型用途 |
+|---|:-:|:-:|---|---|---|---|
+| `unix:///abs/path` | ✔ | ✔ | 内核 IPC + 套接字权限 `0600` | local | 恒 `local` | Linux 同机最低延迟（win32 拒绝） |
+| `npipe://./pipe/<n>` | ✔（复用 §3.10） | ✔ | 内核 IPC + DACL | local | 恒 `local` | Windows 同机 |
+| `tcp://127.0.0.1:p` | ✔（仅回环） | ✔（仅回环） | 无 | local | 恒 `local` | 同机通用、调试 |
+| `ws://127.0.0.1:p/path`（无 `proxy`） | ✔（仅回环） | ✔（仅回环） | 无 | local | 恒 `local` | 同机非 Python 客户端 |
+| `ws://127.0.0.1:p/path`（有 `proxy`） | ✔（仅回环） | — | 边缘 TLS 由同机代理承担 | remote | 必填 `lan`/`wan` | 同机 Nginx/Caddy 上游（§20.6） |
+| `tls://host:p` | ✔ | ✔ | TLS1.3（可 mTLS） | remote | 必填 `lan`/`wan` | 局域网/公网直连最低开销 |
+| `wss://host:p/path` | ✔（禁止 `proxy`） | ✔ | TLS1.3（可 mTLS） | remote | 必填 `lan`/`wan` | 公网直连、穿越企业代理/CDN 的客户端侧 |
+| `zmq+tcp`（北向） | ✘ | ✘ | — | — | — | 否决：无单连接准入，无法承载预鉴权限额与 mTLS 身份 |
+| `split` / XPUB | ✘ | ✘ | — | — | — | 推迟（线上保留 `channel_mode`） |
+
+`tls` 是零额外解析的长度前缀流（与 Agent 链路相同的 4B 成帧），延迟最低；`wss` 穿越 NAT、企业 HTTP 代理与 CDN，并让非 Python 客户端以标准库接入。二者共享 TLS 上下文持有者、接入闸门、准入与协议层。
+
+**明文暴露守卫**（配置期判定，无 DNS 解析、无逃生开关，INV-16）：服务端监听 host 必须是**规范 IP 字面量**（`str(ipaddress.ip_address(host)) == host`），拒绝 `127.1`、前导零、十六进制、大写 IPv6 等非规范拼写，拒绝 IPv4 映射 IPv6（`::ffff:a.b.c.d`）、zone（`%eth0`）、userinfo 与主机名（含 `localhost`）。明文回环 = `127.0.0.0/8` 或 `::1`。
+
+| 监听 | host 规则 | `exposure` | 额外约束 |
+|---|---|---|---|
+| `unix`/`npipe` | — | 恒 `local`（显式写 `lan`/`wan` → 错） | `unix` 在 win32 → 错 |
+| `tcp` | 回环字面量 | 恒 `local` | 不允许 `proxy`/`tls`/`ws` 段 |
+| `ws`（无 `proxy`） | 回环字面量 | 恒 `local` | — |
+| `ws`（有 `proxy`） | 回环字面量 | 必填 `lan`/`wan` | `proxy.trusted` 非空且全为回环 CIDR、`proxy.secret` 必填（§20.6） |
+| `tls`/`wss` | 任意规范 IP 字面量 | 必填 `lan`/`wan` | **禁止 `proxy`**；`wan` ⇒ `client_auth: required` 且 `min_version: TLSv1_3`；`client_auth ≠ none` ⇒ `client_ca_file` 非空；`crl_file` 非空 ⇒ `client_auth ≠ none` |
+
+`exposure` 由运维声明（Gateway 无法判断地址是否公网可达）：`exposure: lan` 绑定通配地址（`0.0.0.0`/`::`）时启动记 WARNING 并置 `nb_lan_wildcard_listener=1`；绑定的地址不属于私有/本地网段（IPv4 RFC 1918、CGNAT `100.64.0.0/10`、链路本地、回环；IPv6 ULA `fc00::/7`、链路本地、回环）时同样 WARNING 并置 `nb_lan_public_listener=1`。公网可达主机上的直连监听必须声明 `wan` 并配合网络 ACL。
+
+客户端（SDK）对 `tls`/`wss` 允许 DNS 主机名（SNI 与主机名校验所需）；明文 `tcp`/`ws` 客户端同样只接受规范回环字面量。"规范 IP 字面量"规则只用于配置中的监听 host；运行时对端地址与 `X-Forwarded-For` 条目使用独立的解析规则（§20.6），二者由不同函数实现。IPv6 监听设 `IPV6_V6ONLY=1`，对端 IPv4 映射地址在进入准入实例前规范化为 IPv4（`T-NB-TRN-03/04`）。
+
+### 20.3 UDS（`unix://`）
+
+**算法**（`UnixServerTransport.start()/stop()`，仅 `sys.platform != "win32"`；任一步异常 → 逆序清理本次已获得的资源后以 `ConfigError` 抛出）：
+
+| 步骤 | 内容 | 验收 |
+|:-:|---|---|
+| 1 | URL 校验：绝对路径、无 `.`/`..`/空段、无 query/fragment、非抽象，`len(os.fsencode(path)) ≤ 92`（保证 `dirname ≤ 90`、暂存路径 `parent + "/.qXXXX/s" ≤ 99`） | T-NB-UDS-14 |
+| 2 | `parent = realpath(dirname(path))`（解析祖先符号链接，检查与绑定都作用于真实路径）；`len(final) > 103` 或 `len(parent) + 9 > 103` → `ConfigError("unix socket path too long after realpath")`，不创建任何文件（103 = Linux 108 与 BSD/macOS 104 的较小可用 `sun_path`） | T-NB-UDS-03、T-NB-UDS-15 |
+| 3 | `dfd = open(parent, O_RDONLY \| O_DIRECTORY \| O_NOFOLLOW)`，记录锚点 `(st_dev, st_ino)`；父目录须为目录、属主 ∈ {有效 uid, root}、`(st_mode & 0o022) == 0`（组与其他均不可写） | T-NB-UDS-02 |
+| 4 | 祖先链（自 `/` 起）：属主 ∈ {有效 uid, root}；组/其他可写的祖先必须带粘滞位 | T-NB-UDS-02、T-NB-UDS-03 |
+| 5 | `<name>.lock`（`O_NOFOLLOW`、`0600`、`dir_fd=dfd`）上 `flock(LOCK_EX \| LOCK_NB)`，失败即 `ConfigError("unix socket path locked by another gateway")`；锁持有到 `stop()`，保证两个 Gateway 不会在"一方已 bind 未发布"窗口互删 | T-NB-UDS-06 |
+| 6 | 残留检查：目标名已存在且不是套接字或属主不是本 uid → `ConfigError`，**不删除** | T-NB-UDS-04、T-NB-UDS-17 |
+| 7 | 复核锚点后以 0.5 s 超时探测 `connect(final)`：成功 → `ConfigError("unix socket in use")`；超时 / `EACCES` / `EAGAIN` / 其他 `OSError` → 无法证明陈旧，拒绝启动且不删除；`FileNotFoundError` → 竞态已消失 | T-NB-UDS-05、T-NB-UDS-13、T-NB-UDS-17 |
+| 8 | 探测被拒（`ConnectionRefusedError`）：再次 `lstat`，`(st_dev, st_ino)` 与探测前一致且锚点未变才 `unlink(name, dir_fd=dfd)`；节点已变化 → `ConfigError`，不删除 | T-NB-UDS-07、T-NB-UDS-20 |
+| 9 | 在 `dir_fd` 下创建私有暂存目录 `.qXXXX`（`0700`，重名换名 ≤ 8 次），复核锚点后 `bind(parent/.qXXXX/s)` → 复核锚点 → `lstat` 校验为本 uid 套接字 → `chmod(unix.mode)`（默认 `0600`）→ `listen(128)`：套接字自对外可见起即为配置权限，无需修改进程级 `umask` | T-NB-UDS-01、T-NB-UDS-10 |
+| 10 | `os.link("s", name, src_dir_fd=暂存, dst_dir_fd=dfd)` 硬链接**无覆盖**发布；目标已存在 → `FileExistsError` → `ConfigError`，不触碰该节点（`rename` 会覆盖，弃用） | T-NB-UDS-16 |
+| 11 | 删除暂存名与暂存目录，记录发布 inode；`create_unix_server(sock=...)`（Python ≥ 3.13 另传 `cleanup_socket=False`）——`start()` 返回即在 OS 层服务，是否接纳由准入开关 `admission_open` 决定 | T-NB-UDS-19 |
+| 12 | 失败清理：关闭套接字 → 删除暂存名与暂存目录 → 已发布且 inode 等于本次才删除发布名 → 解锁并关闭锁 fd、暂存 fd、目录 fd（逐项 `try`，幂等） | T-NB-UDS-16、T-NB-UDS-18 |
+| 13 | `stop()`：关闭监听并等待 → `lstat(name, dir_fd=dfd)` 的 inode 等于本次发布才删除（容忍 `FileNotFoundError`，不删继任者）→ 解锁 → 关闭 fd | T-NB-UDS-08、T-NB-UDS-09 |
+| 14 | 会话凭据：Linux `SO_PEERCRED` → `(pid, uid, gid)`；`unix.allowed_uids` 非空且 uid 不在列表 → 预鉴权前关闭、**不计**鉴权失败（计 `nb_unix_uid_rejected_total`） | T-NB-UDS-11 |
+| 15 | 准入键 `unix:pid=<pid>`（取不到 pid 时 `unix:conn=<连接序号>`，不跨连接共享）：失败计数与封禁按该桶生效，同 uid 的其他进程不受牵连 | T-NB-UDS-12 |
+
+上表覆盖 `T-NB-UDS-01..20` 全部 ID（每个 ID 至少对应一个步骤，组件测试以命名钩子 `after_probe`、`after_residual_check`、`before_bind`、`before_listen`、`before_publish` 在步骤之间注入竞态与失败）。
+
+**权限与信任边界**：父目录必须专用于 Gateway，且只有 Gateway 运行用户与 root 可写（第 3、4 步强制）。能在该目录写入的同 uid 或 root 进程属于可信计算基：`lstat → unlink` 之间以 `(st_dev, st_ino)` 复核把误删窗口缩到最小，但不是原子操作，不提供针对它们的保证。`unix.mode` 不允许任何 other 位。
+
+**对端凭据**：会话安全上下文 `transport="unix"`、`local_ipc=True`、`encrypted=False`、`cb_type="none"`、`effective_ip=None`、`unix_uid=<uid>`、`peer_pid=<pid>`、`limiter_key="unix:pid=<pid>"`。`unix:pid=<pid>` 只是短期的连接/速率计数桶键（PID 可被复用），从不作为鉴权主体——鉴权恒由 HMAC 握手完成（§20.8），进程级过滤只靠 `unix.allowed_uids`。非 Linux POSIX 无法取得 uid 时若配置了 `allowed_uids` → 启动 `ConfigError("unix.allowed_uids requires SO_PEERCRED (Linux)")`。
+
+**推荐部署**：
+
+```bash
+# 专用父目录 /run/qgw：0750，属 Gateway 运行用户（systemd 可用 RuntimeDirectory=qgw 与 RuntimeDirectoryMode=0750）
+sudo install -d -m 0750 -o qgw -g qgw /run/qgw
+# 监听：unix:///run/qgw/nb.sock，unix: {mode: "0600", allowed_uids: []}
+# 策略以其他用户运行时：将其加入 qgw 组、mode 设为 "0660"，并用 allowed_uids 列出允许的 uid
+```
+
+`/var/run` 等祖先符号链接经 `realpath` 解析后检查真实路径（`unix:///var/run/qgw/nb.sock` 在 `/var/run → /run` 时作用于 `/run/qgw`）。**Windows**：`transport/unix.py` 的 win32 分支导出同名占位类，`registry` 导入、`mypy --platform win32` 与全包导入均通过，但 `start()/connect()` 抛 `ConfigError("unix:// endpoints require POSIX")`；配置层在 win32 上先行拒绝 `unix://`，同机接入改用 `npipe://./pipe/<name>`（§3.10，`local` 池、`limiter_key="npipe:pid=<pid>"`）。
+
+### 20.4 TLS（`tls://`、`wss://`）
+
+**服务端上下文**（`build_server_context`）：`SSLContext(PROTOCOL_TLS_SERVER)`；`minimum_version = TLSv1_3`（`TLSv1_2` 仅 `exposure: lan` 可选，此时 `set_ciphers("ECDHE+AESGCM:ECDHE+CHACHA20")`）；`OP_NO_COMPRESSION | OP_NO_RENEGOTIATION | OP_CIPHER_SERVER_PREFERENCE`，无会话票据（`num_tickets = 0`，不支持 0-RTT/会话恢复）；`client_auth: optional|required` → `CERT_OPTIONAL/CERT_REQUIRED` 并信任 `client_ca_file`；`crl_file` 非空 → 追加加载并设 `VERIFY_CRL_CHECK_LEAF`。ALPN：`tls` 监听通告 `["qgw-nb/1"]`，`wss` 监听通告 `["http/1.1"]`。
+
+**接入闸门 `_TlsAcceptGate`**：CPython `start_tls()` 在握手完成时**同步**把早到的已解密字节交给"应用协议"（早于 `await start_tls()` 恢复，uvloop 则延迟一拍）；若把业务会话直接交给 `start_tls`，未 `connection_made` 的会话会丢弃这些字节（`wss` 的升级请求常与 TLS Finished 同一飞行），预置为已接纳又会绕过 ALPN 门禁。因此业务会话永不交给 `start_tls`，由独立的闸门对象承担 raw 协议与握手期应用协议两个角色：
+
+1. `connection_made(raw)`：记录 `accepted_mono`，`limiter.admit(peer, listener=…)`；被拒 → `raw.abort()`，不发任何字节、不登记会话对象。
+2. 接纳：同步 `raw.pause_reading()`；对 `AF_INET/AF_INET6` 套接字设置 TCP 选项（`TCP_NODELAY`、keepalive 等，握手前即生效）；捕获持有者当前快照 `(ssl_ctx, cert_sha256, tls_gen)`；创建闸门任务并登记 `server._inflight`，`task.add_done_callback(→ gate.finalize())`。
+3. 任务首步与每个 `await` 之后检查 `_raw_lost`（raw 在任务首步之前丢失 → 不调用 `start_tls`、直接返回）。
+4. `start_tls(raw, gate, snapshot.ctx, server_side=True, ssl_handshake_timeout=统一截止的剩余预算)`（下限 0.05 s，仅为满足 asyncio 参数要求的实时兜底）。握手期间闸门的 `data_received` 有界暂存早到字节，上限 `early_data_cap`（默认 `min(preauth_max_frame_bytes, ws.max_handshake_bytes)`；`tls` 监听无 `ws` 段时取 `preauth_max_frame_bytes`），超限立即中止并计一次失败；`eof_received`/`connection_lost` 只置标志。
+5. 握手失败分类（每连接至多记一次）：`ssl.SSLError`（不含 `SSLEOFError`/`SSLZeroReturnError`）、超时、早到字节超限 → 计失败（`nb_tls_handshake_fail_total{kind=ssl_error|timeout|early_data}`）；零字节 EOF、`ConnectionResetError`、`SSLEOFError` → 四层健康检查，不计（`nb_tls_handshake_eof_total`）。
+6. 移交入口逐项复核，任一不满足即不移交、由 `finalize()` 回收：未收到 EOF/丢失、早到字节未超限、票据未释放；`clock.mono() < accepted_mono + auth_timeout_ms/1000`（否则按 `timeout` 计一次失败——越过截止后才完成的握手不会因 `tick()` 尚未运行而被放行）；`tls_gen ≥ 本持有者 min_admissible_tls_gen`（否则 `nb_tls_revoked_inflight_total`，不计失败）；ALPN（`tls` 在 `require_alpn: true`（默认）时 MUST `selected_alpn_protocol() == "qgw-nb/1"`；`wss` 接受 `"http/1.1"` 或 `None`——CPython 无法区分"未提供 ALPN"与"无交集"，只提供 `h2` 的客户端得到 `None`，随后因不是合法 WS 升级被 `400` 拒绝）；客户端叶证书指纹不在进程内吊销集合（否则 `nb_tls_revoked_cert_total`）。
+7. 构造 `SessionSecurity`（`encrypted=True`、`tls_version`、`alpn`、`cb_type="qgw-cert-sha256"`、`cb_candidates=(快照证书指纹,)`、`client_cert_sha256`、`tls_gen`、持有者），`ssl_transport.set_protocol(session)` + `session.connection_made(ssl_transport)`（票据移交给会话），再按序重放暂存字节；`wss` 随后进入升级解析（§20.5）。移交抛错时票据恰好释放、连接中止、无会话残留。
+8. `finalize()` 幂等：从 `_inflight` 移除；未移交 → `release(ticket)` 恰好一次 + 中止 TLS 与 raw 传输。该回调在任务正常结束、异常、以及**在首次调度前即被取消**（协程 `finally` 不会执行）时都会触发。`TcpServerTransport.stop()` 先关闭监听，再取消并等待全部 `_inflight` 闸门任务，最后处理已移交会话。
+
+**快照一致构建**（`TlsContextHolder`，每个 `tls`/`wss` 监听一个；加载的字节 = 被哈希的字节）：
+
+1. **路径语义**：材料路径（`cert_file`、`key_file`、`client_ca_file`、`crl_file`、`proxy.cert_files[i]`）**不**经 `abspath`/`normpath` 词法归一化（经过符号链接时词法折叠 `..` 会改变所指文件）；以分隔符结尾或最终组件为空/`.`/`..` → 配置期 `ConfigError`（捕获函数防御性同样拒绝，`invalid_path`）。每个路径拆为 `raw_parent = os.path.dirname(p) or "."` 与 `name = os.path.basename(p)`，捕获、复核与轮询都只对原字符串做系统调用，由内核按真实文件系统顺序解析符号链接与 `..`——例：`current → versions/A` 时 `…/current/../client-ca.pem` 指 `…/versions/client-ca.pem`（与 `os.stat(p)` 一致），即使 `…/client-ca.pem` 存在也不会被使用。
+2. **锚定捕获（POSIX）**：先对每个**不同的 `raw_parent` 字符串**恰好执行一次 `os.open(raw_parent, O_RDONLY | O_DIRECTORY)` 得到目录句柄（全部锚点先于任何材料打开；不按 inode 归并不同字符串）；再按 `(raw_parent, name)` 去重，以 `os.open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, dir_fd=…)` 打开每个文件一次（合并 PEM 的 `cert_file == key_file` 只打开读取一次，各槽位映射回同一份字节与 `fstat`），在已打开 fd 上 `fstat` 并要求常规文件，读至 EOF 且长度等于 `st_size`；全部读完后复核：每个材料 `os.lstat(name, dir_fd=…)` 的 `(st_dev, st_ino, st_size, st_mtime_ns)` 与读前 `fstat` 一致，且每个 `raw_parent` 恰好一次 `os.stat(raw_parent)` 的 `(st_dev, st_ino)` 等于该目录句柄的 `fstat`；任一不等即关闭全部 fd 后整组重试，至多 3 次后失败（`files_changing`）。最终组件为符号链接（`O_NOFOLLOW` → `ELOOP`）、FIFO、设备等非常规文件 → 立即失败不重试（`not_regular_file`；`O_NONBLOCK` 保证 FIFO 不阻塞构建线程）——这是 POSIX 专属约束。因此同一 `raw_parent` 字符串下的材料只能是完整 A、（重试后的）完整 B，或失败保旧：读取间隙把版本链接切到 B 再切回 A、或把目录内某文件换成同尺寸的另一份，都不会混代（`T-NB-TLS-05`、`T-NB-TLS-22`、`T-NB-TLS-34`、`T-NB-TLS-35`）。**捕获边界**：复核之前的替换按上述规则重试或失败保旧；复核通过之后（暂存与加载期间）磁盘再切换，本次仍以已验证的字节发布，新版本由下一轮轮询或显式重载收敛。
+   **Windows**（无 `dir_fd`/`O_NOFOLLOW`）：逐个以二进制 `open(p, "rb")` 打开（文本模式换行转换会使长度不等），`os.fstat(fh.fileno())` 须为常规文件且四元组与打开前的路径 `stat` 一致，读取长度等于 `st_size`，全部读完后再次路径 `stat` 比对，任一变化整组重试（≤ 3 次）；不拒绝最终组件链接（打开与 `stat` 都跟随到同一目标）。
+3. POSIX 私钥检查作用于 `key_file` 槽位**实际打开的 fd** 的 `fstat`（合并 PEM 与 `cert_file` 共用同一 fd 时同样检查）：属主须为有效 uid 或 root，且 `(st_mode & 0o037) == 0`（至多 `0640`），否则启动 `ConfigError`、重载 `TLS_RELOAD_FAILED`；Windows 不做模式检查（§15.4 `icacls` 基线）。
+4. 把捕获的字节写入私有 `mkdtemp()`（`0700`）暂存目录中的 `0600` 文件，`SSLContext` 只按**文件路径**从暂存副本加载（`load_cert_chain(staged_cert, staged_key)`、`load_verify_locations(cafile=staged_ca)`、`load_verify_locations(cafile=staged_crl)`；不把 PEM 以 `bytes` 传给 `cadata`），构建完毕删除暂存目录。私钥与证书错配由 `load_cert_chain` 拒绝并保留旧快照。
+5. 证书指纹由同一份捕获字节的第一段 PEM 计算（DER 的 SHA-256 原始 32 字节；对外展示小写十六进制）。结合锚定捕获，路径层 ABA（读 A → 切 B → 切回 A）与同一版本目录内的跨文件混代都不可能产生"上下文为一版而指纹/CA/CRL 为另一版"的组合（`T-NB-TLS-05`、`T-NB-TLS-22`、`T-NB-TLS-35`）。
+6. 构建在 `asyncio.to_thread()` 中执行，受 `tls_reload_timeout_s`（默认 10；`ProxyCertHolder` 同样受其约束）约束，超时视为失败；交易 loop 只做不可变快照的引用替换。每个持有者同一时刻至多一个构建线程：重载请求单调编号，构建进行中再来的请求合并为一次后续构建；超时的线程不复用、也不再启动新线程直到它实际结束；结果只在其代次等于最新已请求代次且持有者未停止时发布，发布时本持有者 `tls_gen += 1`，陈旧或 `stop()` 后到达的结果被丢弃（`T-NB-TLS-23`）。
+7. 任何失败保留旧快照并发 `TLS_RELOAD_FAILED`（同一错误类别 60 s 内限一次告警，`T-NB-TLS-04`）。每个已发布快照记录各材料的**捕获身份**（读前 `fstat` 四元组）作为轮询基线。
+
+**重载触发**：POSIX `SIGHUP`（入口在北向启动后以 `install_sighup_reload(loop, nb)` 安装，并在 `await nb.stop()` 之前调用其返回的移除函数，移除时取消仍在途的信号重载并把 `SIGHUP` 置为忽略——仅移除循环处理器会恢复默认的终止动作，停止期间到达的 `SIGHUP` 会杀死进程；事件循环不支持信号处理器时只记警告、不安装；仅 `sys.platform != "win32"`）、Hub `tick()` 每 `tls_reload_check_s`（默认 60，`0` = 关闭轮询）对每个原配置路径 `p`（不做词法归一化）以 `os.stat`（跟随链接）取 `(st_dev, st_ino, st_size, st_mtime_ns)`，与该持有者已发布快照的捕获身份比较、任一不同即触发（捕获锚定在切换前的版本、或新版本材料与旧版同尺寸同 mtime（如 `cp -p`）时，下一周期仍会收敛到当前版本）、显式 `NorthboundHandle.reload_tls()`。三种触发都遍历**全部持有者**：每个 `tls`/`wss` 监听的 `TlsContextHolder`，以及每个 `proxy.cert_files` 非空的回环 `ws` 代理监听的 `ProxyCertHolder`（同一捕获规则发布候选指纹快照，只服务证书端点绑定，**不**参与 TLS 代次栅栏）——轮询发现任一持有者的文件变化即对全部持有者重载一次（同一时刻至多一个轮询重载在途），`SIGHUP` 与轮询都是滚动重载（`revoke_inflight=False`）。各持有者并发且相互独立地重载，`reload_tls()` 返回 `{监听 URL: 是否发布}`，键与 `bound_addresses` 中的字符串相同（配置端口非 0 时即配置 URL，端口 0 时为实际端口，保证多个监听的键互不冲突）；既无 TLS 也无代理证书的监听不出现在结果中。失败的持有者保留旧快照与旧代次并发 `TLS_RELOAD_FAILED`；只要材料仍与上次成功捕获不同，后续每个轮询周期都会重试（告警仍按错误类别 60 s 限一次），文件修复后的下一周期自动生效（`T-NB-TLS-18`、`T-NB-TLS-19`、`T-NB-TLS-20`）。
+
+**多文件原子更新（布局约束）**：单文件以原子 `rename` 替换；POSIX 上多文件 PKI（证书 + 私钥 + CA + CRL）须把共同轮换的材料置于同一版本目录，并以**完全相同的 `raw_parent` 字符串**配置（如统一写作 `/etc/qgw/tls/current/<name>`），原子切换该目录的符号链接——这是**自动原子多文件轮换的前提**：锚点只解析该字符串一次，一次切换要么整体落在捕获之前、要么触发整组重试（`T-NB-TLS-34`、`T-NB-TLS-35`）。符号链接只支持在目录层；逐文件符号链接布局（如 certbot `live/`）须由部署钩子把材料复制进新版本目录再切换。`raw_parent` 字符串不同的材料——包括 `…/current` 与 `…/./current` 这类等价别名、以及不同目录——一律视为**跨父目录材料**：各字符串独立解析与复核、不按 inode 归并，系统不对其联动更新作同代承诺。
+
+**手动更新流程**（POSIX 跨父目录材料（含别名拼写）的联动更新、Windows 上任何多文件更新都须采用）：部署时以 `tls_reload_check_s: 0` 关闭轮询 → 写完全部材料并确认落盘稳定（更新与捕获不重叠）→ 显式重载（POSIX `SIGHUP` 或 `NorthboundHandle.reload_tls()`；Windows 无 `SIGHUP`，经 `reload_tls()` 或重启进程）。
+
+```bash
+# 配置：cert_file: /etc/qgw/tls/current/server.crt、key_file: /etc/qgw/tls/current/server.key、
+#       client_ca_file: /etc/qgw/tls/current/clients-ca.crt、crl_file: /etc/qgw/tls/current/clients.crl
+install -d -m 0700 /etc/qgw/tls/v42
+cp server.crt server.key clients-ca.crt clients.crl /etc/qgw/tls/v42/ && chmod 600 /etc/qgw/tls/v42/server.key
+ln -sfn v42 /etc/qgw/tls/current.next && mv -T /etc/qgw/tls/current.next /etc/qgw/tls/current   # 原子切换
+systemctl kill -s HUP qmt-gateway        # 或等待 tls_reload_check_s 轮询
+```
+
+**代次按持有者隔离**：闸门与会话记录 `(holder, tls_gen)`，复核只与**同一持有者**的 `min_admissible_tls_gen` 比较，不同监听的代次从不互相比较；`tcp`/`ws`（含经代理）/`unix`/`npipe` 会话没有 TLS 代次，不做代次复核（吊销指纹集合仍对携带客户端证书的会话生效）。
+
+**滚动轮换 vs 吊销处置**：
+
+| | 滚动轮换 | 吊销处置（可线性化） |
+|---|---|---|
+| 触发 | 替换文件后 `SIGHUP`/轮询/`reload_tls()` | 更新 CRL → `reload_tls(revoke_inflight=True)` → `close_sessions(client_cert_sha256=…)` →（新 CRL 已覆盖后）`clear_revoked(...)` |
+| 已建立会话 | 不中断，继续收发 | 指纹匹配的 `ACTIVE` 会话先摘除，再以 `bye{E_SESSION_CLOSED, reason:"revoked"}` 为最后一个 HI 帧关闭 |
+| 在途握手 / 预鉴权 | 不受影响 | 成功重载的持有者把**自己的** `min_admissible_tls_gen` 提升到新 `tls_gen`，以旧代上下文完成握手、尚未 `ACTIVE` 的闸门与 `PREAUTH*` 会话被中止（不计失败、不触发断线策略） |
+| 新连接 | 见新证书，通道绑定候选随之更新 | 携带已吊销指纹的连接在移交与 `ACTIVE` 入口被拒，即使 CRL 尚未更新 |
+| 失败 | 保留旧快照 + `TLS_RELOAD_FAILED` | 每个持有者独立：失败者保留旧快照与旧代次并告警，返回值中该监听为 `False`，其余监听不受影响 |
+
+吊销集合（`RevokedFingerprints`）是进程内存，上限 4096 项且**从不自动淘汰**（淘汰会让已吊销证书重新可用）；满时 `close_sessions` 对新指纹以 `E_BUSY` 失败且不改变任何状态（不登记、不关闭任何连接；已在集合中的指纹仍可再次调用）；条目只由运维在确认新 CRL/CA 已覆盖（或证书已过期）后以 `clear_revoked(fingerprints)` 显式移除，重启后依赖 CRL。
+
+**运维接口**（`NorthboundHandle`，实现于 `northbound/tlsops.py`；`close_sessions`/`clear_revoked` 与 `reload_tls` 的栅栏步骤都在事件循环内同步执行，与握手处理串行）：
+
+| 接口 | 语义 |
+|---|---|
+| `await reload_tls(revoke_inflight=False) -> dict[str, bool]` | 全部持有者独立重载，结果键为监听 URL。`revoke_inflight=True` 的意图登记在持有者的重载请求上（与普通请求合并时保留，调用方被取消也不丢失）：覆盖该请求的构建**发布快照的同一事件循环回调**内（先于任何等待者恢复），该 `TlsContextHolder` 把**自己的** `min_admissible_tls_gen` 提升到新 `tls_gen`，并中止经自身以更早代次握手、尚未 `ACTIVE` 的连接：在途闸门与已移交但仍在 WS 升级的 `wss` 连接（`TcpServerTransport.sweep_tls_generation()`）、`PREAUTH`/`PREAUTH_CONSUMED`/`PREAUTH_FAIL_DELAY`/`PREAUTH_PENDING` 会话（无 `bye`、不计失败、不触发断线策略；`PREAUTH_PENDING` 的探测随之取消，旧会话保持不变）。失败的持有者不提升下限；已 `ACTIVE` 的会话不受影响（由 `close_sessions` 处置）。 |
+| `close_sessions(*, strategy_id=None, client_cert_sha256=None, reason="revoked") -> int` | 指纹接受十六进制（大小写均可）或 `openssl x509 -fingerprint -sha256` 的冒号形式，规范化为小写十六进制后**先**登记吊销集合（满且为新指纹 → `E_BUSY`，无任何状态变化）；两个过滤条件取**并集**：策略等于 `strategy_id` **或**客户端证书指纹等于该指纹的连接都匹配（因此返回后不存在任何策略下指纹为该值的 `ACTIVE` 会话，D12 线性化点），都缺省时返回 0；`reason` 只接受 `"revoked"`，非法指纹或原因 → `ValueError`（无状态变化）。匹配的 `ACTIVE` 会话 `evict(nb, "revoked", bye{E_SESSION_CLOSED, revoked})`：先同步摘除（`terminal_kind="revoked"`），`bye` 为最后一个 HI 帧，随后的断开回调对该策略最后一个 `ACTIVE` 会话启动断线策略（与 `normal` 相同）；匹配的 `PREAUTH*` 会话与仍在升级的 `wss` 连接（`TcpServerTransport.sweep_client_cert()`）被中止；在途闸门此刻尚无对端证书，于移交入口按吊销集合拒绝（`nb_tls_revoked_cert_total`），`ACTIVE` 入口再独立复核一次（`bye{revoked}`，不计失败）。返回关闭的连接数。 |
+| `clear_revoked(fingerprints) -> int` | 同样规范化后移除，返回实际移除的条数（不在集合中的不计）。 |
+
+对应用例 `T-NB-TLS-18..21`、`T-NB-TLS-25..27`、`T-NB-TLS-32`、`T-NB-TLS-33` 位于 `tests/component/test_nb_tls_hub.py`。
+
+**客户端**（`TlsClientSettings` + `build_client_context()`）：`CERT_REQUIRED` + `check_hostname`；`ca_file` 非空时替换系统信任库；默认 TLS1.3，可显式选择 TLS1.2；可选客户端证书（mTLS）；ALPN `tls` 为 `qgw-nb/1`、`wss` 为 `http/1.1`；可选证书指纹钉扎——`wss` 的钉扎在 TLS 握手后、写出升级请求**之前**校验（`T-NB-WS-38`）。
+
+### 20.5 WebSocket（`ws://`、`wss://`）
+
+**会话状态机**（`WsPeerSession`）：
+
+| 状态 | 进入条件 | 行为 |
+|---|---|---|
+| `UPGRADING` | accept（`ws`）或 TLS 闸门移交（`wss`） | 只运行升级解析器（受统一截止约束）；会话尚未交给协议层；此时 `close()` 直接中止、不写 Close 帧、不调用 `on_disconnect` |
+| `OPEN` | 全部检查通过且截止未到，写出 `101` | `handler.on_connect(self)`，再把 `\r\n\r\n` 之后同批到达的尾随字节送入帧解析器（受预鉴权帧上限与每轮工作预算约束，`T-NB-WS-34`） |
+| `CLOSING` | 写协程冲刷到终止帧后写出 Close 帧 | 之后不再写任何数据帧 |
+| `CLOSED` | 传输 `connection_lost` | `on_disconnect` 恰好一次 |
+
+**升级请求解析**（自上次扫描位置回退 3 字节增量查找**首个** `\r\n\r\n`；全部检查通过且统一截止未到后才写 `101`）：
+
+| 检查 | 失败响应 | 验收 |
+|---|---|---|
+| 首个终止符的结束位置 > `ws.max_handshake_bytes`（默认 8192，只计升级头），或未找到终止符且缓冲已超限（即使超长头与终止符在同一次读取中到达） | `431` | T-NB-WS-07、T-NB-WS-40 |
+| 头部行 > 64 | `431` | — |
+| 请求行 > 2048 字节、非 ASCII 或不是三段 | `400` | — |
+| 头部名非 RFC 7230 token、值含 SP/HTAB/可见 ASCII 以外字符、obs-fold | `400` | — |
+| 单值头（`Host`、`Origin`、`Upgrade`、`Sec-WebSocket-Key`、`Sec-WebSocket-Version`、`X-QGW-Proxy-Secret`）重复 | `400` | T-NB-WS-09 |
+| 方法不是 `GET` | `405` | T-NB-WS-05 |
+| 版本不是 `HTTP/1.1` | `400` | — |
+| 目标含 `?` 或 `#` | `400` | T-NB-WS-04 |
+| 目标（origin-form）与监听路径不**精确**相等 | `404` | T-NB-WS-03 |
+| 出现任何 `Content-Length`（含 `0`、空值、重复）或 `Transfer-Encoding` | `400` | T-NB-WS-10 |
+| 缺 `Host`（不校验取值） | `400` | T-NB-WS-12 |
+| `Upgrade` 不等于 `websocket`（大小写不敏感）或 `Connection` 不含 token `upgrade` | `400` | — |
+| `Sec-WebSocket-Version` 不是 `13` | `426`（带 `Sec-WebSocket-Version: 13`） | T-NB-WS-06 |
+| `Sec-WebSocket-Key` 不是恰好解码为 16 字节的 base64 | `400` | — |
+| `Sec-WebSocket-Protocol` 不含 `qgw.nb.v1` | `400` | T-NB-WS-01 |
+| `Origin` 存在且不在 `ws.allowed_origins` | `403`（不计失败，防恶意网页诱封回环） | T-NB-WS-02 |
+| 代理流水线（仅 `proxy` 监听） | `403`/`400`/`503`（§20.6） | T-NB-PXY-09..13 |
+| 统一截止已过 | 不写 `101`，按超时中止并计一次失败 | T-NB-WS-33、T-NB-WS-44 |
+
+`101` 响应只含 `Upgrade: websocket`、`Connection: Upgrade`、`Sec-WebSocket-Accept`（RFC 6455 §4.2.2，`T-NB-WS-08`）与 `Sec-WebSocket-Protocol: qgw.nb.v1`，**不**回 `Sec-WebSocket-Extensions`（扩展被忽略，`T-NB-WS-11`）。错误响应统一为 `HTTP/1.1 <code> <reason>\r\nConnection: close\r\nContent-Length: 0\r\n\r\n` 后关闭，响应与日志从不回显任何请求头；`X-QGW-Proxy-Secret` 在解析出单值后立即从头表移除（`T-NB-WS-41`）。升级失败计 `nb_ws_upgrade_fail_total{status=<code>|timeout}`。
+
+**帧规则与关闭码**（`WsFrameParser`；`qgw.nb.v1` 是 RFC 6455 的受限子集：数据帧与续帧载荷 MUST 非空；扩展长度必须最短编码，64 位长度最高位须为 0；长度在分配前判定）：
+
+| 条件 | 处置 | 验收 |
+|---|---|---|
+| 未掩码帧（服务端只收掩码帧） | Close `1002`（先发 Close 帧再关闭） | T-NB-WS-13 |
+| RSV1-3 ≠ 0 | Close `1002` | T-NB-WS-14 |
+| 未知 opcode | Close `1002` | T-NB-WS-15 |
+| 扩展长度非最短编码（含 64 位长度最高位为 1） | Close `1002` | T-NB-WS-16 |
+| 控制帧 payload > 125 或 FIN=0 | Close `1002` | T-NB-WS-17 |
+| 续帧无起始消息 | Close `1002` | T-NB-WS-18 |
+| 未完成消息中出现新的起始帧 | Close `1002` | T-NB-WS-19 |
+| 数据帧（起始或续帧）payload 长度为 0 | Close `1002` | T-NB-WS-20 |
+| 单条消息分片数 > 128 | Close `1009` | T-NB-WS-21 |
+| 长度头使"已重组字节 + 本帧"超过当前帧上限 | Close `1009`（分配前判定，tracemalloc 峰值 < 1 MiB） | T-NB-WS-22 |
+| 文本消息重组后非 UTF-8 | Close `1007` | T-NB-WS-23 |
+| close 帧 payload 长度为 1、状态码不在 `{1000-1003, 1007-1011, 3000-4999}`、reason 非 UTF-8 | Close `1002` | T-NB-WS-24 |
+| 预鉴权阶段控制帧累计 > 8（第 9 个） | Close `1008` | T-NB-WS-25 |
+| 鉴权后 ping 速率 > 20/s（令牌桶，突发 40） | Close `1008` | T-NB-WS-26 |
+| 分片消息自首帧起 30 s 未完成（预鉴权阶段为统一截止时间；由 `tick()` 判定） | Close `1008` | T-NB-WS-27 |
+| 合法 close | 回显状态码的 Close 后关闭 | — |
+| ping | 回 pong；pong 待发槽只保留最近一个 ping 的 payload（RFC 6455 §5.5.3），写协程在下一帧边界优先写出 | T-NB-WS-28、T-NB-WS-29 |
+| pong | 忽略（不续期任何期限） | — |
+
+**会话关闭原因 → Close 状态码**（服务端主动关闭且写缓冲未超限时先发对应 Close 帧）：服务停止 `1001`；协议错误（含传输层非法帧 `bad_frame`）`1002`；非法数据 `1007`；鉴权失败、鉴权/心跳超时、被顶替、吊销、WS 控制帧/ping 洪泛与组帧期限（`ws_policy`）`1008`；事件或消息过大 `1009`；内部错误 `1011`；对端发起的 close 回显其状态码；其余正常关闭 `1000`。`slow_consumer` 与会话级 `flood` 直接中止（不写 Close 帧）。
+
+**资源上限**：
+
+| 项 | 上限 |
+|---|---|
+| 升级头 | `ws.max_handshake_bytes` = 8 KiB；请求行 ≤ 2048 字节；头部行 ≤ 64 |
+| 预鉴权消息 | `preauth_max_frame_bytes`（北向默认 16 KiB）；超限 `1009`，累计缓冲不超过上限（`T-NB-WS-32`） |
+| 鉴权后消息 | 协商的 `max_frame_bytes`（北向默认 1 MiB，`set_max_frame_bytes` 放宽） |
+| 分片 | 每条消息 ≤ 128；组帧期限 30 s（预鉴权为统一截止） |
+| 控制帧 | 预鉴权累计 ≤ 8；鉴权后 ping ≤ 20/s、突发 40；控制帧计入每轮入站工作预算（1 帧 + 其载荷） |
+| 客户端响应头 | ≤ 8 KiB |
+
+**出站与有序优雅关闭**（`TcpPeerSession` 与 `WsPeerSession` 共用，全部北向传输一致）：出站每个 payload 一条 `FIN=1, opcode=0x2` 帧，无掩码。`close(reason, terminal=None)` 先把可选的协议终止帧（`auth_fail` 或 `bye`）作为最后一个 HI 帧入队，并立即置 `closing`（此后 `send()` 返回 `False` 并丢弃、LO 队列清空、不再处理入站）；写协程按 FIFO 冲刷 HI 队列直到并包括该终止帧，之后（WS）只写一条 Close 帧再 `transport.close()`；`tcp`/`tls`/`unix`/`npipe` 冲刷后直接 `transport.close()`。冲刷受 `close_flush_timeout_ms`（默认 1000）与写缓冲不超过 `hi_write_watermark` 约束，超时或缓冲已超限则中止（终止帧可能未送达，客户端不得依赖 `bye` 必达）。因此 WS Close 帧永远在 `bye`/`auth_fail` 之后写出，Close 之后不再写任何数据帧（`T-NB-TRN-16`、`T-NB-TRN-17`、`T-NB-WS-42`、`T-NB-WS-43`）。
+
+**客户端**（`WsClientTransport`）：随机 16 字节 key，`os.urandom(4)` 掩码；校验 `101`、`Upgrade`、`Connection`、`Sec-WebSocket-Accept`、子协议恰为 `qgw.nb.v1`、无 `Sec-WebSocket-Extensions`，响应头 ≤ 8 KiB。允许附加自定义头（如访问网关的服务令牌；SDK 经公开参数 `GatewayClient(ws_headers=…)` 提供，§20.11），由 `validate_client_headers()` 统一校验：输入须为非 `str`/`bytes` 的 `(str, str)` 二元组序列，名称必须是 token，值只允许可见 ASCII 与 SP、HTAB（`^[\t\x20-\x7e]*$`，与服务端头值语法一致；升级请求以 `ascii` 编码），且大小写不敏感地拒绝覆盖保留头 `Host`、`Upgrade`、`Connection`、`Sec-WebSocket-*`、`Content-Length`、`Transfer-Encoding`、`Origin` 以及代理口令头 `X-QGW-Proxy-Secret`；任何违反都在构造期抛只含头名、从不回显头值的 `ConfigError`（含 CR/LF/NUL 时消息保留 `CR/LF/NUL` 字样）（`T-NB-WS-36`、`T-NB-SDK-62`）。IPv6 字面量主机生成 `Host: [<ip>]:<port>`（`T-NB-WS-37`）；`wss` 复用 TLS 客户端上下文；真实 `pause_reading`。与 `websockets`（dev 依赖）双向互通由 `T-NB-WS-39` 覆盖。
+
+### 20.6 同机受信代理
+
+**配置约束**：`proxy` 段只允许出现在回环 `ws://` 监听上（`tls`/`wss`/`tcp`/`unix`/`npipe` 配置 `proxy` → `ConfigError`；`wss` 监听构造时同样拒绝）；`proxy.trusted` 非空且每项为回环 CIDR（如 `127.0.0.1/32`、`::1/128`）；`proxy.secret` 必填，满足策略口令同等的格式与强度规则，并与全部 Agent 口令、策略口令及其他代理口令两两不同（INV-15）；`proxy.cert_files` ≤ 4 个 PEM（边缘证书，作为证书端点绑定候选，§20.8）。经代理的 `ws` 监听使用 `remote` 准入池，`exposure` 必填 `lan`/`wan`。
+
+**流水线**（全部在写 `101` 之前完成；拒绝只计指标 `nb_proxy_reject_total{reason}`，不计鉴权失败）：
+
+```
+on accept(peer):
+  if peer ∈ proxy.trusted: ticket = admit(peer, exempt=True)          # 只计总数与预鉴权，不查封禁、不计单来源
+  else:                    ticket = admit(peer)                       # 计数，升级时 403
+on upgrade request（§20.5 其余检查已通过）:
+  if peer ∉ proxy.trusted: 403                                        # 不解析任何转发头
+  secret = X-QGW-Proxy-Secret                                         # 解析出单值后立即移出头表
+  if not compare_digest(secret or "", proxy.secret): 403             # 告警 NB_PROXY_SECRET_MISMATCH（60 s 限一次），不含口令
+  items = 按出现顺序拼接全部 X-Forwarded-For 头后按逗号切分并去空白
+  len(items) == 0、任一项为空、len(items) > 16 → 400
+  每项须为 ipaddress.ip_address() 可解析的纯 IPv4/IPv6 字面量，否则 400
+     （拒绝端口、方括号、zone、主机名、前导零 IPv4；IPv4 映射地址 → IPv4，IPv6 → 压缩小写）
+  eff = 自右向左第一个 ∉ proxy.trusted 的项；不存在（全受信）→ 400   # 永不回退到 peer
+  r = rebind(ticket, bucket(eff))：banned → 403；max_per_source → 503
+  security.effective_ip = eff；proxied = True；client_cert_sha256 = None
+  → 101
+```
+
+只解析 `X-Forwarded-For`；`Forwarded`、`X-Real-IP` 忽略。代理口令关闭了"同机其他进程连回环端口伪造 XFF"的路径：信任的是"知道代理口令的直接对端"，回环 CIDR 只是附加条件。经代理会话 `client_cert_sha256` 恒为 `None`，因此配置了 `tls_client_cert_sha256` 钉扎的策略不能经代理鉴权。
+
+**Gateway 只认证同机最后一跳**：访客身份的正确性取决于边缘配置，下列受支持拓扑的边缘要求是**硬前提**，不满足者不在支持矩阵内：
+
+| 拓扑 | 链路 | 边缘（同机 Nginx/Caddy）必须做到 | Gateway 看到的 XFF |
+|---|---|---|---|
+| P1 直达同机边缘 | 客户端 → 边缘（TLS1.3，可 mTLS）→ 回环 `ws://` | **覆盖写**而非追加：Nginx `proxy_set_header X-Forwarded-For $remote_addr;`；Caddy `header_up X-Forwarded-For {remote_host}`（且不配置 `trusted_proxies`）；携带 `X-QGW-Proxy-Secret`；上游超时 > `hb_timeout_ms` | 单项 = TCP 直接对端 = 访客（客户端无法伪造） |
+| P2 经 CDN/多跳 | 客户端 → CDN → 边缘 → 回环 `ws://` | 见下方 P2 硬前提清单 | 单项 = 边缘解析出的访客 IP |
+| 不支持 | 边缘把访客自带的 XFF 链原样保留再追加（追加式转发未验证的上游链），或 CDN 未做认证回源 | — | 最右不受信项为 CDN 节点或伪造值：全部访客共享一个桶/封禁且 `allowed_ips` 失真 |
+
+**Gateway 侧上游监听**（路径、子协议与 `proxy.trusted` 与 `T-NB-PXY-11` 用例配置一致：`ws://127.0.0.1:<port>/qgw`、子协议 `qgw.nb.v1`、`trusted = 127.0.0.1/32, ::1/128`）：
+
+```yaml
+northbound:
+  listeners:
+    - url: "ws://127.0.0.1:7280/qgw"       # 同机反向代理上游（只允许回环）
+      exposure: wan
+      proxy:
+        trusted: ["127.0.0.1/32", "::1/128"]
+        secret: "${ENV:QGW_PROXY_SECRET}"   # 与边缘配置中的代理口令相同
+        cert_files: ["/etc/nginx/certs/gw.example.com.crt"]   # 边缘服务端证书（证书端点绑定候选）
+      ws: {allowed_origins: [], max_handshake_bytes: 8192}
+```
+
+**P1 Nginx 示例**（边缘终止 TLS1.3，可选 mTLS；`proxy_pass` 不带 URI，原样转发 `/qgw`；客户端的 `Sec-WebSocket-Protocol: qgw.nb.v1` 原样透传）：
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name gw.example.com;
+
+    ssl_certificate     /etc/nginx/certs/gw.example.com.crt;   # 与 Gateway proxy.cert_files 为同一文件
+    ssl_certificate_key /etc/nginx/certs/gw.example.com.key;   # 仓库外，0600
+    ssl_protocols TLSv1.3;
+    ssl_session_tickets off;
+    # 可选边缘 mTLS：
+    # ssl_client_certificate /etc/nginx/certs/clients-ca.crt;
+    # ssl_verify_client on;
+
+    location = /qgw {
+        proxy_pass http://127.0.0.1:7280;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;      # 覆盖写单项：TCP 直接对端 = 访客
+        proxy_set_header X-QGW-Proxy-Secret "<secret>";     # = Gateway proxy.secret（QGW_PROXY_SECRET）
+        proxy_read_timeout 75s;                             # > hb_timeout_ms（默认 10 s）
+        proxy_send_timeout 75s;
+        proxy_buffering off;
+    }
+}
+```
+
+`proxy_set_header` 会替换客户端自带的同名请求头，因此访客伪造的 `X-Forwarded-For`/`X-QGW-Proxy-Secret` 不会到达 Gateway；`<secret>` 用 §15.4 的命令生成，配置文件权限 `0600`，不入库。
+
+**P1 Caddy 示例**（显式证书文件，便于 `proxy.cert_files` 引用同一证书；不配置 `trusted_proxies`，`{remote_host}` 即 TCP 直接对端；Caddy 对已升级的 WebSocket 流默认不设读超时，满足 > `hb_timeout_ms`，若另设 `transport http { read_timeout … }` 须大于 `hb_timeout_ms`）：
+
+```caddyfile
+gw.example.com {
+	tls /etc/caddy/certs/gw.example.com.crt /etc/caddy/certs/gw.example.com.key {
+		protocols tls1.3
+		# 可选边缘 mTLS（Caddy ≥ 2.8 语法）：
+		# client_auth {
+		# 	mode require_and_verify
+		# 	trust_pool file /etc/caddy/certs/clients-ca.crt
+		# }
+	}
+	@qgw path /qgw
+	handle @qgw {
+		reverse_proxy 127.0.0.1:7280 {
+			header_up X-Forwarded-For {remote_host}
+			header_up X-QGW-Proxy-Secret {env.QGW_PROXY_SECRET}
+		}
+	}
+	handle {
+		respond 404
+	}
+}
+```
+
+使用 Caddy 时 `proxy.cert_files` 改为 `/etc/caddy/certs/gw.example.com.crt`。若边缘证书无法预知（如由 CDN 终止 TLS），`proxy.cert_files` 留空，经代理会话 `cb_type=none`，SDK 须显式 `allow_none`（§20.8）。
+
+**P2（经 CDN/多跳）硬前提清单**——只有运维能逐项提供证据时才启用，否则不在支持矩阵内：
+
+1. CDN → 边缘必须是**认证回源**：CDN 客户端证书的 mTLS 回源（边缘 `ssl_verify_client on` 并只信任 CDN 回源 CA），或仅 CDN 网段可达的专线/网络 ACL；边缘拒绝其他一切来源。
+2. 边缘按**受信 CDN 网段**提取真实访客地址：Nginx `set_real_ip_from <CDN 网段>;`（逐个网段）、`real_ip_header X-Forwarded-For;`（或 CDN 专用头，如 `CF-Connecting-IP`）、`real_ip_recursive on;`；Caddy 以全局 `servers { trusted_proxies static <CDN 网段> }` 配合 `client_ip_headers`。
+3. 提取之后再以访客地址**覆盖写**单项 XFF：Nginx 仍是 `proxy_set_header X-Forwarded-For $remote_addr;`（此时 `$remote_addr` 已被 realip 模块替换为访客地址）；Caddy 改用 `header_up X-Forwarded-For {client_ip}`；代理口令头与 P1 相同。
+4. 不得把未验证的上游 XFF 链追加转发；Gateway 的"自右向左第一个不受信项"规则在 P1/P2 下都恰好取到边缘写入的单一访客地址，追加式部署下会取到 CDN 节点或伪造值。
+
+### 20.7 准入、统一截止与工作预算
+
+**两个独立准入实例**（与 Agent 链路实例三者互不影响）：
+
+| 实例 | 适用监听 | 默认上限（总/预鉴权/单来源） | 来源键 |
+|---|---|---|---|
+| `local` | `unix`、`npipe`、无 `proxy` 的回环 `tcp`/`ws` | 64 / 16 / 16 | `unix:pid=<pid>`、`npipe:pid=<pid>`、回环 IP |
+| `remote` | `tls`、`wss`、有 `proxy` 的 `ws` | 256 / 32 / 8；另每监听预鉴权 ≤ 16 | 有效客户端 IP；非回环 IPv6 归一到 `/64` 前缀 |
+
+公网洪泛最多耗尽 `remote` 池，永远不能阻止本机 IPC 重连（进而不会因准入失败触发断线宽限撤单）；同一主机上错误配置的策略在北向 `local` 池被封禁，不影响同机 Agent 经 Agent 链路注册。`remote` 池的**每监听预鉴权子上限** `max_preauth_per_listener`（默认 16，≤ 池预鉴权上限）防止代理入口（重绑定前处于来源豁免阶段）的慢速升级占满全部 `remote` 预鉴权位、挤掉直连 mTLS 监听（`T-NB-PXY-16`）。封禁参数 `auth_fail_ban`（默认 60 s 内 5 次 → 封禁 300 s）两实例共用配置、各自计数。
+
+**准入票据**（`transport/limits.py`）：
+
+```python
+@dataclass
+class AdmissionTicket:
+    counted_key: str | None      # 计入单来源与封禁的键；None = 受信代理豁免阶段
+    authenticated: bool = False
+    released: bool = False
+
+class ConnectionLimiter:
+    admission_open: bool = True                                                     # False → admit/try_accept 一律拒绝 "admission_closed"
+    def admit(self, key: str, *, exempt: bool = False,
+              listener: str | None = None) -> AdmissionTicket | str                 # str = 拒绝原因；listener 用于每监听预鉴权子上限
+    def rebind(self, t: AdmissionTicket, new_key: str) -> str | None                # None = 成功；"banned"/单来源超限原因
+    def mark_authenticated(self, t: AdmissionTicket) -> None                         # 幂等
+    def release(self, t: AdmissionTicket) -> None                                    # 幂等，恰好一次生效
+    def record_auth_failure(self, key: str) -> bool                                  # True = 新封禁
+    def bucket(self, ip_or_key: str) -> str                                          # IPv6 /64（实例开启时）
+```
+
+* `exempt=True` 只由**该连接所在监听**的 `proxy.trusted` 匹配其直接对端时传入：计总数与预鉴权数，不查封禁、不计单来源（`counted_key=None`）。`rebind` 对新键做封禁与单来源检查，成功才计数并设 `counted_key`；`release` 只在 `counted_key is not None` 时递减单来源计数。不存在全局豁免函数，豁免不会泄露给同实例的其他监听（`T-NB-LIM-01..04`）。
+* 有界状态：`_failures`（LRU）与 `_banned_until` 各至多 `max_tracked_sources`（默认 16384）项；清理为摊还——每次插入至多顺带清理 64 个过期项，`tick()` 每秒再清理至多 1024 项；满时淘汰最久未更新的失败桶 / 最早到期的封禁项，任何单次插入都不做全表扫描（`T-NB-LIM-06`、`T-NB-LIM-11`）。
+* `admission_open`：Hub 启动期两实例均置 `False`，全部监听 `start()` 成功且门面钩子与 ticker 就绪后才置 `True`；停止/计划停机第一步置回 `False`。该开关在 `admit`（及兼容包装 `try_accept`）入口判定，对 `unix`、`npipe` reactor、TLS 闸门与普通 TCP 接入统一生效，传输层无需"开始服务"方法；被拒计 `nb_conn_rejected_total{reason=admission_closed}`、不计失败（`T-NB-LIM-09`）。单独创建并启动的监听准入默认开放（`T-NB-UDS-19`）。
+* IPv6 `/64` 分桶只在北向 `remote` 实例开启（策略 `allowed_ips` 仍按 128 位原始地址精确匹配，`T-NB-LIM-05`）；被拒连接不登记任何会话对象（闸门/升级阶段的连接只在 `_inflight`/`_pending` 中，结束即移除）。
+
+**统一截止时间与 `tick()`**：`TransportOptions.auth_timeout_ms`（北向必填、默认配置 5000 ms；Agent 链路为 `None` 保持现状）。从 accept 的 `accepted_mono` 起，TLS 握手、WS 升级、`hello` 鉴权共享唯一截止 `accepted_mono + auth_timeout_ms/1000`，并在每个阶段成功转换的入口复核：TLS 完成 → 移交、升级完成 → 写 `101`、证明通过 → `ACTIVE`；任一入口 `clock.mono() ≥ deadline` 即按 `timeout` 关闭并按下表记账，不依赖下一个 `tick()` 补救。`ServerTransport.tick(now_mono)` 关闭尚未 `on_connect` 的超期连接（含 TLS 闸门与 `UPGRADING` 会话、WS 组帧期限），`on_connect` 之后由 Hub `tick()` 以同一 `accepted_mono` 判定 `PREAUTH`；全部可由 `FakeClock` 驱动（`T-NB-TRN-05`、`T-NB-TLS-12`、`T-NB-TLS-29`、`T-NB-WS-27`、`T-NB-WS-33`、`T-NB-WS-44`）。
+
+**分阶段失败记账**（每连接至多记一次：会话/闸门对象上的 `auth_fail_recorded` 标志）：
+
+| 阶段 | 事件 | 记账键 | 计入失败 |
+|---|---|---|---|
+| accept | 准入拒绝 | — | 否（只计 `nb_conn_rejected_total{reason}`） |
+| TLS 握手 | `ssl.SSLError`（不含 `SSLEOFError`/`SSLZeroReturnError`）、超时、早到字节超限 | 直接对端 | 是 |
+| TLS 握手 | 零字节 EOF、`ConnectionResetError`、`SSLEOFError`；TLS 完成后零应用字节即 EOF | — | 否（四层健康检查） |
+| WS 升级 | `400/404/405/426/431` 格式错误 | — | 否 |
+| WS 升级 | `Origin` 被拒 `403` | — | 否（防恶意网页诱封回环） |
+| WS 升级 | 截止时间到（慢速升级） | 票据 `counted_key`：非 `None` 即计（直连监听的直接对端、代理监听上的非受信回环对端、或已重绑定的有效 IP）；为 `None`（受信代理豁免阶段）则不计 | 是 / 否 |
+| 代理流水线 | 非受信对端 `403`、代理口令不符 `403`、XFF 非法 `400` | — | 否（只计指标；口令不符另发 `NB_PROXY_SECRET_MISMATCH`，60 s 限一次） |
+| 代理流水线 | 有效 IP 被封 `403` / 超限 `503` | — | 否 |
+| 鉴权 | 结构错误、凭据失败、截止时间到（`PREAUTH`）、传输层因超长/非法帧关闭处于 `PREAUTH` 的会话 | 票据 `counted_key` | 是 |
+| 鉴权 | 证明已通过后的授权/会话错误、`PREAUTH_PENDING` 中超时 | — | 否 |
+
+**帧上限与每轮工作预算**：预鉴权入站帧上限 `preauth_max_frame_bytes`（北向默认 16384），对长度前缀与 WebSocket 消息一致生效，超限立即关闭并计一次失败；鉴权成功后放宽为 `max_frame_bytes`（北向默认 1 MiB）。帧解码器跨多次读取累积字节（只受协商的帧上限约束）；每个事件循环轮次**至少分发 1 个完整帧**——单个合法帧即使大于字节预算也在一次解码中完成——之后累计已分发帧数达 `inbound_frames_per_turn`（默认 256）或累计已分发载荷字节达 `inbound_bytes_per_turn`（默认 1 MiB）即停止本轮分发，剩余部分留在缓冲、`pause_reading()` 并 `call_soon` 续处理，缓冲排空后恢复读取。计量对象：`tcp`/`tls`/`unix`/`npipe` 为长度前缀之后的帧载荷，WS 为重组后的消息载荷，控制帧计 1 帧及其载荷。因此任一会话在一次循环轮次中的同步工作量有上界（帧数 ≤ `inbound_frames_per_turn`，载荷字节 < `inbound_bytes_per_turn + max_frame_bytes`），与其他会话、监听和交易路径交替执行（`T-NB-TRN-15`、`T-NB-TRN-18`）。Agent 链路不启用该预算。
+
+**HI/LO 与背压**：每个北向会话复用 §3.9 双优先级调度（HI 可靠 FIFO、永不静默丢弃，积压超 `hi_queue_max_bytes` 以 `slow_consumer` 关闭；LO 按合并键原位覆盖、仅在写缓冲低于 `lo_write_watermark` 时写出），在 `tls`、`ws`、`wss`、`unix`、`npipe`、`tcp` 上一致，水位与 `sndbuf` 可按监听 `tuning` 调整；`wait_hi_below()` 即使积压已低于阈值也至少让出一次事件循环（`T-NB-TRN-02`、`T-NB-TRN-10..13`）。会话级令牌桶、在途上限与 `E_BUSY`/`flood` 规则属协议层（§20.9）。
+
+**指标**（传输层）：`nb_conn_rejected_total{pool,reason}`、`nb_tls_handshake_fail_total{kind=ssl_error|timeout|early_data|alpn}`、`nb_tls_handshake_eof_total`、`nb_tls_revoked_inflight_total`、`nb_tls_revoked_cert_total`、`nb_ws_upgrade_fail_total{status}`、`nb_proxy_reject_total{reason}`、`nb_unix_uid_rejected_total`、`nb_lan_wildcard_listener`、`nb_lan_public_listener`。
+
+### 20.8 鉴权握手
+
+> 本小节给出握手的线上契约：帧与编码、`hello` 字段约束、规范转录与双向证明、证书端点绑定；节末给出服务端运行时（`northbound/session.py`、`handshake.py`、`hub.py`）：会话状态机、校验顺序与错误码、失败记账时序、重复会话/代际栅栏/翻动、心跳与 `bye`。线上基础：`protocol/nb_auth.py`（转录、证明、严格 base64url、全候选常量时间校验）、`protocol/codec.decode_json_strict_nodup`（握手严格解码）与 `domain/nb_wire.py` 的 `Challenge`/`Hello`/`HelloAck`。
+
+**流程**：传输就绪（TLS 握手 / WS 升级完成）后服务端立即发送 `challenge{proto, gateway_id, server_nonce, codecs, cb_type, auth}`，`server_nonce` 为每连接新生成的 32 字节 CSPRNG、只对本连接有效。客户端严格解码、钉扎 `gateway_id`、按 `cb_type` 策略计算 `cb_data`，发送 `hello{strategy_id, client_instance_id, client_nonce, accounts?, last_seq_map?, seq_epoch?, codecs, channel_mode?, max_frame_bytes?, sdk?, proof}`。服务端结构校验 → 全候选常量时间 HMAC 校验（不短路）→ 仅证明通过后检查来源与证书钉扎 → 授权/会话检查 → `hello_ack{session_id, codec, gateway_id, seq_epoch, accounts, can_trade, observe_all, hb_interval_ms, hb_timeout_ms, max_frame_bytes, server_us, server_proof}`；任何失败为 `auth_fail{e}` 后关闭（凭据失败统一 `E_AUTH_FAILED` 与固定文本）。客户端在使用 `hello_ack` 任何字段或处理任何其他帧之前，以常量时间校验 `server_proof` 并校验 `hello_ack.gateway_id == challenge.gateway_id`。策略口令只在两端本地参与 HMAC，任何帧都不携带口令或派生密钥（INV-16）。
+
+**编码**：`challenge`、`hello`、`hello_ack`、`auth_fail` 固定 JSON（首字节 `{`），以 `decode_json_strict_nodup` 解码：先线性预扫嵌套深度 ≤ 32（顶层信封 map 计 1 层），再以 `json.loads(object_pairs_hook=…)` 拒绝任意深度的重复键；MessagePack 握手帧、重复键、超深嵌套、`NaN`/`Infinity`、非有限数与非法 UTF-8 一律 `E_BAD_FRAME`（10,000 层嵌套同样只得到 `E_BAD_FRAME`，`T-NB-PRO-38`）。信封 `v` 不为 1 → `E_UNSUPPORTED_VERSION`；首帧 `t` 不为 `hello` → `E_UNAUTHENTICATED`。信封 `ts_us` 与 `hello.sdk` 不参与任何安全或状态决策。
+
+样例帧（示意（含占位））——尖括号处为占位符，实际值按下文转录计算；可逐字节复算的握手帧见黄金向量 `tests/fixtures/wire_golden/northbound/handshake/` 与 `nb_auth_vectors.json`：
+
+```json
+{"v":1,"t":"challenge","ts_us":1765000000000001,
+ "p":{"proto":"qgw-nb/1","gateway_id":"qgw-1","server_nonce":"<43 字符 base64url>",
+      "codecs":["msgpack","json"],"cb_type":"qgw-cert-sha256","auth":["hmac-sha256"]}}
+{"v":1,"t":"hello","ts_us":1765000000000123,
+ "p":{"strategy_id":"alpha1","client_instance_id":"c2a9f0e1b3d4a5f6","client_nonce":"<43 字符 base64url>",
+      "accounts":["htsc_stock_01","htsc_credit_01"],"last_seq_map":{"htsc_stock_01":1203,"htsc_credit_01":-1},
+      "seq_epoch":"db-3b9e0c4f6a7d4e1fb2c3d4e5f6a7b8c9","codecs":["msgpack","json"],"channel_mode":"multiplexed",
+      "max_frame_bytes":33554432,"sdk":"qgw-sdk-py/0.2.0","proof":"<43 字符 base64url>"}}
+{"v":1,"t":"hello_ack","ts_us":1765000000000456,
+ "p":{"session_id":"s-9f1c2a7b0d3e4f56","codec":"msgpack","gateway_id":"qgw-1",
+      "seq_epoch":"db-3b9e0c4f6a7d4e1fb2c3d4e5f6a7b8c9","accounts":["htsc_credit_01","htsc_stock_01"],
+      "can_trade":true,"observe_all":false,"hb_interval_ms":1000,"hb_timeout_ms":10000,
+      "max_frame_bytes":1048576,"server_us":1765000000000450,"server_proof":"<43 字符 base64url>"}}
+{"v":1,"t":"auth_fail","ts_us":1765000000300000,"e":{"code":"E_AUTH_FAILED","msg":"authentication failed"}}
+```
+
+授权/会话类 `auth_fail` 的 `data`（不计鉴权失败、立即回复）：
+
+```json
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_FORBIDDEN","msg":"forbidden","data":{"unexpected":["gj_stock_01"]}}}
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_INVALID_PARAM","msg":"invalid parameter","data":{"supported":["multiplexed"]}}}
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_SESSION_QUARANTINED","msg":"session quarantined","data":{"retry_after_ms":45000}}}
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_DUPLICATE_SESSION","msg":"duplicate session"}}
+```
+
+**`hello` 字段约束与规范化**（任一不符属结构错误 → `auth_fail{E_BAD_FRAME}`，计一次鉴权失败；`Hello` DTO 以 `Meta` 表达其中的正则、长度与上下界）：
+
+| 字段 | 规则 | `null` / 省略 |
+|---|---|---|
+| `strategy_id` | `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` | 必填 |
+| `client_instance_id` | `^[A-Za-z0-9_-]{8,64}$` | 必填 |
+| `client_nonce`、`proof` | 恰 43 字符 `^[A-Za-z0-9_-]{43}$`，解码恰 32 字节，且 `urlsafe_b64encode(raw).rstrip(b"=") == 输入`（拒绝非零尾比特） | 必填 |
+| `accounts` | 1–64 项、无重复、各项匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`；`[]` → `E_BAD_FRAME` | `null` ≡ 省略 ≡ 全部 `allowed_accounts`（`A="*"`） |
+| `last_seq_map` | ≤ 64 项；键匹配逻辑账户正则；值为整数 `-2`、`-1` 或 `0..2^63-1` | `null` ≡ 省略 ≡ `{}`（`L=""`） |
+| `seq_epoch` | `^(db-[0-9a-f]{32})?$` | `null` ≡ 省略 ≡ `""` |
+| `codecs` | 1–2 项 ⊆ `{json, msgpack}` 且无重复 | 必填 |
+| `channel_mode` | `^[a-z0-9_-]{1,32}$`（结构校验即检查，保证转录长度有界） | `null` ≡ 省略 ≡ `"multiplexed"` |
+| `max_frame_bytes` | 整数 `[1048576, 33554432]` | `null` ≡ 省略 ≡ `33554432` |
+| `sdk` | ≤ 64 个可打印 ASCII；**不进入转录**，只以转义截断形式写入 DEBUG 日志，不进入指标标签，任何决策不得依赖 | 可省略 |
+| 信封 `v` / `t` / `ts_us` | `v` 必须为 1（否则 `E_UNSUPPORTED_VERSION`）；`t` 必须为 `hello`（否则 `E_UNAUTHENTICATED`）；`ts_us` 无安全语义 | — |
+| 整帧 | 首字节 `{`；任意深度重复键或嵌套 > 32 → `E_BAD_FRAME`；帧长 ≤ `preauth_max_frame_bytes` | — |
+
+`gateway_id` 取 `^[A-Za-z0-9_.-]{1,64}$`（配置 `northbound.gateway_id`，缺省 `"qgw-" + node_id`）。"`last_seq_map` 的键须属于协商账户集合"属授权检查（`E_INVALID_PARAM`，不计失败）。SDK 对 `challenge`/`hello_ack`/`auth_fail` 执行同等严格解码（重复键、正则、长度）。`nb_wire` 中的正则以 `$(?!\n)` 结尾：Python 的 `$` 也匹配结尾换行之前的位置，后行断言堵住该缺口，在 ECMA-262（JSON Schema）正则中为空操作。
+
+**规范转录（逐字节，语言中立；`protocol/nb_auth.py`）**：
+
+```text
+u16(n)  := 2 字节大端无符号整数
+enc(x)  := u16(len(x)) ‖ x                   # x 为字节串（字符串取 UTF-8）；字段约束保证 len(x) ≤ 65535
+dec(n)  := 十进制 ASCII，无前导零，负数以 "-" 开头（只出现 -1、-2）
+b(x)    := "1" if x else "0"
+sorted  := 按 UTF-8 字节序升序
+K       := HMAC-SHA256(key = UTF8(secret), msg = "qgw-nb/1 key")
+A       := "*"（accounts 省略/null）| join(",", sorted(accounts))
+L       := join(",", [acc ‖ ":" ‖ dec(seq) for (acc, seq) in sorted(last_seq_map.items())])
+params  := "a=" A "\n" "l=" L "\n" "e=" seq_epoch "\n" "c=" join(",", client_codecs) "\n"
+           "m=" channel_mode "\n" "f=" dec(client_max_frame_bytes)          # 规范化后的取值；client_codecs 保持客户端顺序
+T_c     := enc("qgw-nb/1 client") ‖ u16(1)
+           ‖ enc(proto) ‖ enc(gateway_id) ‖ enc(server_nonce) ‖ enc(join(",", server_codecs)) ‖ enc(join(",", auth))
+           ‖ enc(cb_type) ‖ enc(cb_data)
+           ‖ enc(client_nonce) ‖ enc(strategy_id) ‖ enc(client_instance_id) ‖ enc(params)
+proof   := HMAC-SHA256(K, T_c)
+T_s     := enc("qgw-nb/1 server") ‖ u16(1)
+           ‖ enc(SHA-256(T_c*))
+           ‖ enc(session_id) ‖ enc(codec) ‖ enc(gateway_id) ‖ enc(seq_epoch_server)
+           ‖ enc(join(",", sorted(ack_accounts))) ‖ enc(b(can_trade)) ‖ enc(b(observe_all))
+           ‖ enc(dec(hb_interval_ms)) ‖ enc(dec(hb_timeout_ms)) ‖ enc(dec(server_max_frame_bytes))
+server_proof := HMAC-SHA256(K, T_s)          # T_c* 为与 proof 匹配的那个 cb 候选的 T_c
+```
+
+- `server_nonce`/`client_nonce`/`proof`/`server_proof` 线上为无填充 base64url（`nb_auth.b64url_decode_32` 严格解码），转录中使用解码后的 32 原始字节；`server_codecs` 与 `auth` 取 `challenge` 中的列表原序；`cb_type ∈ {"none","qgw-cert-sha256"}`，`qgw-cert-sha256` 时 `cb_data` 为 **32 字节原始 SHA-256 摘要**，`none` 时为 0 字节。
+- `hello` 可选字段取 `null` 与省略等价，并在 `params` 中使用相同的规范值（`a=*`、`l=`、`e=`、`m=multiplexed`、`f=33554432`）；显式给出与全部授权账户相同的 `accounts` 仍得到不同于 `*` 的 `A`。
+- `hello_ack` 中除 `server_us` 外的全部字段都进入 `T_s`；`server_us` 仅供展示时钟偏差，SDK 不得据此做任何决策。`T_s` 以 `SHA-256(T_c*)` 承载客户端侧全部协商内容（含 `proof` 的全部输入），把应答绑定到本次握手。
+- 三个域标签（`qgw-nb/1 key`、`qgw-nb/1 client`、`qgw-nb/1 server`）互不相同：把 `proof` 原样反射为 `server_proof` 必然校验失败（`T-NB-AUTH-05`）；`T_c`/`T_s` 任一字段单点变异都改变对应证明（`T-NB-AUTH-06`、`T-NB-AUTH-07`）。
+
+**证书端点绑定 `qgw-cert-sha256`**（D10）：直连 `tls`/`wss` 的 `cb_data` 为服务端叶证书 DER 的 SHA-256（客户端从 `getpeercert(binary_form=True)` 计算，服务端以闸门捕获快照中的自身证书计算，不采信客户端声明）；经代理的回环 `ws` 在 `proxy.cert_files`（≤ 4 个边缘证书）非空时以其指纹为候选、`cb_type=qgw-cert-sha256`，为空则 `none`；本机 IPC 与无代理的回环明文为 `none`。SDK 默认 `channel_binding="required"`：经 `tls`/`wss` 而 `cb_type=none` 时在发送 `hello` 之前中止，`allow_none` 须显式配置。它是证书端点绑定而非连接唯一绑定：使持有其他证书的中间人鉴权失败，但不防持有同一证书私钥的实体（含被授权的 TLS 终止代理）对认证后流量的中继，部署须把 TLS 终止点视为可信计算基。
+
+**全候选常量时间校验**：`nb_auth.verify_client_proof(key, candidates, proof)` 对本会话每个 `cb` 候选（1–4 个，数量由监听决定、与策略无关）各计算一次 HMAC 与一次 `hmac.compare_digest`，不提前退出，返回首个匹配候选的下标或 `-1`；未知 `strategy_id` 使用进程启动时随机生成的哑密钥执行相同工作量。HMAC 与比较经模块级接缝 `_hmac_sha256`/`_compare` 调用，`T-NB-AUTH-08` 以计数桩验证比较次数恒等于候选数。客户端以 `verify_server_proof` 常量时间校验 `server_proof`。
+
+**文档样例与黄金向量的区别**：本节与 §20.9 中标注"示意（含占位）"的样例只保证是结构合法的信封（`T-NB-DOC-02` 仅以 `decode_envelope` 做结构解码），其中的随机数与证明是占位符，不能用于复算；其余样例帧必须能以对应 DTO 严格解码。逐字节可复算的握手帧、转录与证明以黄金向量为准（§12.8 `northbound/`：`handshake/*.json` 携带真实 `proof`/`server_proof`，`nb_auth_vectors.json` 覆盖全部转录字段的单点变异、`null`/省略、空纪元、`-1`/`-2` 游标、两个合成通道绑定候选与非零尾比特负例）。
+
+**会话状态机（`northbound/session.py`）**：每连接一个 `NbSession`（单调 `gen`、`terminal_kind`、`auth_fail_recorded`、`deadline = accepted_mono + auth_timeout_ms`、在途 RPC 任务表 `rpc_tasks` 与其他任务集合 `tasks`）。Hub 是全部会话任务（RPC 调用、补发泵、重复会话探测）的唯一所有者；进入 `CLOSED` 即同步取消全部任务、释放探测等待者，此后传输层仍交付的已缓冲入站帧一律丢弃（`T-NB-PRO-07`）。每连接只允许一次握手。
+
+```mermaid
+stateDiagram-v2
+  [*] --> PREAUTH: on_connect（立即发送 challenge）
+  PREAUTH --> PREAUTH_CONSUMED: 首个入站帧（同步，server_nonce 作废）
+  PREAUTH --> CLOSED: 截止到期（计 1 次 timeout）/ 传输以 bad_frame 关闭（计 1 次）/ 对端断开（不计）
+  PREAUTH_CONSUMED --> PREAUTH_FAIL_DELAY: 结构或凭据失败（先同步记账）
+  PREAUTH_CONSUMED --> CLOSED: 授权/会话错误（立即 auth_fail，不计）/ 提交点不可接纳
+  PREAUTH_CONSUMED --> PREAUTH_PENDING: reject 策略且存在旧会话（存活探测）
+  PREAUTH_CONSUMED --> ACTIVE: commit_handoff（无旧会话 / 顶替 / 取代）
+  PREAUTH_PENDING --> ACTIVE: 探测后提交点可接纳且旧会话失联或已断开
+  PREAUTH_PENDING --> CLOSED: 旧会话存活 → E_DUPLICATE_SESSION / 截止到期（不计）/ 候选断开
+  PREAUTH_FAIL_DELAY --> CLOSED: tick 中 now ≥ fail_at → auth_fail 后关闭 / 任何入站帧 → 关闭（不回复、不重复记账）
+  ACTIVE --> CLOSED: bye（replaced/superseded/server_stop/revoked/event_too_large）或 hb_timeout/slow_consumer/bad_frame/flood/对端断开
+```
+
+**服务端校验顺序与错误码（`northbound/handshake.py`）**：① 首帧同步置 `PREAUTH_CONSUMED`；② 结构：`decode_json_strict_nodup`（MessagePack、重复键、嵌套 > 32、非 `{` 开头 → `E_BAD_FRAME`）→ 信封 `v`（非整数 → `E_BAD_FRAME`，≠ 1 → `E_UNSUPPORTED_VERSION`）→ `t`（≠ `hello` → `E_UNAUTHENTICATED`）→ `msgspec.convert(p, Hello, strict=True)` 与 `Meta` 外的检查（`accounts`/`codecs` 去重、`accounts: []`、`client_nonce`/`proof` 规范 base64url）→ `E_BAD_FRAME`；③ 凭据：`nb_auth.verify_client_proof` 对本连接全部 `cb` 候选各做一次 HMAC 与比较（未知策略用等长哑密钥，工作量相同）；仅当 `known ∧ proof_ok` 才依次执行 `check_source`（`allowed_ips`；`null` 不限，`local` 只匹配 `unix`/`npipe`，CIDR 按有效客户端 IP——经代理为 XFF 解析出的 IP——精确匹配，回环 TCP 须显式 `127.0.0.1/32`）与 `check_pin`（`tls_client_cert_sha256` 非空时要求经验证的客户端证书且指纹在列表中；单向 TLS、`unix`、经代理一律不符）；④ 授权/会话错误（立即回复、不计失败）：账户越权、`channel_mode`、编码交集、`last_seq_map` 键、隔离中、同策略探测进行中；⑤ 重复会话（下文）。`hello.sdk` 只以转义截断形式进入 DEBUG 日志；DEBUG 失败日志只含原因码与转义截断的 `strategy_id`。
+
+| 情形 | `auth_fail.e` | 计入失败（`nb_auth_fail_total{reason}`） | 测试 |
+|---|---|---|---|
+| 结构错误：MessagePack `hello`、任意深度重复键、深度 33、随机数 16 字节/非零尾比特/填充、超长 `channel_mode`、`accounts: []`、字段类型/正则不符 | `E_BAD_FRAME` | 是（`bad_frame`） | `T-NB-AUTH-16..20` |
+| 信封 `v ≠ 1` | `E_UNSUPPORTED_VERSION` | 是（`version`） | `T-NB-AUTH-26` |
+| 首帧不是 `hello`（如 `rpc_req`） | `E_UNAUTHENTICATED` | 是（`unauthenticated`） | `T-NB-AUTH-14` |
+| 未知策略 / 证明错误（重放、`hello` 参数或 `challenge` 声明被篡改） | `E_AUTH_FAILED`（固定文本 `authentication failed`，两者逐字节相同） | 是（`unknown` / `proof`） | `T-NB-AUTH-10..13` |
+| 证明通过但来源不在 `allowed_ips` / 证书钉扎不符 | `E_AUTH_FAILED` | 是（`ip` / `pin`） | `T-NB-AUTH-11`、`27..29` |
+| 账户越权 | `E_FORBIDDEN{unexpected}` | 否 | `T-NB-AUTH-24` |
+| `last_seq_map` 键不在协商账户 / `channel_mode ≠ multiplexed` / 编码交集为空 | `E_INVALID_PARAM{field}` / `{supported:["multiplexed"]}` / `{field:"codecs", supported}` | 否 | `T-NB-AUTH-25` |
+| 隔离中 / 同策略探测进行中或旧会话存活 | `E_SESSION_QUARANTINED{retry_after_ms}` / `E_DUPLICATE_SESSION` | 否 | `T-NB-AUTH-30`、`35`、`36` |
+
+**失败记账时序**：结构或凭据失败在任何延迟与 `await` 之前同步调用一次 `record_auth_failure`（连接票据的 `counted_key`；新封禁发 `AUTH_FAIL_BAN{listener:"northbound", pool}`），置 `auth_fail_recorded`，再进入 `PREAUTH_FAIL_DELAY`：`fail_at = min(t_hello + U(0.2, 0.5) s, deadline)`，`auth_fail` 帧（JSON、固定文本）在 `tick()` 中首个 `now ≥ fail_at` 的轮次作为最后一个 HI 帧发出后关闭（实际发送 ∈ `[fail_at, fail_at + 100 ms)` 且不晚于截止，`T-NB-AUTH-42`）。`tick()` 对每个会话**先**处理 `PREAUTH_FAIL_DELAY` 到点、**后**处理 `PREAUTH*` 截止，因此 `fail_at == deadline` 时仍先发出 `auth_fail`（`T-NB-AUTH-41`）。延迟期间对端断开、截止到期、第二条 `hello`（直接关闭、不校验、不回复）与停机都不再记账（`T-NB-AUTH-15`、`21`、`23`）；同一来源 5 次失败即在第 5 次记账时封禁，之后的连接在 accept 即被拒（`T-NB-AUTH-22`）。`PREAUTH` 截止到期计 1 次 `timeout`；传输层因超长/非法帧（`bad_frame`、`ws_policy`）关闭处于 `PREAUTH` 的连接在 `on_disconnect` 计 1 次 `bad_frame`；`PREAUTH_PENDING` 中的截止到期与证明已通过后的授权/会话错误不计。证明通过时恰已过统一截止（`tick()` 尚未运行）按超时关闭、不发 `hello_ack`（`T-NB-AUTH-43`；无旧会话且未进入 `PREAUTH_PENDING` 时按 `PREAUTH` 截止计 1 次 `timeout`，涉及旧会话的复核失败不计）。
+
+**重复会话、代际栅栏与翻动（D12，`northbound/hub.py`）**：证明通过后的同步段入口只读一次 `now = clock.mono()`，先以 `admissible(new, now)`（未关闭、未停机、`now < deadline`、TLS 会话 `tls_gen ≥` 同一持有者的 `min_admissible_tls_gen`、客户端证书指纹不在吊销集合）判定候选，失败只拒候选（截止 → 超时关闭；代次/吊销 → `bye{E_SESSION_CLOSED, revoked}`；停机 → `bye{E_SESSION_CLOSED, server_stop}`），旧会话、翻动计数与宽限计时都不受影响。通过后：无旧会话 → 提交；同 `client_instance_id` → 顶替（旧会话收到 `bye{E_SESSION_CLOSED, superseded}`）；`duplicate_session: replace` → 取代（`bye{E_SESSION_REPLACED, replaced}`）；`reject`（默认）→ 候选进入 `PREAUTH_PENDING` 并登记 `pending[sid]`（`try/finally` 清除），向旧会话发服务端 `rpc_req{m:"sys.ping"}`（服务端→客户端 `id` 空间独立），在 `duplicate_probe_timeout_ms` 内收到其应答**或任何入站帧**即为存活；探测超时由 `tick()` 判定（FakeClock 可驱动）。探测返回后复核 `new.closed`，再以新的唯一 `now` 判定 `admissible` 与 `active.get(sid)`：仍是旧会话且存活 → `E_DUPLICATE_SESSION` + `STRATEGY_DUPLICATE`（CRITICAL）；仍是旧会话但失联 → 取代；已无会话（旧会话探测期间自然断开）→ 直接提交且不记翻动；另一会话已就位 → `E_DUPLICATE_SESSION`。提交段 `commit_handoff(new, old, now)` 不可失败、不再读钟、不复核期限：`policy.settle_expired(sid, now)`（`now ≥` 宽限截止则先执行撤单决策）→ `evict(old)`（`detach`：按对象身份移出活跃表、解除事件订阅与行情 owner、取消在途任务；随后以 `bye` 为最后 HI 帧有序关闭）+ `flap.record(sid, now)` → 激活新会话（`mark_authenticated`、放宽帧上限、`hello_ack` 后切换编码、同一轮次 `begin_attach` 全部协商账户、发送账户状态）。即使清理回调推进了时钟，已接纳的新会话仍被激活（`T-NB-AUTH-44`）。`on_disconnect` 以对象身份为栅栏：只有 `active.get(sid) is nb` 时才修改活跃表；只有 `terminal_kind ∈ {normal, revoked}`、未在停机且该策略已无活跃会话时才调用断线策略（迟到的 `eof` 回调既不删除新会话也不启动宽限，`T-NB-AUTH-39`）。翻动：`flap.window_s` 内第 `flap.max_replacements` 次取代/顶替触发 `flap.quarantine_s` 隔离（`STRATEGY_FLAPPING`），隔离期内新鉴权得到 `E_SESSION_QUARANTINED{retry_after_ms}`，现存会话不受影响（`T-NB-AUTH-35`）。
+
+**心跳与 `bye`**：服务端对每个 `ACTIVE` 会话每 `hb_interval_ms` 发送 `hb{owner_heads, account_heads?}`（会话编码；只含 LIVE 账户，`account_heads` 仅 `observe_all`）；任何入站帧刷新存活，`hb_timeout_ms` 内无入站帧 → 以 `hb_timeout` 关闭（无 `bye`，按 `normal` 进入断线策略）。会话期入站帧以 `decode_envelope(strict_inbound=True)` 解码，失败 → `bad_frame` 关闭；`rpc_req.id` 缺失或不在 `[1, 2^53-1]`（含 `0`、负数、浮点、布尔、超大整数）→ `bad_frame` 关闭且不发任何 `rpc_resp`（`T-NB-PRO-13`）；未知 `t` 计 `nb_unknown_msg_total`，无匹配在途请求的 `rpc_resp`（含已结束探测的迟到应答）计 `nb_unmatched_rpc_resp_total`，二者与 `hb` 都消耗非 RPC 令牌桶（`inbound_misc_rate_per_s/burst`），耗尽 → `flood` 关闭并计 `nb_flood_close_total{kind=misc_frames}`（`T-NB-PRO-11`、`12`）。服务端主动结束会话时 `bye{code, reason, data?}` 只取 `nb_wire.BYE_COMBINATIONS` 中的组合，经有序优雅关闭作为最后一个 HI 帧发送（WS 上 Close 帧在其后）；送达是尽力而为。
+
+### 20.9 会话、消息目录与事件补发
+
+> 本小节给出会话期线上契约：信封与严格入站解码、消息目录、`bye` 原因、事件补发与实时衔接（同步注册、`resync` 规则表、补发泵与流控、帧缓存、查漏边界与 HI 屏障；裁剪水位与 `seq` 纪元守卫见 §7.11，INV-18）、RPC 方法目录与参数约束（权限与存在性隐藏、数值例外、值域与区间上限）、RPC 分发次序与会话限额、南向保护闸门、错误 `data` 形状与错误出口规则、样例帧（`domain/nb_wire.py`、`northbound/rpc.py` 的静态方法表、`northbound/limits.py`、`northbound/errors.py`）、行情扇出与账户状态投影（会话级订阅、配额与回滚、合并键、版本化收敛）。
+
+**信封与编码**：复用 §4.1 统一信封（`v=1`、`t`、`ts_us`、`id`、`m`、`acc`、`seq`、`pseq`、`p`、`e`），新增可选 `own`（事件 owner，空值省略）；`encode_envelope(own=None)` 不写出该键，Agent 链路帧逐字节不变（`T-NB-PRO-01`、`T-CON-01`）。握手后服务端按 `hello_ack.codec` 编码出站帧：`negotiate_codec_strict` 取 `northbound.codec_preference` 中第一个出现在 `hello.codecs` 的编码，交集为空返回 `None` → `auth_fail{E_INVALID_PARAM}`，不回退 JSON（Agent 链路的 `negotiate_codec` 回退行为不变）；入站帧逐帧按首字节嗅探编码，客户端可混用。`encode_envelope` 只接受 Gateway 自身产生的 `msgspec.Raw`（落库的 `payload_json`，用于事件帧缓存与 `read_events`）：JSON 帧原样嵌入，MessagePack 帧转码，结果与重新编码等价（`T-NB-PRO-02`）；客户端提供的字节永不以 `Raw` 透传。
+
+**严格入站解码**（`decode_envelope(frame, strict_inbound=True)`，D18）：任何北向入站帧（JSON 与 MessagePack）嵌套深度 > 32（顶层信封 map 计 1 层）或在任意深度出现重复键都是发送方违规——会话期以 `bad_frame` 关闭，不取任一重复值继续处理；握手期为 `auth_fail{E_BAD_FRAME}`。JSON 经线性深度预扫 + `json.loads(object_pairs_hook=…)`；MessagePack 经单次迭代扫描，同时检查深度、键类型（只允许 str）、重复键、bin/ext/保留类型、非有限浮点与声明长度；`RecursionError` 一律兜底为 `BadFrameError`。Agent 链路默认 `strict_inbound=False`，取最后值等行为不变，仅 JSON 数据模型校验由递归改为迭代——约 1.5 KB、1500 层嵌套的帧在两种模式下都只会得到 `BadFrameError` 或成功解码（`T-NB-PRO-36`、`T-NB-PRO-37`）。
+
+**整数与请求 `id`**：入站整数一律 `Annotated[int, Meta(ge, le)]` 且不超出 int64；参数以 `msgspec` `strict=True` 解码（禁止 bool/float/字符串 → 整数），越界或类型不符回复 `E_INVALID_PARAM{field}`（`T-NB-CON-01`）。`rpc_req.id ∈ [1, 2^53-1]`（`nb_wire.RpcReqHead`），缺失、越界或与本会话仍在途的客户端请求重复 → `bad_frame` 关闭且不发送任何 `rpc_resp`。客户端→服务端与服务端→客户端（仅 `sys.ping` 存活探测）的 `id` 空间相互独立；无对应在途请求的 `rpc_resp` 静默忽略并计 `nb_unmatched_rpc_resp_total`；鉴权后的未知 `t` 忽略并计 `nb_unknown_msg_total`，不关闭会话。
+
+**消息目录**（服务端发出的帧除 `quote` 为 LO 外均为 HI；`p` 列为 `domain/nb_wire.py` 或复用的 `domain/models.py` 类型，`nb_wire.MESSAGE_TYPES` 为机器可读索引）：
+
+| `t` | 方向 | 信封字段 | `p` |
+|---|---|---|---|
+| `challenge` / `hello` / `hello_ack` / `auth_fail` | 握手（§20.8） | — | `Challenge` / `Hello` / `HelloAck` / 无（`e`） |
+| `ack` / `order_update` / `trade` | S→C | `acc`、`seq`、`pseq`、`own?` | `AckPayload` / `OrderSnapshot` / `TradeReport` |
+| `replay_done` | S→C | `acc`、`seq` | `ReplayDoneP{owner_head}` |
+| `resync` | S→C | `acc`、`seq` | 省略 |
+| `account_status` | S→C | — | `AccountStatusDTO{account_id, account_type, readiness, state_ver, ts_us}` |
+| `quote` | S→C（LO，合并键 `q:<symbol>`） | — | `QuoteSnapshot` |
+| `hb` | S→C | — | `HbServer{owner_heads, account_heads?}`（`account_heads` 仅 `observe_all`） |
+| `hb` | C→S | — | `HbClient{last_seq_map?}`（仅用于 `nb_client_lag_events` 指标） |
+| `rpc_req` / `rpc_resp` | 双向 | `id`；请求带 `m` | 方法参数 / 结果（见方法目录）；失败为 `e={code, msg, data?}`，`p` 与 `e` 只含其一 |
+| `bye` | S→C（会话最后一个 HI 帧） | — | `Bye{code, reason, data?}` |
+
+`pseq` 为同一 owner 在该账户的上一条 `seq`（无则 0），构成每个 `(acc, own)` 的前驱链；owner 为空的事件省略 `own`。同一事件发往不同会话的帧内容相同。`t="bar"` 与合并键 `b:<period>:<symbol>` 预留给 K 线推送；`channel_mode="split"` 与 Level-2 保留；新增可选字段与新增 `t` 属兼容变更，不提升 `v`。
+
+**`bye` 原因与 SDK 行为**（`nb_wire.BYE_COMBINATIONS`；只有 `event_too_large` 带 `data={acc, seq}`）：
+
+| `bye.code` | `reason` | 服务端触发 | SDK 行为 | WS 关闭码 |
+|---|---|---|---|---|
+| `E_SESSION_REPLACED` | `replaced` | `duplicate_session: replace` 取代 | 停止重连，`REPLACED` | 1008 |
+| `E_SESSION_CLOSED` | `superseded` | 同 `client_instance_id` 新会话顶替 | 不重连（新会话已在本实例另一连接上） | 1008 |
+| `E_SESSION_CLOSED` | `server_stop` | 计划停机 | 普通退避重连 | 1001 |
+| `E_SESSION_CLOSED` | `revoked` | `close_sessions(...)` 吊销处置 | 鉴权类退避（30 s + 抖动） | 1008 |
+| `E_PAYLOAD_TOO_LARGE` | `event_too_large` | 必交事件超过客户端收帧上限 | `FAILED`（永久，需提升 `max_frame_bytes`） | 1009 |
+| （无 `bye`） | `hb_timeout`/`slow_consumer`/`bad_frame`/`flood` | 传输级关闭 | 普通退避重连（仅确定性解码/协议失败计入毒事件检测） | 见 §20.5 |
+
+`bye` 经有序优雅关闭发送（§20.5）：WS 上 Close 帧只在其冲刷之后写出；送达是尽力而为，SDK 不依赖其必达。
+
+**事件补发与实时衔接**（D13；`northbound/events.py`；总线算法见 §7.7，裁剪水位与纪元守卫见 §7.11）：
+
+- **同步注册**：Hub 在 `hello_ack` 入队之后的同一同步段内（零 `await`）由 `EventDelivery.attach_all` 为全部协商账户依次完成纪元判定与 `attach_event_subscriber_sync`（`check_account` + `begin_attach`），订阅者是会话的 `StrategyEventSink`；此后提交的事件对 LIVE 账户经 `_publish` 实时入队、对 REPLAYING 账户由补发覆盖，因此 `hello_ack` 同轮次提交的事件不丢失，且排在只要实时账户的 `replay_done` 之后（`T-NB-EVT-13`）。`N = -1`（`last_seq_map` 缺省该账户）只要实时：立即 `replay_done{seq=head, p.owner_head}`，不起补发任务（`T-NB-EVT-12`）；`N > 0`、纪元相同且 `N ≤ head` 时续传 `seq > N`，补发期间提交的事件由补发覆盖、不重不漏，`replay_done` 后转实时（`T-NB-EVT-11`）。
+- **`resync` 规则表**（`N = hello.last_seq_map.get(acc, -1)`，`E = hello.seq_epoch`（省略即空串），`H` = 账户 head，`L` = 保留下界 `retention_low`；`resync{H+1}` 之后发 `replay_done{H}` 并只推送新事件；`resync{L}` 之后从 `L` 起补发；每个 `resync` 计 `nb_gap_resync_total{kind}`）：
+
+| 规则 | 条件（逐账户判定） | 该账户的服务端帧 | `kind` | 用例 |
+|---|---|---|---|---|
+| 纪元变化 | `N > 0` 且 `E` 为空或 `E ≠ seq_epoch` | `resync{H+1}` → `replay_done{H}` → 实时 | `epoch` | `T-NB-EVT-14` |
+| 首次连接 | `N = 0`、`E` 省略或为空、`L = 1` | 从 `seq=1` 全量补发 → `replay_done`，无 `resync` | — | `T-NB-EVT-15` |
+| 旧纪元待重置 | `N = -2`（不论 `E`） | `resync{H+1}` → `replay_done{H}` → 实时 | `stale_epoch` | `T-NB-EVT-16` |
+| 游标超前 | `N > H`（纪元相同） | `resync{H+1}` → `replay_done{H}` → 实时 | `ahead` | `T-NB-EVT-17` |
+| 超出保留期 | `0 < N ≤ H`（纪元相同）且 `N + 1 < L` | `resync{L}` → 从 `L` 补发 → `replay_done` | `retention` | `T-NB-EVT-18` |
+| 同一 `hello` 混合 | 纪元已变：旧纪元已存账户 A 的 `N > 0`，新增 earliest 账户 B 的 `N = 0` | A：`resync{H_A+1}`；B：无 `resync`，从 `seq=1` 全量补发 | `epoch`（仅 A） | `T-NB-EVT-33` |
+| `N = 0` 与纪元无关 | `N = 0`，`E` 为空、相同或不同 | `L = 1`：从 `seq=1` 补发、无 `resync`；`L > 1`：`resync{L}` → 从 `L` 补发 | `retention`（仅 `L > 1`） | `T-NB-EVT-34` |
+
+判定顺序为 `N = -1` → `N = 0` → `N = -2` → `E` 为空或不符 → `N > H` → 续传（`begin_attach` 内 `N + 1 < L` 时先 `resync{L}`）；`E` 不符时 `N > H` 计为 `epoch`（旧纪元的游标在新纪元中无意义）。`N = -2` 是 SDK 声明"该账户持久化游标属于旧纪元、尚未完成 `resync`"（D21），服务端必然先发 `resync{H+1}`；`N = 0` 恒为"当前纪元最早可得处"，只有无存储记录的 earliest 账户或从未处理过事件的账户会发送 0。
+- **补发泵与流控**：每会话至多一个补发任务（`nb-replay-<session_id>`），按账户轮转，每次对一个账户调用 `continue_event_replay(max_batches=1, max_bytes=replay_batch_max_bytes, frame_size=帧长)`：每批至多 500 行（可见性下推 SQL 并带 `LIMIT`，`observe_all=false` 的稀疏补发只物化可见行），字节预算在**发送前**判定（本批已发字节 + 下一帧超限时该帧留到下一批；单帧大于预算时独占一批，`T-NB-EVT-35`），每批之后 `wait_capacity()` = `peer.wait_hi_below(replay_hi_watermark_bytes)`（总让出至少一次）。因此补发阶段 HI 积压不超过 `replay_hi_watermark_bytes + max(replay_batch_max_bytes, 客户端 max_frame_bytes)`，多账户也不叠加（`T-NB-EVT-19`、`T-NB-EVT-22`），稀疏补发期间其他会话的心跳与 RPC 照常处理（`T-NB-EVT-20`）。会话关闭时取消补发任务并 `detach_event_subscriber`。
+- **帧缓存与事件帧**：Hub 级 `EventFrameEncoder` 维护 `(acc, seq, codec) → bytes` 的 LRU，按帧字节总和限额 `frame_cache_max_bytes`（每次插入即淘汰最久未用项；单帧超过限额时照常返回但不缓存，`T-NB-EVT-09`）。JSON 帧以 `msgspec.Raw(payload_json)` 拼接 `p`，MessagePack 帧对其转码；`ts_us` 为事件提交时间、owner 为空时省略 `own`，因此同一事件发往任何会话（实时或补发）的帧字节相同、每种编码只编码一次（`T-NB-EVT-07`），且与 `wire_golden/northbound/frames` 的 `ack`/`order_update`/`trade` 样本一致（`T-NB-EVT-08`）。
+- **关闭与计数**（每会话至多计一种关闭原因）：事件帧长度超过会话 `hello.max_frame_bytes` → 有序优雅关闭并以 `bye{E_PAYLOAD_TOO_LARGE, event_too_large, data:{acc, seq}}` 为最后一帧（WS 关闭码 1009），实时与补发同样处理、不跳过该事件，计 `nb_event_too_large_total`（`T-NB-EVT-10`）；总线随后的 `on_detach("overflow")` 因会话已在关闭中不再计 `nb_slow_consumer_total`（对端已断开但 Hub 尚未处理断开时同样不计，`T-NB-EVT-32`）。实时阶段 HI 入队超过 `hi_queue_max_bytes` → 传输以 `slow_consumer` 关闭（无 `bye`），计 `nb_slow_consumer_total`，事件不被静默丢弃，客户端以游标重连补齐（`T-NB-EVT-21`）。
+- **查漏边界**：`replay_done{acc, seq=H, p.owner_head}` 的 `owner_head = owner_last[(acc, strategy_id)]`（无则 0）与 `H` 在同一同步点读取；服务端 `hb.owner_heads` 与 `observe_all=true` 会话的 `hb.account_heads` 只含 LIVE 账户，补发中的账户两者都不出现（`T-NB-EVT-24`、`T-NB-EVT-25`）。本会话某账户的**基线**为补发起点 `N`（`resync{L}` 之后为 `L-1`），只要实时或 `resync{H+1}` 时为当时的 `H`；`observe_all=false` 会话的补发与实时都不含他人事件，`pseq` 链只沿自身 owner（`T-NB-EVT-23`）。客户端 `hb.last_seq_map` 只用于指标 `nb_client_lag_events{strategy}`：对已报告游标 `N ≥ 0` 的 LIVE 账户求和 `max(0, H' − N)`（`observe_all` 会话 `H'` 为账户 head，否则为自身 owner 最新 `seq`），格式不符时忽略、不关闭会话。
+- **HI 屏障**：事件在 UoW 提交后的 `after_commit_io` 中同步 `_publish` 进入会话 HI 队列；`hb`（`tick()` 内）与 `replay_done`（`begin_attach` 或补发批次内）在读取 head 的同一同步段入队，HI 为 FIFO ⇒ 帧携带 `H` 时，本会话可见、`基线 < seq ≤ H` 的事件都已先于该帧入队。SDK 的查漏比较以 `max(…, base[acc])` 为下限（D21），因此只要实时或续传跳过的历史不会误报（随机交错下的性质测试 `T-NB-EVT-26`）。
+
+**RPC 方法目录与参数约束**（D17；`northbound/rpc.py` 的 `NB_METHODS` 为唯一静态方法表——下表与之逐行反射比对，`T-NB-PRO-27`；参数与结果 Struct 见 `nb_wire.RPC_TYPES`，键、类型、默认值、可空与上下界以 `nb_wire.schema.json` 为权威；北向不提供目录外方法，分发只经显式的方法 → 处理器映射，运维方法 `pause/resume/resolve_order/reconcile/diag_rpc/release_quotes_now/agents_status/risk_status/health/metrics_snapshot/fetch_ticks/agent_caps` 不在表中 → `E_METHOD_NOT_FOUND`，无审计、无副作用，INV-17）。"类别"列的 `·优先` 表示优先通道（`NB_PRIORITY_METHODS`）；"Agent / 南向"列给出是否可能触达 Agent（`✔` 总是、`仅 fallback` 只在 `fallback=true` 时）及其占用的全局闸门；"副作用"列即 `NbMethodSpec.side_effect`：
+
+| `m` | `p`（括号内为约束与默认值） | 类别 | Agent / 南向 | 副作用 | 结果 `p` |
+|---|---|---|---|---|---|
+| `place_order` | `account_id, client_order_id(^[A-Za-z0-9_.:-]{1,64}$), biz, symbol?, qty?(≥1), amount_e4?(≥1), price_type="LIMIT", price_e4?(≥1), protect_price_e4?(≥1), tags?(≤8 项，键值各 ≤32)` | trade | — | ✔ | `{order, ack_seq?, duplicate}` |
+| `cancel_order` | `account_id, order_uid?(≥1), client_order_id?, client_cancel_id?`（`order_uid` 与 `client_order_id` 恰给其一） | trade·优先 | — | ✔ | `{cancel_uid, order, cancel_state, ack_seq?}` |
+| `cancel_all` | `account_id?, symbol?` | trade·优先 | — | ✔ | `{cancelled:[{order_uid, cancel_uid, cancel_state}], cancelled_count, skipped, truncated}` |
+| `get_order` | `order_uid(≥1)` | read | — | — | `{order}` |
+| `query_orders` | `account_id?, strategy_id?, symbol?, trading_day?(YYYYMMDD), states?(≤16), limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{orders}` |
+| `query_trades` | `account_id?, order_uid?, strategy_id?, symbol?, trading_day?, limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{trades}` |
+| `get_asset` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{account_type, stock?, credit?}` |
+| `get_positions` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{positions}` |
+| `get_debts` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{debts}` |
+| `get_account_status` | `{}` | read | — | — | `{accounts:[AccountStatusDTO]}` |
+| `read_events` | `account_id, after_seq(0..2^63-1), limit(1..500)=500, owner?` | read | — | — | `{events:[{account_id, seq, pseq, own?, type, order_uid?, ts_us, payload}]}` |
+| `subscribe_quotes` | `symbols(1..500 项), level="LEVEL_1"` | quote | ✔ / light | ✔ | `{subscribed, newly_subscribed, failed}` |
+| `unsubscribe_quotes` | `symbols(1..500 项), level="LEVEL_1"` | quote | — | ✔ | `{unsubscribed}` |
+| `get_snapshot` | `symbols(1..500 项), level="LEVEL_1", fallback=false` | quote | 仅 fallback / light | — | `{entries:{sym:{q?, age_ms?, stale}}}` |
+| `get_instrument_detail` | `symbol, max_age_s(0..86400)=3600` | quote | ✔ / light | — | `{detail}`（无 `raw`） |
+| `get_market_data` | `symbols(1..50 项), period(∈ PERIODS), start_time(^(\d{8}(\d{6})?)?$)="", end_time(同)="", count(-1 或 1..100000)=-1, fields?(≤32 项，各 ≤32), dividend_type(∈ DIVIDEND_TYPES)="none", fill_data=true` | quote | ✔ / heavy | — | `{data:{sym:{columns, index, rows}}}`（无 `source_agent_id`） |
+| `download_history_data` | `symbols(1..500 项), period(∈ PERIODS), start_date(YYYYMMDD), end_date(YYYYMMDD)` | download | ✔ / heavy | ✔ | `{job}`（无 `agent_id`） |
+| `download_status` | `job_id(1..64)` | download | ✔ / heavy | — | `{job}` |
+| `get_etf_info` | `symbol`（无 `include_stocks`，携带按未知字段忽略） | quote | ✔ / light | — | `{etf}`（无 `constituents_raw`） |
+| `get_etf_valuation` | `symbols(1..500 项)` | quote | ✔ / light | — | `{valuations:{sym:EtfValuation}}` |
+| `get_bond_info` | `symbol` | quote | ✔ / light | — | `{bond}` |
+| `get_sector_list` | `category(≤64)=""` | quote | ✔ / heavy | — | `{sectors}` |
+| `get_sector_stocks` | `sector(1..64)` | quote | ✔ / heavy | — | `{symbols}` |
+| `get_divid_factors` | `symbol, start_date(^(\d{8})?$)="", end_date(同)=""`（空串 = 不限该端） | quote | ✔ / light | — | `{factors}` |
+| `get_trading_dates` | `market(^[A-Z]{2,4}$), start_date(YYYYMMDD), end_date(YYYYMMDD)` | quote | ✔ / light | — | `{dates}` |
+| `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
+
+- **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`——二者在参数解码与任何查找之前判定（只读策略的 `place_order`/`cancel_order`/`cancel_all` 即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
+- **字符串参数**：`account_id` 匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`，`strategy_id`/`owner` 匹配策略正则，`symbol` 1–32 字符；越界一律 `E_INVALID_PARAM{field}`。
+- **数值契约与例外**：请求中的价格、金额、数量为 int64（`*_e4`），浮点、十进制字符串、布尔或超出 int64 → `E_INVALID_PARAM{field}`，不落库。例外仅限：`get_market_data` 返回的 QMT **原始行情表**（`columns/index/rows`，单元为有限 float64，NaN/Inf 一律输出 `null`，与 `Broker*` DTO 同属原始表例外，整数化 K 线由 `bar` 引入）；查询用日期时间字符串 `trading_day/start_time/end_time/start_date/end_date`；嵌套复用领域类型按原定义输出的字段；QMT 原拼写的 `period`、`dividend_type`。
+- **查询值域（冻结）**：`PERIODS = {tick, 1m, 5m, 15m, 30m, 60m, 1d, 1w, 1mon, 1q, 1hy, 1y}`、`DIVIDEND_TYPES = {none, front, back, front_ratio, back_ratio}`（`Literal` 值域，QMT 原拼写），值域外 → `E_INVALID_PARAM{field, supported}`。`get_market_data` 的 `count=0` → `{field:"count"}`；`count=-1` 时 `start_time` 必填（缺失 → `{field:"start_time"}`），且区间按**自然日闭区间计数** `(end_date − start_date).days + 1`（取两端的日期部分；`end_time=""` 以 Gateway 时区的当日计）不超过 `tick` 1 日、`1m/5m/15m/30m/60m` 31 日、其余周期 3660 日，越界 → `E_INVALID_PARAM{field:"start_time"}`；`count=-1` 时日期/时间不成立（如 `20261340`、`25` 时）→ 对应 `{field}`；起止颠倒不视为越界（不报错，结果为空由 Agent 决定）。以上全部在 Hub 内判定，零 Agent 调用；`count ≥ 1` 不受区间上限约束（行数天然 ≤ `count × len(symbols)`）。
+- **结果**：全部结果 `p` 为 map；只读方法（副作用列为 `—`）结果编码后超过客户端 `hello.max_frame_bytes` → `E_PAYLOAD_TOO_LARGE`（会话保持），有副作用方法永不返回该码（结果构造紧凑，`cancel_all` 可截断）。`cancel_all` 结果是非多态静态类型 `CancelAllResultDTO`：`cancelled` 恒为数组（按 `order_uid` 升序），未截断时 `truncated=false` 且 `cancelled_count == len(cancelled)`，超出客户端收帧上限时以二分取能装入帧的最长前缀（可能为 `[]`）、`cancelled_count` 为精确总数、`truncated=true`（`T-NB-CON-09`、`T-NB-PRO-21`）。`cancel_all` 不是幂等命令，结果未知时须先 `query_orders` 再决定是否重发。`place_order` 以 `(sid, client_order_id)` 幂等：相同参数重试返回原订单、`duplicate=true`、原 `ack_seq`，不产生新 `ack`；LIVE 账户上新建订单的 `ack` 事件帧先于其 `rpc_resp` 入队（同步提交 → 总线实时投递 → 应答）。
+- `read_events` 元素 `EventRecordDTO.payload` 为受信 `Raw`，按同级 `type ∈ {ack, order_update, trade}` 解码为 `AckPayload`/`OrderSnapshot`/`TradeReport`。北向结果视图 `NbInstrumentDetail`、`NbEtfInfo`、`NbDownloadJob`、`NbMarketData` 不含内部或原始字段（`T-NB-CON-02`）。
+
+**RPC 分发次序与会话限额**（D16，`northbound/rpc.py` + `northbound/limits.py`）：`on_frame` 内同步执行 ① `id` 缺失/越界/与在途请求重复 → `bad_frame` 关闭、不回任何 `rpc_resp`（在途 = 已受理且尚未应答，含尚未开始执行的请求）② `begin_shutdown()` 之后 → `E_BUSY{stopping}`（不执行）③ 通道令牌（优先方法用 `priority_rate_per_s/priority_burst`，其余——含目录外名称——用 `rpc_rate_per_s/rpc_burst`）不足 → `E_BUSY{rate}` ④ 目录外 → `E_METHOD_NOT_FOUND` ⑤ 方法权限 ⑥ 严格参数解码 ⑦ 跨字段与区间校验 ⑧ 账户范围；随后处理器在 Hub 自有任务中运行（登记于 `s.rpc_tasks`，会话关闭即取消），开始时占用本通道的在途名额——普通 `max_inflight_rpcs`、优先 `max_inflight_priority_rpcs` 各自独立，满 → 立即 `E_BUSY{inflight}`，**从不暂停读取**。在途按"已开始、未应答"计：不挂起即完成的处理器（数据库读、交易命令）不占名额，所以一批廉价请求只受令牌桶约束，而等待 Agent 的请求一直计数到应答。每个 `E_BUSY` 应答消耗 `busy_replies` 令牌（容量与每秒补充均为 `rpc_burst`），耗尽 → `flood` 关闭（`nb_flood_close_total{kind=busy_replies}`）；非 RPC 入站帧的 `misc_frames` 闸门见 §20.8。任一会话的令牌、在途与洪泛关闭都不影响其他会话。
+
+**南向保护闸门**：`light`/`heavy` 是 Hub 级全局 FIFO 许可（`agent_bound.light_concurrency/heavy_concurrency`，默认 8/2），成员即上表"Agent / 南向"列；交易与对账路径（下单、撤单、`cancel_all`、断线撤单）从不经过闸门。缓存命中不占许可：`get_asset/get_positions/get_debts` 先经门面 `peek_*`（§10）以抬升后的 `max_age_ms` 探查账户缓存，`get_etf_info` 先探查日内缓存，`get_snapshot{fallback:false}` 只读 LVC；未命中才取许可。许可在 RPC 任务中获取，等待上限为该方法对应 Agent 请求的链路超时（`agent_listen.rpc_timeouts_ms`：`get_market_data` 30 s、`get_instrument_detail` 5 s 等），到期由 `tick()` 判定 → `E_BUSY{agent_busy}`（该请求从未发往 Agent）；取得后由 Hub 自有任务执行门面调用并**持有许可直到该调用实际结束**（Agent 应答、链路级超时或断开）——客户端本地超时、会话关闭或 RPC 任务被取消都不释放许可，因此任一时刻北向查询在一条 Agent 链路上的在途数 ≤ `light + heavy`（另加 QuoteHub 至多 1 个行情预填充）。`subscribe_quotes` 先同步预留配额（`fanout.reserve`：`LEVEL_2`、规范化与 `max_quote_symbols` 按"已订阅 ∪ 在途预留"计，超限 `E_FORBIDDEN{reason:"max_quote_symbols"}`，零 Agent 调用），在会话订阅锁内只对门面调用取 `light` 许可；该调用若在会话关闭后才结束，Hub 任务再次 `release_quote_caller`。账户读取的 `max_age_ms` 抬升到不低于 `min_account_refresh_ms`（默认 1000），同一 `(账户, 类别)` 的并发刷新由 `AccountCache` 合并为一次 Agent 请求。
+
+**错误 `data` 形状**（`nb_wire.ERROR_DATA_TYPES`；`msg` 取按错误码固定的文本，未列出的错误码不带 `data`）：
+
+| code | `data` |
+|---|---|
+| `E_INVALID_PARAM` | `{field?, supported?}`（参数越界 `field`；值域外另带 `supported`；`channel_mode` 不支持时只有 `supported:["multiplexed"]`） |
+| `E_FORBIDDEN` | `{unexpected?, reason?}`（握手账户越权列出 `unexpected`；行情配额超限 `reason:"max_quote_symbols"`） |
+| `E_SESSION_QUARANTINED` | `{retry_after_ms}` |
+| `E_BUSY` | `{reason}`，`reason ∈ {inflight, rate, agent_busy, stopping}` |
+| `E_IDEMPOTENCY_CONFLICT` | 以 `reason` 判别：`{reason:"conflict_out_of_scope"}`（不含账户、订单号或快照）、`{reason:"conflict", existing:<OrderSnapshot>}`（下单）、`{reason:"conflict", existing_order_uid, cancel_uid}`（`client_cancel_id`） |
+
+**错误出口规则**（D11，`northbound/errors.py`；`T-NB-AUZ-16`）：所有 `rpc_resp.e` 与 `auth_fail.e` 都由 `error_body(code, data)` 构造——`msg` 只取 `NB_ERROR_MESSAGES[code]`（与北向黄金向量一致的固定英文短语，如 `E_INVALID_PARAM` → `"invalid parameter"`、`E_ORDER_NOT_FOUND` → `"order not found"`；表中未显式列出的码由码名派生，如 `E_QMT_DATA_NOT_READY` → `"qmt data not ready"`），从不携带内部消息、账户名、订单号或堆栈；未知码收敛为 `E_INTERNAL`；未预期异常 → `E_INTERNAL` 且无 `data`（只写日志）。`data` 按上表白名单重建：其它键丢弃、形状不符整体丢弃；`E_BUSY` 恒带 `reason`（Hub 以下产生的 `E_BUSY`——Agent 链路在途饱和——记为 `agent_busy`）；`E_FORBIDDEN.reason` 只允许 `max_quote_symbols`；`E_INVALID_PARAM.field` 只能是该方法的参数名，`supported` 只随 `period`/`dividend_type`（握手为 `channel_mode`）出现；`E_IDEMPOTENCY_CONFLICT` 只有能证明在会话范围内的冲突带 `existing` 或 `existing_order_uid + cancel_uid`，其余一律 `conflict_out_of_scope`。Agent 侧的已知错误码原样透传（`code` 不变、`msg` 为该码的固定文本、无 `data`）。
+
+**样例帧**（以对应 DTO 严格解码，`T-NB-DOC-02`；同一代码块内的 `rpc_resp` 按 `id` 对应前面的 `rpc_req`）：
+
+```json
+{"v":1,"t":"trade","ts_us":1765000000001001,"acc":"htsc_stock_01","seq":1206,"pseq":1205,"own":"alpha1","p":{"trade_uid":1,"order_uid":1,"strategy_id":"alpha1","client_order_id":"cid-001","account_id":"htsc_stock_01","symbol":"600000.SH","exchange":"SH","trading_day":"20261202","side":"BUY","biz":"BUY","price_e4":102300,"qty":500,"amount_e4":51150000,"commission_e4":15345,"broker_trade_id":"T500001","broker_order_id":"100001","trade_time":"093005","source":"CALLBACK","recv_us":1765000000001000}}
+{"v":1,"t":"replay_done","ts_us":1765000000000001,"acc":"htsc_stock_01","seq":1207,"p":{"owner_head":1206}}
+{"v":1,"t":"resync","ts_us":1765000000000001,"acc":"htsc_stock_01","seq":1300}
+{"v":1,"t":"account_status","ts_us":1765000000000001,"p":{"account_id":"htsc_stock_01","account_type":"STOCK","readiness":"READY","state_ver":5,"ts_us":1765000000000001}}
+{"v":1,"t":"hb","ts_us":1765000000000001,"p":{"owner_heads":{"htsc_stock_01":1206,"htsc_credit_01":0},"account_heads":{"htsc_stock_01":1207,"htsc_credit_01":0}}}
+{"v":1,"t":"hb","ts_us":1765000000000001,"p":{"last_seq_map":{"htsc_stock_01":1206,"htsc_credit_01":-1}}}
+{"v":1,"t":"bye","ts_us":1765000000000001,"p":{"code":"E_SESSION_CLOSED","reason":"superseded"}}
+{"v":1,"t":"bye","ts_us":1765000000000001,"p":{"code":"E_PAYLOAD_TOO_LARGE","reason":"event_too_large","data":{"acc":"htsc_stock_01","seq":1208}}}
+```
+
+```json
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":10,"m":"get_account_status","p":{}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":10,"p":{"accounts":[{"account_id":"htsc_credit_01","account_type":"CREDIT","readiness":"RECONCILING","state_ver":2,"ts_us":1765000000000001},{"account_id":"htsc_stock_01","account_type":"STOCK","readiness":"READY","state_ver":5,"ts_us":1765000000000001}]}}
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":11,"m":"subscribe_quotes","p":{"symbols":["600000.SH","000001.SZ"]}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":11,"p":{"subscribed":["600000.SH"],"newly_subscribed":["600000.SH"],"failed":{"000001.SZ":"E_QMT_REJECTED"}}}
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":12,"m":"cancel_all","p":{"account_id":"htsc_stock_01","symbol":"600000.SH"}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":12,"p":{"cancelled":[{"order_uid":1,"cancel_uid":2,"cancel_state":"SENT"}],"cancelled_count":5000,"skipped":0,"truncated":true}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":13,"e":{"code":"E_INVALID_PARAM","msg":"invalid parameter","data":{"field":"period","supported":["tick","1m","5m","15m","30m","60m","1d","1w","1mon","1q","1hy","1y"]}}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":14,"e":{"code":"E_IDEMPOTENCY_CONFLICT","msg":"idempotency conflict","data":{"reason":"conflict_out_of_scope"}}}
+```
+
+服务端发起的存活探测（服务端→客户端独立 `id` 空间）：
+
+```json
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":1,"m":"sys.ping","p":{}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":1,"p":{"server_us":1765000000000001}}
+```
+
+**行情与账户状态**（`northbound/fanout.py`，D14；QuoteHub 侧的订阅事务、共享单飞与上游确认见 §9）：
+
+- **扇出与合并键**：Hub 级唯一 `QuoteSink`（`NbQuoteFanout`）按自身 `symbol → {会话}` 索引过滤，只向订阅了该标的的会话推送 `t="quote"`（`p` 为 map 编码的 `QuoteSnapshot`，价格 / 金额字段为 `*_e4`，信封不带 `acc`/`seq`）；每次 LVC 更新按编码各编码一次，同编码会话共享帧字节；优先级 LO、合并键 `q:<symbol>`（未写出的旧帧被同键新帧原位替换，计 `nb_quotes_coalesced_total`；会话 LO 键数达 `lo_max_keys` 时逐出最旧键）。`t="bar"` 与合并键 `b:<period>:<symbol>` 预留给 K 线推送（Issue #10），本期不使用。
+- **会话 owner 与串行化订阅**：订阅归属会话 `ctx.caller_id = "strategy:<sid>:<session_id>"`；同一会话的 `subscribe_quotes`/`unsubscribe_quotes` 按到达顺序持会话订阅锁执行——订阅后紧接退订时，退订等待订阅完成，两个应答按序到达，退订应答之后不再有该标的行情。`subscribe_quotes` 在任何 Agent 调用之前同步应答以下拒绝且不改变已有订阅：`level=LEVEL_2` → `E_UNSUPPORTED_QUOTE_LEVEL`；非法标的 → `E_INVALID_PARAM{field:"symbols"}`；规范化（大小写归一、重复项只计一个配额单位）后按 `已订阅 ∪ 在途预留` 计算的标的数超过 `max_quote_symbols` → `E_FORBIDDEN{reason:"max_quote_symbols"}`。通过后经 `light` 许可调用 `subscribe_quotes(..., prefill=True, rollback_failed=True)`，预留在调用结束时归还。
+- **回滚与本地释放**：上游整单失败（超时、链路断开、调用方取消）只回滚本次调用新增的 owner，会话调用前已持有的标的照常持有并继续推送；逐只失败的标的不被持有，结果 `subscribed` 与 `failed` 严格不相交。`unsubscribe_quotes` 按"① 移出索引 → ② `drop_lo(q:*)` 清除该会话尚未写出的 LO 帧 → ③ 本地释放 owner → ④ `rpc_resp`"执行；上游退订在 `unsubscribe_linger_s` 防抖期满后由 QuoteHub 后台完成，其失败不影响北向退订。会话关闭同步移出索引并 `release_quote_caller`（已订阅与在途等待）；会话关闭后才完成的订阅由处理器再次释放、结果丢弃。新会话须重新订阅：防抖期内命中上游已确认的订阅（不触达 Agent），防抖到期（退订在途或已完成）之后的订阅真实触达上游。
+- **账户状态投影**：Hub 为每个账户维护最新值 `(readiness, account_type, state_ver)`；`state_ver` 是 Hub 进程内的单调整数，每次重读得到的值与当前值不同即 +1，从不比较墙钟（`ts_us` 只是观察到该值的时间，墙钟回拨后可能变小）。重读一律调用 `accounts_overview`：单消费者任务读取 `account_status_changes()` 后按账户重读（通知内容不被信任，迟到的旧通知不会使状态回退），`tick()` 每 `account_status_reconcile_s` 全量重读一次（弥补队列溢出丢失的通知）。投递：`hello_ack` 之后立即为每个协商账户发送一次当前值；之后每个 `tick()` 对 `state_ver > sent_ver[acc]` 的账户至多发一帧（同一 tick 内的中间状态被合并，最终状态必达）；另按各会话自身节奏每 `account_status_refresh_s` 无条件重发全部账户的当前值（逐会话，无全局去重）。`account_status` 为 HI 帧，永不被行情 LO 逐出，慢读会话在行情洪泛中仍收敛到最新状态（持续不读者按 `slow_consumer` 断开，重连后获得初始快照）。`get_account_status` 返回同一投影（先重读所请求的账户）。`state_ver` 只在同一 Gateway 进程内可比较：客户端在每个新会话的 `hello_ack` 之后重新开始按 `(account_id, state_ver)` 取较新者。
+- **帧上界**：`quote` 帧 ≤ 4 KiB、`account_status` 帧 ≤ 1 KiB（`QUOTE_FRAME_MAX_BYTES`、`ACCOUNT_STATUS_FRAME_MAX_BYTES`，由 DTO 构造保证：Agent 行解码器固定 5 档、推送的标的均为规范代码、账户 ID ≤ 32 字符、整数不超出 64 位），因此每会话 LO 内存 ≤ `lo_max_keys` × 4 KiB；超出上界或无法编码的快照不入队（计数并以指数间隔记 WARNING 日志）。
+
+```json
+{"v":1,"t":"quote","ts_us":1765000000000001,"p":{"symbol":"600000.SH","level":"LEVEL_1","exch_ts_ms":1765000000000,"recv_us":1765000000000001,"last_e4":105000,"open_e4":104000,"high_e4":106000,"low_e4":103000,"pre_close_e4":104500,"volume":120000,"amount_e4":12600000000,"bid_px_e4":[104900,104800,104700,104600,104500],"bid_vol":[100,200,300,400,500],"ask_px_e4":[105100,105200,105300,105400,105500],"ask_vol":[100,200,300,400,500],"status":0,"stale":false}}
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":21,"m":"subscribe_quotes","p":{"symbols":["600000.SH","600519.SH","000001.SZ"]}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":21,"e":{"code":"E_FORBIDDEN","msg":"forbidden","data":{"reason":"max_quote_symbols"}}}
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":22,"m":"unsubscribe_quotes","p":{"symbols":["600000.sh"]}}
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":22,"p":{"unsubscribed":["600000.SH"]}}
+```
+
+### 20.10 断线策略、配置与运行时
+
+**断线策略（`northbound/policy.py`，D15）**：`DisconnectPolicy` 为每个策略维护一个状态机（`policy.state(sid)` ∈ `idle`/`active`/`grace`/`startup_grace`/`offline`/`decided`），全部钩子同步执行，只经门面 `cancel_orders_on_disconnect`、`open_order_counts_by_strategy`、`emit_alert` 访问核心。Hub 的调用点：`commit_handoff` 首步 `settle_expired(sid, now)`（D12 提交点读取的同一 `now`，先于驱逐旧会话与激活新会话）；`activate` 末尾 `on_session_active(sid, now)`；`on_disconnect` 对最后一个 `ACTIVE` 会话调用 `on_session_closed(session, now)`（Hub 已保证 `terminal_kind ∈ {normal, revoked}`、未在停机、该策略已无 `ACTIVE` 会话，策略侧再复核一次）；`tick()` 第 4 步 `tick(now)`；`begin_shutdown()`；运行时在开放准入前一刻以同一 `now` 调用 `arm_startup_grace(now)` 与 `open_admission(now)`。
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  [*] --> StartupGrace: ① 开放准入时有范围内未终态订单 ∧ cancel_on_disconnect
+  Idle --> Active: ② 会话激活
+  Active --> Active: ③ 取代/顶替/server_stop 或 begin_shutdown 之后的关闭（不计时、无告警）
+  Active --> Grace: ④ 最后 ACTIVE 会话关闭 ∧ terminal_kind ∈ {normal, revoked} ∧ ¬stopping ∧ cancel_on_disconnect
+  Active --> Offline: ⑤ 同上但 cancel_on_disconnect=false（仅 STRATEGY_OFFLINE）
+  Offline --> Active: ⑥ 重连
+  Grace --> Active: ⑦ 激活入口 now < deadline（取消计时）
+  StartupGrace --> Active: ⑧ 首次激活入口 now < deadline（取消计时）
+  Grace --> Decided: ⑨ 首个 now ≥ deadline 的 tick()（复核无 ACTIVE 会话）
+  Grace --> Decided: ⑩ 激活入口 now ≥ deadline（先决策、后激活）
+  StartupGrace --> Decided: ⑪ 首个 now ≥ deadline 的 tick() 或激活入口
+  Decided --> Active: ⑫ 同一同步段内随后激活迟到会话 / 之后重连（已提交意图不撤回）
+  Grace --> Idle: ⑬ begin_shutdown（解除，不决策）
+  StartupGrace --> Idle: ⑬ begin_shutdown（解除，不决策）
+```
+
+| 转移 | 覆盖用例 |
+|---|---|
+| ① 启动宽限布防，起点为开放准入时刻；未开 `cancel_on_disconnect` 或无范围内未终态订单的策略不布防 | `T-NB-DSC-08`、`09`、`14` |
+| ② 会话激活 | 全部 `T-NB-DSC-*` |
+| ③ 取代、顶替、服务停止与停机后的关闭不计时、无告警 | `T-NB-DSC-05`、`14` |
+| ④ 最后会话以 `hb_timeout`、对端断开或吊销（`revoked`）关闭启动宽限，且恰好一次 | `T-NB-DSC-01`、`02`、`20` |
+| ⑤ 默认关闭只发 `STRATEGY_OFFLINE`（`normal` 与 `revoked` 各一次） | `T-NB-DSC-06` |
+| ⑥ 离线后重连 | `T-NB-DSC-06` |
+| ⑦ 截止前激活取消计时，此后的到期 tick 不决策 | `T-NB-DSC-01`、`11` |
+| ⑧ 截止前首次鉴权取消启动宽限 | `T-NB-DSC-09` |
+| ⑨ tick 决策（`now == deadline` 视为到期；`PREAUTH`/`PREAUTH_PENDING` 连接不算重连） | `T-NB-DSC-02`、`03`、`04`、`07`、`10`、`12`、`13`、`16`、`17`、`18`、`19`、`20` |
+| ⑩ 激活入口决策（截止后、下一 tick 前鉴权；恰在截止时刻鉴权） | `T-NB-DSC-15`、`16` |
+| ⑪ 启动宽限到期决策（tick 与激活入口） | `T-NB-DSC-08`、`09` |
+| ⑫ 决策后激活/重连，已提交撤单不撤回，新会话经补发看到撤单 `ack` | `T-NB-DSC-08`、`09`、`10`、`13`、`15`、`16` |
+| ⑬ `begin_shutdown` 解除宽限与启动宽限，截止经过也不决策 | `T-NB-DSC-05`、`14` |
+
+- **计时**：`deadline = 布防时刻 + 宽限`（`clock.mono()` 绝对值；断线宽限取策略 `disconnect_grace_ms`，布防时刻为 `on_disconnect` 读钟；启动宽限取 `northbound.startup_disconnect_grace_s`，布防时刻即 `admission_open_mono`）。每个离线期至多一个计时器，重复回调不重布、不延长；`policy.armed` 记录每次布防，`policy.deadline(sid)` 给出当前截止。
+- **决策点**：截止时间是唯一判据。决策在 ① `tick()` 中首个 `now ≥ deadline` 的轮次（同一 tick 内按 `(deadline, sid)` 顺序）与 ② 该策略任一会话的激活入口（`settle_expired`，`now ≥ deadline`）中先到者**同步**执行；激活入口先决策、后激活，`now < deadline` 则只取消计时。决策前复核该策略无 `ACTIVE` 会话（有则只丢弃计时）；处于 `PREAUTH`/`PREAUTH_CONSUMED`/`PREAUTH_PENDING` 的连接不算重连，因此在 `hello` 已到达但尚未处理、或重复会话探测尚未返回时到期，撤单照常执行，候选随后激活。决策不可撤回：状态进入 `decided`，之后的重连只把状态带回 `active`；已关闭会话中尚未开始的 RPC 任务（含 `place_order`）在会话关闭时已被取消，不会在决策之后执行。`policy.history` 逐条记录决策（`strategy_id`、`kind ∈ {disconnect, startup}`、`trigger ∈ {tick, activation}`、`deadline`、`now`、报告或错误码）。
+- **范围**：门面 `cancel_orders_on_disconnect(sid, allowed_accounts)` 以该策略**当前配置**的 `allowed_accounts` 构造受限上下文 `CallerContext.internal("nb-disconnect:<sid>", allowed_accounts, allowed_owners={sid}, can_trade=True, observe_all=False)`，在同一同步段内冻结 `owner == sid` 的全部未终态订单并逐单以来源 `DISCONNECT` 撤单（仅豁免撤单频控，`check_trade` 照常）；配置中已移除账户上的订单不撤，计入 `skipped.out_of_scope`，从不扩大账户授权（§7.5）。
+- **逐单分类与报告语义**：`existing`（已有 `SENT`/`ACCEPTED` 撤单或 `cancel_resend_ms` 内快速重发，未新建请求）、`sent`（新建 `SENT` 且 `after_commit_io` 中 `send_request` 已实际进入 Agent 链路发送队列）、`deferred`（新建即 `DEFERRED`：无合同编号、账户未就绪或无链路；或 `SENT` 提交后入队失败——在途达 `max_inflight`、链路刚断开、本次 HI 入队触发 `hi_queue_max_bytes` 关闭——被同步转回 `DEFERRED`）、`skipped{code}`（门面错误码或 `out_of_scope`）。`sent`/`deferred` 在 `after_commit_io` 之后判定，绝不把未入队的请求计为 `sent`；`DEFERRED` 由账户就绪时的 `flush_deferred_cancels_for_account` 与 1 s 周期重试以原 `cancel_uid` 发出。Gateway 只保证决策瞬间范围内每单都有持久撤单意图或被如实计入 `skipped`，不宣称柜台已接受。
+- **告警与审计**：每次决策写一行审计 `DISCONNECT_CANCEL`（门面写入，`detail = {strategy_id, existing, sent, deferred, skipped}`）并发 `STRATEGY_DISCONNECT_CANCEL`（WARNING，`data = {strategy_id, grace, existing, sent, deferred, skipped:{reason: count}}`，`grace ∈ {disconnect, startup}`）；门面调用本身失败时决策仍视为已执行（不重试、不重复撤单），改发 ERROR 级 `STRATEGY_DISCONNECT_CANCEL{strategy_id, grace, error}`，不写审计。`cancel_on_disconnect: false`（默认）时最后会话关闭只发 `STRATEGY_OFFLINE`（WARNING，`data = {strategy_id, terminal_kind}`），每个离线期一次；开启时以宽限与决策告警代替 `STRATEGY_OFFLINE`。告警与审计只含策略 ID、计数与原因码（D22）。
+- **停机**：`begin_shutdown()`（D20 停止栅栏，同步、幂等）解除全部宽限与启动宽限（状态回到 `idle`，不执行决策）；此后任何关闭都不布防、不决策、不发 `STRATEGY_OFFLINE`，包括 Web 慢排空期间的客户端断开。
+
+**配置与运行时（`northbound/runtime.py`、两个进程入口，D20）**：
+
+- **配置**：`northbound`/`strategies` 两段的键、默认值与交叉校验见 §11.1–§11.3（`load_config_text()` 在任何日志过滤器之前执行，错误消息只含行列号/字段路径/主体标识，§14）。省略 `northbound` 段或 `listeners: []` 时 `start_northbound()` 返回 `None`：没有任何北向监听、任务或钩子，行为与未引入北向前一致；`listeners` 非空时 `strategies` 至少一项。`config/gateway.example.yaml` 只启用回环 `tcp://127.0.0.1:7201`，`tls`/`unix`/`npipe`/`wss`/`proxy` 以注释给出；示例在 Linux 与 `win32` 上均可加载并经 `start_northbound` 启动（`T-NB-CFG-25`），取消注释的 `tls://` 段指向真实证书后可直接启动并完成握手（`T-NB-CFG-27`）。
+- **原子启动**：`start_northbound(service, cfg, *, clock=None, run_ticker=True) -> NorthboundHandle | None`，`clock` 缺省复用 `service.clock`（FakeClock 测试与服务一致）。顺序：两个准入实例（`local`/`remote`）`admission_open=False` → 构建全部监听（只经 `registry.create_server(..., allowed_schemes=NB_SCHEMES)`）→ 逐个 `await srv.start()`（每个监听的 TLS/代理证书快照在其 `start()` 内于线程中构建，仍处于准入关闭状态；`start()` 返回即已在 OS 层接受连接，但期间到达的连接在 `admit()` 以 `admission_closed` 拒绝并关闭，不创建会话对象）→ `fanout.attach()`（`attach_quote_sink` 与账户状态变更消费任务）→ 启动 ticker → 以同一 `now` 调用 `policy.arm_startup_grace(now)` 与 `open_admission(now)`（记录 `admission_open_mono`）。任一步失败（含取消）→ 逆序回滚：停止栅栏、取消 ticker、未启动的监听直接丢弃（失败的 `start()` 自行清理），再以 `hub.stop()` 的同一路径取消并等待全部任务、解除钩子、停止已启动的监听（释放 UDS 锁与文件、npipe 句柄、取消 TLS 闸门），然后原样抛出——失败的启动从未开放准入，因此不会接纳任何会话或交易请求（`T-NB-PRO-28`、`T-NB-PRO-41`）。冷启动时账户可能尚未 `READY`：交易 RPC 返回既有错误码，`account_status` 推送就绪变化。
+- **ticker**：`run_ticker=True` 时每 100 ms 调用一次 `hub.tick(clock.mono())`；`tick()` 依次执行 传输 `tick()` → 会话（先 `PREAUTH_FAIL_DELAY` 到点发送 `auth_fail`，再预鉴权统一截止，再探测超时）→ 心跳与 `hb_timeout` → 宽限撤单决策 → 账户状态复核与刷新 → limiter 摊还清理 → 帧缓存整理与南向闸门等待过期 → TLS 文件变更检测；每步独立 `try/except`，异常记 ERROR 日志（`northbound tick step <name> failed`）而不影响其余步骤，ticker 循环本身也吞掉 `tick()` 抛出的异常继续运行（`T-NB-PRO-30`）。`run_ticker=False` 时不创建 ticker 任务，全部时间相关行为（心跳、截止、失败延迟、探测超时、宽限决策、状态刷新、TLS 轮询）只由 `NorthboundHandle.tick()` 推进（`T-NB-PRO-31`）。
+- **`NorthboundHandle`**：
+
+| 成员 | 语义 |
+|---|---|
+| `begin_shutdown()` | 同步、幂等的停止栅栏：`hub._stopping=True`、两个准入实例关闭、解除全部宽限与启动宽限（不决策）；此后新 `rpc_req` 一律 `E_BUSY{reason:"stopping"}`（不执行、无副作用，已在执行的 RPC 照常完成），任何会话关闭都不布防、不发 `STRATEGY_OFFLINE`（`T-NB-PRO-42`） |
+| `async stop(grace_s=2.0)` | 先 `begin_shutdown()`；取消并等待 ticker 与仍在途的 `SIGHUP` 重载 → `hub.stop(grace_s)`：取消并 `await` Hub 拥有的全部任务（在途握手探测、RPC、补发泵、南向许可持有任务、账户状态消费任务，含已离开会话表但仍在退出中的任务）→ `detach_quote_sink`、逐会话解除事件订阅与 `release_quote_caller`（本地释放）→ 向 `ACTIVE` 会话发送 `bye{E_SESSION_CLOSED, server_stop}`（`terminal_kind=server_stop`，不触发断线策略）并关闭其余连接 → 逆序停止监听（`grace_s` 内排空，剩余连接 `abort()`）。总预算 `grace_s + 2 s`，超时或异常时记 ERROR 并逐个以 `stop(0)` 中止监听；幂等，并发调用共享同一次停止（调用方被取消时停止仍会完成）（`T-NB-PRO-29`） |
+| `reload_tls(*, revoke_inflight=False)`、`close_sessions(...)`、`clear_revoked(...)` | 热加载与吊销处置，见 §20.4"运维接口" |
+| `sessions_status()` | 每个连接一行 `NbSessionStatus`（`session_id`、`gen`、`state`、`strategy_id`、`client_instance_id`、`accounts`、`listener`、`pool`、`transport`、`codec`、`effective_ip`、`client_cert_sha256`、`accepted_mono`、`activated_mono`、`terminal_kind`），不含任何口令、随机数或证明 |
+| `metrics_snapshot()` | `dict[str, float]`，键为 `name` 或 `name{k=v,...}`（标签按 D22 目录顺序），见下文"可观测性" |
+| `bound_addresses`、`tick()` | 实际绑定地址（端口 0 时为实际端口，与 `reload_tls()` 结果的键一致）；一次 ticker 步骤 |
+
+- **入口**（两个入口都在函数内延迟导入北向模块）：
+  - `python -m qmt_gateway`（`__main__.run_gateway`）：`GatewayService.start(cfg)` → `nb = start_northbound(service, cfg)` →（`nb` 非空）把 `nb.begin_shutdown` 登记为停止事件的同步栅栏、`if sys.platform != "win32":` 以 `install_sighup_reload(loop, nb)` 安装 `SIGHUP → nb.reload_tls()`（移除后 `SIGHUP` 被忽略，停止期间不会终止进程）→ 等待停止 → `finally`：移除 `SIGHUP` → `await nb.stop()` → `await service.stop()`（嵌套 `try/finally`，任一步异常都不跳过后续步骤）。停止事件是 `ShutdownEvent`：SIGINT/SIGTERM（Windows 为 SIGINT/SIGBREAK）回调调用其 `set()`，`set()` 先同步执行已登记的栅栏再置位，因此栅栏先于任何 `await`；栅栏在停止已被请求之后才登记时立即执行。
+  - `qmt-gateway-web`（`web/__main__._run`）：先校验 `QGW_WEB_TOKEN` 不等于任何 Agent `auth_token`、策略 `secret` 与 `proxy.secret`（`GatewayConfig.secret_values()`），冲突即 `ConfigError`、退出码 2，此时尚未安装信号也未启动任何监听，消息不含口令（`T-NB-PRO-33`）；随后 `svc = nb = web = None`，依次启动服务、北向（登记栅栏与 `SIGHUP`）、Workbench。停止信号回调同步执行 `nb.begin_shutdown()`，因此 Web 慢排空期间的客户端断开、既有宽限到期都不撤单、不发 `STRATEGY_OFFLINE`，排空期间的新 `rpc_req` 得到 `E_BUSY{stopping}`（`T-NB-PRO-44`）；`finally` 先再次同步调用 `nb.begin_shutdown()`（覆盖异常退出路径），再逆序 `web.stop()` → 移除 `SIGHUP` → `nb.stop()` → `svc.stop()`，各步嵌套保护。Web 端口被占用等部分启动失败时北向先停、服务后停，不残留北向监听或 UDS 文件（`T-NB-PRO-34`）。
+  - 启动错误（安全规范"配置与启动错误不回显输入"）：配置加载失败只打印 `ConfigError` 的净化消息、退出码 2；启动阶段（信号安装 → 服务 → 北向 → `SIGHUP` 钩子 → Workbench）的任何异常先按上述逆序清理已启动部分，再只向 stderr 打印一行：`ConfigError`（TLS 材料、UDS 路径、口令冲突等）为其净化消息、退出码 2，其他异常为 `<程序名>: startup failed (<异常类型>[: errno <名称>])`（如 `qmt-gateway: startup failed (OSError: errno EADDRINUSE)`）、退出码 1；从不打印 `str(exc)`、路径、回溯或异常链（`T-NB-PRO-28`、`T-NB-PRO-34` 以子进程验证）。该行由 `main()` 的 `StartupGuard` 打印；`run_gateway`/`_run` 本身在清理后向嵌入调用方原样重新抛出异常。已安装日志处理器时，详细信息另以 ERROR 记入经脱敏的日志（从不落到 `logging.lastResort`）。稳态运行与停止阶段的异常不在此列。
+- **嵌入式契约**：直接使用 `GatewayService` 的调用方必须在 `service.stop()` 之前 `await nb.stop()`（`GatewayService.stop()` 不感知北向）；同一事件循环中的计划停机应先同步调用 `nb.begin_shutdown()`。
+
+```python
+service = await GatewayService.start(cfg)
+nb = await start_northbound(service, cfg)
+try:
+    ...
+finally:
+    if nb is not None:
+        await nb.stop()
+    await service.stop()
+```
+
+- **可观测性**：`metrics_snapshot()` 的键只取 D22 目录中的名称与标签：`nb_sessions_active{pool}`、`nb_preauth_active{pool}`、`nb_conn_rejected_total{pool,reason}`、`nb_auth_fail_total{reason}`、`nb_tls_handshake_fail_total{kind}`、`nb_ws_upgrade_fail_total{status}`、`nb_proxy_reject_total{reason}`、`nb_rpc_total{method,code}`、`nb_rpc_latency_us_p50/_p99{method}`、`nb_events_sent_total`、`nb_replay_events_total`、`nb_quotes_sent_total`、`nb_quotes_coalesced_total`、`nb_slow_consumer_total`、`nb_event_too_large_total`、`nb_flood_close_total{kind}`、`nb_gap_resync_total{kind}`、`nb_unknown_msg_total`、`nb_unmatched_rpc_resp_total`、`nb_client_lag_events{strategy}`、`nb_lan_wildcard_listener`、`nb_lan_public_listener`，另有 §20.7 列出的无标签传输计数（`nb_tls_handshake_eof_total`、`nb_tls_revoked_inflight_total`、`nb_tls_revoked_cert_total`、`nb_unix_uid_rejected_total`）。标签值只来自代码内有限枚举或配置：`pool ∈ {local, remote}`；`method` 为静态方法表中的名称，目录外一律 `_unknown`（延迟分位只对表内方法）；`code` 为已知错误码、`OK` 或 `_other`；`strategy` 只取已配置的 `strategy_id`；`hello.sdk`、请求 `m` 原文、XFF、对端地址等客户端字符串从不进入键名，因此任意多的随机输入都不会使键集合增长（`T-NB-PRO-32`、`T-NB-PRO-43`）。代码侧目录为 `northbound/metrics.py` 的 `METRIC_CATALOG`（与 D22 逐项一致）。告警（`STRATEGY_OFFLINE`、`STRATEGY_DISCONNECT_CANCEL`、`STRATEGY_DUPLICATE`、`STRATEGY_FLAPPING`、`TLS_RELOAD_FAILED`、`NB_PROXY_SECRET_MISMATCH`、`AUTH_FAIL_BAN`）经门面 `emit_alert()` 进入 `AlertSink`，保存前递归脱敏；日志终态文本脱敏见 §14。
+
+### 20.11 客户端 SDK（`qmt_gateway.sdk`）
+
+官方异步客户端 `qmt_gateway.sdk.GatewayClient`（D21）。代码：`src/qmt_gateway/sdk/{client,_conn,cursor,backoff,rpc,seqstore,errors,types}.py`；验收：`tests/component/test_nb_sdk_*.py`（`T-NB-SDK-*`，伪服务端 `tests/helpers/nb_fake_server.py` 运行在真实传输上，部分用例同时对真实 Hub 验证）。本节描述**已实现**的行为；与 D21 文字不同之处集中列在末尾"实现取舍"并给出理由。README §5 的最小示例由 `T-NB-DOC-04` 在回环 `tcp://` 上原样执行。
+
+**导入边界**：SDK 只依赖 `qmt_gateway.{protocol,domain,transport,constants,clock,errors}`、标准库与 `msgspec`；从不导入 Gateway 运行时（`app`、`config`、`service`、`core`、`storage`、`northbound`、`web`、`__main__`），也不导入 Web 框架、`zmq`、`websockets`、`cryptography`；Gateway 运行时同样从不导入 SDK。两条方向分别由 import-linter 契约 `sdk-client-boundary` 与 `gateway-runtime-no-sdk` 守护，并在只安装 `msgspec`/`pyyaml` 的隔离环境中验证可导入且不加载运行时模块（`T-NB-SDK-46`）。平台专属调用（`fcntl`/`msvcrt` 文件锁、目录 `fsync`）都位于 `sys.platform` 分支内。
+
+**构造**（全部参数在构造时校验，错误一律 `ConfigError`，属永久错误、从不重试）：
+
+```python
+from qmt_gateway.sdk import ClientHandlers, GatewayClient, TlsClientSettings
+
+client = GatewayClient(
+    url, strategy_id, secret, *,
+    accounts,                                # 1–64 个互不相同的账户 ID；必须与 hello_ack.accounts 完全一致
+    tls=None,                                # 仅 tls/wss：TlsClientSettings(ca_file, cert_file, key_file,
+                                             #   server_cert_sha256=(), min_version="TLSv1_3" | "TLSv1_2")
+    channel_binding="required",              # | "allow_none"
+    expected_gateway_id=None,                # challenge.gateway_id 不符则在发送 hello 之前中止
+    seq_store_path=None,                     # None = 只在内存中保存游标（无文件、无锁）
+    initial_replay="live",                   # | "earliest"；只作用于无存储记录的账户
+    handlers=None,                           # ClientHandlers（见下）
+    codecs=("msgpack", "json"),              # 1–2 个不同值
+    max_frame_bytes=33554432,                # hello.max_frame_bytes，[1 MiB, 32 MiB]
+    event_queue_max=10000, event_queue_max_bytes=32 << 20,
+    seq_flush_interval_ms=200,
+    trade_timeout_s=5, query_timeout_s=15, market_data_timeout_s=35,
+    connect_timeout_s=10, handshake_timeout_s=10,
+    client_instance_id=None,                 # 缺省 uuid4().hex；[A-Za-z0-9_-]{8,64}
+    ws_headers=None,                         # 仅 ws/wss：Sequence[tuple[str, str]] 自定义升级头（见下）
+    clock=None, rng=None, _hooks=None,       # 测试接缝，非稳定 API
+)
+```
+
+- URL：scheme 白名单为 `NB_SCHEMES`；明文 `tcp://`/`ws://` 只允许规范回环 IP 字面量；`npipe://` 只在 Windows、`unix://` 不在 Windows（平台不支持即构造失败）。`tls` 参数只用于 `tls`/`wss`；客户端 TLS 上下文在构造时构建一次（证书/私钥/CA 文件缺失或无效 → `ConfigError`），钉扎值为 64 位十六进制（允许冒号）。
+- 口令在构造时立即派生为 `K` 并丢弃引用；`repr()` 只含 `url`、`strategy_id` 与状态，日志不含口令或 `K`。
+- `ws_headers`（仅关键字，缺省 `None`）：拓扑 P1 经边缘零信任代理接入 `wss://` 时携带边缘认证头（如 Cloudflare Access 服务令牌）。URL 不是 `ws`/`wss` 而传入非空值 → `ConfigError`（永久，不重连）；否则构造期以 `transport.ws.validate_client_headers()` 校验（§20.5：非 `str`/`bytes` 的 `(str, str)` 二元组序列、token 名称、值匹配 `^[\t\x20-\x7e]*$` 即只含可见 ASCII 与 SP/HTAB、拒绝保留头与 `X-QGW-Proxy-Secret`；违反即只含头名、不回显头值的 `ConfigError` 且不发起连接），结果以元组冻结，每次（重）连接经 `TransportOptions(ws=WsSettings(extra_headers=…))` 原样透传，升级请求以 `ascii` 编码。头值视同凭据：不出现在 `repr()`、日志与异常消息中；`wss` 的 TLS 校验与钉扎先于写出含这些头的升级请求，钉扎不符时头不外泄（`T-NB-SDK-62`）。**信任边界**：升级头在 `server_proof` 之前发出、不受 HMAC 保护——明文 `ws://`（含误连本机其他端口）只放非敏感的本地元数据；可复用的边缘令牌只配置在启用证书校验（建议另加钉扎）的 `wss://` 上，由受信边缘消费或剥离。它区别于从不上线的策略口令，也区别于 SDK 禁止发送、只由同机代理注入的 `X-QGW-Proxy-Secret`（§20.6）。
+- 测试接缝：`clock` 可为任意 `Clock`——非 `SystemClock` 时所有计时（退避、游标刷新、心跳、存活、RPC/握手/`wait_ready` 超时）以 `ClientHooks.poll_interval_s`（默认 5 ms 真实时间）轮询该时钟，因此 `FakeClock.advance()` 即可驱动（传输层连接超时仍为真实时间）；`rng`（`random.Random`）驱动全部抖动；`_hooks=ClientHooks(store_write_hook, transport_factory, poll_interval_s)` 提供游标写线程故障注入（在 `write`/`fsync`/`replace` 之前调用）与传输工厂替换（如非 Windows 上的伪 NPFS `npipe` 客户端）。
+
+**处理器（签名冻结；全部可选；除 `on_connection_state` 外均可为同步函数或返回 awaitable）**：
+
+```python
+@dataclass(frozen=True, slots=True)
+class ClientHandlers:
+    on_event: Callable[[NbEvent], MaybeAwaitable] | None = None          # NbEvent(acc, seq, pseq, type, ts_us, payload, own)
+    on_resync: Callable[[str, int, Literal["server_resync", "visibility_changed"]], MaybeAwaitable] | None = None
+    on_quote: Callable[[QuoteSnapshot], MaybeAwaitable] | None = None
+    on_account_status: Callable[[AccountStatusDTO], MaybeAwaitable] | None = None
+    on_connection_state: Callable[[ClientState, str | None], None] | None = None   # 同步且必须快速
+    on_subscribe_failed: Callable[[list[str], GatewayError], MaybeAwaitable] | None = None
+```
+
+- `on_event`：`type ∈ {ack, order_update, trade}`，`payload` 为 `AckPayload | OrderSnapshot | TradeReport`；按账户 `seq` 有序、至少一次（`seq ≤ cursor` 的重复被丢弃）。`on_resync(account_id, next_seq, reason)` 恒为三个位置参数（`server_resync`：服务端 `resync{seq=next_seq}`；`visibility_changed`：`next_seq = 已存游标 + 1`）。`on_quote` 只交付每个 symbol 的最新值（中间值可能被合并）；`on_account_status` 只交付每账户更大的 `state_ver`。
+- 同步处理器直接在事件循环中运行，必须快速；耗时工作应写成异步处理器（被 `await`，事件因此保持有序）。`on_connection_state` 以外的处理器抛出异常 → 客户端进入 `FAILED("handler_error")`，该事件的游标不推进（重启后再次交付）；`on_connection_state` 的异常只记录日志。
+
+**公共方法与属性**：
+
+| 成员 | 语义 |
+|---|---|
+| `await start()` | 获取 `<seq_store_path>.lock` 并严格加载游标存储（被占用、损坏、`strategy_id` 不符，或 `expected_gateway_id` 与存储的 `gateway_id` 不符 → 抛 `SeqStoreError`，客户端保持未启动），然后启动监督任务并立即返回（不等待会话）；只能调用一次，否则 `SdkUsageError` |
+| `await wait_ready(timeout=None)` | 等到 `LIVE`；超时 `TimeoutError`；已进入终态时抛终态错误（`ClientFailedError`，或 `REPLACED` 的 `GatewayError`）；`close()` 之后抛 `GatewayError(E_SESSION_CLOSED)` |
+| `await close()` | 幂等（并发调用共享同一次关闭）：停止重连 → 取消并 `join` 本代全部任务 → 未完成的调用以 `E_SESSION_CLOSED{outcome:"unknown"}` 结束 → 排空游标写者并写最终快照 → 释放存储锁 → `CLOSED`（最终快照写失败 → `FAILED("seq_store")`，`close()` 仍正常返回，`wait_closed()` 抛 `SeqStoreFailedError`）。`FAILED`/`REPLACED` 之后仍应调用 `close()` 以释放存储锁 |
+| `await wait_closed()` | 等到客户端停止：`close()` 后正常返回；`FAILED` 抛 `ClientFailedError(reason, detail)`（`__cause__` 为原始异常；`seq_store` 原因为其子类 `SeqStoreFailedError`，同时也是 `SeqStoreError`）；`REPLACED` 抛 `GatewayError`；未 `start()` 时立即返回；幂等 |
+| `state`、`state_detail`、`failure`、`cursors`、`desired_symbols`、`client_instance_id`、`url`、`strategy_id`、`accounts` | 只读；`cursors` 为当前/最近会话已处理完成的游标（无游标的账户不出现） |
+| `stats`（`ClientStats`）、`queue_depth()` | 诊断：连接/握手尝试、会话数与每次结束原因、退避时长、读暂停次数、发出的 `hb`、应答的服务端 `sys.ping`、迟到响应、未知帧、已交付事件、重订阅批次；`queue_depth() = (条数, 帧字节, 是否暂停读)` |
+| `new_client_order_id()`、`new_client_cancel_id()` | `uuid4().hex` |
+| 26 个类型化 RPC | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`sys_ping()`（即 `sys.ping`）（15 s） |
+
+`wait_ready()`、`close()`、`wait_closed()` 在处理器中调用 → 立即 `SdkUsageError`（它们需要当前回调先返回）。错误类型：`GatewayError`（服务端 `rpc_resp.e` 与本地生成的 RPC 结果）、`ConfigError`、`SdkUsageError`、`SeqStoreError`、`ClientFailedError`、`SeqStoreFailedError`（`ClientFailedError` 与 `SeqStoreError` 的共同子类），全部从 `qmt_gateway.sdk` 导出。
+
+**连接与校验顺序**（每次连接尝试）：传输连接（`connect_timeout_s`）→（`tls`/`wss`）TLS 握手：`CERT_REQUIRED + check_hostname`（`ca_file` 替换系统信任库）、默认最低 TLS 1.3（显式 `TLSv1_2` 时只用 ECDHE+AEAD）、`OP_NO_COMPRESSION|OP_NO_RENEGOTIATION`、ALPN（`tls` 必须 `qgw-nb/1`，`wss` 为 `http/1.1` 或无）与 `server_cert_sha256` 钉扎——**全部在写出任何应用字节（含 WS 升级请求）之前完成** →（`ws`/`wss`）WS 升级（携带 `ws_headers`）→ 严格解码 `challenge`（自此到 `hello_ack` 受 `handshake_timeout_s` 约束）→ `expected_gateway_id` → `challenge.gateway_id` 与存储的 `gateway_id` 一致（不符 → `FAILED("seq_store")`）→ 通道绑定策略（`tls`/`wss` 且 `required` 而 `cb_type=none` → 中止 `channel_binding_unavailable`；明文传输却收到 `cb_type≠none` → 协议错误）→ 存在公共编码 → 发送 `hello`（`sdk = "qgw-sdk-py/<版本>"`，`last_seq_map`/`seq_epoch` 见下文游标规则）→ 严格解码响应（`auth_fail`、`bye` 或 `hello_ack`）→ 常量时间校验 `server_proof`（通过前不使用 `hello_ack` 的任何字段）→ `hello_ack.accounts` 与请求完全一致且 `codec` 在请求列表内 → 会话建立（`REPLAYING`）。
+
+**状态机（`ClientState`）**：
+
+```text
+CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING --server_proof 通过--> REPLAYING --全部账户 replay_done 核验--> LIVE
+                                   ^                                                                                                  |
+                                   +------------- BACKOFF(detail) <-- 任一连接尝试或会话结束（CONNECTING..LIVE 任一状态）--------------+
+终态：REPLACED、FAILED（停止重连，监督任务退出）；CLOSED（close() 完成，从任何状态）
+```
+
+| 状态 | 含义 | `state_detail` |
+|---|---|---|
+| `CLOSED` | 构造后尚未 `start()`，或 `close()` 已完成 | `not_started` / `None` |
+| `CONNECTING` | 传输连接、TLS、WS 升级、等待 `challenge` | `None` |
+| `AUTHENTICATING` | `hello` 已发出，等待 `hello_ack` | `None` |
+| `REPLAYING` | `server_proof` 已核验，补发进行中；非回调上下文中等待会话的 RPC 此时即可发送 | `None` |
+| `LIVE` | 每个协商账户都通过了本会话的 `replay_done` 核验；`wait_ready()` 返回 | `None` |
+| `BACKOFF` | 等待退避后重连 | 结束原因：`transport:<原因>[:<WS 关闭码>]`、`connect_failed:<异常类型>`、`handshake_timeout`、`protocol:<说明>`、`gap:<acc>:<seq>`、`gap:hb:<acc>`、`gap:replay_done:<acc>`、`hb_timeout`、`client_overflow`、`gateway_id_mismatch`、`channel_binding_unavailable`、`server_auth_failed`、`auth_fail:<code>`、`bye:server_stop`、`bye:revoked` |
+| `REPLACED`（终态） | `bye{E_SESSION_REPLACED, replaced}`（后启动者胜）或 `bye{E_SESSION_CLOSED, superseded}`（同 `client_instance_id` 的新连接顶替） | `replaced` / `superseded` |
+| `FAILED`（终态） | 永久错误，见"重连退避"表 | `config`、`seq_store`、`no_progress`、`event_too_large`、`handler_error`、`internal_error` |
+
+每次状态变化同步调用 `on_connection_state(state, detail)`。终态错误：`FAILED` → `ClientFailedError(reason, detail)`（`no_progress` 的 `detail` 为账户；`seq_store` 为 `SeqStoreFailedError`，`except SeqStoreError` 亦可捕获）；`replaced` → `GatewayError(E_SESSION_REPLACED)`；`superseded` → `GatewayError(E_SESSION_CLOSED)`。
+
+**任务模型**（每次连接尝试一个代际 `gen`）：
+
+- **监督任务**（代际的唯一所有者）：连接 → 握手 → 创建本代任务 → 等待 `gen.end_evt`（任何本代任务或传输断开回调以首个原因置位）→ 关闭传输、取消并 `join` 本代**其他**全部任务、以 `outcome="unknown"` 结束本代在途调用 → 排空游标写者并在有变更时写快照 → 毒事件计数 → 终态判定或退避 → 下一代。本代任务只"请求结束"然后返回，从不 `join` 自身。
+- **读路由**（传输 `on_frame`，同步）：每轮至少处理 1 个完整帧，之后累计 256 帧或 1 MiB 即让出事件循环、剩余帧下一轮继续（预算从不导致停读）。`rpc_resp` 按 `id` 且同一代完成对应 future（否则计为迟到并丢弃）；服务端 `rpc_req{sys.ping}` 立即以 HI 回复（其他方法回 `E_METHOD_NOT_FOUND`）；`quote`/`account_status` 进入最新值缓冲；`ack`/`order_update`/`trade`/`replay_done`/`resync`/`hb` 进入**有序**事件队列；`bye` 结束会话；未知 `t` 忽略（计 `stats.unknown_frames`）；任何入站帧刷新存活时间；帧无法解码 → 以 `protocol` 结束并记为确定性解码失败。传输断开时，已收到但尚未轮到路由的帧先被处理（尾随的 `bye` 因此不会丢）。
+- **回调任务**：事件消费（有序处理队列、游标与缺口校验、`on_event`/`on_resync`）、行情消费、账户状态消费、重订阅；**内部任务**：心跳发送（每 `hb_interval_ms` 发 `hb{last_seq_map=已处理游标}`，不受读暂停影响）、存活监视（`hb_timeout_ms` 内无任何入站帧 → `hb_timeout`；SDK 自身暂停读期间挂起，恢复读时重置）、游标刷新。
+- **背压（条数与字节双界，永不与在途 RPC 互锁）**：软上限 `event_queue_max` 条**且** `event_queue_max_bytes` 帧字节，硬上限为 2 倍。达到软上限且**没有**在途客户端 RPC 时 `pause_reading()`，降到一半恢复；存在在途 RPC（包括之后在回调中发起的 RPC）时不暂停/立即恢复，保证 `rpc_resp` 总能被读到；超过硬上限 → 以 `client_overflow` 重连，未处理事件不推进游标、重连后按内存游标补发，从不丢事件。
+- **回调上下文**（以 `asyncio.current_task()` 识别）：回调中调用的 RPC **不等待**会话——已认证则立即发送，否则立即 `GatewayError(E_SESSION_CLOSED, {outcome:"not_sent"})`；非回调上下文中的 RPC 等待**已认证**会话（`REPLAYING` 或 `LIVE`），受调用超时约束。
+
+**至少一次投递：游标、去重与查漏**（`sdk/cursor.py` 的 `CursorBook`，公式与 D21 一致）：
+
+- 会话开始（发送 `hello` 之前）逐账户确定 `last_seq_map[acc] = N` 与初值：存储记录属于 `latest_epoch` → `N = seq`、`cursor = base = N`；记录属于旧纪元 → `N = -2` 且该账户必须先收到 `resync`；无记录且 `initial_replay="earliest"` → `N = 0`、`cursor = base = 0`；否则 `N = -1`（只要实时，`cursor/base` 由 `replay_done` 赋值）。`hello.seq_epoch = latest_epoch`（无存储时省略）。
+- `hello_ack` 核验后 `latest_epoch = hello_ack.seq_epoch`；若存储存在且其 `observe_all` 与 `hello_ack.observe_all` 不同，在读取任何会话帧之前把可见性标记放到事件队列队首：按账户名对每个已存账户调用 `on_resync(acc, seq + 1, "visibility_changed")`，全部成功后才持久化新的 `observe_all`（中途崩溃 → 重启后再次通知全部账户）。
+- 事件：游标未定或仍在等待 `resync` → `protocol` 重连；`seq ≤ cursor` → 丢弃（至少一次下的重复）；缺口判定——`observe_all` 时 `seq ≠ cursor + 1`，否则以 `pseq` 链判定（本会话该账户首事件 `pseq > base`，其后 `pseq ≠ 上一条已交付 seq`）；缺口 → `gap` 重连（不交付、不推进）；否则 `await on_event` 返回后才推进 `cursor`。
+- `resync{acc, S}`：`await on_resync(acc, S, "server_resync")` 后 `cursor = base = S - 1`、该账户纪元更新为会话纪元。`replay_done{acc, H, owner_head}`：仍在等待 `resync` → `protocol`；游标未定 → `cursor = base = H`；`observe_all` 且 `cursor ≠ H`，或非 `observe_all` 且 `owner_head > max(本会话该账户最后已交付 seq, base)` → `gap`；通过则 `cursor = max(cursor, H)`、账户 live 并立即触发持久化，全部账户 live → `LIVE`。服务端 `hb`（仅对已 live 账户）：`account_heads[acc] > cursor`（`observe_all`）或 `owner_heads[acc] > max(最后已交付 seq, base)` → `gap`。缺口总以**未推进**的游标重连补发。
+- **毒事件防循环**：按 `(纪元, 账户)` 维护 `(cursor, n)`，只统计已通过 `server_proof`、该账户本会话尚未 live、且会话结束前观测到确定性失败证据的会话——① 入站帧确定性解码失败（长度前缀超过 `hello.max_frame_bytes`、信封/载荷解码失败、服务端以 WS 1002/1007/1009 关闭）；② 该账户 `gap`（含 `replay_done`/`hb` 核验失败）；③ 该账户 `protocol` 错误。游标未变 → `n += 1`，否则重置为 1；账户 live 或游标推进即清零；普通传输中断（EOF、复位、`hb_timeout`、`client_overflow`）既不计数也不清零。任一账户 `n` 达到 3 → `FAILED("no_progress")`。`bye{event_too_large}` 直接 `FAILED("event_too_large")`；该 `bye` 若因网络丢失，会话表现为普通中断并按普通退避重连，下一次通常即收到同一 `bye`。
+
+**游标存储**（`sdk/seqstore.py`，格式 v1，仅支持本地文件系统）：
+
+```json
+{"accounts":{"htsc_stock_01":{"epoch":"db-0123456789abcdef0123456789abcdef","seq":1203}},"gateway_id":"qgw-1","latest_epoch":"db-0123456789abcdef0123456789abcdef","observe_all":false,"strategy_id":"alpha1","v":1}
+```
+
+- 紧凑 JSON、键排序、账户按 UTF-8 字节序；加载为严格解码（重复键、未知/缺失键、非法 ID/纪元、`seq` 越界都视为损坏）。损坏、`strategy_id` 不符或 `gateway_id` 不符 → 启动失败（`start()` 抛 `SeqStoreError`，或会话中 `FAILED("seq_store")`），**从不覆盖**该文件。
+- 每个账户成对保存 `{epoch, seq}`；某账户的 `epoch` 只在其 `resync`/`replay_done` 通过核验后进入持久化快照（之前的进度只用于本进程内的下一次 `hello`），因此任意时刻崩溃都不会把新纪元与旧游标配对；持久化值从不超过已处理完成的游标。
+- **写协议**：单写者 `asyncio.Lock` 串行；每次写入在锁内取当时最新的不可变快照（内容与上次写入相同则跳过）；在线程中 `O_CREAT|O_EXCL`（0600）创建唯一临时文件 `<path>.tmp-<pid>-<n>` → 写入 → `flush` → `fsync` → `os.replace` →（非 Windows）`fsync(目录)`。写协程被取消时**继续持有写者锁直到线程中的写入实际结束**，旧代的迟到 `os.replace` 因此不会覆盖新快照；监督任务在开始下一代、`close()` 在写最终快照之前都先排空写者。触发：每 `seq_flush_interval_ms`（若有变更）、每个通过核验的 `replay_done` 与可见性标记完成时、每代结束时、`close()`。任一写失败（含 `close()` 的最终快照）→ `FAILED("seq_store")`（fail closed，`wait_closed()` 抛 `SeqStoreFailedError`——既是 `ClientFailedError` 也是 `SeqStoreError`，`__cause__` 为原始 `SeqStoreError`）。
+- **独占锁** `<path>.lock`：`start()` 获取、`close()` 释放。POSIX `fcntl.flock(LOCK_EX|LOCK_NB)`；Windows `os.open(O_RDWR|O_CREAT, 0o600)` → `lseek(0)` → `msvcrt.locking(LK_NBLCK, 1)`（锁首字节，解锁前同样 `lseek(0)`）。另有进程内登记表，同进程第二个客户端也确定性冲突。网络文件系统可能不遵守锁或 `fsync`，不受支持。
+
+**重连退避**（`sdk/backoff.py`；只复用 `transport.backoff.Backoff` 的 `next_delay/on_handshake_ok/maybe_reset`，不使用 `delay_for_error`）：
+
+| 类别 | 触发 | 处理 |
+|---|---|---|
+| 普通 | 连接失败（含 TLS、ALPN、钉扎失败）、传输中断、握手超时、协议错误（含无法严格解码的 `auth_fail`）、`gateway_id_mismatch`、缺口、`hb_timeout`、`client_overflow`、`bye{server_stop}` | Full Jitter：`max(0.05, U(0,1) · min(5, 0.2 · 2^attempt))` s；`attempt` 只在一个已认证会话持续 ≥ 10 s 后结束时归零 |
+| 鉴权类 | `auth_fail{E_AUTH_FAILED / E_FORBIDDEN / E_DUPLICATE_SESSION}`；服务端计入封禁的 `E_BAD_FRAME`、`E_UNAUTHENTICATED`、`E_UNSUPPORTED_VERSION` 与确定性的 `E_INVALID_PARAM`；`server_proof` 失败或 `hello_ack` 畸形（`server_auth_failed`）；`channel_binding_unavailable`；`bye{revoked}` | `30 + U(0, 2)` s（单客户端任意 60 s 窗口内鉴权尝试 ≤ 2） |
+| 隔离 | `auth_fail{E_SESSION_QUARANTINED, retry_after_ms}` | `clamp(retry_after_ms, 1000, 120000)/1000 + U(0, 0.5)` s（该提示未经服务端认证，故有上下界） |
+| `REPLACED` | `bye{E_SESSION_REPLACED, replaced}`、`bye{E_SESSION_CLOSED, superseded}` | 终态，不再重连 |
+| `FAILED` | `bye{E_PAYLOAD_TOO_LARGE, event_too_large}`；毒事件 `no_progress`；游标存储写失败或与 `challenge` 的 `gateway_id` 不符（`seq_store`）；处理器异常（`handler_error`）；连接时传输工厂报 `ConfigError`（`config`）；监督任务内部缺陷（`internal_error`） | 终态，不再重连 |
+
+`auth_fail` 按握手帧严格解码：JSON 无重复键、`e.code` 必须是握手错误码、`retry_after_ms` 必须是 `[0, 2^31-1]` 的整数，否则按服务端协议错误普通退避。
+
+**RPC 结果语义与恢复路径**：`id` 跨代单调递增；迟到响应（不同代或已超时/取消）按 `id` 丢弃并计入 `stats.late_responses`；SDK **从不自动重发任何 RPC**（后台重订阅是唯一的内部订阅通道，见下）。`outcome` 只由 SDK 在本地生成的错误中设置（服务端 `e.data` 从不含 `outcome`）：
+
+| 情形 | 错误 | `data.outcome` |
+|---|---|---|
+| 未 `start()`、已 `close()`/`FAILED`/`REPLACED`，或回调上下文中没有已认证会话 | `E_SESSION_CLOSED` | `not_sent` |
+| 等待已认证会话超出调用超时 | `E_SESSION_CLOSED` | `not_sent` |
+| 本地传输拒绝入队（连接已关闭或出站缓冲溢出，`ClientTransport.send()` 返回 `False`；对应 `req_id` 立即注销、不等待超时） | `E_SESSION_CLOSED` | `not_sent` |
+| 参数无法编码（含非法枚举值、非法 symbol） | `E_INVALID_PARAM{field?}` | `not_sent` |
+| 已进入发送队列后会话结束（断线、`close()`） | `E_SESSION_CLOSED` | `unknown` |
+| 已进入发送队列后本地超时 | `E_TIMEOUT` | `unknown` |
+| 成功响应无法按结果 DTO 解码 | `E_BAD_FRAME` | `unknown` |
+| 调用方取消 | `CancelledError` 原样传播 | — |
+| 服务端错误 | 服务端 `code`/`msg`/`data` 原样 | — |
+
+`place_order`/`cancel_order` 未提供 `client_order_id`/`client_cancel_id` 时在**发送前**生成，并在带 `outcome` 的错误 `data` 中返回。恢复路径：`not_sent` 表示请求从未进入发送队列（未执行）；`unknown` 时 `place_order` 以同一 `client_order_id` 与相同参数重试（幂等，返回 `duplicate=true`）或 `get_order`/`query_orders` 查询；`cancel_order` 以同一 `client_cancel_id` 重试（幂等，D11）；**`cancel_all` 不幂等**——它作用于执行瞬间的未终态订单集合、没有业务请求键，结果未知后若期间有新订单，重发会撤掉新订单——调用方必须先 `query_orders` 查清现状，再有意决定是否重发或逐单 `cancel_order`（`T-NB-SDK-59`、`T-NB-E2E-10`）。
+
+**行情订阅与账户状态**：SDK 维护期望集合 `desired: {symbol: gen}`（只跟踪 `LEVEL_1`）；用户 `subscribe_quotes/unsubscribe_quotes` 与后台重订阅经同一 `asyncio.Lock` 串行（每次调用 1–500 个规范化 symbol）。`unsubscribe_quotes` 先自增代次并从 `desired` 移除、丢弃已缓冲的该 symbol 行情，再取锁发送，迟到的确认或重试永远不会复活已退订的 symbol。会话认证后，重订阅任务按 ≤ 500 一批重新订阅本会话尚未确认的 symbol（发送前与收到响应后都按 `desired` 与代次复核）；`GatewayError` 或逐 symbol 失败 → `on_subscribe_failed(symbols, GatewayError(code, data={"failed": …}))`（逐 symbol 原因形如 `E_*` 时即为 `code`，否则 `E_QMT_REJECTED`）并在本会话内按普通抖动退避重试，从不因此断开连接。不在 `desired` 中的 symbol 的行情被丢弃。账户状态按账户只保留并交付更大的 `state_ver`；该去重**每个会话重置**——`state_ver` 只在一个 Gateway 进程内单调（D14，不用墙钟），Gateway 重启后从头计数，新会话的快照因此即使 `state_ver` 不大于此前所见也会交付（`T-NB-QTE-22`）。
+
+**实现取舍（相对 D21 文字）**：
+
+1. **鉴权类退避范围更大**：除 D21 列出的码外，`E_BAD_FRAME`、`E_UNAUTHENTICATED`、`E_UNSUPPORTED_VERSION`（服务端把它们计入失败封禁）与 `E_INVALID_PARAM`（确定性错误，重试不会自愈）也按 30 s 鉴权类退避；畸形 `hello_ack` 与 `server_proof` 失败同等处理（`server_auth_failed`）。理由：按普通退避（最快 0.2 s）重试会迅速触发服务端按 IP/策略的封禁或隔离，反而延长不可用时间。
+2. **`bye{superseded}` 也进入 `REPLACED`**（`detail="superseded"`，`wait_closed()` 抛 `GatewayError(E_SESSION_CLOSED)`）。理由：D18 规定该 `bye` "不重连（新会话已在本实例另一连接上）"，D21 只列出了 `E_SESSION_REPLACED`。
+3. **非回调上下文的 RPC 等待"已认证会话"（`REPLAYING` 或 `LIVE`）而非 `LIVE`**，受调用超时约束，超时为 `E_SESSION_CLOSED{outcome:"not_sent"}`（`E_TIMEOUT` 只表示请求已入队、结果未知）。理由：D21 的"等待就绪"针对未鉴权状态；若等待 `LIVE`，长补发期间查询与撤单都会被无谓阻塞；需要完整补发屏障的调用方使用 `wait_ready()`。
+4. **用户订阅的确定性错误从期望集合移除**：`E_INVALID_PARAM`/`E_FORBIDDEN`/`E_UNSUPPORTED_QUOTE_LEVEL` 或响应中逐 symbol 的 `failed` 不进入后台重试（仍抛给调用方），且只回退到各 symbol 最近一次**已结束**调用的状态（此前已订阅成功或因瞬时错误保留的 symbol 仍保留；仍在途的其他调用的条目从不作为回退依据）；瞬时错误（如 `E_BUSY`、`E_TIMEOUT`、`E_QUOTE_SOURCE_UNAVAILABLE`）保留并重试。理由：永远不会成功的 symbol 不应无限重试。
+5. **账户状态去重细化**：同一会话内相等的 `state_ver` 也不重复交付，去重状态每会话重置（理由见上段）。
+6. **退避归零时机**：`maybe_reset` 只在一个已认证会话结束时评估（未通过 `server_proof` 的连接从不使退避归零），防止握手即被拒的循环以最短间隔重连。

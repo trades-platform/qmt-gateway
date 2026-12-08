@@ -127,6 +127,8 @@ class Reconciler:
         init_dt = self._clock.now_dt()
         if init_dt.hour * 60 + init_dt.minute >= self._eod_minutes:
             self._last_eod_day = init_dt.strftime("%Y%m%d")
+        # Lambda (not a bound method) so a patched ``request_order_probe`` is honoured.
+        oms.bind_cancel_verifier(spawn=self._spawn, probe=lambda uid: self.request_order_probe(uid))
 
     def _eod_cutoff_us(self, day_dt: date) -> int:
         hh, mm = divmod(self._eod_minutes, 60)
@@ -541,6 +543,12 @@ class Reconciler:
 
         if trigger == "register":
             target_state = AccountReadiness.DEGRADED if link.degraded else AccountReadiness.READY
+            # READY hook, ahead of flush_deferred_cancels_for_account: verify SENT cancels inherited from a
+            # previous process now that the broker's real order states are synced (D15).
+            try:
+                self.oms.verify_sent_cancels(acct.account_id)
+            except Exception:
+                log.exception("SENT cancel verification failed for %s", acct.account_id)
             self.agents.set_account_state(acct.account_id, target_state, reason="register_recon_ok")
             try:
                 await self.quotes.sync_after_ready(link.agent_id)
@@ -841,6 +849,12 @@ class Reconciler:
         dt = self._clock.now_dt()
         today = dt.strftime("%Y%m%d")
         now_mins = dt.hour * 60 + dt.minute
+
+        # 1 s cancel maintenance: failed reverts, DEFERRED retry, SENT verification (D15)
+        try:
+            self.oms.cancel_tick()
+        except Exception:
+            log.exception("cancel maintenance tick failed")
 
         # T3: GRACE follow-up queries every requery_ms
         req_s = self.config.recon.requery_ms / 1000.0

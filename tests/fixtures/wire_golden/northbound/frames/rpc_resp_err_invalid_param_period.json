@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":100,"e":{"code":"E_INVALID_PARAM","msg":"invalid parameter","data":{"field":"period","supported":["tick","1m","5m","15m","30m","60m","1d","1w","1mon","1q","1hy","1y"]}}}

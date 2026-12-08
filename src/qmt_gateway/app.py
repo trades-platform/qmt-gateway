@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
+import copy
 import json
 import logging
 import logging.handlers
@@ -22,7 +24,8 @@ from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.domain.accounts import AccountRouter
-from qmt_gateway.storage.db import Database
+from qmt_gateway.redaction import LogRedactionInstall, SecretRedactor
+from qmt_gateway.storage.db import Database, acquire_db_lifecycle_lock, canonical_db_path
 from qmt_gateway.storage.migrate import migrate
 from qmt_gateway.storage.repos import GatewayRepo
 from qmt_gateway.transport.limits import ConnectionLimiter
@@ -38,40 +41,40 @@ class _JsonLogFormatter(logging.Formatter):
         self._clock = clock
 
     def format(self, record: logging.LogRecord) -> str:
+        # Fixed fields only: never serialize `extra=` attributes from record.__dict__ (D22).
         obj: dict[str, Any] = {
             "ts_us": self._clock.now_us(),
             "level": record.levelname,
             "comp": record.name,
             "msg": record.getMessage(),
         }
-        if record.exc_info:
+        if record.exc_text:
+            obj["exc"] = record.exc_text
+        elif record.exc_info:
             obj["exc"] = self.formatException(record.exc_info)
+        if record.stack_info:
+            obj["stack"] = record.stack_info
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
 
 
-class _SecretRedactingFilter(logging.Filter):
-    def __init__(self, secrets_list: list[str]) -> None:
-        super().__init__()
-        self._secrets = [s for s in secrets_list if s]
+class _RedactedQueueHandler(logging.handlers.QueueHandler):
+    """QueueHandler keeping the (already redacted) exception and stack text as separate record fields.
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        if not self._secrets:
-            return True
-        if isinstance(record.msg, str):
-            for s in self._secrets:
-                if s in record.msg:
-                    record.msg = record.msg.replace(s, "***")
-        if record.args:
-            args = record.args if isinstance(record.args, tuple) else (record.args,)
-            cleaned: list[Any] = []
-            for a in args:
-                if isinstance(a, str):
-                    for s in self._secrets:
-                        if s in a:
-                            a = a.replace(s, "***")
-                cleaned.append(a)
-            record.args = tuple(cleaned)
-        return True
+    The stock `prepare()` folds them into `msg`, which would leave the JSON file log without `exc`/`stack`.
+    """
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        msg = record.getMessage()
+        exc_text = record.exc_text
+        if record.exc_info and not exc_text:
+            exc_text = logging.Formatter().formatException(record.exc_info)
+        rec = copy.copy(record)
+        rec.message = msg
+        rec.msg = msg
+        rec.args = None
+        rec.exc_info = None
+        rec.exc_text = exc_text
+        return rec
 
 
 class GatewayApp:
@@ -89,13 +92,22 @@ class GatewayApp:
         self.clock = clock or SystemClock(config.timezone)
         self.allow_account_remap = allow_account_remap
 
-        self.alerts = AlertSink(clock=self.clock)
+        self.redactor = SecretRedactor.from_config(config)
+        self.alerts = AlertSink(clock=self.clock, redactor=self.redactor)
         self.router = AccountRouter(config.build_account_refs())
-        self.db = Database(
-            config.database.path,
-            on_safe_mode=self._on_safe_mode,
-            on_index_rebuild=self._rebuild_indices_safe,
-        )
+        # D13: lifecycle lock before opening the DB (migrate, db_uuid, seq guard); released after db.close().
+        self._db_lock = acquire_db_lifecycle_lock(config.database.path)
+        db_path = config.database.path
+        try:
+            self.db = Database(
+                db_path if str(db_path) == ":memory:" else canonical_db_path(db_path),
+                on_safe_mode=self._on_safe_mode,
+                on_index_rebuild=self._rebuild_indices_safe,
+                lifecycle_lock=self._db_lock,
+            )
+        except BaseException:
+            self._db_lock.release()
+            raise
         try:
             self.db_uuid = migrate(self.db, node_id=config.node_id)
             self.repo = GatewayRepo(self.db)
@@ -194,6 +206,7 @@ class GatewayApp:
             self.reconciler.load_from_db()
         except BaseException:
             self.db.close()
+            self._db_lock.release()
             raise
 
         self.servers: list[ServerTransport] = []
@@ -202,6 +215,7 @@ class GatewayApp:
         self._log_listener: logging.handlers.QueueListener | None = None
         self._log_handler: logging.Handler | None = None
         self._log_file_handler: logging.Handler | None = None
+        self._log_redaction: LogRedactionInstall | None = None
 
     def _on_safe_mode(self, reason: str) -> None:
         self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
@@ -216,15 +230,27 @@ class GatewayApp:
         except Exception:
             log.exception("index rebuild failed")
 
+    def install_log_redaction(self, extra_logger_names: Iterable[str] = ()) -> int:
+        """(Re)attach this app's final-text redaction filter to every current handler of the root, `qmt_gateway`,
+        `qmt_gateway.*` (and `extra_logger_names`) loggers and `logging.lastResort` (idempotent, D22).
+
+        Called by `start()`; entry points re-run it via `redaction.refresh_log_redaction()` after a framework added
+        handlers. Returns the number of newly covered handlers; the pairs are removed by `_teardown_logging()`.
+        """
+        if self._log_redaction is None:
+            self._log_redaction = LogRedactionInstall(self.redactor)
+        return self._log_redaction.install(extra_logger_names)
+
     def _setup_logging(self) -> None:
-        if not self.config.logging.dir:
-            return
+        if self.config.logging.dir:
+            self._setup_file_logging()
+        self.install_log_redaction()
+
+    def _setup_file_logging(self) -> None:
         log_dir = Path(self.config.logging.dir)
         log_dir.mkdir(parents=True, exist_ok=True)
         log_q: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=20_000)
-        qh = logging.handlers.QueueHandler(log_q)
-        secrets_list = [a.auth_token for a in self.config.agents.values()]
-        qh.addFilter(_SecretRedactingFilter(secrets_list))
+        qh = _RedactedQueueHandler(log_q)
         fh = logging.handlers.RotatingFileHandler(
             str(log_dir / "gateway.log"),
             maxBytes=50 * 1024 * 1024,
@@ -336,6 +362,7 @@ class GatewayApp:
         except Exception:
             pass
         self.db.close()
+        self._db_lock.release()
         self._teardown_logging()
 
     def _teardown_logging(self) -> None:
@@ -351,3 +378,6 @@ class GatewayApp:
         if self._log_handler is not None:
             logging.getLogger("qmt_gateway").removeHandler(self._log_handler)
             self._log_handler = None
+        if self._log_redaction is not None:
+            self._log_redaction.uninstall()
+            self._log_redaction = None

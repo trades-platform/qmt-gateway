@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
+import ipaddress
 import os
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -11,16 +14,51 @@ from typing import Any
 import msgspec
 import yaml
 
+from qmt_gateway.constants import NB_SCHEMES
 from qmt_gateway.domain.accounts import ACCOUNT_ID_RE, PROVIDER_RE, AccountRef
 from qmt_gateway.domain.enums import AccountType, InstrumentClass
 from qmt_gateway.domain.money import ratio_str_to_bp, to_e4
 from qmt_gateway.errors import ConfigError, GatewayError
-from qmt_gateway.transport.spi import Endpoint
+from qmt_gateway.transport.proxy import ProxySettings, parse_cidrs
+from qmt_gateway.transport.spi import Endpoint, is_canonical_loopback_literal
+from qmt_gateway.transport.tls import TlsServerSettings, material_path_error
+from qmt_gateway.transport.unix import UNIX_URL_MAX_BYTES, UnixSettings, validate_unix_endpoint
+from qmt_gateway.transport.ws import WsSettings
 
 _ENV_PATTERN = re.compile(r"\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}")
 _B36_SINGLE_RE = re.compile(r"^[0-9A-Z]$")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _RANGE_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
+
+# ---- northbound / strategies (design D6, D19) ----
+STRATEGY_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
+SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43,256}")  # tools/gen_token.py output format
+SECRET_MIN_DISTINCT_CHARS = 16
+GATEWAY_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+WORKBENCH_STRATEGY_PREFIX = "wb_"
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_UNIX_MODE_RE = re.compile(r"0?[0-7]{3}")
+_NB_TCP_LIKE = frozenset({"tcp", "tls", "ws", "wss"})
+_NB_PLAINTEXT = frozenset({"tcp", "ws"})
+_NB_TLS = frozenset({"tls", "wss"})
+_NB_SECTION_SCHEMES: dict[str, frozenset[str]] = {
+    "tls": frozenset({"tls", "wss"}),
+    "ws": frozenset({"ws", "wss"}),
+    "proxy": frozenset({"ws"}),
+    "unix": frozenset({"unix"}),
+    "npipe": frozenset({"npipe"}),
+    "tuning": frozenset({"tcp", "tls", "ws", "wss"}),
+}
+_TLS_CLIENT_AUTH = ("none", "optional", "required")
+_TLS_MIN_VERSIONS = ("TLSv1_2", "TLSv1_3")
+_NB_CODECS = ("json", "msgpack")
+_EXPOSURES = ("local", "lan", "wan")
+_MAX_PROXY_CERT_FILES = 4
+_MAX_POOL_TOTAL_CONNECTIONS = 2048
+_MIB = 1 << 20
+# Names echoed in error messages: short enough that no valid credential (Agent token >= 32 chars,
+# strategy/proxy secret >= 43 chars) can ever be reproduced by an error message.
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,31}")
 
 
 class DatabaseConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -194,6 +232,175 @@ class LoggingConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     json: bool = True
 
 
+# ------------------------------------------------------------------------------------- northbound (D19)
+
+
+class NbTlsListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    cert_file: str
+    key_file: str
+    client_auth: str = "none"  # none | optional | required
+    client_ca_file: str = ""
+    crl_file: str = ""
+    min_version: str = "TLSv1_3"  # TLSv1_2 only with exposure: lan
+    require_alpn: bool = True
+
+    def to_settings(self, reload_timeout_s: float) -> TlsServerSettings:
+        return TlsServerSettings(
+            cert_file=self.cert_file,
+            key_file=self.key_file,
+            client_auth=self.client_auth,
+            client_ca_file=self.client_ca_file,
+            crl_file=self.crl_file,
+            min_version=self.min_version,
+            require_alpn=self.require_alpn,
+            reload_timeout_s=reload_timeout_s,
+        )
+
+
+class NbWsListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    allowed_origins: list[str] = msgspec.field(default_factory=list)
+    max_handshake_bytes: int = 8192  # [1024, 65536]
+
+    def to_settings(self) -> WsSettings:
+        return WsSettings(allowed_origins=tuple(self.allowed_origins), max_handshake_bytes=self.max_handshake_bytes)
+
+
+class NbProxyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    trusted: list[str]  # loopback CIDRs only
+    secret: str  # same format/strength rules as strategy secrets
+    cert_files: list[str] = msgspec.field(default_factory=list)  # <= 4 edge certificate PEM files
+
+    def to_settings(self, reload_timeout_s: float = 10.0) -> ProxySettings:
+        return ProxySettings(
+            trusted=tuple(self.trusted),
+            secret=self.secret,
+            cert_files=tuple(self.cert_files),
+            reload_timeout_s=reload_timeout_s,
+        )
+
+
+class NbUnixListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    mode: str = "0600"  # octal string ^0?[0-7]{3}$ without "other" bits
+    allowed_uids: list[int] = msgspec.field(default_factory=list)
+
+    def to_settings(self) -> UnixSettings:
+        return UnixSettings(mode=int(self.mode, 8), allowed_uids=tuple(self.allowed_uids))
+
+
+class NbListenerTuning(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    sndbuf: int = 262144  # [16384, 8388608]
+    lo_write_watermark: int = 65536
+    hi_write_watermark: int = 1048576  # >= lo_write_watermark
+
+
+class NbListenerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    url: str
+    exposure: str | None = None  # required lan|wan on tls/wss and proxied ws; others are always local
+    tls: NbTlsListenConfig | None = None
+    ws: NbWsListenConfig | None = None
+    proxy: NbProxyConfig | None = None
+    unix: NbUnixListenConfig | None = None
+    npipe: NpipeListenConfig | None = None
+    tuning: NbListenerTuning | None = None
+
+    def endpoint(self) -> Endpoint:
+        return Endpoint.parse(self.url)
+
+    def pool(self) -> str:
+        """Admission pool (D8): ``remote`` for tls/wss and proxied ws listeners, ``local`` otherwise."""
+        scheme = self.endpoint().scheme
+        return "remote" if scheme in _NB_TLS or (scheme == "ws" and self.proxy is not None) else "local"
+
+    def effective_exposure(self) -> str:
+        return self.exposure if self.exposure is not None and self.pool() == "remote" else "local"
+
+
+class NbLocalPoolLimits(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    max_total_connections: int = 64
+    max_preauth_connections: int = 16
+    max_connections_per_source: int = 16
+
+
+class NbRemotePoolLimits(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    max_total_connections: int = 256
+    max_preauth_connections: int = 32
+    max_connections_per_source: int = 8
+    max_preauth_per_listener: int = 16
+
+
+class NbLimitsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    local: NbLocalPoolLimits = msgspec.field(default_factory=NbLocalPoolLimits)
+    remote: NbRemotePoolLimits = msgspec.field(default_factory=NbRemotePoolLimits)
+
+
+class NbAuthFailBanConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    max_failures: int = 5
+    window_s: int = 60
+    ban_s: int = 300
+    max_tracked_sources: int = 16384
+
+
+class NbSessionConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    max_inflight_rpcs: int = 64
+    max_inflight_priority_rpcs: int = 16
+    rpc_rate_per_s: float = 200.0
+    rpc_burst: int = 400
+    priority_rate_per_s: float = 50.0
+    priority_burst: int = 100
+    hi_queue_max_bytes: int = 16777216  # [1 MiB, 256 MiB]
+    lo_max_keys: int = 10000  # [100, 16384]
+    replay_hi_watermark_bytes: int = 1048576
+    replay_batch_max_bytes: int = 1048576
+    inbound_frames_per_turn: int = 256  # [16, 4096]
+    inbound_bytes_per_turn: int = 1048576  # [65536, max(max_frame_bytes, 1 MiB)]
+    inbound_misc_rate_per_s: float = 100.0
+    inbound_misc_burst: int = 200
+    close_flush_timeout_ms: int = 1000
+
+
+class NbAgentBoundConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    light_concurrency: int = 8
+    heavy_concurrency: int = 2
+
+
+class NorthboundConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    gateway_id: str | None = None  # None -> "qgw-" + node_id
+    listeners: list[NbListenerConfig] = msgspec.field(default_factory=list)  # [] -> northbound disabled
+    codec_preference: list[str] = msgspec.field(default_factory=lambda: ["msgpack", "json"])
+    hb_interval_ms: int = 1000  # [200, 10000]
+    hb_timeout_ms: int = 10000  # [3 * hb_interval_ms, 120000]
+    auth_timeout_ms: int = 5000  # [1000, 30000], from accept
+    preauth_max_frame_bytes: int = 16384  # [4096, 65536]
+    max_frame_bytes: int = 1048576  # [65536, 33554432] (inbound)
+    limits: NbLimitsConfig = msgspec.field(default_factory=NbLimitsConfig)
+    auth_fail_ban: NbAuthFailBanConfig = msgspec.field(default_factory=NbAuthFailBanConfig)
+    duplicate_probe_timeout_ms: int = 1500  # >= hb_interval_ms + 500
+    flap: FlapConfig = msgspec.field(default_factory=FlapConfig)
+    session: NbSessionConfig = msgspec.field(default_factory=NbSessionConfig)
+    frame_cache_max_bytes: int = 16777216  # >= session.replay_batch_max_bytes
+    agent_bound: NbAgentBoundConfig = msgspec.field(default_factory=NbAgentBoundConfig)
+    min_account_refresh_ms: int = 1000
+    account_status_reconcile_s: int = 5  # [1, 60]
+    account_status_refresh_s: int = 30  # [5, 300]
+    startup_disconnect_grace_s: int = 30
+    tls_reload_check_s: int = 60  # 0 = polling off (SIGHUP / API still work)
+    tls_reload_timeout_s: int = 10
+
+
+class StrategyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    secret: str
+    allowed_accounts: list[str]
+    can_trade: bool  # mandatory, deliberately no default
+    observe_all: bool = False
+    allowed_ips: list[str] | None = None  # None = unrestricted; CIDRs or "local"
+    tls_client_cert_sha256: list[str] = msgspec.field(default_factory=list)
+    cancel_on_disconnect: bool = False  # requires can_trade
+    disconnect_grace_ms: int = 3000  # [500, 600000]
+    duplicate_session: str = "reject"  # reject | replace
+    max_quote_symbols: int = 2000  # [0, 20000]
+    allow_download: bool = False
+
+
 class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     node_id: str
     timezone: str = "Asia/Shanghai"
@@ -208,6 +415,21 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     risk: RiskConfig = msgspec.field(default_factory=RiskConfig)
     quotes: QuotesConfig = msgspec.field(default_factory=QuotesConfig)
     logging: LoggingConfig = msgspec.field(default_factory=LoggingConfig)
+    northbound: NorthboundConfig | None = None
+    strategies: dict[str, StrategyConfig] = msgspec.field(default_factory=dict)
+
+    def northbound_gateway_id(self) -> str:
+        if self.northbound is not None and self.northbound.gateway_id is not None:
+            return self.northbound.gateway_id
+        return f"qgw-{self.node_id}"
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Every configured credential (Agent tokens, strategy secrets, proxy secrets) for redaction (D22)."""
+        out = [ag.auth_token for ag in self.agents.values()]
+        out.extend(st.secret for st in self.strategies.values())
+        if self.northbound is not None:
+            out.extend(lc.proxy.secret for lc in self.northbound.listeners if lc.proxy is not None)
+        return tuple(s for s in out if s)
 
     def build_account_refs(self) -> list[AccountRef]:
         refs: list[AccountRef] = []
@@ -245,93 +467,479 @@ def expand_env_in_tree(node: Any, env: Mapping[str, str]) -> Any:
     return node
 
 
-def _parse_hhmm(text: str) -> int:
+def _parse_hhmm(text: str, field_name: str) -> int:
     m = _HHMM_RE.match(text)
     if not m:
-        raise ConfigError(f"invalid HH:MM time: {text!r}")
+        raise ConfigError(f"{field_name} must be an HH:MM time")
     return int(m.group(1)) * 60 + int(m.group(2))
 
 
 def _validate_trading_hours(ranges: list[str]) -> None:
     parsed: list[tuple[int, int]] = []
-    for item in ranges:
+    for i, item in enumerate(ranges):
         m = _RANGE_RE.match(item)
         if not m:
-            raise ConfigError(f"invalid trading_hours range: {item!r}")
+            raise ConfigError(f"recon.trading_hours[{i}] must be an HH:MM-HH:MM range")
         start = int(m.group(1)) * 60 + int(m.group(2))
         end = int(m.group(3)) * 60 + int(m.group(4))
         if start >= end:
-            raise ConfigError(f"trading_hours start >= end: {item!r}")
+            raise ConfigError(f"recon.trading_hours[{i}]: start must be before end")
         parsed.append((start, end))
     parsed.sort()
     for i in range(1, len(parsed)):
         if parsed[i][0] < parsed[i - 1][1]:
-            raise ConfigError(f"overlapping trading_hours ranges: {ranges}")
+            raise ConfigError("recon.trading_hours ranges must not overlap")
 
 
 def _validate_nonneg_decimal_e4(value: str | None, field_name: str) -> None:
     if value is None:
         return
+    parsed: int | None = None
     try:
-        v = to_e4(value)
-    except GatewayError as exc:
-        raise ConfigError(f"invalid decimal for {field_name}: {exc.msg}") from exc
-    if v < 0:
+        parsed = to_e4(value)
+    except GatewayError:
+        pass
+    if parsed is None:
+        raise ConfigError(f"{field_name} must be a decimal string with at most 4 fractional digits")
+    if parsed < 0:
         raise ConfigError(f"{field_name} must be non-negative")
 
 
-def _validate_npipe(np: NpipeListenConfig) -> None:
+def _validate_npipe(np: NpipeListenConfig, where: str = "agent_listen.npipe") -> None:
     if not 1 <= np.backlog <= 16:
-        raise ConfigError(f"agent_listen.npipe.backlog must be in [1, 16], got {np.backlog}")
+        raise ConfigError(f"{where}.backlog must be in [1, 16]")
     if not 4096 <= np.buffer_bytes <= 1 << 20:
-        raise ConfigError(f"agent_listen.npipe.buffer_bytes must be in [4096, 1048576], got {np.buffer_bytes}")
+        raise ConfigError(f"{where}.buffer_bytes must be in [4096, 1048576]")
     if not 100 <= np.close_linger_ms <= 30000:
-        raise ConfigError(f"agent_listen.npipe.close_linger_ms must be in [100, 30000], got {np.close_linger_ms}")
+        raise ConfigError(f"{where}.close_linger_ms must be in [100, 30000]")
     if np.sddl and (len(np.sddl) > 4096 or not np.sddl.isprintable() or not np.sddl.startswith(("D:", "O:", "G:"))):
-        raise ConfigError("agent_listen.npipe.sddl must be a printable SDDL string starting with D:, O: or G:")
+        raise ConfigError(f"{where}.sddl must be a printable SDDL string starting with D:, O: or G:")
 
 
 def _validate_link_churn(lc: LinkChurnConfig) -> None:
     if not 2 <= lc.threshold <= 100:
-        raise ConfigError(f"agent_listen.link_churn.threshold must be in [2, 100], got {lc.threshold}")
+        raise ConfigError("agent_listen.link_churn.threshold must be in [2, 100]")
     if not 10 <= lc.window_s <= 3600:
-        raise ConfigError(f"agent_listen.link_churn.window_s must be in [10, 3600], got {lc.window_s}")
+        raise ConfigError("agent_listen.link_churn.window_s must be in [10, 3600]")
     if not 1 <= lc.short_lived_s <= lc.window_s:
-        raise ConfigError(f"agent_listen.link_churn.short_lived_s must be in [1, window_s], got {lc.short_lived_s}")
+        raise ConfigError("agent_listen.link_churn.short_lived_s must be in [1, window_s]")
     if not 30 <= lc.cooldown_s <= 86400:
-        raise ConfigError(f"agent_listen.link_churn.cooldown_s must be in [30, 86400], got {lc.cooldown_s}")
+        raise ConfigError("agent_listen.link_churn.cooldown_s must be in [30, 86400]")
 
 
-def validate_config(cfg: GatewayConfig) -> GatewayConfig:
-    """Cross-validate parsed GatewayConfig according to §11.3."""
+# ------------------------------------------------------------------------------------ shared helpers
+
+
+def _check_int_range(where: str, value: int, lo: int, hi: int) -> None:
+    if not lo <= value <= hi:
+        raise ConfigError(f"{where} must be in [{lo}, {hi}]")
+
+
+def _check_rate(where: str, value: float, hi: float = 1_000_000.0) -> None:
+    if not 0.0 < value <= hi:  # also rejects NaN
+        raise ConfigError(f"{where} must be > 0 and <= {hi:.0f}")
+
+
+def _value_error_reason(exc: ValueError) -> str:
+    """Leading clause of a parser message, cut before any quoted or appended input."""
+    reason = re.split(r": |['\"(]", str(exc), maxsplit=1)[0].strip()
+    return reason or "invalid value"
+
+
+def _parse_endpoint(url: str, where: str) -> Endpoint:
+    reason = "invalid value"
+    try:
+        return Endpoint.parse(url)
+    except ValueError as exc:
+        reason = _value_error_reason(exc)
+    raise ConfigError(f"{where}: invalid endpoint URL ({reason})") from None
+
+
+def _is_canonical_ip_literal(host: str) -> bool:
+    """D6 listener rule: ``str(ip_address(host)) == host``; IPv4-mapped and zoned IPv6 are rejected."""
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if str(addr) != host:
+        return False
+    return not (isinstance(addr, ipaddress.IPv6Address) and (addr.ipv4_mapped is not None or addr.scope_id))
+
+
+def _is_loopback_cidr(item: str) -> bool:
+    try:
+        (net,) = parse_cidrs([item])
+    except ValueError:
+        return False
+    if isinstance(net, ipaddress.IPv6Network) and net.network_address.ipv4_mapped is not None:
+        return False
+    return net.is_loopback
+
+
+def _is_cidr(item: str) -> bool:
+    try:
+        ipaddress.ip_network(item, strict=True)
+    except ValueError:
+        return False
+    return True
+
+
+def _unix_path_ok(ep: Endpoint) -> bool:
+    try:
+        validate_unix_endpoint(ep)
+    except ConfigError:
+        return False
+    return True
+
+
+def _check_secret(value: str, where: str) -> None:
+    if not SECRET_RE.fullmatch(value):
+        raise ConfigError(f"{where} must match ^[A-Za-z0-9_-]{{43,256}}$ (generate it with tools/gen_token.py)")
+    if len(set(value)) < SECRET_MIN_DISTINCT_CHARS:
+        raise ConfigError(f"{where} must contain at least {SECRET_MIN_DISTINCT_CHARS} distinct characters")
+
+
+def _tcp_conflict(a: Endpoint, b: Endpoint) -> bool:
+    """Same port and (equal address, or either side the wildcard of that family); host names always conflict."""
+    if a.port == 0 or b.port == 0 or a.port != b.port:
+        return False
+    try:
+        ia = ipaddress.ip_address(a.host)
+        ib = ipaddress.ip_address(b.host)
+    except ValueError:
+        return True  # an Agent host name may resolve to any local address
+    if ia.version != ib.version:
+        return False
+    return ia.is_unspecified or ib.is_unspecified or ia == ib
+
+
+# ------------------------------------------------------------------------------------- northbound (D6/D19)
+
+
+def _validate_nb_listener(lc: NbListenerConfig, where: str, platform: str) -> Endpoint:
+    scheme = lc.url.partition(":")[0].lower()
+    if scheme.startswith("zmq"):
+        raise ConfigError(f"{where}.url: northbound does not support zmq")
+    if scheme not in NB_SCHEMES:
+        raise ConfigError(f"{where}.url: unsupported northbound scheme (allowed: {', '.join(sorted(NB_SCHEMES))})")
+    ep = _parse_endpoint(lc.url, f"{where}.url")
+    s = ep.scheme
+    sections: dict[str, object] = {
+        "tls": lc.tls,
+        "ws": lc.ws,
+        "proxy": lc.proxy,
+        "unix": lc.unix,
+        "npipe": lc.npipe,
+        "tuning": lc.tuning,
+    }
+    for name, section in sections.items():
+        if section is not None and s not in _NB_SECTION_SCHEMES[name]:
+            raise ConfigError(f"{where}.{name}: section not allowed on {s}:// listeners")
+
+    if s in _NB_TCP_LIKE:
+        if not _is_canonical_ip_literal(ep.host):
+            raise ConfigError(
+                f"{where}.url: listener host must be a canonical IP literal "
+                "(no host names, non-canonical spellings, IPv4-mapped or zoned IPv6)"
+            )
+        if s in _NB_PLAINTEXT and not is_canonical_loopback_literal(ep.host):
+            raise ConfigError(f"{where}.url: plaintext {s}:// listeners must bind 127.0.0.0/8 or ::1")
+
+    remote = s in _NB_TLS or (s == "ws" and lc.proxy is not None)
+    if lc.exposure is not None and lc.exposure not in _EXPOSURES:
+        raise ConfigError(f"{where}.exposure must be one of local, lan, wan")
+    if remote and lc.exposure not in ("lan", "wan"):
+        raise ConfigError(f"{where}.exposure is required (lan or wan) on tls/wss and proxied ws listeners")
+    if not remote and lc.exposure in ("lan", "wan"):
+        raise ConfigError(f"{where}.exposure: this {s}:// listener is always local (lan/wan not allowed)")
+
+    if s in _NB_TLS:
+        tls = lc.tls
+        if tls is None:
+            raise ConfigError(f"{where}.tls section is required on {s}:// listeners")
+        if not tls.cert_file or not tls.key_file:
+            raise ConfigError(f"{where}.tls: cert_file and key_file are required")
+        if tls.client_auth not in _TLS_CLIENT_AUTH:
+            raise ConfigError(f"{where}.tls.client_auth must be one of none, optional, required")
+        if tls.min_version not in _TLS_MIN_VERSIONS:
+            raise ConfigError(f"{where}.tls.min_version must be TLSv1_2 or TLSv1_3")
+        if lc.exposure == "wan" and (tls.client_auth != "required" or tls.min_version != "TLSv1_3"):
+            raise ConfigError(f"{where}: exposure wan requires tls.client_auth: required and tls.min_version: TLSv1_3")
+        if tls.client_auth != "none" and not tls.client_ca_file:
+            raise ConfigError(f"{where}.tls.client_ca_file is required when client_auth is not none")
+        if tls.crl_file and tls.client_auth == "none":
+            raise ConfigError(f"{where}.tls.crl_file requires client_auth optional or required")
+        for field_name in ("cert_file", "key_file", "client_ca_file", "crl_file"):
+            value = getattr(tls, field_name)
+            if value and (why := material_path_error(value)) is not None:
+                raise ConfigError(f"{where}.tls.{field_name}: {why}")
+
+    if lc.ws is not None:
+        _check_int_range(f"{where}.ws.max_handshake_bytes", lc.ws.max_handshake_bytes, 2048, 65536)
+        if len(lc.ws.allowed_origins) > 64:
+            raise ConfigError(f"{where}.ws.allowed_origins allows at most 64 entries")
+        for j, origin in enumerate(lc.ws.allowed_origins):
+            if not 0 < len(origin) <= 256 or not all(0x21 <= ord(c) <= 0x7E for c in origin):
+                raise ConfigError(f"{where}.ws.allowed_origins[{j}] must be a printable ASCII origin without spaces")
+
+    if lc.proxy is not None:
+        px = lc.proxy
+        if not px.trusted:
+            raise ConfigError(f"{where}.proxy.trusted must be non-empty")
+        for j, item in enumerate(px.trusted):
+            if not _is_loopback_cidr(item):
+                raise ConfigError(f"{where}.proxy.trusted[{j}] must be a loopback CIDR (inside 127.0.0.0/8 or ::1/128)")
+        _check_secret(px.secret, f"{where}.proxy.secret")
+        if len(px.cert_files) > _MAX_PROXY_CERT_FILES:
+            raise ConfigError(f"{where}.proxy.cert_files allows at most {_MAX_PROXY_CERT_FILES} entries")
+        if any(not f for f in px.cert_files):
+            raise ConfigError(f"{where}.proxy.cert_files entries must be non-empty paths")
+        for j, f in enumerate(px.cert_files):
+            if (why := material_path_error(f)) is not None:
+                raise ConfigError(f"{where}.proxy.cert_files[{j}]: {why}")
+
+    if s == "unix":
+        if platform == "win32":
+            raise ConfigError(f"{where}.url: unix:// listeners require POSIX; use npipe:// on Windows")
+        if not _unix_path_ok(ep):
+            raise ConfigError(f"{where}.url: unix socket path exceeds {UNIX_URL_MAX_BYTES} bytes")
+        if lc.unix is not None:
+            if not _UNIX_MODE_RE.fullmatch(lc.unix.mode):
+                raise ConfigError(f"{where}.unix.mode must be an octal string matching ^0?[0-7]{{3}}$")
+            if int(lc.unix.mode, 8) & 0o007:
+                raise ConfigError(f"{where}.unix.mode must not grant any permission to other")
+            for j, uid in enumerate(lc.unix.allowed_uids):
+                _check_int_range(f"{where}.unix.allowed_uids[{j}]", uid, 0, 0xFFFFFFFE)
+
+    if lc.npipe is not None:
+        _validate_npipe(lc.npipe, f"{where}.npipe")
+
+    if lc.tuning is not None:
+        tn = lc.tuning
+        _check_int_range(f"{where}.tuning.sndbuf", tn.sndbuf, 16384, 8388608)
+        _check_int_range(f"{where}.tuning.lo_write_watermark", tn.lo_write_watermark, 1024, 16 * _MIB)
+        if not tn.lo_write_watermark <= tn.hi_write_watermark <= 64 * _MIB:
+            raise ConfigError(f"{where}.tuning.hi_write_watermark must be in [lo_write_watermark, {64 * _MIB}]")
+    return ep
+
+
+def _check_nb_pool(where: str, total: int, preauth: int, per_source: int) -> None:
+    _check_int_range(f"{where}.max_total_connections", total, 1, _MAX_POOL_TOTAL_CONNECTIONS)
+    if not 1 <= preauth <= total:
+        raise ConfigError(f"{where}.max_preauth_connections must be in [1, max_total_connections]")
+    if not 1 <= per_source <= total:
+        raise ConfigError(f"{where}.max_connections_per_source must be in [1, max_total_connections]")
+
+
+def _validate_nb_resources(nb: NorthboundConfig) -> None:
+    """D19 resource bounds and dependencies (keep D13/D16 per-session and per-process upper bounds valid)."""
+    local, remote = nb.limits.local, nb.limits.remote
+    _check_nb_pool(
+        "northbound.limits.local",
+        local.max_total_connections,
+        local.max_preauth_connections,
+        local.max_connections_per_source,
+    )
+    _check_nb_pool(
+        "northbound.limits.remote",
+        remote.max_total_connections,
+        remote.max_preauth_connections,
+        remote.max_connections_per_source,
+    )
+    if not 1 <= remote.max_preauth_per_listener <= remote.max_preauth_connections:
+        raise ConfigError("northbound.limits.remote.max_preauth_per_listener must be in [1, max_preauth_connections]")
+    if local.max_total_connections + remote.max_total_connections > _MAX_POOL_TOTAL_CONNECTIONS:
+        raise ConfigError(
+            "northbound.limits: local.max_total_connections + remote.max_total_connections must be <= "
+            f"{_MAX_POOL_TOTAL_CONNECTIONS}"
+        )
+
+    s = nb.session
+    w = "northbound.session"
+    _check_int_range(f"{w}.max_inflight_rpcs", s.max_inflight_rpcs, 1, 1024)
+    _check_int_range(f"{w}.max_inflight_priority_rpcs", s.max_inflight_priority_rpcs, 1, 256)
+    _check_rate(f"{w}.rpc_rate_per_s", s.rpc_rate_per_s)
+    _check_int_range(f"{w}.rpc_burst", s.rpc_burst, 1, 1_000_000)
+    _check_rate(f"{w}.priority_rate_per_s", s.priority_rate_per_s)
+    _check_int_range(f"{w}.priority_burst", s.priority_burst, 1, 1_000_000)
+    _check_int_range(f"{w}.hi_queue_max_bytes", s.hi_queue_max_bytes, _MIB, 256 * _MIB)
+    _check_int_range(f"{w}.lo_max_keys", s.lo_max_keys, 100, 16384)
+    _check_int_range(f"{w}.replay_hi_watermark_bytes", s.replay_hi_watermark_bytes, 65536, 128 * _MIB)
+    _check_int_range(f"{w}.replay_batch_max_bytes", s.replay_batch_max_bytes, 65536, 128 * _MIB)
+    _check_int_range(f"{w}.inbound_frames_per_turn", s.inbound_frames_per_turn, 16, 4096)
+    if not 65536 <= s.inbound_bytes_per_turn <= max(nb.max_frame_bytes, _MIB):
+        raise ConfigError(f"{w}.inbound_bytes_per_turn must be in [65536, max(max_frame_bytes, 1048576)]")
+    _check_rate(f"{w}.inbound_misc_rate_per_s", s.inbound_misc_rate_per_s)
+    _check_int_range(f"{w}.inbound_misc_burst", s.inbound_misc_burst, 1, 1_000_000)
+    _check_int_range(f"{w}.close_flush_timeout_ms", s.close_flush_timeout_ms, 100, 30000)
+    if nb.max_frame_bytes > s.hi_queue_max_bytes:
+        raise ConfigError("northbound.max_frame_bytes must be <= session.hi_queue_max_bytes")
+    if 2 * (s.replay_hi_watermark_bytes + s.replay_batch_max_bytes) > s.hi_queue_max_bytes:
+        raise ConfigError(f"{w}: replay_hi_watermark_bytes + replay_batch_max_bytes must be <= hi_queue_max_bytes / 2")
+    if not s.replay_batch_max_bytes <= nb.frame_cache_max_bytes <= 1024 * _MIB:
+        raise ConfigError(
+            f"northbound.frame_cache_max_bytes must be in [session.replay_batch_max_bytes, {1024 * _MIB}]"
+        )
+
+
+def _check_nb_conflicts(nb_eps: list[tuple[str, Endpoint]], agent_eps: list[tuple[str, Endpoint]]) -> None:
+    agent_tcp = [(w, ep) for w, ep in agent_eps if ep.scheme in _NB_TCP_LIKE]
+    pipes = {ep.path.casefold(): w for w, ep in agent_eps if ep.scheme == "npipe"}
+    unix_paths: dict[str, str] = {}
+    seen_tcp: list[tuple[str, Endpoint]] = []
+    for where, ep in nb_eps:
+        if ep.scheme in _NB_TCP_LIKE:
+            for other_where, other in (*agent_tcp, *seen_tcp):
+                if _tcp_conflict(ep, other):
+                    raise ConfigError(f"{where}.url conflicts with {other_where} (same port, equal or wildcard host)")
+            seen_tcp.append((where, ep))
+        elif ep.scheme == "npipe":
+            key = ep.path.casefold()
+            if key in pipes:
+                raise ConfigError(f"{where}.url: npipe name conflicts with {pipes[key]} (case-insensitive)")
+            pipes[key] = where
+        elif ep.scheme == "unix":
+            if ep.path in unix_paths:
+                raise ConfigError(f"{where}.url: unix socket path duplicates {unix_paths[ep.path]}")
+            unix_paths[ep.path] = where
+
+
+def _validate_northbound(cfg: GatewayConfig, agent_eps: list[tuple[str, Endpoint]], platform: str) -> None:
+    nb = cfg.northbound
+    if nb is None:
+        return
+    if nb.gateway_id is not None and not GATEWAY_ID_RE.fullmatch(nb.gateway_id):
+        raise ConfigError("northbound.gateway_id must match ^[A-Za-z0-9_.-]{1,64}$")
+    codecs = nb.codec_preference
+    if not 1 <= len(codecs) <= 2 or len(set(codecs)) != len(codecs) or not set(codecs) <= set(_NB_CODECS):
+        raise ConfigError("northbound.codec_preference must list 1-2 distinct codecs out of json, msgpack")
+    _check_int_range("northbound.hb_interval_ms", nb.hb_interval_ms, 200, 10000)
+    if not 3 * nb.hb_interval_ms <= nb.hb_timeout_ms <= 120000:
+        raise ConfigError("northbound.hb_timeout_ms must be in [3 * hb_interval_ms, 120000]")
+    _check_int_range("northbound.auth_timeout_ms", nb.auth_timeout_ms, 1000, 30000)
+    _check_int_range("northbound.preauth_max_frame_bytes", nb.preauth_max_frame_bytes, 4096, 65536)
+    _check_int_range("northbound.max_frame_bytes", nb.max_frame_bytes, 65536, 33554432)
+    if not nb.hb_interval_ms + 500 <= nb.duplicate_probe_timeout_ms <= 60000:
+        raise ConfigError("northbound.duplicate_probe_timeout_ms must be in [hb_interval_ms + 500, 60000]")
+    ban = nb.auth_fail_ban
+    _check_int_range("northbound.auth_fail_ban.max_failures", ban.max_failures, 1, 1000)
+    _check_int_range("northbound.auth_fail_ban.window_s", ban.window_s, 1, 86400)
+    _check_int_range("northbound.auth_fail_ban.ban_s", ban.ban_s, 1, 604800)
+    _check_int_range("northbound.auth_fail_ban.max_tracked_sources", ban.max_tracked_sources, 1024, 1 << 20)
+    _check_int_range("northbound.flap.max_replacements", nb.flap.max_replacements, 1, 100)
+    _check_int_range("northbound.flap.window_s", nb.flap.window_s, 1, 3600)
+    _check_int_range("northbound.flap.quarantine_s", nb.flap.quarantine_s, 1, 86400)
+    _validate_nb_resources(nb)
+    _check_int_range("northbound.agent_bound.light_concurrency", nb.agent_bound.light_concurrency, 1, 64)
+    _check_int_range("northbound.agent_bound.heavy_concurrency", nb.agent_bound.heavy_concurrency, 1, 64)
+    _check_int_range("northbound.min_account_refresh_ms", nb.min_account_refresh_ms, 0, 60000)
+    _check_int_range("northbound.account_status_reconcile_s", nb.account_status_reconcile_s, 1, 60)
+    _check_int_range("northbound.account_status_refresh_s", nb.account_status_refresh_s, 5, 300)
+    _check_int_range("northbound.startup_disconnect_grace_s", nb.startup_disconnect_grace_s, 0, 3600)
+    _check_int_range("northbound.tls_reload_check_s", nb.tls_reload_check_s, 0, 86400)
+    _check_int_range("northbound.tls_reload_timeout_s", nb.tls_reload_timeout_s, 1, 300)
+
+    nb_eps: list[tuple[str, Endpoint]] = []
+    for i, lc in enumerate(nb.listeners):
+        where = f"northbound.listeners[{i}]"
+        nb_eps.append((where, _validate_nb_listener(lc, where, platform)))
+    _check_nb_conflicts(nb_eps, agent_eps)
+    if nb.listeners and not cfg.strategies:
+        raise ConfigError("strategies must be non-empty when northbound.listeners is non-empty")
+
+
+def _validate_strategies(cfg: GatewayConfig) -> None:
+    for n, (sid, st) in enumerate(cfg.strategies.items(), start=1):
+        if not STRATEGY_ID_RE.fullmatch(sid):
+            raise ConfigError(
+                f"strategies: entry #{n} has an invalid strategy_id (must match ^[A-Za-z][A-Za-z0-9_.-]{{0,63}}$)"
+            )
+        if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX):
+            raise ConfigError(f"strategies.{sid}: the {WORKBENCH_STRATEGY_PREFIX} prefix is reserved for the Workbench")
+        where = f"strategies.{sid}"
+        _check_secret(st.secret, f"{where}.secret")
+        if not st.allowed_accounts:
+            raise ConfigError(f"{where}.allowed_accounts must be non-empty")
+        seen: set[str] = set()
+        for j, acc in enumerate(st.allowed_accounts):
+            if acc not in cfg.accounts:
+                raise ConfigError(f"{where}.allowed_accounts[{j}] references an unknown logical account")
+            if acc in seen:
+                raise ConfigError(f"{where}.allowed_accounts[{j}] is a duplicate entry")
+            seen.add(acc)
+        if st.allowed_ips is not None:
+            for j, item in enumerate(st.allowed_ips):
+                if item != "local" and not _is_cidr(item):
+                    raise ConfigError(f"{where}.allowed_ips[{j}] must be a CIDR or 'local'")
+        for j, fp in enumerate(st.tls_client_cert_sha256):
+            if not _SHA256_HEX_RE.fullmatch(fp):
+                raise ConfigError(f"{where}.tls_client_cert_sha256[{j}] must be 64 lowercase hex characters")
+        if st.cancel_on_disconnect and not st.can_trade:
+            raise ConfigError(f"{where}.cancel_on_disconnect requires can_trade: true")
+        _check_int_range(f"{where}.disconnect_grace_ms", st.disconnect_grace_ms, 500, 600000)
+        if st.duplicate_session not in ("reject", "replace"):
+            raise ConfigError(f"{where}.duplicate_session must be reject or replace")
+        _check_int_range(f"{where}.max_quote_symbols", st.max_quote_symbols, 0, 20000)
+
+
+def _validate_secret_uniqueness(cfg: GatewayConfig) -> None:
+    """Agent tokens, strategy secrets and proxy secrets are pairwise distinct; messages name owners only."""
+    entries = [(f"agents.{aid}.auth_token", ag.auth_token) for aid, ag in cfg.agents.items()]
+    entries += [(f"strategies.{sid}.secret", st.secret) for sid, st in cfg.strategies.items()]
+    if cfg.northbound is not None:
+        entries += [
+            (f"northbound.listeners[{i}].proxy.secret", lc.proxy.secret)
+            for i, lc in enumerate(cfg.northbound.listeners)
+            if lc.proxy is not None
+        ]
+    owners: dict[str, str] = {}
+    for label, value in entries:
+        other = owners.get(value)
+        if other is not None:
+            raise ConfigError(
+                f"{label} must differ from {other} "
+                "(Agent tokens, strategy secrets and proxy secrets must be pairwise distinct)"
+            )
+        owners[value] = label
+
+
+def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> GatewayConfig:
+    """Cross-validate parsed GatewayConfig according to §11.3 (messages name fields, never echo values).
+
+    ``platform`` defaults to ``sys.platform``; tests pass ``"win32"``/``"linux"`` to check both platforms."""
+    plat = sys.platform if platform is None else platform
     if not _B36_SINGLE_RE.match(cfg.node_id):
-        raise ConfigError(f"node_id must match ^[0-9A-Z]$: {cfg.node_id!r}")
+        raise ConfigError("node_id must match ^[0-9A-Z]$")
     if not _B36_SINGLE_RE.match(cfg.orders.broker_tag_prefix):
-        raise ConfigError(f"broker_tag_prefix must match ^[0-9A-Z]$: {cfg.orders.broker_tag_prefix!r}")
+        raise ConfigError("orders.broker_tag_prefix must match ^[0-9A-Z]$")
     if cfg.orders.remark_max_len < 11:
-        raise ConfigError(f"orders.remark_max_len must be >= 11, got {cfg.orders.remark_max_len}")
+        raise ConfigError("orders.remark_max_len must be >= 11")
     if cfg.orders.direct_repay_encoding not in ("amount_float_1102", "amount_float_1101", "amount_int_1101"):
-        raise ConfigError(f"invalid direct_repay_encoding: {cfg.orders.direct_repay_encoding!r}")
-    for ic in cfg.orders.price_types.market_requires_protect_price:
-        try:
-            InstrumentClass(ic)
-        except ValueError as exc:
-            raise ConfigError(f"invalid instrument class in market_requires_protect_price: {ic!r}") from exc
+        raise ConfigError(
+            "orders.direct_repay_encoding must be one of amount_float_1102, amount_float_1101, amount_int_1101"
+        )
+    instrument_classes = {c.value for c in InstrumentClass}
+    for i, ic in enumerate(cfg.orders.price_types.market_requires_protect_price):
+        if ic not in instrument_classes:
+            raise ConfigError(f"orders.price_types.market_requires_protect_price[{i}] is not a known instrument class")
 
     if not cfg.agent_listen.endpoints:
         raise ConfigError("agent_listen.endpoints must not be empty")
     seen_pipes: set[str] = set()
-    for ep_url in cfg.agent_listen.endpoints:
-        try:
-            ep = Endpoint.parse(ep_url)
-        except ValueError as exc:
-            raise ConfigError(str(exc)) from exc
+    agent_eps: list[tuple[str, Endpoint]] = []
+    for i, ep_url in enumerate(cfg.agent_listen.endpoints):
+        where = f"agent_listen.endpoints[{i}]"
+        ep = _parse_endpoint(ep_url, where)
+        if ep.scheme not in ("tcp", "npipe"):
+            # Northbound-only schemes (tls/ws/wss/unix) are never accepted on the Agent link.
+            raise ConfigError(f"{where}: agent_listen.endpoints only accepts tcp/npipe")
         if ep.scheme == "npipe":
             # Pipe names are case-insensitive: a second endpoint would trip our own FIRST_PIPE_INSTANCE.
             key = ep.path.casefold()
             if key in seen_pipes:
-                raise ConfigError(f"duplicate npipe endpoint name (case-insensitive): {ep_url!r}")
+                raise ConfigError(f"{where}: duplicate npipe endpoint name (case-insensitive)")
             seen_pipes.add(key)
+        agent_eps.append((where, ep))
     _validate_npipe(cfg.agent_listen.npipe)
     _validate_link_churn(cfg.agent_listen.link_churn)
 
@@ -340,7 +948,7 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
         if not agent_id.strip():
             raise ConfigError("empty agent_id")
         if not PROVIDER_RE.match(ag.provider):
-            raise ConfigError(f"invalid provider for agent {agent_id}: {ag.provider!r}")
+            raise ConfigError(f"agents.{agent_id}.provider is invalid")
         if len(ag.auth_token) < 32:
             raise ConfigError(f"auth_token for agent {agent_id} must be >= 32 chars")
         if ag.auth_token in seen_tokens:
@@ -349,81 +957,180 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
 
     seen_provider_phys: set[tuple[str, str, str]] = set()
     seen_agent_num: set[tuple[str, str]] = set()
-    for acc_id, acc in cfg.accounts.items():
+    for n, (acc_id, acc) in enumerate(cfg.accounts.items(), start=1):
         if not ACCOUNT_ID_RE.match(acc_id):
-            raise ConfigError(f"invalid logical account_id: {acc_id!r}")
+            raise ConfigError(f"accounts: entry #{n} has an invalid logical account_id")
         if acc.agent_id not in cfg.agents:
-            raise ConfigError(f"account {acc_id} references unknown agent_id: {acc.agent_id!r}")
+            raise ConfigError(f"accounts.{acc_id}.agent_id references an unknown agent")
         if not acc.broker_account_id.strip():
-            raise ConfigError(f"account {acc_id} has empty broker_account_id")
+            raise ConfigError(f"accounts.{acc_id}.broker_account_id is empty")
         if acc.account_type not in ("STOCK", "CREDIT"):
-            raise ConfigError(f"account {acc_id} has invalid account_type: {acc.account_type!r}")
+            raise ConfigError(f"accounts.{acc_id}.account_type must be STOCK or CREDIT")
         provider = cfg.agents[acc.agent_id].provider
         pkey = (provider, acc.broker_account_id, acc.account_type)
         if pkey in seen_provider_phys:
             raise ConfigError(
-                f"duplicate physical account mapping (provider, broker_account_id, account_type)={pkey}"
+                f"accounts.{acc_id}: duplicate physical account mapping (provider, broker_account_id, account_type)"
             )
         seen_provider_phys.add(pkey)
         ankey = (acc.agent_id, acc.broker_account_id)
         if ankey in seen_agent_num:
-            raise ConfigError(
-                f"duplicate broker_account_id {acc.broker_account_id!r} inside agent {acc.agent_id!r}"
-            )
+            raise ConfigError(f"accounts.{acc_id}: broker_account_id already used inside agent {acc.agent_id}")
         seen_agent_num.add(ankey)
 
     _validate_trading_hours(cfg.recon.trading_hours)
-    _parse_hhmm(cfg.recon.eod_time)
-    _parse_hhmm(cfg.recon.day_rollover_time)
+    _parse_hhmm(cfg.recon.eod_time, "recon.eod_time")
+    _parse_hhmm(cfg.recon.day_rollover_time, "recon.day_rollover_time")
     if cfg.recon.grace_ms < 2 * cfg.recon.requery_ms:
-        raise ConfigError(
-            f"recon.grace_ms ({cfg.recon.grace_ms}) must be >= 2 * requery_ms ({cfg.recon.requery_ms})"
-        )
+        raise ConfigError("recon.grace_ms must be >= 2 * recon.requery_ms")
 
     for acc_id, rcfg in cfg.risk.accounts.items():
         if acc_id not in cfg.accounts:
-            raise ConfigError(f"risk.accounts references unknown account_id: {acc_id!r}")
-        _validate_nonneg_decimal_e4(rcfg.max_order_notional_yuan, f"risk.accounts.{acc_id}.max_order_notional_yuan")
-        _validate_nonneg_decimal_e4(
-            rcfg.max_daily_buy_notional_yuan, f"risk.accounts.{acc_id}.max_daily_buy_notional_yuan"
-        )
-        _validate_nonneg_decimal_e4(
-            rcfg.max_gross_exposure_yuan, f"risk.accounts.{acc_id}.max_gross_exposure_yuan"
-        )
+            raise ConfigError("risk.accounts references an unknown logical account_id")
+        where = f"risk.accounts.{acc_id}"
+        _validate_nonneg_decimal_e4(rcfg.max_order_notional_yuan, f"{where}.max_order_notional_yuan")
+        _validate_nonneg_decimal_e4(rcfg.max_daily_buy_notional_yuan, f"{where}.max_daily_buy_notional_yuan")
+        _validate_nonneg_decimal_e4(rcfg.max_gross_exposure_yuan, f"{where}.max_gross_exposure_yuan")
         if rcfg.min_maintenance_ratio is not None:
+            bp: int | None = None
             try:
                 bp = ratio_str_to_bp(rcfg.min_maintenance_ratio)
-            except GatewayError as exc:
-                raise ConfigError(f"invalid min_maintenance_ratio for {acc_id}: {exc.msg}") from exc
+            except GatewayError:
+                pass
+            if bp is None:
+                raise ConfigError(f"{where}.min_maintenance_ratio must be a decimal ratio string")
             if bp < 0:
-                raise ConfigError(f"min_maintenance_ratio for {acc_id} must be non-negative")
+                raise ConfigError(f"{where}.min_maintenance_ratio must be non-negative")
 
     if cfg.quotes.sub_mode not in ("per_symbol", "whole_market"):
-        raise ConfigError(f"invalid quotes.sub_mode: {cfg.quotes.sub_mode!r}")
-    for sa in cfg.quotes.source_agents:
+        raise ConfigError("quotes.sub_mode must be per_symbol or whole_market")
+    for i, sa in enumerate(cfg.quotes.source_agents):
         if sa not in cfg.agents:
-            raise ConfigError(f"quotes.source_agents references unknown agent_id: {sa!r}")
+            raise ConfigError(f"quotes.source_agents[{i}] references an unknown agent")
 
+    _validate_northbound(cfg, agent_eps, plat)
+    _validate_strategies(cfg)
+    _validate_secret_uniqueness(cfg)
     return cfg
 
 
-def load_config_text(text: str, *, env: Mapping[str, str] | None = None) -> GatewayConfig:
-    env_map = os.environ if env is None else env
+# ------------------------------------------------------------------------------------ loading (D22)
+
+# Mapping sections whose keys are principal identifiers: msgspec reports them as ``[...]``; the failing key is
+# recovered by converting the entries one by one (shown only when it is a short, plain identifier).
+_KEYED_SECTIONS: tuple[tuple[tuple[str, ...], type[msgspec.Struct]], ...] = (
+    (("agents",), AgentEntryConfig),
+    (("accounts",), AccountEntryConfig),
+    (("strategies",), StrategyConfig),
+    (("risk", "accounts"), AccountRiskConfig),
+)
+_EXPECTED_RE = re.compile(r"Expected `([A-Za-z0-9_ |]+)`, got `([A-Za-z0-9_]+)`")
+_MISSING_RE = re.compile(r"Object missing required field `([A-Za-z0-9_]+)`")
+_UNKNOWN_RE = re.compile(r"Object contains unknown field `(.*)`", re.S)
+
+
+def _yaml_error_message(exc: Exception, text: str) -> str:
+    """Line/column only: PyYAML's own message quotes the offending source line (possibly a secret)."""
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    if isinstance(mark, yaml.Mark):
+        return f"YAML parse error at line {mark.line + 1}, column {mark.column + 1}"
+    position = getattr(exc, "position", None)
+    if isinstance(exc, yaml.YAMLError) and isinstance(position, int) and 0 <= position <= len(text):
+        line = text.count("\n", 0, position) + 1
+        column = position - (text.rfind("\n", 0, position) + 1) + 1
+        return f"YAML parse error at line {line}, column {column}"
+    return "YAML parse error"
+
+
+def _resolve_keyed_path(path: str, tree: dict[str, Any]) -> str:
+    for keys, struct_type in _KEYED_SECTIONS:
+        prefix = "$." + ".".join(keys) + "[...]"
+        if not path.startswith(prefix):
+            continue
+        node: Any = tree
+        for k in keys:
+            node = node.get(k) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            return path
+        for key, value in node.items():
+            try:
+                msgspec.convert(value, struct_type, strict=True)
+            except msgspec.ValidationError:
+                if isinstance(key, str) and _SAFE_NAME_RE.fullmatch(key):
+                    return "$." + ".".join(keys) + "." + key + path[len(prefix) :]
+                return path
+        return path
+    return path
+
+
+def _schema_error_message(raw: str, tree: dict[str, Any]) -> str:
+    """Field path + expected type only; msgspec may quote offending values (e.g. invalid enum values)."""
+    desc, sep, loc = raw.partition(" - at `")
+    path = "$"
+    if sep:
+        loc = loc.removesuffix("`")
+        path = loc.removeprefix("key` in `") + " (mapping key)" if loc.startswith("key` in `") else loc
+    path = _resolve_keyed_path(path, tree)
+    if m := _EXPECTED_RE.fullmatch(desc):
+        detail = f"expected {m.group(1)}, got {m.group(2)}"
+    elif m := _MISSING_RE.fullmatch(desc):
+        detail = f"missing required field '{m.group(1)}'"
+    elif m := _UNKNOWN_RE.fullmatch(desc):
+        detail = f"unknown field '{m.group(1)}'" if _SAFE_NAME_RE.fullmatch(m.group(1)) else "unknown field"
+    else:
+        detail = "invalid value"
+    shown = path.removeprefix("$.") if path.startswith("$.") else ("(root)" if path == "$" else path)
+    return f"config schema error at {shown}: {detail}"
+
+
+def _parse_yaml(text: str) -> Any:
+    message = "YAML parse error"
     try:
-        raw_tree = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
-        raise ConfigError(f"YAML parse error: {exc}") from exc
+        return yaml.safe_load(text)
+    except Exception as exc:  # any parser/constructor failure is a config error
+        message = _yaml_error_message(exc, text)
+    raise ConfigError(message) from None
+
+
+def _convert_tree(tree: dict[str, Any]) -> GatewayConfig:
+    raw = ""
+    try:
+        return msgspec.convert(tree, GatewayConfig, strict=True)
+    except msgspec.ValidationError as exc:
+        raw = str(exc)
+    raise ConfigError(_schema_error_message(raw, tree)) from None
+
+
+def load_config_text(
+    text: str, *, env: Mapping[str, str] | None = None, platform: str | None = None
+) -> GatewayConfig:
+    """safe_load -> env expansion -> strict convert -> cross validation.
+
+    YAML errors carry only line/column and schema errors only the field path and expected type; both are raised
+    outside the handler with ``from None`` so ``__cause__`` and ``__context__`` stay ``None`` (no source text)."""
+    env_map = os.environ if env is None else env
+    raw_tree = _parse_yaml(text)
     if not isinstance(raw_tree, dict):
         raise ConfigError("YAML root must be a mapping")
-
     expanded = expand_env_in_tree(raw_tree, env_map)
+    return validate_config(_convert_tree(expanded), platform=platform)
+
+
+def read_config_file(path: str | Path) -> str:
+    """Read a config file as UTF-8 text; I/O and decoding failures become a sanitized ``ConfigError`` that names only
+    the failure class (errno name), never the path or any file byte."""
+    message = ""
     try:
-        cfg = msgspec.convert(expanded, GatewayConfig, strict=True)
-    except msgspec.ValidationError as exc:
-        raise ConfigError(f"config schema error: {exc}") from exc
-    return validate_config(cfg)
+        return Path(path).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        message = "config file is not valid UTF-8 text"
+    except OSError as exc:
+        kind = errno.errorcode.get(exc.errno, "error") if isinstance(exc.errno, int) else type(exc).__name__
+        message = f"config file cannot be read ({kind})"
+    raise ConfigError(message) from None
 
 
-def load_config(path: str | Path, *, env: Mapping[str, str] | None = None) -> GatewayConfig:
-    p = Path(path)
-    return load_config_text(p.read_text(encoding="utf-8-sig"), env=env)
+def load_config(
+    path: str | Path, *, env: Mapping[str, str] | None = None, platform: str | None = None
+) -> GatewayConfig:
+    return load_config_text(read_config_file(path), env=env, platform=platform)

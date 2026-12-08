@@ -1,0 +1,4231 @@
+{
+  "$defs": {
+    "AccountReadiness": {
+      "enum": [
+        "DEGRADED",
+        "OFFLINE",
+        "READY",
+        "RECONCILING"
+      ],
+      "title": "AccountReadiness"
+    },
+    "AccountStatusDTO": {
+      "description": "``account_status.p`` and ``get_account_status`` element; ``ts_us`` is display-only.",
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "account_type": {
+          "$ref": "#/$defs/AccountType"
+        },
+        "readiness": {
+          "$ref": "#/$defs/AccountReadiness"
+        },
+        "state_ver": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "account_id",
+        "account_type",
+        "readiness",
+        "state_ver",
+        "ts_us"
+      ],
+      "title": "AccountStatusDTO",
+      "type": "object"
+    },
+    "AccountType": {
+      "enum": [
+        "CREDIT",
+        "STOCK"
+      ],
+      "title": "AccountType"
+    },
+    "AckPayload": {
+      "description": "Language-neutral ack event payload (§12.3).",
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "cancel_uid": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "type": "string"
+        },
+        "order": {
+          "$ref": "#/$defs/OrderSnapshot"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason_msg": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind",
+        "accepted",
+        "order"
+      ],
+      "title": "AckPayload",
+      "type": "object"
+    },
+    "BondDetail": {
+      "description": "Bond static profile and real-time convertible bond valuation (D-26, §5.3.3).",
+      "properties": {
+        "bond_last_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "bond_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cb_state": {
+          "type": "string"
+        },
+        "circulation": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "conv_premium_ratio_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "conv_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "conv_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "due_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exch_city": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exchange": {
+          "type": "string"
+        },
+        "face_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "field_errors": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "industry": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ipo_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "is_municipal": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "issue_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "obs_us": {
+          "type": "integer"
+        },
+        "payments_per_year": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rating": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "underlying_last_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "underlying_symbol": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "symbol",
+        "exchange",
+        "obs_us",
+        "cb_state"
+      ],
+      "title": "BondDetail",
+      "type": "object"
+    },
+    "BusyData": {
+      "properties": {
+        "reason": {
+          "enum": [
+            "agent_busy",
+            "inflight",
+            "rate",
+            "stopping"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "BusyData",
+      "type": "object"
+    },
+    "Bye": {
+      "description": "``bye.p`` — last HI frame of a server-initiated session close (D18 reason table).",
+      "properties": {
+        "code": {
+          "enum": [
+            "E_PAYLOAD_TOO_LARGE",
+            "E_SESSION_CLOSED",
+            "E_SESSION_REPLACED"
+          ]
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ByeEventTooLargeData"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "enum": [
+            "event_too_large",
+            "replaced",
+            "revoked",
+            "server_stop",
+            "superseded"
+          ]
+        }
+      },
+      "required": [
+        "code",
+        "reason"
+      ],
+      "title": "Bye",
+      "type": "object"
+    },
+    "ByeEventTooLargeData": {
+      "properties": {
+        "acc": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "seq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "acc",
+        "seq"
+      ],
+      "title": "ByeEventTooLargeData",
+      "type": "object"
+    },
+    "CancelAllParams": {
+      "properties": {
+        "account_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "CancelAllParams",
+      "type": "object"
+    },
+    "CancelAllResultDTO": {
+      "description": "Non-polymorphic ``cancel_all`` result: ``cancelled`` is always an array (``order_uid`` ascending).\n\nUntruncated: ``truncated=false`` and ``cancelled_count == len(cancelled)``; truncated to fit the client frame\nlimit: the longest prefix (possibly empty), exact ``cancelled_count`` and ``truncated=true``.",
+      "properties": {
+        "cancelled": {
+          "items": {
+            "$ref": "#/$defs/CancelSummaryDTO"
+          },
+          "type": "array"
+        },
+        "cancelled_count": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancelled",
+        "cancelled_count",
+        "skipped",
+        "truncated"
+      ],
+      "title": "CancelAllResultDTO",
+      "type": "object"
+    },
+    "CancelOrderParams": {
+      "description": "``cancel_order``: exactly one of ``order_uid`` / ``client_order_id`` (checked by the Hub).",
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "client_cancel_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "client_order_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "order_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id"
+      ],
+      "title": "CancelOrderParams",
+      "type": "object"
+    },
+    "CancelOrderResultDTO": {
+      "properties": {
+        "ack_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cancel_state": {
+          "$ref": "#/$defs/CancelState"
+        },
+        "cancel_uid": {
+          "type": "integer"
+        },
+        "order": {
+          "$ref": "#/$defs/OrderSnapshot"
+        }
+      },
+      "required": [
+        "cancel_uid",
+        "order",
+        "cancel_state"
+      ],
+      "title": "CancelOrderResultDTO",
+      "type": "object"
+    },
+    "CancelState": {
+      "enum": [
+        "ACCEPTED",
+        "DEFERRED",
+        "DONE",
+        "FAILED",
+        "NONE",
+        "SENT"
+      ],
+      "title": "CancelState"
+    },
+    "CancelSummaryDTO": {
+      "properties": {
+        "cancel_state": {
+          "$ref": "#/$defs/CancelState"
+        },
+        "cancel_uid": {
+          "type": "integer"
+        },
+        "order_uid": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order_uid",
+        "cancel_uid",
+        "cancel_state"
+      ],
+      "title": "CancelSummaryDTO",
+      "type": "object"
+    },
+    "Challenge": {
+      "description": "``challenge.p`` (server -> client, JSON only).",
+      "properties": {
+        "auth": {
+          "items": {
+            "maxLength": 32,
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        },
+        "cb_type": {
+          "enum": [
+            "none",
+            "qgw-cert-sha256"
+          ]
+        },
+        "codecs": {
+          "items": {
+            "enum": [
+              "json",
+              "msgpack"
+            ]
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "type": "array"
+        },
+        "gateway_id": {
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "proto": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        },
+        "server_nonce": {
+          "pattern": "^[A-Za-z0-9_-]{43}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "proto",
+        "gateway_id",
+        "server_nonce",
+        "codecs",
+        "cb_type",
+        "auth"
+      ],
+      "title": "Challenge",
+      "type": "object"
+    },
+    "CreditAsset": {
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "account_type": {
+          "type": "string"
+        },
+        "available_cash_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "available_margin_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "collateral_buy_available_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_debt_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_fee_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_interest_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_quota_available_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_quota_max_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fin_quota_used_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "maintenance_ratio_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "market_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "net_asset_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "obs_us": {
+          "type": "integer"
+        },
+        "slo_debt_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_fee_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_interest_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_market_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_quota_available_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_quota_max_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_quota_used_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slo_sell_balance_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "surplus_slo_sell_balance_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "total_asset_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "total_debt_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "used_slo_sell_balance_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "withdrawable_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id",
+        "account_type",
+        "obs_us"
+      ],
+      "title": "CreditAsset",
+      "type": "object"
+    },
+    "CreditDebt": {
+      "properties": {
+        "compact_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "defer_times": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "due_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "interest_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "orig_amount_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "orig_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "remaining_amount_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "remaining_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "renewal_status": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "repaid_amount_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "repaid_interest_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "total_interest_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "CreditDebt",
+      "type": "object"
+    },
+    "DividendFactor": {
+      "description": "Corporate action / ex-dividend factor record (D-27, §5.3.3).",
+      "properties": {
+        "allot_num_bp": {
+          "type": "integer"
+        },
+        "allot_price_e4": {
+          "type": "integer"
+        },
+        "dr_e8": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ex_date": {
+          "type": "string"
+        },
+        "ex_ts_ms": {
+          "type": "integer"
+        },
+        "gugai_e8": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "interest_e4": {
+          "type": "integer"
+        },
+        "stock_bonus_bp": {
+          "type": "integer"
+        },
+        "stock_gift_bp": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ex_date",
+        "ex_ts_ms",
+        "interest_e4",
+        "allot_price_e4",
+        "stock_bonus_bp",
+        "stock_gift_bp",
+        "allot_num_bp"
+      ],
+      "title": "DividendFactor",
+      "type": "object"
+    },
+    "DownloadHistoryDataParams": {
+      "properties": {
+        "end_date": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        },
+        "period": {
+          "enum": [
+            "15m",
+            "1d",
+            "1hy",
+            "1m",
+            "1mon",
+            "1q",
+            "1w",
+            "1y",
+            "30m",
+            "5m",
+            "60m",
+            "tick"
+          ]
+        },
+        "start_date": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols",
+        "period",
+        "start_date",
+        "end_date"
+      ],
+      "title": "DownloadHistoryDataParams",
+      "type": "object"
+    },
+    "DownloadJobResultDTO": {
+      "properties": {
+        "job": {
+          "$ref": "#/$defs/NbDownloadJob"
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "title": "DownloadJobResultDTO",
+      "type": "object"
+    },
+    "DownloadStatusParams": {
+      "properties": {
+        "job_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "title": "DownloadStatusParams",
+      "type": "object"
+    },
+    "EtfValuation": {
+      "description": "ETF real-time IOPV and dual-basis premium valuation (§5.3.3).",
+      "properties": {
+        "exch_ts_ms": {
+          "type": "integer"
+        },
+        "iopv_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "iopv_premium_ratio_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nav_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nav_premium_ratio_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nav_trading_day": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recv_us": {
+          "type": "integer"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol",
+        "exch_ts_ms",
+        "recv_us"
+      ],
+      "title": "EtfValuation",
+      "type": "object"
+    },
+    "EventRecordDTO": {
+      "description": "``read_events`` element; ``payload`` is AckPayload/OrderSnapshot/TradeReport chosen by ``type``.",
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "order_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "own": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "payload": {},
+        "pseq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "ack",
+            "order_update",
+            "trade"
+          ]
+        }
+      },
+      "required": [
+        "account_id",
+        "seq",
+        "pseq",
+        "type",
+        "ts_us",
+        "payload"
+      ],
+      "title": "EventRecordDTO",
+      "type": "object"
+    },
+    "ForbiddenData": {
+      "description": "``E_FORBIDDEN`` data: ``unexpected`` accounts (handshake) or ``reason`` (e.g. ``max_quote_symbols``).",
+      "properties": {
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unexpected": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "ForbiddenData",
+      "type": "object"
+    },
+    "GetAccountStatusParams": {
+      "properties": {},
+      "required": [],
+      "title": "GetAccountStatusParams",
+      "type": "object"
+    },
+    "GetAccountStatusResultDTO": {
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/$defs/AccountStatusDTO"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "accounts"
+      ],
+      "title": "GetAccountStatusResultDTO",
+      "type": "object"
+    },
+    "GetAssetParams": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "max_age_ms": {
+          "default": 1000,
+          "maximum": 86400000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "account_id"
+      ],
+      "title": "GetAssetParams",
+      "type": "object"
+    },
+    "GetAssetResultDTO": {
+      "description": "Exactly one of ``stock`` / ``credit`` is present, matching ``account_type``.",
+      "properties": {
+        "account_type": {
+          "$ref": "#/$defs/AccountType"
+        },
+        "credit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreditAsset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stock": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StockAsset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_type"
+      ],
+      "title": "GetAssetResultDTO",
+      "type": "object"
+    },
+    "GetBondInfoParams": {
+      "properties": {
+        "symbol": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "GetBondInfoParams",
+      "type": "object"
+    },
+    "GetBondInfoResultDTO": {
+      "properties": {
+        "bond": {
+          "$ref": "#/$defs/BondDetail"
+        }
+      },
+      "required": [
+        "bond"
+      ],
+      "title": "GetBondInfoResultDTO",
+      "type": "object"
+    },
+    "GetDebtsParams": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "max_age_ms": {
+          "default": 1000,
+          "maximum": 86400000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "account_id"
+      ],
+      "title": "GetDebtsParams",
+      "type": "object"
+    },
+    "GetDebtsResultDTO": {
+      "properties": {
+        "debts": {
+          "items": {
+            "$ref": "#/$defs/CreditDebt"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "debts"
+      ],
+      "title": "GetDebtsResultDTO",
+      "type": "object"
+    },
+    "GetDividFactorsParams": {
+      "description": "Empty ``start_date``/``end_date`` leave that end unbounded.",
+      "properties": {
+        "end_date": {
+          "default": "",
+          "pattern": "^(\\d{8})?$(?!\\n)",
+          "type": "string"
+        },
+        "start_date": {
+          "default": "",
+          "pattern": "^(\\d{8})?$(?!\\n)",
+          "type": "string"
+        },
+        "symbol": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "GetDividFactorsParams",
+      "type": "object"
+    },
+    "GetDividFactorsResultDTO": {
+      "properties": {
+        "factors": {
+          "items": {
+            "$ref": "#/$defs/DividendFactor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "factors"
+      ],
+      "title": "GetDividFactorsResultDTO",
+      "type": "object"
+    },
+    "GetEtfInfoParams": {
+      "description": "Only ``symbol``: the Gateway always queries without constituents (``include_stocks`` is not a field).",
+      "properties": {
+        "symbol": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "GetEtfInfoParams",
+      "type": "object"
+    },
+    "GetEtfInfoResultDTO": {
+      "properties": {
+        "etf": {
+          "$ref": "#/$defs/NbEtfInfo"
+        }
+      },
+      "required": [
+        "etf"
+      ],
+      "title": "GetEtfInfoResultDTO",
+      "type": "object"
+    },
+    "GetEtfValuationParams": {
+      "properties": {
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols"
+      ],
+      "title": "GetEtfValuationParams",
+      "type": "object"
+    },
+    "GetEtfValuationResultDTO": {
+      "properties": {
+        "valuations": {
+          "additionalProperties": {
+            "$ref": "#/$defs/EtfValuation"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "valuations"
+      ],
+      "title": "GetEtfValuationResultDTO",
+      "type": "object"
+    },
+    "GetInstrumentDetailParams": {
+      "properties": {
+        "max_age_s": {
+          "default": 3600,
+          "maximum": 86400,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "symbol": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "GetInstrumentDetailParams",
+      "type": "object"
+    },
+    "GetInstrumentDetailResultDTO": {
+      "properties": {
+        "detail": {
+          "$ref": "#/$defs/NbInstrumentDetail"
+        }
+      },
+      "required": [
+        "detail"
+      ],
+      "title": "GetInstrumentDetailResultDTO",
+      "type": "object"
+    },
+    "GetMarketDataParams": {
+      "description": "``count`` is -1 or 1..100000 (0 is rejected by the Hub); ``count=-1`` requires ``start_time``.",
+      "properties": {
+        "count": {
+          "default": -1,
+          "maximum": 100000,
+          "minimum": -1,
+          "type": "integer"
+        },
+        "dividend_type": {
+          "default": "none",
+          "enum": [
+            "back",
+            "back_ratio",
+            "front",
+            "front_ratio",
+            "none"
+          ]
+        },
+        "end_time": {
+          "default": "",
+          "pattern": "^(\\d{8}(\\d{6})?)?$(?!\\n)",
+          "type": "string"
+        },
+        "fields": {
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 32,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "fill_data": {
+          "default": true,
+          "type": "boolean"
+        },
+        "period": {
+          "enum": [
+            "15m",
+            "1d",
+            "1hy",
+            "1m",
+            "1mon",
+            "1q",
+            "1w",
+            "1y",
+            "30m",
+            "5m",
+            "60m",
+            "tick"
+          ]
+        },
+        "start_time": {
+          "default": "",
+          "pattern": "^(\\d{8}(\\d{6})?)?$(?!\\n)",
+          "type": "string"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 50,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols",
+        "period"
+      ],
+      "title": "GetMarketDataParams",
+      "type": "object"
+    },
+    "GetOrderParams": {
+      "properties": {
+        "order_uid": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order_uid"
+      ],
+      "title": "GetOrderParams",
+      "type": "object"
+    },
+    "GetOrderResultDTO": {
+      "properties": {
+        "order": {
+          "$ref": "#/$defs/OrderSnapshot"
+        }
+      },
+      "required": [
+        "order"
+      ],
+      "title": "GetOrderResultDTO",
+      "type": "object"
+    },
+    "GetPositionsParams": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "max_age_ms": {
+          "default": 1000,
+          "maximum": 86400000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "account_id"
+      ],
+      "title": "GetPositionsParams",
+      "type": "object"
+    },
+    "GetPositionsResultDTO": {
+      "properties": {
+        "positions": {
+          "items": {
+            "$ref": "#/$defs/Position"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "positions"
+      ],
+      "title": "GetPositionsResultDTO",
+      "type": "object"
+    },
+    "GetSectorListParams": {
+      "properties": {
+        "category": {
+          "default": "",
+          "maxLength": 64,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "title": "GetSectorListParams",
+      "type": "object"
+    },
+    "GetSectorListResultDTO": {
+      "properties": {
+        "sectors": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sectors"
+      ],
+      "title": "GetSectorListResultDTO",
+      "type": "object"
+    },
+    "GetSectorStocksParams": {
+      "properties": {
+        "sector": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "sector"
+      ],
+      "title": "GetSectorStocksParams",
+      "type": "object"
+    },
+    "GetSectorStocksResultDTO": {
+      "properties": {
+        "symbols": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols"
+      ],
+      "title": "GetSectorStocksResultDTO",
+      "type": "object"
+    },
+    "GetSnapshotParams": {
+      "properties": {
+        "fallback": {
+          "default": false,
+          "type": "boolean"
+        },
+        "level": {
+          "$ref": "#/$defs/QuoteLevel",
+          "default": "LEVEL_1"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols"
+      ],
+      "title": "GetSnapshotParams",
+      "type": "object"
+    },
+    "GetSnapshotResultDTO": {
+      "properties": {
+        "entries": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SnapshotEntryDTO"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "title": "GetSnapshotResultDTO",
+      "type": "object"
+    },
+    "GetTradingDatesParams": {
+      "properties": {
+        "end_date": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        },
+        "market": {
+          "pattern": "^[A-Z]{2,4}$(?!\\n)",
+          "type": "string"
+        },
+        "start_date": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "market",
+        "start_date",
+        "end_date"
+      ],
+      "title": "GetTradingDatesParams",
+      "type": "object"
+    },
+    "GetTradingDatesResultDTO": {
+      "properties": {
+        "dates": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "dates"
+      ],
+      "title": "GetTradingDatesResultDTO",
+      "type": "object"
+    },
+    "HbClient": {
+      "description": "Client ``hb.p``: processed cursors (metrics only).",
+      "properties": {
+        "last_seq_map": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "maximum": 9223372036854775807,
+                "minimum": -2,
+                "type": "integer"
+              },
+              "maxProperties": 64,
+              "propertyNames": {
+                "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "HbClient",
+      "type": "object"
+    },
+    "HbServer": {
+      "description": "Server ``hb.p``: per-account head of the session's own events; ``account_heads`` only with observe_all.",
+      "properties": {
+        "account_heads": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "propertyNames": {
+                "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "owner_heads": {
+          "additionalProperties": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "owner_heads"
+      ],
+      "title": "HbServer",
+      "type": "object"
+    },
+    "Hello": {
+      "description": "``hello.p`` (client -> server, JSON only); ``null`` optional fields are identical to omission.",
+      "properties": {
+        "accounts": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+                "type": "string"
+              },
+              "maxItems": 64,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "channel_mode": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9_-]{1,32}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "client_instance_id": {
+          "pattern": "^[A-Za-z0-9_-]{8,64}$(?!\\n)",
+          "type": "string"
+        },
+        "client_nonce": {
+          "pattern": "^[A-Za-z0-9_-]{43}$(?!\\n)",
+          "type": "string"
+        },
+        "codecs": {
+          "items": {
+            "enum": [
+              "json",
+              "msgpack"
+            ]
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "type": "array"
+        },
+        "last_seq_map": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "maximum": 9223372036854775807,
+                "minimum": -2,
+                "type": "integer"
+              },
+              "maxProperties": 64,
+              "propertyNames": {
+                "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "max_frame_bytes": {
+          "anyOf": [
+            {
+              "maximum": 33554432,
+              "minimum": 1048576,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "proof": {
+          "pattern": "^[A-Za-z0-9_-]{43}$(?!\\n)",
+          "type": "string"
+        },
+        "sdk": {
+          "anyOf": [
+            {
+              "pattern": "^[ -~]{0,64}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "seq_epoch": {
+          "anyOf": [
+            {
+              "pattern": "^(db-[0-9a-f]{32})?$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "strategy_id": {
+          "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "strategy_id",
+        "client_instance_id",
+        "client_nonce",
+        "codecs",
+        "proof"
+      ],
+      "title": "Hello",
+      "type": "object"
+    },
+    "HelloAck": {
+      "description": "``hello_ack.p``; every field except ``server_us`` is covered by ``server_proof``.",
+      "properties": {
+        "accounts": {
+          "items": {
+            "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "can_trade": {
+          "type": "boolean"
+        },
+        "codec": {
+          "enum": [
+            "json",
+            "msgpack"
+          ]
+        },
+        "gateway_id": {
+          "pattern": "^[A-Za-z0-9_.-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "hb_interval_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "hb_timeout_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_frame_bytes": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "observe_all": {
+          "type": "boolean"
+        },
+        "seq_epoch": {
+          "pattern": "^(db-[0-9a-f]{32})?$(?!\\n)",
+          "type": "string"
+        },
+        "server_proof": {
+          "pattern": "^[A-Za-z0-9_-]{43}$(?!\\n)",
+          "type": "string"
+        },
+        "server_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "session_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "codec",
+        "gateway_id",
+        "seq_epoch",
+        "accounts",
+        "can_trade",
+        "observe_all",
+        "hb_interval_ms",
+        "hb_timeout_ms",
+        "max_frame_bytes",
+        "server_us",
+        "server_proof"
+      ],
+      "title": "HelloAck",
+      "type": "object"
+    },
+    "IdempotencyConflictData": {
+      "description": "``E_IDEMPOTENCY_CONFLICT`` data discriminated by ``reason``.\n\n``conflict_out_of_scope`` carries nothing else; ``conflict`` carries ``existing`` (place_order) or\n``existing_order_uid`` + ``cancel_uid`` (client_cancel_id).",
+      "properties": {
+        "cancel_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "existing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrderSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "existing_order_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reason": {
+          "enum": [
+            "conflict",
+            "conflict_out_of_scope"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "IdempotencyConflictData",
+      "type": "object"
+    },
+    "InvalidParamData": {
+      "description": "``E_INVALID_PARAM`` data: offending field and/or the supported value set.",
+      "properties": {
+        "field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "supported": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "InvalidParamData",
+      "type": "object"
+    },
+    "NbDownloadJob": {
+      "description": "``DownloadJob`` without ``agent_id``.",
+      "properties": {
+        "done": {
+          "type": "integer"
+        },
+        "failed": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "finished_us": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "job_id": {
+          "type": "string"
+        },
+        "queued_us": {
+          "type": "integer"
+        },
+        "started_us": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "type": "string"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id",
+        "state",
+        "total",
+        "done",
+        "failed",
+        "queued_us"
+      ],
+      "title": "NbDownloadJob",
+      "type": "object"
+    },
+    "NbEtfInfo": {
+      "description": "``EtfInfo`` without ``constituents_raw``.",
+      "properties": {
+        "cash_balance_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "creation_limit_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enable_creation": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enable_redemption": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "est_cash_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exchange": {
+          "type": "string"
+        },
+        "max_cash_ratio_bp": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nav_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nav_per_cu_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pr_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pre_trading_day": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "redemption_limit_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "report_unit_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stocks_count": {
+          "type": "integer"
+        },
+        "symbol": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol",
+        "exchange",
+        "stocks_count"
+      ],
+      "title": "NbEtfInfo",
+      "type": "object"
+    },
+    "NbInstrumentDetail": {
+      "description": "``InstrumentDetail`` without ``raw``.",
+      "properties": {
+        "down_limit_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exchange": {
+          "type": "string"
+        },
+        "expire_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "float_volume": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "instrument_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pre_close_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "price_tick_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "suspended": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "total_volume": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "up_limit_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "symbol",
+        "exchange"
+      ],
+      "title": "NbInstrumentDetail",
+      "type": "object"
+    },
+    "NbMarketData": {
+      "description": "``get_market_data`` result: ``MarketDataResult`` without ``source_agent_id``.",
+      "properties": {
+        "data": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NbMarketTable"
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "data"
+      ],
+      "title": "NbMarketData",
+      "type": "object"
+    },
+    "NbMarketTable": {
+      "description": "QMT raw market-data table (raw-table exception: finite float64 cells, NaN/Inf -> null).",
+      "properties": {
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "index": {
+          "type": "array"
+        },
+        "rows": {
+          "items": {
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "columns",
+        "index",
+        "rows"
+      ],
+      "title": "NbMarketTable",
+      "type": "object"
+    },
+    "OrderBiz": {
+      "enum": [
+        "BUY",
+        "BUY_TO_RETURN",
+        "COLLATERAL_BUY",
+        "COLLATERAL_SELL",
+        "DIRECT_REPAY",
+        "MARGIN_BUY",
+        "RETURN_STOCK",
+        "SELL",
+        "SELL_TO_REPAY",
+        "SHORT_SELL"
+      ],
+      "title": "OrderBiz"
+    },
+    "OrderSnapshot": {
+      "description": "Language-neutral order snapshot serialized into account_events.payload_json (§12.3).",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "account_type": {
+          "$ref": "#/$defs/AccountType"
+        },
+        "amount_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "avg_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "biz": {
+          "$ref": "#/$defs/OrderBiz"
+        },
+        "broker_order_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "broker_status": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "broker_tag": {
+          "type": "string"
+        },
+        "cancel_state": {
+          "$ref": "#/$defs/CancelState"
+        },
+        "client_order_id": {
+          "type": "string"
+        },
+        "created_us": {
+          "type": "integer"
+        },
+        "exchange": {
+          "type": "string"
+        },
+        "filled_amount_e4": {
+          "type": "integer"
+        },
+        "filled_qty": {
+          "type": "integer"
+        },
+        "order_uid": {
+          "type": "integer"
+        },
+        "price_e4": {
+          "type": "integer"
+        },
+        "price_type": {
+          "$ref": "#/$defs/PriceType"
+        },
+        "protect_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "recon_flag": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reject_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reject_msg": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "risk_class": {
+          "$ref": "#/$defs/RiskClass"
+        },
+        "side": {
+          "$ref": "#/$defs/Side"
+        },
+        "state": {
+          "$ref": "#/$defs/OrderState"
+        },
+        "state_source": {
+          "$ref": "#/$defs/StateSource"
+        },
+        "strategy_id": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "tags": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "updated_us": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order_uid",
+        "version",
+        "strategy_id",
+        "client_order_id",
+        "account_id",
+        "account_type",
+        "symbol",
+        "exchange",
+        "biz",
+        "risk_class",
+        "side",
+        "price_type",
+        "price_e4",
+        "qty",
+        "state",
+        "state_source",
+        "cancel_state",
+        "filled_qty",
+        "filled_amount_e4",
+        "broker_tag",
+        "created_us",
+        "updated_us"
+      ],
+      "title": "OrderSnapshot",
+      "type": "object"
+    },
+    "OrderState": {
+      "enum": [
+        "ACCEPTED",
+        "CANCELLED",
+        "CANCEL_PENDING",
+        "EXPIRED",
+        "FILLED",
+        "PARTIALLY_FILLED",
+        "REJECTED",
+        "SUBMITTED",
+        "SUBMITTING",
+        "UNKNOWN"
+      ],
+      "title": "OrderState"
+    },
+    "PlaceOrderParams": {
+      "description": "``place_order`` (owner is always the session strategy; payload owner fields are ignored).",
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "amount_e4": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "biz": {
+          "$ref": "#/$defs/OrderBiz"
+        },
+        "client_order_id": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "price_e4": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "price_type": {
+          "$ref": "#/$defs/PriceType",
+          "default": "LIMIT"
+        },
+        "protect_price_e4": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "qty": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tags": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "maxLength": 32,
+                "type": "string"
+              },
+              "maxProperties": 8,
+              "propertyNames": {
+                "maxLength": 32
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id",
+        "client_order_id",
+        "biz"
+      ],
+      "title": "PlaceOrderParams",
+      "type": "object"
+    },
+    "PlaceOrderResultDTO": {
+      "properties": {
+        "ack_seq": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duplicate": {
+          "type": "boolean"
+        },
+        "order": {
+          "$ref": "#/$defs/OrderSnapshot"
+        }
+      },
+      "required": [
+        "order",
+        "duplicate"
+      ],
+      "title": "PlaceOrderResultDTO",
+      "type": "object"
+    },
+    "Position": {
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "available_qty": {
+          "type": "integer"
+        },
+        "cost_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "frozen_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_price_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "market_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "obs_us": {
+          "type": "integer"
+        },
+        "on_road_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "today_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "total_qty": {
+          "type": "integer"
+        },
+        "unrealized_pnl_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "yesterday_qty": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id",
+        "symbol",
+        "total_qty",
+        "available_qty",
+        "obs_us"
+      ],
+      "title": "Position",
+      "type": "object"
+    },
+    "PriceType": {
+      "enum": [
+        "COUNTER_BEST",
+        "LATEST",
+        "LIMIT",
+        "OWN_BEST",
+        "SH_BEST5_IOC",
+        "SH_BEST5_TO_LIMIT",
+        "SZ_BEST5_IOC",
+        "SZ_FOK",
+        "SZ_IOC"
+      ],
+      "title": "PriceType"
+    },
+    "QueryOrdersParams": {
+      "properties": {
+        "account_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "limit": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "states": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/OrderState"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "strategy_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trading_day": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{8}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "QueryOrdersParams",
+      "type": "object"
+    },
+    "QueryOrdersResultDTO": {
+      "properties": {
+        "orders": {
+          "items": {
+            "$ref": "#/$defs/OrderSnapshot"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "orders"
+      ],
+      "title": "QueryOrdersResultDTO",
+      "type": "object"
+    },
+    "QueryTradesParams": {
+      "properties": {
+        "account_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "limit": {
+          "default": 100,
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "default": 0,
+          "maximum": 100000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "order_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "strategy_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trading_day": {
+          "anyOf": [
+            {
+              "pattern": "^\\d{8}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [],
+      "title": "QueryTradesParams",
+      "type": "object"
+    },
+    "QueryTradesResultDTO": {
+      "properties": {
+        "trades": {
+          "items": {
+            "$ref": "#/$defs/TradeReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "trades"
+      ],
+      "title": "QueryTradesResultDTO",
+      "type": "object"
+    },
+    "QuoteLevel": {
+      "enum": [
+        "LEVEL_1",
+        "LEVEL_2"
+      ],
+      "title": "QuoteLevel"
+    },
+    "QuoteSnapshot": {
+      "description": "Level-1 quote snapshot DTO (map-encoded, §12.6).",
+      "properties": {
+        "amount_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ask_px_e4": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "ask_vol": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "bid_px_e4": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "bid_vol": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "exch_ts_ms": {
+          "type": "integer"
+        },
+        "high_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "l2": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "last_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "level": {
+          "type": "string"
+        },
+        "low_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "open_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "pre_close_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "recv_us": {
+          "type": "integer"
+        },
+        "stale": {
+          "type": "boolean"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "volume": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "symbol",
+        "level",
+        "exch_ts_ms",
+        "recv_us",
+        "bid_px_e4",
+        "bid_vol",
+        "ask_px_e4",
+        "ask_vol",
+        "stale"
+      ],
+      "title": "QuoteSnapshot",
+      "type": "object"
+    },
+    "ReadEventsParams": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "after_seq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "default": 500,
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id",
+        "after_seq"
+      ],
+      "title": "ReadEventsParams",
+      "type": "object"
+    },
+    "ReadEventsResultDTO": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/EventRecordDTO"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "title": "ReadEventsResultDTO",
+      "type": "object"
+    },
+    "ReplayDoneP": {
+      "description": "``replay_done.p`` (envelope carries ``acc`` and ``seq``).",
+      "properties": {
+        "owner_head": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "owner_head"
+      ],
+      "title": "ReplayDoneP",
+      "type": "object"
+    },
+    "RiskClass": {
+      "enum": [
+        "NON_TRADE",
+        "OPEN_LONG",
+        "OPEN_SHORT",
+        "REDUCE"
+      ],
+      "title": "RiskClass"
+    },
+    "RpcReqHead": {
+      "description": "Envelope constraints of ``rpc_req`` (``id`` and ``m``); ``p`` is the method's params Struct.",
+      "properties": {
+        "id": {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "m": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "m"
+      ],
+      "title": "RpcReqHead",
+      "type": "object"
+    },
+    "SessionQuarantinedData": {
+      "properties": {
+        "retry_after_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "retry_after_ms"
+      ],
+      "title": "SessionQuarantinedData",
+      "type": "object"
+    },
+    "Side": {
+      "enum": [
+        "BUY",
+        "NONE",
+        "SELL"
+      ],
+      "title": "Side"
+    },
+    "SnapshotEntryDTO": {
+      "properties": {
+        "age_ms": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "q": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuoteSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stale": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "stale"
+      ],
+      "title": "SnapshotEntryDTO",
+      "type": "object"
+    },
+    "StateSource": {
+      "enum": [
+        "BROKER",
+        "GATEWAY"
+      ],
+      "title": "StateSource"
+    },
+    "StockAsset": {
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "account_type": {
+          "type": "string"
+        },
+        "available_cash_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "frozen_cash_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "market_value_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "obs_us": {
+          "type": "integer"
+        },
+        "position_pnl_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "total_asset_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "withdrawable_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id",
+        "account_type",
+        "obs_us"
+      ],
+      "title": "StockAsset",
+      "type": "object"
+    },
+    "SubscribeQuotesParams": {
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/QuoteLevel",
+          "default": "LEVEL_1"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols"
+      ],
+      "title": "SubscribeQuotesParams",
+      "type": "object"
+    },
+    "SubscribeQuotesResultDTO": {
+      "description": "``subscribed`` and ``failed`` are disjoint.",
+      "properties": {
+        "failed": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "newly_subscribed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "subscribed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "subscribed",
+        "newly_subscribed",
+        "failed"
+      ],
+      "title": "SubscribeQuotesResultDTO",
+      "type": "object"
+    },
+    "SysPingParams": {
+      "properties": {},
+      "required": [],
+      "title": "SysPingParams",
+      "type": "object"
+    },
+    "SysPingResultDTO": {
+      "properties": {
+        "server_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "server_us"
+      ],
+      "title": "SysPingResultDTO",
+      "type": "object"
+    },
+    "TradeReport": {
+      "description": "Language-neutral trade report (§12.3).",
+      "properties": {
+        "account_id": {
+          "type": "string"
+        },
+        "amount_e4": {
+          "type": "integer"
+        },
+        "biz": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrderBiz"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "broker_order_id": {
+          "type": "string"
+        },
+        "broker_trade_id": {
+          "type": "string"
+        },
+        "client_order_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "commission_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "exchange": {
+          "type": "string"
+        },
+        "order_uid": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "price_e4": {
+          "type": "integer"
+        },
+        "qty": {
+          "type": "integer"
+        },
+        "recv_us": {
+          "type": "integer"
+        },
+        "side": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Side"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "source": {
+          "type": "string"
+        },
+        "strategy_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "trade_time": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trade_uid": {
+          "type": "integer"
+        },
+        "trading_day": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "trade_uid",
+        "account_id",
+        "symbol",
+        "exchange",
+        "trading_day",
+        "price_e4",
+        "qty",
+        "amount_e4",
+        "broker_trade_id",
+        "broker_order_id",
+        "source",
+        "recv_us"
+      ],
+      "title": "TradeReport",
+      "type": "object"
+    },
+    "UnsubscribeQuotesParams": {
+      "properties": {
+        "level": {
+          "$ref": "#/$defs/QuoteLevel",
+          "default": "LEVEL_1"
+        },
+        "symbols": {
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "symbols"
+      ],
+      "title": "UnsubscribeQuotesParams",
+      "type": "object"
+    },
+    "UnsubscribeQuotesResultDTO": {
+      "properties": {
+        "unsubscribed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "unsubscribed"
+      ],
+      "title": "UnsubscribeQuotesResultDTO",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "qgw-nb/1 northbound wire types",
+  "x-qgw-envelope": {
+    "rpc_req": "#/$defs/RpcReqHead"
+  },
+  "x-qgw-error-data": {
+    "E_BUSY": "#/$defs/BusyData",
+    "E_FORBIDDEN": "#/$defs/ForbiddenData",
+    "E_IDEMPOTENCY_CONFLICT": "#/$defs/IdempotencyConflictData",
+    "E_INVALID_PARAM": "#/$defs/InvalidParamData",
+    "E_SESSION_QUARANTINED": "#/$defs/SessionQuarantinedData"
+  },
+  "x-qgw-messages": {
+    "account_status": "#/$defs/AccountStatusDTO",
+    "ack": "#/$defs/AckPayload",
+    "auth_fail": null,
+    "bye": "#/$defs/Bye",
+    "challenge": "#/$defs/Challenge",
+    "hb.client": "#/$defs/HbClient",
+    "hb.server": "#/$defs/HbServer",
+    "hello": "#/$defs/Hello",
+    "hello_ack": "#/$defs/HelloAck",
+    "order_update": "#/$defs/OrderSnapshot",
+    "quote": "#/$defs/QuoteSnapshot",
+    "replay_done": "#/$defs/ReplayDoneP",
+    "resync": null,
+    "trade": "#/$defs/TradeReport"
+  },
+  "x-qgw-methods": {
+    "cancel_all": {
+      "params": "#/$defs/CancelAllParams",
+      "result": "#/$defs/CancelAllResultDTO"
+    },
+    "cancel_order": {
+      "params": "#/$defs/CancelOrderParams",
+      "result": "#/$defs/CancelOrderResultDTO"
+    },
+    "download_history_data": {
+      "params": "#/$defs/DownloadHistoryDataParams",
+      "result": "#/$defs/DownloadJobResultDTO"
+    },
+    "download_status": {
+      "params": "#/$defs/DownloadStatusParams",
+      "result": "#/$defs/DownloadJobResultDTO"
+    },
+    "get_account_status": {
+      "params": "#/$defs/GetAccountStatusParams",
+      "result": "#/$defs/GetAccountStatusResultDTO"
+    },
+    "get_asset": {
+      "params": "#/$defs/GetAssetParams",
+      "result": "#/$defs/GetAssetResultDTO"
+    },
+    "get_bond_info": {
+      "params": "#/$defs/GetBondInfoParams",
+      "result": "#/$defs/GetBondInfoResultDTO"
+    },
+    "get_debts": {
+      "params": "#/$defs/GetDebtsParams",
+      "result": "#/$defs/GetDebtsResultDTO"
+    },
+    "get_divid_factors": {
+      "params": "#/$defs/GetDividFactorsParams",
+      "result": "#/$defs/GetDividFactorsResultDTO"
+    },
+    "get_etf_info": {
+      "params": "#/$defs/GetEtfInfoParams",
+      "result": "#/$defs/GetEtfInfoResultDTO"
+    },
+    "get_etf_valuation": {
+      "params": "#/$defs/GetEtfValuationParams",
+      "result": "#/$defs/GetEtfValuationResultDTO"
+    },
+    "get_instrument_detail": {
+      "params": "#/$defs/GetInstrumentDetailParams",
+      "result": "#/$defs/GetInstrumentDetailResultDTO"
+    },
+    "get_market_data": {
+      "params": "#/$defs/GetMarketDataParams",
+      "result": "#/$defs/NbMarketData"
+    },
+    "get_order": {
+      "params": "#/$defs/GetOrderParams",
+      "result": "#/$defs/GetOrderResultDTO"
+    },
+    "get_positions": {
+      "params": "#/$defs/GetPositionsParams",
+      "result": "#/$defs/GetPositionsResultDTO"
+    },
+    "get_sector_list": {
+      "params": "#/$defs/GetSectorListParams",
+      "result": "#/$defs/GetSectorListResultDTO"
+    },
+    "get_sector_stocks": {
+      "params": "#/$defs/GetSectorStocksParams",
+      "result": "#/$defs/GetSectorStocksResultDTO"
+    },
+    "get_snapshot": {
+      "params": "#/$defs/GetSnapshotParams",
+      "result": "#/$defs/GetSnapshotResultDTO"
+    },
+    "get_trading_dates": {
+      "params": "#/$defs/GetTradingDatesParams",
+      "result": "#/$defs/GetTradingDatesResultDTO"
+    },
+    "place_order": {
+      "params": "#/$defs/PlaceOrderParams",
+      "result": "#/$defs/PlaceOrderResultDTO"
+    },
+    "query_orders": {
+      "params": "#/$defs/QueryOrdersParams",
+      "result": "#/$defs/QueryOrdersResultDTO"
+    },
+    "query_trades": {
+      "params": "#/$defs/QueryTradesParams",
+      "result": "#/$defs/QueryTradesResultDTO"
+    },
+    "read_events": {
+      "params": "#/$defs/ReadEventsParams",
+      "result": "#/$defs/ReadEventsResultDTO"
+    },
+    "subscribe_quotes": {
+      "params": "#/$defs/SubscribeQuotesParams",
+      "result": "#/$defs/SubscribeQuotesResultDTO"
+    },
+    "sys.ping": {
+      "params": "#/$defs/SysPingParams",
+      "result": "#/$defs/SysPingResultDTO"
+    },
+    "unsubscribe_quotes": {
+      "params": "#/$defs/UnsubscribeQuotesParams",
+      "result": "#/$defs/UnsubscribeQuotesResultDTO"
+    }
+  }
+}

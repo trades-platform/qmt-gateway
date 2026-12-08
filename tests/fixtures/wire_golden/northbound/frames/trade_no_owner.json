@@ -1,0 +1,1 @@
+{"v":1,"t":"trade","ts_us":1765000000002001,"acc":"htsc_stock_01","seq":1207,"pseq":0,"p":{"trade_uid":2,"account_id":"htsc_stock_01","symbol":"600519.SH","exchange":"SH","trading_day":"20261202","price_e4":15000000,"qty":100,"amount_e4":1500000000,"broker_trade_id":"T500002","broker_order_id":"EXT999","trade_time":"093100","source":"QUERY","recv_us":1765000000002001}}

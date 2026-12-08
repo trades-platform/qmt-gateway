@@ -256,6 +256,31 @@ ERROR_CODE_NUMBERS: dict[str, int] = {
     E_RISK_CANCEL_RATE: 4012,
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Northbound (strategy-facing) protocol — Gateway-only constants (doc/design.md §20). Deliberately NOT part of the
+# T-CON-08 parity list with qmt_agent/constants.py: the Agent link never sees these message types or codes.
+# ---------------------------------------------------------------------------------------------------------------
+MSG_CHALLENGE: str = "challenge"
+MSG_HELLO: str = "hello"
+MSG_HELLO_ACK: str = "hello_ack"
+MSG_REPLAY_DONE: str = "replay_done"
+MSG_RESYNC: str = "resync"
+MSG_ACCOUNT_STATUS: str = "account_status"
+
+NB_PROTO: str = "qgw-nb/1"
+NB_WS_SUBPROTOCOL: str = "qgw.nb.v1"
+NB_ALPN_TLS: str = "qgw-nb/1"
+NB_SCHEMES: frozenset[str] = frozenset({"unix", "npipe", "tcp", "ws", "tls", "wss"})
+
+E_DUPLICATE_SESSION: str = "E_DUPLICATE_SESSION"
+E_SESSION_QUARANTINED: str = "E_SESSION_QUARANTINED"
+
+# Separate table (never merged into ERROR_CODE_NUMBERS); GatewayError.numeric_code consults it second.
+NB_ERROR_CODE_NUMBERS: dict[str, int] = {
+    E_DUPLICATE_SESSION: 1017,
+    E_SESSION_QUARANTINED: 1018,
+}
+
 # Journal states (Agent DispatchJournal)
 JOURNAL_RECEIVED: str = "RECEIVED"
 JOURNAL_STALE: str = "STALE"
@@ -264,3 +289,6 @@ JOURNAL_DEADLINE: str = "DEADLINE"
 JOURNAL_DISPATCHING: str = "DISPATCHING"
 JOURNAL_DONE_OK: str = "DONE_OK"
 JOURNAL_DONE_ERR: str = "DONE_ERR"
+
+# E_IDEMPOTENCY_CONFLICT data when the earlier order/cancel is outside the caller's scope (D11): {"reason": ...} only
+IDEM_CONFLICT_OUT_OF_SCOPE: str = "conflict_out_of_scope"

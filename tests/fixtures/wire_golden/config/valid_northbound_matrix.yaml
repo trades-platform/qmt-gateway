@@ -1,0 +1,38 @@
+# Northbound listener matrix that loads on Linux and Windows (config validation only; never started).
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://0.0.0.0:7101", "npipe://./pipe/qgw"]
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:GOLDEN_AGENT_TOKEN}"}
+accounts:
+  htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+northbound:
+  gateway_id: "qgw-golden"
+  listeners:
+    - url: "tcp://127.0.0.1:7201"
+    - url: "tcp://[::1]:7201"
+    - url: "ws://127.0.0.1:7280/qgw"
+      ws: {allowed_origins: ["https://ops.example"], max_handshake_bytes: 8192}
+    - url: "ws://127.0.0.1:7281/qgw"
+      exposure: wan
+      proxy:
+        trusted: ["127.0.0.1/32", "::1/128"]
+        secret: "${ENV:GOLDEN_PROXY_SECRET}"
+        cert_files: ["/etc/qgw/edge/gw.example.com.crt"]
+    - url: "tls://0.0.0.0:7443"
+      exposure: lan
+      tls: {cert_file: /etc/qgw/tls/server.crt, key_file: /etc/qgw/tls/server.key, min_version: TLSv1_2}
+      tuning: {sndbuf: 262144, lo_write_watermark: 65536, hi_write_watermark: 1048576}
+    - url: "wss://[::]:8443/qgw"
+      exposure: wan
+      tls: {cert_file: /etc/qgw/tls/server.crt, key_file: /etc/qgw/tls/server.key,
+            client_auth: required, client_ca_file: /etc/qgw/tls/clients-ca.crt}
+    - url: "npipe://./pipe/qgw-nb"
+      npipe: {backlog: 4, sddl: ""}
+strategies:
+  alpha1:
+    secret: "${ENV:GOLDEN_STRAT_SECRET}"
+    allowed_accounts: [htsc_stock_01]
+    can_trade: true
+    allowed_ips: ["10.8.0.0/24", "127.0.0.1/32", "local"]
+    cancel_on_disconnect: true

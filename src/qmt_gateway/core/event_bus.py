@@ -1,11 +1,14 @@
-"""Account seq allocator, persistent event bus, and lockless catch-up replay -> LIVE stream (§7.6, §7.7)."""
+"""Account seq allocator, persistent event bus, and lockless catch-up replay -> LIVE stream (§7.6, §7.7, D13)."""
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import logging
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Literal, NamedTuple, Protocol
 
 import msgspec
 
@@ -13,12 +16,22 @@ from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import E_BUSY
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.domain.models import AckPayload, OrderSnapshot, TradeReport
-from qmt_gateway.errors import GatewayError
+from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.storage.db import Database, UnitOfWork
-from qmt_gateway.storage.repos import GatewayRepo, StoredEventRow
+from qmt_gateway.storage.repos import SEQ_GUARD_MISMATCH_MSG, GatewayRepo, StoredEventRow
+
+log = logging.getLogger("qmt_gateway.events")
 
 RING_MAXLEN: int = 50_000
 REPLAY_BATCH_SIZE: int = 500
+
+AttachState = Literal["live", "replaying"]
+ReplayState = Literal["live", "replaying", "detached"]
+
+
+class EventCursor(NamedTuple):
+    head: int
+    retention_low: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,8 +94,13 @@ class StreamState:
 
 
 class EventSubscriber(Protocol):
+    """``ctx`` describes the subscriber's visibility (pushed into SQL by replay reads); ``can_see`` is applied
+    on top of it for every delivered event."""
+
     subscriber_id: str
 
+    @property
+    def ctx(self) -> CallerContext: ...
     def can_see(self, ev: StoredEvent) -> bool: ...
     def stream(self, account_id: str) -> StreamState: ...
     def is_live(self, account_id: str) -> bool: ...
@@ -192,8 +210,18 @@ class EventBus:
         self.retention_low: dict[str, int] = {}
         self.ring: dict[str, deque[StoredEvent]] = {}
         self.subs: dict[str, set[EventSubscriber]] = {}
+        self._seq_guard_checked: bool = False
 
     def load_from_db(self) -> None:
+        """Load heads/watermarks/retention bounds; the first call (startup) also runs the D13 epoch guard and
+        raises ``ConfigError`` on mismatch. Later calls (index rebuild after SAFE_MODE) only reload."""
+        if not self._seq_guard_checked:
+            violations = self.repo.verify_and_refresh_seq_guard()
+            if violations:
+                for v in violations:
+                    log.error("event sequence guard %s failed for account %s: %s", v.check, v.account_id, v.detail)
+                raise ConfigError(SEQ_GUARD_MISMATCH_MSG)
+            self._seq_guard_checked = True
         head, owner_last, retention_low = self.repo.load_event_heads()
         self.head = head
         self.owner_last = owner_last
@@ -237,6 +265,8 @@ class EventBus:
             self.retention_low[account_id] = seq
 
         uow.on_rollback(lambda: self._restore(account_id, owner_strategy_id, prev_head, prev_owner, had_low))
+        # Epoch guard (D13): one seq_head UPSERT per account per UoW, carrying the last event's seq/ts_us.
+        uow.before_commit(("seq_head", account_id), lambda: self.repo.upsert_seq_head(uow, account_id, seq, ts_us))
         ev = StoredEvent(
             account_id=account_id,
             seq=seq,
@@ -282,6 +312,26 @@ class EventBus:
             sset.discard(sub)
         sub.on_detach(reason)
 
+    def cursor(self, account_id: str) -> EventCursor:
+        """``(head, retention_low)`` read in one synchronous step."""
+        return EventCursor(self.head.get(account_id, 0), self.retention_low.get(account_id, 1))
+
+    def owner_head(self, account_id: str, owner_strategy_id: str | None) -> int:
+        return self.owner_last.get((account_id, owner_strategy_id), 0)
+
+    @staticmethod
+    def _sql_visibility(ctxs: tuple[CallerContext | None, ...]) -> tuple[frozenset[str] | None, bool]:
+        """Intersect caller visibilities into ``(owners IN, owner IS NOT NULL)`` SQL filters."""
+        owners: frozenset[str] | None = None
+        non_null = False
+        for c in ctxs:
+            if c is None or c.observe_all:
+                continue
+            non_null = True
+            if c.allowed_owners is not None:
+                owners = c.allowed_owners if owners is None else owners & c.allowed_owners
+        return owners, non_null
+
     def read_range(
         self,
         account_id: str,
@@ -293,7 +343,11 @@ class EventBus:
         owner: str | None = None,
         limit: int | None = None,
     ) -> list[StoredEvent]:
-        if lo_seq > hi_seq:
+        """Visible events in ``[max(lo_seq, retention_low), hi_seq]`` ascending, at most ``limit`` of them.
+
+        Sparse watermark rows below the retention lower bound are never returned (D13)."""
+        lo_seq = max(lo_seq, self.retention_low.get(account_id, 1))
+        if lo_seq > hi_seq or (limit is not None and limit <= 0):
             return []
         ring = self.ring.get(account_id)
         if (
@@ -319,8 +373,19 @@ class EventBus:
                     break
             return out
 
+        owners, non_null = self._sql_visibility((viewer.ctx if viewer is not None else None, ctx))
+        if owners is not None and owner is not None:
+            if owner not in owners:
+                return []
+            owners = None
         rows: list[StoredEventRow] = self.repo.read_events_range(
-            account_id, lo_seq, hi_seq, owner=owner, limit=None if (viewer or ctx) else limit
+            account_id,
+            lo_seq,
+            hi_seq,
+            owner=owner,
+            owners=owners,
+            exclude_null_owner=non_null,
+            limit=limit,
         )
         out = []
         for r in rows:
@@ -340,8 +405,6 @@ class EventBus:
             if ctx is not None and not ctx.can_see_owner(ev.owner_strategy_id):
                 continue
             out.append(ev)
-            if limit is not None and len(out) >= limit:
-                break
         return out
 
     def read_events(
@@ -367,60 +430,121 @@ class EventBus:
         )
         return [ev.to_record() for ev in events]
 
-    async def attach(self, sub: EventSubscriber, account_id: str, after_seq: int) -> None:
-        """Lockless catch-up replay -> atomic LIVE transition (§7.7)."""
+    def begin_attach(self, sub: EventSubscriber, account_id: str, after_seq: int) -> AttachState:
+        """Synchronously register ``sub`` and position its cursor (D13); events committed after this call are
+        delivered live once the account is LIVE, or by :meth:`continue_replay` while it is REPLAYING."""
         self.subs.setdefault(account_id, set()).add(sub)
         st = sub.stream(account_id)
-
+        head = self.head.get(account_id, 0)
         if after_seq < 0:
-            head = self.head.get(account_id, 0)
             st.cursor = head
             st.mode = "LIVE"
             sub.deliver_marker("replay_done", account_id, head)
-            return
-
+            return "live"
         st.mode = "REPLAYING"
         st.cursor = after_seq
-        ret_low = self.retention_low.get(account_id, 1)
-        if self.head.get(account_id, 0) > 0 and (after_seq + 1) < ret_low:
-            sub.deliver_marker("resync", account_id, ret_low)
-            st.cursor = ret_low - 1
+        low = self.retention_low.get(account_id, 1)
+        if head > 0 and after_seq + 1 < low:
+            sub.deliver_marker("resync", account_id, low)
+            st.cursor = low - 1
+        if st.cursor >= head:
+            st.mode = "LIVE"
+            sub.deliver_marker("replay_done", account_id, head)
+            return "live"
+        return "replaying"
 
+    def replay_step(
+        self,
+        sub: EventSubscriber,
+        account_id: str,
+        *,
+        max_bytes: int | None = None,
+        frame_size: Callable[[StoredEvent], int] | None = None,
+    ) -> ReplayState:
+        """One synchronous replay batch (<= ``REPLAY_BATCH_SIZE`` rows). The retention lower bound is re-checked
+        first: a concurrent prune past the cursor yields ``resync{new low}`` before any further event. With
+        ``max_bytes``/``frame_size`` the byte budget is checked before sending; an event that does not fit is left
+        for the next batch unless it is the batch's first one."""
+        if sub not in self.subs.get(account_id, ()):
+            return "detached"
+        st = sub.stream(account_id)
+        if st.mode == "LIVE":
+            return "live"
+        low = self.retention_low.get(account_id, 1)
+        if st.cursor + 1 < low:
+            sub.deliver_marker("resync", account_id, low)
+            st.cursor = low - 1
+        head = self.head.get(account_id, 0)
+        if st.cursor >= head:
+            st.mode = "LIVE"
+            sub.deliver_marker("replay_done", account_id, head)
+            return "live"
+        hi = min(head, st.cursor + REPLAY_BATCH_SIZE)
+        sent_bytes = 0
+        for ev in self.read_range(account_id, st.cursor + 1, hi, viewer=sub, limit=REPLAY_BATCH_SIZE):
+            size = 0
+            if max_bytes is not None and frame_size is not None:
+                size = frame_size(ev)
+                if sent_bytes > 0 and sent_bytes + size > max_bytes:
+                    hi = ev.seq - 1
+                    break
+            if not sub.deliver(ev):
+                self.detach(sub, reason="overflow")
+                return "detached"
+            sent_bytes += size
+        st.cursor = hi
+        return "replaying"
+
+    async def continue_replay(
+        self,
+        sub: EventSubscriber,
+        account_id: str,
+        *,
+        max_batches: int | None = None,
+        max_bytes: int | None = None,
+        frame_size: Callable[[StoredEvent], int] | None = None,
+    ) -> ReplayState:
+        """Drive :meth:`replay_step` until LIVE/detached, awaiting ``sub.wait_capacity()`` after every batch.
+
+        ``max_batches`` bounds the batches of this call (a round-robin pump passes 1) and returns
+        ``"replaying"`` when more remain."""
+        batches = 0
         while True:
-            if sub not in self.subs.get(account_id, ()):
-                return
-            head = self.head.get(account_id, 0)
-            if st.cursor >= head:
-                st.mode = "LIVE"
-                sub.deliver_marker("replay_done", account_id, head)
-                return
-            hi = min(head, st.cursor + REPLAY_BATCH_SIZE)
-            for ev in self.read_range(account_id, st.cursor + 1, hi, viewer=sub):
-                if not sub.deliver(ev):
-                    self.detach(sub, reason="overflow")
-                    return
-            st.cursor = hi
+            state = self.replay_step(sub, account_id, max_bytes=max_bytes, frame_size=frame_size)
+            if state != "replaying":
+                return state
             await sub.wait_capacity()
+            batches += 1
+            if max_batches is not None and batches >= max_batches:
+                return "replaying"
+
+    async def attach(self, sub: EventSubscriber, account_id: str, after_seq: int) -> None:
+        """Lockless catch-up replay -> atomic LIVE transition (§7.7): ``begin_attach`` + ``continue_replay``."""
+        if self.begin_attach(sub, account_id, after_seq) == "replaying":
+            await self.continue_replay(sub, account_id)
+
+    def _apply_retention_lows(self, lows: dict[str, int]) -> None:
+        for acc, low in lows.items():
+            cur = self.retention_low.get(acc)
+            if cur is None or low > cur:
+                self.retention_low[acc] = low
+            ring = self.ring.get(acc)
+            while ring and ring[0].seq < self.retention_low[acc]:
+                ring.popleft()
 
     async def prune_before_trading_day(self, cutoff_trading_day: str, batch_size: int = 5000) -> int:
-        """Batched event retention pruning yielding between transactions (§7.11)."""
+        """Batched watermark-preserving retention pruning (§7.11, D13).
+
+        Each batch persists ``ev_low`` in its own transaction and, after commit, raises the in-memory
+        ``retention_low`` and trims the ring before yielding, so replays re-check the bound between batches."""
         deleted_total = 0
         while True:
             with UnitOfWork(self.db) as uow:
-                n = self.repo.prune_old_events_batch(uow, cutoff_trading_day, batch_size=batch_size)
-            deleted_total += n
-            if n < batch_size:
+                batch = self.repo.prune_old_events_batch(uow, cutoff_trading_day, batch_size=batch_size)
+                if batch.ev_low:
+                    uow.after_commit_state(functools.partial(self._apply_retention_lows, dict(batch.ev_low)))
+            deleted_total += batch.deleted
+            if batch.deleted < batch_size:
                 break
             await asyncio.sleep(0)
-        if deleted_total > 0:
-            _head, _owner_last, ret_low = self.repo.load_event_heads()
-            self.retention_low = ret_low
-            # Also drop pruned entries from memory rings
-            for acc, r in self.ring.items():
-                low = ret_low.get(acc)
-                if low is None:
-                    r.clear()
-                else:
-                    while r and r[0].seq < low:
-                        r.popleft()
         return deleted_total

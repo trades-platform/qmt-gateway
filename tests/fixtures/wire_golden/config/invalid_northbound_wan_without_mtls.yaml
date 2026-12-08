@@ -1,0 +1,16 @@
+# Rejected: exposure wan requires tls.client_auth: required.
+node_id: "1"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:7101"]
+agents:
+  htsc-01: {provider: htsc, auth_token: "${ENV:GOLDEN_AGENT_TOKEN}"}
+accounts:
+  htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
+northbound:
+  listeners:
+    - url: "wss://0.0.0.0:8443/qgw"
+      exposure: wan
+      tls: {cert_file: /etc/qgw/tls/server.crt, key_file: /etc/qgw/tls/server.key,
+            client_auth: optional, client_ca_file: /etc/qgw/tls/clients-ca.crt}
+strategies:
+  alpha1: {secret: "${ENV:GOLDEN_STRAT_SECRET}", allowed_accounts: [htsc_stock_01], can_trade: false}

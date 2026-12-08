@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from qmt_gateway.constants import ERROR_CODE_NUMBERS
+from qmt_gateway.constants import ERROR_CODE_NUMBERS, NB_ERROR_CODE_NUMBERS
 
 
 class GatewayError(Exception):
@@ -15,7 +15,10 @@ class GatewayError(Exception):
         self.code: str = code
         self.msg: str = msg
         self.data: Any = data
-        self.numeric_code: int = ERROR_CODE_NUMBERS.get(code, 1099)
+        numeric = ERROR_CODE_NUMBERS.get(code)
+        if numeric is None:
+            numeric = NB_ERROR_CODE_NUMBERS.get(code, 1099)
+        self.numeric_code: int = numeric
 
 
 class ConfigError(Exception):

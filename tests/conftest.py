@@ -9,6 +9,8 @@ import warnings
 
 import pytest
 
+from tests.helpers.pki import pki  # noqa: F401  (session-scoped runtime test PKI fixture)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_process_state() -> Iterator[None]:

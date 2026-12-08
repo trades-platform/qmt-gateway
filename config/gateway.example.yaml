@@ -74,3 +74,73 @@ quotes:
   unsubscribe_linger_s: 60
   stale_after_ms: 10000
 logging: {dir: /var/log/qgw, level: INFO, json: true}
+northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
+  # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
+  listeners:
+    - url: "tcp://127.0.0.1:7201"          # 跨平台本机明文（只允许回环字面量；示例中唯一启用的监听）
+    # - url: "tls://10.8.0.5:7443"         # 局域网直连：显式启用，证书路径按部署替换
+    #   exposure: lan                      # tls/wss/带 proxy 的 ws 必填 lan | wan
+    #   tls:
+    #     cert_file: /etc/qgw/tls/server.crt
+    #     key_file: /etc/qgw/tls/server.key  # POSIX：属主为运行用户或 root，至多 0640
+    #     client_auth: optional              # none | optional | required（≠ none 时 client_ca_file 必填）
+    #     client_ca_file: /etc/qgw/tls/clients-ca.crt
+    #     crl_file: ""                       # 非空要求 client_auth ≠ none
+    #     min_version: TLSv1_3               # TLSv1_2 仅允许 exposure: lan
+    #     require_alpn: true
+    #   tuning: {sndbuf: 262144, lo_write_watermark: 65536, hi_write_watermark: 1048576}
+    # - url: "unix:///run/qgw/nb.sock"     # 仅 Linux/POSIX（win32 加载即拒绝）；父目录 0750 属 qgw 用户
+    #   unix: {mode: "0600", allowed_uids: []}   # mode 不得含 other 位
+    # - url: "npipe://./pipe/qgw-nb"       # 仅 Windows；npipe 段沿用 agent_listen.npipe 结构
+    #   npipe: {sddl: ""}
+    # - url: "wss://0.0.0.0:8443/qgw"      # 公网直连：exposure wan 强制 mTLS + TLS1.3，禁止 proxy
+    #   exposure: wan
+    #   tls: {cert_file: /etc/qgw/tls/server.crt, key_file: /etc/qgw/tls/server.key,
+    #         client_auth: required, client_ca_file: /etc/qgw/tls/clients-ca.crt}
+    #   tuning: {sndbuf: 65536, lo_write_watermark: 16384}
+    # - url: "ws://127.0.0.1:7280/qgw"     # 同机反向代理上游（proxy 只允许在回环 ws:// 监听）
+    #   exposure: wan
+    #   proxy:
+    #     trusted: ["127.0.0.1/32", "::1/128"]   # 非空且全为回环 CIDR
+    #     secret: "${ENV:QGW_PROXY_SECRET}"     # 规则同策略口令，且与全部 Agent/策略口令两两不同
+    #     cert_files: ["/etc/caddy/certs/gw.example.com.crt"]   # ≤ 4 个边缘证书
+    #   ws: {allowed_origins: [], max_handshake_bytes: 8192}
+  codec_preference: [msgpack, json]
+  hb_interval_ms: 1000                     # [200, 10000]
+  hb_timeout_ms: 10000                     # [3 × hb_interval_ms, 120000]
+  auth_timeout_ms: 5000                    # [1000, 30000]，自 accept 起
+  preauth_max_frame_bytes: 16384           # [4096, 65536]
+  max_frame_bytes: 1048576                 # [65536, 33554432]（入站）
+  limits:
+    local:  {max_total_connections: 64,  max_preauth_connections: 16, max_connections_per_source: 16}
+    remote: {max_total_connections: 256, max_preauth_connections: 32, max_connections_per_source: 8,
+             max_preauth_per_listener: 16}
+  auth_fail_ban: {max_failures: 5, window_s: 60, ban_s: 300, max_tracked_sources: 16384}
+  duplicate_probe_timeout_ms: 1500         # ≥ hb_interval_ms + 500
+  flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
+  session: {max_inflight_rpcs: 64, max_inflight_priority_rpcs: 16, rpc_rate_per_s: 200, rpc_burst: 400,
+            priority_rate_per_s: 50, priority_burst: 100, hi_queue_max_bytes: 16777216, lo_max_keys: 10000,
+            replay_hi_watermark_bytes: 1048576, replay_batch_max_bytes: 1048576,
+            inbound_frames_per_turn: 256, inbound_bytes_per_turn: 1048576,
+            inbound_misc_rate_per_s: 100, inbound_misc_burst: 200, close_flush_timeout_ms: 1000}
+  frame_cache_max_bytes: 16777216
+  agent_bound: {light_concurrency: 8, heavy_concurrency: 2}
+  min_account_refresh_ms: 1000
+  account_status_reconcile_s: 5            # [1, 60]
+  account_status_refresh_s: 30             # [5, 300]
+  startup_disconnect_grace_s: 30
+  tls_reload_check_s: 60                   # 0 = 关闭轮询（SIGHUP/API 仍可用）
+  tls_reload_timeout_s: 10
+strategies:                                # 北向调用方；northbound.listeners 非空时至少一个；strategies: {} 合法
+  alpha1:                                  # ^[A-Za-z][A-Za-z0-9_.-]{0,63}$，wb_ 前缀保留给 Workbench
+    secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}"  # tools/gen_token.py 生成；^[A-Za-z0-9_-]{43,256}$ 且 ≥ 16 种字符
+    allowed_accounts: [htsc_stock_01, htsc_credit_01]
+    can_trade: true                        # 必填，无默认
+    observe_all: false
+    allowed_ips: ["127.0.0.1/32", "::1/128", "local"]   # null = 不限；local 只匹配 unix/npipe；可加 "10.8.0.0/24"
+    tls_client_cert_sha256: []             # 非空即强制经验证客户端证书且指纹（64 位小写十六进制）匹配
+    cancel_on_disconnect: false            # true 要求 can_trade: true
+    disconnect_grace_ms: 3000              # [500, 600000]
+    duplicate_session: reject              # reject | replace
+    max_quote_symbols: 2000                # [0, 20000]
+    allow_download: false

@@ -77,6 +77,103 @@ Unzip into `C:\qgw\agent`, configure `agent.json` (see `config/agent.example.jso
 uv run python -m qmt_gateway -c config/gateway.example.yaml
 ```
 
+## Northbound Strategy Access (Phase 2C)
+
+Strategy processes connect to the Gateway's northbound listeners with the official SDK (`qmt_gateway.sdk.GatewayClient`). Secrets never travel on the wire (HMAC challenge/response, verified server proof); plaintext is allowed on loopback only. Full design: [doc/design.md §20](doc/design.md).
+
+### 1. Generate secrets
+
+```bash
+uv run python tools/gen_token.py -n 1      # one 43-char secret per strategy
+export QGW_STRAT_ALPHA1_SECRET="<generated secret>"
+```
+
+Every Agent token, strategy secret, proxy secret and `QGW_WEB_TOKEN` must be distinct: the Gateway refuses duplicates at startup (`qmt-gateway-web` exits with code 2 before opening any listener) and never echoes a secret in errors or logs.
+
+### 2. Register the strategy and enable a listener
+
+`config/gateway.example.yaml` carries a commented `northbound` / `strategies` example; only the loopback `tcp://` listener is enabled:
+
+```yaml
+northbound:
+  listeners:
+    - url: "tcp://127.0.0.1:7201"            # same host, any OS (loopback literals only)
+    # - url: "unix:///run/qgw/nb.sock"     # same host, Linux/POSIX: parent dir 0750 owned by the gateway user
+    #   unix: {mode: "0600"}
+    # - url: "npipe://./pipe/qgw-nb"       # same host, Windows
+strategies:
+  alpha1:
+    secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}"
+    allowed_accounts: [htsc_stock_01, htsc_credit_01]
+    can_trade: true                          # required, no default
+```
+
+Omitting `northbound` (or `listeners: []`) starts no northbound listener at all.
+
+### 3. Cross-host access over `tls://`
+
+Generate a CA and a server certificate **outside the repository** (EC P-256 commands in [doc/design.md §15.4](doc/design.md); e.g. into `/etc/qgw/tls`, key `0600`), then enable the listener:
+
+```yaml
+    - url: "tls://10.8.0.5:7443"
+      exposure: lan                          # tls/wss/proxied ws must declare lan | wan
+      tls:
+        cert_file: /etc/qgw/tls/server.crt
+        key_file: /etc/qgw/tls/server.key
+        client_auth: optional                # none | optional | required (mTLS; needs client_ca_file)
+        client_ca_file: /etc/qgw/tls/clients-ca.crt
+```
+
+TLS 1.3 is the default (`TLSv1_2` is allowed for `exposure: lan` only); `exposure: wan` (`wss://`) requires mTLS. Restrict a strategy further with `allowed_ips` and `tls_client_cert_sha256` pinning. Certificates are hot-reloaded on `kill -HUP <pid>` (POSIX), every `tls_reload_check_s` seconds, or via `NorthboundHandle.reload_tls()`; a failed reload keeps the previous material and raises `TLS_RELOAD_FAILED`. Public-internet deployments behind a same-host Nginx/Caddy edge are described in §20.6.
+
+### 4. Run
+
+`python -m qmt_gateway` and `qmt-gateway-web` start the northbound layer right after the core service. SIGINT/SIGTERM first fence it synchronously (no new trading RPCs, no disconnect-cancel decisions during shutdown or a slow Web drain), then each session receives `bye{server_stop}` before the service stops. Embedding `GatewayService` directly: `nb = await start_northbound(service, cfg)` and `await nb.stop()` before `await service.stop()`.
+
+### 5. Minimal SDK client
+
+<!-- T-NB-DOC-04 executes the python block below verbatim against a loopback test gateway (scripted QMT Agent).
+     Substitution rule: the URL literal "tcp://127.0.0.1:7201" is replaced by the test listener's ephemeral
+     tcp://127.0.0.1:<port>, QGW_STRAT_ALPHA1_SECRET is set to the test secret and the working directory is a temporary
+     directory (alpha1_seq.json is written there). Keep the block runnable. -->
+```python
+import asyncio
+import os
+
+from qmt_gateway.sdk import ClientHandlers, GatewayClient
+
+
+async def main() -> None:
+    client = GatewayClient(
+        "tcp://127.0.0.1:7201",  # or "unix:///run/qgw/nb.sock", "tls://gw.example.lan:7443" (+ tls=TlsClientSettings(...))
+        "alpha1",
+        os.environ["QGW_STRAT_ALPHA1_SECRET"],
+        accounts=["htsc_stock_01"],
+        seq_store_path="alpha1_seq.json",  # persisted cursors: at-least-once events across restarts
+        handlers=ClientHandlers(on_event=lambda ev: print("event", ev.acc, ev.seq, ev.type)),
+    )
+    await client.start()
+    try:
+        await client.wait_ready(timeout=30)
+        res = await client.place_order(
+            account_id="htsc_stock_01",
+            client_order_id=client.new_client_order_id(),  # idempotency key: retry with the same id
+            biz="BUY",
+            symbol="600000.SH",
+            qty=100,
+            price_type="LIMIT",
+            price_e4=102300,  # 10.23 CNY as fixed-point _e4
+        )
+        print("order", res.order.order_uid, res.order.state)
+    finally:
+        await client.close()
+
+
+asyncio.run(main())
+```
+
+Trading calls (`place_order`, `cancel_order`, `cancel_all`) are never re-sent automatically; `GatewayError.data["outcome"]` reports what happened locally: `"not_sent"` = the request never entered the send queue (nothing was executed), `"unknown"` = it was sent but no response arrived (disconnect, local timeout, cancellation). After `unknown`, retry `place_order`/`cancel_order` with the same `client_order_id`/`client_cancel_id` (idempotent) or look the order up with `get_order`/`query_orders`. `cancel_all` is **not** idempotent — it cancels whatever is open when it executes, including orders placed after the lost call — so query `query_orders` first and only then decide deliberately whether to send it again or to cancel single orders. Full SDK reference: [doc/design.md §20.11](doc/design.md).
+
 ## Web Workbench (Phase 2A)
 
 The optional Web Workbench runs on the same process and asyncio loop as `GatewayService` (requires the `[web]` extra). It always talks to real big-QMT Agents; there is no mock/demo backend.

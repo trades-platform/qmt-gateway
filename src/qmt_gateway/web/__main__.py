@@ -1,26 +1,36 @@
-"""CLI entrypoint: `qmt-gateway-web -c gateway.yaml` (§5.1).
+"""CLI entrypoint: `qmt-gateway-web -c gateway.yaml` (§5.1, §20.10).
 
-Module-level imports MUST stay restricted to stdlib + qmt_gateway.{config,__main__} so importing
-this module without the optional `[web]` extra never fails (verified by T-STA-04 & T-STA-06).
+Module-level imports MUST stay restricted to stdlib + qmt_gateway.{config,errors,__main__} so importing
+this module without the optional `[web]` extra never fails (verified by T-STA-04 & T-STA-06); the service,
+northbound and web modules are imported inside `_run`.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import ipaddress
 import logging
 import os
 from pathlib import Path
 import sys
 
-from qmt_gateway.__main__ import configure_event_loop_policy, install_shutdown_signals
-from qmt_gateway.config import GatewayConfig, load_config
+from qmt_gateway.__main__ import (
+    ShutdownEvent,
+    StartupGuard,
+    configure_event_loop_policy,
+    install_shutdown_signals,
+    load_entry_config,
+)
+from qmt_gateway.config import GatewayConfig
+from qmt_gateway.errors import ConfigError
 
 log = logging.getLogger("qmt_gateway.web")
 
 _WEB_DEP_TOP_MODULES = frozenset({"fastapi", "starlette", "uvicorn", "pydantic"})
+_UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+_PROG = "qmt-gateway-web"
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -33,6 +43,13 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def check_web_token(cfg: GatewayConfig, token: str) -> None:
+    """``QGW_WEB_TOKEN`` must differ from every Agent token, strategy secret and proxy secret (D20/D22); checked
+    before any listener starts. The message never contains a credential."""
+    if token in set(cfg.secret_values()):
+        raise ConfigError("环境变量 QGW_WEB_TOKEN 不得与任何 Agent/策略/代理口令相同")
+
+
 async def _run(
     cfg: GatewayConfig,
     *,
@@ -40,29 +57,75 @@ async def _run(
     port: int,
     token: str,
     static_dir: Path | None,
+    guard: StartupGuard | None = None,
 ) -> None:
+    """Service → northbound → Workbench (D20). A startup failure runs the reverse cleanup and re-raises the original
+    exception; ``guard.serving`` is set once everything started."""
+    from qmt_gateway.northbound.runtime import NorthboundHandle, install_sighup_reload, start_northbound
+    from qmt_gateway.redaction import refresh_log_redaction
     from qmt_gateway.service import GatewayService
     from qmt_gateway.web.server import WebHandle, serve_web
 
+    guard = guard or StartupGuard(_PROG)
     loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
-    install_shutdown_signals(loop, stop_event)
-
-    svc = await GatewayService.start(cfg)
-    web: WebHandle | None = None
+    stop_event = ShutdownEvent()
     try:
-        web = await serve_web(svc, host=host, port=port, token=token, static_dir=static_dir)
-        log.info("qmt-gateway listening on %s; workbench http://%s:%d", svc.bound_addresses, web.host, web.port)
+        check_web_token(cfg, token)
+        install_shutdown_signals(loop, stop_event)
+    except Exception as exc:
+        guard.failed(exc)
+        raise
+
+    svc: GatewayService | None = None
+    nb: NorthboundHandle | None = None
+    web: WebHandle | None = None
+    remove_sighup: Callable[[], None] | None = None
+    try:
+        try:
+            svc = await GatewayService.start(cfg)
+            nb = await start_northbound(svc, cfg)
+            if nb is not None:
+                # The stop-signal callback fences the northbound layer before `web.stop()` starts draining (D20).
+                stop_event.add_fence(nb.begin_shutdown)
+                if sys.platform != "win32":
+                    remove_sighup = install_sighup_reload(loop, nb)
+            web = await serve_web(svc, host=host, port=port, token=token, static_dir=static_dir)
+            # uvicorn configured its loggers inside serve_web(): cover every handler added since start (D22).
+            refresh_log_redaction(_UVICORN_LOGGERS)
+        except Exception as exc:
+            guard.failed(exc)
+            raise
+        log.info(
+            "qmt-gateway listening on %s; northbound %s; workbench http://%s:%d",
+            svc.bound_addresses,
+            nb.bound_addresses if nb is not None else [],
+            web.host,
+            web.port,
+        )
+        guard.serving = True
         await stop_event.wait()
     finally:
         log.info("qmt-gateway-web shutting down...")
-        if web is not None:
-            await web.stop()
-        await svc.stop()
+        if nb is not None:
+            nb.begin_shutdown()  # also on error paths: fenced before any await below
+        try:
+            if web is not None:
+                await web.stop()
+        finally:
+            try:
+                if remove_sighup is not None:
+                    remove_sighup()
+            finally:
+                try:
+                    if nb is not None:
+                        await nb.stop()
+                finally:
+                    if svc is not None:
+                        await svc.stop()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="qmt-gateway-web", description="QMT Gateway + Phase 2A Web Workbench")
+    parser = argparse.ArgumentParser(prog=_PROG, description="QMT Gateway + Phase 2A Web Workbench")
     parser.add_argument("-c", "--config", required=True, help="Path to gateway YAML config file")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8780, help="HTTP listen port (default: 8780)")
@@ -92,18 +155,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"拒绝绑定非回环地址 {args.host!r}；如需远程访问请显式传入 --allow-remote\n")
         return 2
 
-    cfg = load_config(args.config)
+    cfg = load_entry_config(args.config, extra_secrets=(token,))
+    if cfg is None:
+        return 2
     configure_event_loop_policy()
     static_dir = Path(args.static_dir) if args.static_dir else None
-    asyncio.run(
-        _run(
-            cfg,
-            host=args.host,
-            port=args.port,
-            token=token,
-            static_dir=static_dir,
+    guard = StartupGuard(_PROG)
+    try:
+        asyncio.run(
+            _run(
+                cfg,
+                host=args.host,
+                port=args.port,
+                token=token,
+                static_dir=static_dir,
+                guard=guard,
+            )
         )
-    )
+    except Exception as exc:  # token conflict and any other startup failure: one sanitized line (D22)
+        if guard.serving:
+            raise
+        return guard.report(exc)
     return 0
 
 

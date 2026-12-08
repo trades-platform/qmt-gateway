@@ -161,8 +161,9 @@ async def test_db_04_06_07_and_osm_12_13_14_and_tag_02(tmp_path: Path) -> None:
         def __init__(self) -> None:
             self.sent: list[bytes] = []
 
-        def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> None:
+        def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> bool:
             self.sent.append(frame)
+            return True
 
         def drop_lo(self, keys: object) -> int:
             return 0

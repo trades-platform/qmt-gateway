@@ -1,0 +1,1 @@
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_SESSION_QUARANTINED","msg":"session quarantined","data":{"retry_after_ms":45000}}}

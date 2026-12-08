@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":1,"m":"place_order","p":{"account_id":"htsc_stock_01","client_order_id":"cid-001","biz":"BUY","symbol":"600000.SH","qty":1000,"price_e4":102300,"tags":{"desk":"quant"}}}

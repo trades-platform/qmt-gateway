@@ -1,0 +1,707 @@
+{
+  "description": "Index of northbound golden frames: direction, message type, p/e.data schema $defs name",
+  "frames": [
+    {
+      "name": "ack",
+      "dir": "s2c",
+      "t": "ack",
+      "p": "AckPayload"
+    },
+    {
+      "name": "order_update",
+      "dir": "s2c",
+      "t": "order_update",
+      "p": "OrderSnapshot"
+    },
+    {
+      "name": "trade",
+      "dir": "s2c",
+      "t": "trade",
+      "p": "TradeReport"
+    },
+    {
+      "name": "trade_no_owner",
+      "dir": "s2c",
+      "t": "trade",
+      "p": "TradeReport"
+    },
+    {
+      "name": "quote",
+      "dir": "s2c",
+      "t": "quote",
+      "p": "QuoteSnapshot"
+    },
+    {
+      "name": "account_status",
+      "dir": "s2c",
+      "t": "account_status",
+      "p": "AccountStatusDTO"
+    },
+    {
+      "name": "replay_done",
+      "dir": "s2c",
+      "t": "replay_done",
+      "p": "ReplayDoneP"
+    },
+    {
+      "name": "resync",
+      "dir": "s2c",
+      "t": "resync",
+      "p": null
+    },
+    {
+      "name": "hb_server",
+      "dir": "s2c",
+      "t": "hb",
+      "p": "HbServer"
+    },
+    {
+      "name": "hb_server_owner_only",
+      "dir": "s2c",
+      "t": "hb",
+      "p": "HbServer"
+    },
+    {
+      "name": "hb_client",
+      "dir": "c2s",
+      "t": "hb",
+      "p": "HbClient"
+    },
+    {
+      "name": "hb_client_empty",
+      "dir": "c2s",
+      "t": "hb",
+      "p": "HbClient"
+    },
+    {
+      "name": "bye_replaced",
+      "dir": "s2c",
+      "t": "bye",
+      "p": "Bye"
+    },
+    {
+      "name": "bye_superseded",
+      "dir": "s2c",
+      "t": "bye",
+      "p": "Bye"
+    },
+    {
+      "name": "bye_server_stop",
+      "dir": "s2c",
+      "t": "bye",
+      "p": "Bye"
+    },
+    {
+      "name": "bye_revoked",
+      "dir": "s2c",
+      "t": "bye",
+      "p": "Bye"
+    },
+    {
+      "name": "bye_event_too_large",
+      "dir": "s2c",
+      "t": "bye",
+      "p": "Bye"
+    },
+    {
+      "name": "rpc_req_place_order",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "place_order",
+      "p": "PlaceOrderParams"
+    },
+    {
+      "name": "rpc_resp_place_order",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "place_order",
+      "p": "PlaceOrderResultDTO"
+    },
+    {
+      "name": "rpc_req_cancel_order",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "cancel_order",
+      "p": "CancelOrderParams"
+    },
+    {
+      "name": "rpc_resp_cancel_order",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "cancel_order",
+      "p": "CancelOrderResultDTO"
+    },
+    {
+      "name": "rpc_req_cancel_all",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "cancel_all",
+      "p": "CancelAllParams"
+    },
+    {
+      "name": "rpc_resp_cancel_all",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "cancel_all",
+      "p": "CancelAllResultDTO"
+    },
+    {
+      "name": "rpc_req_get_order",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_order",
+      "p": "GetOrderParams"
+    },
+    {
+      "name": "rpc_resp_get_order",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_order",
+      "p": "GetOrderResultDTO"
+    },
+    {
+      "name": "rpc_req_query_orders",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "query_orders",
+      "p": "QueryOrdersParams"
+    },
+    {
+      "name": "rpc_resp_query_orders",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "query_orders",
+      "p": "QueryOrdersResultDTO"
+    },
+    {
+      "name": "rpc_req_query_trades",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "query_trades",
+      "p": "QueryTradesParams"
+    },
+    {
+      "name": "rpc_resp_query_trades",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "query_trades",
+      "p": "QueryTradesResultDTO"
+    },
+    {
+      "name": "rpc_req_get_asset",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_asset",
+      "p": "GetAssetParams"
+    },
+    {
+      "name": "rpc_resp_get_asset",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_asset",
+      "p": "GetAssetResultDTO"
+    },
+    {
+      "name": "rpc_req_get_positions",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_positions",
+      "p": "GetPositionsParams"
+    },
+    {
+      "name": "rpc_resp_get_positions",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_positions",
+      "p": "GetPositionsResultDTO"
+    },
+    {
+      "name": "rpc_req_get_debts",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_debts",
+      "p": "GetDebtsParams"
+    },
+    {
+      "name": "rpc_resp_get_debts",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_debts",
+      "p": "GetDebtsResultDTO"
+    },
+    {
+      "name": "rpc_req_get_account_status",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_account_status",
+      "p": "GetAccountStatusParams"
+    },
+    {
+      "name": "rpc_resp_get_account_status",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_account_status",
+      "p": "GetAccountStatusResultDTO"
+    },
+    {
+      "name": "rpc_req_read_events",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "read_events",
+      "p": "ReadEventsParams"
+    },
+    {
+      "name": "rpc_resp_read_events",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "read_events",
+      "p": "ReadEventsResultDTO"
+    },
+    {
+      "name": "rpc_req_subscribe_quotes",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "subscribe_quotes",
+      "p": "SubscribeQuotesParams"
+    },
+    {
+      "name": "rpc_resp_subscribe_quotes",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "subscribe_quotes",
+      "p": "SubscribeQuotesResultDTO"
+    },
+    {
+      "name": "rpc_req_unsubscribe_quotes",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "unsubscribe_quotes",
+      "p": "UnsubscribeQuotesParams"
+    },
+    {
+      "name": "rpc_resp_unsubscribe_quotes",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "unsubscribe_quotes",
+      "p": "UnsubscribeQuotesResultDTO"
+    },
+    {
+      "name": "rpc_req_get_snapshot",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_snapshot",
+      "p": "GetSnapshotParams"
+    },
+    {
+      "name": "rpc_resp_get_snapshot",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_snapshot",
+      "p": "GetSnapshotResultDTO"
+    },
+    {
+      "name": "rpc_req_get_instrument_detail",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_instrument_detail",
+      "p": "GetInstrumentDetailParams"
+    },
+    {
+      "name": "rpc_resp_get_instrument_detail",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_instrument_detail",
+      "p": "GetInstrumentDetailResultDTO"
+    },
+    {
+      "name": "rpc_req_get_market_data",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_market_data",
+      "p": "GetMarketDataParams"
+    },
+    {
+      "name": "rpc_resp_get_market_data",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_market_data",
+      "p": "NbMarketData"
+    },
+    {
+      "name": "rpc_req_download_history_data",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "download_history_data",
+      "p": "DownloadHistoryDataParams"
+    },
+    {
+      "name": "rpc_resp_download_history_data",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "download_history_data",
+      "p": "DownloadJobResultDTO"
+    },
+    {
+      "name": "rpc_req_download_status",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "download_status",
+      "p": "DownloadStatusParams"
+    },
+    {
+      "name": "rpc_resp_download_status",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "download_status",
+      "p": "DownloadJobResultDTO"
+    },
+    {
+      "name": "rpc_req_get_etf_info",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_etf_info",
+      "p": "GetEtfInfoParams"
+    },
+    {
+      "name": "rpc_resp_get_etf_info",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_etf_info",
+      "p": "GetEtfInfoResultDTO"
+    },
+    {
+      "name": "rpc_req_get_etf_valuation",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_etf_valuation",
+      "p": "GetEtfValuationParams"
+    },
+    {
+      "name": "rpc_resp_get_etf_valuation",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_etf_valuation",
+      "p": "GetEtfValuationResultDTO"
+    },
+    {
+      "name": "rpc_req_get_bond_info",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_bond_info",
+      "p": "GetBondInfoParams"
+    },
+    {
+      "name": "rpc_resp_get_bond_info",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_bond_info",
+      "p": "GetBondInfoResultDTO"
+    },
+    {
+      "name": "rpc_req_get_sector_list",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_sector_list",
+      "p": "GetSectorListParams"
+    },
+    {
+      "name": "rpc_resp_get_sector_list",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_sector_list",
+      "p": "GetSectorListResultDTO"
+    },
+    {
+      "name": "rpc_req_get_sector_stocks",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_sector_stocks",
+      "p": "GetSectorStocksParams"
+    },
+    {
+      "name": "rpc_resp_get_sector_stocks",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_sector_stocks",
+      "p": "GetSectorStocksResultDTO"
+    },
+    {
+      "name": "rpc_req_get_divid_factors",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_divid_factors",
+      "p": "GetDividFactorsParams"
+    },
+    {
+      "name": "rpc_resp_get_divid_factors",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_divid_factors",
+      "p": "GetDividFactorsResultDTO"
+    },
+    {
+      "name": "rpc_req_get_trading_dates",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_trading_dates",
+      "p": "GetTradingDatesParams"
+    },
+    {
+      "name": "rpc_resp_get_trading_dates",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_trading_dates",
+      "p": "GetTradingDatesResultDTO"
+    },
+    {
+      "name": "rpc_req_sys_ping",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "sys.ping",
+      "p": "SysPingParams"
+    },
+    {
+      "name": "rpc_resp_sys_ping",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "sys.ping",
+      "p": "SysPingResultDTO"
+    },
+    {
+      "name": "rpc_resp_cancel_all_truncated",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "cancel_all",
+      "p": "CancelAllResultDTO"
+    },
+    {
+      "name": "rpc_req_sys_ping_server",
+      "dir": "s2c",
+      "t": "rpc_req",
+      "m": "sys.ping",
+      "p": "SysPingParams"
+    },
+    {
+      "name": "rpc_resp_sys_ping_server",
+      "dir": "c2s",
+      "t": "rpc_resp",
+      "m": "sys.ping",
+      "p": "SysPingResultDTO"
+    },
+    {
+      "name": "rpc_resp_err_invalid_param_period",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_market_data",
+      "p": null,
+      "e_code": "E_INVALID_PARAM",
+      "e_data": "InvalidParamData"
+    },
+    {
+      "name": "rpc_resp_err_idempotency_conflict",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "place_order",
+      "p": null,
+      "e_code": "E_IDEMPOTENCY_CONFLICT",
+      "e_data": "IdempotencyConflictData"
+    },
+    {
+      "name": "rpc_resp_err_idempotency_conflict_out_of_scope",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "place_order",
+      "p": null,
+      "e_code": "E_IDEMPOTENCY_CONFLICT",
+      "e_data": "IdempotencyConflictData"
+    },
+    {
+      "name": "rpc_resp_err_cancel_idempotency_conflict",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "cancel_order",
+      "p": null,
+      "e_code": "E_IDEMPOTENCY_CONFLICT",
+      "e_data": "IdempotencyConflictData"
+    },
+    {
+      "name": "rpc_resp_err_busy_inflight",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_market_data",
+      "p": null,
+      "e_code": "E_BUSY",
+      "e_data": "BusyData"
+    },
+    {
+      "name": "rpc_resp_err_forbidden_quote_quota",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "subscribe_quotes",
+      "p": null,
+      "e_code": "E_FORBIDDEN",
+      "e_data": "ForbiddenData"
+    },
+    {
+      "name": "rpc_resp_err_order_not_found",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_order",
+      "p": null,
+      "e_code": "E_ORDER_NOT_FOUND",
+      "e_data": null
+    },
+    {
+      "name": "rpc_resp_err_payload_too_large",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "query_orders",
+      "p": null,
+      "e_code": "E_PAYLOAD_TOO_LARGE",
+      "e_data": null
+    },
+    {
+      "name": "rpc_resp_err_method_not_found",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "fetch_ticks",
+      "p": null,
+      "e_code": "E_METHOD_NOT_FOUND",
+      "e_data": null
+    }
+  ],
+  "handshake": [
+    {
+      "name": "challenge",
+      "file": "challenge.json",
+      "dir": "s2c",
+      "t": "challenge",
+      "expect": "accept",
+      "p": "Challenge"
+    },
+    {
+      "name": "hello",
+      "file": "hello.json",
+      "dir": "c2s",
+      "t": "hello",
+      "expect": "accept",
+      "p": "Hello"
+    },
+    {
+      "name": "hello_ack",
+      "file": "hello_ack.json",
+      "dir": "s2c",
+      "t": "hello_ack",
+      "expect": "accept",
+      "p": "HelloAck"
+    },
+    {
+      "name": "auth_fail",
+      "file": "auth_fail.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_AUTH_FAILED",
+      "e_data": null
+    },
+    {
+      "name": "auth_fail_forbidden",
+      "file": "auth_fail_forbidden.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_FORBIDDEN",
+      "e_data": "ForbiddenData"
+    },
+    {
+      "name": "auth_fail_channel_mode",
+      "file": "auth_fail_channel_mode.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_INVALID_PARAM",
+      "e_data": "InvalidParamData"
+    },
+    {
+      "name": "auth_fail_quarantined",
+      "file": "auth_fail_quarantined.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_SESSION_QUARANTINED",
+      "e_data": "SessionQuarantinedData"
+    },
+    {
+      "name": "auth_fail_duplicate_session",
+      "file": "auth_fail_duplicate_session.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_DUPLICATE_SESSION",
+      "e_data": null
+    },
+    {
+      "name": "auth_fail_unauthenticated",
+      "file": "auth_fail_unauthenticated.json",
+      "dir": "s2c",
+      "t": "auth_fail",
+      "expect": "accept",
+      "p": null,
+      "e_code": "E_UNAUTHENTICATED",
+      "e_data": null
+    },
+    {
+      "name": "neg_challenge_msgpack",
+      "file": "neg_challenge.msgpack",
+      "t": "challenge",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_msgpack",
+      "file": "neg_hello.msgpack",
+      "t": "hello",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_ack_msgpack",
+      "file": "neg_hello_ack.msgpack",
+      "t": "hello_ack",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_auth_fail_msgpack",
+      "file": "neg_auth_fail.msgpack",
+      "t": "auth_fail",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_dup_key",
+      "file": "neg_hello_dup_key.json",
+      "t": "hello",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_dup_top_level",
+      "file": "neg_hello_dup_top_level.json",
+      "t": "hello",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_dup_nested",
+      "file": "neg_hello_dup_nested.json",
+      "t": "hello",
+      "expect": "E_BAD_FRAME"
+    },
+    {
+      "name": "neg_hello_depth_33",
+      "file": "neg_hello_depth_33.json",
+      "t": "hello",
+      "expect": "E_BAD_FRAME"
+    }
+  ]
+}

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Coroutine, Mapping
+from dataclasses import dataclass, field
 from functools import partial
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 
@@ -27,6 +27,12 @@ from qmt_gateway.constants import (
     E_QMT_EXCEPTION,
     E_QMT_REJECTED,
     E_SAFE_MODE,
+    IDEM_CONFLICT_OUT_OF_SCOPE,
+    JOURNAL_DISPATCHING,
+    JOURNAL_DONE_ERR,
+    JOURNAL_DONE_OK,
+    JOURNAL_DROPPED_STALE,
+    JOURNAL_RECEIVED,
     MSG_ORDER_ERROR,
     MSG_ORDER_UPDATE,
     MSG_TRADE,
@@ -70,12 +76,69 @@ from qmt_gateway.domain.state_machine import (
 from qmt_gateway.domain.symbols import normalize_exchange
 from qmt_gateway.errors import GatewayError, TagConflict
 from qmt_gateway.protocol.codec import decode_payload
-from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerOrderErrorDTO, BrokerTradeDTO
+from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerOrderErrorDTO, BrokerTradeDTO, DispatchStatusDTO
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
 
 log = logging.getLogger("qmt_gateway.core.oms")
+
+CANCEL_PERIOD_S: float = 1.0  # periodic DEFERRED retry / SENT verification cadence (D15)
+CANCEL_STATUS_MAX_ATTEMPTS: int = 4  # sys.dispatch_status: first try + up to 3 backoff retries before "status_failed"
+DISCONNECT_OUT_OF_SCOPE: str = "out_of_scope"
+
+DisconnectOutcome = Literal["existing", "sent", "deferred", "skipped"]
+
+
+@dataclass(frozen=True, slots=True)
+class DisconnectCancelItem:
+    order_uid: int
+    account_id: str
+    outcome: DisconnectOutcome
+    cancel_uid: int = 0
+    code: str | None = None  # skipped reason: facade error code or "out_of_scope"
+
+
+@dataclass(frozen=True, slots=True)
+class DisconnectCancelReport:
+    """Per-order classification of a disconnect-cancel decision (D15); counts never call an unsent request "sent"."""
+
+    strategy_id: str
+    items: list[DisconnectCancelItem]
+    existing: int = 0
+    sent: int = 0
+    deferred: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
+
+    def data(self) -> dict[str, Any]:
+        """``{existing, sent, deferred, skipped:{reason:count}}`` for the audit row and STRATEGY_DISCONNECT_CANCEL."""
+        return {
+            "existing": self.existing,
+            "sent": self.sent,
+            "deferred": self.deferred,
+            "skipped": dict(self.skipped),
+        }
+
+
+def _settled_cancel_state(order: Order) -> str:
+    """Cancel request state for a cancel whose order is already terminal (``_apply_cancel_rpc_result`` rule)."""
+    return "DONE" if order.state is OrderState.CANCELLED else "ABANDONED"
+
+
+def _in_caller_scope(ctx: CallerContext, order: Order) -> bool:
+    """Whether an earlier order may be disclosed to ``ctx`` (D11 existence hiding)."""
+    if ctx.allowed_accounts is not None and order.account_id not in ctx.allowed_accounts:
+        return False
+    return ctx.can_see_owner(order.strategy_id)
+
+
+def _conflict_out_of_scope() -> GatewayError:
+    return GatewayError(E_IDEMPOTENCY_CONFLICT, "idempotency conflict", data={"reason": IDEM_CONFLICT_OUT_OF_SCOPE})
+
+
+def _cancel_target(link: AgentLink) -> str:
+    """Delivery-target anchor value: the Agent process (uuid4 per start) and its instance_gen (D15)."""
+    return f"{link.instance_id}:{link.instance_gen}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +309,18 @@ class OMS:
         self.place_latency_us: list[int] = []
         self._inject_after_commit_io_error: bool = False
 
+        # Cancel hardening (D15): enqueue-failure reverts, periodic retry, crash-recovery verification of SENT cancels
+        self._spawn_bg: Callable[[Coroutine[Any, Any, Any], str], Any] | None = None
+        self._on_order_probe: Callable[[int], None] | None = None
+        self._cancel_revert_pending: dict[int, int] = {}  # cancel_uid -> order_uid (revert UoW failed; redo)
+        self._cancel_verify: dict[int, int] = {}  # cancel_uid -> order_uid (SENT inherited from a previous process)
+        self._cancel_uncertain: set[int] = set()  # one-shot: alerted + probed, never re-queried or re-alerted
+        self._cancel_status_inflight: set[int] = set()
+        self._cancel_pending_since: dict[int, float] = {}  # first RECEIVED/DISPATCHING observation (mono)
+        self._cancel_status_failures: dict[int, tuple[int, float]] = {}  # cancel_uid -> (failures, next_try_mono)
+        self._last_cancel_tick_mono: float | None = None
+        self._startup_cancels_loaded: bool = False
+
     def bind_reconciler_hooks(
         self,
         *,
@@ -256,6 +331,16 @@ class OMS:
         self._on_need_recon = on_need_recon
         self._on_place_timeout = on_place_timeout
         self._on_uncancellable = on_uncancellable
+
+    def bind_cancel_verifier(
+        self,
+        *,
+        spawn: Callable[[Coroutine[Any, Any, Any], str], Any],
+        probe: Callable[[int], None],
+    ) -> None:
+        """Task spawner (cancelled on shutdown) and ``Reconciler.request_order_probe`` for SENT verification."""
+        self._spawn_bg = spawn
+        self._on_order_probe = probe
 
     def load_from_db(self) -> None:
         today = self._clock.trading_day()
@@ -268,6 +353,35 @@ class OMS:
         for o in loaded:
             self._index_order(o)
         self.risk.rebuild_from_orders(loaded, today=today)
+        if not self._startup_cancels_loaded:
+            self._startup_cancels_loaded = True
+            self._load_sent_cancels()
+
+    def _load_sent_cancels(self) -> None:
+        """Startup (D15): a SENT cancel's outcome is unknown, so it is never blindly turned back into DEFERRED.
+
+        SENT on a terminal order settles like ``_apply_cancel_rpc_result`` (DONE if CANCELLED, else ABANDONED); SENT
+        on a non-terminal order stays SENT and is verified after the account's register reconciliation.
+        """
+        settle: list[tuple[int, Order]] = []
+        for cr in self.repo.list_cancels_in_state("SENT"):
+            o = self.orders.get(cr.order_uid) or self.repo.get_order(cr.order_uid)
+            if o is None:
+                continue
+            if o.is_terminal:
+                settle.append((cr.cancel_uid, o))
+            else:
+                self._cancel_verify[cr.cancel_uid] = cr.order_uid
+        if not settle:
+            return
+        now_us = self._clock.now_us()
+        try:
+            with UnitOfWork(self.db) as uow:
+                for cancel_uid, o in settle:
+                    self.repo.update_cancel_request(uow, cancel_uid, state=_settled_cancel_state(o), now_us=now_us)
+                    self.repo.delete_cancel_target(uow, cancel_uid)
+        except Exception:
+            log.exception("settling SENT cancels of terminal orders at startup failed")
 
     def clear_day_caches(self, new_today: str) -> None:
         self.seen_trades.clear()
@@ -343,6 +457,31 @@ class OMS:
             if (not o.is_terminal) and (account_id is None or o.account_id == account_id)
         ]
 
+    def open_orders_for(self, owner: str, accounts: Collection[str] | None = None) -> list[Order]:
+        """Non-terminal orders of ``owner`` (optionally restricted to ``accounts``), ascending ``order_uid``."""
+        return sorted(
+            (
+                o
+                for o in self.orders.values()
+                if not o.is_terminal and o.strategy_id == owner and (accounts is None or o.account_id in accounts)
+            ),
+            key=lambda o: o.order_uid,
+        )
+
+    def open_order_counts_by_strategy(self, scopes: Mapping[str, Collection[str]] | None = None) -> dict[str, int]:
+        """Non-terminal order count per owner (only owners with >= 1). ``scopes`` = ``{strategy_id: accounts}``
+        limits the count to the listed owners and their accounts."""
+        counts: dict[str, int] = {}
+        for o in self.orders.values():
+            if o.is_terminal:
+                continue
+            if scopes is not None:
+                accs = scopes.get(o.strategy_id)
+                if accs is None or o.account_id not in accs:
+                    continue
+            counts[o.strategy_id] = counts.get(o.strategy_id, 0) + 1
+        return counts
+
     # ---- Place Order (§7.4) ----
 
     def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
@@ -363,6 +502,8 @@ class OMS:
             existing = self.get_or_load(uid)
             assert existing is not None
             if existing.req_fingerprint != fp:
+                if not _in_caller_scope(ctx, existing):
+                    raise _conflict_out_of_scope()
                 raise GatewayError(E_IDEMPOTENCY_CONFLICT, "idempotency conflict", data=existing.snapshot())
             return PlaceOrderResult(order=existing.snapshot(), ack_seq=existing.ack_seq, duplicate=True)
 
@@ -585,13 +726,21 @@ class OMS:
             self._inject_after_commit_io_error = False
             raise RuntimeError("injected after_commit_io send failure")
         timeout_s = self.config.agent_listen.rpc_timeouts_ms.timeout_s("place_order")
-        _rid, fut = link.rpc.send_request(
-            "place_order",
-            params,
-            timeout_s=timeout_s,
-            req_id=req_id,
-            deliver_late=True,
-        )
+        try:
+            _rid, fut = link.rpc.send_request(
+                "place_order",
+                params,
+                timeout_s=timeout_s,
+                req_id=req_id,
+                deliver_late=True,
+            )
+        except GatewayError as exc:
+            # Frame never left this process (session closed / HI overflow): same handling as a lost link.
+            self.pending_place.pop((link.agent_id, link.link_epoch, req_id), None)
+            if exc.code in (E_AGENT_OFFLINE, E_BUSY):
+                self._mark_order_probe(order.order_uid)
+                return
+            raise
         fut.add_done_callback(lambda f: self._on_place_rpc_done(link, req_id, order.order_uid, f))
 
     def _on_place_rpc_done(
@@ -751,16 +900,16 @@ class OMS:
 
         if source != "KILL":
             ctx.check_trade(account_id, order.strategy_id)
-            self.risk.check_cancel_rate(account_id)
 
-        if order.is_terminal:
-            raise GatewayError(E_ORDER_TERMINAL, f"order {order_uid} is already terminal ({order.state.value})")
-
-        # Idempotent client_cancel_id (Carbon P2-2: reject cross-order reuse)
+        # Idempotent client_cancel_id (Carbon P2-2: reject cross-order reuse). Looked up before the terminal check and
+        # the cancel rate limit so a retry returns the first result even once that cancel made the order terminal.
         if client_cancel_id is not None:
             prev_c = self.repo.find_cancel_by_idem(order.strategy_id, client_cancel_id)
             if prev_c is not None:
                 if prev_c.order_uid != order.order_uid:
+                    prev_o = self.get_or_load(prev_c.order_uid)
+                    if prev_o is None or not _in_caller_scope(ctx, prev_o):
+                        raise _conflict_out_of_scope()
                     raise GatewayError(
                         E_IDEMPOTENCY_CONFLICT,
                         f"client_cancel_id {client_cancel_id!r} already bound to order_uid={prev_c.order_uid}",
@@ -773,11 +922,24 @@ class OMS:
                     ack_seq=None,
                 )
 
-        # Dedup rapid resend while SENT/ACCEPTED within cancel_resend_ms
+        # DISCONNECT (grace-expiry cancel) is exempt from the cancel rate limit only; KILL from all caller checks.
+        if source not in ("KILL", "DISCONNECT"):
+            self.risk.check_cancel_rate(account_id)
+
+        if order.is_terminal:
+            raise GatewayError(E_ORDER_TERMINAL, f"order {order_uid} is already terminal ({order.state.value})")
+
+        # Dedup rapid key-less resend while SENT/ACCEPTED within cancel_resend_ms. A request carrying a (new)
+        # client_cancel_id always gets its own persisted, key-bound request so a same-key retry or a cross-order
+        # reuse resolves deterministically (D11).
         now_m = self._clock.mono()
         resend_s = self.config.orders.cancel_resend_ms / 1000.0
         last_sent = self._last_cancel_sent_mono.get(order.order_uid, -1e9)
-        if order.cancel_state in (CancelState.SENT, CancelState.ACCEPTED) and (now_m - last_sent) < resend_s:
+        if (
+            client_cancel_id is None
+            and order.cancel_state in (CancelState.SENT, CancelState.ACCEPTED)
+            and (now_m - last_sent) < resend_s
+        ):
             return CancelResult(
                 cancel_uid=0,
                 order=order.snapshot(),
@@ -802,6 +964,7 @@ class OMS:
         n.version = order.version + 1
         n.updated_us = now_us
 
+        enqueued: list[bool] = []
         with UnitOfWork(self.db) as uow:
             cancel_uid = self.repo.insert_cancel_request(
                 uow,
@@ -823,12 +986,24 @@ class OMS:
             )
             if can_send_now and link is not None:
                 assert order.broker_order_id is not None
+                self.repo.set_cancel_target(uow, cancel_uid, _cancel_target(link))
                 uow.after_commit_io(
-                    lambda: self._dispatch_cancel_to_agent(
-                        acct, link, order.order_uid, cancel_uid, order.broker_order_id or ""
+                    lambda: enqueued.append(
+                        self._dispatch_cancel_to_agent(
+                            acct, link, order.order_uid, cancel_uid, order.broker_order_id or ""
+                        )
                     )
                 )
 
+        if can_send_now and not (enqueued and enqueued[0]):
+            # Never report a cancel whose frame did not reach the Agent link send queue as SENT (D15).
+            cur = self.orders.get(order.order_uid)
+            return CancelResult(
+                cancel_uid=cancel_uid,
+                order=cur.snapshot() if cur is not None else n.snapshot(),
+                cancel_state=CancelState.DEFERRED,
+                ack_seq=ev.seq,
+            )
         return CancelResult(
             cancel_uid=cancel_uid,
             order=n.snapshot(),
@@ -843,21 +1018,52 @@ class OMS:
         order_uid: int,
         cancel_uid: int,
         broker_order_id: str,
-    ) -> None:
-        self._last_cancel_sent_mono[order_uid] = self._clock.mono()
+    ) -> bool:
+        """Enqueue the cancel RPC; when it cannot be enqueued, revert request and order to DEFERRED (returns False)."""
         timeout_s = self.config.agent_listen.rpc_timeouts_ms.timeout_s("cancel_order")
-        req_id, fut = link.rpc.send_request(
-            "cancel_order",
-            {
-                **link.p_acc(acct),
-                "broker_order_id": broker_order_id,
-                "cancel_key": str(cancel_uid),
-            },
-            timeout_s=timeout_s,
-            deliver_late=True,
-        )
+        try:
+            req_id, fut = link.rpc.send_request(
+                "cancel_order",
+                {
+                    **link.p_acc(acct),
+                    "broker_order_id": broker_order_id,
+                    "cancel_key": str(cancel_uid),
+                },
+                timeout_s=timeout_s,
+                deliver_late=True,
+            )
+        except Exception as exc:
+            log.warning("cancel %d of order %d not enqueued (%s); reverting to DEFERRED", cancel_uid, order_uid, exc)
+            self._revert_cancel_to_deferred(order_uid, cancel_uid)
+            return False
+        self._last_cancel_sent_mono[order_uid] = self._clock.mono()
         self.pending_cancel[(link.agent_id, link.link_epoch, req_id)] = (order_uid, cancel_uid)
         fut.add_done_callback(lambda f: self._on_cancel_rpc_done(link, req_id, order_uid, cancel_uid, f))
+        return True
+
+    def _revert_cancel_to_deferred(self, order_uid: int, cancel_uid: int) -> None:
+        """Provably-unsent SENT cancel -> DEFERRED (request + order ``cancel_state``, ``order_update``, anchor dropped).
+
+        If this UoW fails the cancel is remembered and the 1 s periodic retry redoes the revert first.
+        """
+        try:
+            with UnitOfWork(self.db) as uow:
+                row = self.repo.get_cancel_request(cancel_uid)
+                if row is not None and row.state == "SENT":
+                    now_us = self._clock.now_us()
+                    self.repo.update_cancel_request(uow, cancel_uid, state="DEFERRED", now_us=now_us)
+                    self.repo.delete_cancel_target(uow, cancel_uid)
+                    old = self.get_in_uow(uow, order_uid)
+                    if old is not None and not old.is_terminal and old.cancel_state is CancelState.SENT:
+                        n = old.evolve()
+                        n.cancel_state = CancelState.DEFERRED
+                        n.version = old.version + 1
+                        n.updated_us = now_us
+                        self._commit_order_change(uow, old, n, emit_update=True)
+                uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
+        except Exception:
+            log.exception("reverting cancel %d of order %d to DEFERRED failed; will retry", cancel_uid, order_uid)
+            self._cancel_revert_pending[cancel_uid] = order_uid
 
     def _on_cancel_rpc_done(
         self,
@@ -930,22 +1136,34 @@ class OMS:
         now_us = self._clock.now_us()
         if old.is_terminal:
             with UnitOfWork(self.db) as uow:
+                self.repo.update_cancel_request(uow, cancel_uid, state=_settled_cancel_state(old), now_us=now_us)
+                self.repo.delete_cancel_target(uow, cancel_uid)
+                uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
+            return
+
+        c_state = "ACCEPTED" if accepted else "FAILED"
+        if self.repo.has_newer_cancel_request(order_uid, cancel_uid):
+            # A late result of a superseded cancel settles only its own request row and anchor; the order's
+            # aggregate cancel_state belongs to the newer request and no order_update is emitted for it.
+            with UnitOfWork(self.db) as uow:
                 self.repo.update_cancel_request(
                     uow,
                     cancel_uid,
-                    state="DONE" if old.state is OrderState.CANCELLED else "ABANDONED",
+                    state=c_state,
+                    err_code=err_code,
+                    err_msg=err_msg if not accepted else None,
                     now_us=now_us,
                 )
+                self.repo.delete_cancel_target(uow, cancel_uid)
+                uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
             return
 
         n = old.evolve()
         if accepted:
             n.cancel_state = CancelState.ACCEPTED
-            c_state = "ACCEPTED"
             # Do not bump version when no order_update event is emitted (Opus P2-13)
         else:
             n.cancel_state = CancelState.FAILED
-            c_state = "FAILED"
             n.version = old.version + 1
         n.updated_us = now_us
         with UnitOfWork(self.db) as uow:
@@ -957,7 +1175,9 @@ class OMS:
                 err_msg=err_msg if not accepted else None,
                 now_us=now_us,
             )
+            self.repo.delete_cancel_target(uow, cancel_uid)
             self._commit_order_change(uow, old, n, emit_update=(not accepted))
+            uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
 
     def flush_deferred_cancels_for_order(self, order_uid: int) -> None:
         """Dispatch DEFERRED cancel requests once broker_order_id is known and account is READY/DEGRADED."""
@@ -980,6 +1200,8 @@ class OMS:
         readiness = self.agents.account_state(order.account_id)
         if link is None or readiness not in (AccountReadiness.READY, AccountReadiness.DEGRADED):
             return
+        if not link.rpc.has_capacity():
+            return  # stays DEFERRED; the 1 s periodic retry sends it once in-flight RPCs drain
 
         latest = deferred[-1]
         n = order.evolve()
@@ -990,6 +1212,7 @@ class OMS:
             for cr in deferred[:-1]:
                 self.repo.update_cancel_request(uow, cr.cancel_uid, state="ABANDONED", now_us=now_us)
             self.repo.update_cancel_request(uow, latest.cancel_uid, state="SENT", now_us=now_us)
+            self.repo.set_cancel_target(uow, latest.cancel_uid, _cancel_target(link))
             self._commit_order_change(uow, order, n, emit_update=False)
             uow.after_commit_io(
                 lambda: self._dispatch_cancel_to_agent(
@@ -1001,6 +1224,279 @@ class OMS:
         for o in list(self.orders.values()):
             if o.account_id == account_id and o.cancel_state is CancelState.DEFERRED:
                 self.flush_deferred_cancels_for_order(o.order_uid)
+
+    # ---- Cancel hardening: periodic retry and crash-recovery verification of SENT cancels (D15) ----
+
+    def cancel_tick(self) -> None:
+        """Called by the 100 ms ticker; runs at most every ``CANCEL_PERIOD_S``: redo failed reverts, verify
+        inherited SENT cancels and retry DEFERRED cancels on READY/DEGRADED accounts."""
+        now_m = self._clock.mono()
+        if self._last_cancel_tick_mono is not None and (now_m - self._last_cancel_tick_mono) < CANCEL_PERIOD_S:
+            return
+        self._last_cancel_tick_mono = now_m
+        for cancel_uid, order_uid in list(self._cancel_revert_pending.items()):
+            self._cancel_revert_pending.pop(cancel_uid, None)
+            self._revert_cancel_to_deferred(order_uid, cancel_uid)
+        ready = {
+            a.account_id
+            for a in self.router.all_accounts()
+            if self.agents.account_state(a.account_id) in (AccountReadiness.READY, AccountReadiness.DEGRADED)
+        }
+        if self._cancel_verify:
+            for account_id in sorted(ready):
+                self.verify_sent_cancels(account_id)
+        deferred = [
+            o.order_uid
+            for o in self.orders.values()
+            if o.cancel_state is CancelState.DEFERRED and not o.is_terminal and o.account_id in ready
+        ]
+        for order_uid in deferred:
+            self.flush_deferred_cancels_for_order(order_uid)
+
+    def verify_sent_cancels(self, account_id: str) -> None:
+        """D15 decision table for SENT cancels inherited from a previous process (after register reconciliation).
+
+        (a) order terminal -> settle; (b) CANCEL_PENDING -> keep SENT; (c) otherwise the anchor must equal the current
+        link's ``instance_id:instance_gen`` before ``sys.dispatch_status`` is consulted, else the outcome is uncertain.
+        Uncertain cancels are alerted/probed once and afterwards only settled when (a) holds.
+        """
+        acct = self.router.get(account_id)
+        for cancel_uid, order_uid in list(self._cancel_verify.items()):
+            order = self.get_or_load(order_uid)
+            if order is None:
+                self._forget_cancel(cancel_uid)
+                continue
+            if order.account_id != account_id:
+                continue
+            if order.is_terminal:
+                self._settle_sent_cancel(cancel_uid, order)
+                continue
+            if order.state is OrderState.CANCEL_PENDING:
+                continue
+            if cancel_uid in self._cancel_uncertain or cancel_uid in self._cancel_status_inflight:
+                continue
+            fails = self._cancel_status_failures.get(cancel_uid)
+            if fails is not None and self._clock.mono() < fails[1]:
+                continue
+            link = self.agents.current_link(acct.agent_id)
+            if link is None:
+                continue
+            anchor = self.repo.get_cancel_target(cancel_uid)
+            if anchor is None:
+                self._cancel_outcome_uncertain(cancel_uid, order_uid, "no_target")
+                continue
+            if anchor != _cancel_target(link):
+                self._cancel_outcome_uncertain(cancel_uid, order_uid, "target_changed")
+                continue
+            if self._spawn_bg is None:
+                continue
+            self._cancel_status_inflight.add(cancel_uid)
+            self._spawn_bg(self._query_cancel_status(cancel_uid, order_uid, link), f"cancel-verify-{cancel_uid}")
+
+    async def _query_cancel_status(self, cancel_uid: int, order_uid: int, link: AgentLink) -> None:
+        key = f"C:{cancel_uid}"
+        try:
+            raw = await link.rpc.call(
+                "sys.dispatch_status",
+                {"keys": [key]},
+                timeout_s=self.config.agent_listen.rpc_timeouts_ms.timeout_s("sys.dispatch_status"),
+            )
+            js = msgspec.convert(raw, DispatchStatusDTO, strict=False)
+        except asyncio.CancelledError:
+            self._cancel_status_inflight.discard(cancel_uid)
+            raise
+        except Exception as exc:
+            self._cancel_status_inflight.discard(cancel_uid)
+            log.warning("sys.dispatch_status for cancel %d failed: %s", cancel_uid, exc)
+            self._on_cancel_status_failed(cancel_uid, order_uid)
+            return
+        self._cancel_status_inflight.discard(cancel_uid)
+        self._cancel_status_failures.pop(cancel_uid, None)
+        self._apply_cancel_status(cancel_uid, order_uid, link, js)
+
+    def _on_cancel_status_failed(self, cancel_uid: int, order_uid: int) -> None:
+        if cancel_uid not in self._cancel_verify:
+            return
+        n_fail = self._cancel_status_failures.get(cancel_uid, (0, 0.0))[0] + 1
+        if n_fail >= CANCEL_STATUS_MAX_ATTEMPTS:
+            self._cancel_status_failures.pop(cancel_uid, None)
+            self._cancel_outcome_uncertain(cancel_uid, order_uid, "status_failed")
+            return
+        self._cancel_status_failures[cancel_uid] = (n_fail, self._clock.mono() + CANCEL_PERIOD_S * (2 ** (n_fail - 1)))
+
+    def _apply_cancel_status(self, cancel_uid: int, order_uid: int, link: AgentLink, js: DispatchStatusDTO) -> None:
+        if cancel_uid not in self._cancel_verify or cancel_uid in self._cancel_uncertain:
+            return
+        order = self.get_or_load(order_uid)
+        if order is None:
+            self._forget_cancel(cancel_uid)
+            return
+        if order.is_terminal:
+            self._settle_sent_cancel(cancel_uid, order)
+            return
+        if order.state is OrderState.CANCEL_PENDING:
+            return
+        acct = self.router.get(order.account_id)
+        if self.agents.current_link(acct.agent_id) is not link:
+            return  # link replaced while querying: re-evaluated against the new link next period
+        if js.instance_id != link.instance_id:
+            self._cancel_outcome_uncertain(cancel_uid, order_uid, "target_changed")
+            return
+        entry = js.entries.get(f"C:{cancel_uid}")
+        if entry is None:
+            if js.evicted == 0:
+                self._redispatch_unreceived_cancel(cancel_uid, order_uid)
+            else:
+                self._cancel_outcome_uncertain(cancel_uid, order_uid, "journal_evicted")
+            return
+        state = entry.state
+        if state in (JOURNAL_DONE_ERR, JOURNAL_DROPPED_STALE):
+            # Registered by the Agent but failed/dropped before (or inside) the host call: same path as a runtime
+            # error reply (E_BUSY "queue full" / DONE_ERR) -> FAILED, never resent automatically.
+            self._apply_cancel_rpc_result(
+                order_uid,
+                cancel_uid,
+                accepted=False,
+                err_code=E_QMT_CANCEL_FAILED,
+                err_msg=entry.err_msg or "agent queue full",
+            )
+        elif state == JOURNAL_DONE_OK:
+            self._cancel_outcome_uncertain(cancel_uid, order_uid, "done_ok_no_result")
+        elif state in (JOURNAL_RECEIVED, JOURNAL_DISPATCHING):
+            now_m = self._clock.mono()
+            first = self._cancel_pending_since.setdefault(cancel_uid, now_m)
+            if now_m - first >= self.config.agent_listen.rpc_timeouts_ms.timeout_s("cancel_order"):
+                self._cancel_outcome_uncertain(cancel_uid, order_uid, "pending_timeout")
+        else:
+            self._cancel_outcome_uncertain(cancel_uid, order_uid, "unknown_state")
+
+    def _redispatch_unreceived_cancel(self, cancel_uid: int, order_uid: int) -> None:
+        """Anchor matches the live link, its journal has no entry and never evicted: provably never delivered.
+
+        Latest request wins (as in ``flush_deferred_cancels_for_order``): when a newer cancel request for the order
+        already exists (e.g. created after the restart and flushed on READY before this status reply arrived), the
+        undelivered one is ABANDONED instead of resent and the order's ``cancel_state`` is left to the newer one.
+        """
+        superseded = False
+        try:
+            with UnitOfWork(self.db) as uow:
+                row = self.repo.get_cancel_request(cancel_uid)
+                if row is None or row.state != "SENT":
+                    return
+                now_us = self._clock.now_us()
+                superseded = self.repo.has_newer_cancel_request(order_uid, cancel_uid)
+                self.repo.update_cancel_request(
+                    uow, cancel_uid, state="ABANDONED" if superseded else "DEFERRED", now_us=now_us
+                )
+                self.repo.delete_cancel_target(uow, cancel_uid)
+                old = self.get_in_uow(uow, order_uid)
+                if (
+                    not superseded
+                    and old is not None
+                    and not old.is_terminal
+                    and old.cancel_state is CancelState.SENT
+                ):
+                    n = old.evolve()
+                    n.cancel_state = CancelState.DEFERRED
+                    n.updated_us = now_us
+                    self._commit_order_change(uow, old, n, emit_update=False)
+                uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
+        except Exception:
+            log.exception("re-queueing undelivered cancel %d failed", cancel_uid)
+            return
+        if not superseded:
+            self.flush_deferred_cancels_for_order(order_uid)
+
+    def _settle_sent_cancel(self, cancel_uid: int, order: Order) -> None:
+        try:
+            with UnitOfWork(self.db) as uow:
+                row = self.repo.get_cancel_request(cancel_uid)
+                if row is not None and row.state == "SENT":
+                    self.repo.update_cancel_request(
+                        uow, cancel_uid, state=_settled_cancel_state(order), now_us=self._clock.now_us()
+                    )
+                self.repo.delete_cancel_target(uow, cancel_uid)
+                uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
+        except Exception:
+            log.exception("settling SENT cancel %d failed", cancel_uid)
+
+    def _cancel_outcome_uncertain(self, cancel_uid: int, order_uid: int, reason: str) -> None:
+        """Keep SENT and the anchor, never resend; probe the order and alert exactly once per ``cancel_uid``."""
+        if cancel_uid in self._cancel_uncertain:
+            return
+        self._cancel_uncertain.add(cancel_uid)
+        self._cancel_pending_since.pop(cancel_uid, None)
+        self._cancel_status_failures.pop(cancel_uid, None)
+        if self._on_order_probe is not None:
+            try:
+                self._on_order_probe(order_uid)
+            except Exception:
+                log.exception("order probe for uncertain cancel %d failed", cancel_uid)
+        self.alerts.emit(
+            "CANCEL_OUTCOME_UNCERTAIN",
+            level="WARNING",
+            msg=f"outcome of cancel {cancel_uid} (order {order_uid}) unknown after restart: {reason}",
+            data={"order_uid": order_uid, "cancel_uid": cancel_uid, "reason": reason},
+        )
+
+    def _forget_cancel(self, cancel_uid: int) -> None:
+        self._cancel_verify.pop(cancel_uid, None)
+        self._cancel_uncertain.discard(cancel_uid)
+        self._cancel_pending_since.pop(cancel_uid, None)
+        self._cancel_status_failures.pop(cancel_uid, None)
+        self._cancel_revert_pending.pop(cancel_uid, None)
+
+    def cancel_orders_on_disconnect(
+        self, strategy_id: str, allowed_accounts: Collection[str]
+    ) -> DisconnectCancelReport:
+        """Grace-expiry decision (D15): freeze ``strategy_id``'s non-terminal orders and cancel each one in scope
+        with source ``DISCONNECT`` under a restricted context (rate-limit exempt, ``check_trade`` still applies)."""
+        allowed = frozenset(allowed_accounts)
+        ctx = CallerContext.internal(
+            f"nb-disconnect:{strategy_id}",
+            allowed_accounts=allowed,
+            allowed_owners=frozenset({strategy_id}),
+            can_trade=True,
+            observe_all=False,
+        )
+        items: list[DisconnectCancelItem] = []
+        counts = {"existing": 0, "sent": 0, "deferred": 0}
+        skipped: dict[str, int] = {}
+        for o in self.open_orders_for(strategy_id):
+            outcome: DisconnectOutcome
+            cancel_uid = 0
+            code: str | None = None
+            if o.account_id not in allowed:
+                outcome, code = "skipped", DISCONNECT_OUT_OF_SCOPE
+            elif o.cancel_state in (CancelState.SENT, CancelState.ACCEPTED):
+                outcome = "existing"
+            else:
+                try:
+                    res = self.cancel_order(ctx, o.account_id, order_uid=o.order_uid, source="DISCONNECT")
+                except GatewayError as exc:
+                    outcome, code = "skipped", exc.code
+                else:
+                    cancel_uid = res.cancel_uid
+                    if res.cancel_uid == 0:
+                        outcome = "existing"
+                    elif res.cancel_state is CancelState.SENT:
+                        outcome = "sent"
+                    else:
+                        outcome = "deferred"
+            if outcome == "skipped":
+                assert code is not None
+                skipped[code] = skipped.get(code, 0) + 1
+            else:
+                counts[outcome] += 1
+            items.append(DisconnectCancelItem(o.order_uid, o.account_id, outcome, cancel_uid, code))
+        return DisconnectCancelReport(
+            strategy_id=strategy_id,
+            items=items,
+            existing=counts["existing"],
+            sent=counts["sent"],
+            deferred=counts["deferred"],
+            skipped=skipped,
+        )
 
     def cancel_all(
         self,

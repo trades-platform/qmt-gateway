@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":6,"m":"query_trades","p":{"account_id":"htsc_stock_01","order_uid":1,"trading_day":"20261202","limit":50}}

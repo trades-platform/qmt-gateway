@@ -54,6 +54,9 @@ class CancelRequestRow:
     updated_us: int
 
 
+CANCEL_TARGET_PREFIX: str = "cancel_target:"
+
+
 @dataclass(slots=True)
 class RiskSwitchRow:
     scope: str
@@ -75,6 +78,140 @@ class StoredEventRow:
     trading_day: str
     ts_us: int
     payload_json: str
+
+
+# ---- Event retention / seq-epoch guard metadata (D13; zero DDL: keys in the existing `meta` table) ----
+
+EV_LOW_PREFIX: str = "ev_low:"
+SEQ_HEAD_PREFIX: str = "seq_head:"
+SEQ_GUARD_KEY: str = "nb_seq_guard"
+SEQ_GUARD_MISMATCH_MSG: str = "event sequence guard mismatch: run tools/rotate_seq_epoch.py"
+
+
+@dataclass(slots=True)
+class EventPruneBatch:
+    deleted: int
+    ev_low: dict[str, int]  # accounts whose persisted retention lower bound was written in this batch
+
+
+@dataclass(frozen=True, slots=True)
+class SeqGuardViolation:
+    account_id: str
+    check: str  # "G1" | "G2" | "G3"
+    detail: str
+
+
+def _upsert_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def read_meta_prefixed(conn: sqlite3.Connection, prefix: str) -> dict[str, str]:
+    """``{suffix: value}`` for every ``meta`` key starting with ``prefix`` (PK range scan, no LIKE wildcards)."""
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    rows = conn.execute("SELECT key, value FROM meta WHERE key >= ? AND key < ?", (prefix, upper)).fetchall()
+    return {str(r[0])[len(prefix) :]: str(r[1]) for r in rows}
+
+
+def parse_seq_head(value: str) -> tuple[int, int] | None:
+    seq_s, sep, ts_s = value.partition(":")
+    if not sep:
+        return None
+    try:
+        return int(seq_s), int(ts_s)
+    except ValueError:
+        return None
+
+
+def _parse_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def event_head_rows(conn: sqlite3.Connection) -> dict[str, tuple[int, int, int]]:
+    """``{account_id: (head_seq, head_ts_us, min_seq)}`` for every account that has event rows."""
+    rows = conn.execute(
+        "SELECT h.account_id, h.max_seq, h.min_seq, e.ts_us FROM ("
+        "SELECT account_id, MAX(seq) AS max_seq, MIN(seq) AS min_seq FROM account_events GROUP BY account_id"
+        ") h JOIN account_events e ON e.account_id = h.account_id AND e.seq = h.max_seq"
+    ).fetchall()
+    return {str(r[0]): (int(r[1]), int(r[3]), int(r[2])) for r in rows}
+
+
+def count_events_in(conn: sqlite3.Connection, account_id: str, lo_seq: int, hi_seq: int) -> int:
+    if lo_seq > hi_seq:
+        return 0
+    row = conn.execute(
+        "SELECT COUNT(*) FROM account_events WHERE account_id = ? AND seq >= ? AND seq <= ?",
+        (account_id, lo_seq, hi_seq),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def check_seq_guard(conn: sqlite3.Connection) -> list[SeqGuardViolation]:
+    """Startup/rotation guard (D13) for every account with a ``seq_head``/``ev_low`` key.
+
+    G1: the ``seq_head`` row still exists with the recorded ``ts_us`` and ``head >= seq_g``;
+    G2: ``ev_low <= head + 1``; G3: ``[ev_low, head]`` is contiguous (``ev_low`` falls back to ``MIN(seq)``).
+    """
+    heads = event_head_rows(conn)
+    seq_heads = read_meta_prefixed(conn, SEQ_HEAD_PREFIX)
+    ev_lows = read_meta_prefixed(conn, EV_LOW_PREFIX)
+    out: list[SeqGuardViolation] = []
+    for acc in sorted(set(seq_heads) | set(ev_lows)):
+        head, _head_ts, min_seq = heads.get(acc, (0, 0, 0))
+        raw_guard = seq_heads.get(acc)
+        if raw_guard is not None:
+            parsed = parse_seq_head(raw_guard)
+            if parsed is None:
+                out.append(SeqGuardViolation(acc, "G1", f"malformed seq_head {raw_guard!r}"))
+            else:
+                seq_g, ts_g = parsed
+                row = conn.execute(
+                    "SELECT ts_us FROM account_events WHERE account_id = ? AND seq = ?", (acc, seq_g)
+                ).fetchone()
+                if row is None:
+                    out.append(SeqGuardViolation(acc, "G1", f"guard row seq={seq_g} is missing"))
+                elif int(row[0]) != ts_g:
+                    out.append(SeqGuardViolation(acc, "G1", f"guard row seq={seq_g} has a different ts_us"))
+                elif head < seq_g:
+                    out.append(SeqGuardViolation(acc, "G1", f"head {head} < guard seq {seq_g}"))
+        raw_low = ev_lows.get(acc)
+        low = _parse_int(raw_low) if raw_low is not None else (min_seq if head > 0 else None)
+        if raw_low is not None and (low is None or low < 1):
+            out.append(SeqGuardViolation(acc, "G2", f"malformed ev_low {raw_low!r}"))
+            continue
+        if low is None:
+            continue
+        if low > head + 1:
+            out.append(SeqGuardViolation(acc, "G2", f"ev_low {low} > head + 1 = {head + 1}"))
+            continue
+        if count_events_in(conn, acc, low, head) != head - low + 1:
+            out.append(SeqGuardViolation(acc, "G3", f"seq range [{low}, {head}] is not contiguous"))
+    return out
+
+
+def rewrite_seq_guard(conn: sqlite3.Connection) -> None:
+    """Re-point every ``seq_head:<acc>`` at the current head row (deleting keys of accounts without events) and
+    mark the database as guarded. The caller owns the surrounding transaction."""
+    heads = event_head_rows(conn)
+    current = read_meta_prefixed(conn, SEQ_HEAD_PREFIX)
+    for acc, (head, head_ts, _min_seq) in heads.items():
+        value = f"{head}:{head_ts}"
+        if current.get(acc) != value:
+            _upsert_meta(conn, SEQ_HEAD_PREFIX + acc, value)
+    for acc in current:
+        if acc not in heads:
+            conn.execute("DELETE FROM meta WHERE key = ?", (SEQ_HEAD_PREFIX + acc,))
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (SEQ_GUARD_KEY,)).fetchone()
+    if row is None or str(row[0]) != "1":
+        _upsert_meta(conn, SEQ_GUARD_KEY, "1")
 
 
 def _row_to_order(row: sqlite3.Row) -> Order:
@@ -612,7 +749,11 @@ class GatewayRepo:
         states: Iterable[str] | None = None,
         limit: int = 500,
         offset: int = 0,
+        account_ids: Iterable[str] | None = None,
+        strategy_ids: Iterable[str] | None = None,
     ) -> list[Order]:
+        """``account_ids``/``strategy_ids`` push caller scope into SQL (``IN``) so it applies before LIMIT/OFFSET;
+        an empty collection matches nothing."""
         clauses: list[str] = []
         params: list[Any] = []
         if account_id is not None:
@@ -621,6 +762,14 @@ class GatewayRepo:
         if strategy_id is not None:
             clauses.append("strategy_id = ?")
             params.append(strategy_id)
+        for column, values in (("account_id", account_ids), ("strategy_id", strategy_ids)):
+            if values is None:
+                continue
+            vals = sorted(set(values))
+            if not vals:
+                return []
+            clauses.append(f"{column} IN ({','.join('?' for _ in vals)})")
+            params.extend(vals)
         if symbol is not None:
             clauses.append("symbol = ?")
             params.append(symbol)
@@ -776,7 +925,12 @@ class GatewayRepo:
         trading_day: str | None = None,
         limit: int = 500,
         offset: int = 0,
+        account_ids: Iterable[str] | None = None,
+        strategy_ids: Iterable[str] | None = None,
+        linked_only: bool = False,
     ) -> list[TradeReport]:
+        """``account_ids``/``strategy_ids`` (owner of the linked order) are pushed into SQL before LIMIT/OFFSET (an
+        empty collection matches nothing); ``linked_only`` drops trades not linked to a Gateway order."""
         clauses: list[str] = []
         params: list[Any] = []
         if account_id is not None:
@@ -788,6 +942,16 @@ class GatewayRepo:
         if strategy_id is not None:
             clauses.append("o.strategy_id = ?")
             params.append(strategy_id)
+        for column, values in (("t.account_id", account_ids), ("o.strategy_id", strategy_ids)):
+            if values is None:
+                continue
+            vals = sorted(set(values))
+            if not vals:
+                return []
+            clauses.append(f"{column} IN ({','.join('?' for _ in vals)})")
+            params.extend(vals)
+        if linked_only:
+            clauses.append("t.order_uid IS NOT NULL")
         if symbol is not None:
             clauses.append("t.symbol = ?")
             params.append(symbol)
@@ -879,6 +1043,42 @@ class GatewayRepo:
         ).fetchall()
         return [self._row_to_cancel(r) for r in rows]
 
+    def get_cancel_request(self, cancel_uid: int) -> CancelRequestRow | None:
+        row = self.db.conn.execute("SELECT * FROM cancel_requests WHERE cancel_uid=?", (cancel_uid,)).fetchone()
+        return self._row_to_cancel(row) if row is not None else None
+
+    def list_cancels_in_state(self, state: str) -> list[CancelRequestRow]:
+        rows = self.db.conn.execute(
+            "SELECT * FROM cancel_requests WHERE state=? ORDER BY cancel_uid ASC",
+            (state,),
+        ).fetchall()
+        return [self._row_to_cancel(r) for r in rows]
+
+    def has_newer_cancel_request(self, order_uid: int, cancel_uid: int) -> bool:
+        row = self.db.conn.execute(
+            "SELECT 1 FROM cancel_requests WHERE order_uid=? AND cancel_uid>? LIMIT 1",
+            (order_uid, cancel_uid),
+        ).fetchone()
+        return row is not None
+
+    # Delivery-target anchor of a SENT cancel (D15; zero DDL): meta('cancel_target:<cancel_uid>') =
+    # "<instance_id>:<instance_gen>", written in the UoW that sets SENT and deleted in the UoW that leaves SENT.
+
+    def set_cancel_target(self, uow: UnitOfWork, cancel_uid: int, target: str) -> None:
+        uow.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (f"{CANCEL_TARGET_PREFIX}{cancel_uid}", target),
+        )
+
+    def delete_cancel_target(self, uow: UnitOfWork, cancel_uid: int) -> None:
+        uow.execute("DELETE FROM meta WHERE key = ?", (f"{CANCEL_TARGET_PREFIX}{cancel_uid}",))
+
+    def get_cancel_target(self, cancel_uid: int) -> str | None:
+        row = self.db.conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (f"{CANCEL_TARGET_PREFIX}{cancel_uid}",)
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
     @staticmethod
     def _row_to_cancel(row: sqlite3.Row) -> CancelRequestRow:
         return CancelRequestRow(
@@ -968,6 +1168,8 @@ class GatewayRepo:
     # ---- Account Events ----
 
     def load_event_heads(self) -> tuple[dict[str, int], dict[tuple[str, str | None], int], dict[str, int]]:
+        """Heads and owner watermarks from the (never pruned) watermark rows; ``retention_low`` prefers the
+        persisted ``meta('ev_low:<acc>')`` and falls back to ``MIN(seq)``."""
         head: dict[str, int] = {}
         retention_low: dict[str, int] = {}
         for r in self.db.conn.execute(
@@ -976,6 +1178,10 @@ class GatewayRepo:
             acc = str(r["account_id"])
             head[acc] = int(r["max_seq"])
             retention_low[acc] = int(r["min_seq"])
+        for acc, raw in read_meta_prefixed(self.db.conn, EV_LOW_PREFIX).items():
+            low = _parse_int(raw)
+            if low is not None and low >= 1:
+                retention_low[acc] = low
 
         owner_last: dict[tuple[str, str | None], int] = {}
         for r in self.db.conn.execute(
@@ -986,6 +1192,21 @@ class GatewayRepo:
             owner_last[(str(r["account_id"]), owner)] = int(r["max_seq"])
         return head, owner_last, retention_low
 
+    def verify_and_refresh_seq_guard(self) -> list[SeqGuardViolation]:
+        """Startup epoch guard (D13): first open initialises the guard; later opens verify G1–G3 and, only when
+        all pass, re-point ``seq_head:*`` at the current heads. Returns the violations (nothing written then)."""
+        conn = self.db.conn
+        if conn.execute("SELECT 1 FROM meta WHERE key = ?", (SEQ_GUARD_KEY,)).fetchone() is not None:
+            violations = check_seq_guard(conn)
+            if violations:
+                return violations
+        with UnitOfWork(self.db):
+            rewrite_seq_guard(conn)
+        return []
+
+    def upsert_seq_head(self, uow: UnitOfWork, account_id: str, seq: int, ts_us: int) -> None:
+        _upsert_meta(uow.db.conn, SEQ_HEAD_PREFIX + account_id, f"{seq}:{ts_us}")
+
     def read_events_range(
         self,
         account_id: str,
@@ -993,13 +1214,24 @@ class GatewayRepo:
         hi_seq: int,
         *,
         owner: str | None = None,
+        owners: frozenset[str] | None = None,
+        exclude_null_owner: bool = False,
         limit: int | None = None,
     ) -> list[StoredEventRow]:
+        """Rows in ``[lo_seq, hi_seq]`` ascending; ``owners``/``exclude_null_owner`` push visibility into SQL so
+        ``limit`` bounds the rows materialised."""
         params: list[Any] = [account_id, lo_seq, hi_seq]
         owner_clause = ""
         if owner is not None:
             owner_clause = " AND owner_strategy_id = ?"
             params.append(owner)
+        if owners is not None:
+            if not owners:
+                return []
+            owner_clause += f" AND owner_strategy_id IN ({','.join('?' * len(owners))})"
+            params.extend(sorted(owners))
+        if exclude_null_owner:
+            owner_clause += " AND owner_strategy_id IS NOT NULL"
         limit_clause = ""
         if limit is not None:
             limit_clause = " LIMIT ?"
@@ -1025,20 +1257,42 @@ class GatewayRepo:
             for r in rows
         ]
 
-    def prune_old_events_batch(self, uow: UnitOfWork, cutoff_trading_day: str, batch_size: int = 5000) -> int:
-        cur = uow.execute(
+    def prune_old_events_batch(
+        self, uow: UnitOfWork, cutoff_trading_day: str, batch_size: int = 5000
+    ) -> EventPruneBatch:
+        """Delete up to ``batch_size`` events older than the cutoff, never a watermark row (the max-``seq`` row of
+        each ``(account_id, owner_strategy_id)``), and persist ``ev_low:<acc> = max(old, maxdel + 1)`` in the
+        same transaction (D13)."""
+        rows = uow.execute(
             """
-            DELETE FROM account_events
-            WHERE (account_id, seq) IN (
-                SELECT account_id, seq FROM account_events
-                WHERE trading_day < ?
-                ORDER BY trading_day ASC, account_id ASC, seq ASC
-                LIMIT ?
-            )
+            SELECT e.account_id, e.seq FROM account_events e
+            WHERE e.trading_day < ?
+              AND e.seq < (
+                SELECT MAX(w.seq) FROM account_events w
+                WHERE w.account_id = e.account_id AND w.owner_strategy_id IS e.owner_strategy_id
+              )
+            ORDER BY e.trading_day ASC, e.account_id ASC, e.seq ASC
+            LIMIT ?
             """,
             (cutoff_trading_day, batch_size),
-        )
-        return int(cur.rowcount)
+        ).fetchall()
+        if not rows:
+            return EventPruneBatch(deleted=0, ev_low={})
+        keys = [(str(r[0]), int(r[1])) for r in rows]
+        max_deleted: dict[str, int] = {}
+        for acc, seq in keys:
+            if seq > max_deleted.get(acc, 0):
+                max_deleted[acc] = seq
+        uow.db.conn.executemany("DELETE FROM account_events WHERE account_id = ? AND seq = ?", keys)
+        new_lows: dict[str, int] = {}
+        for acc, maxdel in max_deleted.items():
+            row = uow.execute("SELECT value FROM meta WHERE key = ?", (EV_LOW_PREFIX + acc,)).fetchone()
+            old = _parse_int(str(row[0])) if row is not None else None
+            low = max(old or 0, maxdel + 1)
+            if old != low:
+                _upsert_meta(uow.db.conn, EV_LOW_PREFIX + acc, str(low))
+            new_lows[acc] = low
+        return EventPruneBatch(deleted=len(keys), ev_low=new_lows)
 
     # ---- Risk Switches ----
 
