@@ -180,8 +180,11 @@ class CreditAsset(msgspec.Struct, kw_only=True, omit_defaults=True):
     used_slo_sell_balance_e4: int | None = None
     surplus_slo_sell_balance_e4: int | None = None
     collateral_buy_available_e4: int | None = None
+    # m_dFinFee/m_dSloFee (CCreditDetail 查柜台口径) only; "ACCOUNT" rows lack them -> None
     fin_fee_e4: int | None = None
     slo_fee_e4: int | None = None
+    fin_interest_e4: int | None = None
+    slo_interest_e4: int | None = None
     withdrawable_e4: int | None = None
     obs_us: int
 
@@ -198,6 +201,12 @@ class CreditDebt(msgspec.Struct, kw_only=True, omit_defaults=True):
     orig_amount_e4: int | None = None
     remaining_amount_e4: int | None = None
     interest_e4: int | None = None
+    repaid_amount_e4: int | None = None
+    total_interest_e4: int | None = None
+    repaid_interest_e4: int | None = None
+    rate_bp: int | None = None
+    renewal_status: int | None = None  # raw QMT m_eCompactRenewalStatus (48..54); independent of compact status
+    defer_times: int | None = None
 
 
 class QuoteSnapshot(msgspec.Struct, kw_only=True, omit_defaults=True):

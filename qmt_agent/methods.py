@@ -34,6 +34,8 @@ from qmt_agent.normalize import (
     _yyyymmdd,
     clean_sysid,
     dataframe_to_table,
+    debt_identity_mismatches,
+    debt_rates_out_of_range,
     filter_open_compacts,
     normalize_account,
     normalize_debt,
@@ -589,8 +591,8 @@ def m_query_account(rt, p):
         if p["account_type"] == "CREDIT":
             raw_debts = list(rt.backend.get_credit_debts(p["broker_account_id"]) or [])
             debts = [normalize_debt(d) for d in raw_debts]
-            _note_credit_debts(rt, raw_debts, debts, account=account)
             kept, dropped = filter_open_compacts(debts)
+            _note_credit_debts(rt, raw_debts, debts, account=account, kept=kept)
             for d in kept:
                 if not d.get("name") and d.get("symbol"):
                     d["name"] = _lookup_inst_name(rt, d["symbol"])
@@ -602,10 +604,11 @@ def m_query_account(rt, p):
     return out
 
 
-def _note_credit_debts(rt, raw_rows, rows, account=None):
+def _note_credit_debts(rt, raw_rows, rows, account=None, kept=None):
     """One-shot (per AgentRuntime and reason) WARNING log + CREDIT_DEBTS_DEGRADED alert for the credit-debt failure
     modes invisible in the result (#11, V-02/VERIFY-11). Type/attribute names only, never values, account numbers or
-    amounts; never fails the RPC."""
+    amounts; never fails the RPC. Shape/empty checks use all rows; identity/rate checks run on kept (open) rows only
+    (#21)."""
     notes = getattr(rt, "_credit_debt_notes", None)
     if notes is None:
         return
@@ -652,6 +655,25 @@ def _note_credit_debts(rt, raw_rows, rows, account=None):
                 % (src_val,),
                 {"source": src_val},
             ))
+        open_rows = rows if kept is None else kept
+        if "identity_mismatch" not in notes and open_rows:
+            checked, bal_bad, int_bad = debt_identity_mismatches(open_rows)
+            if bal_bad or int_bad:
+                found.append((
+                    "identity_mismatch",
+                    "credit debt rows break counter identity business = repaid + unpaid: balance=%d interest=%d "
+                    "of %d checked FIN rows (source=%s)" % (bal_bad, int_bad, checked, src_val),
+                    {"rows": checked, "balance_mismatch": bal_bad, "interest_mismatch": int_bad, "source": src_val},
+                ))
+        if "rate_out_of_range" not in notes and open_rows:
+            rated, bad = debt_rates_out_of_range(open_rows)
+            if bad:
+                found.append((
+                    "rate_out_of_range",
+                    "credit debt year_rate outside [0, 1] on %d of %d rows; rate_bp left null (possible percent unit)"
+                    % (bad, rated),
+                    {"rows": rated, "out_of_range": bad},
+                ))
         for reason, msg, extra in found:
             if reason in notes:
                 continue

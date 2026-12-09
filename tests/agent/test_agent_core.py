@@ -15,14 +15,147 @@ from qmt_agent.constants import (
     E_UNSUPPORTED_QUOTE_LEVEL,
     PROTOCOL_VERSION,
 )
-from qmt_agent.methods import RpcError, _etf_missing_name_symbols, get_method, list_methods, validate
+from qmt_agent.methods import (
+    DEBTS_SRC_UNCLOSED,
+    RpcError,
+    _etf_missing_name_symbols,
+    _note_credit_debts,
+    get_method,
+    list_methods,
+    m_query_account,
+    validate,
+)
 from qmt_agent.normalize import (
+    debt_identity_mismatches,
+    debt_rates_out_of_range,
+    filter_open_compacts,
+    normalize_account,
     normalize_debt,
     normalize_order,
     normalize_position,
     normalize_quote_row,
     normalize_trade,
 )
+
+_DBL_MAX = sys.float_info.max
+
+
+class _UnclosedCompact(object):
+    """Slotted stand-in for CStkUnclosedCompacts, modelled on the 2026-12-08 Huatai live sample (#21).
+
+    Unset slots raise AttributeError like a host object lacking that member.
+    """
+
+    __slots__ = (
+        "m_strAccountID",
+        "m_strExchangeID",
+        "m_strInstrumentID",
+        "m_eCompactType",
+        "m_eCashgroupProp",
+        "m_nOpenDate",
+        "m_nBusinessVol",
+        "m_nRealCompactVol",
+        "m_nRetEndDate",
+        "m_dBusinessBalance",
+        "m_dBusinessFare",
+        "m_dRealCompactBalance",
+        "m_dRealCompactFare",
+        "m_dRepaidFare",
+        "m_dRepaidBalance",
+        "m_strCompactId",
+        "m_strEntrustNo",
+        "m_nEntrustVol",
+        "m_dEntrustPrice",
+        "m_dEntrustBalance",
+        "m_eCompactRenewalStatus",
+        "m_nDeferTimes",
+        "m_dYearRate",
+    )
+
+    SAMPLE = {
+        "m_strAccountID": "8880002",
+        "m_strExchangeID": "SZ",
+        "m_strInstrumentID": "000001",
+        "m_eCompactType": 48,
+        "m_eCashgroupProp": 48,
+        "m_nOpenDate": 20261020,
+        "m_nBusinessVol": 2000,
+        "m_nRealCompactVol": 0,
+        "m_nRetEndDate": 20270420,
+        "m_dBusinessBalance": 18669.77,
+        "m_dBusinessFare": 31.64,
+        "m_dRealCompactBalance": 8000.0,
+        "m_dRealCompactFare": 17.05,
+        "m_dRepaidFare": 14.59,
+        "m_dRepaidBalance": 10669.77,
+        "m_strCompactId": "C20261020000123",
+        "m_strEntrustNo": "E0001",
+        "m_nEntrustVol": 2000,
+        "m_dEntrustPrice": 9.33,
+        "m_dEntrustBalance": 18660.0,
+        "m_eCompactRenewalStatus": 48,
+        "m_nDeferTimes": 0,
+        "m_dYearRate": 0.0329,
+    }
+
+    def __init__(self, **over):
+        vals = dict(self.SAMPLE)
+        vals.update(over)
+        for name in self.__slots__:
+            if vals.get(name, None) is not None:
+                setattr(self, name, vals[name])
+
+
+class _HostObj(object):
+    def __init__(self, **attrs):
+        self.__dict__.update(attrs)
+
+
+class _FakeLog(object):
+    def __init__(self):
+        self.records = []
+
+    def warning(self, fmt, *args):
+        self.records.append(fmt % args if args else fmt)
+
+    def debug(self, fmt, *args, **kwargs):
+        self.records.append(fmt % args if args else fmt)
+
+
+class _FakeBackend(object):
+    def __init__(self, account_rows=(), debt_rows=()):
+        self.account_rows = list(account_rows)
+        self.debt_rows = list(debt_rows)
+
+    def credit_debts_source(self):
+        return DEBTS_SRC_UNCLOSED
+
+    def get_trade_detail_data(self, broker_account_id, account_type, kind):
+        return list(self.account_rows) if kind == "ACCOUNT" else []
+
+    def get_credit_debts(self, broker_account_id):
+        return list(self.debt_rows)
+
+    def has_api(self, name):
+        return False
+
+
+class _FakeLink(object):
+    def aseq_head(self):
+        return 1
+
+
+class _FakeRt(object):
+    def __init__(self, backend):
+        self.backend = backend
+        self.link = _FakeLink()
+        self.config = None
+        self.log = _FakeLog()
+        self.alerts = []
+        self._credit_debt_notes = set()
+
+    def queue_alert(self, code, msg="", level="WARNING", data=None, merge=None):
+        self.alerts.append({"code": code, "msg": msg, "level": level, "data": data})
 
 
 class _DummyScalar(object):
@@ -365,6 +498,214 @@ class TestAgentCore(unittest.TestCase):
             _etf_missing_name_symbols(["510300.sh", {"code": "159915.SZ"}, {"code": "600000.SH", "name": "浦发银行"}]),
             ["510300.SH", "159915.SZ"],
         )
+
+    def test_i21_normalize_debt_unclosed_compacts_sample(self):
+        d = normalize_debt(_UnclosedCompact())
+        self.assertEqual(d["symbol"], "000001.SZ")
+        self.assertEqual(d["compact_type"], 48)
+        self.assertIsNone(d["compact_status"])
+        self.assertEqual(d["year_rate"], 0.0329)
+        self.assertEqual(d["repaid_balance"], 10669.77)
+        self.assertEqual(d["repaid_interest"], 14.59)
+        self.assertEqual(d["business_interest"], 31.64)
+        self.assertEqual(d["real_compact_interest"], 17.05)
+        self.assertEqual(d["renewal_status"], 48)
+        self.assertEqual(d["defer_times"], 0)
+        self.assertEqual(debt_identity_mismatches([d]), (1, 0, 0))
+
+        legacy = normalize_debt({"m_strCompactId": "C1", "m_eCompactType": 48, "m_dBusinessBalance": 1.0})
+        for key in ("year_rate", "repaid_balance", "repaid_interest", "business_interest", "renewal_status",
+                    "defer_times"):
+            self.assertIsNone(legacy[key], key)
+        spelled = normalize_debt({"year_rate": 0.05, "repaid_interest": 1.5, "renewal_status": 49, "defer_times": 2})
+        self.assertEqual(
+            (spelled["year_rate"], spelled["repaid_interest"], spelled["renewal_status"], spelled["defer_times"]),
+            (0.05, 1.5, 49, 2),
+        )
+
+    def test_i21_renewal_status_isolated(self):
+        for code in (50, 51, 52, 53):
+            d = normalize_debt(_UnclosedCompact(m_eCompactRenewalStatus=code))
+            self.assertIsNone(d["compact_status"], code)
+            self.assertEqual(d["renewal_status"], code)
+            kept, dropped = filter_open_compacts([d])
+            self.assertEqual((len(kept), dropped), (1, 0), code)
+
+    def test_i21_debt_sentinels_and_bounds(self):
+        for bad in (_DBL_MAX, -_DBL_MAX, float("nan")):
+            d = normalize_debt(
+                _UnclosedCompact(m_dYearRate=bad, m_dRepaidBalance=bad, m_dRepaidFare=bad, m_dBusinessFare=bad)
+            )
+            for key in ("year_rate", "repaid_balance", "repaid_interest", "business_interest"):
+                self.assertIsNone(d[key], (key, bad))
+        zero = normalize_debt(_UnclosedCompact(m_dYearRate=0.0, m_dRepaidFare=0.0))
+        self.assertIsNotNone(zero["year_rate"])
+        self.assertEqual(zero["year_rate"], 0.0)
+        self.assertEqual(zero["repaid_interest"], 0.0)
+        for bad in (2147483647, -1, 1000):
+            self.assertIsNone(normalize_debt(_UnclosedCompact(m_nDeferTimes=bad))["defer_times"], bad)
+        self.assertEqual(normalize_debt(_UnclosedCompact(m_nDeferTimes=999))["defer_times"], 999)
+        for bad in (2147483647, -1, 256):
+            self.assertIsNone(normalize_debt(_UnclosedCompact(m_eCompactRenewalStatus=bad))["renewal_status"], bad)
+
+    def test_i21_normalize_account_interest_and_no_shadowing(self):
+        acct = normalize_account(
+            _HostObj(
+                m_strAccountID="8880002",
+                m_nAccountType=3,
+                m_dInstrumentValue=_DBL_MAX,
+                m_dStockValue=123.45,
+                m_dBalance=_DBL_MAX,
+                m_dAsset=999.0,
+                m_dFinCompactInterest=1161.19,
+                m_dSloCompactInterest=0.0,
+            )
+        )
+        self.assertEqual(acct["broker_account_id"], "8880002")
+        self.assertEqual(acct["account_type"], "CREDIT")
+        self.assertEqual(acct["market_value"], 123.45)
+        self.assertEqual(acct["total_asset"], 999.0)
+        self.assertEqual(acct["fin_interest"], 1161.19)
+        self.assertIsNotNone(acct["slo_interest"])
+        self.assertEqual(acct["slo_interest"], 0.0)
+        self.assertIsNone(acct["fin_fee"])
+        self.assertIsNone(acct["slo_fee"])
+        # A usable first spelling (including 0.0 and negatives) still wins; an all-sentinel field stays null.
+        first = normalize_account(
+            _HostObj(
+                m_dBalance=0.0,
+                m_dAsset=999.0,
+                m_dPositionProfit=-12.5,
+                m_dFloatProfit=99.0,
+                m_dFinCompactInterest=_DBL_MAX,
+            )
+        )
+        self.assertEqual(first["total_asset"], 0.0)
+        self.assertEqual(first["position_profit"], -12.5)
+        self.assertIsNone(first["fin_interest"])
+        self.assertIsNone(normalize_account(_HostObj(m_dInstrumentValue=_DBL_MAX))["market_value"])
+        self.assertEqual(normalize_account({"fin_interest": 1.0, "slo_interest": 2.0})["fin_interest"], 1.0)
+        self.assertEqual(
+            set(normalize_account({})),
+            {
+                "broker_account_id", "account_type", "total_asset", "available", "frozen", "market_value",
+                "withdrawable", "position_profit", "commission", "net_asset", "total_debt", "fin_debt", "slo_debt",
+                "slo_market_value", "maintenance_ratio", "available_margin", "fin_quota_max", "fin_quota_enable",
+                "fin_quota_used", "slo_quota_max", "slo_quota_enable", "slo_quota_used", "slo_sell_balance",
+                "used_slo_sell_balance", "surplus_slo_sell_balance", "assure_enbuy_balance", "fin_fee", "slo_fee",
+                "fin_interest", "slo_interest",
+            },
+        )
+
+    def test_i21_identity_tolerance_and_scope(self):
+        def row(**kw):
+            base = {
+                "compact_type": 48,
+                "business_balance": 100.0,
+                "repaid_balance": 60.0,
+                "real_compact_balance": 40.0,
+                "business_interest": 31.64,
+                "repaid_interest": 14.59,
+                "real_compact_interest": 17.05,
+            }
+            base.update(kw)
+            return base
+
+        self.assertEqual(debt_identity_mismatches([row()]), (1, 0, 0))
+        self.assertEqual(debt_identity_mismatches([row(real_compact_balance=39.99)]), (1, 0, 0))
+        self.assertEqual(debt_identity_mismatches([row(real_compact_balance=39.98)]), (1, 1, 0))
+        self.assertEqual(debt_identity_mismatches([row(repaid_interest=14.57)]), (1, 0, 1))
+        self.assertEqual(
+            debt_identity_mismatches([row(compact_type=0, real_compact_balance=39.98, real_compact_interest=17.0)]),
+            (1, 1, 1),
+        )
+        off = {"real_compact_balance": -60.0, "real_compact_interest": 100.0}
+        self.assertEqual(
+            debt_identity_mismatches([row(compact_type=ct, **off) for ct in (49, 1, None, 7)]),
+            (0, 0, 0),
+        )
+        self.assertEqual(debt_identity_mismatches([row(repaid_balance=None, business_interest=None)]), (0, 0, 0))
+        self.assertEqual(debt_identity_mismatches([row(repaid_balance=None, real_compact_interest=0.0)]), (1, 0, 1))
+
+        self.assertEqual(
+            debt_rates_out_of_range([{"year_rate": 0.0329}, {"year_rate": 0.0}, {"year_rate": 1.0}, {"year_rate": None},
+                                     {}]),
+            (3, 0),
+        )
+        self.assertEqual(
+            debt_rates_out_of_range([{"year_rate": 3.29}, {"year_rate": -0.01}, {"year_rate": 0.0329}]),
+            (3, 2),
+        )
+
+    def test_i21_note_credit_debts_one_shot_and_redacted(self):
+        rt = _FakeRt(_FakeBackend())
+        raw = [_UnclosedCompact(m_strCompactId="C2"), _UnclosedCompact(m_dRealCompactBalance=7999.98)]
+        rows = [normalize_debt(r) for r in raw]
+        kept, _ = filter_open_compacts(rows)
+        _note_credit_debts(rt, raw, rows, account=None, kept=kept)
+        self.assertEqual(len(rt.alerts), 1)
+        alert = rt.alerts[0]
+        self.assertEqual(alert["code"], "CREDIT_DEBTS_DEGRADED")
+        self.assertEqual(alert["level"], "WARNING")
+        self.assertEqual(
+            alert["data"],
+            {
+                "reason": "identity_mismatch",
+                "rows": 2,
+                "balance_mismatch": 1,
+                "interest_mismatch": 0,
+                "source": DEBTS_SRC_UNCLOSED,
+            },
+        )
+        blob = repr(rt.alerts) + repr(rt.log.records)
+        for secret in ("8880002", "C20261020000123", "000001", "18669.77", "10669.77", "7999.98", "0.0329"):
+            self.assertNotIn(secret, blob)
+
+        _note_credit_debts(rt, raw, rows, account=None, kept=kept)
+        self.assertEqual(len(rt.alerts), 1)
+
+        pct = [normalize_debt(_UnclosedCompact(m_dYearRate=3.29))]
+        _note_credit_debts(rt, pct, pct, account=None, kept=pct)
+        self.assertEqual(len(rt.alerts), 2)
+        self.assertEqual(rt.alerts[1]["data"], {"reason": "rate_out_of_range", "rows": 1, "out_of_range": 1})
+        self.assertNotIn("3.29", repr(rt.alerts[1]))
+        _note_credit_debts(rt, pct, pct, account=None, kept=pct)
+        self.assertEqual(len(rt.alerts), 2)
+
+    def test_i21_m_query_account_kept_rows_only(self):
+        acct = _HostObj(
+            m_strAccountID="8880002",
+            m_nAccountType=3,
+            m_dBalance=_DBL_MAX,
+            m_dAsset=50000.0,
+            m_dFinCompactInterest=1161.19,
+        )
+        open_row = _UnclosedCompact()
+        # Fully repaid row (dropped by filter_open_compacts) whose identity would fail: must not alert.
+        closed_row = _UnclosedCompact(
+            m_strCompactId="C9", m_dRealCompactBalance=0.0, m_dRealCompactFare=0.0, m_dRepaidBalance=1.0
+        )
+        rt = _FakeRt(_FakeBackend([acct], [open_row, closed_row]))
+        out = m_query_account(rt, {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True})
+        self.assertEqual(out["aseq_at"], 1)
+        self.assertEqual(out["account"]["total_asset"], 50000.0)
+        self.assertEqual(out["account"]["fin_interest"], 1161.19)
+        self.assertEqual(len(out["debts"]), 1)
+        self.assertEqual(out["debts_closed_dropped"], 1)
+        d = out["debts"][0]
+        self.assertEqual(
+            {k: d[k] for k in ("year_rate", "repaid_balance", "repaid_interest", "business_interest",
+                                "renewal_status", "defer_times")},
+            {
+                "year_rate": 0.0329,
+                "repaid_balance": 10669.77,
+                "repaid_interest": 14.59,
+                "business_interest": 31.64,
+                "renewal_status": 48,
+                "defer_times": 0,
+            },
+        )
+        self.assertEqual(rt.alerts, [])
 
 
 class TestRealBackendCancelArgOrder(unittest.TestCase):

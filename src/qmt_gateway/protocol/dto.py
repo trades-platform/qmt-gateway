@@ -202,6 +202,8 @@ class BrokerAccountDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     assure_enbuy_balance: float | None = None
     fin_fee: float | None = None
     slo_fee: float | None = None
+    fin_interest: float | None = None
+    slo_interest: float | None = None
 
 
 class BrokerDebtDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -219,6 +221,12 @@ class BrokerDebtDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     business_balance: float | None = None
     real_compact_balance: float | None = None
     real_compact_interest: float | None = None
+    year_rate: float | None = None
+    repaid_balance: float | None = None
+    repaid_interest: float | None = None
+    business_interest: float | None = None
+    renewal_status: int | None = None
+    defer_times: int | None = None
 
 
 class QuoteBatchDTO(msgspec.Struct, kw_only=True):
