@@ -1005,12 +1005,21 @@ while not stopping:
 
 * **零自建线程**：不创建 `qgw-link/qgw-hb/qgw-writer/qgw-dispatch/qgw-dl/qgw-reaper`，日志改用同步 `DirectRedactingHandler`（无 `QueueListener`），下载强制 `download_thread="main"`；`zmq+tcp` 需要 I/O 线程，配置期直接拒绝。单测以 monkeypatch `threading.Thread.start` 断言全流程 0 次线程启动。
 * **纯 socket、无 `select` 模块**：每拍 `sock.settimeout(wait)` + 单次 `recv(65536)`（帧到达内核即返回），随后 `recv_some(0.0)` 非阻塞收干（每拍 ≤2MB）；`FrameDecoder` 增量拼帧、逐帧 `pop_frame()`（`register_ack` 先抬高 `max_frame_bytes` 再取下一帧），半包跨拍保留、永不为半包阻塞，半包 `io_timeout_s` 无进展判 `partial_frame_timeout` 断连。发送走 `OutboundBuffer`：HI FIFO（register/rpc_resp/可靠事件/hb/alert，溢出契约同线程版调度器）+ LO 合并（行情/状态，仅在 HI 空且无在途半帧时编码），`settimeout(0.0)` + 单次 `send()` 记录在途帧偏移，`io_timeout_s` 零进展判 `send_timeout`；有待发字节时下一拍 `recv` 等待收紧到 2ms 防全双工死锁。建连 `connect(timeout=min(1.0, io_timeout_s))`，断线退避按 ≤0.2s 切片休眠以便 `stop()`/重跑及时生效。
-* **一拍顺序**：租约栅栏 → 断线且退避到期则建连并发 `register` → 自适应等待 `recv` 并收干 → **再次租约栅栏** → 逐帧处理（控制帧与 `needs_api=False` 的 `sys.*` 就地执行，`sys.ping` 永不饿死；业务 RPC 校验 + 投递日志后入优先级堆）→ **收干之后**判心跳超时并按期发 hb（慢调用期间到达的网关 hb 已在内核缓冲中，不会误判断连）→ flush → 按优先级执行 RPC（prio≤1 每拍 ≤32 个/100ms，每笔下单/撤单后立即 flush 响应、立即拉 cache、非阻塞收包让新到的撤单插队；prio 2 每拍 ≤16 个/40ms；prio≥3 每拍 ≤1 个，交易刚发生或突发拉取到期时最多推迟 200ms）→ hook 收件箱 + `get_*_callback_cache` 排水 → 行情 → 堆空时做下载步进/孤儿退订/console/延迟告警 → flush。
-* **自适应等待**：有就绪工作 0；有待发字节 2ms；下单/撤单后 5s 内或突发拉取（+15/+40/+100ms）待执行为 HOT 20ms；存在 10s 内活跃的非终态委托（`_hot_orders`，终态同时清 remark 与 sysid 两个键）为 WARM 50ms；否则 IDLE `pump_interval_s`（默认 0.2s）；并夹紧到 hb/行情轮询/退避/半包超时的下一到期时间，下载步进到期时间仅在 RPC 堆为空时计入；延迟告警每拍排空，重型 RPC 被推迟期间不会 0ms 空转。
+* **一拍顺序**：租约栅栏 → 断线且退避到期则建连并发 `register` → 自适应等待 `recv` 并收干 → **再次租约栅栏** → 逐帧处理（控制帧与 `needs_api=False` 的 `sys.*` 就地执行，`sys.ping` 永不饿死；业务 RPC 校验 + 投递日志后入优先级堆）→ **收干之后**判心跳超时并按期发 hb（慢调用期间到达的网关 hb 已在内核缓冲中，不会误判断连）→ flush → 按优先级执行 RPC（prio≤1 每拍 ≤32 个/100ms，每笔下单/撤单后立即 flush 响应、立即拉 cache、非阻塞收包让新到的撤单插队；prio 2 每拍 ≤16 个/40ms；prio≥3 每拍 ≤1 个，交易刚发生或突发拉取到期时最多推迟 200ms）→ hook 收件箱 + `get_*_callback_cache` 排水 → 交易 pull-diff（到期账户）→ 行情 → 堆空时做下载步进/孤儿退订/console/延迟告警 → flush。
+* **自适应等待**：有就绪工作 0；有待发字节 2ms；下单/撤单后 5s 内或突发拉取（+15/+40/+100ms）待执行为 HOT 20ms；存在 10s 内活跃的非终态委托（`_hot_orders`，终态同时清 remark 与 sysid 两个键）为 WARM 50ms；否则 IDLE `pump_interval_s`（默认 0.2s）；并夹紧到 hb/行情轮询/pull-diff/退避/半包超时的下一到期时间，下载步进到期时间仅在 RPC 堆为空时计入；延迟告警每拍排空，重型 RPC 被推迟期间不会 0ms 空转。
 * **代数租约（防双泵）**：`sys._qgw_lease[agent_id] = {gen, stop_gen, lock}` 挂在 `sys` 上（策略重跑重新执行模块、单文件包 SHA 变化弹出 `sys.modules["qmt_agent*"]` 都不会重置），`gen`/`stop_gen` 只增不减。`boot()` 发现旧实例时 **先** `revoke_lease` 再 `old.begin_shutdown("reboot")`（关闭旧 socket，使网关先看到 EOF，旧泵绝不会应答重复探测 `sys.ping`），随后新实例 `claim_lease`；若首次注册仍撞上 `E_DUPLICATE_AGENT_INSTANCE`，在本进程刚顶替前任的前提下只快速重试一次（0.5s 而非 30s）。注册表清理与 `shutdown(agent_id, reason, rt=...)` 均为 CAS（仅当 `reg[agent_id] is rt` 才弹出），陈旧 `stop()` 不会误杀新一代。
 * **停止与自愈**：`stop()` 可能来自其他线程（UI）：只做 `revoke` + 关闭传输唤醒 `recv`（`OutboundBuffer.close()` 跨线程只置 `closed` 标志，容器由泵线程 `reset_owner()` 清理；`drop_quote_lo` 在 `emit_lock` + 缓冲内部锁下执行），**不**把活跃行情订阅提前扔进孤儿账本；收尾（断连、在 M 线程上按 `quote_release_budget_ms` 退订并回收同 `C` 孤儿、仅超预算部分记账、日志全量落盘关闭、CAS 出注册表）由泵线程在 `finalize()` 自身完成；未在运行的实例由 `begin_shutdown` 就地收尾。入口模板 `stop(ContextInfo)` 调用 `qmt_agent.stop_strategy(ContextInfo, agent_id, rt=_RT)`：`ContextInfo` 与 `_RT` 绑定的不一致且该代启动不足 10s 时视为延迟到达的旧 `stop` 并忽略（不误杀新一代），超出窗口则告警后照常停止（不依赖 pybind 包装对象的身份稳定性，探针 (e) 打印 `same_context_object` 供实机确认）。**先停后贴**：`begin_shutdown` 把 `last_rt`/`last_stop_mono` 记入 `sys._qgw_lease`，若 `stop()` 已弹出注册表而旧泵仍在慢调用中（或 10s 内刚停），新 `boot()` 依然解绑前任日志句柄（仅小批量刷盘，不阻塞 `boot`）并启用一次 0.5s 的 `E_DUPLICATE` 快重试。单拍异常只捕获 `Exception`：毒化当前连接（帧边界不可信）后继续，60s 内超过 10 次则响亮停止；`KeyboardInterrupt/SystemExit` 等 `BaseException` 从不吞掉。
 * **交易回报双路径（#5）**：`trade_callback_mode` 默认 `hybrid`（resident 下），启动调用 `set_auto_trade_callback(True)`；每个活跃拍排水三个 `get_*_callback_cache`（权威保底，`ordererror` 支持 `(orderArgs, errMsg)` 二元组/dict/对象，单拍最多处理 200 条）；hooks 为机会主义快路径：可能从不派发、可能在宿主调用内同线程重入、也可能由宿主线程在 `recv` 释放 GIL 时派发，因此 hook 内只做纯 Python 规范化 + `deque.append` + 置脏标志，绝不碰 socket/`emit_lock`/宿主 API。`cache_poll` 模式下交易 hook 只唤醒泵，cache 为唯一事件源。
-* **去重（hybrid 与 resident 通用）**：委托是**可回访状态机**（撤单被拒 `50 -> 51 -> 50`、`55 -> 52 -> 55`），因此委托不再用全生命周期集合去重：身份 `("O", 账户, 类型, 交易所, sysid 或 "R:"+remark)` 下按 `(来源, 身份)` 只丢弃**同源连续重复**的完全相同快照 `(status, 成交量, 剩余量, cancel_info)`，跨源（hook vs cache）同一迁移经信用表 1:1 抵消；成交强键 `("D", 账户, 类型, 交易所, trade_id, sysid)`、废单强键 `("E", 账户, 类型, remark, err_msg[:120])` 走 8192 LRU；弱键（sysid 与 remark 皆空的委托、空或 `SYNTH:` 成交号、无 remark 的废单）只走 **跨源信用表**。信用表每条信用带**独立过期时间**（`deque` 存 `now + 15s`，泵空闲时分批清理），同源周期性事件不会无限续期陈旧信用；同源的两笔相同事件（同秒同价同量两笔分笔、两笔无 remark 的相同拒单）全部发出、绝不吞事件。
+* **交易 pull-diff（Issue #4，`qmt_agent/pulldiff.py`，`trade_pull_mode="auto"` 为 resident 默认）**：sim 柜台 `get_*_callback_cache` 恒空、hook 在 resident 下不保证派发，故泵按账户对 `get_trade_detail_data(acc, type, "ORDER"/"DEAL")` 做快照比对并合成 `order_update`/`trade`。
+  * **独立计时器**（与拍数解耦，`sys.ping` 压测不放大宿主调用）：HOT `trade_pull_hot_ms`=20（该账户下单/撤单后 5s 内；首拉在 RPC 后 +15ms，绝不在 0ms 内联拉取）→ OPEN `trade_pull_open_ms`=80（baseline 存在 48/49/50/51/52/55 未终态单，不依赖 `_hot_orders` 10s 过期，被动成交最坏 ≈ 80+16.6+2ms < 200ms 守住 VERIFY-103）→ IDLE `trade_pull_idle_ms`=300；实际间隔 ≥ 5×单次拉取耗时 EWMA（占空比 ≤20%；seed/延迟 seed 冷扫描不计入 EWMA），EWMA>20ms 限频告警 `TRADE_PULL_SLOW`。链路非 live 时暂停（不撑 RetxBuffer），同实例重连沿用 baseline、不重新 seed。
+  * **两级快路径**：ORDER 先读 11 个原始字段为指纹，指纹未变直接跳过 `normalize_order`；diff 状态为 `(status, 成交量, 剩余量, traded_amount, traded_price, cancel_info)`（同量补额也会发出）；DEAL 以强 `trade_id` 指纹跳过已见行；pull 从不回填合约名（不调 `get_instrument_detail`）。
+  * **键**：委托 `(insert_date, 交易所, sysid 或 "R:"+remark)`（无 sysid 的 57 废单经 remark 键发出；48→50 拿到 sysid 时 `R:` 槽位迁移为 sysid 槽位）、成交 `(trade_date, 交易所, trade_id, sysid)`；含日期防跨夜 sysid 复用，日期翻转后仅清理**已从快照消失**的旧日期键，空快照 `[]` 与宿主异常永不清 baseline。匿名成交按单次快照 `(sysid, SYNTH 基)` 计数编号 `SYNTH:…[:n]`，与 `query_trades` 一致；规范化统一传 `fallback_account_type`=配置类型。
+  * **红线**：`trade` 只来自真实 DEAL 行，**绝不**由 `ORDER.traded_volume` 增量捏造；pull 从不发 `order_error`。
+  * **push 优先（抑制接管）**：pull 发射不经 hook/cache 2 槽信用表（避免 `"pull"` 与 `"cache"` 撞槽）；任一 hook/cache 事件发出即把该账户标为 `push_active` 并把该状态记为"已发"。`push_active` 账户上 pull 只做补洞：快照状态与已发状态不同且**持续** `trade_pull_gap_grace_s`=3s（期间已发状态未变）才发一次，陈旧快照（如 cache 已发 `50->51->50` 而快照短暂停在 51）永不发出；强键成交同理 3s 后补洞，弱键（SYNTH）成交在 push 账户上一律交网关对账。pull 发出的强键成交写入共享强键 LRU（任何 `trade_callback_mode` 均生效，含 `hooks`），切换窗口内随后到达的 hook/cache 副本被抑制（反之亦然）；同态委托一次性重复由网关 `visible_diff` 幂等吸收。
+  * **身份归并**：委托键 `(insert_date, 交易所, sysid 或 "R:"+remark)`；push 委托按 `(交易所, sysid)` 归并到 pull 键（缺交易所时仅全市场唯一命中才归并，缺 `insert_date` 的槽在 pull 首见完整键时迁入），remark 只归并到**尚无 sysid 的占位键**（大 QMT 原生策略把 `strategyName` 写入所有委托的 remark，绝不把同 remark 的另一笔单当作同一单）。`R:remark -> sysid` 迁移只退役 pull 见过且已离开快照的占位槽、**不继承**其已发状态，同态补合同号（`50(None) -> 50(sysid)`）照常发出。push 成交按 `(trade_date, 交易所, trade_id, sysid)` 记录（空字段为通配，缺日期的记录不跨越当前成交日，换日即清理），跨夜复用编号或沪深撞号的成交绝不被吞。
+  * **seed**：`_start_resident()` 在 `set_account` 之后、首次建连之前同步全量吸收（不发事件，此时网关不可能下单）；某账户失败则后续到期时重试，且 `m_place_order` 在 `passorder` 前登记的本地 `broker_tag`（`local_placed_tags`）在延迟 seed 时照常发出、绝不吸收（建连后至延迟 seed 完成前的外部人工单会被吸收，由网关 T1/T2 对账覆盖）。本地登记的 tag 在 `trade_pull_place_unseen_s`=10s 内仍未出现在 ORDER 快照 → 一次 `PLACE_NOT_SEEN` WARNING（仅告警，不改订单状态）。
+  * 单账户/单数据类型/单行异常均就地隔离并限频告警 `TRADE_PULL_ERROR`/`TRADE_PULL_SEED_FAILED`，绝不冒泡到泵拍（否则会毒化连接）。`sys.info.trade_pull` 报告 `seeded/push_active/pulls/host_calls/emits_*/gapfills/open_orders/cost_ms_ewma` 等计数。
+* **去重（hybrid 与 resident 通用）**：委托是**可回访状态机**（撤单被拒 `50 -> 51 -> 50`、`55 -> 52 -> 55`），因此委托不再用全生命周期集合去重：身份 `("O", 账户, 类型, 交易所, sysid 或 "R:"+remark)` 下按 `(来源, 身份)` 只丢弃**同源连续重复**的完全相同快照 `(status, 成交量, 剩余量, cancel_info)`，跨源（hook vs cache）同一迁移经信用表 1:1 抵消；成交强键 `("D", 账户, 类型, 交易所, trade_date, trade_id, sysid)`（含成交日，与网关 `ux_trades_key` 一致，柜台次日复用编号不被误抑制）、废单强键 `("E", 账户, 类型, remark, err_msg[:120])` 走 8192 LRU；弱键（sysid 与 remark 皆空的委托、空或 `SYNTH:` 成交号、无 remark 的废单）只走 **跨源信用表**。信用表每条信用带**独立过期时间**（`deque` 存 `now + 15s`，泵空闲时分批清理），同源周期性事件不会无限续期陈旧信用；同源的两笔相同事件（同秒同价同量两笔分笔、两笔无 remark 的相同拒单）全部发出、绝不吞事件。
 * **行情双路径**：`subscribe_quote` hook 规范化后连同 hook 时间戳入收件箱（hook 内不写共享状态，泵在确认仍订阅后才记录时间戳，避免并发退订后"复活"）；`get_full_tick` 按 `quote_poll_interval_s`（默认 0.2s）轮询保底，跳过 2s 内收到过 hook 的标的，每片 ≤100 只、单拍 ≤15ms 轮转；整市场订阅仅轮询显式 `filter_symbols`，整市场 hook 批次经裸代码映射 + 过滤产出行后才为**被关注标的**记录 hook 时间戳与指纹（绝不为 2.6 万只未过滤代码建表）。指纹为 `row[1:]`（除标的外全部字段），未变化不发送；新订阅、退订、整市场释放（`codes=[]`）/缩窄过滤集以及重连 `register_ack` 时清空相应指纹（并丢弃排队中的旧行），新会话/重订阅必得最新快照。
 * **心跳**：协议不变，`HbAgentDTO.gil_lag_p99_ms` 填泵拍抖动 p99（`recv` 超时的实际等待 − 计划等待，滚动 120 拍），另附 `pump_jitter_p99_ms`、`mode="resident"`、`disp_q`（堆深）、`disp_busy_ms`（上次 hb 以来最长 RPC 耗时）；p99 > 500ms 时每 10s 至多一次 `PUMP_JITTER` 告警。宿主调用耗时 ≥ `dispatch_slow_ms` 立即发 `DISPATCH_SLOW`。
 * **第零步实机验证**：`tools/qmt_probe/probe_resident_init.py` 在真实终端阻塞 `init` `DURATION_S`（默认 300s），验证 (a) 泵拍抖动、(b) 无强制中断、(c) handlebar/`run_time` 是否仍派发、(d) 行情回调 vs `get_full_tick`、(e) `stop()` 线程与重跑代数、(f) 回调缓存形态与是否破坏式读取、(g) 常用宿主调用耗时基线，输出 `[PROBE_RESIDENT] ===== SUMMARY` 块回贴 Issue #4。
@@ -1120,8 +1129,8 @@ QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type,
 
 | 方法 | prio / affinity | 参数 | QMT 调用 | 返回 |
 |---|---|---|---|---|
-| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_account_id, account_type, broker_order_id, C)`（失败且 `cancel_precheck="on_fail"` 时调用 `can_cancel_order(acc, type, sysid)` 复核） | `{accepted: bool, cancellable?: bool, aseq_at}` |
-| `can_cancel_order` | 2 / any | P_ACC + `broker_order_id` | `can_cancel_order(broker_account_id, account_type, broker_order_id)` | `{cancellable: bool, aseq_at}` |
+| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_order_id, broker_account_id, account_type, C)`（**合同号在第 1 位**，Issue #4 E3/E4 真机实测；失败且 `cancel_precheck="on_fail"` 时调用 `can_cancel_order(sysid, acc, type)` 复核） | `{accepted: bool, cancellable?: bool, aseq_at}` |
+| `can_cancel_order` | 2 / any | P_ACC + `broker_order_id` | `can_cancel_order(broker_order_id, broker_account_id, account_type)` | `{cancellable: bool, aseq_at}` |
 | `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`（**3 参优先**；4 参 `(…, C)` 仅兼容回退——官方第 4 参为 `strategyName:str`，真机传 `C` 抛 `TypeError`，V-02）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
 | `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
 | `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
@@ -1280,7 +1289,7 @@ class QmtBackend(object):                          # qmt_agent/backend.py
     def set_account(self, broker_account_id): raise NotImplementedError
     def passorder(self, op_type, order_type, broker_account_id, symbol, pr_type, price, volume,
                   strategy_name, quick_trade, user_order_id): raise NotImplementedError
-    def cancel(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError        # -> bool（与宿主参数顺序一致）
+    def cancel(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError        # -> bool；内部签名 (acc, type, sysid)，宿主实参序为 (sysid, acc, type, C)
     def can_cancel_order(self, broker_account_id, account_type, order_sys_id): raise NotImplementedError
     def get_trade_detail_data(self, broker_account_id, account_type, data_type): raise NotImplementedError
     def get_credit_debts(self, broker_account_id, account_type="CREDIT"): raise NotImplementedError   # 返回原始未了结合约行（宿主有 get_unclosed_compacts 时用之，否则回退 credit_compact_kind 查询）
@@ -1359,13 +1368,14 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "sync_strategy_remark": true,
   "cancel_precheck": "on_fail",
   "trade_callback_mode": "hybrid",
+  "trade_pull_mode": "auto",
   "download_thread": "main",
   "download_queue_max": 8,
   "quote_release_budget_ms": 20
 }
 ```
 网关地址：`gateway_url` 支持 `tcp://`、`zmq+tcp://`、`npipe://./pipe/<name>`（§3.10，同机 Windows 命名管道，resident/bridge/direct 均可用，单行切换即可绕开 Winsock Hook）。可选 `gateway_fallback_urls`（≤8 个，默认 `[]`，与 `gateway_url` 同样校验、去重；resident 下主备均禁止 `zmq+tcp`）构成有序候选列表：当前地址连续 3 次建连失败、或在收到 `register_ack` 之前即断开，就轮转到下一个候选（循环），粘滞保持、不自动回切；任何 `auth_fail`（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_DUPLICATE_AGENT_INSTANCE`/`E_AGENT_QUARANTINED` 等）与 `register_ack`（即使随后本地重放 RetxBuffer 触发 `hi_overflow`）都证明链路可达并清零计数，因此鉴权/业务拒绝永不触发切换；鉴权前 `max(10s, io_timeout_s)` 收不到 `register_ack` 判 `handshake_timeout` 计一次失败（resident 泵与线程化 `_hb_loop` 一致），本地停机打断建连不计失败。本轮离线首次切到尚未尝试的候选时退避清零、以 50ms 下限立即重连；所有候选都失败一轮（网关整体不可达）后继续轮转但保持指数退避增长至 `reconnect.cap_s`。每次切换缓冲一条 `INFO` 级 `TRANSPORT_FAILOVER` 告警（`data={from,to,initial_from,reason,failovers,switches}`），离线期间按 code 原地合并为一条（保留首次 `initial_from` 与最新 `to`，不挤占 64 条离线告警缓冲），在新链路 `register_ack` 后送达；`sys.info` 报告 `gateway_url_active` 与 `transport_failovers`。`gateway_fallback_urls` 去重按 scheme/host 小写与管道名 `casefold()` 归一。resident 泵与线程化 `link_loop` 行为一致。典型兜底：`"gateway_url": "tcp://127.0.0.1:7101", "gateway_fallback_urls": ["npipe://./pipe/qgw"]`（网关同时监听两者）。
-resident 相关（均可选）：`dispatch_mode`（`resident` 默认 / `bridge` / `direct`；`resident` 与 `zmq+tcp` 互斥）、`resident_blocking`（bool，默认 true：入口模板在 `init` 内 `run_forever()`；false 供测试/自定义驱动逐拍调用 `rt.pump_once(timeout_s)`）、`pump_interval_s`（IDLE 拍上限，默认 0.2）、`quote_poll_interval_s`（`get_full_tick` 保底轮询周期，默认 0.2）；resident 下 `trade_callback_mode` 默认 `hybrid`（另可选 `cache_poll`：cache 为唯一事件源），`download_thread` 固定为 `main`，`bridge_*`、`subscribe_thread`、`gil_switch_interval_s` 被忽略。
+resident 相关（均可选）：`dispatch_mode`（`resident` 默认 / `bridge` / `direct`；`resident` 与 `zmq+tcp` 互斥）、`resident_blocking`（bool，默认 true：入口模板在 `init` 内 `run_forever()`；false 供测试/自定义驱动逐拍调用 `rt.pump_once(timeout_s)`）、`pump_interval_s`（IDLE 拍上限，默认 0.2）、`quote_poll_interval_s`（`get_full_tick` 保底轮询周期，默认 0.2）；resident 下 `trade_callback_mode` 默认 `hybrid`（另可选 `cache_poll`：cache 为唯一事件源），`trade_pull_mode` 默认 `auto`（`off` 关闭 pull-diff；非 resident 恒为 `off`），可调 `trade_pull_hot_ms`(5..1000，默认 20)、`trade_pull_open_ms`(10..1000，默认 80)、`trade_pull_idle_ms`(20..5000，默认 300)、`trade_pull_gap_grace_s`(0.5..60，默认 3.0)、`trade_pull_place_unseen_s`(1..600，默认 10.0)，`download_thread` 固定为 `main`，`bridge_*`、`subscribe_thread`、`gil_switch_interval_s` 被忽略。
 新增配置项均可选：`log_ring_capacity`(100..10000)、`log_console_level`(DEBUG/INFO/WARNING/ERROR/OFF)、`x_layer_enabled`(bool)、`credit_compact_kind`(非空 ≤32 字符；仅用于无 `get_unclosed_compacts` 宿主的负债回退查询，#11)、`sync_strategy_remark`(bool)、`cancel_precheck`(`off`/`on_fail`)、`trade_callback_mode`(`hooks`/`hybrid`/`cache_poll`)、`download_thread`(`worker`/`main`，其中 `main` 会阻塞 M 线程，仅作跨线程不安全时的回退)、`download_queue_max`(1..64)、`quote_release_budget_ms`(1..200，仅 `stop()` 路径；`boot()` 路径固定 2ms)。`RetxBuffer` 容量固定 4096。`gateway_url` 为 `zmq+tcp://` 而 pyzmq 不可用时启动失败。同一资金号在一个 Agent 内只能配置一种类型，除非确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
 
 ---
@@ -2158,7 +2168,7 @@ def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResul
 
 ### 7.5 撤单
 
-1. 归属校验（`allowed_owners`）；终态 → `E_ORDER_TERMINAL`；`cancel_state ∈ {SENT, ACCEPTED}` 且距上次发送 < `cancel_resend_ms`(2000) → 幂等返回；`client_cancel_id` 唯一索引保证重试幂等。
+1. 归属校验（`allowed_owners`）；终态 → `E_ORDER_TERMINAL`；`cancel_state ∈ {SENT, ACCEPTED}` 且距上次发送 < `cancel_resend_ms`(3000；≥ 实测柜台撤单传播 ~1.9s，Issue #4) → 幂等返回；`client_cancel_id` 唯一索引保证重试幂等。
 2. UoW：插入 `cancel_requests`；有合同编号且账户 READY/DEGRADED → `SENT`，否则 `DEFERRED`；emit `ack(kind="cancel")`；`after_commit_io` 发送 `cancel_order{broker_order_id, cancel_key=str(cancel_uid)}`。
 3. Agent 返回 `accepted=true` → `ACCEPTED`（等待 51/54）；`false` 或异常 → `FAILED`（`E_QMT_CANCEL_FAILED`）+ order_update。
 4. DEFERRED 触发点：认领合同编号的事务、账户转 READY；订单已终态 → `ABANDONED`。
@@ -2375,6 +2385,8 @@ async def reconcile(self, acct: AccountRef, trigger: str) -> None:
 | D5 | `same` 且 `J.state ∈ {RECEIVED, DISPATCHING}` | 保持；1s 后重新探测 | 仍在执行，**不计入** 宽限期 |
 | D6 | `same` 且 `J.state == DONE_OK` | 进入 GRACE | passorder 已执行 |
 | D7 | `not same`（Agent 已重启）或（`J` 不存在 且 `ev > 0`） | 进入 GRACE | 无法证明是否执行 |
+
+**已知边界（Issue #4）**：大 QMT 本地静默拒单（`passorder` 正常返回、不抛异常，柜台无 `COrderDetail` 行，且 sim 下 `ordererror` 缓存恒空）对 Agent 不可观测：pull-diff 看不到不存在的行，`place_order` RPC 已返回 `dispatched=True` → 订单停在 `SUBMITTED`，直到 T2 周期对账（300s）走 D6 → GRACE（30s + 3×5s），最坏约 330s 才转 `UNKNOWN`。Agent 仅在 `trade_pull_place_unseen_s` 后发 `PLACE_NOT_SEEN` 告警（data 含 `broker_tag` 与脱敏 `broker_account_mask`，不含原始资金号）；"`SUBMITTED` 且无 `broker_order_id` 超过阈值即触发 `only_tags` 探测进入 GRACE"的网关侧缩短窗口留作独立增强项。柜台废单（57，含无 sysid）由 pull-diff 覆盖；`passorder` 抛异常走 RPC 错误路径（<10ms `REJECTED`）。
 
 #### 7.9.5 宽限期（防误判窗口，进入点持久化）
 
@@ -2599,7 +2611,7 @@ orders:
   direct_repay_encoding: amount_float_1102 # | amount_float_1101 | amount_int_1101【VERIFY-18】
   price_types: {sh_best_enabled: false, market_requires_protect_price: [STAR]}
   max_order_qty: 1000000
-  cancel_resend_ms: 2000
+  cancel_resend_ms: 3000
   publish_external: false
 recon:
   grace_ms: 30000
@@ -3187,7 +3199,7 @@ nssm start qmt-gateway
 
 | ID | 级 | 用例 | 通过标准 |
 |---|---|---|---|
-| T-P2B-01 | U | `MockQmtHost` 上 `cancel(acc, type, sysid, C)` 实参顺序；旧错误顺序返回 False | 通过 |
+| T-P2B-01 | U | 宿主 `cancel(sysid, acc, type, C)` / `can_cancel_order(sysid, acc, type)` 实参顺序（Issue #4 E3/E4 真机实测更正：原记录的 `(acc, type, sysid, C)` 为错序，三参均为 `str` 不触发 `TypeError` 且 `cancel()` 对不存在的 sysid 仍返回 True；现由 `tests/agent/test_agent_core.py::TestRealBackendCancelArgOrder` 覆盖） | 通过 |
 | T-P2B-02 | U | C 4 参 / CTX 5 参位置订阅、无效 seq 拒绝、部分失败回报 `failed`、全推更换 codes 与释放 | 通过 |
 | T-P2B-03 | U | 订阅释放、跨线程入孤儿账本、跨 `C` 丢弃、boot 2ms / stop 20ms 预算与 `on_tick_main` 渐进回收 | 通过 |
 | T-P2B-04 | U | 两融负债优先走 `get_unclosed_compacts(acc, "CREDIT")` G 层 2 参单一形态且不调用 `"COMPACT"`（签名漂移抛 `E_QMT_EXCEPTION` 不静默回退；非序列返回值归一为 `[]`），`mock_backend` 与 `real_on_mock_host` 负债一致（Mock 保留夹具显式 `m_dRealCompactFare`）；无专用接口时回退 `"COMPACT"` 3 参查询（V-02，绝不先试 `(…, C)`）并每运行时一次 WARNING + `CREDIT_DEBTS_DEGRADED`；`m_dRealCompactFare`/`m_strCompactID`/`m_nRetendDate` 双拼写取清洗后首个可用值（`DBL_MAX`/NaN 不遮蔽、0 为有效值）、展期状态不入 `compact_status`；已了结过滤（余额或息费 >0 保留、量额全缺保留）；字段漂移日志/告警只列行类型名与属性名（在类上判定、零实例 getter 求值、损坏属性仍列名、方法剔除，取前 8 行首个有属性名的样本）；合约为空而资金报负债 >0 时一次 `empty_with_debt`（不含资金号与金额）；STOCK 不调宿主、`get_credit_debts` 单参契约 | 通过 |

@@ -518,7 +518,8 @@ def _cancel_smoke(st, C):
             continue
         sysid = str(_safe_attr(o, "m_strOrderSysID", ""))
         try:
-            _p("(f) smoke cancel(%s) -> %r" % (sysid, cancel(acc, atype, sysid, C)))
+            # Host positional order is (order_sys_id, account, account_type, C) (Issue #4 E3/E4).
+            _p("(f) smoke cancel(%s) -> %r" % (sysid, cancel(sysid, acc, atype, C)))
         except Exception as exc:
             _p("(f) smoke cancel error=%r -- CANCEL %s MANUALLY" % (exc, SMOKE_TAG))
         return

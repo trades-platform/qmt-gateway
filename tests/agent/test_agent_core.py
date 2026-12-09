@@ -375,5 +375,70 @@ class TestAgentCore(unittest.TestCase):
         )
 
 
+class TestRealBackendCancelArgOrder(unittest.TestCase):
+    """Issue #4 E3/E4: big-QMT host signatures are cancel(sysid, acc, type, C) / can_cancel_order(sysid, acc, type)."""
+
+    def _backend(self, cancel_ret=True, can_ret=True):
+        from qmt_agent.backend import RealQmtBackend
+        from qmt_agent.resolver import ApiResolver
+
+        calls = []
+
+        def cancel(*args):
+            calls.append(("cancel", args))
+            return cancel_ret
+
+        def can_cancel_order(*args):
+            calls.append(("can_cancel_order", args))
+            return can_ret
+
+        ctx = object()
+        g_ns = {"cancel": cancel, "can_cancel_order": can_cancel_order}
+        return RealQmtBackend(ctx, ApiResolver(ctx, g_ns), g_ns), ctx, calls
+
+    def test_host_positional_order(self):
+        be, ctx, calls = self._backend()
+        self.assertTrue(be.cancel("8880001", "STOCK", "136482"))
+        self.assertTrue(be.can_cancel_order("8880001", "STOCK", "136482"))
+        self.assertEqual(
+            calls,
+            [
+                ("cancel", ("136482", "8880001", "STOCK", ctx)),
+                ("can_cancel_order", ("136482", "8880001", "STOCK")),
+            ],
+        )
+
+    def test_cancel_order_rpc_on_fail_precheck(self):
+        from qmt_agent.methods import m_cancel_order
+
+        be, ctx, calls = self._backend(cancel_ret=False, can_ret=True)
+
+        class _Link(object):
+            def aseq_head(self):
+                return 7
+
+        class _Cfg(object):
+            cancel_precheck = "on_fail"
+
+        class _Rt(object):
+            link = _Link()
+            config = _Cfg()
+            backend = be
+            log = None
+
+        out = m_cancel_order(
+            _Rt(),
+            {"broker_account_id": "8880001", "account_type": "STOCK", "broker_order_id": "136482", "cancel_key": "k1"},
+        )
+        self.assertEqual(out, {"accepted": False, "cancellable": True, "aseq_at": 7})
+        self.assertEqual(
+            calls,
+            [
+                ("cancel", ("136482", "8880001", "STOCK", ctx)),
+                ("can_cancel_order", ("136482", "8880001", "STOCK")),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

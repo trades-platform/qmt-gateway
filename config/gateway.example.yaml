@@ -37,7 +37,7 @@ orders:
   direct_repay_encoding: amount_float_1102
   price_types: {sh_best_enabled: false, market_requires_protect_price: [STAR]}
   max_order_qty: 1000000
-  cancel_resend_ms: 2000
+  cancel_resend_ms: 3000
   publish_external: false
 recon:
   grace_ms: 30000

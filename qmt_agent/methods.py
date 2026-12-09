@@ -365,18 +365,27 @@ def _post_validate_quote_level(p):
 )
 def m_place_order(rt, p):
     aseq_at = rt.link.aseq_head()
-    rt.backend.passorder(
-        p["op_type"],
-        p["order_type"],
-        p["broker_account_id"],
-        p["symbol"],
-        p["pr_type"],
-        float(p["price"]),
-        p["volume"],
-        p["strategy_name"],
-        p["quick_trade"],
-        p["broker_tag"],
-    )
+    pull = getattr(rt, "pull", None)
+    if pull is not None:
+        # Registered before passorder: a delayed pull-diff seed must never silently absorb our own new order.
+        pull.note_placed(p["broker_tag"], p["broker_account_id"], p["account_type"])
+    try:
+        rt.backend.passorder(
+            p["op_type"],
+            p["order_type"],
+            p["broker_account_id"],
+            p["symbol"],
+            p["pr_type"],
+            float(p["price"]),
+            p["volume"],
+            p["strategy_name"],
+            p["quick_trade"],
+            p["broker_tag"],
+        )
+    except Exception:
+        if pull is not None:
+            pull.forget_placed(p["broker_tag"])
+        raise
     return {"dispatched": True, "broker_tag": p["broker_tag"], "aseq_at": aseq_at}
 
 

@@ -27,6 +27,7 @@ from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import (
     AccountReadiness,
     AccountType,
+    CancelState,
     InstrumentClass,
     OrderBiz,
     OrderState,
@@ -34,7 +35,7 @@ from qmt_gateway.domain.enums import (
 )
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import AckPayload, InstrumentDetail, OrderSnapshot, TradeReport
-from qmt_gateway.domain.symbols import classify_symbol, default_tick_e4, normalize_symbol
+from qmt_gateway.domain.symbols import classify_symbol, default_tick_e4, normalize_exchange, normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import AccountInfo, GatewayService
 from qmt_gateway.web.probes import wait_fresh_quote
@@ -163,6 +164,33 @@ def evaluate_guards(
     ]
 
 
+def _pick_order_row(orders: object, run: _LoopRun) -> dict[str, object] | None:
+    """Agent query_orders row that is really this run's order (Issue #4 P2): remark == tag, else the exact
+    (order_sys_id, exchange); SH and SZ sysid spaces are independent, so never blindly take ``orders[0]``."""
+    if not isinstance(orders, list):
+        return None
+    tag = run.broker_tag.upper()
+    sysid = run.order.broker_order_id
+    exch = normalize_exchange(run.order.exchange)
+
+    def _exch_ok(row: dict[str, object]) -> bool:
+        row_exch = row.get("exchange")
+        rex = normalize_exchange(row_exch) if isinstance(row_exch, str) else None
+        return exch is None or rex is None or rex == exch
+
+    rows = [r for r in orders if isinstance(r, dict)]
+    for r in rows:
+        rem = r.get("remark")
+        if isinstance(rem, str) and rem.strip().upper() == tag and _exch_ok(r):
+            return r
+    if sysid:
+        for r in rows:
+            sid = r.get("order_sys_id")
+            if sid is not None and str(sid) == sysid and _exch_ok(r):
+                return r
+    return None
+
+
 @dataclass(slots=True)
 class _StageState:
     stage: str
@@ -209,6 +237,8 @@ class _LoopRun:
     task: asyncio.Task[None] | None = None
     cancel_requested_ev: asyncio.Event = field(default_factory=asyncio.Event)
     subscribers: set[asyncio.Queue[tuple[str, LoopView]]] = field(default_factory=set)
+    # False for synchronous gateway risk rejections: the tag never reached the Agent/broker (Issue #4 P2).
+    dispatched: bool = False
 
     def view(self) -> LoopView:
         return LoopView(
@@ -331,7 +361,7 @@ class OrderLoopManager:
     def recent_tags_for_agent(self, agent_id: str, limit: int = 10) -> list[str]:
         tags: list[str] = []
         for run in reversed(self._runs.values()):
-            if run.agent_id == agent_id:
+            if run.agent_id == agent_id and run.dispatched:
                 tags.append(run.broker_tag)
                 if len(tags) >= limit:
                     break
@@ -571,6 +601,7 @@ class OrderLoopManager:
                 order=snap,
                 error=None,
             )
+            run.dispatched = True
             run.mark_done("PERSISTED", max(t0_us, snap.created_us))
             self._store_run(run)
             after_seq = max(0, (place_res.ack_seq or 1) - 1)
@@ -686,10 +717,11 @@ class OrderLoopManager:
                     params={"only_sysids": [run.order.broker_order_id]},
                 )
                 orders = res2.payload.get("orders") or []
-            if orders and isinstance(orders[0], dict):
-                raw_rem = orders[0].get("remark")
+            row = _pick_order_row(orders, run)
+            if row is not None:
+                raw_rem = row.get("remark")
                 echoed = str(raw_rem) if raw_rem is not None else None
-                raw_sid = orders[0].get("order_sys_id")
+                raw_sid = row.get("order_sys_id")
                 if raw_sid is not None:
                     echoed_sysid = str(raw_sid)
         except GatewayError as exc:
@@ -976,6 +1008,13 @@ class OrderLoopManager:
                 if run.error is None:
                     run.error = ApiError(code=E_ORDER_TERMINAL, msg="意外成交", data=None)
                 return "UNEXPECTED_FILL"
+            if run.stages["CANCEL_SENT"].status == "DONE" and snap.cancel_state is CancelState.FAILED:
+                # Broker refused our cancel (accepted=False or 51 -> 50 revert): fail fast, not after the 10s timeout.
+                detail = "柜台拒绝撤单，请在大 QMT 客户端手工核对"
+                run.mark_failed("CANCELLED", ev_ts_us, detail, skip_following=True)
+                if run.error is None:
+                    run.error = ApiError(code=E_QMT_REJECTED, msg=detail, data=None)
+                return "STOP_FAILED"
             return "CONTINUE"
 
         # Terminal non-cancel states (REJECTED, EXPIRED): NEVER used for implied stage progression (P0-2)

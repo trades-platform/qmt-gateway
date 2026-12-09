@@ -35,6 +35,8 @@ INLINE_CONFIG = {
     "sync_strategy_remark": True,
     "cancel_precheck": "on_fail",
     "trade_callback_mode": "hybrid",
+    # Resident pull-diff of get_trade_detail_data ("auto": push sources first, pull fills gaps; "off" disables).
+    "trade_pull_mode": "auto",
     "download_thread": "main",
     "download_queue_max": 8,
     "quote_release_budget_ms": 20,
