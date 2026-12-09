@@ -383,6 +383,11 @@ class ResidentPump(object):
                 deadlines.append(self.next_hb_due - now)
                 if self._quote_poll_wanted():
                     deadlines.append(self.next_quote_poll - now)
+                pull = rt.pull
+                if pull is not None:
+                    due = pull.next_due()
+                    if due is not None:
+                        deadlines.append(due - now)
             dec = self.decoder
             if dec is not None and dec.has_partial() and dec.partial_since is not None:
                 # Wake in time to enforce partial_frame_timeout even when pump_interval_s > io_timeout_s.
@@ -571,7 +576,7 @@ class ResidentPump(object):
             return True
         return (now - self.heavy_deferred_since) < HEAVY_DEFER_S
 
-    def _mark_hot(self, now):
+    def _mark_hot(self, now, item=None):
         rt = self.rt
         self.last_trade_rpc_mono = now
         if now + HOT_WINDOW_S > rt._hot_until_mono:
@@ -580,6 +585,9 @@ class ResidentPump(object):
             bisect.insort(self.burst_due, now + off)
         if len(self.burst_due) > BURST_MAX_PENDING:
             del self.burst_due[: len(self.burst_due) - BURST_MAX_PENDING]
+        pull = rt.pull
+        if pull is not None:
+            pull.on_trade_rpc(item.params if item is not None else None, now, HOT_WINDOW_S)
 
     def _run_rpcs(self):
         disp = self.dispatcher
@@ -632,15 +640,17 @@ class ResidentPump(object):
                 n_heavy += 1
             self._flush()
             if item.spec.name in TRADE_RPCS:
-                self._mark_hot(mono())
-                self._drain_trade_events()
+                self._mark_hot(mono(), item)
+                self._drain_trade_events(allow_pull=False)
                 self._flush()
                 self._rx_poll()
                 self._flush()
 
     # ---- trade events ----
 
-    def _drain_trade_events(self):
+    def _drain_trade_events(self, allow_pull=True):
+        """``allow_pull=False`` (inline after a trade RPC) drains only hook/cache: the pull-diff runs from the
+        pump_once() main path on its own timers, never inside the prio-0 RPC loop."""
         rt = self.rt
         now = mono()
         while self.burst_due and self.burst_due[0] <= now:
@@ -651,6 +661,12 @@ class ResidentPump(object):
             rt._guard("drain_cb_cache", rt._drain_trade_callback_caches)
         else:
             rt._hook_dirty = False
+        # Push sources first, then the pull-diff (own timers, paused while the link is not live: no RetxBuffer
+        # growth offline; the same instance resumes from its baseline after reconnect, never re-seeds).
+        pull = rt.pull
+        conn = self.conn
+        if allow_pull and pull is not None and conn is not None and conn.live:
+            rt._guard("trade_pull", pull.maybe_pull)
 
     # ---- quotes ----
 

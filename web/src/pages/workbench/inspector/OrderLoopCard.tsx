@@ -251,7 +251,10 @@ export function OrderLoopCard({
         confirm,
       });
       setView(data);
-      onRun(data.broker_tag);
+      // A synchronous gateway risk reject (PERSISTED failed) never reached the broker: keep the session tag.
+      if (data.stages.find((s) => s.stage === "PERSISTED")?.status !== "FAILED") {
+        onRun(data.broker_tag);
+      }
       if (data.state === "FAILED" && data.error) {
         toast(`闭环失败：${data.error.code}`, "danger");
       }

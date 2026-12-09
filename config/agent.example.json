@@ -39,6 +39,7 @@
   "sync_strategy_remark": true,
   "cancel_precheck": "on_fail",
   "trade_callback_mode": "hybrid",
+  "trade_pull_mode": "auto",
   "download_thread": "main",
   "download_queue_max": 8,
   "quote_release_budget_ms": 20

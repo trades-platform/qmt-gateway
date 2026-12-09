@@ -138,7 +138,8 @@ class OrdersConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     direct_repay_encoding: str = "amount_float_1102"
     price_types: PriceTypesConfig = msgspec.field(default_factory=PriceTypesConfig)
     max_order_qty: int = 1_000_000
-    cancel_resend_ms: int = 2000
+    # >= observed broker cancel propagation (~1.9s, Issue #4) so a key-less resend never races the first cancel.
+    cancel_resend_ms: int = 3000
     publish_external: bool = False
 
 

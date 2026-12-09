@@ -76,6 +76,7 @@ class QmtBackend(object):
     ):
         raise NotImplementedError
 
+    # Backend-level order (account, type, sysid); RealQmtBackend reorders to the host's (sysid, account, type[, C]).
     def cancel(self, broker_account_id, account_type, order_sys_id):
         raise NotImplementedError
 
@@ -300,12 +301,14 @@ class RealQmtBackend(QmtBackend):
             if sync_rem:
                 self._g_ns["strategyRemark"] = prev
 
+    # Host positional order is (order_sys_id, account, account_type[, C]) (Issue #4 E3/E4, real big-QMT); all three
+    # are str, so a wrong order never raises TypeError and cancel() still returns True for an unknown sysid.
     def cancel(self, broker_account_id, account_type, order_sys_id):
-        r, _, _ = self._invoke("cancel", ((broker_account_id, account_type, order_sys_id, self._C),))
+        r, _, _ = self._invoke("cancel", ((order_sys_id, broker_account_id, account_type, self._C),))
         return bool(r)
 
     def can_cancel_order(self, broker_account_id, account_type, order_sys_id):
-        r, _, _ = self._invoke("can_cancel_order", ((broker_account_id, account_type, order_sys_id),))
+        r, _, _ = self._invoke("can_cancel_order", ((order_sys_id, broker_account_id, account_type),))
         return bool(r)
 
     def get_trade_detail_data(self, broker_account_id, account_type, data_type):

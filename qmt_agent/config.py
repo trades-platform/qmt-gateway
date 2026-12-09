@@ -60,6 +60,12 @@ class AgentConfig(object):
         "sync_strategy_remark",
         "cancel_precheck",
         "trade_callback_mode",
+        "trade_pull_mode",
+        "trade_pull_hot_ms",
+        "trade_pull_open_ms",
+        "trade_pull_idle_ms",
+        "trade_pull_gap_grace_s",
+        "trade_pull_place_unseen_s",
         "download_thread",
         "download_queue_max",
         "quote_release_budget_ms",
@@ -240,6 +246,17 @@ class AgentConfig(object):
         if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid", "cache_poll"):
             raise AgentConfigError("trade_callback_mode must be 'hooks', 'hybrid' or 'cache_poll'")
         self.trade_callback_mode = tcm
+
+        # Resident pull-diff (Issue #4): synthesize order/trade events from get_trade_detail_data snapshots.
+        tpm = data.get("trade_pull_mode", "auto" if resident else "off")
+        if not isinstance(tpm, str) or tpm not in ("off", "auto"):
+            raise AgentConfigError("trade_pull_mode must be 'off' or 'auto'")
+        self.trade_pull_mode = tpm if resident else "off"
+        self.trade_pull_hot_ms = _opt_int(data, "trade_pull_hot_ms", 20, 5, 1000)
+        self.trade_pull_open_ms = _opt_int(data, "trade_pull_open_ms", 80, 10, 1000)
+        self.trade_pull_idle_ms = _opt_int(data, "trade_pull_idle_ms", 300, 20, 5000)
+        self.trade_pull_gap_grace_s = _opt_float(data, "trade_pull_gap_grace_s", 3.0, 0.5, 60.0)
+        self.trade_pull_place_unseen_s = _opt_float(data, "trade_pull_place_unseen_s", 10.0, 1.0, 600.0)
 
         dt = data.get("download_thread", "main" if resident else "worker")
         if not isinstance(dt, str) or dt not in ("worker", "main"):

@@ -51,6 +51,7 @@ from qmt_agent.normalize import (
     normalize_quote_row,
     normalize_trade,
 )
+from qmt_agent.pulldiff import TradePullDiff
 from qmt_agent.pump import ResidentPump
 from qmt_agent.resolver import ApiResolver
 
@@ -161,14 +162,17 @@ def _order_dedup_parts(norm):
 
 
 def _deal_dedup_key(norm):
-    """Return (strong, key) for a trade; synthetic/empty trade ids are weak so identical fills are never merged."""
+    """Return (strong, key) for a trade; synthetic/empty trade ids are weak so identical fills are never merged.
+
+    The strong key carries trade_date (like the gateway's ux_trades_key): counters restart trade/contract numbers
+    every day, so a reused trade_id the next morning is a new fill, never a duplicate."""
     baid = norm.get("broker_account_id") or ""
     atype = norm.get("account_type") or ""
     exch = norm.get("exchange") or ""
     sys_id = norm.get("order_sys_id") or ""
     trade_id = norm.get("trade_id") or ""
     if trade_id and not trade_id.startswith("SYNTH:"):
-        return True, ("D", baid, atype, exch, trade_id, sys_id)
+        return True, ("D", baid, atype, exch, norm.get("trade_date") or "", trade_id, sys_id)
     return False, ("D_WEAK", baid, atype, exch, norm.get("symbol") or "", sys_id, trade_id)
 
 
@@ -410,6 +414,7 @@ class AgentRuntime(object):
         self._last_emitted_quote_row = {}
         self._hot_orders = OrderedDict()
         self._hot_until_mono = -1e9
+        self.pull = None  # TradePullDiff (resident + trade_pull_mode != "off")
 
     @property
     def is_resident(self):
@@ -581,7 +586,27 @@ class AgentRuntime(object):
         if self.lease_gen is None:
             self.lease_gen = claim_lease(self.config.agent_id)
         self.link.on_whole_row = self._on_whole_row
+        self._start_trade_pull()
         self.pump = ResidentPump(self)
+
+    def _start_trade_pull(self):
+        """Seed the pull-diff baseline synchronously before the first connect (no gateway RPC can race it)."""
+        if self.config.trade_pull_mode == "off":
+            return
+        try:
+            has = self.backend.has_api("get_trade_detail_data")
+        except Exception:
+            has = True
+        if not has:
+            self.log.warning("trade_pull_mode=%s but get_trade_detail_data is unavailable; pull-diff disabled",
+                             self.config.trade_pull_mode)
+            return
+        pull = TradePullDiff(self)
+        try:
+            pull.seed_all()
+        except Exception:
+            self.log.exception("trade pull-diff seed failed; accounts retry on their next pull")
+        self.pull = pull
 
     def run_forever(self):
         """Resident mode: block the calling (big-QMT init) thread in the pump until stopped or superseded."""
@@ -1140,6 +1165,7 @@ class AgentRuntime(object):
             "trade_callback_mode": self.config.trade_callback_mode,
             "lease_gen": self.lease_gen,
             "pump": self.pump.stats() if self.pump is not None else None,
+            "trade_pull": self.pull.stats() if self.pull is not None else None,
             "gateway_url_active": self.link.failover.current_url(),
             "transport_failovers": self.link.failover.failovers,
         }
@@ -1170,6 +1196,10 @@ class AgentRuntime(object):
         """Strong-key LRU dedup (exact order transition / real trade_id / unique remark)."""
         if not self._dedup_enabled():
             return False
+        return self._strong_dedup_mark(key)
+
+    def _strong_dedup_mark(self, key):
+        """Check-and-insert into the shared strong-key LRU; True when ``key`` was already present."""
         with self._cb_dedup_lock:
             if key in self._cb_dedup:
                 self._cb_dedup.move_to_end(key)
@@ -1301,10 +1331,35 @@ class AgentRuntime(object):
             return False
         self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
         self._track_order_activity(norm)
+        if self.pull is not None:
+            self.pull.observe_push("order", norm)
         return True
 
     def _emit_deal_norm(self, norm, source):
-        if self._dedup_suppressed(_deal_dedup_key(norm), source):
+        strong, key = _deal_dedup_key(norm)
+        if strong and self.pull is not None:
+            # The pull-diff shares the strong trade LRU in every callback mode (hooks included), so a pull copy and
+            # a push copy of one real trade_id suppress each other in both directions.
+            if self._strong_dedup_mark(key):
+                return False
+        elif self._dedup_suppressed((strong, key), source):
+            return False
+        self.link.emit_reliable(MSG_TRADE, norm)
+        if self.pull is not None:
+            self.pull.observe_push("deal", norm)
+        return True
+
+    def _emit_pull_order(self, norm):
+        """Pull-diff order_update: bypasses the 2-slot hook/cache credit table (pull dedups on its own baseline)."""
+        self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
+        self._track_order_activity(norm)
+        return True
+
+    def _emit_pull_deal(self, norm):
+        """Pull-diff trade: a strong trade_id is check-and-inserted into the shared strong LRU, so a cache copy that
+        arrives right after (push takeover window) is suppressed, and vice versa."""
+        strong, key = _deal_dedup_key(norm)
+        if strong and self._strong_dedup_mark(key):
             return False
         self.link.emit_reliable(MSG_TRADE, norm)
         return True
