@@ -8,6 +8,7 @@ import sqlite3
 import time
 from typing import Any
 
+import msgspec
 import pytest
 
 from qmt_gateway.clock import FakeClock
@@ -24,16 +25,18 @@ from qmt_gateway.constants import (
     MSG_RPC_REQ,
     MSG_RPC_RESP,
 )
-from qmt_gateway.core.account_cache import broker_debt_to_domain
+from qmt_gateway.core.account_cache import broker_account_to_domain, broker_debt_to_domain
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.risk import ZERO_CONTRIB, RiskContrib, order_risk_contrib
+from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.broker_tag import make_tag
-from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderBiz, OrderState, StateSource
+from qmt_gateway.domain.enums import AccountReadiness, AccountType, CancelState, OrderBiz, OrderState, StateSource
 from qmt_gateway.domain.mapping import PlaceOrderCmd, normalize_and_validate_order
-from qmt_gateway.domain.models import ObsKey
+from qmt_gateway.domain.models import CreditAsset, ObsKey
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.codec import CODEC_JSON, decode_envelope, decode_payload_dict, encode_envelope
 from qmt_gateway.protocol.dto import (
+    BrokerAccountDTO,
     BrokerDebtDTO,
     BrokerOrderDTO,
     BrokerOrderErrorDTO,
@@ -1144,3 +1147,81 @@ async def test_opus_p1_7_d2_d3_d5_decision_table_and_suspect(tmp_path: Path) -> 
     finally:
         cli.close()
         await svc.stop()
+
+
+def test_issue21_credit_debt_and_asset_domain_mapping() -> None:
+    """#21: repaid / interest / rate / renewal fields map to fixed-point domain fields with range guards."""
+    debt = broker_debt_to_domain(
+        BrokerDebtDTO(
+            compact_id="C1",
+            compact_type=48,
+            business_balance=18669.77,
+            real_compact_balance=8000.0,
+            real_compact_interest=17.05,
+            year_rate=0.0329,
+            repaid_balance=10669.77,
+            repaid_interest=14.59,
+            business_interest=31.64,
+            renewal_status=50,
+            defer_times=1,
+        )
+    )
+    assert debt.kind == "FIN"
+    assert debt.rate_bp == 329
+    assert debt.repaid_amount_e4 == 106_697_700
+    assert debt.repaid_interest_e4 == 145_900
+    assert debt.total_interest_e4 == 316_400
+    assert debt.interest_e4 == 170_500
+    assert debt.renewal_status == 50
+    assert debt.defer_times == 1
+
+    rate_cases: list[tuple[float, int | None]] = [
+        (0.0, 0),
+        (0.04555, 456),
+        (0.06995, 700),
+        (1.0, 10_000),
+        (-0.01, None),
+        (3.29, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (1.7976931348623157e308, None),
+    ]
+    for rate, want in rate_cases:
+        assert broker_debt_to_domain(BrokerDebtDTO(compact_type=48, year_rate=rate)).rate_bp == want, rate
+    for bad in (-1, 256, 2**31 - 1):
+        assert broker_debt_to_domain(BrokerDebtDTO(compact_type=48, renewal_status=bad)).renewal_status is None
+    assert broker_debt_to_domain(BrokerDebtDTO(compact_type=48, defer_times=1000)).defer_times is None
+    assert broker_debt_to_domain(BrokerDebtDTO(compact_type=48, defer_times=999)).defer_times == 999
+
+    ref = AccountRef(
+        account_id="htsc_credit_01",
+        provider="htsc",
+        agent_id="htsc-01",
+        broker_account_id="8880002",
+        account_type=AccountType.CREDIT,
+    )
+    asset = broker_account_to_domain(
+        ref,
+        BrokerAccountDTO(broker_account_id="8880002", account_type="CREDIT", fin_interest=1161.19, slo_interest=0.0),
+        obs_us=1,
+    )
+    assert isinstance(asset, CreditAsset)
+    assert asset.fin_interest_e4 == 11_611_900
+    assert asset.slo_interest_e4 == 0
+    assert asset.fin_fee_e4 is None
+
+    # Old Agent rows (no #21 keys) and future unknown keys stay compatible; absent fields never hit the wire.
+    old = broker_debt_to_domain(
+        msgspec.convert({"compact_type": 48, "real_compact_balance": 1.0, "future": 1}, BrokerDebtDTO, strict=False)
+    )
+    new_keys = (
+        "repaid_amount_e4",
+        "total_interest_e4",
+        "repaid_interest_e4",
+        "rate_bp",
+        "renewal_status",
+        "defer_times",
+    )
+    assert all(getattr(old, k) is None for k in new_keys)
+    wire = msgspec.json.decode(msgspec.json.encode(old))
+    assert not set(new_keys) & set(wire)

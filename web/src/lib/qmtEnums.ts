@@ -102,6 +102,17 @@ export const DEBT_KIND: EnumTable = {
   "49": { label: "融券", tone: "warn" },
 };
 
+/** 两融合约展期状态 m_eCompactRenewalStatus（官方 get_unclosed_compacts 文档 48..54）；与合约状态无关，绝不参与了结判定。 */
+export const QMT_COMPACT_RENEWAL_STATUS: EnumTable = {
+  "48": { label: "可申请", tone: "muted" },
+  "49": { label: "已申请", tone: "accent" },
+  "50": { label: "审批通过", tone: "ok" },
+  "51": { label: "审批不通过", tone: "danger" },
+  "52": { label: "不可申请", tone: "warn" },
+  "53": { label: "已执行", tone: "ok" },
+  "54": { label: "已取消", tone: "muted" },
+};
+
 export const INSTRUMENT_CLASS: EnumTable = {
   MAIN: { label: "主板", tone: "muted" },
   STAR: { label: "科创板", tone: "accent" },

@@ -1057,7 +1057,7 @@ QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type,
 | `query_orders` | 2 | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`（**3 参优先**；4 参 `(…, C)` 仅兼容回退——官方第 4 参为 `strategyName:str`，真机传 `C` 抛 `TypeError`，V-02）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
 | `query_trades` | 2 | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
 | `query_positions` | 2 | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
-| `query_account` | 2 | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`；CREDIT 负债走官方专用接口 `get_unclosed_compacts(acc, "CREDIT")`（G 层，仅 2 参单一形态；签名不匹配抛 `E_QMT_EXCEPTION`，绝不静默回退；宿主返回非序列（标量/字符串/dict）按空列表处理）——真机证实 `"COMPACT"` 不是 `get_trade_detail_data` 的数据类型、返回空列表（VERIFY-11，#11）；宿主无该接口时才回退 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（默认 `"COMPACT"`，形态随其 3 参优先探测）。剔除已了结合约，状态未知保留；走旧形态回退、整批行映射不出剩余金额/数量（字段漂移）、或合约为空而同次资金快照 `total_debt/fin_debt/slo_debt` 任一 >0 时，每运行时实例每原因一次 WARNING 并排入 `CREDIT_DEBTS_DEGRADED` 告警（`data.reason ∈ {legacy_compact, shape_drift, empty_with_debt}`；只含行类型名/属性名与来源名，不含字段值、资金号与金额） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
+| `query_account` | 2 | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`；CREDIT 负债走官方专用接口 `get_unclosed_compacts(acc, "CREDIT")`（G 层，仅 2 参单一形态；签名不匹配抛 `E_QMT_EXCEPTION`，绝不静默回退；宿主返回非序列（标量/字符串/dict）按空列表处理）——真机证实 `"COMPACT"` 不是 `get_trade_detail_data` 的数据类型、返回空列表（VERIFY-11，#11）；宿主无该接口时才回退 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（默认 `"COMPACT"`，形态随其 3 参优先探测）。合约行除 #11 字段外另带 `year_rate`（合约年利率，小数）、`repaid_balance`/`repaid_interest`（已还金额/已还息费）、`business_interest`（合约息费）、`renewal_status`（展期状态原始码 48..54，独立于 `compact_status`、不参与了结判定）、`defer_times`（展期次数）（#21）。先剔除已了结合约（状态未知保留）再诊断：走旧形态回退、整批行映射不出剩余金额/数量（字段漂移）、或合约为空而同次资金快照 `total_debt/fin_debt/slo_debt` 任一 >0（以上三项基于全部行）；**保留的融资合约**（`compact_type ∈ {0,48}`，融券与未知类型跳过）在三项齐全（任一为 null 即跳过，绝不按 0 计）时违反柜台恒等式「合约 = 已还 + 未还」（金额 `business_balance = repaid_balance + real_compact_balance`、息费 `business_interest = repaid_interest + real_compact_interest`，偏差 > 0.015 元：三项各按分舍入时真实偏差只可能 ∈ {0, ±0.01}）；保留行 `year_rate` 越出 `[0, 1]`（疑似百分数口径，Gateway 置 `rate_bp=null`）——每运行时实例每原因一次 WARNING 并排入 `CREDIT_DEBTS_DEGRADED` 告警（`data.reason ∈ {legacy_compact, shape_drift, empty_with_debt, identity_mismatch, rate_out_of_range}`；只含行类型名/属性名、来源名与计数，不含字段值、资金号、合约号与金额） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
 | `subscribe_quote` | 3 | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | 位置参数：`subscribe_quote(code, "tick", "none", "dict", cb)` 或 4 参回退（C/CTX 自动探测） | `{subscribed:{code:sub_id}, already:[...], failed?:{code:err}, aseq_at}` |
 | `unsubscribe_quote` | 3 | `symbols:[str]` | 同层 `unsubscribe_quote(sub_id)` | `{unsubscribed:[...], aseq_at}` |
 | `subscribe_whole_quote` | 3 | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | 位置参数：`subscribe_whole_quote(codes, whole_cb)`；`codes==[]` 表示释放 | `{sub_id, released?:bool, aseq_at}` |
@@ -1078,7 +1078,7 @@ DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()
 ### 5.8 回调钩子与字段规范化（`normalize.py`）
 
 * 钩子：`on_order / on_deal / on_account / on_position / on_order_error / on_tick_main`；交易/状态钩子内只做纯 Python 规范化并入无锁收件箱，由泵线程统一去重并调用 `link.emit_reliable(...)`（委托/成交/废单）或 `link.emit_state(...)`（资金/持仓，LO）；`on_tick_main` 仅在 timer 驱动启用 handlebar 辅助时调用 `driver.assist()`。
-* 读取方式：每类对象一张 `(std_key, (候选属性…))` 表，`getattr(obj, name, _MISSING)` 取第一个存在者（属性名为代码常量）。所有候选名须经 `tools/qmt_probe` 的 `dir()` 导出校准【VERIFY-9】。负债表例外：逐候选清洗并取**第一个清洗后可用**的值（`None`/空串视为不可用，继续下一拼写；全部不可用时取首个存在者的清洗值），避免 `DBL_MAX`/`NaN`/`0` 日期/空编号的先序拼写遮蔽后序有效拼写（#11）。
+* 读取方式：每类对象一张 `(std_key, (候选属性…))` 表，`getattr(obj, name, _MISSING)` 取第一个存在者（属性名为代码常量）。所有候选名须经 `tools/qmt_probe` 的 `dir()` 导出校准【VERIFY-9】。资金表与负债表例外：逐候选清洗并取**第一个清洗后可用**的值（`None`/空串视为不可用，继续下一拼写；全部不可用时取首个存在者的清洗值），避免 `DBL_MAX`/`NaN`/`0` 日期/空编号的先序拼写遮蔽后序有效拼写（负债 #11；资金 #21——信用 `ACCOUNT` 返回的 `CCreditAccountDetail` 未实现 double 恒为 `DBL_MAX`，如 `m_dInstrumentValue` 遮蔽 `m_dStockValue`、`m_dBalance` 遮蔽 `m_dAsset`；资金号与账户类型仍取首个存在者）。
 * **清洗规则**（Agent 与 Gateway 入口各执行一次，纵深防御）：
 
 | 规则 | 实现 |
@@ -1089,6 +1089,7 @@ DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()
 | 账户类型 | 有 `m_nAccountType` 时按 `{2:"STOCK", 3:"CREDIT"}` 映射【VERIFY-23】；否则用 Agent 配置中该资金号的唯一类型；仍不能确定 → `null` |
 | 日期 | int/str `YYYYMMDD` → 8 位字符串；`0`、非法值 → `None` |
 | 浮点 | `NaN/±Inf → None`；`\|x\| ≥ 1e300`（宿主 C++ `DBL_MAX`=1.7976931348623157e308 "未设置"哨兵及其取负/缩放变体，#6）→ `None`；**仅作用于浮点**，整数（时间戳、成交量、流通量）不经 float 转换、原样保留；Agent 线编码 `sanitize_for_wire` 对 `raw`/表格单元格同样兜底 |
+| 整型语义区间 | 两融合约 `renewal_status ∈ [0, 255]`、`defer_times ∈ [0, 999]`，越界（如宿主未初始化 `INT_MAX`、`-1`）→ `None`，Gateway 入口再守一次（#21）；年利率 `year_rate` 由 Gateway 仅在 `[0, 1]` 内转 `rate_bp`，越界 → `null`，不猜单位 |
 | 方向 `side` | ① `op_type` 属性（候选 `m_nOpType`）：{23,33,27,29}→BUY，{24,34,28,31}→SELL，{30,32}→NONE；② `m_nDirection`：48→BUY，49→SELL【VERIFY-9】；③ `m_strOptName` 含"买"→BUY、含"卖"→SELL、含"还"→NONE；④ 否则 `null` |
 
 | BrokerOrder 键 | 候选属性 | BrokerTrade 键 | 候选属性 |
@@ -1510,7 +1511,9 @@ class CreditAsset(msgspec.Struct, kw_only=True):
     slo_quota_max_e4: int | None; slo_quota_available_e4: int | None; slo_quota_used_e4: int | None
     slo_sell_balance_e4: int | None; used_slo_sell_balance_e4: int | None; surplus_slo_sell_balance_e4: int | None
     collateral_buy_available_e4: int | None
-    fin_fee_e4: int | None; slo_fee_e4: int | None; withdrawable_e4: int | None
+    fin_fee_e4: int | None; slo_fee_e4: int | None   # 仅 m_dFinFee/m_dSloFee（CCreditDetail 查柜台口径）；ACCOUNT 快照无 → None
+    fin_interest_e4: int | None; slo_interest_e4: int | None  # m_dFinCompactInterest/m_dSloCompactInterest 合约利息（累计、不含费用，#21）
+    withdrawable_e4: int | None
     obs_us: int
 
 class CreditDebt(msgspec.Struct, kw_only=True):
@@ -1519,6 +1522,11 @@ class CreditDebt(msgspec.Struct, kw_only=True):
     open_date: str | None; due_date: str | None        # 8 位 "YYYYMMDD"（Agent 已把 int 日期规范化）
     orig_qty: int | None; remaining_qty: int | None
     orig_amount_e4: int | None; remaining_amount_e4: int | None; interest_e4: int | None
+    repaid_amount_e4: int | None                       # 已还金额（#21；融资合约：合约金额 = 已还 + 未还）
+    total_interest_e4: int | None; repaid_interest_e4: int | None  # 合约息费 / 已还息费（合约息费 = 已还 + 未还 interest_e4）
+    rate_bp: int | None                                # 合约年利率万分比（0.0329 → 329，ROUND_HALF_UP）；源值不在 [0, 1] → None
+    renewal_status: int | None                         # 展期状态原始码 48..54（可申请…已取消），独立于合约状态，不参与了结/风控
+    defer_times: int | None                            # 展期次数（0..999，越界 → None）
 ```
 缺失字段为 `None`，不臆造；两融净持仓 = 担保品多头持仓 − `CreditDebt(kind=SLO).remaining_qty`。`AccountCache` 由状态型通知与查询刷新，`max_age_ms` 控制是否穿透到 Agent。
 
@@ -2688,8 +2696,8 @@ timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mo
 | `BrokerTrade` | `broker_account_id, account_type?, trade_id, order_sys_id?, exchange?, instrument?, symbol?, name?, price:float, volume:int, amount?:float, commission?:float, trade_date?, trade_time?, remark?, op_type?:int, op_name?, side?, raw?` |
 | `BrokerOrderError` | `broker_account_id?, account_type?, symbol?, remark?, op_type?:int, volume?:number, price?:float, err_msg, raw:object` |
 | `BrokerPosition` | `broker_account_id, account_type?, exchange, instrument, symbol, name?, volume:int, can_use_volume:int, frozen_volume?, yesterday_volume?, on_road_volume?, open_price?, position_cost?, market_value?, last_price?, position_profit?` |
-| `BrokerAccount` | `broker_account_id, account_type, total_asset?, available?, frozen?, market_value?, withdrawable?, position_profit?, commission?` + CREDIT 扩展字段（§12.5） |
-| `BrokerDebt` | `compact_id?, compact_type?:int, compact_status?:int（get_unclosed_compacts 行恒为 null）, exchange?, instrument?, symbol?, name?, open_date?, due_date?, business_vol?, real_compact_vol?, business_balance?, real_compact_balance?, real_compact_interest?` |
+| `BrokerAccount` | `broker_account_id, account_type, total_asset?, available?, frozen?, market_value?, withdrawable?, position_profit?, commission?` + CREDIT 扩展字段（§12.5，含 #21 `fin_interest?, slo_interest?`） |
+| `BrokerDebt` | `compact_id?, compact_type?:int, compact_status?:int（get_unclosed_compacts 行恒为 null）, exchange?, instrument?, symbol?, name?, open_date?, due_date?, business_vol?, real_compact_vol?, business_balance?, real_compact_balance?, real_compact_interest?, year_rate?:float, repaid_balance?, repaid_interest?, business_interest?, renewal_status?:int, defer_times?:int`（后 6 项 #21，均可选；旧 Agent 不发、旧 Gateway 忽略未知键） |
 
 Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、float→e4 转换（§6.2）、`traded_amount` 回退、四元组入站翻译。
 
@@ -2707,12 +2715,15 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | volume / can_use_volume | m_nVolume / m_nCanUseVolume | | slo_quota_max/enable/used | m_dSloMaxQuota / m_dSloEnableQuota / m_dSloUsedQuota |
 | frozen_volume / yesterday_volume / on_road_volume | m_nFrozenVolume / m_nYesterdayVolume / m_nOnRoadVolume | | slo_sell_balance / used / surplus | m_dSloSellBalance / m_dUsedSloSellBalance / m_dSurplusSloSellBalance |
 | open_price / position_cost | m_dOpenPrice / m_dPositionCost | | assure_enbuy_balance | m_dAssureEnbuyBalance |
-| last_price | m_dLastPrice, m_dSettlementPrice | | fin_fee / slo_fee | m_dFinFee / m_dSloFee |
+| last_price | m_dLastPrice, m_dSettlementPrice | | fin_fee / slo_fee | m_dFinFee / m_dSloFee（仅 `CCreditDetail` 查柜台口径；`CCreditAccountDetail` 无此属性 → null；**禁止**把利息或 m_dFinCompactFare 别名进来） |
+| fin_interest / slo_interest | m_dFinCompactInterest / m_dSloCompactInterest（合约利息，累计口径、不含费用，#21） | | | |
 | compact_id / compact_type | m_strCompactId, m_strCompactID / m_eCompactType（48/0 融资，49/1 融券；32 不限制等未知值 → Gateway 按 FIN 并告警 UNKNOWN_DEBT_KIND） | | open_date / due_date | m_nOpenDate / m_nRetEndDate, m_nRetendDate（int → "YYYYMMDD"） |
 | business_vol / real_compact_vol | m_nBusinessVol / m_nRealCompactVol | | business_balance / real_compact_balance / real_compact_interest | m_dBusinessBalance / m_dRealCompactBalance / m_dRealCompactFare, m_dRealCompactInterest |
-| compact_status | m_eCompactStatus, m_nCompactStatus（CStkUnclosedCompacts 无此属性 → null，按未知保留；**禁止**映射 m_eCompactRenewalStatus 展期状态 48..54，其中 50..53 会被误判为已了结） | | | |
+| year_rate | m_dYearRate（合约年利率小数，0.0329 = 3.29%；Gateway → `rate_bp`） | | repaid_balance / repaid_interest | m_dRepaidBalance / m_dRepaidFare（已还金额 / 已还息费；**不**回退 m_dRepaidInterest——StkCompacts「已还利息」口径不含费用） |
+| business_interest | m_dBusinessFare（合约息费 = 已还 + 未还；Gateway → `total_interest_e4`） | | renewal_status / defer_times | m_eCompactRenewalStatus（48 可申请 / 49 已申请 / 50 审批通过 / 51 审批不通过 / 52 不可申请 / 53 已执行 / 54 已取消）/ m_nDeferTimes（#21） |
+| compact_status | m_eCompactStatus, m_nCompactStatus（CStkUnclosedCompacts 无此属性 → null，按未知保留；展期状态 m_eCompactRenewalStatus 现映射到独立的 `renewal_status`，仍**禁止**进入 compact_status——其 50..53 会被误判为已了结） | | | |
 
-全部候选名【VERIFY-9/10/11】；维持担保比例源值 scale 由 `maintenance_ratio_scale` 配置（默认源值为倍数，如 2.35）。负债表按清洗后首个可用值取值（§5.8）。
+全部候选名【VERIFY-9/10/11】；维持担保比例源值 scale 由 `maintenance_ratio_scale` 配置（默认源值为倍数，如 2.35）。资金表与负债表按清洗后首个可用值取值（§5.8）。
 
 ### 12.6 行情 DTO
 
@@ -2853,7 +2864,7 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 
 * **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。
 * **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
-* **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、或资金报负债而合约为空，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`，每运行时实例每原因一次）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
+* **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、资金报负债而合约为空、保留融资合约违反「合约 = 已还 + 未还」恒等式（金额/息费，容差 0.015 元）、或合约年利率越出 `[0, 1]`，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`/`identity_mismatch`/`rate_out_of_range`，每运行时实例每原因一次，只含计数与来源名）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
 * **Phase 1A Agent 隔离指标**：`sys.info` 返回 `foreign_account_events`、`stale_hook_drops`、`after_init_seen`、`accounts_claimed`（本实例当前认领数量）及 `abi`（1）。实例组件日志写入各自的日志与内存环，包级日志由进程当前日志所有者接收一次，交接后仍脱敏。
 * **Phase 1A Agent 告警**：`ACCOUNT_CLAIM_CONFLICT`（CRITICAL，拒启新 Agent，已有占用者接收告警）、`BUNDLE_SKEW`（INFO，检测同进程不同包 SHA）、`DUPLICATE_LOCAL_AGENT_ID`（WARNING，同 ID 的存活旧实例与新实例使用不同 ContextInfo，后来者接管）。
 * **Phase 1B Agent 告警**：`TICK_STARVED`（WARNING，idle_gap ≥1000ms，10s 限频；带 idle_gap_ms、prev_tick_ms）；`MTHREAD_CONTENTION`（WARNING，idle p99 超过阈值，60s 限频）；`TIMER_DRIVER_DEGRADED`（CRITICAL，安装降级）；`CALLBACK_CACHE_SHARED`（WARNING，预留给确认 cache 跨策略破坏式消费后的显式 cache/hybrid 配置，见 PB-1）；`TIMER_TRADE_CONTEXT_UNAVAILABLE`（CRITICAL，60s 限频；timer/run_time 拍内 G 层调用仍报 `request_id`；data: api/source/misses/hint）。告警码不进入协议 parity。
@@ -3160,7 +3171,7 @@ nssm start qmt-gateway
 | T-PERF-04 | P | Py3.6 Agent：M 回调耗时、JSON 编码吞吐 | 回调 ≤50µs |
 | T-PERF-05 | P | 万单账户对账增量短路 | 每批 <5ms |
 
-### 17.7.1 Phase 2B 真机协议与沙箱对齐测试矩阵（`T-P2B-01..24`）
+### 17.7.1 Phase 2B 真机协议与沙箱对齐测试矩阵（`T-P2B-01..30`）
 
 | ID | 级 | 用例 | 通过标准 |
 |---|---|---|---|
@@ -3189,6 +3200,11 @@ nssm start qmt-gateway
 | T-P2B-23 | C | TCP 注册后短时断开 4 次 → `AGENT_LINK_CHURN` 单条、冷却期合并 `AGENT_OFFLINE`、`npipe` 不计 | 通过 |
 | T-P2B-24 | C | Workbench：bench `query_positions/query_trades/get_market_data`；K 线探针区间参数校验与区间过滤；前端告警中心纯函数 vitest | 通过 |
 | T-P2B-25 | C | Workbench bench `l1_subscribe_300`：板块/数量校验、行情源一致性与 `get_full_tick` 能力前置守卫（422/503/501）、成分股规范化截取、建链/推送/退订指标（QMT 拒绝订阅不计入持有数）、真实 QuoteHub 下建链仅 1 次 `get_full_tick`、退订期间重复取消/中止/关停必等退订落盘后才发 `end` 并释放互斥、中止与源切换后独占订阅立即释放且共享订阅不受影响、无源时延迟回收如实上报；`QuoteHub.release_now`、1→0 才 `drop`、push-only sink、待退订队列不入期望集合且重同步只退不补、退订失败退避重试（含在途重订阅不误退）、跨 500 分片在途重订不误退、降级清理与恢复重同步串行化、`get_market_data` 回退 50 分片、唯一源 `DEGRADED` 恢复后重同步；前端 vitest（含错误条） | 通过 |
+| T-P2B-26 | U | 两融合约 #21 新字段：真机 `CStkUnclosedCompacts` 样本 `m_dYearRate/m_dRepaidBalance/m_dRepaidFare/m_dBusinessFare/m_eCompactRenewalStatus/m_nDeferTimes` 规范化；展期状态 50..53 不入 `compact_status` 且不被 `filter_open_compacts` 剔除；`±DBL_MAX`/NaN → null、`0.0` 为有效值；`defer_times`/`renewal_status` 越界（`INT_MAX`/`-1`/上界+1）→ null；旧 `COMPACT` 行新键全 null | 通过 |
+| T-P2B-27 | U | 信用资金 `m_dFinCompactInterest/m_dSloCompactInterest` → `fin_interest/slo_interest`（`0.0` 保留、`DBL_MAX` → null）；`m_dFinFee` 缺失 → `fin_fee` null（不别名利息）；资金表取清洗后首个可用值（`m_dInstrumentValue`/`m_dBalance`=`DBL_MAX` 不遮蔽 `m_dStockValue`/`m_dAsset`；首拼写可用仍优先）；输出键集只增不减 | 通过 |
+| T-P2B-28 | U | 恒等式对账：仅融资合约、仅过滤后保留行、三项齐全才校验（None 不按 0 计）；1 分偏差不报、2 分报，金额/息费分别计数；融券/未知类型跳过；`identity_mismatch` 与 `rate_out_of_range` 各每运行时一次 `CREDIT_DEBTS_DEGRADED`，日志/告警不含资金号、合约号、标的、金额与利率值；已了结行恒等式不成立亦不告警 | 通过 |
+| T-P2B-29 | C | Gateway 领域映射：`rate_bp` ROUND_HALF_UP（`0.0329→329`、`0.04555→456`、`0.06995→700`、`0→0`、`1.0→10000`；负值/`>1`/NaN/Inf/`DBL_MAX` → null）；`repaid_amount_e4/repaid_interest_e4/total_interest_e4` 定点；`renewal_status`/`defer_times` 区间守卫；`fin_interest_e4/slo_interest_e4`；旧 Agent 行与未知键兼容且新键不上线 | 通过 |
+| T-P2B-30 | C | Workbench：`query_debts` 新增已还金额/合约息费/已还息费/年利率/展期次数/展期状态列（定宽）、融资合约对账偏差 >0.015 元告警色与偏差说明、统计条条件追加「年利率」（单值/区间）与「对账异常」；`query_account` 分组「利息费用与快照时间」、合约利息常显、旧息费字段存在才显示（vitest） | 通过 |
 
 ### 17.8 需求追溯（RB → 设计 → 验收）
 
@@ -3225,8 +3241,8 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-7 | 重启策略后旧线程存活 | 探针 | 进程注册表已覆盖 |
 | VERIFY-8 | `run_time` 最小周期 | 探针 | `bridge_timer_period` 可配 |
 | VERIFY-9 | 委托/成交对象属性名、方向码、字符串编码 | `dir()` 导出 | 更新候选表 |
-| VERIFY-10 | 普通/信用资金字段、`get_trade_detail_data(acc,"CREDIT","ACCOUNT")`、维持担保比例单位 | 探针 | 更新候选表与 `maintenance_ratio_scale` |
-| VERIFY-11 | 两融负债合约 API 名称与字段 | 探针 | 已定（§18.2，#11）：`get_unclosed_compacts(acc,"CREDIT")`；无该接口回退 `credit_compact_kind`；融券字段待真机样本 |
+| VERIFY-10 | 普通/信用资金字段、`get_trade_detail_data(acc,"CREDIT","ACCOUNT")`、维持担保比例单位 | 探针 | 更新候选表与 `maintenance_ratio_scale`；`CCreditAccountDetail` 110 字段与 `_ACCOUNT_NUM_ATTRS` 全部候选逐项比对（V-21c，#21） |
+| VERIFY-11 | 两融负债合约 API 名称与字段 | 探针 | 已定（§18.2，#11）：`get_unclosed_compacts(acc,"CREDIT")`；无该接口回退 `credit_compact_kind`；#21 已核 `m_dYearRate`/`m_dRepaidBalance`/`m_dRepaidFare`/`m_dBusinessFare` 与展期字段；融券字段待真机样本 |
 | VERIFY-12 | msgpack 的 cp36-win_amd64 wheel 版本 | PyPI 核对 + 探针 | 锁定版本；不可用时用 JSON |
 | VERIFY-13 | `subscribe_quote` 签名、`result_type`、回调线程、退订方式 | 探针 | 调整 methods 实现 |
 | VERIFY-14 | `get_instrumentdetail` 键与停牌字段语义 | 探针 | 更新映射 |
@@ -3275,7 +3291,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 
 ### 18.2 Stage-2 真机实测结论（2026-12-02/03/04）
 
-环境：华泰大 QMT 模拟盘（账户 666639732389，simulation mode），内嵌 CPython 3.6.8（MSC v.1900 64 bit）；工具 `probe_strategy.py`（V-01..V-14）、`probe_resident_init.py`（Step-0，300s）、单文件 Agent（`bundle_sha=31ceb95dd4ad`）+ 网关 + Workbench。来源 #4 #5 #6 #7 #8 #9 #11；#11 负债核验在华泰 QMT 实盘终端 2.1.31.3（CPython 3.6.8，2026-12-04）完成。
+环境：华泰大 QMT 模拟盘（账户 666639732389，simulation mode），内嵌 CPython 3.6.8（MSC v.1900 64 bit）；工具 `probe_strategy.py`（V-01..V-14）、`probe_resident_init.py`（Step-0，300s）、单文件 Agent（`bundle_sha=31ceb95dd4ad`）+ 网关 + Workbench。来源 #4 #5 #6 #7 #8 #9 #11；#11 负债核验在华泰 QMT 实盘终端 2.1.31.3（CPython 3.6.8，2026-12-04）完成；#21 信用资金与合约字段核验在华泰大 QMT 实盘（CPython 3.6.8，2026-12-08）完成。
 
 | 项 | 结论 | 实测证据 | 落地 |
 |---|---|---|---|
@@ -3285,12 +3301,12 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-6 | ❌ 证伪 | 旧线程模型 `gil_lag_p99_ms=3308` | 同上 |
 | VERIFY-7 | ◐ 部分 | 先停后贴：停止→网关收到优雅 EOF→重跑 `lease_gen=2`（`instance_gen=2/link_epoch=2`）接管，无 `E_DUPLICATE_AGENT_INSTANCE`、无翻动熔断；"不停直接重跑"与 `stop()` 线程/`same_context_object`（探针 (e)）未测 | 代数租约 |
 | VERIFY-8 | ◐ | 阻塞 init 300s 内 `run_time`（1nSecond）0 次派发；返回后同线程仅补发 1 次（不积压）；P0-12：在 schedule_run 拍内注册的 run_time（5ms/500ms/1s）为 0 次 | timer 默认降级用 handlebar；PB-4 复核 init 内注册 |
-| VERIFY-10 | ◐ 部分 | 普通账户 `query_account` 可用（见下方网关链路 RPC 行）；信用账户 `get_trade_detail_data(acc,"CREDIT","ACCOUNT")` 资金字段与维持担保比例单位未测（本轮未接入信用账户） | `maintenance_ratio_scale` 维持配置化，待信用户实测 |
+| VERIFY-10 | ◐ 部分 | 普通账户 `query_account` 可用（见下方网关链路 RPC 行）；2026-12-08 华泰实盘（#21）：信用 `get_trade_detail_data(acc,"CREDIT","ACCOUNT")` 返回 `CCreditAccountDetail`（110 字段），**无** `m_dFinFee/m_dSloFee`（官方仅「查柜台」`CCreditDetail` 有），`m_dFinCompactInterest=1161.19` 有值，多处未实现 double 为 `DBL_MAX`；维持担保比例单位未单独核验 | 资金表取清洗后首个可用值（§5.8）；新增 `fin_interest/slo_interest`，`fin_fee/slo_fee` 保留原口径（§12.5）；`maintenance_ratio_scale` 维持配置化；110 字段逐项比对待 V-21c |
 | VERIFY-13 / V-01 | ✅ 形态 · ⏳ 回调 | `ContextInfo.subscribe_quote` 仅接受 4 参（5 参 `TypeError: incompatible function arguments`），模块全局 `C` 支持 5 参；`subscribe_quote(600000.SH)→269`、`(000001.SZ)→272`；阻塞 init 期间回调是否派发待盘中 (d) | `_invoke` 形态自适应 + 缓存；`get_full_tick` 保底 |
 | VERIFY-14 | ◐ | `get_instrumentdetail` 未设置 double（`SettlementPrice/LongMarginRatio/ShortMarginRatio`）= `DBL_MAX`；`FloatVolumn`（官方错拼）与 `FloatVolume` 并存；p50/p99 0.02/0.02ms | §5.8 哨兵规则；§12.6 双拼写 |
 | VERIFY-19 | ⏳ 未测 | 市价单保护价传递方式需盘中/券商仿真下市价单验证（V-03 只核验了枚举成员） | 维持配置化（`market_requires_protect_price`） |
 | V-02 | ✅ | `get_trade_detail_data(acc,atype,dtype,C)`→`TypeError`；3 参成功（ACCOUNT/DEAL/ORDER/POSITION p99 ≤0.08ms） | 3 参优先（§5.7） |
-| VERIFY-11 / V-02（#11） | ✅ 融资 · ⏳ 融券 | 实盘 2.1.31.3：`get_trade_detail_data(…,"COMPACT")` 返回空列表（"COMPACT" 非合法 `strDatatype`，不抛异常）；`get_unclosed_compacts(acc,"CREDIT")`（G 层 2 参，`CStkUnclosedCompacts`）返回全部未了结融资合约，`m_dRealCompactBalance` 汇总与资金接口融资负债相差 <1%，`m_dRealCompactFare`（未还息费）有值，`m_nRealCompactVol ≤ m_nBusinessVol` 全部成立；官方结构无 `m_eCompactStatus`；融券负债无真机样本 | 负债专用接口（§5.7）；双拼写取首个可用值（§12.5）；`CREDIT_DEBTS_DEGRADED` |
+| VERIFY-11 / V-02（#11） | ✅ 融资 · ⏳ 融券 | 实盘 2.1.31.3：`get_trade_detail_data(…,"COMPACT")` 返回空列表（"COMPACT" 非合法 `strDatatype`，不抛异常）；`get_unclosed_compacts(acc,"CREDIT")`（G 层 2 参，`CStkUnclosedCompacts`）返回全部未了结融资合约，`m_dRealCompactBalance` 汇总与资金接口融资负债相差 <1%，`m_dRealCompactFare`（未还息费）有值，`m_nRealCompactVol ≤ m_nBusinessVol` 全部成立；官方结构无 `m_eCompactStatus`；融券负债无真机样本。2026-12-08 华泰大 QMT 实盘（#21）：`CStkUnclosedCompacts` 23 成员，44 条融资合约 `m_dYearRate=0.0329` 全部有值，`m_dRepaidBalance`/`m_dRepaidFare` 有值，`m_dBusinessFare = m_dRepaidFare + m_dRealCompactFare`（如 31.64 = 14.59 + 17.05）成立，含 `m_eCompactRenewalStatus`/`m_nDeferTimes`；另证 `get_trade_detail_data(acc,"CREDIT","UNCLOSED_COMPACTS")` 亦返回 `CStkUnclosedCompacts` | 负债专用接口（§5.7）；双拼写取首个可用值（§12.5）；`CREDIT_DEBTS_DEGRADED`；#21 新增已还/息费/年利率/展期字段与融资合约恒等式对账（`identity_mismatch`/`rate_out_of_range`） |
 | V-03 | ✅（名不可信） | `'76'.value=92`、`'92'.value=76`；`j=106,w=119,x=120,y=121,z=122` | §6.4.4 |
 | V-04 | ◐ 模拟盘未就绪 | `get_bond_facevalue('113050','SH')`/`('113050.SH','SH')→-1.0`；`get_bond_market→''` | 字段级/整体 `E_QMT_DATA_NOT_READY`；转股价值缺面值按 100 |
 | V-05 / #5 | ◐ | 三个 `get_*_callback_cache` 均 `fn(list, C)`，各 578 次 0 错误；`set_auto_trade_callback(C, True)` 接受（返回 None）；破坏式 vs 累积式未投票（无委托） | 待开盘模拟单冒烟 |
@@ -3309,7 +3325,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | npipe 链路（#9） | ✅ | `sys.ping` p50 384µs / p99 871µs；`query_account` p50 527µs；泵拍抖动 15.12ms（与 TCP 同量级） | 价值在部署层（零 Winsock） |
 | 部署指纹（#7） | ✅ | boot `bundle_sha=31ceb95dd4ad` 与单文件第 4 行 `# sha256:` 前 12 位一致 | §15.3 |
 
-**未闭环（盘中/后续）**：(d) 阻塞 init 期间 `subscribe_quote` 回调派发与 `quote_cb_thread`；(e) 中途手动 `stop()` 线程/`same_context_object`/BaseException 注入、不停直接重跑；(f) 回调缓存破坏式 vs 累积式（`ENABLE_ORDER_SMOKE=True` 远价限价 + 撤单）与 `ordererror` 结构采样；下单/撤单写路径端到端耗时（目标 <10ms）与回报到达延迟；行情上行（subscribe_quote/LVC，`whole_quote` 风暴下抖动 p99）；msgpack 编码；深历史"下载→可读"闭环；VERIFY-3/4/10（信用账户资金与维保比例单位）/11（融券合约真机样本）/15/19（市价单保护价）/21/24；TCP 执法与重连相关性（以 `AGENT_LINK_CHURN` 现场确认）。
+**未闭环（盘中/后续）**：(d) 阻塞 init 期间 `subscribe_quote` 回调派发与 `quote_cb_thread`；(e) 中途手动 `stop()` 线程/`same_context_object`/BaseException 注入、不停直接重跑；(f) 回调缓存破坏式 vs 累积式（`ENABLE_ORDER_SMOKE=True` 远价限价 + 撤单）与 `ordererror` 结构采样；下单/撤单写路径端到端耗时（目标 <10ms）与回报到达延迟；行情上行（subscribe_quote/LVC，`whole_quote` 风暴下抖动 p99）；msgpack 编码；深历史"下载→可读"闭环；VERIFY-3/4/10（信用账户资金与维保比例单位）/11（融券合约真机样本）/15/19（市价单保护价）/21/24；TCP 执法与重连相关性（以 `AGENT_LINK_CHURN` 现场确认）；#21 真机复核：V-21a（`query_debts` 44 行均有 `rate_bp`/已还/合约息费且无「对账异常」、Agent 无 `identity_mismatch`）、V-21b（`fin_interest_e4` 与 Σ融资合约息费 / Σ未还息费比对，定稿「累计 vs 未还」口径与 UI 文案；`market_value_e4/total_asset_e4` 非空）、V-21c（`CCreditAccountDetail` 110 字段与资金候选表逐项比对，重点 `m_dTotalDebt`/`m_dSloDebt`/`m_dSurplusSloSellBalance`/`m_dFinCompactFare`）、V-21d（有融券合约后复核恒等式，成立则放开 FIN-only 门控）。#21 拆出的后续：`_clean_int` 全局 int64 守卫与 `normalize_order_error` 体积分支；Gateway `core/quotes.py` 裸 `int()` 与 `protocol/codec.py` 未拦 `|x| ≥ 1e300`；`m_dPerAssurescaleValue=9999.0`（无负债「无穷」维保比例）语义标注；legacy 回退默认 `credit_compact_kind` 改 `"UNCLOSED_COMPACTS"` 评估；`m_dFinCompactFare/m_dSloCompactFare`（合约费用）是否接入（待 V-21c）；`UNKNOWN_DEBT_KIND` 逐行告警限频。
 
 ### 18.3 VERIFY-COOP 实机基线（Issue #25，2026-12-11 盘外）
 

@@ -47,6 +47,7 @@ import {
   LOOP_STAGE_META,
   LOOP_STATE_META,
   ORDER_STATE,
+  QMT_COMPACT_RENEWAL_STATUS,
   QMT_OP_TYPE,
   QMT_ORDER_STATUS,
   QMT_PRICE_TYPE,
@@ -1102,9 +1103,18 @@ const ACCT_CREDIT_QUOTA: KvDef[] = [
   { key: "used_slo_sell_balance_e4", label: "已用融券卖出资金(元)", cell: amt },
   { key: "surplus_slo_sell_balance_e4", label: "剩余融券卖出资金(元)", cell: amt },
 ];
+const interestCell = (field: string) => (v: unknown): Cell => {
+  const c = amt(v);
+  return c.text === "--" ? c : { ...c, title: `QMT ${field}：累计利息口径，不含费用（区别于息费 *_fee_e4）` };
+};
+const ACCT_INTEREST: KvDef[] = [
+  { key: "fin_interest_e4", label: "融资合约利息(元)", cell: interestCell("m_dFinCompactInterest") },
+  { key: "slo_interest_e4", label: "融券合约利息(元)", cell: interestCell("m_dSloCompactInterest") },
+];
+// m_dFinFee / m_dSloFee 仅「查柜台」CCreditDetail 提供；ACCOUNT 快照恒缺 → 存在才显示
 const ACCT_FEE: KvDef[] = [
-  { key: "fin_fee_e4", label: "融资息费(元)", cell: amt },
-  { key: "slo_fee_e4", label: "融券息费(元)", cell: amt },
+  { key: "fin_fee_e4", label: "融资息费(元)", cell: amt, optional: true },
+  { key: "slo_fee_e4", label: "融券息费(元)", cell: amt, optional: true },
 ];
 const ACCT_OBS: KvDef[] = [{ key: "obs_us", label: "快照观测时间", cell: (v) => epochUsCell(v) }];
 const CREDIT_OPTIONAL_BASE: ReadonlySet<string> = new Set(["frozen_cash_e4", "position_pnl_e4"]);
@@ -1112,7 +1122,7 @@ const CREDIT_OPTIONAL_BASE: ReadonlySet<string> = new Set(["frozen_cash_e4", "po
 function buildAccount(r: unknown): Parts {
   if (!isRecord(r)) return unrecognized();
   const credit = r["account_type"] === "CREDIT" || "maintenance_ratio_bp" in r || "net_asset_e4" in r;
-  const known = keysOf(ACCT_BASE, ACCT_CREDIT_CORE, ACCT_CREDIT_QUOTA, ACCT_FEE, ACCT_OBS);
+  const known = keysOf(ACCT_BASE, ACCT_CREDIT_CORE, ACCT_CREDIT_QUOTA, ACCT_INTEREST, ACCT_FEE, ACCT_OBS);
   if (!credit) {
     const kpis = [
       stat("总资产", "total_asset_e4", amt(r["total_asset_e4"])),
@@ -1144,7 +1154,7 @@ function buildAccount(r: unknown): Parts {
       group("base", "基础资产", kvItems(r, base)),
       group("credit", "两融核心与负债", kvItems(r, ACCT_CREDIT_CORE)),
       group("quota", "两融额度与专户", kvItems(r, ACCT_CREDIT_QUOTA)),
-      group("fee", "费用与快照时间", kvItems(r, [...ACCT_FEE, ...ACCT_OBS])),
+      group("fee", "利息费用与快照时间", kvItems(r, [...ACCT_INTEREST, ...ACCT_FEE, ...ACCT_OBS])),
       extraGroup(r, known),
     ]),
     kpis,
@@ -1235,6 +1245,29 @@ function debtKind(v: unknown): string {
   return h.label === "融资" ? "FIN" : h.label === "融券" ? "SLO" : String(v ?? "");
 }
 
+/** 合约对账容差（e4）：0.015 元，与 Agent normalize._DEBT_IDENTITY_TOL 一致（容 1 分舍入，≥2 分为异常）。 */
+const DEBT_IDENTITY_TOL_E4 = 150;
+
+/** 仅融资合约：合计 − 已还 − 未还 超容差时返回偏差（e4），否则 null（缺项 / 非安全整数 / 融券一律不判）。 */
+function debtIdentityGap(x: Rec, total: string, repaid: string, unpaid: string): number | null {
+  if (debtKind(x["kind"]) !== "FIN") return null;
+  const vals = [num(x[total]), num(x[repaid]), num(x[unpaid])];
+  if (vals.some((n) => n === null || !Number.isSafeInteger(n))) return null;
+  const [t, p, u] = vals as [number, number, number];
+  const step = t - p;
+  if (!Number.isSafeInteger(step)) return null;
+  const gap = step - u;
+  if (!Number.isSafeInteger(gap)) return null;
+  return Math.abs(gap) > DEBT_IDENTITY_TOL_E4 ? gap : null;
+}
+
+function repaidCell(x: Rec, key: string, gap: number | null, what: string): Cell {
+  const c = amt(x[key]);
+  return gap === null ? c : { ...c, tone: "warn", title: `${what}对账偏差 ${fmtSignedE4(gap, 2)} 元（合约 ≠ 已还 + 未还）` };
+}
+const balGap = (x: Rec) => debtIdentityGap(x, "orig_amount_e4", "repaid_amount_e4", "remaining_amount_e4");
+const feeGap = (x: Rec) => debtIdentityGap(x, "total_interest_e4", "repaid_interest_e4", "interest_e4");
+
 function buildDebts(r: unknown): Parts {
   if (!isRecord(r)) return unrecognized();
   const rows = asRows(r["debts"]);
@@ -1247,6 +1280,17 @@ function buildDebts(r: unknown): Parts {
   }
   const remain = sumInt(rows, "remaining_amount_e4");
   const interest = sumInt(rows, "interest_e4");
+  let rateLo = Infinity;
+  let rateHi = -Infinity;
+  for (const x of rows) {
+    const rate = num(x["rate_bp"]);
+    if (rate !== null && Number.isSafeInteger(rate)) {
+      if (rate < rateLo) rateLo = rate;
+      if (rate > rateHi) rateHi = rate;
+    }
+  }
+  const hasRate = rateLo <= rateHi;
+  const anomalies = rows.filter((x) => balGap(x) !== null || feeGap(x) !== null).length;
   const table = buildTable(
     rows,
     [
@@ -1259,8 +1303,14 @@ function buildDebts(r: unknown): Parts {
       { id: "orig_qty", title: "合约数量", numeric: true, width: 88, cell: (x) => intCell(x["orig_qty"]) },
       { id: "remaining_qty", title: "未还数量", numeric: true, width: 88, cell: (x) => intCell(x["remaining_qty"]) },
       { id: "orig_amount_e4", title: "合约金额(元)", numeric: true, width: 120, cell: (x) => amt(x["orig_amount_e4"]) },
+      { id: "repaid_amount_e4", title: "已还金额(元)", numeric: true, width: 120, cell: (x) => repaidCell(x, "repaid_amount_e4", balGap(x), "金额") },
       { id: "remaining_amount_e4", title: "未还金额(元)", numeric: true, width: 120, cell: (x) => amt(x["remaining_amount_e4"]) },
+      { id: "total_interest_e4", title: "合约息费(元)", numeric: true, width: 112, cell: (x) => amt(x["total_interest_e4"]) },
+      { id: "repaid_interest_e4", title: "已还息费(元)", numeric: true, width: 112, cell: (x) => repaidCell(x, "repaid_interest_e4", feeGap(x), "息费") },
       { id: "interest_e4", title: "未还息费(元)", numeric: true, width: 112, cell: (x) => amt(x["interest_e4"]) },
+      { id: "rate_bp", title: "年利率", hint: "合约年化利率（bp 整数，329 = 3.29%）", numeric: true, width: 80, cell: (x) => bpCell(x["rate_bp"]) },
+      { id: "defer_times", title: "展期次数", numeric: true, width: 80, cell: (x) => intCell(x["defer_times"]) },
+      { id: "renewal_status", title: "展期状态", width: 96, cell: (x) => enumCell(QMT_COMPACT_RENEWAL_STATUS, x["renewal_status"], { as: "tag" }) },
     ],
     {
       searchPlaceholder: "搜索标的 / 名称 / 合约号",
@@ -1275,6 +1325,10 @@ function buildDebts(r: unknown): Parts {
         stat("融资 / 融券", "kind", { text: `${fin} / ${slo}` }),
         stat("未还总金额(元)", "Σ remaining_amount_e4", remain === null ? dash() : amt(remain)),
         stat("未还总息费(元)", "Σ interest_e4", interest === null ? dash() : amt(interest)),
+        ...(hasRate
+          ? [stat("年利率", "rate_bp", { text: rateLo === rateHi ? fmtBp(rateLo) : `${fmtBp(rateLo)} ~ ${fmtBp(rateHi)}` })]
+          : []),
+        ...(anomalies > 0 ? [stat("对账异常", "合约 = 已还 + 未还", { text: `${anomalies} 条`, tone: "warn" })] : []),
       ],
       empty: "无两融负债",
     },

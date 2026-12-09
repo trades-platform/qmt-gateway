@@ -85,6 +85,8 @@ def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: in
             collateral_buy_available_e4=float_to_e4(dto.assure_enbuy_balance),
             fin_fee_e4=float_to_e4(dto.fin_fee),
             slo_fee_e4=float_to_e4(dto.slo_fee),
+            fin_interest_e4=float_to_e4(dto.fin_interest),
+            slo_interest_e4=float_to_e4(dto.slo_interest),
             withdrawable_e4=float_to_e4(dto.withdrawable),
             obs_us=obs_us,
         )
@@ -103,6 +105,20 @@ def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: in
 
 _SLO_COMPACT_TYPES = frozenset({1, 49, "1"})
 _FIN_COMPACT_TYPES = frozenset({0, 48, "0"})
+_MAX_YEAR_RATE = 1.0
+_RENEWAL_STATUS_MAX = 255
+_DEFER_TIMES_MAX = 999
+
+
+def _year_rate_to_bp(v: float | None) -> int | None:
+    """Annual rate fraction (0.0329) -> bp (329); negative / >100% / NaN / sentinel -> None (never guess units)."""
+    if v is None or isinstance(v, bool) or not (0.0 <= v <= _MAX_YEAR_RATE):
+        return None
+    return float_ratio_to_bp(v)
+
+
+def _bounded(v: int | None, hi: int) -> int | None:
+    return v if v is not None and not isinstance(v, bool) and 0 <= v <= hi else None
 
 
 def broker_debt_to_domain(
@@ -137,6 +153,12 @@ def broker_debt_to_domain(
         orig_amount_e4=float_to_e4(dto.business_balance),
         remaining_amount_e4=float_to_e4(dto.real_compact_balance),
         interest_e4=float_to_e4(dto.real_compact_interest),
+        repaid_amount_e4=float_to_e4(dto.repaid_balance),
+        total_interest_e4=float_to_e4(dto.business_interest),
+        repaid_interest_e4=float_to_e4(dto.repaid_interest),
+        rate_bp=_year_rate_to_bp(dto.year_rate),
+        renewal_status=_bounded(dto.renewal_status, _RENEWAL_STATUS_MAX),
+        defer_times=_bounded(dto.defer_times, _DEFER_TIMES_MAX),
     )
 
 

@@ -693,7 +693,7 @@ describe("持仓 / 负债 / 资金", () => {
   it("query_account CREDIT：两融分组 + 维保比例分级着色", () => {
     const vm = view("query_account", { account_id: "C1", account_type: "CREDIT", maintenance_ratio_bp: 14000, net_asset_e4: 1, obs_us: OBS_US });
     const k = kv(vm);
-    expect(k.groups.map((g) => g.title)).toEqual(["基础资产", "两融核心与负债", "两融额度与专户", "费用与快照时间"]);
+    expect(k.groups.map((g) => g.title)).toEqual(["基础资产", "两融核心与负债", "两融额度与专户", "利息费用与快照时间"]);
     expect(kvItem(k, "maintenance_ratio_bp")).toEqual({ text: "140.00%", tone: "warn" });
     expect(kpi(vm, "maintenance_ratio_bp").tone).toBe("warn");
     expect(maintenanceTone(12_999)).toBe("danger");
@@ -710,6 +710,78 @@ describe("持仓 / 负债 / 资金", () => {
     const present = kv(view("query_account", { ...base, position_pnl_e4: -10_000, frozen_cash_e4: 0 }));
     expect(kvItem(present, "position_pnl_e4")).toEqual({ text: "-1.00", tone: "down" });
     expect(kvItem(present, "frozen_cash_e4").text).toBe("0.00");
+  });
+
+  it("query_account CREDIT：合约利息常显、息费旧字段存在才显示（#21）", () => {
+    const base = { account_id: "C1", account_type: "CREDIT", net_asset_e4: 1, fin_interest_e4: 11_611_900, obs_us: OBS_US };
+    const rawKeys = (k: KvVM): string[] => k.groups.flatMap((g) => g.items.map((i) => i.rawKey));
+    const k = kv(view("query_account", { ...base, future_x: 1 }));
+    expect(kvItem(k, "fin_interest_e4").text).toBe("1,161.19");
+    expect(kvItem(k, "fin_interest_e4").title).toContain("m_dFinCompactInterest");
+    expect(kvItem(k, "slo_interest_e4")).toEqual({ text: "--" });
+    expect(rawKeys(k)).not.toContain("fin_fee_e4");
+    expect(rawKeys(k)).not.toContain("slo_fee_e4");
+    expect(k.groups.find((g) => g.id === "extra")!.items.map((i) => i.rawKey)).toEqual(["future_x"]);
+
+    const withFee = kv(view("query_account", { ...base, fin_fee_e4: 0 }));
+    expect(kvItem(withFee, "fin_fee_e4").text).toBe("0.00");
+    expect(withFee.groups.find((g) => g.id === "fee")!.items.map((i) => i.rawKey)).toEqual([
+      "fin_interest_e4",
+      "slo_interest_e4",
+      "fin_fee_e4",
+      "obs_us",
+    ]);
+  });
+
+  it("query_debts：已还 / 息费 / 年利率 / 展期列 + 对账标记（#21）", () => {
+    const fin = {
+      compact_id: "C1", kind: "FIN", symbol: "600000.SH",
+      orig_amount_e4: 106_697_700 + 80_000_000 + 200, repaid_amount_e4: 106_697_700, remaining_amount_e4: 80_000_000,
+      total_interest_e4: 316_400, repaid_interest_e4: 145_900, interest_e4: 170_500,
+      rate_bp: 329, defer_times: 1, renewal_status: 50,
+    };
+    const finPenny = { ...fin, compact_id: "C2", orig_amount_e4: 106_697_700 + 80_000_000 + 100, renewal_status: 60 };
+    const slo = { ...fin, compact_id: "C3", kind: "SLO", orig_amount_e4: 999_999_999 };
+    const t = table(view("query_debts", { debts: [fin, finPenny, slo] }));
+    const ids = colIds(t);
+    expect(ids.slice(ids.indexOf("orig_amount_e4"), ids.indexOf("renewal_status") + 1)).toEqual([
+      "orig_amount_e4",
+      "repaid_amount_e4",
+      "remaining_amount_e4",
+      "total_interest_e4",
+      "repaid_interest_e4",
+      "interest_e4",
+      "rate_bp",
+      "defer_times",
+      "renewal_status",
+    ]);
+    expect(cell(t, 0, "rate_bp").text).toBe("3.29%");
+    expect(cell(t, 0, "renewal_status")).toEqual({ text: "审批通过", as: "tag", tone: "ok", title: "50" });
+    expect(cell(t, 1, "renewal_status").text).toBe("未知(60)");
+    expect(cell(t, 0, "defer_times").text).toBe("1");
+    expect(cell(t, 0, "total_interest_e4").text).toBe("31.64");
+
+    // 金额偏差 2 分 → 告警色 + 偏差说明；息费恒等成立 → 无色；1 分舍入与融券行一律不标
+    expect(cell(t, 0, "repaid_amount_e4")).toMatchObject({ text: "10,669.77", tone: "warn" });
+    expect(cell(t, 0, "repaid_amount_e4").title).toContain("对账偏差 +0.02");
+    expect(cell(t, 0, "repaid_interest_e4")).toEqual({ text: "14.59" });
+    expect(cell(t, 1, "repaid_amount_e4").tone).toBeUndefined();
+    expect(cell(t, 2, "repaid_amount_e4").tone).toBeUndefined();
+    expect(t.stats.slice(-2).map((s) => s.value.text)).toEqual(["3.29%", "1 条"]);
+    expect(t.stats[t.stats.length - 1]!.value.tone).toBe("warn");
+
+    const ranged = table(view("query_debts", { debts: [{ ...fin, rate_bp: 835 }, { ...finPenny, rate_bp: 0 }, { ...slo, rate_bp: null }] }));
+    expect(cell(ranged, 1, "rate_bp").text).toBe("0.00%");
+    expect(cell(ranged, 2, "rate_bp").text).toBe("--");
+    expect(ranged.stats.find((s) => s.label === "年利率")!.value.text).toBe("0.00% ~ 8.35%");
+
+    // 息费负偏差（-0.02）→ repaid_interest_e4 标 warn；极端安全整数相减溢出不抛错
+    const feeBad = { ...finPenny, total_interest_e4: 316_200 };
+    const safeGuard = { ...finPenny, orig_amount_e4: Number.MAX_SAFE_INTEGER, repaid_amount_e4: -1000, remaining_amount_e4: 0 };
+    const tEdge = table(view("query_debts", { debts: [feeBad, safeGuard] }));
+    expect(cell(tEdge, 0, "repaid_interest_e4")).toMatchObject({ text: "14.59", tone: "warn" });
+    expect(cell(tEdge, 0, "repaid_interest_e4").title).toContain("息费对账偏差 -0.02");
+    expect(cell(tEdge, 1, "repaid_amount_e4").tone).toBeUndefined();
   });
 });
 

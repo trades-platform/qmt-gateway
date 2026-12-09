@@ -53,6 +53,12 @@ _DEBT_ALIAS_NAMES = (
     "m_nRetendDate",
     "m_dRealCompactFare",
     "m_dRealCompactInterest",
+    # #21 repaid / rate / renewal fields (existence check for V-21)
+    "m_dYearRate",
+    "m_dRepaidBalance",
+    "m_dRepaidFare",
+    "m_dBusinessFare",
+    "m_nDeferTimes",
 )
 
 

@@ -14,6 +14,12 @@ _MISSING = object()
 _DBL_SENTINEL_ABS = 1.0e300
 _TIMETAG_RE = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?$")
 _CLOSED_COMPACT_STATUS = frozenset((50, 51, 52, 53, 2, 3, 4, 5))
+_FIN_COMPACT_TYPES = frozenset((0, 48))
+# Counter amounts are 2-dp; a true identity can only show 0 / ±0.01 after per-field rounding (#21).
+_DEBT_IDENTITY_TOL = 0.015
+_MAX_YEAR_RATE = 1.0
+_RENEWAL_STATUS_MAX = 255
+_DEFER_TIMES_MAX = 999
 
 _ETF_INFO_KEYS = (
     ("etfCode", "etf_code", "str"),
@@ -125,9 +131,12 @@ _POSITION_ATTRS = (
     ("position_profit", ("m_dPositionProfit", "m_dFloatProfit", "position_profit")),
 )
 
-_ACCOUNT_ATTRS = (
+_ACCOUNT_ID_ATTRS = (
     ("broker_account_id", ("m_strAccountID", "account_id", "accountID")),
     ("account_type_raw", ("m_nAccountType", "account_type")),
+)
+
+_ACCOUNT_NUM_ATTRS = (
     ("total_asset", ("m_dBalance", "m_dAsset", "total_asset", "m_dTotalAsset")),
     ("available", ("m_dAvailable", "available", "m_dEnableBalance")),
     ("frozen", ("m_dFrozenCash", "frozen")),
@@ -152,13 +161,19 @@ _ACCOUNT_ATTRS = (
     ("used_slo_sell_balance", ("m_dUsedSloSellBalance", "used_slo_sell_balance")),
     ("surplus_slo_sell_balance", ("m_dSurplusSloSellBalance", "surplus_slo_sell_balance")),
     ("assure_enbuy_balance", ("m_dAssureEnbuyBalance", "assure_enbuy_balance")),
+    # CCreditDetail (query_credit_account) only; CCreditAccountDetail from "ACCOUNT" has no m_dFinFee -> null.
+    # Never alias interest here (#21).
     ("fin_fee", ("m_dFinFee", "fin_fee")),
     ("slo_fee", ("m_dSloFee", "slo_fee")),
+    ("fin_interest", ("m_dFinCompactInterest", "fin_interest")),
+    ("slo_interest", ("m_dSloCompactInterest", "slo_interest")),
 )
 
+_ACCOUNT_ATTRS = _ACCOUNT_ID_ATTRS + _ACCOUNT_NUM_ATTRS
+
 # Candidates cover the legacy "COMPACT" rows and CStkUnclosedCompacts from get_unclosed_compacts() (#11): official
-# spellings first. CStkUnclosedCompacts has no m_eCompactStatus; m_eCompactRenewalStatus (48..54, 展期状态) must
-# never feed compact_status because 50..53 would read as closed.
+# spellings first. CStkUnclosedCompacts has no m_eCompactStatus; m_eCompactRenewalStatus (48..54, 展期状态) is mapped
+# to the independent renewal_status key and must never feed compact_status (50..53 would read as closed).
 _DEBT_ATTRS = (
     ("compact_id", ("m_strCompactId", "m_strCompactID", "compact_id")),
     ("compact_type", ("m_eCompactType", "compact_type")),
@@ -173,6 +188,12 @@ _DEBT_ATTRS = (
     ("business_balance", ("m_dBusinessBalance", "business_balance")),
     ("real_compact_balance", ("m_dRealCompactBalance", "real_compact_balance")),
     ("real_compact_interest", ("m_dRealCompactFare", "m_dRealCompactInterest", "real_compact_interest")),
+    ("year_rate", ("m_dYearRate", "year_rate")),
+    ("repaid_balance", ("m_dRepaidBalance", "repaid_balance")),
+    ("repaid_interest", ("m_dRepaidFare", "repaid_interest")),
+    ("business_interest", ("m_dBusinessFare", "business_interest")),
+    ("renewal_status", ("m_eCompactRenewalStatus", "renewal_status")),
+    ("defer_times", ("m_nDeferTimes", "defer_times")),
 )
 _DEBT_CANDS = dict(_DEBT_ATTRS)
 
@@ -401,6 +422,18 @@ def _clean_int(val):
         return int(val)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _bounded_int(lo, hi):
+    """``_clean_int`` limited to [lo, hi]; host int sentinels (INT_MAX, -1) -> None (#21)."""
+    def clean(val):
+        iv = _clean_int(val)
+        return iv if iv is not None and lo <= iv <= hi else None
+    return clean
+
+
+_clean_renewal_status = _bounded_int(0, _RENEWAL_STATUS_MAX)
+_clean_defer_times = _bounded_int(0, _DEFER_TIMES_MAX)
 
 
 def _clean_str(val):
@@ -654,39 +687,15 @@ def normalize_position(obj, config=None, fallback_account_type=None):
 
 
 def normalize_account(obj, config=None, fallback_account_type=None):
-    raw = _extract_table(obj, _ACCOUNT_ATTRS)
+    raw = _extract_table(obj, _ACCOUNT_ID_ATTRS)
     baid = _clean_str(raw["broker_account_id"]) or ""
     atype = normalize_account_type(raw["account_type_raw"], baid, config=config, fallback_type=fallback_account_type)
-    return {
-        "broker_account_id": baid,
-        "account_type": atype or "STOCK",
-        "total_asset": _clean_float(raw["total_asset"]),
-        "available": _clean_float(raw["available"]),
-        "frozen": _clean_float(raw["frozen"]),
-        "market_value": _clean_float(raw["market_value"]),
-        "withdrawable": _clean_float(raw["withdrawable"]),
-        "position_profit": _clean_float(raw["position_profit"]),
-        "commission": _clean_float(raw["commission"]),
-        "net_asset": _clean_float(raw["net_asset"]),
-        "total_debt": _clean_float(raw["total_debt"]),
-        "fin_debt": _clean_float(raw["fin_debt"]),
-        "slo_debt": _clean_float(raw["slo_debt"]),
-        "slo_market_value": _clean_float(raw["slo_market_value"]),
-        "maintenance_ratio": _clean_float(raw["maintenance_ratio"]),
-        "available_margin": _clean_float(raw["available_margin"]),
-        "fin_quota_max": _clean_float(raw["fin_quota_max"]),
-        "fin_quota_enable": _clean_float(raw["fin_quota_enable"]),
-        "fin_quota_used": _clean_float(raw["fin_quota_used"]),
-        "slo_quota_max": _clean_float(raw["slo_quota_max"]),
-        "slo_quota_enable": _clean_float(raw["slo_quota_enable"]),
-        "slo_quota_used": _clean_float(raw["slo_quota_used"]),
-        "slo_sell_balance": _clean_float(raw["slo_sell_balance"]),
-        "used_slo_sell_balance": _clean_float(raw["used_slo_sell_balance"]),
-        "surplus_slo_sell_balance": _clean_float(raw["surplus_slo_sell_balance"]),
-        "assure_enbuy_balance": _clean_float(raw["assure_enbuy_balance"]),
-        "fin_fee": _clean_float(raw["fin_fee"]),
-        "slo_fee": _clean_float(raw["slo_fee"]),
-    }
+    out = {"broker_account_id": baid, "account_type": atype or "STOCK"}
+    # First usable cleaned candidate: CCreditAccountDetail leaves many doubles at DBL_MAX, which must not
+    # shadow a later valid spelling (m_dInstrumentValue=DBL_MAX vs m_dStockValue) (#21, same rule as #11 debts).
+    for key, candidates in _ACCOUNT_NUM_ATTRS:
+        out[key] = _pick_clean(obj, candidates, _clean_float)
+    return out
 
 
 def normalize_debt(obj):
@@ -710,6 +719,12 @@ def normalize_debt(obj):
         "business_balance": _pick_clean(obj, c["business_balance"], _clean_float),
         "real_compact_balance": _pick_clean(obj, c["real_compact_balance"], _clean_float),
         "real_compact_interest": _pick_clean(obj, c["real_compact_interest"], _clean_float),
+        "year_rate": _pick_clean(obj, c["year_rate"], _clean_float),
+        "repaid_balance": _pick_clean(obj, c["repaid_balance"], _clean_float),
+        "repaid_interest": _pick_clean(obj, c["repaid_interest"], _clean_float),
+        "business_interest": _pick_clean(obj, c["business_interest"], _clean_float),
+        "renewal_status": _pick_clean(obj, c["renewal_status"], _clean_renewal_status),
+        "defer_times": _pick_clean(obj, c["defer_times"], _clean_defer_times),
     }
 
 
@@ -736,6 +751,48 @@ def filter_open_compacts(rows):
             continue
         kept.append(row)
     return kept, dropped
+
+
+def debt_identity_mismatches(rows):
+    """(checked, balance_bad, interest_bad) over FIN rows for business = repaid + unpaid (#21).
+
+    SLO / unknown compact types are skipped (no real-host sample; SLO balances may be marked to market); an identity
+    is only evaluated when all three operands are present, never treating None as 0.
+    """
+    checked = bal_bad = int_bad = 0
+    for r in rows:
+        if r.get("compact_type") not in _FIN_COMPACT_TYPES:
+            continue
+        hit = False
+        for total, repaid, unpaid, is_bal in (
+            ("business_balance", "repaid_balance", "real_compact_balance", True),
+            ("business_interest", "repaid_interest", "real_compact_interest", False),
+        ):
+            t, p, u = r.get(total), r.get(repaid), r.get(unpaid)
+            if t is None or p is None or u is None:
+                continue
+            hit = True
+            if abs(t - p - u) > _DEBT_IDENTITY_TOL:
+                if is_bal:
+                    bal_bad += 1
+                else:
+                    int_bad += 1
+        if hit:
+            checked += 1
+    return checked, bal_bad, int_bad
+
+
+def debt_rates_out_of_range(rows):
+    """(rated, bad): rows carrying year_rate and those outside [0, _MAX_YEAR_RATE] (e.g. percent units) (#21)."""
+    rated = bad = 0
+    for r in rows:
+        v = r.get("year_rate")
+        if v is None:
+            continue
+        rated += 1
+        if not (0.0 <= v <= _MAX_YEAR_RATE):
+            bad += 1
+    return rated, bad
 
 
 def normalize_order_error(order_args, err_msg, config=None):
