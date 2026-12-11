@@ -12,6 +12,7 @@ import time
 import weakref
 
 from qmt_agent.compat import mono
+from qmt_agent.config import is_active_timer
 from qmt_agent.constants import ALERT_MTHREAD_CONTENTION, ALERT_TICK_STARVED, ALERT_TIMER_DRIVER_DEGRADED
 from qmt_agent.lease import _table_lock
 
@@ -124,7 +125,8 @@ class BlockingDriver(object):
         self.pump = pump
 
     def stats(self):
-        return {"kind": self.pump.config.resident_driver, "ticks": self.pump.ticks,
+        cfg = self.pump.config
+        return {"kind": BLOCKING if cfg.resident_blocking else cfg.resident_driver, "ticks": self.pump.ticks,
                 "gate_skips": self.pump.gate_skips, "reentry_skips": self.pump.reentry_skips}
 
     def run_forever(self):
@@ -139,7 +141,7 @@ class BlockingDriver(object):
         try:
             while True:
                 try:
-                    if not pump.pump_once():
+                    if not pump.pump_once(idle_on_gate_miss=True):
                         break
                 except Exception:
                     if not self._on_tick_crash():
@@ -180,7 +182,7 @@ class BlockingDriver(object):
         try:
             rt.release_resident_subscriptions()
         except Exception:
-            self.log.exception("resident finalize: quote subscription release failed")
+            pump.log.exception("resident finalize: quote subscription release failed")
         rt.finalize_resident()
 
 
@@ -251,6 +253,9 @@ class TimerDriver(object):
             self.fallback = None
             if not self.pump.lease_active():
                 self._self_cancel()
+            elif self._degraded:
+                self._degraded = False
+                self.rt.log.info("schedule_run recovered; installed timer id=%s", timer_id)
             return
         if self.timer_api == "run_time":
             return
@@ -309,6 +314,8 @@ class TimerDriver(object):
                             self.rt.begin_shutdown("superseded")
                         if self.rt.finish_timer_shutdown("self"):
                             self._self_cancel()
+                    return
+                if not is_active_timer(self.config):
                     return
                 if source == "handlebar" and not self._is_assist_ready():
                     return
@@ -392,7 +399,7 @@ class TimerDriver(object):
         try:
             return backend.cancel_timer(timer_id) is True
         except Exception:
-            self.rt.log.debug("timer cancel id=%s raised", timer_id, exc_info=True)
+            self.rt._log_lifecycle(logging.DEBUG, "timer cancel id=%s raised", timer_id, exc_info=True)
             return False
 
     def stop_cancel(self):
@@ -441,6 +448,8 @@ class TimerDriver(object):
         }
 
     def stats(self):
+        if not is_active_timer(self.config):
+            return dict(BlockingDriver(self.pump).stats(), fallback=self.fallback)
         pred = self._predecessor() if self._predecessor is not None else None
         return {
             "kind": "timer", "timer_api": self.timer_api, "timer_id": self.timer_id, "timer_name": self.timer_name,
@@ -470,5 +479,6 @@ def cancel_superseded_timer(rt, old):
         old._self_cancel_attempted = True
     else:
         old._retry_id = timer_id
-    rt._log_lifecycle(logging.INFO, "supersede timer cancel id=%s old=%s new=%s", timer_id, first, second)
+    # boot() cancels the predecessor before starting the successor's logging.
+    rt._supersede_cancel_result = (timer_id, first, second)
     return first, second

@@ -847,6 +847,46 @@ class TestPhase1aConnect(unittest.TestCase):
                     transport.close("cleanup")
                     sock.close.assert_called_once()
 
+    def test_tcp_exceptfds_without_so_error_is_refusal(self):
+        sock = mock.Mock()
+        sock.connect_ex.return_value = 10035
+        sock.getsockopt.return_value = 0
+        transport = SyncTcpTransport("127.0.0.1", 7101)
+        self.addCleanup(transport.close, "cleanup")
+        transport.begin_connect(mono() + 1)
+        with mock.patch.object(socket, "socket", return_value=sock), \
+                mock.patch.object(select, "select", return_value=([], [], [sock])) as poll:
+            with self.assertRaisesRegex(ConnectError, "exceptfds") as failed:
+                transport.poll_connect()
+        self.assertEqual(failed.exception.errno, errno.ECONNREFUSED)
+        sock.connect_ex.assert_called_once()
+        poll.assert_called_once_with([], [sock], [sock], 0)
+        sock.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ERROR)
+        sock.close.assert_called_once()
+
+    def test_tcp_select_import_error_is_enosys_and_critical_once_across_retries(self):
+        host = _Host()
+        rt = qmt_agent.boot(host, _cfg("phase1a-no-select", connect_mode="nonblocking", **_overrides("no-select")), {})
+        self.addCleanup(rt.stop_sync)
+        socks = [mock.Mock(), mock.Mock()]
+        for sock in socks:
+            sock.connect_ex.return_value = 10035
+        with mock.patch.dict(sys.modules, {"select": None}), \
+                mock.patch.object(socket, "socket", side_effect=socks), \
+                mock.patch.object(rt.pump, "_connect_failed", wraps=rt.pump._connect_failed) as failed, \
+                self.assertLogs(rt.pump.log.name, "CRITICAL") as logs:
+            rt.pump_once(0)
+            rt.pump.backoff_until = 0
+            rt.pump_once(0)
+        self.assertEqual([call[0][1].errno for call in failed.call_args_list], [errno.ENOSYS] * 2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("select module missing; use npipe://", logs.output[0])
+        self.assertIsNone(rt.pump.conn)
+        for sock in socks:
+            sock.connect_ex.assert_called_once()
+            sock.getsockopt.assert_not_called()
+            sock.close.assert_called_once()
+
     def test_next_tcp_address_reuses_the_same_deadline(self):
         refused, working = mock.Mock(), mock.Mock()
         refused.connect_ex.return_value = 10022

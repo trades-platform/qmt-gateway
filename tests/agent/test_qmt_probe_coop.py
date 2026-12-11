@@ -666,6 +666,20 @@ class TestCoopProbe(unittest.TestCase):
         self.assertLessEqual(len(row), 400)
         self.assertIn("connect=select", self.row("DECISION"))
 
+    def test_p0_11b_synchronous_refusal_keeps_errno(self):
+        ns = _load("probe_coop_timer")
+        client = mock.Mock()
+        client.connect_ex.return_value = 10061
+        ns["_new_tcp_case"] = lambda call, case, name: case.update(client=client, target=("127.0.0.1", 9))
+        poll = mock.Mock()
+        case = {}
+        self.assertTrue(ns["_tcp_step"]({"select_fn": poll}, case, "tcp_refused"))
+        self.assertEqual(case["terminal"], "failed")
+        self.assertEqual(case["ready_errno"], 10061)
+        client.connect_ex.assert_called_once()
+        client.getsockopt.assert_not_called()
+        poll.assert_not_called()
+
     def test_p0_11b_refusal_can_take_over_one_second_but_blackhole_cannot(self):
         ns = _load("probe_coop_timer")
         host = FakeHost()

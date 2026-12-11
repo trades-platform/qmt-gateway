@@ -13,6 +13,11 @@ MAX_GATEWAY_FALLBACK_URLS = 8
 log = logging.getLogger("qmt_agent.config")
 
 
+def is_active_timer(config):
+    """Whether the timer configuration is in effect, rather than falling back to blocking."""
+    return getattr(config, "resident_driver", None) == "timer" and not config.resident_blocking
+
+
 class AgentConfigError(ValueError):
     pass
 

@@ -2,6 +2,7 @@
 """Offline timer, host-thread and pump contracts (stdlib unittest on CPython 3.6)."""
 
 from datetime import datetime, timedelta
+import heapq
 import select
 import sys
 import threading
@@ -69,7 +70,7 @@ class TestTimerDriver(unittest.TestCase):
     def _shutdown(self):
         for rt in reversed(self.runtimes):
             rt.begin_shutdown("test")
-            if rt.driver.timer_api == "schedule_run" and not rt.pump.finalized:
+            if getattr(rt.driver, "timer_api", None) == "schedule_run" and not rt.pump.finalized:
                 rt.driver.tick()
 
     def _config(self, name, **options):
@@ -195,10 +196,78 @@ class TestTimerDriver(unittest.TestCase):
         self.assertTrue(rt.config.resident_blocking)
         host.timer_id = 43
         qmt_agent.on_after_init(host, rt=rt)
+        self.assertIn("schedule_run recovered; installed timer id=43",
+                      [line[-1] for line in rt.snapshot_logs()[0]])
         self.assertFalse(rt.config.resident_blocking)
         self.assertEqual(rt.driver.timer_id, 43)
         self.assertEqual(host.schedule_run.call_count, 2)
         self.assertEqual(self._alert_codes(rt).count(ALERT_TIMER_DRIVER_DEGRADED), 1)
+
+    def test_blocking_finalize_continues_after_subscription_release_error(self):
+        rt, _ = self._boot("blocking-finalize", resident_driver="blocking")
+        with mock.patch.object(rt.pump, "step", return_value=False), \
+                mock.patch.object(rt, "release_resident_subscriptions", side_effect=RuntimeError("release failed")), \
+                mock.patch.object(rt, "finalize_resident", wraps=rt.finalize_resident) as finalize, \
+                self.assertLogs(rt.pump.log.name, "ERROR") as logs:
+            rt.run_forever()
+        finalize.assert_called_once()
+        self.assertIn("quote subscription release failed", logs.output[0])
+        self.assertTrue(rt.pump.finalized)
+        self.assertIsNone(rt._log_handler)
+        self.assertNotIn(rt.config.agent_id, qmt_agent._get_process_registry())
+
+    def test_blocking_loop_idles_on_gate_miss_but_manual_pump_does_not(self):
+        rt, _ = self._boot("blocking-gate", resident_driver="blocking")
+        with mock.patch.object(rt.pump, "step") as step, \
+                mock.patch.object(pump, "_blocking_idle_wait", side_effect=lambda _: rt.begin_shutdown()) as idle, \
+                driver.pump_gate(rt.pump):
+            self.assertTrue(rt.pump_once(0))
+            idle.assert_not_called()
+            rt.run_forever()
+        step.assert_not_called()
+        self.assertEqual(idle.call_count, 1)
+        self.assertGreater(idle.call_args[0][0], 0)
+
+    def test_blocking_fallback_uses_blocking_metrics_and_jitter_alert(self):
+        rt, _ = self._boot("fallback-hb", FakeScheduler(timer_id=None),
+                           timer_fallback="none", allow_blocking_fallback=True)
+        conn = self._use_conn(rt)
+        self.assertTrue(rt.config.resident_blocking)
+        rt.pump.jitter_ms.append(750.0)
+        with mock.patch.object(rt.link, "emit_alert") as alert:
+            rt.pump._send_hb(conn, self.now)
+        hb = conn.sched.hi[0][0][2]
+        self.assertEqual(hb["pump_jitter_p99_ms"], 750.0)
+        self.assertEqual(hb["gil_lag_p99_ms"], 750.0)
+        self.assertTrue({"driver", "tick_period_ms", "tick_gap_p99_ms"}.isdisjoint(hb))
+        self.assertEqual(alert.call_count, 1)
+        self.assertEqual(alert.call_args[0][0], "PUMP_JITTER")
+        info = rt.sys_info()
+        self.assertEqual(info["pump"]["pump_jitter_p99_ms"], 750.0)
+        self.assertEqual(info["driver"]["kind"], "blocking")
+        self.assertNotIn("tick_gap_ms", info["driver"])
+        self.assertNotIn("resident_timer", rt.link._build_register_envelope()["p"]["caps"])
+
+    def test_blocking_fallback_shutdown_unlinks_registered_runtime_before_loop_exit(self):
+        for shutdown_all in (False, True):
+            with self.subTest(shutdown_all=shutdown_all):
+                rt, _ = self._boot("fallback-stop-" + str(shutdown_all), FakeScheduler(timer_id=None),
+                                   timer_fallback="none", allow_blocking_fallback=True)
+                aid = rt.config.agent_id
+                rt.owner_tag = "fallback-stop-test"
+                # The blocking pump owns finalization when its loop is still running.
+                rt.pump.running = True
+                try:
+                    if shutdown_all:
+                        qmt_agent.shutdown_all(owner_tag=rt.owner_tag)
+                    else:
+                        qmt_agent.shutdown(aid, rt=rt)
+                    self.assertNotIn(aid, qmt_agent._get_process_registry())
+                    self.assertTrue(rt._stopping)
+                    self.assertFalse(rt.pump.finalized)
+                finally:
+                    driver.BlockingDriver(rt.pump).finalize()
+                    rt.pump.running = False
 
     def test_starve_and_long_tick_have_distinct_attribution(self):
         rt, host = self._boot("starved")
@@ -357,6 +426,16 @@ class TestTimerDriver(unittest.TestCase):
                 self.assertTrue(rt.pump.finalized)
                 self.assertEqual(accounts_claimed(rt), 0)
 
+    def test_timer_phase_b_logs_failures_after_handler_is_detached(self):
+        rt, _ = self._boot("stop-release-error")
+        with mock.patch.object(rt, "release_quote_subs", side_effect=RuntimeError("release failed")):
+            rt.begin_shutdown()
+        self.assertTrue(rt.pump.finalized)
+        errors = [line[-1] for line in rt.snapshot_logs(min_level="ERROR")[0]]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("timer finalize: quote subscription release failed", errors[0])
+        self.assertIn("RuntimeError: release failed", errors[0])
+
     def test_stop_foreign_thread_next_tick_and_superseding_reclaim_are_mutually_exclusive(self):
         for replace in (False, True):
             with self.subTest(replace=replace):
@@ -398,6 +477,8 @@ class TestTimerDriver(unittest.TestCase):
         old.quote_subs["600001.SH"] = 11
         new, new_host = self._boot("replace", FakeScheduler(timer_id=43, recorder=cancel_on("new", False)))
         self.assertEqual(calls, [("old", 42), ("new", 42)])
+        messages = [line[-1] for line in new.snapshot_logs()[0]]
+        self.assertEqual(messages.count("supersede timer cancel id=42 old=False new=False"), 1)
         old_host.unsubscribe_quote.assert_called_once_with(11)
         new_host.unsubscribe_quote.assert_not_called()
         self.assertEqual(new.sys_info()["driver"]["cancel"]["supersede_old"], False)
@@ -458,6 +539,41 @@ class TestTimerDriver(unittest.TestCase):
                         self.assertEqual(order, ["seed", "seed"])
                     host.fire()
                 self.assertEqual(order, ["seed", "seed", "connect", "rpc"])
+
+    def test_seed_unexpected_failure_logs_once_then_services_rpc(self):
+        for after_init in (False, True):
+            with self.subTest(after_init=after_init):
+                rt, host = self._boot("seed-error-" + str(after_init), trade_pull_mode="auto")
+                events = []
+
+                def fail_seed():
+                    events.append("seed")
+                    raise RuntimeError("pull setup failed")
+
+                def connect():
+                    events.append("connect")
+                    conn = self._use_conn(rt)
+                    req = _rpc_env(1, "query_account", {
+                        "broker_account_id": rt.config.accounts[0]["broker_account_id"], "account_type": "STOCK",
+                    })
+                    conn.transport.recv_some.side_effect = [encode_frame(encode_envelope(req)), None, None]
+
+                def execute(item):
+                    events.append(item.spec.name)
+                    return 0
+
+                with mock.patch.object(rt, "_start_trade_pull", side_effect=fail_seed), \
+                        mock.patch.object(rt.pump, "_connect_step", side_effect=connect), \
+                        mock.patch.object(rt.dispatcher, "execute_resident", side_effect=execute), \
+                        self.assertLogs(rt.log.name, "ERROR") as logs:
+                    if after_init:
+                        qmt_agent.on_after_init(host, rt=rt)
+                    self._fire(host)
+                    self._fire(host)
+                self.assertEqual(events, ["seed", "connect", "query_account"])
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn("continuing without pull-diff", logs.output[0])
+                self.assertEqual(rt.driver.tick_crashes, 0)
 
     def test_assist_gates_history_strict_bool_and_debounce(self):
         rt, host = self._boot("assist", FakeScheduler(last_bar=False))
@@ -559,8 +675,6 @@ class TestTimerDriver(unittest.TestCase):
                                    spec=SimpleNamespace(name="test"))
 
         def enqueue(seq, prio):
-            import heapq
-
             heapq.heappush(disp._dir_heap, (prio, seq, make(seq, prio)))
 
         enqueue(1, 0)
@@ -575,6 +689,22 @@ class TestTimerDriver(unittest.TestCase):
             enqueue(4, 0)
             p._run_timer_rpcs(self.now, lean=False)
             self.assertEqual(done, [1, 3, 2])
+
+    def test_cancelled_rpcs_do_not_consume_the_progress_slot_or_tick_quotas(self):
+        for prio, quota, lean in ((0, 1, True), (0, 8, False), (2, 4, False), (3, 1, False)):
+            with self.subTest(prio=prio, quota=quota, lean=lean):
+                rt, _ = self._boot("cancelled-rpc-%d-%d" % (prio, quota))
+                disp = rt.dispatcher
+                for seq in range(quota + 2):
+                    item = SimpleNamespace(seq=seq, prio=prio, cancelled=(seq == 0), coalesce_key=None,
+                                           spec=SimpleNamespace(name="test"))
+                    heapq.heappush(disp._dir_heap, (prio, seq, item))
+                with mock.patch.object(disp, "execute_resident", return_value=0) as execute:
+                    # The lean case has exhausted its budget before dispatch and still owes one live urgent RPC.
+                    rt.pump._run_timer_rpcs(self.now if lean else self.now + 0.005, lean)
+                self.assertEqual([call[0][0].seq for call in execute.call_args_list], list(range(quota + 1)))
+                self.assertEqual(rt.pump.rpcs_executed, quota)
+                self.assertEqual(disp.peek_resident().seq, quota + 1)
 
     def test_trade_inbox_fifo_state_coalesces_and_lean_defers_state(self):
         rt, host = self._boot("inbox")
