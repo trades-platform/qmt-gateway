@@ -2,12 +2,15 @@
 """QmtBackend abstract interface and RealQmtBackend adapter (Python 3.6 compatible, §2.2, §2.5, §5.11)."""
 
 import math
+import logging
 import threading
 
 from qmt_agent.constants import E_QMT_API_UNAVAILABLE, E_QMT_EXCEPTION
 from qmt_agent.methods import DEBTS_SRC_LEGACY, DEBTS_SRC_UNCLOSED, RpcError
 from qmt_agent.normalize import _DBL_SENTINEL_ABS, _clean_int, _unwrap_scalar
 from qmt_agent.resolver import LAYER_G, LAYER_X
+
+log = logging.getLogger("qmt_agent.backend")
 
 _SIG_MARKERS = (
     "incompatible function arguments",
@@ -172,7 +175,7 @@ class QmtBackend(object):
     def register_callback(self, arg):
         raise NotImplementedError
 
-    def schedule_timer(self, *args):
+    def schedule_timer(self, cb, start_dt, interval_td, name):
         raise NotImplementedError
 
     def cancel_timer(self, key):
@@ -507,11 +510,33 @@ class RealQmtBackend(QmtBackend):
         result, _, _ = self._invoke("register_callback", ((arg,),))
         return result
 
-    def schedule_timer(self, *args):
-        result, _, _ = self._invoke("schedule_run", (args,))
+    def schedule_timer(self, cb, start_dt, interval_td, name):
+        forms = (
+            (cb, start_dt, -1, interval_td, name),
+            (cb, start_dt, -1, interval_td),
+            (cb, start_dt.strftime("%Y%m%d%H%M%S"), -1, interval_td, name),
+        )
+        result, _, _ = self._invoke("schedule_run", forms, layer="C")
+        if isinstance(result, int) and not isinstance(result, bool):
+            return result
+        log.warning("schedule_run returned a non-integer timer id; cleaning up %s", name)
+        try:
+            self._cancel_timer_by_name(name)
+        except Exception:
+            log.warning("schedule_run cleanup failed for %s", name, exc_info=True)
+        raise RuntimeError("schedule_run did not return an integer timer id")
+
+    def schedule_timer_form(self):
+        with self._lock:
+            return self._form_cache.get(("schedule_run", "C"), (None, None))
+
+    def _cancel_timer_by_name(self, name):
+        result, _, _ = self._invoke("cancel_schedule_run", ((name,),))
         return result
 
     def cancel_timer(self, key):
+        if not isinstance(key, int) or isinstance(key, bool):
+            raise TypeError("cancel_timer requires an integer id")
         result, _, _ = self._invoke("cancel_schedule_run", ((key,),))
         return result
 
