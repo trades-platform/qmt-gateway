@@ -166,6 +166,12 @@ def _item_keys(row):
     return keys
 
 
+def _cache_keys(row):
+    get = row.get if isinstance(row, dict) else lambda name: _safe_attr(row, name)
+    account = str(get("m_strAccountID") or get("accountID") or "").strip()
+    return [(account, field, value) for field, value in _item_keys(row)]
+
+
 def _read_one(st, kind):
     C = st["C"]
     layer, fn = _layer_fn(C, "get_%s_callback_cache" % kind)
@@ -190,7 +196,7 @@ def _read_one(st, kind):
     return "inplace" if ret is None else type(ret).__name__, rows
 
 
-def _read_caches(st, prior=None):
+def _read_caches(st):
     st["cache_reads"] += 1
     snapshot = {}
     for kind in _CACHES:
@@ -199,15 +205,11 @@ def _read_caches(st, prior=None):
         except Exception as exc:
             snapshot[kind] = ("err:%s" % type(exc).__name__, 0, [])
             continue
-        keys = [key for row in rows for key in _item_keys(row)][:200]
+        keys = [key for row in rows for key in _cache_keys(row)][:200]
         st["cache_items"] += len(rows)
         st["cache_keys"].update(keys)
         if len(st["cache_keys"]) > 400:
             st["cache_keys"] = set(keys)
-        if prior and form != "missing":
-            prev_form, prev_n, prev_keys = prior.get(kind, ("missing", 0, []))
-            if not prev_form.startswith(("missing", "err:")) and ((prev_keys and not rows) or (keys and not prev_n)):
-                st["destructive_votes"] += 1
         snapshot[kind] = (form, len(rows), keys)
     return snapshot
 
@@ -273,12 +275,15 @@ def _exec_cmd(st, op, args):
     if op == "read_cache_on":
         if not PEER_READ_CACHE:
             raise RuntimeError("cache reads disabled")
-        snapshot = _read_caches(st, args.get("prior"))
+        snapshot = _read_caches(st)
         st["cache_request"] = None if args.get("once") else (args.get("owner"), args.get("until", _wall() + 10))
         st["next_cache"] = now + .5
-        return snapshot
+        # Account identities are for comparison on the in-process bus only.
+        return dict(gen=st["gen"], accounts=st["accounts"], caches=snapshot)
     if op == "read_cache_off":
         st["cache_request"] = None
+        if args.get("peer_gen") == st["gen"]:
+            st["destructive_votes"] += args.get("destructive_votes", 0)
     elif op == "work_on":
         st["work_request"] = (args.get("owner"), args.get("until", _wall() + 20))
         st["next_work"] = now
@@ -364,14 +369,16 @@ def init(ContextInfo):
     reg = _registry()
     _PGEN = reg["peer_gen"] = reg["peer_gen"] + 1
     now, bus = _clock(), reg["bus"]
-    accounts = [a for a, _ in ACCOUNTS] if ACCOUNTS else [globals().get("account")]
+    configured = [a for a, _ in ACCOUNTS] if ACCOUNTS else [globals().get("account")]
+    accounts = tuple(sorted({str(acc).strip() for acc in configured if acc} - {""}))
     st = dict(C=ContextInfo, gen=_PGEN, owner=_OWNER, init_thread=threading.get_ident(),
               after_thread=None, handlebar_thread=None,
               timer_thread=None, handlebar=0, block_window=None, stopped=False, lock=threading.Lock(),
               timer_name="qgwprobe:peer:%d" % _PGEN, timer_id=None, timer_iv=PEER_TIMER_MS,
               timer_n=0, gaps=deque(maxlen=1200), gap_p99=0, gap_max=0, stalls=0, last_tick=None,
               next_report=now + PEER_REPORT_S, next_stats=now, last_seq=bus.get("seq", 0), commands={},
-              callbacks=dict.fromkeys(_KINDS, 0), accounts_seen={_mask_account(acc) for acc in accounts if acc},
+              callbacks=dict.fromkeys(_KINDS, 0), accounts=accounts,
+              accounts_seen={_mask_account(acc) for acc in accounts},
               cache_request=None, cache_reads=0, cache_items=0, cache_keys=set(), destructive_votes=0,
               work_request=None, work_windows=deque(maxlen=64), shared_name=None, shared_id=None, shared_count=0,
               shared_killed_name=None, shared_killed_id=None, whole_sid=None, whole_count=0, main_unsub=None,

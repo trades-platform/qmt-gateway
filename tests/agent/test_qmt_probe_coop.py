@@ -4,6 +4,7 @@ import datetime
 import errno
 import io
 import re
+import socket
 import sys
 import threading
 import time
@@ -308,6 +309,7 @@ class _FakeProbeWinapi(object):
 
     def __init__(self, settle_rc, available):
         self.calls = []
+        self.wait_ms = []
         self.settle_rc = settle_rc
         self.available = available
         self.opened = False
@@ -331,6 +333,7 @@ class _FakeProbeWinapi(object):
 
     def WaitForSingleObject(self, event, ms):
         self.calls.append("wait")
+        self.wait_ms.append(ms)
         return self.settle_rc
 
     def CloseHandle(self, handle):
@@ -359,7 +362,7 @@ class TestCoopProbe(unittest.TestCase):
 
     def peer(self, host, **overrides):
         ns = _load("probe_coop_peer")
-        ns.update(PEER_TIMER_MS=10, PEER_REPORT_S=5, PEER_WORK_MS=25)
+        ns.update(PEER_TIMER_MS=10, PEER_REPORT_S=5, PEER_WORK_MS=25, ACCOUNTS=[("123456789", "STOCK")])
         ns.update(overrides)
         C = host.context(ns)
         host.start(C)
@@ -373,14 +376,17 @@ class TestCoopProbe(unittest.TestCase):
             self.peer(host)
         C = self.main(host, **overrides)
         host.start(C)
+        self.finish_phases(host, C)
+        if not overrides.get("ENABLE_ORDER_SMOKE"):
+            self.assertFalse(any(write[0] in ("passorder", "cancel_order") for write in host.writes))
+        return C
+
+    def finish_phases(self, host, C):
         for _ in range(220):
             if self.state(C)["summary"]:
                 break
             host.advance(.25)
         self.assertIn("reason=phases_done", self.output(), self.output()[-4500:])
-        if not overrides.get("ENABLE_ORDER_SMOKE"):
-            self.assertFalse(any(write[0] in ("passorder", "cancel_order") for write in host.writes))
-        return C
 
     def state(self, C):
         return sys._qgw_probe_coop["states"][C.ns["_GEN"]]
@@ -462,19 +468,24 @@ class TestCoopProbe(unittest.TestCase):
 
     def test_07_destructive_shared_cache_prefers_hooks(self):
         host = FakeHost(destructive_global=True)
-        host.shared["order"] = [{"m_strOrderSysID": "1", "m_strRemark": "fake-order"}]
-        # Keep a new item available when REENTRY has done its own read.
         C = self.main(host)
-        self.peer(host)
+        peer = self.peer(host)
+        read = host.cache
+        injected = []
+
+        def cache(context, kind):
+            if context is C and kind == "order" and self.state(C)["phase"] == 9 and not injected:
+                injected.append(True)
+                host.shared["order"] = [{"m_strOrderSysID": "1", "m_strRemark": "fake-order",
+                                         "m_strAccountID": "123456789"}]
+            return read(context, kind)
+
         host.start(C)
-        for _ in range(180):
-            if self.state(C)["summary"]:
-                break
-            if self.state(C)["phase"] == 9 and self.state(C)["phase_state"] is not None:
-                host.shared["order"] = [{"m_strOrderSysID": "2", "m_strRemark": "fake-order-2"}]
-            host.advance(.1)
+        with mock.patch.object(host, "cache", side_effect=cache):
+            self.finish_phases(host, C)
         self.assertIn("scope=process_global cross_steal=yes", self.row("P0-8"))
         self.assertIn("tcm_timer=hooks", self.row("DECISION"))
+        self.assertGreater(sys._qgw_probe_coop["peer_states"][peer.ns["_PGEN"]]["destructive_votes"], 0)
         self.assertNotIn("fake-order", self.output())
 
     def test_08_synchronous_quote_reentry_and_opt_in_smoke(self):
@@ -549,9 +560,24 @@ class TestCoopProbe(unittest.TestCase):
             with self.subTest(wait=wait, available=available):
                 ns = _load("probe_coop_timer")
                 fake = _FakeProbeWinapi(wait, available)
+                host = FakeHost()
+                ns["_clock"] = host.clock
+                data = {"tcp_max_us": 200}
+                wait_fn = fake.WaitForSingleObject
+
+                def slow_wait(event, ms):
+                    host.sleep(.025)
+                    return wait_fn(event, ms)
+
                 with mock.patch.dict(sys.modules, {"_winapi": fake}), mock.patch.object(sys, "platform", "win32"):
-                    result = ns["_npipe_probe"](1, {})
+                    with mock.patch.object(fake, "WaitForSingleObject", side_effect=slow_wait):
+                        result = ns["_npipe_probe"](1, data)
                 self.assertTrue(result["none"].startswith("2/"))
+                self.assertEqual(len(fake.wait_ms), 1)
+                self.assertGreater(fake.wait_ms[0], 0)
+                self.assertLessEqual(fake.wait_ms[0], 100)
+                self.assertAlmostEqual(data["max_us"], 25000)
+                self.assertEqual(data["tcp_max_us"], 200)
                 self.assertLess(fake.calls.index("cancel"), fake.calls.index("wait"))
                 if wait:
                     self.assertNotIn("result", fake.calls)
@@ -591,3 +617,83 @@ class TestCoopProbe(unittest.TestCase):
         self.assertRegex(output, r"\[V-17\] call=4 is_last_bar=True cost_us=\d+\.\d+ before_true=3")
         self.assertEqual(host.jobs, {})
         self.assertEqual(host.writes, [])
+
+    def test_13_slow_localhost_resolution_does_not_downgrade_connect_ex(self):
+        host = FakeHost()
+
+        def getaddrinfo(name, port, family, socktype):
+            if name == "localhost":
+                host.sleep(.025)
+            return [(family, socktype, 6, "", ("127.0.0.1", port))]
+
+        with mock.patch.object(socket, "getaddrinfo", side_effect=getaddrinfo):
+            C = self.run_full(host)
+        data = self.state(C)["connect"]
+        self.assertTrue(data["terminal_ok"])
+        self.assertEqual(len(data["gai_localhost"]), 5)
+        self.assertGreater(data["max_us"], 1000)
+        self.assertLessEqual(data["tcp_max_us"], 1000)
+        row = self.row("P0-11")
+        self.assertIn("gai_localhost_us=25000.00", row)
+        self.assertIn("tcp_max_us=0.00", row)
+        self.assertLessEqual(len(row), 400)
+        self.assertIn("connect=connect_ex", self.row("DECISION"))
+
+    def test_14_cache_waits_for_a_recheck_and_requires_common_account_evidence(self):
+        shared, different = ("123456789", "STOCK"), ("129999989", "STOCK")
+        cases = (
+            ("next_read", [shared], [shared], shared[0], 2, 1.6),
+            ("later_read", [shared], [shared], shared[0], 3, 1.6),
+            ("no_recheck", [shared], [shared], shared[0], None, .2),
+            ("different_accounts_same_mask", [shared], [different], different[0], None, 1.6),
+            ("row_outside_overlap", [shared], [shared, different], different[0], None, 1.6),
+        )
+        for name, main_accounts, peer_accounts, row_account, main_read, duration in cases:
+            with self.subTest(case=name):
+                sys._qgw_probe_coop = None
+                self.out.seek(0)
+                self.out.truncate()
+                host = FakeHost()
+                C = self.main(host, ACCOUNTS=main_accounts, CACHE_S=duration)
+                peer = self.peer(host, ACCOUNTS=peer_accounts)
+                order = {"m_strOrderSysID": "staggered", "m_strAccountID": row_account}
+                reads = {C: 0, peer: 0}
+                seen = []
+
+                def cache(context, kind):
+                    if kind != "order" or self.state(C)["phase"] != 9:
+                        return []
+                    reads[context] += 1
+                    if reads[context] == (1 if context is peer else main_read):
+                        seen.append(context)
+                        return [order]
+                    return []
+
+                host.start(C)
+                with mock.patch.object(host, "cache", side_effect=cache):
+                    self.finish_phases(host, C)
+                self.assertEqual(seen, [peer, C] if main_read else [peer])
+                expected = "no" if main_read else "unknown"
+                self.assertRegex(self.row("P0-8"), r"scope=unknown cross_steal=%s\b" % expected)
+                self.assertIn("tcm_timer=%s" % ("hybrid" if main_read else "unknown"), self.row("DECISION"))
+                self.assertEqual(sys._qgw_probe_coop["peer_states"][peer.ns["_PGEN"]]["destructive_votes"], 0)
+                self.assertNotIn(row_account, self.output())
+
+    def test_15_main_init_uses_two_seconds_after_peer_block_but_not_concurrent_start(self):
+        for delay, result in ((.2, "yes"), (2.1, "no"), (-.2, "no")):
+            with self.subTest(delay=delay):
+                sys._qgw_probe_coop = None
+                self.out.seek(0)
+                self.out.truncate()
+                host = FakeHost()
+                self.peer(host, PEER_BLOCK_INIT_S=1)
+                host.advance(max(delay, 0))
+                C = self.main(host)
+                if delay < 0:
+                    # Replay A's init timestamp inside the already recorded peer block window.
+                    C.ns["_wall"] = lambda: host.wall() + delay
+                host.start(C)
+                C.ns["_wall"] = host.wall
+                host.stop(C)
+                self.assertIn("main_init_blocked_by_peer=%s" % result, self.row("P0-7"))
+                self.assertIn("main_init_after_peer_ms=%.2f" % (delay * 1000), self.row("P0-7"))

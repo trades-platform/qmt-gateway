@@ -1024,32 +1024,31 @@ def _classify_connect_rc(rc, so_error=0):
     return "pending" if rc in _PENDING_RC else "failed"
 
 
-def _timed(data, label, fn, *args):
+def _timed(data, label, fn, *args, loopback=False):
     start = _clock()
     try:
         return fn(*args)
     finally:
         us = _ms(start) * 1000
         data["max_us"] = max(data.get("max_us", 0), us)
+        if loopback:
+            data["tcp_max_us"] = max(data.get("tcp_max_us", 0), us)
         data["call_us"] = us
         data.setdefault("calls", []).append((label, us))
 
 
-def _close_tcp(data, case):
+def _close_tcp(data, case, loopback=False):
     for key in ("accepted", "client", "listener"):
         sock = case.pop(key, None)
         if sock is not None:
-            _timed(data, "close", sock.close)
+            _timed(data, "close", sock.close, loopback=loopback)
 
 
 def _error_code(exc):
     return getattr(exc, "winerror", None) or getattr(exc, "errno", None) or type(exc).__name__
 
 
-def _new_tcp_case(data, case, name):
-    def call(label, fn, *args):
-        return _timed(data, label, fn, *args)
-
+def _new_tcp_case(call, case, name):
     if name != "tcp_blackhole":
         server = case["listener"] = call("socket", socket.socket)
         call("setblocking", server.setblocking, False)
@@ -1066,25 +1065,30 @@ def _new_tcp_case(data, case, name):
 
 
 def _tcp_step(data, case, name):
+    loopback = name in ("tcp_ok", "tcp_refused")
+
+    def call(label, fn, *args):
+        return _timed(data, label, fn, *args, loopback=loopback)
+
     now = _clock()
     try:
         if "started" not in case:
             case.update(started=now, seq=[], terminal="pending", ready=False)
-            _new_tcp_case(data, case, name)
+            _new_tcp_case(call, case, name)
         client = case["client"]
         if case["terminal"] == "pending":
-            rc = _timed(data, "connect_ex", client.connect_ex, case["target"])
+            rc = call("connect_ex", client.connect_ex, case["target"])
             connect_us = data["call_us"]
             so_error, ready = 0, False
             if data["select_fn"] is not None and name != "tcp_blackhole":
                 try:
-                    _, writers, errors = _timed(data, "select", data["select_fn"], [], [client], [client], 0)
+                    _, writers, errors = call("select", data["select_fn"], [], [client], [client], 0)
                     ready = bool(writers or errors)
                 except Exception:
                     case["select_failed"] = True
             case["ready"] = case["ready"] or ready
             if rc not in _PENDING_RC:
-                so_error = _timed(data, "SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
+                so_error = call("SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
                 case["terminal"] = _classify_connect_rc(rc, so_error)
                 case["poll_terminal"] = True
                 if case["ready"]:
@@ -1092,7 +1096,7 @@ def _tcp_step(data, case, name):
             elif ready and case.get("ready_on_previous_poll"):
                 # SO_ERROR clears the pending error. Give connect_ex another poll before trying select
                 # on its own, so a refused connection can produce a connect_ex terminal result.
-                so_error = _timed(data, "SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
+                so_error = call("SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
                 case["select_result"] = _classify_connect_rc(so_error)
                 case["terminal"] = case["select_result"]
             else:
@@ -1104,7 +1108,7 @@ def _tcp_step(data, case, name):
                  ("select_ready", _yn(ready)), ("us", _f(connect_us)))
         if name == "tcp_ok" and "accepted" not in case and case["terminal"] != "failed":
             try:
-                case["accepted"], _ = _timed(data, "accept", case["listener"].accept)
+                case["accepted"], _ = call("accept", case["listener"].accept)
             except BlockingIOError:
                 pass
         done = case["terminal"] != "pending"
@@ -1118,7 +1122,7 @@ def _tcp_step(data, case, name):
         case["terminal"], done = "failed", True
     if done:
         case["ms"] = _ms(case["started"])
-        _close_tcp(data, case)
+        _close_tcp(data, case, loopback=loopback)
     return done
 
 
@@ -1135,7 +1139,8 @@ def _ov_settle(winapi, ov, handle, data):
     except Exception:
         pass  # Already completed may race cancellation. The event/result still decide.
     try:
-        if _timed(data, "WaitForSingleObject", winapi.WaitForSingleObject, ov.event, 0) == 0:
+        # Cancellation completion can arrive after CancelIoEx returns.
+        if _timed(data, "WaitForSingleObject", winapi.WaitForSingleObject, ov.event, 50) == 0:
             try:
                 _, code = _timed(data, "GetOverlappedResult", ov.GetOverlappedResult, False)
                 if code in (0, 995):
@@ -1380,6 +1385,12 @@ def _item_keys(row):
     return keys
 
 
+def _cache_keys(row):
+    get = row.get if isinstance(row, dict) else lambda name: _safe_attr(row, name)
+    account = str(get("m_strAccountID") or get("accountID") or "").strip()
+    return [(account, field, value) for field, value in _item_keys(row)]
+
+
 def _read_cache(C, kind):
     layers = _layers(C, "get_%s_callback_cache" % kind)
     if not layers:
@@ -1408,7 +1419,7 @@ def _cache_sample(st):
             continue
         keys = []
         for row in rows:
-            keys.extend(_item_keys(row))
+            keys.extend(_cache_keys(row))
             if kind == "order":
                 _order_seen(st, row, "cache")
         if form != "missing":
@@ -1422,20 +1433,61 @@ def _cache_sample(st):
     return sample
 
 
-def _cache_compare(st, main, peer):
-    for kind, (form, rows, keys) in main.items():
-        peer_form, peer_rows, peer_keys = peer.get(kind, ("missing", 0, ()))
-        if any(form.startswith(("missing", "err:")) for form in (form, peer_form)):
+def _cache_compare(st, p):
+    """Conclude only after a later read on the side that missed a key."""
+    main_accounts = {str(acc).strip() for acc, _ in st["accounts"]} - {""}
+    peer_accounts = set(p["peer_accounts"])
+    common = main_accounts & peer_accounts
+    if not common:
+        return 0
+    only_common = next(iter(common)) if len(common) == 1 else ""
+
+    def keys_on_common_accounts(keys):
+        # Without a row account, attribution is only safe if every binding is shared.
+        return {(account or only_common, field, value) for account, field, value in keys
+                if account in common or (not account and main_accounts == peer_accounts)}
+
+    def good_samples(samples, kind):
+        for index, sample in samples:
+            form, count, keys = sample.get(kind, ("missing", 0, ()))
+            if not form.startswith(("missing", "err:")):
+                yield index, (count, keys)
+
+    votes, isolated = 0, False
+    for kind in _CACHES:
+        main = dict(good_samples(enumerate(p["main_samples"]), kind))
+        peer = dict(good_samples(p["peer_samples"], kind))
+        if not main or not peer:
             continue
-        if set(keys).intersection(peer_keys):
+        seen_main = {(field, value) for _, keys in main.values() for _, field, value in keys}
+        seen_peer = {(field, value) for _, keys in peer.values() for _, field, value in keys}
+        eligible_main = {index: keys_on_common_accounts(keys) for index, (_, keys) in main.items()}
+        eligible_peer = {index: keys_on_common_accounts(keys) for index, (_, keys) in peer.items()}
+        if set().union(*eligible_main.values()) & set().union(*eligible_peer.values()):
             st["cache_positive"] = True
-            if st["scope"] != "process_global":
-                st["steal"] = "no"
-        elif (keys and not peer_rows) or (peer_keys and not rows):
-            st["scope"], st["steal"] = "process_global", "yes"
-            st["caches"][kind]["votes"] += 1
-        elif keys and peer_keys and st["scope"] != "process_global":
-            st["scope"], st["steal"] = "per_C", "no"
+        last_main, last_peer = max(main), max(peer)
+        stolen = set()
+        for index in main.keys() & peer.keys():
+            main_n, peer_n = main[index][0], peer[index][0]
+            main_keys, peer_keys = eligible_main[index], eligible_peer[index]
+            if not peer_n and index < last_peer:
+                stolen.update(key for key in main_keys if key[1:] not in seen_peer)
+            if not main_n and index < last_main:
+                stolen.update(key for key in peer_keys if key[1:] not in seen_main)
+            if main_keys and peer_keys:
+                # Preserve the per-context signal when both caches deliver different keys
+                # for the same account in a paired read.
+                isolated |= bool({key[0] for key in main_keys} & {key[0] for key in peer_keys} - {""})
+        if stolen:
+            st["caches"][kind]["votes"] += len(stolen)
+            votes += len(stolen)
+    if votes:
+        st["scope"], st["steal"] = "process_global", "yes"
+    elif st["cache_positive"]:
+        st["steal"] = "no"
+    elif isolated:
+        st["scope"], st["steal"] = "per_C", "no"
+    return votes
 
 
 def _order_seen(st, row, source):
@@ -1485,21 +1537,25 @@ def _start_smoke(st):
 def _cache_stage(st, p, now):
     if "next_sample" not in p:
         _start_smoke(st)
-        p.update(next_sample=now, sample=None, peer_on=False)
+        p.update(next_sample=now, sample_index=None, main_samples=[], peer_samples=[], cache_peer_gen=None)
     smoke = st["smoke"]
     end = p["at"] + max(CACHE_S, 3.5 if smoke.get("submitted") else MANUAL_ORDER_WINDOW_S)
-    if p["sample"] is not None:
+    if p["sample_index"] is not None:
         status, peer = _command(st, "read_cache_on", owner=st["gen"], until=_wall() + max(0, end - now),
-                                once=True, prior=p["sample"])
+                                once=True)
         if status is None:
             return False
-        if status == "ok" and isinstance(peer, dict):
-            _cache_compare(st, p["sample"], peer)
-            p["peer_on"] = True
-        p["sample"] = None
+        if status == "ok" and isinstance(peer, dict) and isinstance(peer.get("caches"), dict):
+            if p["cache_peer_gen"] != peer["gen"]:
+                p.update(cache_peer_gen=peer["gen"], peer_accounts=peer["accounts"], peer_samples=[])
+            p["peer_samples"].append((p["sample_index"], peer["caches"]))
+        p["sample_index"] = None
     if now >= end:
-        if p["peer_on"]:
-            status, _ = _command(st, "read_cache_off")
+        if p["cache_peer_gen"] is not None:
+            if "destructive_votes" not in p:
+                p["destructive_votes"] = _cache_compare(st, p)
+            status, _ = _command(st, "read_cache_off", peer_gen=p["cache_peer_gen"],
+                                 destructive_votes=p["destructive_votes"])
             if status is None:
                 return False
         _smoke_cancel(st)
@@ -1507,11 +1563,11 @@ def _cache_stage(st, p, now):
             _p("smoke_cancel unresolved=yes check_simulation_orders=yes")
         return True
     if now >= p["next_sample"]:
-        sample = _cache_sample(st)
+        p["main_samples"].append(_cache_sample(st))
         if _peer_alive():
-            p["sample"] = sample
+            p["sample_index"] = len(p["main_samples"]) - 1
             _command(st, "read_cache_on", owner=st["gen"], until=_wall() + max(0, end - now),
-                     once=True, prior=sample)
+                     once=True)
         if smoke.get("submitted") or smoke.get("manual"):
             try:
                 for row in _trade_detail(st, st["C"], "ORDER"):
@@ -1628,7 +1684,7 @@ def _finish_phase(st):
         _release_timer(st, timer)
     if st["phase"] == 7:
         for name in ("tcp_ok", "tcp_refused", "tcp_blackhole"):
-            _close_tcp(st["connect"], st["connect"].get(name, {}))
+            _close_tcp(st["connect"], st["connect"].get(name, {}), loopback=name != "tcp_blackhole")
 
 
 def _ctl(st):
@@ -1692,7 +1748,7 @@ def _decision(st, c):
         driver = "blocking"
     iv = next((iv for iv in (5, 10, 20) if iv in fid and _pct(fid[iv]["gaps"], .99) <= 3 * iv
                and fid[iv]["cpu_delta"] <= 1.0), "n/a")
-    connect = ("connect_ex" if c.get("terminal_ok") and c.get("max_us", 1001) <= 1000
+    connect = ("connect_ex" if c.get("terminal_ok") and c.get("tcp_max_us", 1001) <= 1000
                else "select" if c.get("select_ok") else "sliced")
     tcm = ("hooks" if st["scope"] == "process_global" and st["steal"] == "yes"
            else "hybrid" if st["scope"] == "per_C" or st["cache_positive"] else "unknown")
@@ -1793,14 +1849,17 @@ def _summary_host(st, peer):
     block = peer.get("block_window")
     if block and block[1] is None:
         block = None
-    blocked = None if not block else (block[1] <= st["started_wall"] <= block[1] + CTL_INTERVAL_MS / 1000.0)
+    # A queued strategy may still need time to load after the peer releases the host thread.
+    blocked = None if not block else (block[1] <= st["started_wall"] <= block[1] + 2.0)
     tids = (st["init_thread"], st["after_thread"], st["timer_thread"], st["hb_thread"],
             counters.get("init_thread"), counters.get("timer_thread"))
     _row("P0-7 threads", *((key, value if value is not None else "-") for key, value in
                             zip(("init", "after_init", "timer", "handlebar", "peer_init", "peer_timer"), tids)),
          ("same_thread", _yn(len(set(t for t in tids if t is not None)) == 1)),
          ("peer_init_block_s", _f(block[1] - block[0]) if block else "0.00"),
-         ("main_init_blocked_by_peer", _yn(blocked)), ("gap_p99_during_peer_work_ms", _f(_pct(st["peer_gaps"], .99))))
+         ("main_init_blocked_by_peer", _yn(blocked)),
+         ("main_init_after_peer_ms", _f((st["started_wall"] - block[1]) * 1000) if block else "n/a"),
+         ("gap_p99_during_peer_work_ms", _f(_pct(st["peer_gaps"], .99))))
     _row("P0-8", ("auto_cb", ["%s:%s" % pair for pair in sorted(st["auto_cb"].items())]),
          ("register_callback", ["%s:%s" % pair for pair in sorted(st["register"].items())]),
          ("caches", ["%s:%s/%d/%d" % (kind, ct["form"], ct["n"], ct["votes"]) for kind, ct in st["caches"].items()]),
@@ -1830,7 +1889,8 @@ def _summary_io(st):
         data = c.get(key, {})
         tcp.extend([(key, data.get("seq") or data.get("terminal", "n/a")), ("t_ms", _f(data.get("ms", 0)))])
     pipe = c.get("npipe", {})
-    _row("P0-11", *tcp, ("max_call_us", _f(c.get("max_us", 0))), ("select", _yn(c.get("select_fn") is not None)),
+    _row("P0-11", *tcp, ("max_call_us", _f(c.get("max_us", 0))), ("tcp_max_us", _f(c.get("tcp_max_us", 0))),
+         ("select", _yn(c.get("select_fn") is not None)),
          ("select_ok", _yn(c.get("select_ok"))), ("gai_numeric_us", _f(max(c.get("gai_numeric", [0])))),
          ("gai_localhost_us", _f(max(c.get("gai_localhost", [0])))), ("npipe_none", pipe.get("none", "n/a")),
          ("npipe_busy", pipe.get("busy", "n/a")), ("npipe_ok", pipe.get("ok", "n/a")),
@@ -1906,7 +1966,7 @@ def _stop_resources(st, C):
             _send_cleanup(st, "report_shared", cleanup=True)
         if st["phase"] == 7:
             for name in ("tcp_ok", "tcp_refused", "tcp_blackhole"):
-                _close_tcp(st["connect"], st["connect"].get(name, {}))
+                _close_tcp(st["connect"], st["connect"].get(name, {}), loopback=name != "tcp_blackhole")
     st["phase_state"] = None
     _smoke_cancel(st, force=True)
     if st["smoke"].get("submitted") and not st["smoke"].get("canceled"):
