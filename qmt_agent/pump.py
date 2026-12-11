@@ -33,12 +33,14 @@ from qmt_agent.constants import (
     MSG_RPC_REQ,
     PREAUTH_MAX_FRAME_BYTES,
 )
+from qmt_agent.driver import BLOCKING, LEAN, TIMER, BlockingDriver, pump_gate
 from qmt_agent.framing import FrameDecoder, FrameError, TransportClosed
 from qmt_agent.lease import is_lease_active
 from qmt_agent.link import HANDSHAKE_TIMEOUT_S, Conn
 from qmt_agent.methods import RpcError
 from qmt_agent.normalize import normalize_quote_row
 from qmt_agent.sched import OutboundBuffer
+from qmt_agent.transport_tcp import is_numeric_address
 
 log = logging.getLogger("qmt_agent.pump")
 
@@ -64,13 +66,10 @@ QUOTE_POLL_BUDGET_S = 0.015
 JITTER_WINDOW = 120
 JITTER_ALERT_MS = 500.0
 JITTER_ALERT_INTERVAL_S = 10.0
-CRASH_WINDOW_S = 60.0
-CRASH_MAX = 10
 DISCONNECTED_SLICE_S = 0.2
 CONNECT_POLL_S = 0.01
 PREDECESSOR_SETTLE_S = 0.05
 DUP_FAST_RETRY_S = 0.5
-BLOCKING, TIMER, LEAN = "blocking", "timer", "lean"
 MAX_RX_BYTES_PER_TICK_TIMER = 256 * 1024
 MAX_TX_BYTES_PER_TICK_TIMER = 256 * 1024
 TIMER_CACHE_INTERVALS_S = (0.020, 0.050, 0.200)
@@ -79,10 +78,6 @@ TIMER_HEAVY_FORCE_S = 0.500
 
 def _blocking_idle_wait(wait_s):
     time.sleep(min(wait_s, DISCONNECTED_SLICE_S))
-
-
-def _blocking_crash_backoff():
-    time.sleep(0.05)
 
 
 class ResidentPump(object):
@@ -149,21 +144,15 @@ class ResidentPump(object):
         return self._exit_event.wait(timeout_s)
 
     def run_forever(self):
-        from qmt_agent.driver import BlockingDriver
-
         return BlockingDriver(self).run_forever()
 
     def finalize(self):
-        from qmt_agent.driver import BlockingDriver
-
         BlockingDriver(self).finalize()
 
     # ---- one pump tick ----
 
     def pump_once(self, timeout_s=None):
         """Run one pump tick; ``timeout_s`` caps the receive wait (0.0 = never block). False once lease is lost."""
-        from qmt_agent.driver import pump_gate
-
         with pump_gate(self) as entered:
             return self.step(None, BLOCKING, timeout_s) if entered else self.lease_active()
 
@@ -174,8 +163,10 @@ class ResidentPump(object):
                 self.exit_reason = self._lease_exit_reason()
             return False
         self.ticks += 1
-        if profile != BLOCKING:
+        if profile in (TIMER, LEAN):
             return self._step_timer(deadline, profile)
+        if profile != BLOCKING:
+            raise ValueError("unknown resident pump profile: %r" % (profile,))
         max_wait = self.config.pump_interval_s if max_wait_s is None else max(0.0, float(max_wait_s))
 
         if self.conn is None and self._connect_due():
@@ -364,8 +355,6 @@ class ResidentPump(object):
     def _warn_hostname(self):
         if self._dns_warned:
             return
-        from qmt_agent.transport_tcp import is_numeric_address
-
         host = self.link.failover.current()[2]
         if not is_numeric_address(host):
             self._dns_warned = True

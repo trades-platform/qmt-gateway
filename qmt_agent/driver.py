@@ -4,28 +4,34 @@
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import logging
 from statistics import median
 import sys
 import threading
+import time
 import weakref
 
 from qmt_agent.compat import mono
 from qmt_agent.constants import ALERT_MTHREAD_CONTENTION, ALERT_TICK_STARVED, ALERT_TIMER_DRIVER_DEGRADED
-from qmt_agent.lease import registry_lock
-from qmt_agent.pump import (
-    CRASH_MAX, CRASH_WINDOW_S, LEAN, TIMER, _blocking_crash_backoff,
-)
+from qmt_agent.lease import _table_lock
 
+BLOCKING, TIMER, LEAN = "blocking", "timer", "lean"
+CRASH_WINDOW_S = 60.0
+CRASH_MAX = 10
 MTHREAD_WINDOW_S = 0.100
 SAMPLE_WINDOW = 120
 STARVE_GAP_MS = 1000
 STARVE_CREDIT_MIN_MS = 250
 
 
+def _blocking_crash_backoff():
+    time.sleep(0.05)
+
+
 def _shared(name, make):
     obj = sys.__dict__.get(name)
     if obj is None:
-        with registry_lock():
+        with _table_lock():
             obj = sys.__dict__.get(name)
             if obj is None:
                 obj = make()
@@ -272,24 +278,23 @@ class TimerDriver(object):
         return self.tick(source="timer")
 
     def assist(self):
-        if (not self._assist or not self.pump.lease_active()
-                or threading.get_ident() != self.rt.main_thread_ident):
+        if not self._assist or not self.pump.lease_active():
             return
         if self.prev_start is not None and (mono() - self.prev_start) * 1000 < self.period_ms / 2:
             return
+        self.tick(source="handlebar")
+
+    def _is_assist_ready(self):
         try:
             if self._has_last_bar is None:
                 self._has_last_bar = self.backend.has_api("is_last_bar")
             if self._has_last_bar:
-                if self.backend.is_last_bar() is not True:
-                    return
-            elif not self.timer_ticks:
-                return
+                return self.backend.is_last_bar() is True
+            return self.timer_ticks > 0
         except Exception:
             self._assist = False
             self.rt.log.warning("handlebar assist disabled: is_last_bar failed", exc_info=True)
-            return
-        self.tick(source="handlebar")
+            return False
 
     def tick(self, _context=None, source="timer"):
         try:
@@ -305,11 +310,15 @@ class TimerDriver(object):
                         if self.rt.finish_timer_shutdown("self"):
                             self._self_cancel()
                     return
+                if source == "handlebar" and not self._is_assist_ready():
+                    return
                 now = mono()
                 if self._installing or now < self.crash_backoff_until:
                     return
                 self._run_tick(now, source)
-        except Exception:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:
             self.tick_crashes += 1
             now = mono()
             if _record_crash(self.pump, now):
@@ -391,12 +400,14 @@ class TimerDriver(object):
         if timer_id is None:
             return
         ok = self._cancel_with(self.backend, timer_id)
-        self.rt.log.debug("timer cancel in stop id=%s ok=%s", timer_id, ok)
+        self.rt._log_lifecycle(logging.DEBUG, "timer cancel in stop id=%s ok=%s", timer_id, ok)
         self._self_cancel_attempted = True
         if not ok:
             self.cancel["stop_false"] += 1
             if self.cancel["stop_false"] == 1:
-                self.rt.log.info("timer cancel returned False in stop (host already cleared strategy timers; expected)")
+                self.rt._log_lifecycle(
+                    logging.INFO, "timer cancel returned False in stop (host already cleared strategy timers; expected)"
+                )
 
     def supersede(self, old):
         self._predecessor = weakref.ref(old)
@@ -413,10 +424,12 @@ class TimerDriver(object):
             return
         if self._cancel_with(self.backend, timer_id):
             self.cancel["self_ok"] += 1
-            self.rt.log.debug("timer self cancel id=%s", timer_id)
+            self.rt._log_lifecycle(logging.DEBUG, "timer self cancel id=%s", timer_id)
         else:
             self.cancel["self_false"] += 1
-            self.rt.log.warning("timer self cancel failed id=%s; stale callbacks will do no work", timer_id)
+            self.rt._log_lifecycle(
+                logging.WARNING, "timer self cancel failed id=%s; stale callbacks will do no work", timer_id
+            )
 
     def hb_metrics(self):
         gaps = _stats(self.gaps)
@@ -457,5 +470,5 @@ def cancel_superseded_timer(rt, old):
         old._self_cancel_attempted = True
     else:
         old._retry_id = timer_id
-    rt.log.info("supersede timer cancel id=%s old=%s new=%s", timer_id, first, second)
+    rt._log_lifecycle(logging.INFO, "supersede timer cancel id=%s old=%s new=%s", timer_id, first, second)
     return first, second

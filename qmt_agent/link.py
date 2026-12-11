@@ -476,6 +476,9 @@ class AgentLink(object):
         caps = list(self.rt.backend.capabilities())
         if self.config.readonly_coalesce and "readonly_coalesce" not in caps:
             caps.append("readonly_coalesce")
+        if (self.config.resident_driver == "timer" and not self.config.resident_blocking
+                and "resident_timer" not in caps):
+            caps.append("resident_timer")
         if "readonly_ttl" not in caps:
             caps.append("readonly_ttl")
         if msgpack_available() and "msgpack" not in caps:
