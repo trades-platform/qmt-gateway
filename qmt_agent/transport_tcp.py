@@ -27,12 +27,23 @@ _PENDING_FIRST = frozenset((
 ))
 
 
-def _connect_addresses(host, port, cache):
+def _numeric_family(host):
     for family in (socket.AF_INET, socket.AF_INET6):
         try:
             socket.inet_pton(family, host)
         except OSError:
             continue
+        return family
+    return None
+
+
+def is_numeric_address(host):
+    return _numeric_family(host) is not None
+
+
+def _connect_addresses(host, port, cache):
+    family = _numeric_family(host)
+    if family is not None:
         addr = (host, port) if family == socket.AF_INET else (host, port, 0, 0)
         return [(family, socket.SOCK_STREAM, 0, "", addr)]
     key = (host, port)

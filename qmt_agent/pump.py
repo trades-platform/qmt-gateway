@@ -4,7 +4,7 @@
 Big-QMT only schedules the init thread reliably (host C++ holds the GIL for seconds, starving helper threads),
 so in ``dispatch_mode="resident"`` everything runs on the thread that calls run_forever()/pump_once():
 
-- pure ``socket``: ``settimeout(wait)`` + one ``recv`` per tick (no ``select`` module), incremental FrameDecoder,
+- TCP sends and receives are pure socket calls; select is confined to connect completion. Incremental FrameDecoder,
   non-blocking OutboundBuffer with exact partial-send offsets;
 - RPCs execute in place by priority (cancel > place > query > refdata > market data) with anti-starvation budgets;
 - trade events: authoritative ``get_*_callback_cache`` drain every tick + opportunistic lock-free hook inbox;
@@ -14,6 +14,7 @@ so in ``dispatch_mode="resident"`` everything runs on the thread that calls run_
 
 from collections import deque
 import bisect
+import errno
 import logging
 import threading
 import time
@@ -67,9 +68,21 @@ CRASH_WINDOW_S = 60.0
 CRASH_MAX = 10
 DISCONNECTED_SLICE_S = 0.2
 CONNECT_POLL_S = 0.01
-PREDECESSOR_SETTLE_WINDOW_S = 0.1
 PREDECESSOR_SETTLE_S = 0.05
 DUP_FAST_RETRY_S = 0.5
+BLOCKING, TIMER, LEAN = "blocking", "timer", "lean"
+MAX_RX_BYTES_PER_TICK_TIMER = 256 * 1024
+MAX_TX_BYTES_PER_TICK_TIMER = 256 * 1024
+TIMER_CACHE_INTERVALS_S = (0.020, 0.050, 0.200)
+TIMER_HEAVY_FORCE_S = 0.500
+
+
+def _blocking_idle_wait(wait_s):
+    time.sleep(min(wait_s, DISCONNECTED_SLICE_S))
+
+
+def _blocking_crash_backoff():
+    time.sleep(0.05)
 
 
 class ResidentPump(object):
@@ -109,6 +122,16 @@ class ResidentPump(object):
         self.finalized = False
         self.exit_reason = None
         self.crashes = deque()
+        self.gate_skips = 0
+        self.reentry_skips = 0
+        self.connect_not_before = 0.0
+        self._select_missing_warned = False
+        self._dns_warned = False
+        self._rx_left = None
+        self._tx_left = None
+        self._timer_deadline = None
+        self._timer_lean = False
+        self._next_cache_drain = 0.0
         self._rx_eof = None
         self._exit_event = threading.Event()
         self._exit_event.set()
@@ -126,95 +149,36 @@ class ResidentPump(object):
         return self._exit_event.wait(timeout_s)
 
     def run_forever(self):
-        """Block the calling (big-QMT init) thread until stopped or superseded; returns the exit reason."""
-        if self.running:
-            raise RuntimeError("resident pump is already running")
-        rt = self.rt
-        self.running = True
-        self._exit_event.clear()
-        rt.main_thread_ident = threading.get_ident()
-        try:
-            while True:
-                try:
-                    if not self.pump_once():
-                        break
-                except Exception:
-                    if not self._on_tick_crash():
-                        break
-        except BaseException:
-            # KeyboardInterrupt/SystemExit (e.g. engine-forced strategy stop) are never swallowed.
-            if self.exit_reason is None:
-                self.exit_reason = "interrupted"
-            raise
-        finally:
-            try:
-                self.finalize()
-            finally:
-                self.running = False
-                self._exit_event.set()
-        return self.exit_reason
+        from qmt_agent.driver import BlockingDriver
 
-    def _on_tick_crash(self):
-        """Self-heal after an unexpected tick exception (never BaseException); False once the crash budget is spent."""
-        self.log.exception("resident pump tick failed")
-        try:
-            self._disconnect("pump_exception")
-        except Exception:
-            pass
-        now = mono()
-        self.crashes.append(now)
-        while self.crashes and (now - self.crashes[0]) > CRASH_WINDOW_S:
-            self.crashes.popleft()
-        if len(self.crashes) > CRASH_MAX:
-            self.exit_reason = "crash_loop"
-            msg = (
-                "[qmt_agent] CRITICAL: resident pump crashed %d times within %ds; agent %s stopped, "
-                "manual restart required" % (len(self.crashes), int(CRASH_WINDOW_S), self.config.agent_id)
-            )
-            self.log.critical(msg)
-            try:
-                print(msg)
-            except Exception:
-                pass
-            try:
-                self.rt.begin_shutdown("pump_crash_loop")
-            except Exception:
-                pass
-            return False
-        time.sleep(0.05)
-        return True
+        return BlockingDriver(self).run_forever()
 
     def finalize(self):
-        """Owner-thread cleanup once the pump stops (idempotent)."""
-        if self.finalized:
-            return
-        self.finalized = True
-        if self.exit_reason is None:
-            self.exit_reason = self._lease_exit_reason()
-        self._disconnect("shutdown", quiet=True)
-        rt = self.rt
-        if not rt._stopping:
-            rt.begin_shutdown(self.exit_reason)
-        # A foreign-thread stop() leaves live quote subscriptions to us: release them here on the M thread
-        # (ContextInfo still valid) within quote_release_budget_ms, then reclaim same-C orphans.
-        try:
-            rt.release_resident_subscriptions()
-        except Exception:
-            self.log.exception("resident finalize: quote subscription release failed")
-        rt.finalize_resident()
+        from qmt_agent.driver import BlockingDriver
+
+        BlockingDriver(self).finalize()
 
     # ---- one pump tick ----
 
     def pump_once(self, timeout_s=None):
         """Run one pump tick; ``timeout_s`` caps the receive wait (0.0 = never block). False once lease is lost."""
+        from qmt_agent.driver import pump_gate
+
+        with pump_gate(self) as entered:
+            return self.step(None, BLOCKING, timeout_s) if entered else self.lease_active()
+
+    def step(self, deadline, profile, max_wait_s):
+        """Advance I/O and host work once. Driver owns the gate and the timer deadline."""
         if not self.lease_active():
             if self.exit_reason is None:
                 self.exit_reason = self._lease_exit_reason()
             return False
         self.ticks += 1
-        max_wait = self.config.pump_interval_s if timeout_s is None else max(0.0, float(timeout_s))
+        if profile != BLOCKING:
+            return self._step_timer(deadline, profile)
+        max_wait = self.config.pump_interval_s if max_wait_s is None else max(0.0, float(max_wait_s))
 
-        if self.conn is None and mono() >= self.backoff_until:
+        if self.conn is None and self._connect_due():
             if self.config.connect_mode == "nonblocking":
                 self._connect_step()
             else:
@@ -226,7 +190,7 @@ class ResidentPump(object):
         if self.conn is not None:
             self._rx(wait_s, True)
         elif wait_s > 0:
-            time.sleep(min(wait_s, DISCONNECTED_SLICE_S))
+            _blocking_idle_wait(wait_s)
         if not self.lease_active():
             return False
 
@@ -247,16 +211,170 @@ class ResidentPump(object):
         self._flush(max_whole_items=256)
         return True
 
+    def _step_timer(self, deadline, profile):
+        self._rx_left = MAX_RX_BYTES_PER_TICK_TIMER
+        self._tx_left = MAX_TX_BYTES_PER_TICK_TIMER
+        self._timer_deadline = deadline
+        lean = self._timer_lean = profile == LEAN
+        self._trade_left = 100
+        self._cache_left = 200
+        try:
+            if self.conn is None and self._connect_due():
+                self._connect_step()
+            if not self.lease_active():
+                return False
+            if self.conn is not None:
+                self._rx(0.0, False)
+            self._process_frames()
+            if not self.lease_active():
+                return False
+            self._check_liveness_and_hb()
+            self._flush()
+            self._run_timer_rpcs(deadline, lean)
+            if not self.lease_active():
+                return False
+            self._drain_timer_trade(deadline, lean)
+            if not lean and mono() < deadline:
+                self._drain_hook_quotes(200, min(deadline, mono() + 0.002))
+                if mono() < deadline:
+                    self._poll_quotes_fallback(deadline, self.rt.driver.throttled)
+            self.rt.flush_deferred_alerts()
+            if (not lean and mono() < deadline and mono() >= self.rt._hot_until_mono
+                    and self.dispatcher.peek_resident() is None):
+                self.rt.resident_chores(deadline=deadline, throttled=self.rt.driver.throttled)
+            self._flush(max_whole_items=256 if not lean and mono() < deadline else 0)
+            return self.lease_active()
+        finally:
+            self._rx_left = self._tx_left = self._timer_deadline = None
+            self._timer_lean = False
+
+    def _run_timer_rpcs(self, deadline, lean):
+        disp = self.dispatcher
+        hi = mid = heavy = 0
+        forced = self.heavy_deferred_seq
+        force_due = forced is not None and mono() - self.heavy_deferred_since >= TIMER_HEAVY_FORCE_S
+        while self.lease_active():
+            item = disp.peek_resident()
+            now = mono()
+            if item is None:
+                self.heavy_deferred_seq = None
+                break
+            guarantee = item.prio <= 1 and hi == 0
+            if not guarantee and not lean and force_due:
+                force_due = False
+                item = disp.pop_resident(seq=forced)
+                self.heavy_deferred_seq = None
+                if item is None:
+                    continue
+            else:
+                prio = item.prio
+                if prio <= 1:
+                    if hi >= (1 if lean else 8) or (hi and now >= deadline):
+                        break
+                elif not lean and prio == 2:
+                    if mid >= 4 or now >= deadline:
+                        break
+                elif not lean:
+                    if heavy:
+                        break
+                    can_start = (deadline - now >= self.config.tick_heavy_min_ms / 1000.0
+                                 and now < deadline and now - self.last_trade_rpc_mono >= HEAVY_DEFER_S)
+                    if not can_start:
+                        self._note_heavy_deferral(item, now)
+                        break
+                else:
+                    break
+                item = disp.pop_resident()
+                if item is None:
+                    break
+            prio = item.prio
+            hi += prio <= 1
+            mid += prio == 2
+            heavy += prio >= 3
+            if self.heavy_deferred_seq == item.seq:
+                self.heavy_deferred_seq = None
+            if not self._execute_rpc(item) or not self.lease_active():
+                continue
+            self._flush()
+            if item.spec.name in TRADE_RPCS:
+                self._mark_hot(mono(), item)
+                self._drain_timer_trade(deadline, lean, inline=True)
+                self._rx_poll()
+                self._flush()
+        if not lean and not heavy and self.heavy_deferred_seq is None:
+            pending_heavy = disp.peek_resident(min_prio=3)
+            if pending_heavy is not None:
+                self._note_heavy_deferral(pending_heavy, mono())
+
+    def _note_heavy_deferral(self, item, now):
+        if self.heavy_deferred_seq != item.seq:
+            self.heavy_deferred_seq = item.seq
+            self.heavy_deferred_since = now
+
+    def _drain_timer_trade(self, deadline, lean, inline=False):
+        rt = self.rt
+        now = mono()
+        while self.burst_due and self.burst_due[0] <= now:
+            self.burst_due.pop(0)
+        self._trade_left -= rt.process_hook_inbox(self._trade_left, deadline=deadline)
+        if not inline and not lean and mono() < deadline:
+            rt.process_state_inbox(50, deadline)
+        if lean or mono() >= deadline or not self.lease_active():
+            return
+        if rt.config.trade_callback_mode in ("hybrid", "cache_poll"):
+            if self._cache_left and (rt._hook_dirty or rt._cb_backlog or now >= self._next_cache_drain):
+                rt._hook_dirty = False
+                hot, warm, idle = TIMER_CACHE_INTERVALS_S
+                interval = hot if now < rt._hot_until_mono else (warm if rt.has_warm_orders(now) else idle)
+                self._next_cache_drain = now + interval
+                drained = rt._guard("drain_cb_cache", lambda: rt._drain_trade_callback_caches(
+                    max_items=self._cache_left, deadline=deadline
+                ))
+                if isinstance(drained, int):
+                    self._cache_left -= drained
+        else:
+            rt._hook_dirty = False
+        if not inline and mono() < deadline and rt.pull is not None and self.conn is not None and self.conn.live:
+            rt._guard("trade_pull", lambda: rt.pull.maybe_pull(max_accounts=1))
+
+    def apply_starvation_credit(self, credit_s):
+        """Pause only clocks that measure the pump's own progress."""
+        if credit_s <= 0:
+            return
+        if self._connecting is not None and self._connect_deadline is not None:
+            self._connect_deadline += credit_s
+            self._connecting.extend_connect_deadline(credit_s)
+        conn = self.conn
+        if conn is not None:
+            if not conn.live:
+                self.conn_started_mono += credit_s
+            conn.last_rx_mono += credit_s
+            if self.decoder is not None and self.decoder.partial_since is not None:
+                self.decoder.partial_since += credit_s
+            if conn.sched.tx_stalled_since is not None:
+                conn.sched.tx_stalled_since += credit_s
+
+    def _connect_due(self):
+        pred = self.rt._predecessor_shutdown_mono
+        if pred is not None:
+            self.rt._predecessor_shutdown_mono = None
+            self.connect_not_before = pred + PREDECESSOR_SETTLE_S
+        return mono() >= max(self.backoff_until, self.connect_not_before)
+
+    def _warn_hostname(self):
+        if self._dns_warned:
+            return
+        from qmt_agent.transport_tcp import is_numeric_address
+
+        host = self.link.failover.current()[2]
+        if not is_numeric_address(host):
+            self._dns_warned = True
+            self.log.warning("timer TCP hostname resolution may block; use a numeric IP such as 127.0.0.1")
+
     # ---- connection management ----
 
     def _try_connect(self):
-        rt = self.rt
         link = self.link
-        pred = rt._predecessor_shutdown_mono
-        if pred is not None:
-            rt._predecessor_shutdown_mono = None
-            if (mono() - pred) < PREDECESSOR_SETTLE_WINDOW_S:
-                time.sleep(PREDECESSOR_SETTLE_S)
         if link._stop_ev.is_set() or not self.lease_active():
             return
         transport = None
@@ -285,17 +403,13 @@ class ResidentPump(object):
     def _connect_step(self):
         """Advance one explicit nonblocking connection attempt, before the existing handshake."""
         transport = self._connecting
-        if transport is None:
-            pred = self.rt._predecessor_shutdown_mono
-            self.rt._predecessor_shutdown_mono = None
-            if pred is not None and mono() < pred + PREDECESSOR_SETTLE_S:
-                self.backoff_until = pred + PREDECESSOR_SETTLE_S
-                return
         try:
             if transport is None:
                 transport = self._open_transport()
                 if transport is None:
                     return
+                if self._timer_deadline is not None and self.link.failover.current()[1] == "tcp":
+                    self._warn_hostname()
                 self._connecting = transport
                 self._connect_deadline = mono() + self.config.connect_timeout_s
                 transport.begin_connect(self._connect_deadline)
@@ -322,6 +436,9 @@ class ResidentPump(object):
         link = self.link
         if link._stop_ev.is_set() or not self.lease_active():
             return
+        if getattr(exc, "errno", None) == errno.ENOSYS and not self._select_missing_warned:
+            self._select_missing_warned = True
+            self.log.critical("TCP nonblocking connect unavailable: select module missing; use npipe://")
         self.log.warning("connect failed: %s", exc)
         if link.note_transport_failure("connect: %s" % exc):
             delay = link._backoff.floor
@@ -433,7 +550,7 @@ class ResidentPump(object):
             deadlines.append(self.burst_due[0] - now)
         if conn is None:
             if self._connect_deadline is None:
-                deadlines.append(self.backoff_until - now)
+                deadlines.append(max(self.backoff_until, self.connect_not_before) - now)
             else:
                 deadlines.append(min(CONNECT_POLL_S, self._connect_deadline - now))
         else:
@@ -473,8 +590,12 @@ class ResidentPump(object):
         transport = self.transport
         decoder = self.decoder
         t0 = mono()
+        timer = self._rx_left is not None
+        limit = self._rx_left if timer else MAX_RX_BYTES_PER_TICK
+        if not limit:
+            return
         try:
-            chunk = transport.recv_some(wait_s, RECV_CHUNK_BYTES)
+            chunk = transport.recv_some(wait_s, min(RECV_CHUNK_BYTES, limit))
         except TransportClosed as exc:
             self._rx_eof = "recv: %s" % exc
             return
@@ -484,9 +605,10 @@ class ResidentPump(object):
             return
         total = len(chunk)
         decoder.feed(chunk)
-        while total < MAX_RX_BYTES_PER_TICK:
+        while total < limit and (not timer or mono() < self._timer_deadline):
             try:
-                chunk = transport.recv_some(0.0, RECV_CHUNK_BYTES)
+                size = min(RECV_CHUNK_BYTES, limit - total) if timer else RECV_CHUNK_BYTES
+                chunk = transport.recv_some(0.0, size)
             except TransportClosed as exc:
                 self._rx_eof = "recv: %s" % exc
                 break
@@ -494,6 +616,8 @@ class ResidentPump(object):
                 break
             total += len(chunk)
             decoder.feed(chunk)
+        if timer:
+            self._rx_left -= total
         self.rx_bytes += total
         if self.conn is not None:
             self.conn.last_rx_mono = mono()
@@ -501,6 +625,8 @@ class ResidentPump(object):
     def _rx_poll(self):
         """Fast non-blocking drain between RPCs so a cancel arriving mid-burst can jump the queue."""
         if self.conn is None:
+            return
+        if self._timer_deadline is not None and mono() >= self._timer_deadline:
             return
         self._rx(0.0, False)
         self._process_frames()
@@ -586,35 +712,42 @@ class ResidentPump(object):
     def _send_hb(self, conn, now):
         link = self.link
         p99 = self.jitter_p99()
+        extra = {"pump_jitter_p99_ms": p99}
+        timer = self.config.resident_driver == "timer"
+        if timer:
+            p99, extra = self.rt.driver.hb_metrics()
         disp_q = self.dispatcher.queue_depth()
         busy_ms = int(self.max_rpc_ms)
         ok = True
         with link.emit_lock:
             if link.current is conn and conn.live and not conn.closed:
-                payload = link.build_hb_payload(disp_q, busy_ms, p99, False, extra={"pump_jitter_p99_ms": p99})
+                payload = link.build_hb_payload(disp_q, busy_ms, p99, False, extra=extra)
                 ok = conn.sched.push_hi(("ctrl", MSG_HB, payload), 512)
         self.max_rpc_ms = 0.0
         self.next_hb_due = now + link._hb_interval_s
         if not ok:
             link.request_disconnect(conn, "hi_overflow")
-        if p99 > JITTER_ALERT_MS and (now - self.jitter_alert_at) >= JITTER_ALERT_INTERVAL_S:
+        if not timer and p99 > JITTER_ALERT_MS and (now - self.jitter_alert_at) >= JITTER_ALERT_INTERVAL_S:
             self.jitter_alert_at = now
             link.emit_alert("PUMP_JITTER", msg="pump_jitter_p99_ms=%.2f" % p99, data={"pump_jitter_p99_ms": p99})
 
     def _flush(self, max_whole_items=0):
         conn = self.conn
-        if conn is None:
+        if conn is None or self._tx_left == 0:
             return
         try:
-            conn.sched.flush_nonblocking(
+            sent = conn.sched.flush_nonblocking(
                 self.transport,
                 self.link,
                 conn,
                 mono(),
                 self.config.io_timeout_s,
-                MAX_TX_BYTES_PER_FLUSH,
+                MAX_TX_BYTES_PER_FLUSH if self._tx_left is None else self._tx_left,
                 max_whole_items=max_whole_items,
+                **({"strict_byte_limit": True, "allow_low": not self._timer_lean} if self._tx_left is not None else {}),
             )
+            if self._tx_left is not None:
+                self._tx_left -= sent
         except TransportClosed as exc:
             self._disconnect("send: %s" % exc)
         except Exception:
@@ -677,20 +810,8 @@ class ResidentPump(object):
                 break
             if prio >= 3:
                 self.heavy_deferred_seq = None
-            if item.cancelled:
-                # Queued on a connection that is already gone: answer/journal it as stale, nothing else.
-                disp.execute_resident(item)
+            if not self._execute_rpc(item):
                 continue
-            elapsed_ms = disp.execute_resident(item)
-            self.rpcs_executed += 1
-            if elapsed_ms > self.max_rpc_ms:
-                self.max_rpc_ms = elapsed_ms
-            if elapsed_ms >= self.config.dispatch_slow_ms:
-                self.link.emit_alert(
-                    "DISPATCH_SLOW",
-                    msg="slow RPC %s" % item.spec.name,
-                    data={"method": item.spec.name, "slot": "resident", "elapsed_ms": int(elapsed_ms)},
-                )
             if prio <= 1:
                 n_hi += 1
             elif prio == 2:
@@ -704,6 +825,20 @@ class ResidentPump(object):
                 self._flush()
                 self._rx_poll()
                 self._flush()
+
+    def _execute_rpc(self, item):
+        elapsed_ms = self.dispatcher.execute_resident(item)
+        if item.cancelled:
+            return False
+        self.rpcs_executed += 1
+        self.max_rpc_ms = max(self.max_rpc_ms, elapsed_ms)
+        if elapsed_ms >= self.config.dispatch_slow_ms:
+            self.link.emit_alert(
+                "DISPATCH_SLOW",
+                msg="slow RPC %s" % item.spec.name,
+                data={"method": item.spec.name, "slot": "resident", "elapsed_ms": int(elapsed_ms)},
+            )
+        return True
 
     # ---- trade events ----
 
@@ -729,11 +864,11 @@ class ResidentPump(object):
 
     # ---- quotes ----
 
-    def _drain_hook_quotes(self):
+    def _drain_hook_quotes(self, max_items=HOOK_INBOX_MAX_PER_TICK, deadline=None):
         rt = self.rt
         inbox = rt._hook_quote_inbox
         n = 0
-        while inbox and n < HOOK_INBOX_MAX_PER_TICK:
+        while inbox and n < max_items and (deadline is None or mono() < deadline):
             try:
                 sym, gen, row, t_hook = inbox.popleft()
             except IndexError:
@@ -743,7 +878,8 @@ class ResidentPump(object):
                 rt._last_hook_quote_mono[sym] = t_hook
                 self.emit_quote_if_changed(sym, row)
         conn = self.conn
-        if conn is not None and conn.live and not conn.closed:
+        if (conn is not None and conn.live and not conn.closed
+                and (deadline is None or mono() < deadline)):
             whole = rt.take_whole_latest(256)
             if whole:
                 self.link.update_whole_quotes(whole)
@@ -767,14 +903,14 @@ class ResidentPump(object):
         rt = self.rt
         return bool(rt.quote_subs) or (rt.whole_quote_sub_id is not None and self.link.has_whole_filter())
 
-    def _poll_quotes_fallback(self):
+    def _poll_quotes_fallback(self, deadline=None, throttled=False):
         conn = self.conn
         if conn is None or not conn.live or self.quote_poll_disabled:
             return
         now = mono()
         if now < self.next_quote_poll:
             return
-        self.next_quote_poll = now + self.config.quote_poll_interval_s
+        self.next_quote_poll = now + self.config.quote_poll_interval_s * (2 if throttled else 1)
         rt = self.rt
         with rt._quote_subs_lock:
             syms = set(rt.quote_subs.keys())
@@ -791,8 +927,9 @@ class ResidentPump(object):
         start = self.quote_shard_idx % n
         polled = 0
         t0 = mono()
-        while polled < n:
-            take = min(QUOTE_SHARD_SIZE, n - polled)
+        local_deadline = t0 + QUOTE_POLL_BUDGET_S if deadline is None else min(deadline, t0 + 0.002)
+        while polled < n and (deadline is None or mono() < local_deadline):
+            take = min(QUOTE_SHARD_SIZE if deadline is None else 25, n - polled)
             batch = [cands[(start + polled + i) % n] for i in range(take)]
             polled += take
             try:
@@ -814,7 +951,7 @@ class ResidentPump(object):
                         row = normalize_quote_row(sym, tick)
                         if row is not None:
                             self.emit_quote_if_changed(sym, row)
-            if (mono() - t0) >= QUOTE_POLL_BUDGET_S:
+            if deadline is not None or mono() >= local_deadline:
                 break
         self.quote_shard_idx = (start + polled) % n
 
@@ -822,7 +959,8 @@ class ResidentPump(object):
         return {
             "ticks": self.ticks,
             "rpcs_executed": self.rpcs_executed,
-            "pump_jitter_p99_ms": self.jitter_p99(),
+            "pump_jitter_p99_ms": (self.rt.driver.hb_metrics()[0]
+                                   if self.config.resident_driver == "timer" else self.jitter_p99()),
             "rx_bytes": self.rx_bytes,
             "running": self.running,
             "connected": self.conn is not None and self.conn.live,
