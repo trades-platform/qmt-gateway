@@ -23,7 +23,6 @@ const BUSY_TEXT: Record<NonNullable<AgentView["busy"]>, string> = {
 
 export function transportLabel(a: Pick<AgentView, "transport">): string | null {
   if (a.transport === "tcp") return "TCP";
-  if (a.transport === "zmq+tcp") return "ZMQ";
   if (a.transport === "npipe") return "PIPE";
   return null;
 }

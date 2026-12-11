@@ -60,7 +60,7 @@ export interface AgentView {
   provider: string;
   connected: boolean;
   status: "ONLINE" | "DEGRADED" | "OFFLINE";
-  transport: "tcp" | "zmq+tcp" | "npipe" | null;
+  transport: "tcp" | "npipe" | null;
   dispatch_mode: "resident" | "bridge" | "direct" | null;
   instance_id: string | null;
   link_epoch: number;
