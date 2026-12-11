@@ -21,6 +21,7 @@ import time
 
 from qmt_agent.codec import CODEC_JSON, CodecError, decode_envelope, encode_envelope
 from qmt_agent.compat import mono
+from qmt_agent.config import is_active_timer
 from qmt_agent.constants import (
     E_AUTH_FAILED,
     E_DUPLICATE_AGENT_INSTANCE,
@@ -74,6 +75,9 @@ MAX_RX_BYTES_PER_TICK_TIMER = 256 * 1024
 MAX_TX_BYTES_PER_TICK_TIMER = 256 * 1024
 TIMER_CACHE_INTERVALS_S = (0.020, 0.050, 0.200)
 TIMER_HEAVY_FORCE_S = 0.500
+TIMER_TRADE_LIMIT = 100
+TIMER_CACHE_LIMIT = 200
+BLOCKING_GATE_RETRY_S = 0.005
 
 
 def _blocking_idle_wait(wait_s):
@@ -126,6 +130,8 @@ class ResidentPump(object):
         self._tx_left = None
         self._timer_deadline = None
         self._timer_lean = False
+        self._trade_left = TIMER_TRADE_LIMIT
+        self._cache_left = TIMER_CACHE_LIMIT
         self._next_cache_drain = 0.0
         self._rx_eof = None
         self._exit_event = threading.Event()
@@ -151,10 +157,15 @@ class ResidentPump(object):
 
     # ---- one pump tick ----
 
-    def pump_once(self, timeout_s=None):
+    def pump_once(self, timeout_s=None, idle_on_gate_miss=False):
         """Run one pump tick; ``timeout_s`` caps the receive wait (0.0 = never block). False once lease is lost."""
         with pump_gate(self) as entered:
-            return self.step(None, BLOCKING, timeout_s) if entered else self.lease_active()
+            if entered:
+                return self.step(None, BLOCKING, timeout_s)
+        # Only the blocking driver's own loop backs off. Manual and timer callers return immediately.
+        if idle_on_gate_miss and self.lease_active():
+            _blocking_idle_wait(min(self.config.pump_interval_s, BLOCKING_GATE_RETRY_S))
+        return self.lease_active()
 
     def step(self, deadline, profile, max_wait_s):
         """Advance I/O and host work once. Driver owns the gate and the timer deadline."""
@@ -207,8 +218,8 @@ class ResidentPump(object):
         self._tx_left = MAX_TX_BYTES_PER_TICK_TIMER
         self._timer_deadline = deadline
         lean = self._timer_lean = profile == LEAN
-        self._trade_left = 100
-        self._cache_left = 200
+        self._trade_left = TIMER_TRADE_LIMIT
+        self._cache_left = TIMER_CACHE_LIMIT
         try:
             if self.conn is None and self._connect_due():
                 self._connect_step()
@@ -278,14 +289,16 @@ class ResidentPump(object):
                 item = disp.pop_resident()
                 if item is None:
                     break
+            if self.heavy_deferred_seq == item.seq:
+                self.heavy_deferred_seq = None
+            if not self._execute_rpc(item):
+                continue
             prio = item.prio
             hi += prio <= 1
             mid += prio == 2
             heavy += prio >= 3
-            if self.heavy_deferred_seq == item.seq:
-                self.heavy_deferred_seq = None
-            if not self._execute_rpc(item) or not self.lease_active():
-                continue
+            if not self.lease_active():
+                break
             self._flush()
             if item.spec.name in TRADE_RPCS:
                 self._mark_hot(mono(), item)
@@ -702,7 +715,7 @@ class ResidentPump(object):
         link = self.link
         p99 = self.jitter_p99()
         extra = {"pump_jitter_p99_ms": p99}
-        timer = self.config.resident_driver == "timer"
+        timer = is_active_timer(self.config)
         if timer:
             p99, extra = self.rt.driver.hb_metrics()
         disp_q = self.dispatcher.queue_depth()
@@ -949,7 +962,7 @@ class ResidentPump(object):
             "ticks": self.ticks,
             "rpcs_executed": self.rpcs_executed,
             "pump_jitter_p99_ms": (self.rt.driver.hb_metrics()[0]
-                                   if self.config.resident_driver == "timer" else self.jitter_p99()),
+                                   if is_active_timer(self.config) else self.jitter_p99()),
             "rx_bytes": self.rx_bytes,
             "running": self.running,
             "connected": self.conn is not None and self.conn.live,

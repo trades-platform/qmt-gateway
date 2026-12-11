@@ -1079,6 +1079,8 @@ def _tcp_step(data, case, name):
             client = case["client"]
             rc = call("connect_ex", client.connect_ex, case["target"])
             case["terminal"] = _classify_connect_rc(rc)
+            if case["terminal"] == "failed":
+                case["ready_errno"] = rc
             case["seq"].append("%s/n/a" % rc)
             _row("connect_call", ("case", name), ("rc", rc), ("us", _f(data["call_us"])))
         client = case["client"]

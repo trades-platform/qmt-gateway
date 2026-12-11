@@ -8,6 +8,7 @@ import threading
 
 from qmt_agent.codec import CODEC_JSON, CodecError, decode_envelope, encode_envelope, msgpack_available
 from qmt_agent.compat import hostname, mono, now_us, py_version_str
+from qmt_agent.config import is_active_timer
 from qmt_agent.constants import (
     AGENT_VERSION,
     E_AGENT_QUARANTINED,
@@ -476,8 +477,7 @@ class AgentLink(object):
         caps = list(self.rt.backend.capabilities())
         if self.config.readonly_coalesce and "readonly_coalesce" not in caps:
             caps.append("readonly_coalesce")
-        if (self.config.resident_driver == "timer" and not self.config.resident_blocking
-                and "resident_timer" not in caps):
+        if is_active_timer(self.config) and "resident_timer" not in caps:
             caps.append("resident_timer")
         if "readonly_ttl" not in caps:
             caps.append("readonly_ttl")

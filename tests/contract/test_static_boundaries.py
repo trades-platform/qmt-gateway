@@ -483,6 +483,24 @@ _SELECT_MODULES = {"select", "selectors"}
 def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
     violations = []
 
+    sys_names = {"sys"}
+    module_cache_names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            sys_names.update(alias.asname for alias in node.names if alias.name == "sys" and alias.asname)
+        elif isinstance(node, ast.ImportFrom) and node.module == "sys" and node.level == 0:
+            module_cache_names.update(alias.asname or alias.name for alias in node.names if alias.name == "modules")
+
+    def in_module_cache(node):
+        if isinstance(node, ast.Name):
+            return node.id in module_cache_names
+        return (isinstance(node, ast.Attribute) and node.attr == "modules"
+                and isinstance(node.value, ast.Name) and node.value.id in sys_names)
+
+    def select_module_key(node):
+        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and node.value.split(".")[0] in _SELECT_MODULES)
+
     def visit(node, function=None, parent=None, grandparent=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             function = node.name
@@ -496,12 +514,16 @@ def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
         elif isinstance(node, ast.Name) and node.id == "select":
             bad = not (inside and isinstance(parent, ast.Attribute) and parent.attr == "select"
                        and isinstance(grandparent, ast.Call) and grandparent.func is parent)
+        elif isinstance(node, ast.Subscript):
+            bad = in_module_cache(node.value) and select_module_key(node.slice)
         elif isinstance(node, ast.Call):
             callee = getattr(node.func, "attr", getattr(node.func, "id", None))
             args = node.args
-            if callee in ("import_module", "__import__") and args and isinstance(args[0], ast.Constant):
-                mod = args[0].value
-                bad = isinstance(mod, str) and mod.split(".")[0] in _SELECT_MODULES
+            if args and select_module_key(args[0]):
+                bad = callee in ("import_module", "__import__") or (
+                    callee in ("get", "__getitem__") and isinstance(node.func, ast.Attribute)
+                    and in_module_cache(node.func.value)
+                )
             if (callee == "select" and isinstance(node.func, ast.Attribute)
                     and isinstance(node.func.value, ast.Name) and node.func.value.id == "select"):
                 bad = not (inside and len(args) == 4 and not node.keywords
@@ -541,24 +563,33 @@ def test_sta_12_guard_self_check() -> None:
                    "def other():\n    import select", "def other():\n    select.select([], [s], [s], 0)",
                    wrap("select.poll()"), wrap("select.select([s], [], [], 0.5)"),
                    wrap("select.select([], [s], [s], t)"), wrap("select.select([], [s], [s], timeout=0)"),
-                   wrap('importlib.import_module("select")'), wrap("f = select")):
+                   wrap('importlib.import_module("select")'), wrap("f = select"), wrap("import select as s"),
+                   'sys.modules["select"]', 'sys.modules.get("select")',
+                   'import sys as host_sys\nhost_sys.modules.get("selectors")',
+                   'from sys import modules as cache\ncache["select"]',
+                   wrap('s = sys.modules.get("select")')):
         assert _select_violations(ast.parse(source), "_poll_inflight"), source
 
 
 @pytest.mark.contract
 def test_sta_13_resident_driver_blocking_wait_boundaries() -> None:
-    def visit(node, function=None):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            function = node.name
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = getattr(func, "attr", getattr(func, "id", None))
-            if name == "sleep":
-                assert function in {"_blocking_idle_wait", "_blocking_crash_backoff"}
-            if name in {"join", "wait", "wait_named_pipe"}:
-                assert file == "pump.py" and function == "wait_exit" and name == "wait"
+    sleep_scope = {"pump.py": ("_blocking_idle_wait",), "driver.py": ("_blocking_crash_backoff",)}
+
+    def visit(node, scope=()):
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = scope + (node.name,)
+        elif isinstance(node, ast.Lambda):
+            scope = scope + ("<lambda>",)
+        if isinstance(node, ast.ImportFrom) and node.module == "time":
+            assert all(alias.name not in {"sleep", "*"} for alias in node.names)
+        if isinstance(node, ast.Attribute) and node.attr == "sleep":
+            assert scope == sleep_scope[file] and isinstance(node.value, ast.Name) and node.value.id == "time"
+        name = getattr(node, "attr", getattr(node, "id", None))
+        if name in {"join", "wait", "wait_named_pipe"}:
+            assert (file == "pump.py" and scope == ("ResidentPump", "wait_exit") and isinstance(node, ast.Attribute)
+                    and name == "wait" and ast.unparse(node.value) == "self._exit_event")
         for child in ast.iter_child_nodes(node):
-            visit(child, function)
+            visit(child, scope)
 
     for file in ("pump.py", "driver.py"):
         visit(ast.parse((AGENT_DIR / file).read_text(encoding="utf-8")))
