@@ -30,7 +30,20 @@ from qmt_agent.constants import (
 )
 from qmt_agent.dispatcher import Dispatcher
 from qmt_agent.downloader import DownloadWorker
-from qmt_agent.lease import claim_lease, get_process_registry, last_stopped, note_stop, revoke_lease
+from qmt_agent.lease import (
+    ABI_VERSION,
+    account_keys,
+    accounts_claimed,
+    claim_accounts,
+    claim_lease,
+    get_process_registry,
+    last_stopped,
+    note_stop,
+    registry_lock,
+    release_accounts,
+    revoke_lease,
+    unregister_runtime,
+)
 from qmt_agent.link import AgentLink
 from qmt_agent.logsink import (
     DirectRedactingHandler,
@@ -51,6 +64,7 @@ from qmt_agent.normalize import (
     normalize_quote_row,
     normalize_trade,
 )
+from qmt_agent.ordercache import OrderCallbackCache
 from qmt_agent.pulldiff import TradePullDiff
 from qmt_agent.pump import ResidentPump
 from qmt_agent.resolver import ApiResolver
@@ -216,22 +230,47 @@ def _collect_active_secrets(own_secret=""):
     return secrets
 
 
+def _log_owner():
+    ref = getattr(sys, "_qgw_log_owner", None)
+    return ref() if ref is not None else None
+
+
+def _update_log_owner(runtime, acquiring):
+    with registry_lock():
+        owner = _log_owner()
+        if not acquiring and owner is not runtime:
+            return
+        if acquiring and owner is not None and not owner._stopping:
+            return
+        candidates = [runtime] if acquiring else list(_get_process_registry().values())
+        for candidate in candidates:
+            if not candidate._stopping and getattr(candidate, "_log_handler", None) is not None:
+                sys._qgw_log_owner = weakref.ref(candidate)
+                logging.getLogger("qmt_agent").setLevel(candidate.log.level)
+                return
+        sys._qgw_log_owner = None
+
+
 class _TokenRedactingFilter(logging.Filter):
     """Redacts tokens of ALL active agents in this process and isolates per-agent logger records (Carbon P1-4)."""
 
-    def __init__(self, secret, agent_id=None):
+    def __init__(self, secret, runtime):
         super(_TokenRedactingFilter, self).__init__()
         self._secret = secret or ""
-        self._agent_id = agent_id
+        self._runtime = runtime
 
     def _active_secrets(self):
         return _collect_active_secrets(self._secret)
 
     def filter(self, record):
-        # Isolate per-agent named loggers so Agent A's file never receives Agent B's records
-        if self._agent_id is not None and record.name.startswith("qmt_agent.agent."):
-            expected_prefix = "qmt_agent.agent.%s" % self._agent_id
-            if record.name != expected_prefix and not record.name.startswith(expected_prefix + "."):
+        if record.name.startswith("qmt_agent.agent."):
+            prefix = self._runtime.log.name
+            if record.name != prefix and not record.name.startswith(prefix + "."):
+                return False
+        else:
+            owner = _log_owner()
+            owner_id = record.__dict__.setdefault("_qgw_log_owner_id", getattr(owner, "instance_id", None))
+            if owner_id != self._runtime.instance_id:
                 return False
         secrets = self._active_secrets()
         if secrets:
@@ -281,19 +320,22 @@ def _is_backtest(context_info, fail_closed):
 class _BlockedConfig(object):
     __slots__ = ("agent_id",)
 
-    def __init__(self):
-        self.agent_id = "__qgw_backtest_blocked__"
+    def __init__(self, agent_id):
+        self.agent_id = agent_id
 
 
-class _BacktestBlockedRuntime(object):
-    """No-op runtime returned by boot() when backtest mode is detected (§3.4)."""
+class _BlockedRuntime(object):
+    """No-op runtime returned when boot fails closed."""
 
     is_resident = False
     lease_gen = None
+    _stopping = True
 
-    def __init__(self):
-        self.config = _BlockedConfig()
+    def __init__(self, reason, agent_id="__qgw_backtest_blocked__"):
+        self.config = _BlockedConfig(agent_id)
         self.blocked = True
+        self.blocked_reason = reason
+        self.stale_hook_drops = 0
 
     def start(self):
         pass
@@ -362,15 +404,28 @@ class AgentRuntime(object):
 
         self._quote_subs_lock = threading.Lock()
         self.quote_subs = {}
+        self._quote_gen = {}
+        self._quote_gen_seq = itertools.count(1)
+        self._quote_pending = {}
+        self._pump_quote_gen = {}
+        self._whole_gen = 0
+        self._whole_latest = OrderedDict()
         self._pump_subs = {}
         self.whole_quote_sub_id = None
         self.whole_quote_codes = []
         self._stopping = False
         self._err_alert_at = -1e9
-        self.log = logging.getLogger("qmt_agent.agent.%s" % self.config.agent_id)
+        self.log = logging.getLogger("qmt_agent.agent.%s.%s" % (config.agent_id, self.instance_id))
+        self.bundle_sha = globals().get("BUNDLE_SHA256", "pkg")
+        self._owned = account_keys(config)
+        self._owned_ids = {baid for baid, _atype in self._owned}
+        self.foreign_account_events = 0
+        self.stale_hook_drops = 0
+        self.after_init_seen = False
 
-        self.link = AgentLink(self)
-        self.dispatcher = Dispatcher(self)
+        self.link = AgentLink(self, logger=self.log.getChild("link"))
+        self.dispatcher = Dispatcher(self, logger=self.log.getChild("dispatcher"))
+        self._order_cache = OrderCallbackCache(self.dispatcher.journal)
         self.dispatch_thread = None
         self._log_lock = threading.Lock()
         self._log_listener = None
@@ -526,6 +581,7 @@ class AgentRuntime(object):
                 self.backend.set_auto_trade_callback(True)
             except Exception:
                 self.log.exception("set_auto_trade_callback(True) failed")
+        self._register_callback()
 
         self.main_timer = False
         self.main_timer_reused = False
@@ -546,9 +602,11 @@ class AgentRuntime(object):
         # never unsubscribes them (Opus P1-5, Carbon P1-3)
         for sym in self.config.bridge_pump_symbols:
             try:
-                sub_id = self.backend.subscribe_quote(sym, "tick", self.make_single_quote_cb(sym))
+                gen = next(self._quote_gen_seq)
+                sub_id = self.backend.subscribe_quote(sym, "tick", self.make_single_quote_cb(sym, gen))
                 with self._quote_subs_lock:
                     self._pump_subs[sym] = sub_id
+                    self._pump_quote_gen[sym] = gen
             except Exception:
                 self.log.exception("bridge pump subscribe failed for %s", sym)
 
@@ -559,6 +617,20 @@ class AgentRuntime(object):
         )
         self.dispatch_thread.start()
         self.link.start()
+
+    def _register_callback(self):
+        arg = self.config.register_callback_arg
+        if arg is not None:
+            self._guard("register_callback", lambda: self.backend.register_callback(arg))
+
+    def on_after_init(self, context_info):
+        with registry_lock():
+            if self.after_init_seen or self._stopping:
+                return
+            self.after_init_seen = True
+        if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
+            self._guard("after_init/set_auto_trade_callback", lambda: self.backend.set_auto_trade_callback(True))
+        self._register_callback()
 
     def _run_dispatch_guarded(self):
         try:
@@ -579,6 +651,7 @@ class AgentRuntime(object):
             self.log.warning(
                 "resident mode with trade_callback_mode='hooks': trade events rely on opportunistic hooks only"
             )
+        self._register_callback()
         if self.config.bridge_pump_symbols:
             self.log.info("bridge_pump_symbols ignored in resident mode (quotes use get_full_tick fallback)")
         self.main_timer = False
@@ -587,7 +660,7 @@ class AgentRuntime(object):
             self.lease_gen = claim_lease(self.config.agent_id)
         self.link.on_whole_row = self._on_whole_row
         self._start_trade_pull()
-        self.pump = ResidentPump(self)
+        self.pump = ResidentPump(self, logger=self.log.getChild("pump"))
 
     def _start_trade_pull(self):
         """Seed the pull-diff baseline synchronously before the first connect (no gateway RPC can race it)."""
@@ -601,7 +674,7 @@ class AgentRuntime(object):
             self.log.warning("trade_pull_mode=%s but get_trade_detail_data is unavailable; pull-diff disabled",
                              self.config.trade_pull_mode)
             return
-        pull = TradePullDiff(self)
+        pull = TradePullDiff(self, logger=self.log.getChild("pulldiff"))
         try:
             pull.seed_all()
         except Exception:
@@ -705,9 +778,7 @@ class AgentRuntime(object):
 
     def finalize_resident(self):
         """Owner-thread final cleanup of a resident runtime (CAS registry pop + logging close)."""
-        reg = _get_process_registry()
-        if reg.get(self.config.agent_id) is self:
-            reg.pop(self.config.agent_id, None)
+        unregister_runtime(self)
         self._close_logging()
 
     def _defer_hook_error(self, label, exc):
@@ -738,8 +809,9 @@ class AgentRuntime(object):
             n += 1
             if kind == "state":
                 etype, ckey, norm = payload
-                self._guard("hook_state", lambda e=etype, k=ckey, p=norm: self.link.emit_state(e, k, p))
+                self._guard("hook_state", lambda e=etype, k=ckey, p=norm: self._emit_state(e, k, p))
             elif cache_only:
+                self._owned_event(payload)
                 continue
             elif kind == "order":
                 self._guard("hook_order", lambda p=payload: self._emit_order_norm(p, "hook"))
@@ -775,10 +847,10 @@ class AgentRuntime(object):
         self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=err_text, level="WARNING")
 
     def _setup_logging(self):
-        # Step 1: Always set package logger level FIRST (§4.4)
+        # Step 1: Set this instance level independently of any other strategy.
         root_logger = logging.getLogger("qmt_agent")
         root_logger.propagate = False
-        root_logger.setLevel(getattr(logging, self.config.log_level, logging.INFO))
+        self.log.setLevel(getattr(logging, self.config.log_level, logging.INFO))
 
         # Step 2: Always create/reuse MemoryRingHandler regardless of log_dir
         ring = self._log_ring
@@ -825,18 +897,21 @@ class AgentRuntime(object):
             # Step 4 (resident): synchronous zero-thread handler; no QueueListener background thread (Issue #4).
             # The ring is written inline; file records are buffered and flushed by the pump (resident_chores).
             dh = DirectRedactingHandler([ring], secrets_fn=self._active_secrets, file_handler=fh)
-            dh.addFilter(_TokenRedactingFilter(self.config.auth_token, agent_id=self.config.agent_id))
+            dh.setLevel(self.log.level)
+            dh.addFilter(_TokenRedactingFilter(self.config.auth_token, self))
             root_logger.addHandler(dh)
             with self._log_lock:
                 self._log_handler = dh
                 self._log_listener = None
                 self._log_file_handler = fh
+            _update_log_owner(self, acquiring=True)
             return
 
         # Step 4: RedactingQueueHandler + QueueListener
         log_q = queue.Queue(maxsize=10000)
         qh = RedactingQueueHandler(log_q, secrets_fn=self._active_secrets)
-        qh.addFilter(_TokenRedactingFilter(self.config.auth_token, agent_id=self.config.agent_id))
+        qh.setLevel(self.log.level)
+        qh.addFilter(_TokenRedactingFilter(self.config.auth_token, self))
         listener = logging.handlers.QueueListener(log_q, *handlers, respect_handler_level=True)
         listener.start()
         root_logger.addHandler(qh)
@@ -844,6 +919,7 @@ class AgentRuntime(object):
             self._log_handler = qh
             self._log_listener = listener
             self._log_file_handler = fh
+        _update_log_owner(self, acquiring=True)
 
     def _detach_logging(self):
         """Non-blocking detach on reboot: remove handler, close file handle, wake listener without joining."""
@@ -853,6 +929,7 @@ class AgentRuntime(object):
             fh = self._log_file_handler
             self._log_handler = None
             self._log_file_handler = None
+        _update_log_owner(self, acquiring=False)
         if handler is not None:
             try:
                 logging.getLogger("qmt_agent").removeHandler(handler)
@@ -881,6 +958,7 @@ class AgentRuntime(object):
             self._log_listener = None
             self._log_handler = None
             self._log_file_handler = None
+        _update_log_owner(self, acquiring=False)
         if handler is not None:
             try:
                 logging.getLogger("qmt_agent").removeHandler(handler)
@@ -925,7 +1003,12 @@ class AgentRuntime(object):
             if self.whole_quote_sub_id is not None:
                 all_seqs.append(self.whole_quote_sub_id)
             self.quote_subs.clear()
+            self._quote_gen.clear()
+            self._quote_pending.clear()
             self._pump_subs.clear()
+            self._pump_quote_gen.clear()
+            self._whole_gen += 1
+            self._whole_latest.clear()
             self.whole_quote_sub_id = None
             self.whole_quote_codes = []
         for seq in all_seqs:
@@ -1062,6 +1145,13 @@ class AgentRuntime(object):
         if self._stopping:
             return None
         self._stopping = True
+        with self._quote_subs_lock:
+            self._whole_gen += 1
+            self._whole_latest.clear()
+            self._quote_gen.clear()
+            self._quote_pending.clear()
+        release_accounts(self)
+        _update_log_owner(self, acquiring=False)
         if self.is_resident and self.lease_gen is not None:
             revoke_lease(self.config.agent_id, up_to_gen=self.lease_gen)
         if self.is_resident:
@@ -1163,6 +1253,11 @@ class AgentRuntime(object):
             "main_timer_reused": self.main_timer_reused,
             "download_queue": self.downloader.queue_len() if self.downloader is not None else 0,
             "trade_callback_mode": self.config.trade_callback_mode,
+            "foreign_account_events": self.foreign_account_events,
+            "stale_hook_drops": self.stale_hook_drops,
+            "after_init_seen": self.after_init_seen,
+            "accounts_claimed": accounts_claimed(self),
+            "abi": ABI_VERSION,
             "lease_gen": self.lease_gen,
             "pump": self.pump.stats() if self.pump is not None else None,
             "trade_pull": self.pull.stats() if self.pull is not None else None,
@@ -1179,7 +1274,7 @@ class AgentRuntime(object):
             now_m = mono()
             if (now_m - self._err_alert_at) >= 1.0:
                 self._err_alert_at = now_m
-                log.exception("callback %s error: %s", label, exc)
+                self.log.exception("callback %s error: %s", label, exc)
                 try:
                     self.link.emit_alert("CALLBACK_ERROR", msg="%s: %s" % (label, str(exc)[:300]))
                 except Exception:
@@ -1310,12 +1405,27 @@ class AgentRuntime(object):
         while len(hot) > HOT_ORDERS_CAP:
             hot.popitem(last=False)
 
+    def _owned_event(self, norm):
+        baid = norm.get("broker_account_id")
+        if not baid or self.config.callback_account_filter == "all":
+            return True
+        atype = norm.get("account_type")
+        if ((baid, atype) in self._owned if atype else baid in self._owned_ids):
+            return True
+        self.foreign_account_events += 1
+        return False
+
+    def _emit_state(self, etype, ckey, norm):
+        if self._owned_event(norm):
+            self.link.emit_state(etype, ckey, norm)
+
     def _normalize_order(self, order_info):
         return normalize_order(
             order_info,
             config=self.config,
             placeholders=self.config.sysid_placeholders,
             include_raw=self.config.normalize_include_raw,
+            include_order_id=True,
         )
 
     def _normalize_deal(self, deal_info):
@@ -1324,9 +1434,13 @@ class AgentRuntime(object):
             config=self.config,
             placeholders=self.config.sysid_placeholders,
             include_raw=self.config.normalize_include_raw,
+            include_order_id=True,
         )
 
     def _emit_order_norm(self, norm, source):
+        if not self._owned_event(norm):
+            return False
+        self._order_cache.observe(norm)
         if self._order_suppressed(norm, source):
             return False
         self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
@@ -1336,6 +1450,9 @@ class AgentRuntime(object):
         return True
 
     def _emit_deal_norm(self, norm, source):
+        if not self._owned_event(norm):
+            return False
+        self._order_cache.backfill(norm)
         strong, key = _deal_dedup_key(norm)
         if strong and self.pull is not None:
             # The pull-diff shares the strong trade LRU in every callback mode (hooks included), so a pull copy and
@@ -1351,6 +1468,9 @@ class AgentRuntime(object):
 
     def _emit_pull_order(self, norm):
         """Pull-diff order_update: bypasses the 2-slot hook/cache credit table (pull dedups on its own baseline)."""
+        if not self._owned_event(norm):
+            return False
+        self._order_cache.observe(norm)
         self.link.emit_reliable(MSG_ORDER_UPDATE, norm)
         self._track_order_activity(norm)
         return True
@@ -1358,6 +1478,9 @@ class AgentRuntime(object):
     def _emit_pull_deal(self, norm):
         """Pull-diff trade: a strong trade_id is check-and-inserted into the shared strong LRU, so a cache copy that
         arrives right after (push takeover window) is suppressed, and vice versa."""
+        if not self._owned_event(norm):
+            return False
+        self._order_cache.backfill(norm)
         strong, key = _deal_dedup_key(norm)
         if strong and self._strong_dedup_mark(key):
             return False
@@ -1365,6 +1488,9 @@ class AgentRuntime(object):
         return True
 
     def _emit_order_error_norm(self, norm, source):
+        if not self._owned_event(norm):
+            return False
+        self._order_cache.backfill(norm)
         if self._dedup_suppressed(_order_error_dedup_key(norm), source):
             return False
         self.link.emit_reliable(MSG_ORDER_ERROR, norm)
@@ -1472,7 +1598,7 @@ class AgentRuntime(object):
 
         def _work():
             etype, ckey, norm = self._account_state(account_info)
-            self.link.emit_state(etype, ckey, norm)
+            self._emit_state(etype, ckey, norm)
         self._guard("on_account", _work)
         self._maybe_drain_bridge()
 
@@ -1483,7 +1609,7 @@ class AgentRuntime(object):
 
         def _work():
             etype, ckey, norm = self._position_state(position_info)
-            self.link.emit_state(etype, ckey, norm)
+            self._emit_state(etype, ckey, norm)
         self._guard("on_position", _work)
         self._maybe_drain_bridge()
 
@@ -1530,58 +1656,106 @@ class AgentRuntime(object):
             tick = next(iter(datas.values()))
         return tick if isinstance(tick, dict) else None
 
-    def make_single_quote_cb(self, symbol):
+    def make_single_quote_cb(self, symbol, gen):
         def _cb(datas):
-            if self.is_resident:
-                # Lock-free opportunistic fast path: normalize now, the pump dedups & ships.
-                try:
-                    if symbol not in self.quote_subs:
-                        return
-                    tick = self._pick_tick(symbol, datas)
-                    row = normalize_quote_row(symbol, tick) if tick is not None else None
-                    if row is not None:
-                        # The hook timestamp travels with the row; only the pump thread updates
-                        # _last_hook_quote_mono (after re-checking the subscription) to avoid resurrecting
-                        # entries popped by a concurrent unsubscribe.
-                        self._hook_quote_inbox.append((symbol, row, mono()))
-                except Exception as exc:
-                    self._defer_hook_error("quote_cb", exc)
+            if self._stopping or self._quote_gen.get(symbol) != gen:
                 return
 
             def _work():
-                with self._quote_subs_lock:
-                    forward = symbol in self.quote_subs
-                if not forward:
-                    return
                 tick = self._pick_tick(symbol, datas)
-                if tick is not None:
-                    row = normalize_quote_row(symbol, tick)
-                    if row is not None:
+                row = normalize_quote_row(symbol, tick) if tick is not None else None
+                if row is None:
+                    return
+                if self.is_resident:
+                    self._hook_quote_inbox.append((symbol, gen, row, mono()))
+                    return
+                with self._quote_subs_lock:
+                    if self._quote_gen.get(symbol) != gen:
+                        return
+                    if symbol in self.quote_subs:
                         self.link.emit_quote_row(symbol, row)
-            self._guard("quote_cb", _work)
-            self._maybe_drain_bridge()
+                    else:
+                        self._quote_pending[symbol].append(row)
+
+            if self.is_resident:
+                try:
+                    _work()
+                except Exception as exc:
+                    self._defer_hook_error("quote_cb", exc)
+            else:
+                self._guard("quote_cb", _work)
+                # A synchronous callback during subscribe must not recursively drain bridge RPCs.
+                if symbol in self.quote_subs:
+                    self._maybe_drain_bridge()
         return _cb
 
-    def on_whole_quote(self, datas):
-        if self.is_resident:
-            try:
-                if isinstance(datas, dict) and datas:
-                    self._hook_quote_inbox.append((None, dict(datas), mono()))
-            except Exception as exc:
-                self._defer_hook_error("whole_quote_cb", exc)
+    def make_whole_quote_cb(self, gen):
+        def _cb(datas):
+            self.on_whole_quote(datas, gen)
+        return _cb
+
+    def _discard_whole_quotes(self):
+        """Caller holds the quote lock."""
+        self._whole_latest.clear()
+        conn = self.link.current
+        if conn is not None:
+            conn.sched.clear_whole_inbox()
+
+    def _invalidate_whole_quotes(self):
+        """Caller holds the quote lock. Fence old host callbacks and discard unsent whole data."""
+        self._whole_gen += 1
+        self._discard_whole_quotes()
+        return self._whole_gen
+
+    def take_whole_latest(self, max_items=256):
+        with self._quote_subs_lock:
+            return dict(self._whole_latest.popitem(last=False)
+                        for _ in range(min(max_items, len(self._whole_latest))))
+
+    def on_whole_quote(self, datas, gen):
+        if self._stopping or gen != self._whole_gen or not isinstance(datas, dict):
+            return
+        conn = self.link.current
+        if self.is_resident and (conn is None or not conn.live or conn.closed):
+            return
+        if self.link.whole_hook_keys() == ():
             return
 
         def _work():
-            if isinstance(datas, dict) and datas:
-                self.link.update_whole_quotes(datas)
-        self._guard("whole_quote_cb", _work)
-        self._maybe_drain_bridge()
+            with self._quote_subs_lock:
+                if self._stopping or gen != self._whole_gen:
+                    return
+                if self.is_resident and (self.link.current is not conn or not conn.live or conn.closed):
+                    return
+                keys = self.link.whole_hook_keys()
+                if keys == ():
+                    return
+                if keys is not None:
+                    batch = {}
+                    for key in keys:
+                        tick = datas.get(key)
+                        if tick is not None:
+                            batch[key] = tick
+                else:
+                    batch = datas
+                if batch:
+                    if self.is_resident:
+                        self._whole_latest.update(batch)
+                    else:
+                        self.link.update_whole_quotes(batch)
+
+        if self.is_resident:
+            try:
+                _work()
+            except Exception as exc:
+                self._defer_hook_error("whole_quote_cb", exc)
+        else:
+            self._guard("whole_quote_cb", _work)
+            if self.whole_quote_sub_id is not None:
+                self._maybe_drain_bridge()
 
 
 # ---- Strategy-facing module functions (§4.1, §5.10) ----
-
-_LAST_BOOTED_AGENT_ID = None
-
 
 def _resolve_config(config_or_path):
     if isinstance(config_or_path, AgentConfig):
@@ -1625,9 +1799,10 @@ def _check_account_panel(rt, g_ns):
     )
 
 
-def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None):
-    """Boot an AgentRuntime registered by agent_id in sys._qgw_agents; returns in <5ms (§4.1, §5.10)."""
-    global _LAST_BOOTED_AGENT_ID
+def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None, template_api=1):
+    """Register an AgentRuntime by agent_id; resident I/O begins only when the caller drives the pump."""
+    if template_api not in (1, 2):
+        raise ValueError("unsupported template_api: %r" % (template_api,))
     # 1. Fail-closed backtest guard (D-07, §3.4)
     if _is_backtest(context_info, fail_closed=True):
         aid = None
@@ -1643,7 +1818,7 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
             )
         else:
             print("[qmt_agent] CRITICAL: backtest mode detected; refusing to start live agent")
-        return _BacktestBlockedRuntime()
+        return _BlockedRuntime("backtest")
 
     # 2. Resolve config & G namespace
     cfg = _resolve_config(config_or_path)
@@ -1653,53 +1828,60 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     deadline = mono() + BOOT_INLINE_UNSUB_BUDGET_MS / 1000.0
     t_unsub0 = mono()
 
-    # 4. Stop previous instance for this agent_id (release_deadline fallback for Phase-1 upgrade).
-    #    Revoke the resident lease FIRST so the old pump can never answer the Gateway duplicate-probe sys.ping.
-    reg = _get_process_registry()
-    old = reg.get(cfg.agent_id)
-    pred = old
-    pred_mono = None
-    if old is not None:
-        revoke_lease(cfg.agent_id)
-        try:
-            old.begin_shutdown("reboot", release_deadline=deadline)
-        except TypeError as e:
-            if "release_deadline" not in str(e):
-                raise
-            old.begin_shutdown("reboot")
-        pred_mono = mono()
-    else:
-        # "Stop then paste" (#7): stop() already popped the registry, but the previous resident pump may still be
-        # finishing a slow host call (or only just stopped): still detach its log handles and allow the one-shot
-        # 0.5s E_DUPLICATE_AGENT_INSTANCE fast retry instead of a 30s backoff.
-        last, last_stop = last_stopped(cfg.agent_id)
-        if last is not None:
-            last_pump = getattr(last, "pump", None)
-            still_running = bool(getattr(last_pump, "running", False))
-            recent = last_stop is not None and (mono() - last_stop) < PREDECESSOR_RECENT_S
-            if still_running or recent:
-                pred = last
-                pred_mono = last_stop
-    unsub_s = mono() - t_unsub0
-
-    # 5. Construct backend via ApiResolver (zero host calls)
+    # Construct the backend without host calls. Register and claim accounts in one process transaction.
     if backend is None:
         resolver = ApiResolver(context_info, g_ns, x_module=x_module, x_enabled=cfg.x_layer_enabled)
         backend = RealQmtBackend(context_info, resolver, g_ns, cfg)
         missing = resolver.missing_required()
     else:
         missing = []
-
-    # 6. Build runtime & register (resident: claim a new generation on the process-level lease)
     rt = AgentRuntime(cfg, backend, missing_api=missing, owner_tag=owner_tag)
     rt.main_thread_ident = threading.get_ident()
+    reg = _get_process_registry()
+    with registry_lock():
+        sys.__dict__.setdefault("_qgw_abi", ABI_VERSION)
+        old = reg.get(cfg.agent_id)
+        peers = list(reg.values())
+        conflict = claim_accounts(cfg, rt)
+        if conflict is None:
+            if rt.is_resident:
+                rt.lease_gen = claim_lease(cfg.agent_id)
+            elif old is not None and getattr(old, "lease_gen", None) is not None:
+                revoke_lease(cfg.agent_id, up_to_gen=old.lease_gen)
+            rt._registered = True
+            reg[cfg.agent_id] = rt
+
+    if conflict is not None:
+        msg = "agent %s cannot claim an account held by %s" % (cfg.agent_id, conflict.config.agent_id)
+        print("[qmt_agent] CRITICAL: ACCOUNT_CLAIM_CONFLICT: %s" % msg)
+        queue_alert = getattr(conflict, "queue_alert", None)
+        if callable(queue_alert):
+            queue_alert("ACCOUNT_CLAIM_CONFLICT", msg=msg, level="CRITICAL", data={"claimant": cfg.agent_id})
+        return _BlockedRuntime("account_claim_conflict", cfg.agent_id)
+
+    # The registry swap fences the old generation before its host calls or asynchronous cleanup.
+    pred = old
+    pred_mono = None
+    if old is not None:
+        try:
+            old.begin_shutdown("reboot", release_deadline=deadline)
+        except TypeError as exc:
+            if "release_deadline" not in str(exc):
+                raise
+            old.begin_shutdown("reboot")
+        pred_mono = mono()
+    else:
+        # A recently stopped pump can still be settling the previous Gateway connection.
+        last, last_stop = last_stopped(cfg.agent_id)
+        if last is not None:
+            still_running = bool(getattr(getattr(last, "pump", None), "running", False))
+            recent = last_stop is not None and (mono() - last_stop) < PREDECESSOR_RECENT_S
+            if still_running or recent:
+                pred, pred_mono = last, last_stop
     if rt.is_resident:
-        rt.lease_gen = claim_lease(cfg.agent_id)
         rt._replaced_local_predecessor = pred is not None
         rt._predecessor_shutdown_mono = pred_mono
-    reg[cfg.agent_id] = rt
-    rt._registered = True
-    _LAST_BOOTED_AGENT_ID = cfg.agent_id
+    unsub_s = mono() - t_unsub0
 
     # 7. Inline orphan reclaim sharing the same 2ms deadline
     t_rc0 = mono()
@@ -1711,7 +1893,18 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
         detach = getattr(pred, "_detach_logging", None)
         if callable(detach):
             detach()
+    if reg.get(cfg.agent_id) is not rt or rt._stopping:
+        return rt
     rt.start()
+    skew = sorted({str(getattr(peer, "bundle_sha", "legacy"))[:12] for peer in peers
+                   if not peer._stopping or peer is old
+                   if getattr(peer, "bundle_sha", None) != rt.bundle_sha})
+    if skew:
+        rt.log.info("BUNDLE_SKEW: loaded %s alongside %s", rt.bundle_sha[:12], ", ".join(skew))
+        rt.queue_alert("BUNDLE_SKEW", level="INFO", data={"bundle_sha": rt.bundle_sha[:12], "peers": skew})
+    if old is not None and old.owner_tag != owner_tag:
+        rt.log.warning("DUPLICATE_LOCAL_AGENT_ID: %s replaced a different strategy owner", cfg.agent_id)
+        rt.queue_alert("DUPLICATE_LOCAL_AGENT_ID", data={"agent_id": cfg.agent_id})
     _check_account_panel(rt, g_ns)
     _log_fingerprint(rt)
     return rt
@@ -1719,8 +1912,7 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
 
 def _log_fingerprint(rt):
     """Deployment fingerprint banner (#7): operators verify the engine is not running a cached strategy file."""
-    mod = sys.modules.get("qmt_agent")
-    sha = str(getattr(mod, "BUNDLE_SHA256", "pkg") or "pkg")[:12]
+    sha = rt.bundle_sha[:12]
     accounts = ",".join(
         "%s/%s" % (_mask_account(a["broker_account_id"]), a["account_type"]) for a in rt.config.accounts
     )
@@ -1744,12 +1936,13 @@ def shutdown(agent_id, reason="qmt_stop", rt=None):
     """Stop an agent. With ``rt`` given, only that runtime is stopped and the registry entry is popped only if
     it still points to ``rt`` (CAS) so a stale stop() from a previous strategy generation never kills a newer one."""
     reg = _get_process_registry()
-    cur = reg.get(agent_id)
-    target = cur if rt is None else rt
-    if target is None:
-        return
-    if cur is target:
-        reg.pop(agent_id, None)
+    with registry_lock():
+        cur = reg.get(agent_id)
+        target = cur if rt is None else rt
+        if target is None:
+            return
+        if cur is target:
+            reg.pop(agent_id, None)
     try:
         target.begin_shutdown(reason)
     finally:
@@ -1779,6 +1972,8 @@ def stop_strategy(context_info, agent_id=None, rt=None, owner_tag=None, reason="
     window a mismatch is logged and the stop proceeds (ContextInfo wrappers might not be identity-stable).
     Returns True when a stop was issued.
     """
+    if getattr(rt, "blocked", False):
+        return False
     if agent_id is None:
         shutdown_all(reason, owner_tag=owner_tag)
         return True
@@ -1815,63 +2010,77 @@ def shutdown_all(reason="qmt_stop", owner_tag=None):
             continue
         if owner_tag is not None and rt.owner_tag != owner_tag:
             continue
-        if reg.get(aid) is rt:
-            reg.pop(aid, None)
+        unregister_runtime(rt)
         try:
             rt.begin_shutdown(reason)
         finally:
             _forget_timer(rt)
 
 
-def _active_runtimes(agent_id=None):
+def _active_runtimes(agent_id=None, rt=None):
     reg = _get_process_registry()
+    if rt is not None:
+        if rt._stopping or reg.get(rt.config.agent_id) is not rt:
+            rt.stale_hook_drops = getattr(rt, "stale_hook_drops", 0) + 1
+            return []
+        return [rt]
     if agent_id is not None:
-        rt = reg.get(agent_id)
-        return [rt] if rt is not None else []
-    if len(reg) == 1:
-        return list(reg.values())
-    if _LAST_BOOTED_AGENT_ID in reg:
-        return [reg[_LAST_BOOTED_AGENT_ID]]
-    return list(reg.values())
+        target = reg.get(agent_id)
+        return [target] if target is not None and not target._stopping else []
+    with registry_lock():
+        if len(reg) == 1:
+            target = next(iter(reg.values()))
+            return [target] if not target._stopping else []
+        warn = len(reg) > 1 and not sys.__dict__.setdefault("_qgw_ambiguous_hook_warned", False)
+        if warn:
+            sys._qgw_ambiguous_hook_warned = True
+    if warn:
+        log.warning("ignoring a hook without a runtime or agent_id while multiple agents are registered")
+    return []
 
 
-def on_tick_main(context_info, agent_id=None):
+def _hook_targets(context_info, agent_id, rt):
     if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_tick_main(context_info)
+        return []
+    return _active_runtimes(agent_id, rt=rt)
 
 
-def on_account(context_info, account_info, agent_id=None):
-    if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_account(context_info, account_info)
+def on_tick_main(context_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_tick_main(context_info)
 
 
-def on_order(context_info, order_info, agent_id=None):
-    if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_order(context_info, order_info)
+def on_timer_tick(context_info, agent_id=None, rt=None):
+    on_tick_main(context_info, agent_id=agent_id, rt=rt)
 
 
-def on_deal(context_info, deal_info, agent_id=None):
-    if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_deal(context_info, deal_info)
+def on_after_init(context_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        hook = getattr(target, "on_after_init", None)
+        if hook is not None:
+            hook(context_info)
 
 
-def on_position(context_info, position_info, agent_id=None):
-    if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_position(context_info, position_info)
+def on_account(context_info, account_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_account(context_info, account_info)
 
 
-def on_order_error(context_info, order_args, err_msg, agent_id=None):
-    if _is_backtest(context_info, fail_closed=False):
-        return
-    for rt in _active_runtimes(agent_id):
-        rt.on_order_error(context_info, order_args, err_msg)
+def on_order(context_info, order_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_order(context_info, order_info)
+
+
+def on_deal(context_info, deal_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_deal(context_info, deal_info)
+
+
+def on_position(context_info, position_info, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_position(context_info, position_info)
+
+
+def on_order_error(context_info, order_args, err_msg, agent_id=None, rt=None):
+    for target in _hook_targets(context_info, agent_id, rt):
+        target.on_order_error(context_info, order_args, err_msg)

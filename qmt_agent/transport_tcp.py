@@ -2,6 +2,7 @@
 """SyncTransport SPI and blocking SyncTcpTransport (Python 3.6 compatible, §3.3, §3.5)."""
 
 import errno
+import logging
 import socket
 import threading
 
@@ -15,6 +16,33 @@ from qmt_agent.framing import (
     recv_frame,
 )
 from qmt_agent.sockopts import apply_tcp_sockopts
+
+
+log = logging.getLogger("qmt_agent.transport_tcp")
+_ADDR_TTL_S = 300.0
+_CONNECTED = frozenset((0, errno.EISCONN, 56, 106, 10056))
+_CONNECT_PENDING = frozenset((
+    errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK, errno.EAGAIN,
+    11, 35, 36, 37, 114, 115, 10035, 10036, 10037,
+))
+
+
+def _connect_addresses(host, port, cache):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+        except OSError:
+            continue
+        addr = (host, port) if family == socket.AF_INET else (host, port, 0, 0)
+        return [(family, socket.SOCK_STREAM, 0, "", addr)]
+    key = (host, port)
+    saved = cache.get(key)
+    if saved is not None and saved[0] > mono():
+        return saved[1]
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if infos:
+        cache[key] = (mono() + _ADDR_TTL_S, infos)
+    return infos
 
 
 # EAGAIN/EWOULDBLOCK/EINTR plus raw Winsock WSAEWOULDBLOCK(10035)/WSAEINTR(10004): a QMT Winsock hook/LSP may
@@ -37,6 +65,12 @@ class SyncTransport(object):
     """
 
     def connect(self, timeout_s):
+        raise NotImplementedError
+
+    def begin_connect(self, deadline_mono):
+        raise NotImplementedError
+
+    def poll_connect(self):
         raise NotImplementedError
 
     def send_frame(self, payload):
@@ -72,6 +106,12 @@ class SyncTcpTransport(SyncTransport):
         "_closed",
         "_close_reason",
         "_cur_timeout",
+        "_addr_cache",
+        "_connect_deadline",
+        "_connect_addrs",
+        "_connect_index",
+        "_connected",
+        "_log",
     )
 
     def __init__(
@@ -82,6 +122,8 @@ class SyncTcpTransport(SyncTransport):
         io_timeout_s=5.0,
         keepalive_idle_ms=10000,
         keepalive_interval_ms=3000,
+        addr_cache=None,
+        logger=None,
     ):
         self._host = host
         self._port = int(port)
@@ -95,6 +137,12 @@ class SyncTcpTransport(SyncTransport):
         self._closed = False
         self._close_reason = None
         self._cur_timeout = None
+        self._addr_cache = {} if addr_cache is None else addr_cache
+        self._connect_deadline = None
+        self._connect_addrs = ()
+        self._connect_index = 0
+        self._connected = False
+        self._log = logger if logger is not None else log
 
     def connect(self, timeout_s):
         with self._close_lock:
@@ -171,6 +219,76 @@ class SyncTcpTransport(SyncTransport):
                 except OSError:
                     pass
                 raise ConnectError("closed during connect")
+
+    def begin_connect(self, deadline_mono):
+        with self._close_lock:
+            if self._started or self._closed:
+                raise ConnectError("SyncTcpTransport is one-shot and cannot be reused")
+            self._started = True
+            self._connect_deadline = deadline_mono
+        try:
+            self._connect_addrs = _connect_addresses(self._host, self._port, self._addr_cache)
+        except OSError as exc:
+            self.close("connect_error")
+            raise ConnectError("TCP resolve failed (%s:%d): %s" % (self._host, self._port, exc))
+        if not self._connect_addrs:
+            self.close("connect_error")
+            raise ConnectError("TCP resolve returned no addresses (%s:%d)" % (self._host, self._port))
+
+    def poll_connect(self):
+        if self._closed:
+            raise ConnectError("closed during connect")
+        if self._connected:
+            return "connected"
+        if self._connect_deadline is None:
+            raise ConnectError("begin_connect required")
+        if mono() >= self._connect_deadline:
+            self.close("connect_timeout")
+            raise ConnectError("connect timeout")
+
+        af, kind, proto, _name, addr = self._connect_addrs[self._connect_index]
+        sock = self._sock
+        try:
+            if sock is None:
+                with self._close_lock:
+                    if self._closed:
+                        raise ConnectError("closed during connect")
+                    sock = self._sock = socket.socket(af, kind, proto)
+                sock.setblocking(False)
+            rc = sock.connect_ex(addr)
+            if rc not in _CONNECTED:
+                so_error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if self._closed:
+                    raise ConnectError("closed during connect")
+                if not so_error and rc in _CONNECT_PENDING:
+                    return "pending"
+                code = so_error or rc
+                raise OSError(code, "connect_ex failed")
+            apply_tcp_sockopts(sock, idle_ms=self._keepalive_idle_ms, interval_ms=self._keepalive_interval_ms)
+            sock.settimeout(self._io_timeout_s)
+        except OSError as exc:
+            with self._close_lock:
+                if self._closed:
+                    raise ConnectError("closed during connect")
+                self._sock = None
+            if sock is not None:
+                sock.close()
+            self._connect_index += 1
+            if self._connect_index < len(self._connect_addrs):
+                return "pending"
+            self.close("connect_error")
+            code = getattr(exc, "winerror", None) or exc.errno
+            error = ConnectError("TCP connect failed (%s:%d): %s" % (self._host, self._port, exc))
+            error.errno = code
+            raise error
+
+        with self._close_lock:
+            if self._closed:
+                raise ConnectError("closed during connect")
+            self._connected = True
+            self._cur_timeout = self._io_timeout_s
+        self._log.debug("transport=tcp host=%s port=%d connected", self._host, self._port)
+        return "connected"
 
     def set_max_frame_bytes(self, n):
         if n <= 0:

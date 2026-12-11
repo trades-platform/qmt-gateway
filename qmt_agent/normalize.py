@@ -519,12 +519,22 @@ def _raw_dict(obj):
         return {"repr": "<unreprable>"}
 
 
+_LOCAL_ORDER_ID_ATTRS = ("m_strOrderID", "m_nOrderID", "order_id", "orderId")
+
+
+def _include_local_order_id(obj, norm):
+    order_id = _pick_clean(obj, _LOCAL_ORDER_ID_ATTRS, lambda v: clean_sysid(v, ("", "0", "-1")))
+    if order_id:
+        norm["order_id"] = order_id
+
+
 def normalize_order(
     obj,
     config=None,
     fallback_account_type=None,
     placeholders=DEFAULT_SYSID_PLACEHOLDERS,
     include_raw=False,
+    include_order_id=False,
 ):
     raw = _extract_table(obj, _ORDER_ATTRS)
     baid = _clean_str(raw["broker_account_id"]) or ""
@@ -556,6 +566,8 @@ def normalize_order(
         "insert_date": normalize_date(raw["insert_date"]),
         "insert_time": _clean_str(raw["insert_time"]),
     }
+    if include_order_id:
+        _include_local_order_id(obj, res)
     if include_raw:
         res["raw"] = _raw_dict(obj)
     return res
@@ -568,6 +580,7 @@ def normalize_trade(
     placeholders=DEFAULT_SYSID_PLACEHOLDERS,
     include_raw=False,
     synth_seq=None,
+    include_order_id=False,
 ):
     raw = _extract_table(obj, _TRADE_ATTRS)
     baid = _clean_str(raw["broker_account_id"]) or ""
@@ -606,6 +619,8 @@ def normalize_trade(
         "op_name": op_name,
         "side": derive_side(op_type, raw["direction"], op_name),
     }
+    if include_order_id:
+        _include_local_order_id(obj, res)
     if include_raw:
         res["raw"] = _raw_dict(obj)
     return res
@@ -732,7 +747,7 @@ def normalize_order_error(order_args, err_msg, config=None):
         vol = vol_raw
     else:
         vol = _clean_float(vol_raw)
-    return {
+    norm = {
         "broker_account_id": baid,
         "account_type": atype,
         "symbol": _clean_str(raw["symbol"]),
@@ -743,6 +758,18 @@ def normalize_order_error(order_args, err_msg, config=None):
         "err_msg": _clean_str(err_msg) or "",
         "raw": _raw_dict(order_args),
     }
+    _include_local_order_id(order_args, norm)
+    sysid = clean_sysid(_pick_clean(order_args, ("m_strOrderSysID", "order_sysid", "order_sys_id"), _clean_str),
+                       config.sysid_placeholders if config is not None else DEFAULT_SYSID_PLACEHOLDERS)
+    if sysid:
+        norm["order_sys_id"] = sysid
+    exchange = _pick_clean(order_args, ("m_strExchangeID", "exchange"), normalize_exchange)
+    if exchange:
+        norm["exchange"] = exchange
+    insert_date = _pick_clean(order_args, ("m_strInsertDate", "insert_date"), normalize_date)
+    if insert_date:
+        norm["insert_date"] = insert_date
+    return norm
 
 
 def _as_seq(seq):

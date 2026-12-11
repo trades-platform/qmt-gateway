@@ -222,9 +222,11 @@ class SyncNamedPipeTransport(SyncTransport):
         "_dec",
         "_max_frame_bytes",
         "_io_timeout_s",
+        "_connect_deadline",
+        "_log",
     )
 
-    def __init__(self, pipe_name, max_frame_bytes=PREAUTH_MAX_FRAME_BYTES, io_timeout_s=5.0, pipe_io=None):
+    def __init__(self, pipe_name, max_frame_bytes=PREAUTH_MAX_FRAME_BYTES, io_timeout_s=5.0, pipe_io=None, logger=None):
         self._pipe_io = pipe_io
         self._io = None
         self._name = pipe_name
@@ -244,6 +246,8 @@ class SyncNamedPipeTransport(SyncTransport):
         self._max_frame_bytes = int(max_frame_bytes)
         self._dec = FrameDecoder(self._max_frame_bytes)
         self._io_timeout_s = float(io_timeout_s)
+        self._connect_deadline = None
+        self._log = logger if logger is not None else log
 
     @property
     def path(self):
@@ -251,7 +255,7 @@ class SyncNamedPipeTransport(SyncTransport):
 
     # ---- lifecycle ----
 
-    def connect(self, timeout_s):
+    def _prepare_connect(self):
         with self._lock:
             if self._started or self._closed:
                 raise ConnectError("SyncNamedPipeTransport is one-shot and cannot be reused")
@@ -263,6 +267,10 @@ class SyncNamedPipeTransport(SyncTransport):
             raise
         with self._lock:
             self._io = io
+        return io
+
+    def connect(self, timeout_s):
+        io = self._prepare_connect()
         deadline = mono() + max(0.05, float(timeout_s))
         while True:
             if self._closed:
@@ -289,18 +297,48 @@ class SyncNamedPipeTransport(SyncTransport):
                         raise ConnectError(_connect_hint(exc2.winerror, self._path))
                 # A free instance may be grabbed by a concurrent client between WaitNamedPipe and CreateFile.
                 continue
-            with self._lock:
-                closed_during = self._closed
-                if not closed_during:
-                    self._h = h
-            if closed_during:
-                try:
-                    io.close(h)
-                except PipeIoError:
-                    pass
-                raise ConnectError("closed during connect")
-            log.info("transport=npipe path=%s connected", self._path)
+            self._finish_connect(io, h)
             return
+
+    def begin_connect(self, deadline_mono):
+        self._prepare_connect()
+        self._connect_deadline = deadline_mono
+
+    def poll_connect(self):
+        if self._closed:
+            raise ConnectError("closed during connect")
+        if self._connect_deadline is None:
+            raise ConnectError("begin_connect required")
+        if self._h is not None:
+            return "connected"
+        if mono() >= self._connect_deadline:
+            self.close("connect_timeout")
+            raise ConnectError("connect timeout: npipe busy: %s" % self._path)
+        io = self._io
+        try:
+            h = io.open_pipe(self._path)
+        except PipeIoError as exc:
+            if self._closed:
+                raise ConnectError("closed during connect")
+            if exc.winerror == ERROR_PIPE_BUSY:
+                return "pending"
+            self.close("connect_error")
+            raise ConnectError(_connect_hint(exc.winerror, self._path))
+        self._finish_connect(io, h)
+        return "connected"
+
+    def _finish_connect(self, io, h):
+        with self._lock:
+            if not self._closed:
+                self._h = h
+                h = None
+        if h is not None:
+            try:
+                io.close(h)
+            except PipeIoError:
+                pass
+            raise ConnectError("closed during connect")
+        self._log.info("transport=npipe path=%s connected", self._path)
 
     def set_max_frame_bytes(self, n):
         if n <= 0:
@@ -373,7 +411,9 @@ class SyncNamedPipeTransport(SyncTransport):
             if not done:
                 _GRAVEYARD.append((op, h))
                 safe = False
-                log.critical("npipe op not completed %dms after cancel; parked with its handle (leak)", REAP_WAIT_MS)
+                self._log.critical(
+                    "npipe op not completed %dms after cancel; parked with its handle (leak)", REAP_WAIT_MS,
+                )
                 continue
             try:
                 io.result(op)

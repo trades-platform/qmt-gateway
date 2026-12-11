@@ -7,7 +7,7 @@ import threading
 from qmt_agent.constants import E_QMT_API_UNAVAILABLE, E_QMT_EXCEPTION
 from qmt_agent.methods import DEBTS_SRC_LEGACY, DEBTS_SRC_UNCLOSED, RpcError
 from qmt_agent.normalize import _DBL_SENTINEL_ABS, _clean_int, _unwrap_scalar
-from qmt_agent.resolver import LAYER_X
+from qmt_agent.resolver import LAYER_G, LAYER_X
 
 _SIG_MARKERS = (
     "incompatible function arguments",
@@ -168,6 +168,18 @@ class QmtBackend(object):
         raise NotImplementedError
 
     # ---- Hybrid Callback Cache ----
+
+    def register_callback(self, arg):
+        raise NotImplementedError
+
+    def schedule_timer(self, *args):
+        raise NotImplementedError
+
+    def cancel_timer(self, key):
+        raise NotImplementedError
+
+    def is_last_bar(self):
+        raise NotImplementedError
 
     def set_auto_trade_callback(self, enabled):
         raise NotImplementedError
@@ -491,11 +503,25 @@ class RealQmtBackend(QmtBackend):
 
     # ---- Hybrid Callback Cache ----
 
+    def register_callback(self, arg):
+        result, _, _ = self._invoke("register_callback", ((arg,),))
+        return result
+
+    def schedule_timer(self, *args):
+        result, _, _ = self._invoke("schedule_run", (args,))
+        return result
+
+    def cancel_timer(self, key):
+        result, _, _ = self._invoke("cancel_schedule_run", ((key,),))
+        return result
+
+    def is_last_bar(self):
+        result, _, _ = self._invoke("is_last_bar", ((),))
+        return result
+
     def set_auto_trade_callback(self, enabled):
-        r, _, _ = self._invoke(
-            "set_auto_trade_callback",
-            ((self._C, bool(enabled)), (bool(enabled),)),
-        )
+        forms = ((self._C, bool(enabled)), (bool(enabled),))
+        r, _, _ = self._invoke("set_auto_trade_callback", lambda layer: forms if layer == LAYER_G else forms[::-1])
         return r
 
     def drain_callback_cache(self, kind):

@@ -1,0 +1,716 @@
+# -*- coding: utf-8 -*-
+"""Offline contracts for the Phase 1A runtime and transports (CPython 3.6, stdlib only)."""
+
+import ast
+import errno
+import logging
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+import qmt_agent
+from qmt_agent import transport_npipe, transport_tcp
+from qmt_agent.backend import RealQmtBackend
+from qmt_agent.codec import decode_envelope
+from qmt_agent.compat import mono
+from qmt_agent.config import AgentConfig, AgentConfigError
+from qmt_agent.constants import E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING
+from qmt_agent.framing import ConnectError, FrameDecoder, recv_frame
+from qmt_agent.journal import DispatchJournal
+from qmt_agent.link import Conn
+from qmt_agent.methods import m_subscribe_quote, m_subscribe_whole_quote, m_unsubscribe_quote
+from qmt_agent.ordercache import OrderCallbackCache
+from qmt_agent.resolver import ApiResolver
+from qmt_agent.sched import OutboundBuffer, ThreadedDualPriorityScheduler
+from qmt_agent.transport_npipe import SyncNamedPipeTransport
+from qmt_agent.transport_tcp import SyncTcpTransport
+from tests.agent.fake_npfs import FakeAgentPipeIo, FakeNpfs, FakePipeServer
+from tests.agent.test_resident_pump import _cfg, _Listener, _rpc_env
+
+SYMBOL = "600001.SH"
+TAG = "0123456789A"
+MAX_FRAME = 1024 * 1024
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class _Host(object):
+    def __init__(self):
+        self.calls = []
+        self.quote_callbacks = []
+        self.whole_callbacks = []
+        self.fail_quote = False
+        self.context = mock.Mock(spec=["cancel_scheduled_run"])
+        self.context.cancel_scheduled_run.return_value = True
+
+    def set_account(self, account):
+        self.calls.append(("account", account))
+
+    def set_auto_trade_callback(self, enabled):
+        self.calls.append(("auto_c", enabled))
+
+    def register_callback(self, arg):
+        self.calls.append(("register", arg))
+
+    def schedule_run(self, *args):
+        self.calls.append(("schedule", args))
+        return 42
+
+    def is_last_bar(self):
+        return True
+
+    def subscribe_quote(self, symbol, period, *args):
+        callback = args[-1]
+        self.quote_callbacks.append(callback)
+        callback({symbol: {"lastPrice": len(self.quote_callbacks)}})
+        if self.fail_quote:
+            raise RuntimeError("host failed after sending first packet")
+        return len(self.quote_callbacks)
+
+    def subscribe_whole_quote(self, codes, callback):
+        self.whole_callbacks.append(callback)
+        return 100 + len(self.whole_callbacks)
+
+    def unsubscribe_quote(self, sub_id):
+        self.calls.append(("unsubscribe", sub_id))
+
+    def get_trade_detail_data(self, *args):
+        self.calls.append(("query", args))
+        return []
+
+
+def _overrides(account):
+    return {
+        "accounts": [{"broker_account_id": account, "account_type": "STOCK"}],
+        "trade_pull_mode": "off",
+        "log_console_level": "OFF",
+    }
+
+
+class TestPhase1aRuntime(unittest.TestCase):
+    def _boot(self, suffix, account="acct-A", host=None, owner_tag=None, **overrides):
+        host = host if host is not None else _Host()
+        options = _overrides(account)
+        options.update(overrides)
+        rt = qmt_agent.boot(
+            host, _cfg("phase1a-" + suffix, **options),
+            {"get_trade_detail_data": host.get_trade_detail_data}, owner_tag=owner_tag, template_api=2,
+        )
+        self.addCleanup(rt.stop_sync)
+        return rt, host
+
+    def _runtime(self, mode="resident", **overrides):
+        host = _Host()
+        options = _overrides("acct-A")
+        options.update(overrides)
+        cfg = AgentConfig(_cfg("phase1a-unregistered", dispatch_mode=mode, **options))
+        ns = {"get_trade_detail_data": host.get_trade_detail_data}
+        rt = qmt_agent.AgentRuntime(cfg, RealQmtBackend(host, ApiResolver(host, ns), ns, cfg))
+        if rt.is_resident:
+            rt.start()
+            self.addCleanup(rt.stop_sync)
+        return rt, host
+
+    def _live(self, rt, gen=1, sid=7):
+        transport = mock.Mock()
+        transport.send_nonblocking.side_effect = lambda data: len(data)
+        transport.recv_some.return_value = None
+        sched = OutboundBuffer() if rt.is_resident else ThreadedDualPriorityScheduler()
+        conn = Conn(gen, transport, sched, MAX_FRAME)
+        conn.live = True
+        conn.sid = sid
+        rt.link.current = conn
+        if rt.is_resident:
+            rt.pump.conn = conn
+            rt.pump.transport = transport
+            rt.pump.decoder = FrameDecoder(MAX_FRAME)
+            rt.pump.next_hb_due = mono() + 100
+            rt.pump.next_quote_poll = mono() + 100
+        return conn
+
+    def test_config_defaults_validation_and_capabilities(self):
+        cfg = AgentConfig(_cfg("phase1a-cfg"))
+        self.assertEqual(cfg.callback_account_filter, "configured")
+        self.assertTrue(cfg.readonly_coalesce)
+        self.assertEqual(cfg.connect_mode, "auto")
+        self.assertEqual(cfg.connect_timeout_s, 0.5)
+        self.assertIsNone(cfg.register_callback_arg)
+        for key, value in (
+            ("connect_mode", "timer"), ("connect_timeout_s", 0.01), ("connect_timeout_s", 10.1),
+            ("callback_account_filter", "any"), ("readonly_coalesce", 1), ("register_callback_arg", True),
+        ):
+            with self.assertRaises(AgentConfigError):
+                AgentConfig(_cfg("phase1a-cfg", **{key: value}))
+        rt, _ = self._runtime()
+        caps = rt.link._build_register_envelope()["p"]["caps"]
+        self.assertIn("readonly_coalesce", caps)
+        self.assertIn("readonly_ttl", caps)
+
+    def test_single_quote_sync_first_packet_generation_and_failed_reservation(self):
+        for mode in ("resident", "bridge", "direct"):
+            with self.subTest(mode=mode):
+                rt, host = self._runtime(mode)
+                self._live(rt)
+                with mock.patch.object(rt.link, "emit_quote_row") as emit:
+                    out = m_subscribe_quote(rt, {"symbols": [SYMBOL]})
+                    if rt.is_resident:
+                        rt.pump._drain_hook_quotes()
+                    self.assertEqual(out["subscribed"], {SYMBOL: 1})
+                    self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0])
+
+                    first_cb = host.quote_callbacks[0]
+                    if rt.is_resident:
+                        first_cb({SYMBOL: {"lastPrice": 99}})
+                    m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
+                    first_cb({SYMBOL: {"lastPrice": 100}})
+                    m_subscribe_quote(rt, {"symbols": [SYMBOL]})
+                    first_cb({SYMBOL: {"lastPrice": 101}})
+                    if rt.is_resident:
+                        rt.pump._drain_hook_quotes()
+                    self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0, 2.0])
+
+                    m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
+                    host.fail_quote = True
+                    self.assertIn(SYMBOL, m_subscribe_quote(rt, {"symbols": [SYMBOL]})["failed"])
+                    self.assertNotIn(SYMBOL, rt._quote_gen)
+                    self.assertNotIn(SYMBOL, rt._quote_pending)
+                    if rt.is_resident:
+                        rt.pump._drain_hook_quotes()
+                    self.assertEqual(emit.call_count, 2)
+
+    def test_whole_quote_no_demand_and_bare_code_filter(self):
+        class NoRead(dict):
+            def get(self, *args):
+                raise AssertionError("unexpected tick read")
+
+            def keys(self):
+                raise AssertionError("unexpected copy")
+
+        for mode in ("resident", "bridge"):
+            rt, host = self._runtime(mode)
+            conn = self._live(rt)
+            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": []})
+            first_cb = host.whole_callbacks[-1]
+            untouched = NoRead({SYMBOL: {"lastPrice": 99}})
+            with mock.patch.object(rt.link, "update_whole_quotes") as update:
+                first_cb(untouched)
+                update.assert_not_called()
+            self.assertFalse(rt._whole_latest)
+            self.assertIsNone(conn.sched.take_whole_inbox())
+
+            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL, "000002.SH", "000002.SZ"]})
+            first_cb({"600001": {"lastPrice": 3}, "000002": {"lastPrice": 4}, "000002.SZ": {"lastPrice": 5}})
+            if rt.is_resident:
+                rt.pump._drain_hook_quotes()
+            batch = conn.sched.take_whole_inbox()
+            with mock.patch.object(rt.link, "encode_quote_rows", return_value=b"encoded") as encode:
+                rt.link.whole_batch_payloads(conn, batch)
+                rows = encode.call_args[0][1]
+                self.assertEqual({row[0]: row[2] for row in rows}, {SYMBOL: 3, "000002.SZ": 5})
+
+            m_subscribe_whole_quote(rt, {"codes": []})
+            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL]})
+            with mock.patch.object(rt.link, "update_whole_quotes") as update:
+                first_cb(untouched)
+                update.assert_not_called()
+            self.assertFalse(rt._whole_latest)
+            self.assertIsNone(conn.sched.take_whole_inbox())
+
+    def test_whole_quote_bulk_encodes_at_most_256_rows_per_pump_tick(self):
+        rt, host = self._runtime()
+        self._live(rt)
+        m_subscribe_whole_quote(rt, {"codes": ["SH"]})
+        batch = {"%06d.SH" % i: {"lastPrice": 1} for i in range(5000)}
+        cb = host.whole_callbacks[-1]
+        cb(batch)
+        cb({"000000.SH": {"lastPrice": 2}})
+        with mock.patch.object(rt.link, "encode_quote_rows", return_value=b"encoded") as encode:
+            self.assertTrue(rt.pump_once(0))
+            rows = [row for call in encode.call_args_list for row in call[0][1]]
+            self.assertEqual(len(rows), 256)
+            self.assertEqual(rows[0][2], 2)
+            self.assertEqual(len(rt._whole_latest), 4744)
+            encode.reset_mock()
+            self.assertTrue(rt.pump_once(0))
+            self.assertEqual(sum(len(call[0][1]) for call in encode.call_args_list), 256)
+        # The outbound buffer also retains its surplus if already staged before a flush.
+        conn = rt.link.current
+        conn.sched.update_whole_inbox(batch)
+        self.assertEqual(len(conn.sched.take_whole_inbox(256)), 256)
+        self.assertEqual(len(conn.sched.take_whole_inbox(5000)), 4744)
+
+    def test_foreign_accounts_all_event_types_hook_cache_and_pull(self):
+        for mode in ("resident", "bridge"):
+            for policy in ("configured", "all"):
+                with self.subTest(mode=mode, policy=policy):
+                    rt, host = self._runtime(mode, callback_account_filter=policy)
+                    self._live(rt)
+                    raw = {"accountID": "foreign", "account_type": "CREDIT", "stock_code": SYMBOL}
+                    own = dict(raw, accountID="acct-A", account_type="STOCK")
+                    with mock.patch.object(rt.link, "emit_reliable") as reliable:
+                        with mock.patch.object(rt.link, "emit_state") as state:
+                            rt.on_order(host, raw)
+                            rt.on_deal(host, raw)
+                            rt.on_order_error(host, raw, "error")
+                            rt.on_account(host, raw)
+                            rt.on_position(host, raw)
+                            rt.on_order(host, own)
+                            rt.on_account(host, own)
+                            if rt.is_resident:
+                                rt.process_hook_inbox(20)
+                            rt._emit_pull_order(rt._normalize_order(raw))
+                            rt._emit_pull_deal(rt._normalize_deal(raw))
+                            with mock.patch.object(rt.backend, "drain_callback_cache", return_value=[raw]):
+                                rt._drain_trade_callback_caches()
+                            if policy == "configured":
+                                self.assertEqual((reliable.call_count, state.call_count), (1, 1))
+                                self.assertEqual(rt.sys_info()["foreign_account_events"], 10)
+                            else:
+                                self.assertGreaterEqual(reliable.call_count, 6)
+                                self.assertEqual(state.call_count, 3)
+                                self.assertEqual(rt.foreign_account_events, 0)
+                    self.assertTrue(rt._owned_event({"broker_account_id": "acct-A"}))
+                    self.assertTrue(rt._owned_event({"account_type": "CREDIT"}))
+
+    def test_component_logs_and_process_owner_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            a, _ = self._boot("log-a", "log-A", log_dir=directory)
+            b, _ = self._boot("log-b", "log-B", log_dir=directory, auth_token="other-agent-token-1234567890abcdefgh")
+            a.pump.log.warning("A component")
+            b.dispatcher.log.warning("B component")
+            b.link._make_transport()._log.warning("B transport")
+            shared = logging.getLogger("qmt_agent.process_test")
+            shared.warning("process first %s", b.config.auth_token)
+            a.stop_sync()
+            shared.warning("process second")
+            b.stop_sync()
+            a_text = (Path(directory) / ("agent_%s.log" % a.config.agent_id)).read_text(encoding="utf-8")
+            b_text = (Path(directory) / ("agent_%s.log" % b.config.agent_id)).read_text(encoding="utf-8")
+            self.assertIn("A component", a_text)
+            self.assertNotIn("A component", b_text)
+            self.assertIn("B component", b_text)
+            self.assertIn("B transport", b_text)
+            self.assertNotIn("B component", a_text)
+            self.assertNotIn("B transport", a_text)
+            self.assertIn("process first", a_text)
+            self.assertNotIn("process first", b_text)
+            self.assertIn("process second", b_text)
+            self.assertNotIn("process second", a_text)
+            self.assertNotIn(b.config.auth_token, a_text + b_text)
+
+    def test_order_cache_is_used_before_deal_and_error_emission(self):
+        rt, host = self._runtime()
+        clock = mono()
+        self._live(rt)
+        journal = rt.dispatcher.journal
+        with journal.lock:
+            je = journal.put(TAG, JOURNAL_DISPATCHING, 1, 7, 1, "place_order", 0)
+            je.t_start_us = int(clock * 1000000)
+        raw = {"accountID": "acct-A", "account_type": "STOCK", "m_strInstrumentID": SYMBOL}
+        rt.on_order(host, dict(raw, order_id="local", order_sys_id="broker", remark=TAG))
+        rt.on_deal(host, dict(raw, order_id="local"))
+        rt.on_order_error(host, dict(raw, order_sys_id="broker"), "test")
+        rt.process_hook_inbox(10)
+        order, deal, error = [item[2] for item in rt.link.retx]
+        self.assertEqual(order["order_id"], "local")
+        self.assertEqual((deal["order_sys_id"], deal["remark"]), ("broker", TAG))
+        self.assertEqual((error["order_id"], error["remark"]), ("local", TAG))
+
+    def test_readonly_coalescing_resident_bridge_ttl_and_config_opt_out(self):
+        for mode, enabled in (("resident", True), ("bridge", True), ("resident", False)):
+            with self.subTest(mode=mode, enabled=enabled):
+                rt, host = self._runtime(mode, readonly_coalesce=enabled)
+                conn = self._live(rt)
+                p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+                dsp = rt.dispatcher
+                with mock.patch("qmt_agent.dispatcher.mono", return_value=10.0):
+                    dsp.submit(conn, _rpc_env(1, "query_account", dict(p, ttl_ms=100)))
+                    dsp.submit(conn, _rpc_env(2, "query_account", dict(p, ttl_ms=999)))
+                    dsp.submit(conn, _rpc_env(3, "query_account", dict(p, ttl_ms=999)))
+                    dsp.submit(conn, _rpc_env(4, "query_account", dict(p, include_debts=True)))
+                    dsp.submit(conn, _rpc_env(5, "query_account", dict(p, ttl_ms=True)))
+                    dsp.submit(conn, _rpc_env(6, "query_positions", p))
+                with mock.patch("qmt_agent.dispatcher.mono", return_value=10.2):
+                    if rt.is_resident:
+                        while dsp.peek_resident() is not None:
+                            dsp.execute_resident(dsp.pop_resident())
+                    else:
+                        dsp.drain_bridge()
+                        for args in dsp._bridge_done_q:
+                            dsp._finish_item(*args)
+                self.assertEqual(len([call for call in host.calls if call[0] == "query"]), 3 if enabled else 4)
+                queued = conn.sched.hi
+                responses = {msg["id"]: msg for msg in (decode_envelope(item[0][1])[0] for item in queued)}
+                self.assertEqual(set(responses), set(range(1, 7)))
+                self.assertEqual(responses[1]["e"]["code"], E_DEADLINE_EXCEEDED)
+                self.assertEqual(responses[5]["e"]["code"], E_INVALID_PARAM)
+                self.assertEqual(responses[2]["p"], responses[3]["p"])
+
+    def test_readonly_groups_do_not_cross_connection_generation_or_sid(self):
+        rt, host = self._runtime()
+        first = self._live(rt, gen=11)
+        dsp = rt.dispatcher
+        p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+        dsp.submit(first, _rpc_env(1, "query_trades", p))
+        second = self._live(rt, gen=12)
+        dsp.submit(second, _rpc_env(2, "query_trades", p))
+        second.sid = 8
+        dsp.submit(second, _rpc_env(3, "query_trades", p, sid=8))
+        for num in (1, 2, 3):
+            item = dsp.pop_resident()
+            self.assertEqual(item.req_id, num)
+            self.assertEqual(item.duplicates, [])
+            dsp.execute_resident(item)
+        self.assertEqual(len([call for call in host.calls if call[0] == "query"]), 1)
+
+    def test_resolver_after_init_and_stale_hook_fence(self):
+        host = _Host()
+        resolver = ApiResolver(host, {"set_auto_trade_callback": lambda ctx, enabled: None})
+        self.assertEqual([api.layer for api in resolver.all("set_auto_trade_callback")], ["G", "C"])
+        backend = RealQmtBackend(host, resolver)
+        self.assertEqual(backend.schedule_timer("cb", "time", -1), 42)
+        self.assertTrue(backend.cancel_timer(42))
+        host.context.cancel_scheduled_run.assert_called_once_with(42)
+        self.assertTrue(backend.is_last_bar())
+
+        rt, host = self._boot("after-init", host=host, register_callback_arg=0)
+        self.assertEqual(host.calls.count(("register", 0)), 1)
+        qmt_agent.on_after_init(host, rt=rt)
+        qmt_agent.on_after_init(host, rt=rt)
+        self.assertTrue(rt.sys_info()["after_init_seen"])
+        self.assertEqual(host.calls.count(("register", 0)), 2)
+        self.assertEqual(host.calls.count(("auto_c", True)), 2)
+
+        late, late_host = self._boot("late-init", "late-account", resident_blocking=True, register_callback_arg=1)
+        late.stop_sync()
+        qmt_agent.on_after_init(late_host, rt=late)
+        self.assertFalse(late.sys_info()["after_init_seen"])
+        self.assertEqual(late_host.calls.count(("register", 1)), 1)
+        self.assertEqual(late.sys_info()["stale_hook_drops"], 1)
+
+    def test_account_claim_conflict_release_and_same_id_cas(self):
+        owner, _ = self._boot("claim-owner", "shared")
+        conflict, conflict_host = self._boot("claim-conflict", "shared")
+        self.assertEqual(conflict.blocked_reason, "account_claim_conflict")
+        self.assertEqual(conflict_host.calls, [])
+        self.assertEqual(owner.sys_info()["accounts_claimed"], 1)
+        self.assertIn("ACCOUNT_CLAIM_CONFLICT", [alert[0] for alert in owner._pending_alerts])
+        self.assertFalse(qmt_agent.stop_strategy(conflict_host, agent_id=owner.config.agent_id, rt=conflict))
+        self.assertFalse(owner._stopping)
+        replacement, _ = self._boot("claim-owner", "shared")
+        owner.begin_shutdown()
+        self.assertEqual(owner.sys_info()["accounts_claimed"], 0)
+        self.assertEqual(replacement.sys_info()["accounts_claimed"], 1)
+        replacement.stop_sync()
+        next_owner, _ = self._boot("claim-conflict", "shared")
+        self.assertEqual(next_owner.sys_info()["accounts_claimed"], 1)
+
+    def test_owner_routing_no_broadcast_mixed_bundle_and_duplicate_id(self):
+        with mock.patch.object(qmt_agent, "BUNDLE_SHA256", "old-sha", create=True):
+            a, host_a = self._boot("route-a", "route-A", owner_tag="same-module#1")
+        with mock.patch.object(qmt_agent, "BUNDLE_SHA256", "new-sha", create=True):
+            b, host_b = self._boot("route-b", "route-B", owner_tag="same-module#2")
+        self.assertEqual((sys._qgw_abi, b.sys_info()["abi"]), (1, 1))
+        self.assertIn("BUNDLE_SKEW", [alert[0] for alert in b._pending_alerts])
+
+        with mock.patch.object(sys, "_qgw_ambiguous_hook_warned", False, create=True):
+            with mock.patch.object(qmt_agent.log, "warning") as warn:
+                qmt_agent.on_order(host_b, {})
+                qmt_agent.on_order(host_b, {})
+                self.assertEqual(warn.call_count, 1)
+        self.assertEqual((len(a._hook_inbox), len(b._hook_inbox)), (0, 0))
+        qmt_agent.on_order(host_a, {}, agent_id=b.config.agent_id, rt=a)
+        self.assertEqual((len(a._hook_inbox), len(b._hook_inbox)), (1, 0))
+
+        new, new_host = self._boot("route-a", "route-A", owner_tag="same-module#3")
+        self.assertIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in new._pending_alerts])
+        qmt_agent.on_order(host_a, {}, agent_id=new.config.agent_id, rt=a)
+        self.assertEqual(a.sys_info()["stale_hook_drops"], 1)
+        self.assertEqual(len(new._hook_inbox), 0)
+        qmt_agent.shutdown_all(owner_tag="same-module#2")
+        self.assertTrue(b._stopping)
+        self.assertFalse(new._stopping)
+        qmt_agent.on_order(new_host, {}, agent_id=new.config.agent_id)
+        self.assertEqual(len(new._hook_inbox), 1)
+
+    def test_resident_connect_mode_loopback_register_and_default_blocking(self):
+        for mode in ("nonblocking", "auto", "blocking"):
+            with self.subTest(mode=mode):
+                listener = _Listener()
+                self.addCleanup(listener.close)
+                rt, _ = self._boot("loopback-" + mode, mode, connect_mode=mode,
+                                   gateway_url="tcp://127.0.0.1:%d" % listener.port)
+                if mode == "nonblocking":
+                    patch = mock.patch.object(SyncTcpTransport, "connect", side_effect=AssertionError("blocking"))
+                else:
+                    patch = mock.patch.object(SyncTcpTransport, "begin_connect", side_effect=AssertionError("nonblock"))
+                with patch as unexpected:
+                    deadline = mono() + 1
+                    while rt.pump.conn is None and mono() < deadline:
+                        rt.pump_once(0)
+                    unexpected.assert_not_called()
+                self.assertIsNotNone(rt.pump.conn)
+                peer = listener.accept()
+                register, codec = decode_envelope(recv_frame(peer, MAX_FRAME, lambda: False))
+                self.assertEqual(codec, "json")
+                self.assertEqual(register["t"], "register")
+                self.assertEqual(register["p"]["dispatch_mode"], "resident")
+
+
+class TestOrderCallbackCache(unittest.TestCase):
+    def test_unique_domain_indexes_existing_fields_ambiguity_and_rollover(self):
+        day = ["20261211"]
+        journal = DispatchJournal()
+        with journal.lock:
+            journal.put(TAG, JOURNAL_DISPATCHING, 1, 7, 1, "place_order", 0).t_start_us = 1
+        cache = OrderCallbackCache(journal, capacity=2, today=lambda: day[0])
+        domain = {"account_type": "STOCK", "broker_account_id": "A", "exchange": "SH", "symbol": SYMBOL}
+        order = dict(domain, order_id="l1", order_sys_id="b1", remark=TAG)
+        cache.observe(order)
+        row = dict(domain, order_sys_id="b1")
+        cache.backfill(row)
+        self.assertEqual((row["order_id"], row["remark"]), ("l1", TAG))
+        row = dict(domain, order_id="l1", remark="external")
+        cache.backfill(row)
+        self.assertEqual(row["remark"], "external")
+        self.assertNotIn("order_sys_id", row)
+        row = dict(domain, order_id="l1", order_sys_id="bX")
+        cache.backfill(row)
+        self.assertNotIn("remark", row)
+        row = dict(domain, order_sys_id="b1", broker_account_id="B")
+        cache.backfill(row)
+        self.assertNotIn("remark", row)
+
+        cache.observe(dict(order, order_id="l2", remark="External"))
+        row = dict(domain, order_sys_id="b1")
+        cache.backfill(row)
+        self.assertNotIn("order_id", row)
+        cache.observe(dict(order, order_id="l2", order_sys_id="b2"))
+        cache.observe(dict(order, order_id="l3", order_sys_id="b3", remark="external"))
+        row = dict(domain, order_sys_id="b2")
+        cache.backfill(row)
+        self.assertNotIn("order_id", row)
+        row = dict(domain, order_sys_id="b3")
+        cache.backfill(row)
+        self.assertNotIn("remark", row)
+
+        day[0] = "20261212"
+        cache.observe(dict(order, insert_date="20261211"))
+        row = dict(domain, order_sys_id="b1")
+        cache.backfill(row)
+        self.assertNotIn("remark", row)
+        cache.observe(dict(order, insert_date="20261212"))
+        cache.backfill(row)
+        self.assertEqual(row["remark"], TAG)
+        old_deal = dict(domain, order_sys_id="b1", trade_date="20261211")
+        cache.backfill(old_deal)
+        self.assertNotIn("remark", old_deal)
+
+
+    def test_evicted_split_evidence_cannot_be_reused_and_new_tags_still_backfill(self):
+        journal = DispatchJournal()
+        other = "0123456789B"
+        with journal.lock:
+            for i, tag in enumerate((TAG, other)):
+                journal.put(tag, JOURNAL_DISPATCHING, i, 7, 1, "place_order", 0).t_start_us = 1
+        cache = OrderCallbackCache(journal, capacity=1)
+        domain = {"account_type": "STOCK", "broker_account_id": "A", "exchange": "SH", "symbol": SYMBOL}
+        # The order ID and remark can arrive in separate updates to the same broker order.
+        cache.observe(dict(domain, order_id="first", order_sys_id="oldest"))
+        cache.observe(dict(domain, order_sys_id="oldest", remark=TAG))
+        cache.observe(dict(domain, order_id="next", order_sys_id="second", remark=other))
+        got = dict(domain, order_sys_id="second")
+        cache.backfill(got)
+        self.assertEqual(got["remark"], other)
+        cache.observe(dict(domain, order_id="split", order_sys_id="latest", remark=TAG))
+        got = dict(domain, order_sys_id="latest")
+        cache.backfill(got)
+        self.assertNotIn("remark", got)
+
+
+class TestPhase1aConnect(unittest.TestCase):
+    def test_tcp_numeric_addresses_do_not_resolve_and_loopback_refusal(self):
+        with mock.patch.object(socket, "getaddrinfo", side_effect=AssertionError("numeric address used DNS")):
+            for host, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+                transport = SyncTcpTransport(host, 9)
+                transport.begin_connect(mono() + 1)
+                self.assertEqual(transport._connect_addrs[0][0], family)
+                transport.close("test")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as not_listening:
+                not_listening.bind(("127.0.0.1", 0))
+                transport = SyncTcpTransport(*not_listening.getsockname())
+                self.addCleanup(transport.close, "test")
+                transport.begin_connect(mono() + 1)
+                with self.assertRaisesRegex(ConnectError, "TCP connect failed"):
+                    for _ in range(100):
+                        transport.poll_connect()
+                        time.sleep(0.001)
+
+    def test_tcp_pending_so_error_timeout_and_close(self):
+        cases = ("success", "so_error", "timeout", "close")
+        for case in cases:
+            with self.subTest(case=case):
+                sock = mock.Mock()
+                sock.connect_ex.side_effect = (errno.EINPROGRESS, 0 if case == "success" else 10022)
+                sock.getsockopt.side_effect = (0, 10061)
+                with mock.patch.object(transport_tcp, "mono", return_value=1) as clock:
+                    with mock.patch.object(socket, "socket", return_value=sock):
+                        with mock.patch.object(transport_tcp, "apply_tcp_sockopts") as sockopts:
+                            transport = SyncTcpTransport("127.0.0.1", 7101)
+                            transport.begin_connect(2)
+                            self.assertEqual(transport.poll_connect(), "pending")
+                            if case == "success":
+                                self.assertEqual(transport.poll_connect(), "connected")
+                                sockopts.assert_called_once()
+                                sock.settimeout.assert_called_once_with(5.0)
+                            elif case == "so_error":
+                                with self.assertRaises(ConnectError) as failed:
+                                    transport.poll_connect()
+                                self.assertEqual(failed.exception.errno, 10061)
+                            elif case == "timeout":
+                                clock.return_value = 2
+                                with self.assertRaisesRegex(ConnectError, "connect timeout"):
+                                    transport.poll_connect()
+                            else:
+                                transport.close("test")
+                                with self.assertRaisesRegex(ConnectError, "closed during connect"):
+                                    transport.poll_connect()
+                            transport.close("cleanup")
+                            sock.close.assert_called_once()
+
+    def test_next_tcp_address_reuses_the_same_deadline(self):
+        refused, working = mock.Mock(), mock.Mock()
+        refused.connect_ex.return_value = errno.ECONNREFUSED
+        refused.getsockopt.return_value = errno.ECONNREFUSED
+        working.connect_ex.return_value = 0
+        candidates = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port))
+            for port in (1, 2)
+        ]
+        with mock.patch.object(socket, "getaddrinfo", return_value=candidates):
+            with mock.patch.object(socket, "socket", side_effect=(refused, working)):
+                with mock.patch.object(transport_tcp, "apply_tcp_sockopts"):
+                    transport = SyncTcpTransport("test.invalid", 1)
+                    self.addCleanup(transport.close, "test")
+                    transport.begin_connect(mono() + 1)
+                    self.assertEqual(transport.poll_connect(), "pending")
+                    self.assertEqual(transport.poll_connect(), "connected")
+                    refused.close.assert_called_once()
+                    working.connect_ex.assert_called_once_with(("127.0.0.1", 2))
+
+    def test_hostname_resolution_cache_expires_after_300_seconds(self):
+        link = qmt_agent.AgentRuntime(
+            AgentConfig(_cfg("phase1a-dns", gateway_url="tcp://localhost:7101")), mock.Mock(),
+        ).link
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 7101))]
+        with mock.patch.object(transport_tcp, "mono", return_value=1) as clock:
+            with mock.patch.object(socket, "getaddrinfo", return_value=infos) as resolve:
+                for t in (1, 300.9, 301):
+                    clock.return_value = t
+                    transport = link._make_transport()
+                    transport.begin_connect(t + 1)
+                    transport.close("test")
+                self.assertEqual(resolve.call_count, 2)
+
+    def test_fake_npfs_busy_poll_not_found_timeout_and_pending_close(self):
+        npfs = FakeNpfs()
+        io = FakeAgentPipeIo(npfs)
+        server = FakePipeServer(npfs, "phase1a-busy")
+        try:
+            with mock.patch.object(io, "wait_named_pipe", side_effect=AssertionError("wait called")) as wait:
+                holder = SyncNamedPipeTransport("phase1a-busy", pipe_io=io)
+                self.addCleanup(holder.close, "test")
+                holder.connect(1)
+                with mock.patch.object(io, "open_pipe", wraps=io.open_pipe) as open_pipe:
+                    with mock.patch.object(transport_npipe, "mono", return_value=10) as clock:
+                        closed = SyncNamedPipeTransport("phase1a-busy", pipe_io=io)
+                        closed.begin_connect(11)
+                        self.assertEqual(closed.poll_connect(), "pending")
+                        closed.close("test")
+                        with self.assertRaisesRegex(ConnectError, "closed during connect"):
+                            closed.poll_connect()
+                        self.assertEqual(open_pipe.call_count, 1)
+
+                        timed = SyncNamedPipeTransport("phase1a-busy", pipe_io=io)
+                        timed.begin_connect(11)
+                        self.assertEqual(timed.poll_connect(), "pending")
+                        clock.return_value = 11
+                        with self.assertRaisesRegex(ConnectError, "connect timeout"):
+                            timed.poll_connect()
+                        self.assertEqual(open_pipe.call_count, 2)
+                        clock.return_value = 10
+
+                        active = SyncNamedPipeTransport("phase1a-busy", pipe_io=io)
+                        self.addCleanup(active.close, "test")
+                        active.begin_connect(11)
+                        self.assertEqual(active.poll_connect(), "pending")
+                        server.accept()
+                        self.assertEqual(active.poll_connect(), "connected")
+                        self.assertEqual(open_pipe.call_count, 4)
+
+                        missing = SyncNamedPipeTransport("phase1a-absent", pipe_io=io)
+                        missing.begin_connect(11)
+                        with self.assertRaisesRegex(ConnectError, "gateway npipe not listening"):
+                            missing.poll_connect()
+                        self.assertEqual(open_pipe.call_count, 5)
+                wait.assert_not_called()
+                active.close("test")
+                holder.close("test")
+        finally:
+            server.close()
+        npfs.assert_clean()
+
+
+class TestPhase1aTemplate(unittest.TestCase):
+    def _check_strategy(self, tree):
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        names = (
+            "after_init", "handlebar", "qgw_bridge_tick", "account_callback", "order_callback", "deal_callback",
+            "position_callback", "orderError_callback", "stop",
+        )
+        for name in names:
+            call = next(node for node in ast.walk(functions[name]) if isinstance(node, ast.Call))
+            args = {kw.arg: kw.value for kw in call.keywords}
+            self.assertEqual(args["rt"].id, "_RT")
+        self.assertEqual(functions["qgw_bridge_tick"].body[0].value.func.attr, "on_timer_tick")
+        boot = next(node for node in ast.walk(functions["init"])
+                    if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "boot")
+        args = {kw.arg: kw.value for kw in boot.keywords}
+        self.assertEqual(ast.literal_eval(args["template_api"]), 2)
+        self.assertEqual(args["owner_tag"].id, "_QGW_OWNER")
+
+    def test_template_strategy_has_unique_owner_and_direct_hooks(self):
+        source = (ROOT / "qmt_agent" / "entry_template.py").read_text(encoding="utf-8")
+        strategy = source.split("# --- QGW-STRATEGY-BEGIN ---")[1].split("# --- QGW-STRATEGY-END ---")[0]
+        self._check_strategy(ast.parse(strategy))
+        namespace = {"__name__": "same_name"}
+        exec(compile(strategy, "strategy", "exec"), namespace)
+        owner = namespace["_QGW_OWNER"]
+        exec(compile(strategy, "strategy", "exec"), namespace)
+        self.assertNotEqual(owner, namespace["_QGW_OWNER"])
+
+    def test_single_file_strategy_and_embedded_modules_parse(self):
+        prebuilt = os.environ.get("QGW_PHASE1A_BUNDLE")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(prebuilt) if prebuilt else Path(directory) / "single.py"
+            if not prebuilt:
+                if sys.version_info < (3, 11):
+                    self.skipTest("packager needs the Gateway interpreter; optionally supply QGW_PHASE1A_BUNDLE")
+                subprocess.check_call(
+                    [sys.executable, str(ROOT / "tools" / "package_agent.py"), "--single-file", "-o", str(path)],
+                    stdout=subprocess.DEVNULL,
+                )
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            self._check_strategy(tree)
+            sources = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == "_QGW_SOURCES" for t in node.targets))
+            modules = dict(ast.literal_eval(sources))
+            self.assertIn("qmt_agent.ordercache", modules)
+            self.assertNotIn("qmt_agent.driver", modules)
+            for name, source in modules.items():
+                ast.parse(source, filename=name)

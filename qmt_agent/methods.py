@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """@rpc_method whitelist registry and strict parameter validation (Py3.6, §5.6, §5.7)."""
 
+from collections import deque
 from datetime import date
 import math
 import re
@@ -219,9 +220,9 @@ class RpcError(Exception):
 
 
 class MethodSpec(object):
-    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "affinity")
+    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "affinity", "coalesce")
 
-    def __init__(self, name, fn, prio, params, post_validate, journal_key, needs_api, affinity):
+    def __init__(self, name, fn, prio, params, post_validate, journal_key, needs_api, affinity, coalesce):
         self.name = name
         self.fn = fn
         self.prio = prio
@@ -230,16 +231,21 @@ class MethodSpec(object):
         self.journal_key = journal_key
         self.needs_api = needs_api
         self.affinity = affinity
+        self.coalesce = coalesce
 
 
 _REGISTRY = {}
 
 
-def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, affinity="any"):
+def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, affinity="any",
+               coalesce=False):
+    if coalesce:
+        params = dict(params, ttl_ms=((int,), False, lambda v: 100 <= v <= 60000))
+
     def deco(fn):
         if name in _REGISTRY:
             raise RuntimeError("duplicate rpc method: %s" % name)
-        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, affinity)
+        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, affinity, coalesce)
         return fn
     return deco
 
@@ -458,6 +464,7 @@ def _raw_remark_sysid(obj, placeholders):
 
 @rpc_method(
     name="query_orders",
+    coalesce=True,
     prio=2,
     params=_merge(_P_ACC, {
         "only_tags": ((list,), False, _valid_str_list(1000)),
@@ -500,6 +507,7 @@ def m_query_orders(rt, p):
 
 @rpc_method(
     name="query_trades",
+    coalesce=True,
     prio=2,
     params=_merge(_P_ACC, {
         "only_tags": ((list,), False, _valid_str_list(1000)),
@@ -549,6 +557,7 @@ def m_query_trades(rt, p):
 
 @rpc_method(
     name="query_positions",
+    coalesce=True,
     prio=2,
     params=dict(_P_ACC),
     needs_api=True,
@@ -568,6 +577,7 @@ def m_query_positions(rt, p):
 
 @rpc_method(
     name="query_account",
+    coalesce=True,
     prio=2,
     params=_merge(_P_ACC, {
         "include_debts": ((bool,), False, None),
@@ -687,26 +697,40 @@ def m_subscribe_quote(rt, p):
     failed = {}
     for sym in p["symbols"]:
         with rt._quote_subs_lock:
-            if sym in rt.quote_subs:
+            if sym in rt._quote_gen or sym in rt.quote_subs:
                 already.append(sym)
                 continue
+            if rt._stopping:
+                break
             pump_sub_id = rt._pump_subs.get(sym)
             if pump_sub_id is not None:
+                rt._quote_gen[sym] = rt._pump_quote_gen[sym]
                 rt.quote_subs[sym] = pump_sub_id
                 subscribed[sym] = pump_sub_id
                 continue
+            gen = next(rt._quote_gen_seq)
+            rt._quote_gen[sym] = gen
+            rt._quote_pending[sym] = deque(maxlen=4)
         try:
-            sub_id = rt.backend.subscribe_quote(sym, period, rt.make_single_quote_cb(sym))
-        except RpcError as exc:
-            failed[sym] = exc.code
-            continue
+            sub_id = rt.backend.subscribe_quote(sym, period, rt.make_single_quote_cb(sym, gen))
         except Exception as exc:
-            failed[sym] = classify_host_exc(exc)
+            with rt._quote_subs_lock:
+                if rt._quote_gen.get(sym) == gen:
+                    del rt._quote_gen[sym]
+                    rt._quote_pending.pop(sym, None)
+            failed[sym] = exc.code if isinstance(exc, RpcError) else classify_host_exc(exc)
             continue
         with rt._quote_subs_lock:
-            rt.quote_subs[sym] = sub_id
-        subscribed[sym] = sub_id
-    _clear_quote_fingerprints(rt, list(subscribed.keys()))
+            committed = rt._quote_gen.get(sym) == gen and not rt._stopping
+            if committed:
+                rt.quote_subs[sym] = sub_id
+                for row in rt._quote_pending.pop(sym):
+                    rt.link.emit_quote_row(sym, row)
+        if committed:
+            subscribed[sym] = sub_id
+        else:
+            rt.backend.unsubscribe_quote(sub_id)
+    _clear_quote_fingerprints(rt, list(subscribed))
     out = {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
     if failed:
         out["failed"] = failed
@@ -727,6 +751,8 @@ def m_unsubscribe_quote(rt, p):
     unsubscribed = []
     for sym in p["symbols"]:
         with rt._quote_subs_lock:
+            rt._quote_gen.pop(sym, None)
+            rt._quote_pending.pop(sym, None)
             sub_id = rt.quote_subs.pop(sym, None)
             is_pump = sym in rt._pump_subs
         if sub_id is not None:
@@ -785,43 +811,44 @@ def m_subscribe_whole_quote(rt, p):
     aseq_at = rt.link.aseq_head()
     codes = p["codes"]
     old_filter = rt.link.whole_filter_symbols()
-    if codes == []:
-        rt.link.set_whole_quote_filter(set())
-        _whole_filter_released(rt, old_filter, None, released=True)
-        released = False
-        with rt._quote_subs_lock:
-            old_sub = rt.whole_quote_sub_id
-            rt.whole_quote_sub_id = None
-            rt.whole_quote_codes = []
-        if old_sub is not None:
-            try:
-                rt.backend.unsubscribe_quote(old_sub)
-            except Exception:
-                rt.log.debug("unsubscribe whole quote failed", exc_info=True)
-            released = True
-        return {"sub_id": None, "released": released, "aseq_at": aseq_at}
-
     filt = p.get("filter_symbols")
-    rt.link.set_whole_quote_filter(set(filt) if filt is not None else None)
-    _whole_filter_released(rt, old_filter, filt)
     norm_codes = sorted(codes)
     with rt._quote_subs_lock:
+        if rt._stopping and codes:
+            return {"sub_id": None, "aseq_at": aseq_at}
         old_sub = rt.whole_quote_sub_id
-        old_codes = list(rt.whole_quote_codes)
-    if old_sub is not None and old_codes != norm_codes:
+        replace = not codes or old_sub is None or rt.whole_quote_codes != norm_codes
+        if replace:
+            gen = rt._invalidate_whole_quotes()
+            rt.whole_quote_sub_id = None
+            rt.whole_quote_codes = []
+        filter_changed = rt.link.set_whole_quote_filter(set() if not codes else (None if filt is None else set(filt)))
+        if filter_changed and not replace:
+            rt._discard_whole_quotes()
+    _whole_filter_released(rt, old_filter, filt, released=not codes)
+    if replace and old_sub is not None:
         try:
             rt.backend.unsubscribe_quote(old_sub)
         except Exception:
-            rt.log.debug("unsubscribe old whole quote failed", exc_info=True)
+            rt.log.debug("unsubscribe whole quote failed", exc_info=True)
+    if not codes:
+        return {"sub_id": None, "released": old_sub is not None, "aseq_at": aseq_at}
+
+    if replace:
+        try:
+            sub_id = rt.backend.subscribe_whole_quote(codes, rt.make_whole_quote_cb(gen))
+        except Exception:
+            with rt._quote_subs_lock:
+                if rt._whole_gen == gen:
+                    rt._invalidate_whole_quotes()
+            raise
         with rt._quote_subs_lock:
-            rt.whole_quote_sub_id = None
-            rt.whole_quote_codes = []
-        old_sub = None
-    if old_sub is None:
-        sub_id = rt.backend.subscribe_whole_quote(codes, rt.on_whole_quote)
-        with rt._quote_subs_lock:
-            rt.whole_quote_sub_id = sub_id
-            rt.whole_quote_codes = norm_codes
+            committed = rt._whole_gen == gen and not rt._stopping
+            if committed:
+                rt.whole_quote_sub_id = sub_id
+                rt.whole_quote_codes = norm_codes
+        if not committed:
+            rt.backend.unsubscribe_quote(sub_id)
     return {"sub_id": rt.whole_quote_sub_id, "aseq_at": aseq_at}
 
 
