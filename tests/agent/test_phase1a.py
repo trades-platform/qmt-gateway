@@ -2,6 +2,7 @@
 """Offline contracts for the Phase 1A runtime and transports (CPython 3.6, stdlib only)."""
 
 import ast
+from datetime import datetime, timedelta
 import errno
 import logging
 import os
@@ -529,7 +530,7 @@ class TestPhase1aRuntime(unittest.TestCase):
         resolver = ApiResolver(host, {"set_auto_trade_callback": lambda ctx, enabled: None})
         self.assertEqual([api.layer for api in resolver.all("set_auto_trade_callback")], ["G", "C"])
         backend = RealQmtBackend(host, resolver)
-        self.assertEqual(backend.schedule_timer("cb", "time", -1), 42)
+        self.assertEqual(backend.schedule_timer("cb", datetime.now(), timedelta(milliseconds=10), "test"), 42)
         self.assertTrue(backend.cancel_timer(42))
         host.context.cancel_scheduled_run.assert_called_once_with(42)
         self.assertTrue(backend.is_last_bar())

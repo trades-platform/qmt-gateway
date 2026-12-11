@@ -2,6 +2,7 @@
 """Standard-library JSON configuration loader and validator for qmt_agent (§5.12)."""
 
 import json
+import logging
 import math
 import sys
 
@@ -9,6 +10,7 @@ from qmt_agent.compat import parse_gateway_endpoint
 from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
 
 MAX_GATEWAY_FALLBACK_URLS = 8
+log = logging.getLogger("qmt_agent.config")
 
 
 class AgentConfigError(ValueError):
@@ -75,6 +77,18 @@ class AgentConfig(object):
         "download_queue_max",
         "quote_release_budget_ms",
         "resident_blocking",
+        "resident_driver",
+        "timer_interval_ms",
+        "timer_first_delay_ms",
+        "tick_budget_ms",
+        "tick_heavy_min_ms",
+        "global_mthread_cap_ms",
+        "handlebar_assist",
+        "timer_fallback",
+        "timer_fallback_period",
+        "allow_blocking_fallback",
+        "download_main_interval_s",
+        "contention_gap_ms",
         "pump_interval_s",
         "quote_poll_interval_s",
     )
@@ -198,9 +212,16 @@ class AgentConfig(object):
         if not math.isfinite(self.io_timeout_s) or self.io_timeout_s <= 0:
             raise AgentConfigError("io_timeout_s must be > 0")
 
+        self.resident_driver = self._parse_driver(data, resident)
+        self.resident_blocking = self.resident_driver == "blocking"
+
         self.connect_mode = data.get("connect_mode", "auto")
         if self.connect_mode not in ("auto", "blocking", "nonblocking"):
             raise AgentConfigError("connect_mode must be 'auto', 'blocking' or 'nonblocking'")
+        if self.resident_driver == "timer":
+            if self.connect_mode == "blocking":
+                raise AgentConfigError("resident_driver=timer requires nonblocking connect_mode")
+            self.connect_mode = "nonblocking"
         self.connect_timeout_s = _opt_float(data, "connect_timeout_s", min(1.0, self.io_timeout_s), 0.05, 10.0)
         self.callback_account_filter = data.get("callback_account_filter", "configured")
         if self.callback_account_filter not in ("configured", "all"):
@@ -252,7 +273,7 @@ class AgentConfig(object):
             raise AgentConfigError("cancel_precheck must be 'off' or 'on_fail'")
         self.cancel_precheck = cp
 
-        tcm = data.get("trade_callback_mode", "hybrid" if resident else "hooks")
+        tcm = data.get("trade_callback_mode", "hybrid" if resident and self.resident_driver != "timer" else "hooks")
         if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid", "cache_poll"):
             raise AgentConfigError("trade_callback_mode must be 'hooks', 'hybrid' or 'cache_poll'")
         self.trade_callback_mode = tcm
@@ -277,9 +298,44 @@ class AgentConfig(object):
         self.download_queue_max = _opt_int(data, "download_queue_max", 8, 1, 64)
         self.quote_release_budget_ms = _opt_int(data, "quote_release_budget_ms", 20, 1, 200)
 
-        self.resident_blocking = _opt_bool(data, "resident_blocking", True)
+        self.timer_interval_ms = _opt_int(data, "timer_interval_ms", 10, 1, 1000)
+        self.timer_first_delay_ms = _opt_int(data, "timer_first_delay_ms", 50, 0, 1000)
+        self.tick_budget_ms = _opt_int(data, "tick_budget_ms", 5, 1, 50)
+        self.tick_heavy_min_ms = _opt_int(
+            data, "tick_heavy_min_ms", min(3, self.tick_budget_ms), 0, self.tick_budget_ms
+        )
+        self.global_mthread_cap_ms = _opt_int(data, "global_mthread_cap_ms", 50, 5, 100)
+        self.handlebar_assist = _opt_bool(data, "handlebar_assist", True)
+        self.timer_fallback = data.get("timer_fallback", "handlebar")
+        if self.timer_fallback not in ("run_time", "handlebar", "none"):
+            raise AgentConfigError("timer_fallback must be 'run_time', 'handlebar' or 'none'")
+        self.timer_fallback_period = _req_str(
+            {"timer_fallback_period": data.get("timer_fallback_period", "1nSecond")}, "timer_fallback_period"
+        )
+        self.allow_blocking_fallback = _opt_bool(data, "allow_blocking_fallback", False)
+        self.download_main_interval_s = _opt_float(data, "download_main_interval_s", 0.5, 0.05, 10)
+        self.contention_gap_ms = _opt_int(data, "contention_gap_ms", 250, 20, 5000)
         self.pump_interval_s = _opt_float(data, "pump_interval_s", 0.2, 0.001, 5.0)
         self.quote_poll_interval_s = _opt_float(data, "quote_poll_interval_s", 0.2, 0.001, 60.0)
+
+    @staticmethod
+    def _parse_driver(data, resident):
+        blocking = _opt_bool(data, "resident_blocking", True)
+        if not resident:
+            if "resident_driver" in data:
+                log.info("resident_driver ignored outside resident dispatch")
+            return None
+        if "resident_driver" not in data:
+            return "blocking" if blocking else "manual"
+        driver = data["resident_driver"]
+        if driver not in ("blocking", "manual", "timer"):
+            raise AgentConfigError("resident_driver must be 'blocking', 'manual' or 'timer'")
+        if "resident_blocking" in data:
+            if driver == "timer":
+                log.info("resident_blocking ignored for timer driver")
+            elif (driver == "blocking") != blocking:
+                raise AgentConfigError("resident_driver conflicts with resident_blocking")
+        return driver
 
     def unique_account_type_for(self, broker_account_id):
         found = None
