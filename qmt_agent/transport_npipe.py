@@ -311,9 +311,6 @@ class SyncNamedPipeTransport(SyncTransport):
             raise ConnectError("begin_connect required")
         if self._h is not None:
             return "connected"
-        if mono() >= self._connect_deadline:
-            self.close("connect_timeout")
-            raise ConnectError("connect timeout: npipe busy: %s" % self._path)
         io = self._io
         try:
             h = io.open_pipe(self._path)
@@ -321,11 +318,18 @@ class SyncNamedPipeTransport(SyncTransport):
             if self._closed:
                 raise ConnectError("closed during connect")
             if exc.winerror == ERROR_PIPE_BUSY:
-                return "pending"
+                if mono() < self._connect_deadline:
+                    return "pending"
+                self.close("connect_timeout")
+                raise ConnectError("connect timeout: npipe busy: %s" % self._path)
             self.close("connect_error")
             raise ConnectError(_connect_hint(exc.winerror, self._path))
         self._finish_connect(io, h)
         return "connected"
+
+    def extend_connect_deadline(self, delta_s):
+        if self._connect_deadline is not None:
+            self._connect_deadline += max(0.0, delta_s)
 
     def _finish_connect(self, io, h):
         with self._lock:

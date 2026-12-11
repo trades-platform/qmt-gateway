@@ -20,10 +20,10 @@ from qmt_agent.sockopts import apply_tcp_sockopts
 
 log = logging.getLogger("qmt_agent.transport_tcp")
 _ADDR_TTL_S = 300.0
-_CONNECTED = frozenset((0, errno.EISCONN, 56, 106, 10056))
-_CONNECT_PENDING = frozenset((
-    errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK, errno.EAGAIN,
-    11, 35, 36, 37, 114, 115, 10035, 10036, 10037,
+_CONNECTED_FIRST = frozenset((0, errno.EISCONN, 56, 106, 10056))
+_PENDING_FIRST = frozenset((
+    errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK, errno.EAGAIN, errno.EINTR,
+    4, 11, 35, 36, 37, 114, 115, 10004, 10035, 10036, 10037,
 ))
 
 
@@ -73,6 +73,9 @@ class SyncTransport(object):
     def poll_connect(self):
         raise NotImplementedError
 
+    def extend_connect_deadline(self, delta_s):
+        """Allow a resident pump to credit time spent off the host thread."""
+
     def send_frame(self, payload):
         raise NotImplementedError
 
@@ -90,7 +93,8 @@ class SyncTcpTransport(SyncTransport):
     """Blocking TCP transport obeying §3.5 timeout & cross-thread shutdown rules.
 
     The resident pump (Issue #4) drives the same socket single-threaded via recv_some()/send_nonblocking():
-    pure ``socket.settimeout`` + one ``recv`` per call, no ``select`` module.
+    send and receive are pure socket calls. Only nonblocking connect completion
+    uses zero-timeout select (P0-11).
     """
 
     __slots__ = (
@@ -242,30 +246,29 @@ class SyncTcpTransport(SyncTransport):
             return "connected"
         if self._connect_deadline is None:
             raise ConnectError("begin_connect required")
-        if mono() >= self._connect_deadline:
-            self.close("connect_timeout")
-            raise ConnectError("connect timeout")
-
         af, kind, proto, _name, addr = self._connect_addrs[self._connect_index]
         sock = self._sock
         try:
             if sock is None:
+                if mono() >= self._connect_deadline:
+                    return self._connect_timeout()
                 with self._close_lock:
                     if self._closed:
                         raise ConnectError("closed during connect")
                     sock = self._sock = socket.socket(af, kind, proto)
                 sock.setblocking(False)
-            rc = sock.connect_ex(addr)
-            if rc not in _CONNECTED:
-                so_error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-                if self._closed:
-                    raise ConnectError("closed during connect")
-                if not so_error and rc in _CONNECT_PENDING:
-                    return "pending"
-                code = so_error or rc
-                raise OSError(code, "connect_ex failed")
-            apply_tcp_sockopts(sock, idle_ms=self._keepalive_idle_ms, interval_ms=self._keepalive_interval_ms)
-            sock.settimeout(self._io_timeout_s)
+                rc = sock.connect_ex(addr)
+                if rc in _CONNECTED_FIRST:
+                    return self._finish_connected(sock)
+                if rc not in _PENDING_FIRST:
+                    raise OSError(rc, "connect_ex failed")
+            if self._poll_inflight(sock) == "connected":
+                return self._finish_connected(sock)
+            if self._closed:
+                raise ConnectError("closed during connect")
+            if mono() >= self._connect_deadline:
+                return self._connect_timeout()
+            return "pending"
         except OSError as exc:
             with self._close_lock:
                 if self._closed:
@@ -282,6 +285,37 @@ class SyncTcpTransport(SyncTransport):
             error.errno = code
             raise error
 
+    def _poll_inflight(self, sock):
+        try:
+            import select
+        except ImportError:
+            raise OSError(errno.ENOSYS, "select module unavailable")
+        try:
+            _r, writable, exceptional = select.select([], [sock], [sock], 0)
+        except (OSError, ValueError) as exc:
+            if self._closed:
+                raise ConnectError("closed during connect")
+            raise OSError(getattr(exc, "winerror", None) or getattr(exc, "errno", None) or errno.EBADF, str(exc))
+        if not writable and not exceptional:
+            return "pending"
+        error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            raise OSError(error, "connect failed")
+        if exceptional and not writable:
+            raise OSError(errno.ECONNREFUSED, "connect failed (exceptfds, SO_ERROR=0)")
+        return "connected"
+
+    def _connect_timeout(self):
+        self.close("connect_timeout")
+        raise ConnectError("connect timeout")
+
+    def extend_connect_deadline(self, delta_s):
+        if self._connect_deadline is not None:
+            self._connect_deadline += max(0.0, delta_s)
+
+    def _finish_connected(self, sock):
+        apply_tcp_sockopts(sock, idle_ms=self._keepalive_idle_ms, interval_ms=self._keepalive_interval_ms)
+        sock.settimeout(self._io_timeout_s)
         with self._close_lock:
             if self._closed:
                 raise ConnectError("closed during connect")
