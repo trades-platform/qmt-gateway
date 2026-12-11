@@ -53,7 +53,7 @@ class JournalEntry(object):
         self.t_recv_us = t_recv_us
         self.t_start_us = None
         self.t_done_us = None
-        # (local day, first child order ID); a None ID marks a split for the rest of the day.
+        # (local day, (local ID, broker ID)); None instead of the pair marks a split for that day.
         self.callback_order_ref = None
 
     def to_status_dict(self):

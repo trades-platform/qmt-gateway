@@ -415,7 +415,7 @@ class AgentRuntime(object):
         self.whole_quote_codes = []
         self._stopping = False
         self._err_alert_at = -1e9
-        self.log = logging.getLogger("qmt_agent.agent.%s.%s" % (config.agent_id, self.instance_id))
+        self.log = logging.getLogger("qmt_agent.agent.%s" % config.agent_id)
         self.bundle_sha = globals().get("BUNDLE_SHA256", "pkg")
         self._owned = account_keys(config)
         self._owned_ids = {baid for baid, _atype in self._owned}
@@ -811,7 +811,7 @@ class AgentRuntime(object):
                 etype, ckey, norm = payload
                 self._guard("hook_state", lambda e=etype, k=ckey, p=norm: self._emit_state(e, k, p))
             elif cache_only:
-                self._owned_event(payload)
+                # Trade hooks only wake the pump. Count the foreign event when its cache copy is consumed.
                 continue
             elif kind == "order":
                 self._guard("hook_order", lambda p=payload: self._emit_order_norm(p, "hook"))
@@ -1452,7 +1452,6 @@ class AgentRuntime(object):
     def _emit_deal_norm(self, norm, source):
         if not self._owned_event(norm):
             return False
-        self._order_cache.backfill(norm)
         strong, key = _deal_dedup_key(norm)
         if strong and self.pull is not None:
             # The pull-diff shares the strong trade LRU in every callback mode (hooks included), so a pull copy and
@@ -1461,6 +1460,7 @@ class AgentRuntime(object):
                 return False
         elif self._dedup_suppressed((strong, key), source):
             return False
+        norm = self._backfill_order_event(norm)
         self.link.emit_reliable(MSG_TRADE, norm)
         if self.pull is not None:
             self.pull.observe_push("deal", norm)
@@ -1480,21 +1480,26 @@ class AgentRuntime(object):
         arrives right after (push takeover window) is suppressed, and vice versa."""
         if not self._owned_event(norm):
             return False
-        self._order_cache.backfill(norm)
         strong, key = _deal_dedup_key(norm)
         if strong and self._strong_dedup_mark(key):
             return False
+        norm = self._backfill_order_event(norm)
         self.link.emit_reliable(MSG_TRADE, norm)
         return True
 
     def _emit_order_error_norm(self, norm, source):
         if not self._owned_event(norm):
             return False
-        self._order_cache.backfill(norm)
         if self._dedup_suppressed(_order_error_dedup_key(norm), source):
             return False
-        self.link.emit_reliable(MSG_ORDER_ERROR, norm)
+        self.link.emit_reliable(MSG_ORDER_ERROR, self._backfill_order_event(norm))
         return True
+
+    def _backfill_order_event(self, norm):
+        # Enrich only the emitted copy so a caller reusing the normalized row keeps the original dedup identity.
+        payload = dict(norm)
+        self._order_cache.backfill(payload)
+        return payload
 
     def _handle_order(self, order_info, source="hook"):
         return self._emit_order_norm(self._normalize_order(order_info), source)
@@ -1657,8 +1662,15 @@ class AgentRuntime(object):
         return tick if isinstance(tick, dict) else None
 
     def make_single_quote_cb(self, symbol, gen):
+        def _pump_active():
+            return self._pump_quote_gen.get(symbol) == gen and symbol in self._pump_subs
+
         def _cb(datas):
-            if self._stopping or self._quote_gen.get(symbol) != gen:
+            if self._stopping:
+                return
+            if self._quote_gen.get(symbol) != gen:
+                if not self.is_resident and _pump_active():
+                    self._maybe_drain_bridge()
                 return
 
             def _work():
@@ -1685,7 +1697,8 @@ class AgentRuntime(object):
             else:
                 self._guard("quote_cb", _work)
                 # A synchronous callback during subscribe must not recursively drain bridge RPCs.
-                if symbol in self.quote_subs:
+                forwarding = self._quote_gen.get(symbol) == gen and symbol in self.quote_subs
+                if not self._stopping and (forwarding or _pump_active()):
                     self._maybe_drain_bridge()
         return _cb
 
@@ -1862,7 +1875,9 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     # The registry swap fences the old generation before its host calls or asynchronous cleanup.
     pred = old
     pred_mono = None
+    duplicate_id = False
     if old is not None:
+        duplicate_id = not old._stopping and old.backend.context_ref() is not context_info
         try:
             old.begin_shutdown("reboot", release_deadline=deadline)
         except TypeError as exc:
@@ -1902,8 +1917,8 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     if skew:
         rt.log.info("BUNDLE_SKEW: loaded %s alongside %s", rt.bundle_sha[:12], ", ".join(skew))
         rt.queue_alert("BUNDLE_SKEW", level="INFO", data={"bundle_sha": rt.bundle_sha[:12], "peers": skew})
-    if old is not None and old.owner_tag != owner_tag:
-        rt.log.warning("DUPLICATE_LOCAL_AGENT_ID: %s replaced a different strategy owner", cfg.agent_id)
+    if duplicate_id:
+        rt.log.warning("DUPLICATE_LOCAL_AGENT_ID: %s replaced a live runtime on another ContextInfo", cfg.agent_id)
         rt.queue_alert("DUPLICATE_LOCAL_AGENT_ID", data={"agent_id": cfg.agent_id})
     _check_account_panel(rt, g_ns)
     _log_fingerprint(rt)

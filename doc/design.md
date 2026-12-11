@@ -704,6 +704,8 @@ class Envelope(msgspec.Struct, omit_defaults=True):   # map 编码；未知字�
 | `ev_ack` | GW→Agent | HI | | `p:{aseq}` 累计确认 |
 | `alert` | Agent→GW | HI | | 运维告警 |
 
+Phase 1A 的 `order_update`、`trade` 和 `order_error` 载荷可携带字符串 `order_id`（宿主本地委托标识）。`order_error` 还可携带 `order_sys_id`（柜台委托标识）、`exchange`（市场）和 `insert_date`（`YYYYMMDD`）。这些字段可省略；成交与错单的去重仍基于回填前的归一化字段。
+
 〔P2+〕面向策略的消息（`hello`、`ack`、事件推送、`replay_done` 等）见 §13.3.3。
 
 ### 4.4 握手与鉴权
@@ -2600,7 +2602,7 @@ Phase 1A 新增 Agent 键（`agent.json` 与 `INLINE_CONFIG` 通用）：
 | 键 | 默认 | 行为 |
 |---|---|---|
 | `callback_account_filter` | `"configured"` | 按配置账户过滤回调、缓存和拉取事件；无账户号放行，无类型时仅匹配账户号。`"all"` 恢复原有过滤行为，账户占用仍生效。 |
-| `readonly_coalesce` | `true` | resident 与 bridge 出队时在最多 64 条候选项内合并同方法、参数、连接代和会话的只读查询；每条请求独立回包。 |
+| `readonly_coalesce` | `true` | resident 与 bridge 出队时在最多 64 条候选项内合并同方法、参数、连接代和会话的只读查询；bridge 不跨过更高优先级的订单请求，每条请求独立回包。 |
 | `connect_mode` | `"auto"` | Phase 1A 的 resident 默认阻塞建连（包括手工逐拍），仅显式 `"nonblocking"` 启用步进建连；`"blocking"` 强制原路径，bridge/direct 始终走阻塞建连。 |
 | `connect_timeout_s` | `min(1.0, io_timeout_s)` | 非阻塞建连总时限；显式值范围 0.05–10 秒。TCP 数值地址无需 DNS，主机名首次解析可能阻塞，解析结果缓存 300 秒；管道每次只尝试一次打开，BUSY 重试，NOT_FOUND 立即失败。 |
 | `register_callback_arg` | `null` | 设为整数时在启动和首次 `after_init` 各注册一次。 |
@@ -2850,7 +2852,7 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 * **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
 * **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、或资金报负债而合约为空，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`，每运行时实例每原因一次）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
 * **Phase 1A Agent 隔离指标**：`sys.info` 返回 `foreign_account_events`、`stale_hook_drops`、`after_init_seen`、`accounts_claimed`（本实例当前认领数量）及 `abi`（1）。实例组件日志写入各自的日志与内存环，包级日志由进程当前日志所有者接收一次，交接后仍脱敏。
-* **Phase 1A Agent 告警**：`ACCOUNT_CLAIM_CONFLICT`（CRITICAL，拒启新 Agent，已有占用者接收告警）、`BUNDLE_SKEW`（INFO，检测同进程不同包 SHA）、`DUPLICATE_LOCAL_AGENT_ID`（WARNING，同 ID 的不同策略所有者，后来者接管）。
+* **Phase 1A Agent 告警**：`ACCOUNT_CLAIM_CONFLICT`（CRITICAL，拒启新 Agent，已有占用者接收告警）、`BUNDLE_SKEW`（INFO，检测同进程不同包 SHA）、`DUPLICATE_LOCAL_AGENT_ID`（WARNING，同 ID 的存活旧实例与新实例使用不同 ContextInfo，后来者接管）。
 * 同标的订阅使用代际栅栏保留同步首包，并丢弃已退订的回调。全市场回调无需求时不复制，resident 按标的保留最新值并每拍最多编码 256 只。成交和错单只按账户、市场、标的及委托 ID 的唯一命中回填本实例已提交订单；缓存按本地日期清空并拒绝拆单歧义。
 * `REMARK_NOT_ECHOED` 检测：订单 DONE_OK 后 10s 内无任何带其 tag 的回报，但同账户出现 symbol/side/qty 一致且 remark 为空或不同的外部委托 → 告警（柜台不回显投资备注；**不自动认领**）。
 

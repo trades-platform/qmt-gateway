@@ -20,7 +20,9 @@ from qmt_agent.backend import RealQmtBackend
 from qmt_agent.codec import decode_envelope
 from qmt_agent.compat import mono
 from qmt_agent.config import AgentConfig, AgentConfigError
-from qmt_agent.constants import E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING
+from qmt_agent.constants import (
+    E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING, MSG_ORDER_ERROR, MSG_TRADE,
+)
 from qmt_agent.framing import ConnectError, FrameDecoder, recv_frame
 from qmt_agent.journal import DispatchJournal
 from qmt_agent.link import Conn
@@ -37,6 +39,11 @@ SYMBOL = "600001.SH"
 TAG = "0123456789A"
 MAX_FRAME = 1024 * 1024
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def _remember_tag(journal, tag=TAG):
+    with journal.lock:
+        journal.put(tag, JOURNAL_DISPATCHING, 1, 7, 1, "place_order", 0).t_start_us = 1
 
 
 class _Host(object):
@@ -60,6 +67,9 @@ class _Host(object):
     def schedule_run(self, *args):
         self.calls.append(("schedule", args))
         return 42
+
+    def run_time(self, *args):
+        self.calls.append(("run_time", args))
 
     def is_last_bar(self):
         return True
@@ -150,6 +160,66 @@ class TestPhase1aRuntime(unittest.TestCase):
         caps = rt.link._build_register_envelope()["p"]["caps"]
         self.assertIn("readonly_coalesce", caps)
         self.assertIn("readonly_ttl", caps)
+
+    def test_disabled_coalescing_still_advertises_readonly_ttl(self):
+        rt, _ = self._runtime(readonly_coalesce=False)
+        caps = rt.link._build_register_envelope()["p"]["caps"]
+        self.assertNotIn("readonly_coalesce", caps)
+        self.assertIn("readonly_ttl", caps)
+
+    def test_bridge_pump_quote_drains_before_subscribe_and_after_unsubscribe(self):
+        rt, host = self._runtime("bridge", bridge_pump_symbols=[SYMBOL])
+        # Run the startup subscription path; drive Dispatcher explicitly without background I/O.
+        with mock.patch.object(rt, "_setup_logging"), mock.patch.object(rt.link, "start"):
+            with mock.patch("qmt_agent.threading.Thread"):
+                rt.start()
+        self.assertEqual(len(host.quote_callbacks), 1)
+        conn = self._live(rt)
+        dsp = rt.dispatcher
+        params = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+        data = {SYMBOL: {"lastPrice": 10}}
+        callback = host.quote_callbacks[0]
+        with mock.patch.object(rt.link, "emit_quote_row") as emit:
+            dsp.submit(conn, _rpc_env(1, "query_account", params))
+            rt.make_single_quote_cb(SYMBOL, rt._pump_quote_gen[SYMBOL] - 1)(data)
+            self.assertFalse(dsp._bridge_done_q)
+
+            callback(data)
+            self.assertEqual([args[0].req_id for args in dsp._bridge_done_q], [1])
+            emit.assert_not_called()
+
+            self.assertEqual(m_subscribe_quote(rt, {"symbols": [SYMBOL]})["subscribed"], {SYMBOL: 1})
+            callback(data)
+            self.assertEqual(emit.call_args[0][1][2], 10)
+
+            self.assertEqual(m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})["unsubscribed"], [SYMBOL])
+            dsp.submit(conn, _rpc_env(2, "query_account", params))
+            callback(data)
+            self.assertEqual([args[0].req_id for args in dsp._bridge_done_q], [1, 2])
+            emit.assert_called_once()
+        self.assertFalse(any(call[0] == "unsubscribe" for call in host.calls))
+
+    def test_aborted_quote_commit_survives_unsubscribe_failure(self):
+        rt, _ = self._runtime("bridge")
+        self._live(rt)
+
+        def subscribe_single(symbol, period, callback):
+            m_unsubscribe_quote(rt, {"symbols": [symbol]})
+            return 9
+
+        def subscribe_whole(codes, callback):
+            m_subscribe_whole_quote(rt, {"codes": []})
+            return 10
+
+        with mock.patch.object(rt.backend, "unsubscribe_quote", side_effect=RuntimeError("host cleanup")) as unsub:
+            with mock.patch.object(rt.backend, "subscribe_quote", side_effect=subscribe_single):
+                result = m_subscribe_quote(rt, {"symbols": [SYMBOL]})
+                self.assertEqual(result["subscribed"], {})
+                self.assertNotIn(SYMBOL, rt._quote_gen)
+                self.assertNotIn(SYMBOL, rt._quote_pending)
+            with mock.patch.object(rt.backend, "subscribe_whole_quote", side_effect=subscribe_whole):
+                self.assertIsNone(m_subscribe_whole_quote(rt, {"codes": ["SH"]})["sub_id"])
+            self.assertEqual(unsub.call_args_list, [mock.call(9), mock.call(10)])
 
     def test_single_quote_sync_first_packet_generation_and_failed_reservation(self):
         for mode in ("resident", "bridge", "direct"):
@@ -277,6 +347,21 @@ class TestPhase1aRuntime(unittest.TestCase):
                     self.assertTrue(rt._owned_event({"broker_account_id": "acct-A"}))
                     self.assertTrue(rt._owned_event({"account_type": "CREDIT"}))
 
+    def test_cache_poll_counts_foreign_cache_events_once(self):
+        rt, host = self._runtime(trade_callback_mode="cache_poll")
+        self._live(rt)
+        raw = {"accountID": "foreign", "account_type": "STOCK", "stock_code": SYMBOL}
+        rt.on_order(host, raw)
+        rt.on_deal(host, raw)
+        rt.on_order_error(host, raw, "error")
+        rt.process_hook_inbox(10)
+        self.assertEqual(rt.foreign_account_events, 0)
+        cache = {"order": [raw], "deal": [raw], "ordererror": [(raw, "error")]}
+        with mock.patch.object(rt.backend, "drain_callback_cache", side_effect=cache.__getitem__):
+            rt._drain_trade_callback_caches()
+        self.assertEqual(rt.foreign_account_events, 3)
+        self.assertFalse(rt.link.retx)
+
     def test_component_logs_and_process_owner_handoff(self):
         with tempfile.TemporaryDirectory() as directory:
             a, _ = self._boot("log-a", "log-A", log_dir=directory)
@@ -321,6 +406,43 @@ class TestPhase1aRuntime(unittest.TestCase):
         self.assertEqual((deal["order_sys_id"], deal["remark"]), ("broker", TAG))
         self.assertEqual((error["order_id"], error["remark"]), ("local", TAG))
 
+    def test_trade_t1_dedup_does_not_change_when_backfill_becomes_ambiguous(self):
+        for first, second in (("hook", "cache"), ("hook", "pull"), ("pull", "hook")):
+            with self.subTest(first=first, second=second):
+                rt, _ = self._runtime()
+                if "pull" in (first, second):
+                    rt.pull = mock.Mock()
+                _remember_tag(rt.dispatcher.journal)
+                raw = {"accountID": "acct-A", "account_type": "STOCK", "m_strInstrumentID": SYMBOL}
+                order = rt._normalize_order(dict(raw, order_id="L1", order_sys_id="S1", remark=TAG))
+                norm = rt._normalize_deal(dict(raw, order_id="L1", trade_id="T1"))
+                rt._order_cache.observe(order)
+
+                def emit(source, row):
+                    if source == "pull":
+                        return rt._emit_pull_deal(row)
+                    return rt._emit_deal_norm(row, source)
+
+                self.assertTrue(emit(first, norm))
+                self.assertIsNone(norm["order_sys_id"])
+                self.assertEqual(rt.link.retx[-1][2]["order_sys_id"], "S1")
+                rt._order_cache.observe(dict(order, order_id="L2", order_sys_id="S2"))
+                self.assertFalse(emit(second, dict(norm)))
+                self.assertEqual([entry[1] for entry in rt.link.retx], [MSG_TRADE])
+
+    def test_order_error_dedup_keeps_raw_remark_when_cache_changes(self):
+        rt, _ = self._runtime()
+        _remember_tag(rt.dispatcher.journal)
+        raw = {"accountID": "acct-A", "account_type": "STOCK", "m_strInstrumentID": SYMBOL}
+        order = rt._normalize_order(dict(raw, order_id="L1", order_sys_id="S1", remark=TAG))
+        reject = dict(raw, order_id="L1")
+        rt._order_cache.observe(order)
+        self.assertTrue(rt._handle_order_error(reject, "error", source="hook"))
+        self.assertEqual(rt.link.retx[-1][2]["remark"], TAG)
+        rt._order_cache.observe(dict(order, order_id="L2", order_sys_id="S2"))
+        self.assertFalse(rt._handle_order_error(reject, "error", source="cache"))
+        self.assertEqual([entry[1] for entry in rt.link.retx], [MSG_ORDER_ERROR])
+
     def test_readonly_coalescing_resident_bridge_ttl_and_config_opt_out(self):
         for mode, enabled in (("resident", True), ("bridge", True), ("resident", False)):
             with self.subTest(mode=mode, enabled=enabled):
@@ -350,6 +472,39 @@ class TestPhase1aRuntime(unittest.TestCase):
                 self.assertEqual(responses[1]["e"]["code"], E_DEADLINE_EXCEEDED)
                 self.assertEqual(responses[5]["e"]["code"], E_INVALID_PARAM)
                 self.assertEqual(responses[2]["p"], responses[3]["p"])
+
+    def test_bridge_readonly_coalescing_does_not_cross_order(self):
+        rt, _ = self._runtime("bridge")
+        conn = self._live(rt)
+        dsp = rt.dispatcher
+        p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+        balance = [100]
+        calls = []
+
+        def query(*args):
+            calls.append("query")
+            return [{"m_dAvailable": balance[0]}]
+
+        def cancel(*args):
+            calls.append("cancel")
+            balance[0] -= 10
+            return True
+
+        for req_id in (1, 2):
+            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
+        dsp.submit(conn, _rpc_env(3, "cancel_order", dict(p, broker_order_id="B", cancel_key="C")))
+        for req_id in (4, 5):
+            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
+        with mock.patch.object(rt.backend, "get_trade_detail_data", side_effect=query):
+            with mock.patch.object(rt.backend, "cancel", side_effect=cancel):
+                self.assertEqual(dsp.drain_bridge(budget_ms=1000), 3)
+        self.assertEqual(calls, ["query", "cancel", "query"])
+        balances = {
+            item.req_id: result["account"]["available"]
+            for item, ok, result, _, _, _ in dsp._bridge_done_q
+            if ok and item.req_id != 3
+        }
+        self.assertEqual(balances, {1: 100, 2: 100, 4: 90, 5: 90})
 
     def test_readonly_groups_do_not_cross_connection_generation_or_sid(self):
         rt, host = self._runtime()
@@ -438,6 +593,29 @@ class TestPhase1aRuntime(unittest.TestCase):
         qmt_agent.on_order(new_host, {}, agent_id=new.config.agent_id)
         self.assertEqual(len(new._hook_inbox), 1)
 
+    def test_same_context_rerun_reuses_loggers_and_does_not_warn_of_collision(self):
+        first, host = self._boot("rerun", owner_tag="same-module#1")
+        second, _ = self._boot("rerun", host=host, owner_tag="same-module#2")
+        self.assertEqual(second.log.name, "qmt_agent.agent." + second.config.agent_id)
+        self.assertIs(first.log, second.log)
+        self.assertIs(first.pump.log, second.pump.log)
+        self.assertNotIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in second._pending_alerts])
+
+        # Context identity, not the owner token, distinguishes a live same-ID collision.
+        third, _ = self._boot("rerun", owner_tag="same-module#2")
+        self.assertIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in third._pending_alerts])
+
+    def test_stopping_bridge_predecessor_does_not_warn_of_collision(self):
+        skip_logging = mock.patch.object(qmt_agent.AgentRuntime, "_setup_logging")
+        skip_link = mock.patch.object(qmt_agent.AgentLink, "start")
+        with skip_logging, skip_link, mock.patch("qmt_agent.threading.Thread"):
+            old, old_host = self._boot("stopping-rerun", dispatch_mode="bridge", owner_tag="same-module#1")
+            old.begin_shutdown()
+            self.assertIs(qmt_agent._get_process_registry()[old.config.agent_id], old)
+            new, new_host = self._boot("stopping-rerun", owner_tag="same-module#2")
+        self.assertIsNot(old_host, new_host)
+        self.assertNotIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in new._pending_alerts])
+
     def test_resident_connect_mode_loopback_register_and_default_blocking(self):
         for mode in ("nonblocking", "auto", "blocking"):
             with self.subTest(mode=mode):
@@ -511,6 +689,33 @@ class TestOrderCallbackCache(unittest.TestCase):
         cache.backfill(old_deal)
         self.assertNotIn("remark", old_deal)
 
+    def test_broker_ids_alone_are_enough_to_mark_tag_split(self):
+        journal = DispatchJournal()
+        _remember_tag(journal)
+        cache = OrderCallbackCache(journal, capacity=1)
+        domain = {"account_type": "STOCK", "broker_account_id": "A", "exchange": "SH", "symbol": SYMBOL}
+        cache.observe(dict(domain, order_sys_id="B1", remark=TAG))
+        first = dict(domain, order_sys_id="B1")
+        cache.backfill(first)
+        self.assertEqual(first["remark"], TAG)
+
+        cache.observe(dict(domain, order_sys_id="B2", remark=TAG))
+        child = dict(domain, order_sys_id="B2")
+        cache.backfill(child)
+        self.assertNotIn("remark", child)
+
+    def test_complete_row_merges_complementary_index_entries(self):
+        journal = DispatchJournal()
+        _remember_tag(journal)
+        cache = OrderCallbackCache(journal)
+        domain = {"account_type": "STOCK", "broker_account_id": "A", "exchange": "SH", "symbol": SYMBOL}
+        cache.observe(dict(domain, order_id="L1", remark=TAG))
+        cache.observe(dict(domain, order_sys_id="B1"))
+        cache.observe(dict(domain, order_id="L1", order_sys_id="B1"))
+        self.assertEqual(len(cache._rows), 1)
+        for row in (dict(domain, order_id="L1"), dict(domain, order_sys_id="B1")):
+            cache.backfill(row)
+            self.assertEqual((row["order_id"], row["order_sys_id"], row["remark"]), ("L1", "B1", TAG))
 
     def test_evicted_split_evidence_cannot_be_reused_and_new_tags_still_backfill(self):
         journal = DispatchJournal()

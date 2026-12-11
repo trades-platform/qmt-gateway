@@ -474,7 +474,10 @@ class AgentLink(object):
             retx_low = self.retx[0][0] if self.retx else aseq_head
             retx_overflow = self.retx_overflow
         caps = list(self.rt.backend.capabilities())
-        caps.extend(cap for cap in ("readonly_coalesce", "readonly_ttl") if cap not in caps)
+        if self.config.readonly_coalesce and "readonly_coalesce" not in caps:
+            caps.append("readonly_coalesce")
+        if "readonly_ttl" not in caps:
+            caps.append("readonly_ttl")
         if msgpack_available() and "msgpack" not in caps:
             caps.append("msgpack")
         if self.config.account_type_in_callbacks and "account_type_in_callbacks" not in caps:
