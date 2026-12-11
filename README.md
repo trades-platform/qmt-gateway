@@ -58,7 +58,7 @@ Unzip into `C:\qgw\agent`, configure `agent.json` (see `config/agent.example.jso
 - Heartbeats keep the existing wire format: `gil_lag_p99_ms` now carries the pump tick jitter p99 (`mode: "resident"`); `PUMP_JITTER` / `DISPATCH_SLOW` alerts flag degradation.
 - Before the first production run, paste `tools/qmt_probe/probe_resident_init.py` into the target terminal (Step 0, default 300s) and post its `[PROBE_RESIDENT] ===== SUMMARY` block to Issue #4.
 - Deployment rules (#7): start QMT through the hook launcher (or use the `npipe://` transport below on the same host) that disables `utils!isAllowedIP` TCP enforcement, verify the `[qmt_agent] boot ... bundle_sha=...` fingerprint line in the QMT log window after pasting (the engine may run a cached strategy file), and stop the old strategy before pasting a new one.
-- `bridge` / `direct` remain available for compatibility (`zmq+tcp://` requires one of them because the ZMQ transport needs an I/O thread).
+- `bridge` / `direct` remain available for compatibility.
 
 ### Same-Host Named Pipe Transport (`npipe://`, Windows)
 
