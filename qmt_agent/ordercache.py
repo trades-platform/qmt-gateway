@@ -21,6 +21,13 @@ def _domain(row):
     return (row.get("account_type") or "", row.get("broker_account_id") or "", exchange, symbol)
 
 
+def _merge_fields(left, right):
+    """Merge complementary fields, returning None if both rows supply different values."""
+    if any(a and b and a != b for a, b in zip(left, right)):
+        return None
+    return tuple(a or b for a, b in zip(left, right))
+
+
 class OrderCallbackCache(object):
     def __init__(self, journal, capacity=4096, today=None):
         self._journal = journal
@@ -41,7 +48,7 @@ class OrderCallbackCache(object):
         business_day = row.get("insert_date") or row.get("trade_date")
         return not business_day or business_day >= day
 
-    def _unambiguous_tag(self, tag, local_id=None):
+    def _unambiguous_tag(self, tag, ids=None):
         """Keep split evidence with the bounded dispatch journal, even when the order row is evicted."""
         if not tag or not re.fullmatch(r"[0-9A-Z]{11}", tag):
             return False
@@ -52,17 +59,18 @@ class OrderCallbackCache(object):
                 return False
             evidence = entry.callback_order_ref
             if evidence is None or evidence[0] != self._day:
-                if local_id is None:
+                if ids is None:
                     return False
-                entry.callback_order_ref = (self._day, local_id)
+                entry.callback_order_ref = (self._day, ids)
                 return True
-            first_id = evidence[1]
-            if first_id is None:
+            known_ids = evidence[1]
+            if known_ids is None:
                 return False
-            if local_id and local_id != first_id:
-                entry.callback_order_ref = (self._day, None if first_id else local_id)
-                return not first_id
-            return True
+            if ids is None:
+                return True
+            merged = _merge_fields(known_ids, ids)
+            entry.callback_order_ref = (self._day, merged)
+            return merged is not None
 
     @staticmethod
     def _keys(domain, local_id, broker_id):
@@ -82,6 +90,22 @@ class OrderCallbackCache(object):
             if not bucket:
                 del self._index[key]
 
+    def _merge_matches(self, matches, fields):
+        if len(matches) == 2:
+            local_id, broker_id, _tag = fields
+            # Only a row carrying both IDs can unite two previously disjoint index entries.
+            if not local_id or not broker_id or {self._rows[seq][1:3] for seq in matches} != {
+                (local_id, ""), ("", broker_id),
+            }:
+                return None
+        elif len(matches) != 1:
+            return None
+        for seq in matches:
+            fields = _merge_fields(fields, self._rows[seq][1:])
+            if fields is None:
+                return None
+        return fields
+
     def observe(self, row):
         domain = _domain(row)
         local_id = _order_id(row.get("order_id"))
@@ -92,25 +116,20 @@ class OrderCallbackCache(object):
             if not self._current_day(row) or not keys or not all(domain):
                 return
             matches = self._matches(keys)
-            seq = None
             for match in matches:
-                old = self._rows[match]
-                if old == (domain, local_id, broker_id, tag):
-                    self._unambiguous_tag(tag, local_id)
+                if self._rows[match] == (domain, local_id, broker_id, tag):
+                    self._unambiguous_tag(tag, (local_id, broker_id))
                     self._rows.move_to_end(match)
                     return
-            if len(matches) == 1:
-                candidate = next(iter(matches))
-                _, old_local, old_broker, old_tag = self._rows[candidate]
-                if all(not new or not old or new == old for new, old in (
-                    (local_id, old_local), (broker_id, old_broker), (tag, old_tag),
-                )):
-                    seq = candidate
-                    local_id, broker_id, tag = local_id or old_local, broker_id or old_broker, tag or old_tag
-                    self._remove(seq)
-            if seq is None:
+            merged = self._merge_matches(matches, (local_id, broker_id, tag))
+            if merged is None:
                 seq = next(self._seq)
-            self._unambiguous_tag(tag, local_id)
+            else:
+                seq = min(matches)
+                local_id, broker_id, tag = merged
+                for match in matches:
+                    self._remove(match)
+            self._unambiguous_tag(tag, (local_id, broker_id))
             self._rows[seq] = (domain, local_id, broker_id, tag)
             for key in self._keys(domain, local_id, broker_id):
                 self._index.setdefault(key, set()).add(seq)

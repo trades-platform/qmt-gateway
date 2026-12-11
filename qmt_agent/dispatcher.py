@@ -404,6 +404,9 @@ class Dispatcher(object):
                             item.duplicates.append(peer)
                         else:
                             skipped.append(peer)
+                            # Keep the FIFO boundary: a later read must see an intervening order RPC.
+                            if peer.prio < item.prio:
+                                break
                     self._br_queue.extendleft(reversed(skipped))
 
             if need_api_lock:

@@ -729,7 +729,7 @@ def m_subscribe_quote(rt, p):
         if committed:
             subscribed[sym] = sub_id
         else:
-            rt.backend.unsubscribe_quote(sub_id)
+            _release_uncommitted_quote(rt, sub_id)
     _clear_quote_fingerprints(rt, list(subscribed))
     out = {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
     if failed:
@@ -764,6 +764,13 @@ def m_unsubscribe_quote(rt, p):
         rt.link.drop_quote_lo(unsubscribed)
         _clear_quote_fingerprints(rt, unsubscribed)
     return {"unsubscribed": unsubscribed, "aseq_at": aseq_at}
+
+
+def _release_uncommitted_quote(rt, sub_id):
+    try:
+        rt.backend.unsubscribe_quote(sub_id)
+    except Exception:
+        rt.log.debug("unsubscribe uncommitted quote %s failed", sub_id, exc_info=True)
 
 
 def _clear_quote_fingerprints(rt, symbols):
@@ -848,7 +855,7 @@ def m_subscribe_whole_quote(rt, p):
                 rt.whole_quote_sub_id = sub_id
                 rt.whole_quote_codes = norm_codes
         if not committed:
-            rt.backend.unsubscribe_quote(sub_id)
+            _release_uncommitted_quote(rt, sub_id)
     return {"sub_id": rt.whole_quote_sub_id, "aseq_at": aseq_at}
 
 
