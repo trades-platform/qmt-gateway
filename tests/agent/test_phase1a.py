@@ -6,6 +6,7 @@ import errno
 import logging
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -746,51 +747,108 @@ class TestPhase1aConnect(unittest.TestCase):
                 transport.begin_connect(mono() + 1)
                 self.assertEqual(transport._connect_addrs[0][0], family)
                 transport.close("test")
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as not_listening:
-                not_listening.bind(("127.0.0.1", 0))
-                transport = SyncTcpTransport(*not_listening.getsockname())
-                self.addCleanup(transport.close, "test")
-                transport.begin_connect(mono() + 1)
-                with self.assertRaisesRegex(ConnectError, "TCP connect failed"):
-                    for _ in range(100):
-                        transport.poll_connect()
-                        time.sleep(0.001)
+        self._loopback_connect(listening=False)
+
+    def test_tcp_one_shot_loopback_success(self):
+        self._loopback_connect(listening=True)
+
+    def _loopback_connect(self, listening):
+        socket_type = socket.socket
+
+        class ClientSocket(socket_type):
+            def connect_ex(self, addr):
+                return super().connect_ex(addr)
+
+        connect_ex = ClientSocket.connect_ex
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(("127.0.0.1", 0))
+            if listening:
+                server.listen(1)
+            transport = SyncTcpTransport(*server.getsockname())
+            self.addCleanup(transport.close, "test")
+            with mock.patch.object(socket, "socket", ClientSocket), \
+                    mock.patch.object(ClientSocket, "connect_ex", autospec=True, side_effect=connect_ex) as call:
+                start = mono()
+                transport.begin_connect(start + 5)
+                try:
+                    while transport.poll_connect() == "pending":
+                        time.sleep(0.01)
+                except ConnectError as exc:
+                    if listening:
+                        raise
+                    self.assertIn(exc.errno, (errno.ECONNREFUSED, 10061))
+                    self.assertLess(mono() - start, 4.5)
+                else:
+                    self.assertTrue(listening, "connected to a non-listening socket")
+                call.assert_called_once()
 
     def test_tcp_pending_so_error_timeout_and_close(self):
-        cases = ("success", "so_error", "timeout", "close")
+        cases = ("success", "winsock_error", "linux_error", "first_ready", "bad_first",
+                 "late_ready", "timeout", "close", "extended")
         for case in cases:
             with self.subTest(case=case):
                 sock = mock.Mock()
-                sock.connect_ex.side_effect = (errno.EINPROGRESS, 0 if case == "success" else 10022)
-                sock.getsockopt.side_effect = (0, 10061)
-                with mock.patch.object(transport_tcp, "mono", return_value=1) as clock:
-                    with mock.patch.object(socket, "socket", return_value=sock):
-                        with mock.patch.object(transport_tcp, "apply_tcp_sockopts") as sockopts:
-                            transport = SyncTcpTransport("127.0.0.1", 7101)
-                            transport.begin_connect(2)
+                sock.connect_ex.return_value = 10022 if case == "bad_first" else 10035
+                sock.getsockopt.return_value = 0
+                pending = ([], [], [])
+                writable = ([], [sock], [])
+                exceptional = ([], [], [sock])
+                with mock.patch.object(transport_tcp, "mono", return_value=1) as clock, \
+                        mock.patch.object(socket, "socket", return_value=sock), \
+                        mock.patch.object(select, "select", return_value=pending) as poll, \
+                        mock.patch.object(transport_tcp, "apply_tcp_sockopts") as sockopts:
+                    transport = SyncTcpTransport("127.0.0.1", 7101)
+                    transport.begin_connect(2)
+                    if case == "bad_first":
+                        with self.assertRaises(ConnectError) as failed:
+                            transport.poll_connect()
+                        self.assertEqual(failed.exception.errno, 10022)
+                        poll.assert_not_called()
+                    elif case == "first_ready":
+                        poll.return_value = writable
+                        self.assertEqual(transport.poll_connect(), "connected")
+                    else:
+                        for _ in range(3):
                             self.assertEqual(transport.poll_connect(), "pending")
-                            if case == "success":
-                                self.assertEqual(transport.poll_connect(), "connected")
-                                sockopts.assert_called_once()
-                                sock.settimeout.assert_called_once_with(5.0)
-                            elif case == "so_error":
-                                with self.assertRaises(ConnectError) as failed:
-                                    transport.poll_connect()
-                                self.assertEqual(failed.exception.errno, 10061)
-                            elif case == "timeout":
-                                clock.return_value = 2
-                                with self.assertRaisesRegex(ConnectError, "connect timeout"):
-                                    transport.poll_connect()
-                            else:
+                        sock.getsockopt.assert_not_called()
+                        if case in ("success", "late_ready"):
+                            if case == "late_ready":
+                                clock.return_value = 3
+                            poll.return_value = writable
+                            self.assertEqual(transport.poll_connect(), "connected")
+                        elif case in ("winsock_error", "linux_error"):
+                            poll.return_value = exceptional if case == "winsock_error" else writable
+                            sock.getsockopt.return_value = 10061 if case == "winsock_error" else errno.ECONNREFUSED
+                            with self.assertRaises(ConnectError) as failed:
+                                transport.poll_connect()
+                            self.assertEqual(failed.exception.errno, sock.getsockopt.return_value)
+                        elif case == "timeout":
+                            clock.return_value = 2
+                            with self.assertRaisesRegex(ConnectError, "connect timeout"):
+                                transport.poll_connect()
+                        elif case == "close":
+                            def close_during_poll(*args):
                                 transport.close("test")
-                                with self.assertRaisesRegex(ConnectError, "closed during connect"):
-                                    transport.poll_connect()
-                            transport.close("cleanup")
-                            sock.close.assert_called_once()
+                                raise ValueError("negative fd")
+                            poll.side_effect = close_during_poll
+                            with self.assertRaisesRegex(ConnectError, "closed during connect"):
+                                transport.poll_connect()
+                        else:
+                            transport.extend_connect_deadline(0.5)
+                            clock.return_value = 2.25
+                            self.assertEqual(transport.poll_connect(), "pending")
+                    if case in ("success", "late_ready", "first_ready"):
+                        sockopts.assert_called_once()
+                        sock.settimeout.assert_called_once_with(5.0)
+                    if case in ("success", "late_ready", "first_ready", "winsock_error", "linux_error"):
+                        sock.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ERROR)
+                    sock.connect_ex.assert_called_once()
+                    transport.close("cleanup")
+                    sock.close.assert_called_once()
 
     def test_next_tcp_address_reuses_the_same_deadline(self):
         refused, working = mock.Mock(), mock.Mock()
-        refused.connect_ex.return_value = errno.ECONNREFUSED
+        refused.connect_ex.return_value = 10022
         refused.getsockopt.return_value = errno.ECONNREFUSED
         working.connect_ex.return_value = 0
         candidates = [
@@ -806,6 +864,7 @@ class TestPhase1aConnect(unittest.TestCase):
                     self.assertEqual(transport.poll_connect(), "pending")
                     self.assertEqual(transport.poll_connect(), "connected")
                     refused.close.assert_called_once()
+                    refused.connect_ex.assert_called_once_with(("127.0.0.1", 1))
                     working.connect_ex.assert_called_once_with(("127.0.0.1", 2))
 
     def test_hostname_resolution_cache_expires_after_300_seconds(self):
@@ -847,22 +906,26 @@ class TestPhase1aConnect(unittest.TestCase):
                         clock.return_value = 11
                         with self.assertRaisesRegex(ConnectError, "connect timeout"):
                             timed.poll_connect()
-                        self.assertEqual(open_pipe.call_count, 2)
+                        self.assertEqual(open_pipe.call_count, 3)
                         clock.return_value = 10
 
                         active = SyncNamedPipeTransport("phase1a-busy", pipe_io=io)
                         self.addCleanup(active.close, "test")
                         active.begin_connect(11)
                         self.assertEqual(active.poll_connect(), "pending")
+                        active.extend_connect_deadline(0.5)
+                        clock.return_value = 11.25
+                        self.assertEqual(active.poll_connect(), "pending")
                         server.accept()
+                        clock.return_value = 12
                         self.assertEqual(active.poll_connect(), "connected")
-                        self.assertEqual(open_pipe.call_count, 4)
+                        self.assertEqual(open_pipe.call_count, 6)
 
                         missing = SyncNamedPipeTransport("phase1a-absent", pipe_io=io)
                         missing.begin_connect(11)
                         with self.assertRaisesRegex(ConnectError, "gateway npipe not listening"):
                             missing.poll_connect()
-                        self.assertEqual(open_pipe.call_count, 5)
+                        self.assertEqual(open_pipe.call_count, 7)
                 wait.assert_not_called()
                 active.close("test")
                 holder.close("test")

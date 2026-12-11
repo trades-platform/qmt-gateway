@@ -146,7 +146,7 @@ class ThreadedDualPriorityScheduler(object):
 
 
 class OutboundBuffer(object):
-    """Single-thread two-tier outbound buffer for the resident pump (Issue #4, no threads, no select).
+    """Single-thread two-tier outbound buffer for the resident pump (Issue #4, nonblocking sends on the pump thread).
 
     - HI FIFO (register / rpc_resp / reliable ev / hb / alert / bye) with the same ``hi_max_bytes``
       overflow contract as ThreadedDualPriorityScheduler.push_hi (False => caller disconnects).

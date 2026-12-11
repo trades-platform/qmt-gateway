@@ -1,4 +1,4 @@
-"""Static boundary and architecture invariant checks (T-STA-01..11)."""
+"""Static boundary and architecture invariant checks (T-STA-01..12)."""
 
 from __future__ import annotations
 
@@ -475,3 +475,71 @@ def test_sta_11_gateway_npipe_win32_code_is_platform_guarded() -> None:
         "import ctypes as c\nc.WinDLL('k')\n",
     ):
         assert _win32_guard_violations(ast.parse(bad)), f"expected T-STA-11 violation for {bad!r}"
+
+
+_SELECT_MODULES = {"select", "selectors"}
+
+
+def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
+    violations = []
+
+    def visit(node, function=None, parent=None, grandparent=None):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        inside = allowed is not None and function == allowed
+        bad = False
+        if isinstance(node, ast.ImportFrom):
+            bad = (node.module or "").split(".")[0] in _SELECT_MODULES
+        elif isinstance(node, ast.Import):
+            bad = any(a.name.split(".")[0] in _SELECT_MODULES
+                      and not (inside and a.name == "select" and a.asname is None) for a in node.names)
+        elif isinstance(node, ast.Name) and node.id == "select":
+            bad = not (inside and isinstance(parent, ast.Attribute) and parent.attr == "select"
+                       and isinstance(grandparent, ast.Call) and grandparent.func is parent)
+        elif isinstance(node, ast.Call):
+            callee = getattr(node.func, "attr", getattr(node.func, "id", None))
+            args = node.args
+            if callee in ("import_module", "__import__") and args and isinstance(args[0], ast.Constant):
+                mod = args[0].value
+                bad = isinstance(mod, str) and mod.split(".")[0] in _SELECT_MODULES
+            if (callee == "select" and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "select"):
+                bad = not (inside and len(args) == 4 and not node.keywords
+                           and isinstance(args[0], ast.List) and not args[0].elts
+                           and isinstance(args[3], ast.Constant)
+                           and type(args[3].value) in (int, float) and args[3].value == 0)
+        if bad:
+            violations.append(node.lineno)
+        for child in ast.iter_child_nodes(node):
+            visit(child, function, node, parent)
+
+    visit(tree)
+    return violations
+
+
+@pytest.mark.contract
+def test_sta_12_select_only_for_nonblocking_tcp_connect() -> None:
+    for path in _py_files(AGENT_DIR):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tcp = path == AGENT_DIR / "transport_tcp.py"
+        assert not _select_violations(tree, "_poll_inflight" if tcp else None), path
+        if tcp:
+            calls = [n.func for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
+            assert sum(f.attr == "select" and isinstance(f.value, ast.Name) and f.value.id == "select"
+                       for f in calls) == 1
+            assert sum(f.attr == "connect_ex" for f in calls) == 1
+
+
+@pytest.mark.contract
+def test_sta_12_guard_self_check() -> None:
+    def wrap(body):
+        return "def _poll_inflight(self, s):\n    " + body.replace("\n", "\n    ")
+
+    assert not _select_violations(ast.parse(wrap("import select\nreturn select.select([], [s], [s], 0)")),
+                                  "_poll_inflight")
+    for source in ("import select", "from select import select", "import selectors",
+                   "def other():\n    import select", "def other():\n    select.select([], [s], [s], 0)",
+                   wrap("select.poll()"), wrap("select.select([s], [], [], 0.5)"),
+                   wrap("select.select([], [s], [s], t)"), wrap("select.select([], [s], [s], timeout=0)"),
+                   wrap('importlib.import_module("select")'), wrap("f = select")):
+        assert _select_violations(ast.parse(source), "_poll_inflight"), source
