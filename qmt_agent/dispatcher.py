@@ -250,18 +250,28 @@ class Dispatcher(object):
 
     # ---- Resident single-thread pump API (Issue #4): heap is drained in-place by the init thread ----
 
-    def peek_resident(self):
+    def peek_resident(self, min_prio=None):
         """Return the highest-priority queued item without removing it (None when empty)."""
         with self._dir_cv:
             if not self._dir_heap:
                 return None
-            return self._dir_heap[0][2]
+            if min_prio is None:
+                return self._dir_heap[0][2]
+            entry = min((e for e in self._dir_heap if e[0] >= min_prio), default=None)
+            return None if entry is None else entry[2]
 
-    def pop_resident(self):
+    def pop_resident(self, seq=None):
         with self._dir_cv:
             if not self._dir_heap:
                 return None
-            _p, _s, item = heapq.heappop(self._dir_heap)
+            if seq is None:
+                _p, _s, item = heapq.heappop(self._dir_heap)
+            else:
+                idx = next((i for i, entry in enumerate(self._dir_heap) if entry[1] == seq), None)
+                if idx is None:
+                    return None
+                _p, _s, item = self._dir_heap.pop(idx)
+                heapq.heapify(self._dir_heap)
             if item.coalesce_key is not None:
                 skipped = []
                 for _ in range(min(COALESCE_SCAN_LIMIT, len(self._dir_heap))):

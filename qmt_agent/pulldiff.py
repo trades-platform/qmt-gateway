@@ -210,6 +210,8 @@ class TradePullDiff(object):
             st = _Acct(a["broker_account_id"], a["account_type"])
             self._accts[(st.baid, st.atype)] = st
             self._by_baid.setdefault(st.baid, []).append(st)
+        self._pull_keys = tuple(self._accts)
+        self._pull_cursor = 0
         self._local_tags = OrderedDict()  # tag -> [acct or None, placed_mono, seen]
         self._alert_at = {}
         self.pulls = 0
@@ -228,20 +230,32 @@ class TradePullDiff(object):
             return None
         return min(st.next_due for st in self._accts.values())
 
-    def maybe_pull(self, now=None):
-        """Pump thread, link live: pull every due account; returns the number of accounts pulled."""
+    def maybe_pull(self, now=None, max_accounts=None):
+        """Pull due accounts. A bounded timer tick rotates so hot accounts cannot starve their peers."""
         if not self.enabled:
             return 0
         now = self.clock() if now is None else now
         n = 0
-        for st in self._accts.values():
+        if max_accounts is None:
+            for st in self._accts.values():
+                if now >= st.next_due:
+                    self._pull_account(st, now)
+                    n += 1
+            return n
+        count = len(self._pull_keys)
+        for _ in range(count):
+            if n >= max_accounts:
+                break
+            key = self._pull_keys[self._pull_cursor]
+            self._pull_cursor = (self._pull_cursor + 1) % count
+            st = self._accts[key]
             if now >= st.next_due:
                 self._pull_account(st, now)
                 n += 1
         return n
 
     def seed_all(self):
-        """Boot (before the first connect): absorb every existing order/trade into the baseline without emitting."""
+        """Before the first connect: absorb every existing order/trade into the baseline without emitting."""
         if not self.enabled:
             return
         now = self.clock()

@@ -293,7 +293,7 @@ class OutboundBuffer(object):
             return link.encode_quote_rows(conn, rows)
         return link.encode_state(conn, state)
 
-    def _next_payload(self, link, conn, whole_budget):
+    def _next_payload(self, link, conn, whole_budget, allow_low=True):
         """Return the next encoded payload (without length header) by priority, or None when idle."""
         while self.hi and not self.closed:
             try:
@@ -304,7 +304,7 @@ class OutboundBuffer(object):
             payload = link.encode_hi_item(conn, item)
             if payload is not None:
                 return payload
-        if self.closed:
+        if self.closed or not allow_low:
             return None
         if self._lo_frames:
             try:
@@ -321,7 +321,7 @@ class OutboundBuffer(object):
         return self._pop_lo_payload(link, conn)
 
     def flush_nonblocking(self, transport, link, conn, now, stall_timeout_s, max_bytes=2097152,
-                          max_whole_items=256):
+                          max_whole_items=256, strict_byte_limit=False, allow_low=True):
         """Write pending frames with non-blocking send(); raise TransportClosed on stall >= stall_timeout_s."""
         whole_budget = [max_whole_items]
         sent_total = 0
@@ -330,7 +330,7 @@ class OutboundBuffer(object):
             head = self._tx_head
             off = self._tx_off
             if head is None:
-                payload = self._next_payload(link, conn, whole_budget)
+                payload = self._next_payload(link, conn, whole_budget, allow_low)
                 if payload is None:
                     break
                 try:
@@ -341,7 +341,8 @@ class OutboundBuffer(object):
                 off = 0
                 self._tx_head = head
                 self._tx_off = 0
-            n = transport.send_nonblocking(head[off:])
+            end = off + max_bytes - sent_total if strict_byte_limit else len(head)
+            n = transport.send_nonblocking(head[off:end])
             if n <= 0:
                 break
             progressed = True
