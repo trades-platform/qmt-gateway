@@ -30,6 +30,7 @@ from qmt_agent.constants import (
 )
 from qmt_agent.dispatcher import Dispatcher
 from qmt_agent.downloader import DownloadWorker
+from qmt_agent.driver import BlockingDriver, TimerDriver, cancel_superseded_timer, pump_gate
 from qmt_agent.lease import (
     ABI_VERSION,
     account_keys,
@@ -460,7 +461,16 @@ class AgentRuntime(object):
         self._replaced_local_predecessor = False
         self._predecessor_shutdown_mono = None
         self.pump = None
-        self._hook_inbox = deque()
+        self.driver = None
+        self._register_callback_missing_warned = False
+        self._timer_seed_started = self._timer_seed_done = False
+        self._phase_a_done = self._phase_b_started = False
+        self._phase_b_claims = []
+        self._download_next_mono = 0.0
+        self._hook_inbox = deque()  # Legacy FIFO, preserves blocking/manual wire ordering.
+        self._hook_trade_inbox = deque()
+        self._hook_state_inbox = OrderedDict()
+        self._hook_state_lock = threading.Lock()
         self._hook_quote_inbox = deque(maxlen=HOOK_QUOTE_INBOX_CAP)
         self._hook_dirty = False
         self._hook_errors = 0
@@ -620,17 +630,34 @@ class AgentRuntime(object):
 
     def _register_callback(self):
         arg = self.config.register_callback_arg
-        if arg is not None:
-            self._guard("register_callback", lambda: self.backend.register_callback(arg))
+        if arg is None:
+            return
+        if not self.backend.has_api("register_callback"):
+            if not self._register_callback_missing_warned:
+                self._register_callback_missing_warned = True
+                self.log.warning("register_callback unavailable on this host")
+            return
+        self._guard("register_callback", lambda: self.backend.register_callback(arg))
 
     def on_after_init(self, context_info):
+        if isinstance(self.driver, TimerDriver):
+            if threading.get_ident() == self.main_thread_ident:
+                with pump_gate(self.pump) as allowed:
+                    if allowed and self.pump.lease_active() and self._after_init_hooks():
+                        self.ensure_timer_seed()
+                        self._install_resident_timer()
+        else:
+            self._after_init_hooks()
+
+    def _after_init_hooks(self):
         with registry_lock():
             if self.after_init_seen or self._stopping:
-                return
+                return False
             self.after_init_seen = True
         if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
             self._guard("after_init/set_auto_trade_callback", lambda: self.backend.set_auto_trade_callback(True))
         self._register_callback()
+        return True
 
     def _run_dispatch_guarded(self):
         try:
@@ -641,13 +668,13 @@ class AgentRuntime(object):
     # ---- Resident single-thread mode (Issue #4/#5) ----
 
     def _start_resident(self):
-        """Resident start: no timers, no bridge pump subscriptions, zero threads; the pump owns all I/O."""
+        """The pump owns all resident I/O, on the boot thread, with no helper threads."""
         if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
             try:
                 self.backend.set_auto_trade_callback(True)
             except Exception as exc:
                 self.log.warning("set_auto_trade_callback(True) unavailable (%s); relying on hooks", exc)
-        else:
+        elif self.config.resident_driver != "timer":
             self.log.warning(
                 "resident mode with trade_callback_mode='hooks': trade events rely on opportunistic hooks only"
             )
@@ -656,11 +683,44 @@ class AgentRuntime(object):
             self.log.info("bridge_pump_symbols ignored in resident mode (quotes use get_full_tick fallback)")
         self.main_timer = False
         self.main_timer_reused = False
+        self.link.on_whole_row = self._on_whole_row
+        self._prepare_resident_driver()
+        if isinstance(self.driver, TimerDriver):
+            self._install_resident_timer()
+        else:
+            self._start_trade_pull()
+
+    def _prepare_resident_driver(self):
+        if self.pump is not None:
+            return
         if self.lease_gen is None:
             self.lease_gen = claim_lease(self.config.agent_id)
-        self.link.on_whole_row = self._on_whole_row
-        self._start_trade_pull()
+        if self.main_thread_ident is None:
+            self.main_thread_ident = threading.get_ident()
         self.pump = ResidentPump(self, logger=self.log.getChild("pump"))
+        driver_cls = TimerDriver if self.config.resident_driver == "timer" else BlockingDriver
+        self.driver = driver_cls(self.pump)
+
+    def _install_resident_timer(self):
+        self.driver.install(self._register_resident_run_time)
+        self.config.resident_blocking = self.driver.fallback == "blocking"
+
+    def _register_resident_run_time(self):
+        ctx_ref = self.backend.context_ref()
+        if not _timer_already_registered(ctx_ref, "qgw_bridge_tick"):
+            self.backend.register_timer("qgw_bridge_tick", self.config.timer_fallback_period)
+            _mark_timer_registered(ctx_ref, "qgw_bridge_tick")
+        else:
+            self.main_timer_reused = True
+        self.main_timer = True
+
+    def ensure_timer_seed(self):
+        """M thread only; a reentrant tick during seed must not begin connecting."""
+        if not self._timer_seed_started:
+            self._timer_seed_started = True
+            self._start_trade_pull()
+            self._timer_seed_done = True
+        return self._timer_seed_done
 
     def _start_trade_pull(self):
         """Seed the pull-diff baseline synchronously before the first connect (no gateway RPC can race it)."""
@@ -685,20 +745,30 @@ class AgentRuntime(object):
         """Resident mode: block the calling (big-QMT init) thread in the pump until stopped or superseded."""
         if not self.is_resident:
             raise RuntimeError("run_forever() requires dispatch_mode='resident'")
+        if self.config.resident_driver == "timer":
+            if not self.config.resident_blocking:
+                raise RuntimeError("timer driver: init must return")
+            self.ensure_timer_seed()
+            return BlockingDriver(self.pump).run_forever()
         if not self._started:
             self.start()
-        return self.pump.run_forever()
+        return self.driver.run_forever()
 
     def pump_once(self, timeout_s=None):
         """Resident mode: run exactly one pump tick (tests and custom drivers); False once stopped/superseded."""
         if not self.is_resident:
             raise RuntimeError("pump_once() requires dispatch_mode='resident'")
+        if self.config.resident_driver == "timer":
+            raise RuntimeError("timer driver: use the host timer callback")
         if not self._started:
             self.start()
         return self.pump.pump_once(timeout_s)
 
-    def resident_chores(self):
+    def resident_chores(self, deadline=None, throttled=False):
         """Low-priority pump duties executed when the RPC heap is empty (deferred alerts flush every tick)."""
+        if deadline is not None:
+            self._timer_chores(deadline, throttled)
+            return
         if self.downloader is not None and self.config.download_thread == "main":
             self._guard("download_step", self.downloader.step_main)
         if self.orphans_pending():
@@ -715,6 +785,23 @@ class AgentRuntime(object):
         self.flush_log_buffer(LOG_FILE_FLUSH_PER_TICK)
         self._expire_hot_orders()
         self._purge_dedup_tables(DEDUP_PURGE_PER_TICK)
+
+    def _timer_chores(self, deadline, throttled):
+        now = mono()
+        if (not throttled and now >= self._download_next_mono and now < deadline
+                and self.downloader is not None):
+            self._download_next_mono = now + self.config.download_main_interval_s
+            self._guard("download_step", self.downloader.step_main)
+        now = mono()
+        if now < deadline and self.orphans_pending():
+            self._guard("reclaim_orphans", lambda: self.reclaim_orphans(min(now + 0.001, deadline), max_items=4))
+        if mono() < deadline and self.config.log_console_level != "OFF":
+            self._guard("pump_console", self.pump_console)
+        if mono() < deadline:
+            self.flush_log_buffer(16)
+        if mono() < deadline:
+            self._expire_hot_orders()
+            self._purge_dedup_tables(32)
 
     def flush_log_buffer(self, max_records=LOG_FILE_FLUSH_PER_TICK):
         """Resident: write up to max_records buffered log records to the file sink (never holds agent locks)."""
@@ -793,15 +880,33 @@ class AgentRuntime(object):
         except Exception as exc:
             self._defer_hook_error(label, exc)
             return
-        self._hook_inbox.append((kind, payload))
+        if self.config.resident_driver == "timer" and not self.config.resident_blocking:
+            if kind == "state":
+                etype, ckey, norm = payload
+                with self._hook_state_lock:
+                    self._hook_state_inbox[(etype, ckey)] = norm
+            else:
+                self._hook_trade_inbox.append((kind, payload))
+        else:
+            self._hook_inbox.append((kind, payload))
         self._hook_dirty = True
 
-    def process_hook_inbox(self, max_items):
+    def process_state_inbox(self, max_items, deadline):
+        for _ in range(max_items):
+            if mono() >= deadline or self._stopping:
+                break
+            with self._hook_state_lock:
+                if not self._hook_state_inbox:
+                    break
+                (etype, ckey), norm = self._hook_state_inbox.popitem(last=False)
+            self._guard("hook_state", lambda: self._emit_state(etype, ckey, norm))
+
+    def process_hook_inbox(self, max_items, deadline=None):
         """Pump-thread drain of opportunistic hook events (cache_poll: trade hooks only wake the pump)."""
-        inbox = self._hook_inbox
+        inbox = self._hook_inbox if deadline is None else self._hook_trade_inbox
         cache_only = self.config.trade_callback_mode == "cache_poll"
         n = 0
-        while inbox and n < max_items:
+        while inbox and n < max_items and (deadline is None or (mono() < deadline and not self._stopping)):
             try:
                 kind, payload = inbox.popleft()
             except IndexError:
@@ -949,6 +1054,11 @@ class AgentRuntime(object):
             except Exception:
                 pass
 
+    def _log_lifecycle(self, level, msg, *args):
+        if self._log_handler is None and self._log_ring is not None and self.log.isEnabledFor(level):
+            self._log_ring.handle(self.log.makeRecord(self.log.name, level, "", 0, msg, args, None))
+        self.log.log(level, msg, *args)
+
     def _close_logging(self):
         """Stop QueueListener and explicitly close RotatingFileHandler (prevents Windows WinError 32)."""
         with self._log_lock:
@@ -1049,17 +1159,18 @@ class AgentRuntime(object):
 
     def _append_orphans(self, items):
         if not items:
-            return
+            return []
         ctx_ref = self.backend.context_ref()
+        entries = [(seq, ctx_ref, layer) for seq, layer in items]
         with _get_orphan_lock():
             ledger = _get_orphan_ledger()
             lst = ledger.setdefault(self.config.agent_id, [])
-            for seq, layer in items:
-                lst.append((seq, ctx_ref, layer))
+            lst.extend(entries)
             if len(lst) > ORPHAN_LEDGER_CAP:
                 overflow = len(lst) - ORPHAN_LEDGER_CAP
                 del lst[:overflow]
                 self.orphan_subs_discarded += overflow
+        return entries
 
     def reclaim_orphans(self, deadline, min_items=0, max_items=None):
         """Reclaim same-ContextInfo orphan subscriptions within budget; discard foreign ContextInfo entries (§3.3)."""
@@ -1140,8 +1251,95 @@ class AgentRuntime(object):
             )
         return processed
 
+    def _begin_timer_shutdown(self, reason, release_deadline):
+        # Publish the phase B handoff only after transports are closed and the ledger is ready.
+        with registry_lock():
+            first = not self._stopping
+            if first:
+                self._stopping = True
+                revoke_lease(self.config.agent_id, up_to_gen=self.lease_gen)
+                note_stop(self.config.agent_id, self)
+                unregister_runtime(self)
+                release_accounts(self)
+        owner = threading.get_ident() == self.main_thread_ident
+        if first:
+            self.link.begin_shutdown(reason)
+            self.dispatcher.stop()
+            if self.downloader is not None:
+                self.downloader.stop()
+            if not owner:
+                self._phase_b_claims = self._append_orphans(self._collect_and_clear_quote_subs())
+            self._detach_logging()
+            self._phase_a_done = True
+        if owner:
+            cancel_source = "supersede" if reason == "reboot" else ("self" if reason == "superseded" else "stop")
+            self.finish_timer_shutdown(cancel_source, release_deadline)
+        return None
+
+    def finish_timer_shutdown(self, cancel_source, deadline=None):
+        if not self._phase_a_done or threading.get_ident() != self.main_thread_ident:
+            return False
+        if self._phase_b_started:
+            return self.pump.finalized
+        self._phase_b_started = True
+        if deadline is None:
+            deadline = mono() + self.config.quote_release_budget_ms / 1000.0
+        if cancel_source == "stop":
+            self.driver.stop_cancel()
+        elif cancel_source == "self":
+            self.driver._self_cancel()
+        try:
+            self.pump._disconnect("shutdown", quiet=True)
+            self._release_timer_claims(deadline)
+            self._append_orphans(self.release_quote_subs(deadline))
+            newer = _get_process_registry().get(self.config.agent_id)
+            if (newer is None or newer is self) and mono() < deadline and self.orphans_pending():
+                self.reclaim_orphans(deadline)
+        except Exception:
+            self.log.exception("timer finalize: quote subscription release failed")
+        finally:
+            self.pump.finalized = True
+            if self.pump.exit_reason is None:
+                self.pump.exit_reason = self.pump._lease_exit_reason()
+            self.finalize_resident()
+        return True
+
+    def _release_timer_claims(self, deadline):
+        if not self._phase_b_claims:
+            return
+        # The ledger may already be owned by the next generation's reclaim. Match by identity,
+        # never by seq/context equality: the host can reuse a subscription number.
+        claims, self._phase_b_claims = self._phase_b_claims, []
+        claimed_ids = {id(entry) for entry in claims}
+        with _get_orphan_lock():
+            ledger = _get_orphan_ledger()
+            entries = ledger.get(self.config.agent_id)
+            if not entries:
+                return
+            ready = [entry for entry in entries if id(entry) in claimed_ids]
+            entries[:] = [entry for entry in entries if id(entry) not in claimed_ids]
+            if not entries:
+                ledger.pop(self.config.agent_id, None)
+        for i, (seq, ctx, layer) in enumerate(ready):
+            if mono() >= deadline:
+                with _get_orphan_lock():
+                    ledger = _get_orphan_ledger()
+                    entries = ledger.setdefault(self.config.agent_id, [])
+                    entries[:0] = ready[i:]
+                    if len(entries) > ORPHAN_LEDGER_CAP:
+                        overflow = len(entries) - ORPHAN_LEDGER_CAP
+                        del entries[:overflow]
+                        self.orphan_subs_discarded += overflow
+                break
+            try:
+                self.backend.unsubscribe_seq(seq, layer)
+            except Exception:
+                self.log.debug("release unsubscribe_seq(%s) failed", seq, exc_info=True)
+
     def begin_shutdown(self, reason="shutdown", release_deadline=None):
-        """Non-blocking shutdown initiation; releases quote subs on M thread within budget (§3.3, §5.10)."""
+        """Begin shutdown; resident timer host cleanup runs only on its boot thread."""
+        if isinstance(self.driver, TimerDriver) and not self.config.resident_blocking:
+            return self._begin_timer_shutdown(reason, release_deadline)
         if self._stopping:
             return None
         self._stopping = True
@@ -1260,6 +1458,8 @@ class AgentRuntime(object):
             "abi": ABI_VERSION,
             "lease_gen": self.lease_gen,
             "pump": self.pump.stats() if self.pump is not None else None,
+            "resident_driver": self.config.resident_driver,
+            "driver": self.driver.stats() if self.driver is not None else None,
             "trade_pull": self.pull.stats() if self.pull is not None else None,
             "gateway_url_active": self.link.failover.current_url(),
             "transport_failovers": self.link.failover.failovers,
@@ -1269,7 +1469,7 @@ class AgentRuntime(object):
 
     def _guard(self, label, fn):
         try:
-            fn()
+            return fn()
         except Exception as exc:
             now_m = mono()
             if (now_m - self._err_alert_at) >= 1.0:
@@ -1527,7 +1727,7 @@ class AgentRuntime(object):
             emsg = ""
         return obj, emsg
 
-    def _drain_trade_callback_caches(self):
+    def _drain_trade_callback_caches(self, max_items=HYBRID_TICK_MAX_ITEMS, deadline=None):
         """Drain QMT callback caches into _cb_backlog and process at most 200 items per tick (§5.5)."""
         acquired = False
         can_drain = True
@@ -1537,6 +1737,9 @@ class AgentRuntime(object):
         if can_drain:
             try:
                 for kind in ("order", "deal", "ordererror"):
+                    if deadline is not None and (mono() >= deadline or self._stopping):
+                        self._hook_dirty = True  # An unread cache should be serviced next tick.
+                        break
                     try:
                         items = self.backend.drain_callback_cache(kind) or []
                     except Exception:
@@ -1549,7 +1752,9 @@ class AgentRuntime(object):
                     self.dispatcher.api_lock.release()
 
         processed = 0
-        while self._cb_backlog and processed < HYBRID_TICK_MAX_ITEMS:
+        while self._cb_backlog and processed < max_items:
+            if deadline is not None and (mono() >= deadline or self._stopping):
+                break
             kind, obj = self._cb_backlog.popleft()
             processed += 1
             if kind == "order":
@@ -1562,6 +1767,8 @@ class AgentRuntime(object):
                     "cache_order_error",
                     lambda o=oargs, m=emsg: self._handle_order_error(o, m, source="cache"),
                 )
+
+        return processed
 
     def _legacy_trade_hooks_enabled(self):
         return self.config.trade_callback_mode != "cache_poll"
@@ -1633,7 +1840,8 @@ class AgentRuntime(object):
     def on_tick_main(self, context_info):
         """M-thread periodic pipeline: bridge drain, orphan reclaim, hybrid cache, main download, console (§4.5)."""
         if self.is_resident:
-            # handlebar/run_time are not used in resident mode; the pump owns every periodic duty.
+            if isinstance(self.driver, TimerDriver) and not self.config.resident_blocking:
+                self.driver.assist()
             return
         self._maybe_drain_bridge()
         if self.orphans_pending():
@@ -1872,11 +2080,19 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
             queue_alert("ACCOUNT_CLAIM_CONFLICT", msg=msg, level="CRITICAL", data={"claimant": cfg.agent_id})
         return _BlockedRuntime("account_claim_conflict", cfg.agent_id)
 
+    if rt.is_resident:
+        rt._prepare_resident_driver()
     # The registry swap fences the old generation before its host calls or asynchronous cleanup.
     pred = old
     pred_mono = None
     duplicate_id = False
     if old is not None:
+        old_driver = getattr(old, "driver", None)
+        if old_driver is not None and getattr(old_driver, "timer_api", None) == "schedule_run":
+            if isinstance(rt.driver, TimerDriver):
+                rt.driver.supersede(old_driver)
+            else:
+                cancel_superseded_timer(rt, old_driver)
         duplicate_id = not old._stopping and old.backend.context_ref() is not context_info
         try:
             old.begin_shutdown("reboot", release_deadline=deadline)
@@ -1956,7 +2172,7 @@ def shutdown(agent_id, reason="qmt_stop", rt=None):
         target = cur if rt is None else rt
         if target is None:
             return
-        if cur is target:
+        if cur is target and not isinstance(getattr(target, "driver", None), TimerDriver):
             reg.pop(agent_id, None)
     try:
         target.begin_shutdown(reason)
@@ -2025,7 +2241,8 @@ def shutdown_all(reason="qmt_stop", owner_tag=None):
             continue
         if owner_tag is not None and rt.owner_tag != owner_tag:
             continue
-        unregister_runtime(rt)
+        if not isinstance(getattr(rt, "driver", None), TimerDriver):
+            unregister_runtime(rt)
         try:
             rt.begin_shutdown(reason)
         finally:
@@ -2061,12 +2278,29 @@ def _hook_targets(context_info, agent_id, rt):
 
 
 def on_tick_main(context_info, agent_id=None, rt=None):
+    # A foreign-thread stop may still need its owner-thread cleanup when no schedule_run exists.
+    driver = getattr(rt, "driver", None)
+    if isinstance(driver, TimerDriver) and rt._stopping and driver.timer_api == "handlebar":
+        if _context_matches(rt, context_info):
+            driver.tick(source="handlebar")
+        return
     for target in _hook_targets(context_info, agent_id, rt):
         target.on_tick_main(context_info)
 
 
 def on_timer_tick(context_info, agent_id=None, rt=None):
-    on_tick_main(context_info, agent_id=agent_id, rt=rt)
+    driver = getattr(rt, "driver", None)
+    if isinstance(driver, TimerDriver) and rt._stopping and driver.timer_api == "run_time":
+        if _context_matches(rt, context_info):
+            driver.tick(source="run_time")
+        return
+    for target in _hook_targets(context_info, agent_id, rt):
+        driver = getattr(target, "driver", None)
+        if isinstance(driver, TimerDriver):
+            if driver.timer_api == "run_time":
+                driver.tick(source="run_time")
+        else:
+            target.on_tick_main(context_info)
 
 
 def on_after_init(context_info, agent_id=None, rt=None):

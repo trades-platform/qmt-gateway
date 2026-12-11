@@ -1,4 +1,4 @@
-"""Static boundary and architecture invariant checks (T-STA-01..12)."""
+"""Static boundary and architecture invariant checks (T-STA-01..13)."""
 
 from __future__ import annotations
 
@@ -543,3 +543,22 @@ def test_sta_12_guard_self_check() -> None:
                    wrap("select.select([], [s], [s], t)"), wrap("select.select([], [s], [s], timeout=0)"),
                    wrap('importlib.import_module("select")'), wrap("f = select")):
         assert _select_violations(ast.parse(source), "_poll_inflight"), source
+
+
+@pytest.mark.contract
+def test_sta_13_resident_driver_blocking_wait_boundaries() -> None:
+    def visit(node, function=None):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = getattr(func, "attr", getattr(func, "id", None))
+            if name == "sleep":
+                assert function in {"_blocking_idle_wait", "_blocking_crash_backoff"}
+            if name in {"join", "wait", "wait_named_pipe"}:
+                assert file == "pump.py" and function == "wait_exit" and name == "wait"
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    for file in ("pump.py", "driver.py"):
+        visit(ast.parse((AGENT_DIR / file).read_text(encoding="utf-8")))

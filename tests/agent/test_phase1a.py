@@ -980,6 +980,6 @@ class TestPhase1aTemplate(unittest.TestCase):
                            and any(isinstance(t, ast.Name) and t.id == "_QGW_SOURCES" for t in node.targets))
             modules = dict(ast.literal_eval(sources))
             self.assertIn("qmt_agent.ordercache", modules)
-            self.assertNotIn("qmt_agent.driver", modules)
+            self.assertIn("qmt_agent.driver", modules)
             for name, source in modules.items():
                 ast.parse(source, filename=name)
