@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 from collections.abc import Callable
-from typing import Any
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.errors import ConfigError
@@ -41,12 +38,6 @@ def register_scheme(
         _CLIENTS[s] = client_factory
 
 
-def _load_zmq_module() -> Any:
-    if importlib.util.find_spec("zmq") is None:
-        raise ConfigError("pyzmq not installed")
-    return importlib.import_module("qmt_gateway.transport.zmq_router")
-
-
 def _ensure_builtin_registered() -> None:
     global _DEFAULTS_LOADED
     if _DEFAULTS_LOADED:
@@ -75,17 +66,6 @@ def _ensure_builtin_registered() -> None:
             lambda ep, opts, handler, clock: NpipeClientTransport(ep, opts, handler, clock=clock),
         )
 
-    if importlib.util.find_spec("zmq") is not None:
-        register_scheme(
-            "zmq+tcp",
-            lambda ep, opts, handler, limiter, clock: _load_zmq_module().ZmqRouterServerTransport(
-                ep, opts, handler, limiter=limiter, clock=clock
-            ),
-            lambda ep, opts, handler, clock: _load_zmq_module().ZmqDealerClientTransport(
-                ep, opts, handler, clock=clock
-            ),
-        )
-
 
 def create_server(
     url: str,
@@ -96,11 +76,12 @@ def create_server(
     clock: Clock | None = None,
 ) -> ServerTransport:
     _ensure_builtin_registered()
-    ep = Endpoint.parse(url)
+    try:
+        ep = Endpoint.parse(url)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     factory = _SERVERS.get(ep.scheme)
     if factory is None:
-        if ep.scheme.startswith("zmq"):
-            raise ConfigError("pyzmq not installed")
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")
     srv: ServerTransport = factory(ep, opts, handler, limiter, clock)
     return srv
@@ -114,11 +95,12 @@ def create_client(
     clock: Clock | None = None,
 ) -> ClientTransport:
     _ensure_builtin_registered()
-    ep = Endpoint.parse(url)
+    try:
+        ep = Endpoint.parse(url)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     factory = _CLIENTS.get(ep.scheme)
     if factory is None:
-        if ep.scheme.startswith("zmq"):
-            raise ConfigError("pyzmq not installed")
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")
     cli: ClientTransport = factory(ep, opts, handler, clock)
     return cli

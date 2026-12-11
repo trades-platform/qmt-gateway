@@ -55,7 +55,6 @@ def _make_gw_config(db_path: Path, scheme: str = "tcp", **overrides: Any) -> Any
     codec_pref = overrides.get("codec_preference", "[json, msgpack]")
     ban_max = overrides.get("ban_max_failures", 5)
     ep = f"{scheme}://127.0.0.1:0"
-    zmq_block = '  zmq_allow_ips: ["127.0.0.1"]\n' if scheme == "zmq+tcp" else ""
     return load_config_text(
         f"""
 node_id: "1"
@@ -63,7 +62,7 @@ database:
   path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["{ep}"]
-{zmq_block}  codec_preference: {codec_pref}
+  codec_preference: {codec_pref}
   hb_interval_ms: 1000
   hb_timeout_ms: {hb_to}
   auth_timeout_ms: {auth_to}
@@ -183,7 +182,7 @@ def _hb_payload(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-@pytest.mark.parametrize("scheme", ["tcp", "zmq+tcp"])
+@pytest.mark.parametrize("scheme", ["tcp"])
 async def test_aut_01_02_03_05_06_07_and_pro_07_auth_gate(tmp_path: Path, scheme: str) -> None:
     clock = FakeClock()
     cfg = _make_gw_config(tmp_path / f"gw_{scheme}.db", scheme=scheme, auth_timeout_ms=500, ban_max_failures=5)
@@ -235,22 +234,18 @@ async def test_aut_01_02_03_05_06_07_and_pro_07_auth_gate(tmp_path: Path, scheme
         assert env3.e.data["unexpected"] == [{"broker_account_id": "9999999", "account_type": "STOCK"}]
         c3.close()
 
-        # T-AUT-02: Auth timeout closes connection and counts toward ban (TCP accepts empty preauth conn)
-        if scheme == "tcp":
-            c4 = _ScriptedClient(url)
-            clients.append(c4)
-            await c4.connect()
-            await _wait_until(lambda: len(svc._app.agents._preauth) == 1)
-            clock.advance(1.0)
-            svc._app.agents.tick()
-            await asyncio.wait_for(c4.disconnected.wait(), 5.0)
-            c4.close()
-            remaining_fails = 3
-        else:
-            remaining_fails = 4
+        # T-AUT-02: Auth timeout closes the TCP connection and counts toward the ban.
+        c4 = _ScriptedClient(url)
+        clients.append(c4)
+        await c4.connect()
+        await _wait_until(lambda: len(svc._app.agents._preauth) == 1)
+        clock.advance(1.0)
+        svc._app.agents.tick()
+        await asyncio.wait_for(c4.disconnected.wait(), 5.0)
+        c4.close()
 
-        # T-AUT-05: 5 failures within 60s -> real client IP (127.0.0.1) banned on BOTH TCP & ZMQ!
-        for _ in range(remaining_fails):
+        # T-AUT-05: Three more failures reach the five-failure limit and ban the client IP.
+        for _ in range(3):
             cf = _ScriptedClient(url)
             clients.append(cf)
             await cf.connect()
@@ -264,7 +259,7 @@ async def test_aut_01_02_03_05_06_07_and_pro_07_auth_gate(tmp_path: Path, scheme
         await svc.stop()
 
 
-@pytest.mark.parametrize("scheme", ["tcp", "zmq+tcp"])
+@pytest.mark.parametrize("scheme", ["tcp"])
 async def test_pro_02_04_05_06_codec_negotiation_rpc_and_heartbeat(tmp_path: Path, scheme: str) -> None:
     clock = FakeClock()
     cfg = _make_gw_config(
@@ -312,10 +307,7 @@ async def test_pro_02_04_05_06_codec_negotiation_rpc_and_heartbeat(tmp_path: Pat
 
         clock.advance(3.0)
         svc._app.agents.tick()
-        if scheme == "tcp":
-            await asyncio.wait_for(c.disconnected.wait(), 5.0)
-        else:
-            await c.recv_type("bye", timeout=5.0)
+        await asyncio.wait_for(c.disconnected.wait(), 5.0)
         for pending_f in (f1, f2):
             with pytest.raises(GatewayError):
                 await pending_f
@@ -324,7 +316,7 @@ async def test_pro_02_04_05_06_codec_negotiation_rpc_and_heartbeat(tmp_path: Pat
         await svc.stop()
 
 
-@pytest.mark.parametrize("scheme", ["tcp", "zmq+tcp"])
+@pytest.mark.parametrize("scheme", ["tcp"])
 async def test_aut_08_09_10_duplicate_probe_lock_replace_and_quarantine(tmp_path: Path, scheme: str) -> None:
     clock = FakeClock()
     cfg = _make_gw_config(tmp_path / f"gw_{scheme}.db", scheme=scheme, duplicate_probe_timeout_ms=2500)
@@ -343,7 +335,7 @@ async def test_aut_08_09_10_duplicate_probe_lock_replace_and_quarantine(tmp_path
         assert link_a is not None
 
         # 2) T-AUT-08 + concurrent register lock: TWO competing instances probe concurrently
-        #    -> both get E_DUPLICATE_AGENT_INSTANCE (even over ZMQ! Carbon P0-2), old untouched!
+        #    Both get E_DUPLICATE_AGENT_INSTANCE and the old link stays active.
         c_dup1 = _ScriptedClient(url)
         c_dup2 = _ScriptedClient(url)
         clients.extend([c_dup1, c_dup2])
@@ -365,10 +357,7 @@ async def test_aut_08_09_10_duplicate_probe_lock_replace_and_quarantine(tmp_path
         await c_same.connect()
         c_same.send(t=MSG_REGISTER, id=1, p=_reg_payload(instance_id="inst-A"))
         await c_same.recv_type(MSG_REGISTER_ACK)
-        if scheme == "tcp":
-            await asyncio.wait_for(c_old.disconnected.wait(), 5.0)
-        else:
-            await c_old.recv_type("bye", timeout=5.0)
+        await asyncio.wait_for(c_old.disconnected.wait(), 5.0)
         c_old.close()
 
         # 4) T-AUT-09: Old half-open (auto_pong=False) -> replaced after probe timeout (2500ms)
@@ -382,10 +371,7 @@ async def test_aut_08_09_10_duplicate_probe_lock_replace_and_quarantine(tmp_path
         clock.advance(3.0)
         svc._app.agents.tick()
         await c_new1.recv_type(MSG_REGISTER_ACK)
-        if scheme == "tcp":
-            await asyncio.wait_for(c_same.disconnected.wait(), 5.0)
-        else:
-            await c_same.recv_type("bye", timeout=5.0)
+        await asyncio.wait_for(c_same.disconnected.wait(), 5.0)
         c_same.close()
 
         # 5) T-AUT-10: 3rd replacement within 30s triggers 60s quarantine -> 4th register gets E_AGENT_QUARANTINED
@@ -504,7 +490,9 @@ async def test_link_churn_alert_coalesces_offline_and_skips_npipe(tmp_path: Path
     assert is_link_loss("tcp", "gateway_stop") is False
     assert is_link_loss("tcp", "peer_bye") is False
     assert is_link_loss("tcp", "conn_error:ConnectionResetError") is True
-    assert is_link_loss("zmq+tcp", "hb_timeout") is True
+    assert is_link_loss("tcp", "hb_timeout") is True
+    assert is_link_loss("tcp", "unreachable") is False
+    assert is_link_loss("zmq+tcp", "hb_timeout") is False
 
 
 def test_link_churn_tracker_cooldown_settlement() -> None:

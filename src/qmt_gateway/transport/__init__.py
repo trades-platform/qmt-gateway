@@ -1,1 +1,1 @@
-"""Transport layer SPI, framing, dual-priority scheduler, and TCP/ZMQ plugins."""
+"""Transport layer SPI, framing, dual-priority scheduler, and TCP/npipe plugins."""

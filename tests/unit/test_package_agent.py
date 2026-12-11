@@ -24,7 +24,9 @@ def test_tools_package_agent(tmp_path: Path) -> None:
     with zipfile.ZipFile(out_zip, "r") as zf:
         names = set(zf.namelist())
     assert "qmt_agent/__init__.py" in names
-    assert "qmt_agent/transport_zmq.py" in names
+    assert "qmt_agent/transport_tcp.py" in names
+    assert "qmt_agent/transport_npipe.py" in names
+    assert "qmt_agent/transport_zmq.py" not in names
     assert "agent.example.json" in names
 
 

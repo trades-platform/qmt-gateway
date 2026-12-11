@@ -5,7 +5,7 @@ import json
 import math
 import sys
 
-from qmt_agent.compat import has_zmq, parse_gateway_endpoint
+from qmt_agent.compat import parse_gateway_endpoint
 from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
 
 MAX_GATEWAY_FALLBACK_URLS = 8
@@ -112,9 +112,6 @@ class AgentConfig(object):
         self.gateway_fallback_urls = fallbacks
         self.gateway_candidates = candidates
 
-        if any(c[1] == "zmq+tcp" for c in candidates) and not has_zmq():
-            raise AgentConfigError("gateway_url uses zmq+tcp:// but pyzmq is not installed")
-
         self.auth_token = _req_str(data, "auth_token")
         if len(self.auth_token) < 32:
             raise AgentConfigError("auth_token must be at least 32 characters")
@@ -159,11 +156,6 @@ class AgentConfig(object):
         if self.dispatch_mode not in ("resident", "bridge", "direct"):
             raise AgentConfigError("dispatch_mode must be 'resident', 'bridge' or 'direct'")
         resident = self.dispatch_mode == "resident"
-        if resident and any(c[1] == "zmq+tcp" for c in self.gateway_candidates):
-            # The ZMQ transport needs a dedicated background I/O thread (qgw-zmq-io) (Issue #4).
-            raise AgentConfigError(
-                "dispatch_mode 'resident' requires tcp:// or npipe:// gateway URLs (zmq+tcp needs an I/O thread)"
-            )
 
         self.subscribe_thread = str(data.get("subscribe_thread", "main"))
         if self.subscribe_thread not in ("main", "any"):

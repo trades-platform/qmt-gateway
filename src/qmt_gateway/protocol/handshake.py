@@ -70,8 +70,8 @@ class FlapTracker:
         return False
 
 
-TCP_LIKE_TRANSPORTS: frozenset[str] = frozenset({"tcp", "zmq+tcp"})
-_LINK_LOSS_REASONS: frozenset[str] = frozenset({"eof", "hb_timeout", "unreachable"})
+TCP_LIKE_TRANSPORTS: frozenset[str] = frozenset({"tcp"})
+_LINK_LOSS_REASONS: frozenset[str] = frozenset({"eof", "hb_timeout"})
 
 
 def is_link_loss(transport: str | None, reason: str) -> bool:

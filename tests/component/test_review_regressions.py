@@ -45,7 +45,6 @@ from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.transport.registry import create_client
 from qmt_gateway.transport.spi import ClientTransport, Prio, TransportOptions
-from qmt_gateway.transport.zmq_router import ZmqRouterServerTransport
 
 TOK_A = "review_reg_token_a_must_be_at_least_32_characters"
 TOK_B = "review_reg_token_b_must_be_at_least_32_characters"
@@ -72,7 +71,6 @@ def _cfg(
     unsubscribe_linger_s: int = 1,
 ) -> Any:
     ep = f"{scheme}://127.0.0.1:0"
-    zmq_line = '  zmq_allow_ips: ["127.0.0.1"]\n' if scheme == "zmq+tcp" else ""
     return load_config_text(
         f"""
 node_id: "1"
@@ -81,7 +79,7 @@ database:
   path: "{db_path.as_posix()}"
 agent_listen:
   endpoints: ["{ep}"]
-{zmq_line}  hb_interval_ms: 1000
+  hb_interval_ms: 1000
   hb_timeout_ms: 5000
   auth_timeout_ms: 2000
 agents:
@@ -738,9 +736,9 @@ async def test_opus_p0_2_ticker_nonblocking_linger_and_rpc_wait_for_fallback(tmp
         await svc.stop()
 
 
-@pytest.mark.parametrize("scheme", ["tcp", "zmq+tcp"])
+@pytest.mark.parametrize("scheme", ["tcp"])
 async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme: str) -> None:
-    """Opus P0-3 + Carbon P0-1: bad active frame closes bad peer without killing ZMQ _router_reader;
+    """Opus P0-3 + Carbon P0-1: bad active frame closes only the offending peer;
     DB COMMIT failure (SAFE_MODE) keeps link alive, does NOT advance ingest_last, and avoids reconnect storm."""
     clock = FakeClock()
     svc = await GatewayService.start(
@@ -760,8 +758,7 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
     try:
         app = svc._app
 
-        # 1) cli_a sends malformed active quote frame (missing required 'p') -> cli_a closed, ZMQ reader stays alive,
-        #    and cli_b continues handling RPCs & frames cleanly!
+        # 1) cli_a sends a malformed quote (missing required 'p'); cli_b still handles RPCs and frames.
         cli_a.send_raw(b'{"v":1,"t":"quote","ts_us":2}')
         await _wait_until(
             lambda: (
@@ -769,11 +766,6 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
                 and any(a.code == "BAD_FRAME" for a in svc.health().recent_alerts)
             )
         )
-        if scheme == "zmq+tcp":
-            srv = app.servers[0]
-            assert isinstance(srv, ZmqRouterServerTransport)
-            assert srv._reader_task is not None and not srv._reader_task.done()
-
         # cli_b MUST still be completely healthy!
         pong = await app.agents.call_agent("gj-01", "sys.ping", {}, timeout_s=5.0)
         assert pong["pong"] is True
@@ -782,6 +774,7 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
         #    link stays connected (cancel/query still work), ingest_last NOT advanced, INGEST_FAILED alert!
         link_b = app.agents.current_link("gj-01")
         assert link_b is not None and link_b.ingest_last == 0
+        assert link_b.session.remote_ip == "127.0.0.1"
         app.db._inject_commit_error = sqlite3.OperationalError("simulated disk full")
         cli_b.send(
             t=MSG_ORDER_UPDATE,
@@ -806,44 +799,6 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
     finally:
         cli_a.close()
         cli_b.close()
-        await svc.stop()
-
-
-async def test_carbon_p1_1_zmq_real_peer_ip_monitor_and_reject_tombstone(tmp_path: Path) -> None:
-    """Carbon P1-1: ZMQ extracts real Peer-Address (not 'zmq'), tracks socket monitor accepted count,
-    and tombstones rejected peers instead of counting repeated frames."""
-    clock = FakeClock()
-    svc = await GatewayService.start(
-        _cfg(tmp_path / "p11_zmq.db", scheme="zmq+tcp"),
-        clock=clock,
-        auth_fail_delay_range=(0.0, 0.01),
-        run_ticker=False,
-    )
-    cli = await _connect_ready_agent(svc)
-    cli_rej = None
-    try:
-        link = svc._app.agents.current_link("htsc-01")
-        assert link is not None
-        assert link.session.remote_ip == "127.0.0.1"
-        srv = svc._app.servers[0]
-        assert isinstance(srv, ZmqRouterServerTransport)
-        await _wait_until(lambda: srv.monitor_accepted_total >= 1)
-
-        # Reject a banned IP's new connection cleanly with tombstone (no spam counting)
-        svc._app.limiter._banned_until["127.0.0.1"] = clock.mono() + 60.0
-        rej_before = sum(svc._app.limiter.rejected_counts.values())
-        cli_rej = _MiniClient(svc.bound_addresses[0])
-        await cli_rej.connect()
-        cli_rej.send(t=MSG_HB, p=_hb_payload())
-        cli_rej.send(t=MSG_HB, p=_hb_payload())
-        await _wait_until(lambda: sum(svc._app.limiter.rejected_counts.values()) >= rej_before + 1)
-        await asyncio.sleep(0.05)
-        # 2 frames from same rejected identity -> only 1 rejection counted due to tombstone!
-        assert sum(svc._app.limiter.rejected_counts.values()) == rej_before + 1
-    finally:
-        if cli_rej is not None:
-            cli_rej.close()
-        cli.close()
         await svc.stop()
 
 
