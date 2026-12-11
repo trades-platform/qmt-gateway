@@ -546,7 +546,9 @@ class TestCoopProbe(unittest.TestCase):
             self.assertTrue(p.get("done"))
             self.assertEqual(data["tcp_ok"]["terminal"], "connected")
             self.assertEqual(data["tcp_refused"]["terminal"], "failed")
-            self.assertTrue(data["terminal_ok"])
+            labels = [label for label, _ in data["calls"]]
+            self.assertEqual(labels.count("connect_ex"), 2)
+            self.assertIn(data["tcp_refused"]["ready_errno"], (errno.ECONNREFUSED, 10061))
             self.assertTrue(data["select_ok"])
             self.assertEqual(data["tcp_blackhole"]["terminal"], "skipped")
             self.assertLess(data["max_us"], 50000)
@@ -554,7 +556,7 @@ class TestCoopProbe(unittest.TestCase):
             classify = ns["_classify_connect_rc"]
             self.assertEqual(classify(errno.EISCONN), "connected")
             self.assertEqual(classify(errno.EINPROGRESS), "pending")
-            self.assertEqual(classify(errno.EINPROGRESS, errno.ECONNREFUSED), "failed")
+            self.assertEqual(classify(10022), "failed")
             self.assertEqual(classify(10056), "connected")
         for wait, available in ((0, True), (0, False), (258, False)):
             with self.subTest(wait=wait, available=available):
@@ -618,7 +620,7 @@ class TestCoopProbe(unittest.TestCase):
         self.assertEqual(host.jobs, {})
         self.assertEqual(host.writes, [])
 
-    def test_13_slow_localhost_resolution_does_not_downgrade_connect_ex(self):
+    def test_13_slow_localhost_resolution_does_not_change_select_decision(self):
         host = FakeHost()
 
         def getaddrinfo(name, port, family, socktype):
@@ -626,10 +628,35 @@ class TestCoopProbe(unittest.TestCase):
                 host.sleep(.025)
             return [(family, socktype, 6, "", ("127.0.0.1", port))]
 
-        with mock.patch.object(socket, "getaddrinfo", side_effect=getaddrinfo):
-            C = self.run_full(host)
+        C = self.main(host)
+        # Keep this DNS timing test independent of actual Winsock SYN retry time. Real refusal is
+        # exercised separately in test_11 on Linux and test_phase1a on both platforms.
+        from select import select
+        import select as select_module
+
+        clients = []
+
+        def new_case(call, case, name):
+            client = mock.Mock()
+            client.connect_ex.return_value = errno.EINPROGRESS
+            client.getsockopt.return_value = 0 if name == "tcp_ok" else errno.ECONNREFUSED
+            clients.append(client)
+            case.update(client=client, target=("127.0.0.1", 9))
+            if name == "tcp_ok":
+                case["accepted"] = mock.Mock()
+
+        def readiness(readers, writers, errors, timeout):
+            if writers and writers[0] in clients:
+                return [], writers, []
+            return select(readers, writers, errors, timeout)
+
+        C.ns["_new_tcp_case"] = new_case
+        with mock.patch.object(socket, "getaddrinfo", side_effect=getaddrinfo), \
+                mock.patch.object(select_module, "select", side_effect=readiness):
+            host.start(C)
+            self.finish_phases(host, C)
         data = self.state(C)["connect"]
-        self.assertTrue(data["terminal_ok"])
+        self.assertTrue(data["select_ok"])
         self.assertEqual(len(data["gai_localhost"]), 5)
         self.assertGreater(data["max_us"], 1000)
         self.assertLessEqual(data["tcp_max_us"], 1000)
@@ -637,7 +664,44 @@ class TestCoopProbe(unittest.TestCase):
         self.assertIn("gai_localhost_us=25000.00", row)
         self.assertIn("tcp_max_us=0.00", row)
         self.assertLessEqual(len(row), 400)
-        self.assertIn("connect=connect_ex", self.row("DECISION"))
+        self.assertIn("connect=select", self.row("DECISION"))
+
+    def test_p0_11b_refusal_can_take_over_one_second_but_blackhole_cannot(self):
+        ns = _load("probe_coop_timer")
+        host = FakeHost()
+        ns["_clock"] = host.clock
+
+        def new_case(call, case, name):
+            case.update(client=client, target=("127.0.0.1", 9))
+
+        ns["_new_tcp_case"] = new_case
+        for name in ("tcp_refused", "tcp_blackhole"):
+            with self.subTest(name=name):
+                client = mock.Mock()
+                client.connect_ex.return_value = 10035
+                client.getsockopt.return_value = 10061
+                poll = mock.Mock(return_value=([], [], []))
+                data, case = {"select_fn": poll}, {}
+                step = ns["_tcp_step"]
+                self.assertFalse(step(data, case, name))
+                host.sleep(0.9)
+                self.assertFalse(step(data, case, name))
+                host.sleep(0.2)
+                if name == "tcp_refused":
+                    self.assertFalse(step(data, case, name))
+                    host.sleep(1)
+                    poll.return_value = ([], [], [client])
+                    self.assertTrue(step(data, case, name))
+                    self.assertEqual(case["seq"], ["10035/n/a", "x:10061"])
+                    self.assertEqual(case["terminal"], "failed")
+                    client.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_ERROR)
+                else:
+                    self.assertTrue(step(data, case, name))
+                    self.assertEqual(case["terminal"], "deadline")
+                    client.getsockopt.assert_not_called()
+                client.connect_ex.assert_called_once()
+                for call in poll.call_args_list:
+                    self.assertEqual(call[0], ([], [client], [client], 0))
 
     def test_14_cache_waits_for_a_recheck_and_requires_common_account_evidence(self):
         shared, different = ("123456789", "STOCK"), ("129999989", "STOCK")
