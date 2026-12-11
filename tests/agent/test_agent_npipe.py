@@ -99,6 +99,8 @@ class TestNpipeUriAndConfig(unittest.TestCase):
             with self.assertRaises(ValueError, msg=url):
                 parse_gateway_endpoint(url)
         self.assertEqual(parse_gateway_endpoint("tcp://127.0.0.1:7101"), ("tcp", "127.0.0.1", 7101, None))
+        with self.assertRaisesRegex(ValueError, "removed"):
+            parse_gateway_endpoint("zmq+tcp://127.0.0.1:7111")
 
     def test_config_npipe_resident_and_fallback_validation(self):
         cfg = AgentConfig(_cfg("np-cfg", "npipe://./pipe/qgw"))
@@ -120,11 +122,12 @@ class TestNpipeUriAndConfig(unittest.TestCase):
             {"gateway_fallback_urls": ["TCP://127.0.0.1:7101"]},
             {"gateway_fallback_urls": ["tcp://LOCALHOST:7102", "tcp://localhost:7102"]},
             {"gateway_fallback_urls": ["npipe://./pipe/x%d" % i for i in range(9)]},
-            {"gateway_fallback_urls": ["zmq+tcp://127.0.0.1:7111"]},
         )
         for ov in bad:
             with self.assertRaises(AgentConfigError, msg=repr(ov)):
                 AgentConfig(_cfg("np-bad", "tcp://127.0.0.1:7101", **ov))
+        with self.assertRaisesRegex(AgentConfigError, "gateway_fallback_urls: .*removed"):
+            AgentConfig(_cfg("np-bad", "tcp://127.0.0.1:7101", gateway_fallback_urls=["zmq+tcp://127.0.0.1:7111"]))
         with self.assertRaises(AgentConfigError):
             AgentConfig(_cfg("np-bad2", "npipe://./pipe/qgw/x"))
         # Pipe names are case-insensitive in the Windows namespace: QGW and qgw are the same endpoint.

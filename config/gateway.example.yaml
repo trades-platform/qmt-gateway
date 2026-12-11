@@ -4,8 +4,7 @@ database:
   path: /var/lib/qgw/gateway.db
   event_retention_days: 5
 agent_listen:
-  endpoints: ["tcp://0.0.0.0:7101"]       # 可加 "zmq+tcp://0.0.0.0:7111"、同机兜底 "npipe://./pipe/qgw"
-  zmq_allow_ips: ["192.168.1.21", "192.168.1.22"]   # 使用 zmq+ 端点时必填
+  endpoints: ["tcp://0.0.0.0:7101"]       # 同机兜底可加 "npipe://./pipe/qgw"
   codec_preference: [json, msgpack]
   max_frame_bytes: 33554432
   hb_interval_ms: 1000
@@ -15,7 +14,7 @@ agent_listen:
   auth_fail_ban: {max_failures: 5, window_s: 60, ban_s: 300}
   duplicate_probe_timeout_ms: 500
   flap: {max_replacements: 3, window_s: 30, quarantine_s: 60}
-  link_churn: {threshold: 4, window_s: 180, short_lived_s: 60, cooldown_s: 300}   # TCP/ZMQ 注册后短时断开告警（疑似 utils!isAllowedIP 执法）；npipe 不计
+  link_churn: {threshold: 4, window_s: 180, short_lived_s: 60, cooldown_s: 300}   # TCP 注册后短时断开告警（疑似 utils!isAllowedIP 执法）；npipe 不计
   rpc_timeouts_ms: {place_order: 3000, cancel_order: 3000, query_orders: 10000, query_trades: 10000,
                     query_positions: 5000, query_account: 5000, get_market_data: 30000,
                     subscribe_quote: 15000, unsubscribe_quote: 15000, subscribe_whole_quote: 15000, default: 5000}

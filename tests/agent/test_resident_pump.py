@@ -216,8 +216,9 @@ class TestResidentPump(unittest.TestCase):
         self.assertEqual(cfg.download_thread, "main")
         self.assertEqual(AgentConfig(dict(base, download_thread="worker")).download_thread, "main")
         self.assertEqual(AgentConfig(dict(base, dispatch_mode="direct")).trade_callback_mode, "hooks")
-        with self.assertRaises(AgentConfigError):
-            AgentConfig(dict(base, gateway_url="zmq+tcp://127.0.0.1:7101"))
+        for mode in ("resident", "direct"):
+            with self.assertRaisesRegex(AgentConfigError, "removed"):
+                AgentConfig(dict(base, dispatch_mode=mode, gateway_url="zmq+tcp://127.0.0.1:7101"))
         with self.assertRaises(AgentConfigError):
             AgentConfig(dict(base, pump_interval_s=0))
         with self.assertRaises(AgentConfigError):

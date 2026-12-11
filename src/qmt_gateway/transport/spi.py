@@ -63,7 +63,7 @@ class Endpoint:
         scheme = parsed.scheme.lower()
         if not scheme:
             raise ValueError(f"missing scheme in endpoint URL: {url!r}")
-        if scheme in ("tcp", "zmq+tcp"):
+        if scheme == "tcp":
             host = parsed.hostname
             port = parsed.port
             if not host or port is None or port < 0 or port > 65535:
@@ -71,6 +71,8 @@ class Endpoint:
             return cls(raw=url, scheme=scheme, host=host, port=port)
         if scheme == "npipe":
             return cls(raw=url, scheme="npipe", host=".", port=0, path=parse_npipe_name(url))
+        if scheme.startswith("zmq"):
+            raise ValueError(f"zmq transport was removed; use tcp:// or npipe:// ({url!r})")
         raise ValueError(f"unsupported endpoint scheme {scheme!r}: {url!r}")
 
 
@@ -108,7 +110,6 @@ class TransportOptions:
     auth_fail_ban_max_failures: int = 5
     auth_fail_ban_window_s: float = 60.0
     auth_fail_ban_s: float = 300.0
-    zmq_allow_ips: tuple[str, ...] = ()
     npipe_backlog: int = 4
     npipe_buffer_bytes: int = 64 << 10
     npipe_sddl: str = ""
@@ -116,7 +117,7 @@ class TransportOptions:
 
 
 class PeerSession(abc.ABC):
-    """Single logical connection (TCP connection or ZMQ per-connection identity). Loop thread only."""
+    """Single logical connection (TCP connection or named-pipe instance). Loop thread only."""
 
     peer_id: str
     remote_ip: str

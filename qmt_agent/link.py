@@ -33,7 +33,6 @@ from qmt_agent.normalize import normalize_quote_row
 from qmt_agent.sched import ThreadedDualPriorityScheduler
 from qmt_agent.transport_npipe import SyncNamedPipeTransport
 from qmt_agent.transport_tcp import SyncTcpTransport
-from qmt_agent.transport_zmq import SyncZmqDealerTransport
 
 log = logging.getLogger("qmt_agent.link")
 
@@ -406,17 +405,6 @@ class AgentLink(object):
                 pipe_name,
                 max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
                 io_timeout_s=cfg.io_timeout_s,
-            )
-        if scheme == "zmq+tcp":
-            return SyncZmqDealerTransport(
-                host,
-                port,
-                agent_id=cfg.agent_id,
-                max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
-                zmq_max_msg_size=cfg.max_frame_bytes,
-                io_timeout_s=cfg.io_timeout_s,
-                keepalive_idle_ms=cfg.keepalive_idle_ms,
-                keepalive_interval_ms=cfg.keepalive_interval_ms,
             )
         raise ConnectError("unsupported scheme: %s" % scheme)
 

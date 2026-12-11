@@ -62,22 +62,3 @@ class Backoff:
     def reset(self) -> None:
         self.attempt = 0
         self._ok_at = None
-
-
-class MicroBackoff:
-    """Small non-jittered backoff for ZMQ writer EAGAIN (0.5ms -> 10ms)."""
-
-    __slots__ = ("_base", "_cap", "_cur")
-
-    def __init__(self, base: float = 0.0005, cap: float = 0.010) -> None:
-        self._base = base
-        self._cap = cap
-        self._cur = base
-
-    def next(self) -> float:
-        d = self._cur
-        self._cur = min(self._cap, self._cur * 2.0)
-        return d
-
-    def reset(self) -> None:
-        self._cur = self._base

@@ -257,7 +257,6 @@ class GatewayApp:
             auth_fail_ban_max_failures=al.auth_fail_ban.max_failures,
             auth_fail_ban_window_s=float(al.auth_fail_ban.window_s),
             auth_fail_ban_s=float(al.auth_fail_ban.ban_s),
-            zmq_allow_ips=tuple(al.zmq_allow_ips),
             npipe_backlog=al.npipe.backlog,
             npipe_buffer_bytes=al.npipe.buffer_bytes,
             npipe_sddl=al.npipe.sddl,

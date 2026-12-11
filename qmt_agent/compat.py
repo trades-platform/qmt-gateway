@@ -55,14 +55,6 @@ def has_msgpack():
         return False
 
 
-def has_zmq():
-    try:
-        import zmq  # noqa: F401
-        return True
-    except ImportError:
-        return False
-
-
 def parse_npipe_name(url):
     """Validate a canonical ``npipe://./pipe/<name>`` URL and return ``<name>`` (local host '.' only)."""
     if not isinstance(url, str):
@@ -89,12 +81,14 @@ def parse_npipe_name(url):
 
 
 def parse_gateway_endpoint(url):
-    """Parse tcp://host:port, zmq+tcp://host:port or npipe://./pipe/<name> -> (scheme, host, port, pipe_name)."""
+    """Parse tcp://host:port or npipe://./pipe/<name> -> (scheme, host, port, pipe_name)."""
     parsed = urlparse(url)
     scheme = (parsed.scheme or "").lower()
     if scheme == "npipe":
         return "npipe", ".", 0, parse_npipe_name(url)
-    if scheme not in ("tcp", "zmq+tcp"):
+    if scheme.startswith("zmq"):
+        raise ValueError("zmq transport was removed; use tcp:// or npipe:// (%r)" % (url,))
+    if scheme != "tcp":
         raise ValueError("unsupported gateway_url scheme: %r" % (url,))
     host = parsed.hostname
     port = parsed.port

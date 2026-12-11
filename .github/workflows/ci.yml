@@ -54,7 +54,7 @@ jobs:
           uv build
           uv run python tools/package_agent.py -o dist/qmt_agent.zip
 
-      - name: Verify minimal wheel import (without pyzmq or web extra)
+      - name: Verify minimal wheel import (without web extra)
         run: |
           WHEEL_PATH=$(ls dist/qmt_gateway-*.whl)
           uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import importlib.util as u, qmt_gateway.web, qmt_gateway.web.__main__ as m; assert u.find_spec('fastapi') is None; assert m.main(['-c', 'unused.yaml']) == 2; from qmt_gateway.service import GatewayService"

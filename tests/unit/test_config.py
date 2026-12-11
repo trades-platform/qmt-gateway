@@ -78,7 +78,6 @@ def test_cfg_03_and_aut_11_and_acc_02_cross_validations() -> None:
 node_id: "{node_id}"
 agent_listen:
   endpoints: {endpoints}
-  zmq_allow_ips: {allow_ips}
 agents:
   a1: {{provider: htsc, auth_token: "{tok1}"}}
   a2: {{provider: htsc, auth_token: "{tok2}"}}
@@ -101,7 +100,6 @@ quotes:
         params: dict[str, object] = {
             "node_id": "1",
             "endpoints": '["tcp://127.0.0.1:7101"]',
-            "allow_ips": "[]",
             "tok1": t1,
             "tok2": t2,
             "ba1": "8880001",
@@ -136,9 +134,11 @@ quotes:
     # Overlapping trading hours
     with pytest.raises(ConfigError):
         load_config_text(_make(trading_hours='["09:15-11:30", "11:00-15:00"]'))
-    # zmq endpoint without allow_ips
-    with pytest.raises(ConfigError):
-        load_config_text(_make(endpoints='["zmq+tcp://127.0.0.1:7111"]', allow_ips="[]"))
+    # Removed transport and configuration key must both fail.
+    with pytest.raises(ConfigError, match="removed"):
+        load_config_text(_make(endpoints='["zmq+tcp://127.0.0.1:7111"]'))
+    with pytest.raises(ConfigError, match="unknown field .*zmq_allow_ips"):
+        load_config_text(_make().replace("agent_listen:\n", "agent_listen:\n  zmq_allow_ips: []\n"))
     # Unknown quote source agent
     with pytest.raises(ConfigError):
         load_config_text(_make(source_agents="[missing-agent]"))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
 import re
 from collections.abc import Mapping
@@ -49,7 +48,7 @@ class FlapConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 class LinkChurnConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     enabled: bool = True
-    threshold: int = 4  # short-lived TCP/ZMQ link losses within window_s that raise AGENT_LINK_CHURN
+    threshold: int = 4  # short-lived TCP link losses within window_s that raise AGENT_LINK_CHURN
     window_s: int = 180
     short_lived_s: int = 60  # register -> loss lifetime counted as "short-lived"
     cooldown_s: int = 300  # min interval between AGENT_LINK_CHURN per agent; AGENT_OFFLINE coalesced meanwhile
@@ -95,7 +94,6 @@ class NpipeListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
 
 class AgentListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     endpoints: list[str]
-    zmq_allow_ips: list[str] = msgspec.field(default_factory=list)
     codec_preference: list[str] = msgspec.field(default_factory=lambda: ["json", "msgpack"])
     max_frame_bytes: int = 33554432
     hb_interval_ms: int = 1000
@@ -228,9 +226,6 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             )
         return refs
 
-    def has_zmq_endpoint(self) -> bool:
-        return any(ep.lower().startswith("zmq+") for ep in self.agent_listen.endpoints)
-
 
 def expand_env_in_tree(node: Any, env: Mapping[str, str]) -> Any:
     """Expand ${ENV:NAME} exclusively on string scalar values after YAML parsing (§11.1)."""
@@ -325,15 +320,12 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
 
     if not cfg.agent_listen.endpoints:
         raise ConfigError("agent_listen.endpoints must not be empty")
-    has_zmq = False
     seen_pipes: set[str] = set()
     for ep_url in cfg.agent_listen.endpoints:
         try:
             ep = Endpoint.parse(ep_url)
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
-        if ep.scheme.startswith("zmq"):
-            has_zmq = True
         if ep.scheme == "npipe":
             # Pipe names are case-insensitive: a second endpoint would trip our own FIRST_PIPE_INSTANCE.
             key = ep.path.casefold()
@@ -342,11 +334,6 @@ def validate_config(cfg: GatewayConfig) -> GatewayConfig:
             seen_pipes.add(key)
     _validate_npipe(cfg.agent_listen.npipe)
     _validate_link_churn(cfg.agent_listen.link_churn)
-    if has_zmq:
-        if importlib.util.find_spec("zmq") is None:
-            raise ConfigError("pyzmq not installed")
-        if not cfg.agent_listen.zmq_allow_ips:
-            raise ConfigError("agent_listen.zmq_allow_ips must be non-empty when zmq+* endpoints are enabled")
 
     seen_tokens: set[str] = set()
     for agent_id, ag in cfg.agents.items():

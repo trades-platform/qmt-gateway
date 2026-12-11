@@ -57,12 +57,11 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
                 if node.func.id == "getattr" and len(node.args) >= 2:
                     attr_arg = node.args[1]
                     if not isinstance(attr_arg, ast.Constant):
-                        # Only permitted in normalize.py constant table iteration, compat/sockopts constant tuples,
-                        # transport_zmq constant option tuples, __init__.py collect_api, and resolver.py
+                        # Only permitted in normalize.py and sockopts.py constant iteration,
+                        # __init__.py collect_api, and resolver.py.
                         assert p.name in (
                             "normalize.py",
                             "sockopts.py",
-                            "transport_zmq.py",
                             "__init__.py",
                             "resolver.py",
                         ), f"non-constant getattr in {p}:{node.lineno}"
@@ -90,7 +89,7 @@ def test_sta_04_core_runtime_boundaries() -> None:
     assert core_deps == {"msgspec", "pyyaml"}, f"unexpected core dependencies: {core_deps}"
 
     extras: dict[str, list[str]] = project.get("optional-dependencies", {})
-    assert set(extras.keys()) <= {"zmq", "uvloop", "web"}
+    assert set(extras.keys()) <= {"uvloop", "web"}
     web_deps = {_dep_name(d) for d in extras["web"]}
     assert web_deps == {"fastapi", "uvicorn"}, f"unexpected [web] extra deps: {web_deps}"
 
@@ -104,7 +103,7 @@ def test_sta_04_core_runtime_boundaries() -> None:
                 f"web dep found in non-web extra {extra_name}: {dep_names}"
             )
 
-    # Forbidden future modules must not exist
+    # Future modules and removed transports must not exist.
     for forbidden_path in (
         REPO_ROOT / "sdk",
         SRC_DIR / "admin",
@@ -112,17 +111,19 @@ def test_sta_04_core_runtime_boundaries() -> None:
         SRC_DIR / "core" / "policies.py",
         SRC_DIR / "transport" / "uds.py",
         SRC_DIR / "transport" / "zmq_pubsub.py",
+        SRC_DIR / "transport" / "zmq_router.py",
+        AGENT_DIR / "transport_zmq.py",
     ):
         assert not forbidden_path.exists(), f"forbidden module path exists: {forbidden_path}"
 
-    # Core runtime files (outside WEB_DIR) must never import web deps, qmt_agent, or qmt_gateway.web*
+    # Core runtime files must never import web deps, qmt_agent, zmq, or qmt_gateway.web*.
     for p in _py_files(SRC_DIR):
         in_web = p.resolve().is_relative_to(WEB_DIR.resolve())
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         if not in_web:
             for mod in _import_modules(tree):
                 top = mod.split(".")[0]
-                assert top not in ("fastapi", "uvicorn", "starlette", "pydantic", "qmt_agent"), (
+                assert top not in ("fastapi", "uvicorn", "starlette", "pydantic", "qmt_agent", "zmq"), (
                     f"forbidden import {mod} in core file {p}"
                 )
                 assert mod != "qmt_gateway.web" and not mod.startswith("qmt_gateway.web."), (
@@ -159,7 +160,7 @@ def test_sta_04_core_runtime_boundaries() -> None:
     for p in _py_files(AGENT_DIR):
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         for mod in _import_modules(tree):
-            assert mod.split(".")[0] != "qmt_gateway", f"qmt_agent must not import qmt_gateway in {p}"
+            assert mod.split(".")[0] not in ("qmt_gateway", "zmq"), f"forbidden import {mod} in agent file {p}"
 
 
 @pytest.mark.contract
@@ -199,7 +200,7 @@ for modinfo in pkgutil.walk_packages(qmt_gateway.__path__, prefix="qmt_gateway."
     try:
         importlib.import_module(name)
     except ModuleNotFoundError as exc:
-        if (exc.name or "").split(".")[0] in {"zmq", "uvloop"}:
+        if (exc.name or "").split(".")[0] in {"uvloop"}:
             continue
         raise
 

@@ -34,13 +34,8 @@ def install_shutdown_signals(loop: asyncio.AbstractEventLoop, stop_event: asynci
 
 
 def configure_event_loop_policy(cfg: GatewayConfig) -> None:
-    """Configure WindowsSelectorEventLoopPolicy for ZMQ on Windows, or uvloop on Linux when available (§15)."""
-    if sys.platform == "win32":
-        if cfg.has_zmq_endpoint():
-            policy_cls = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
-            if policy_cls is not None:
-                asyncio.set_event_loop_policy(policy_cls())
-    else:
+    """Use uvloop on Linux when available; Windows keeps the default Proactor loop (§15)."""
+    if sys.platform != "win32":
         try:
             import uvloop
 
