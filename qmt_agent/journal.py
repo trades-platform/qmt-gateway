@@ -36,6 +36,7 @@ class JournalEntry(object):
         "t_recv_us",
         "t_start_us",
         "t_done_us",
+        "callback_order_ref",
     )
 
     def __init__(self, key, req_id, sid, conn_gen, method, state, t_recv_us):
@@ -52,6 +53,8 @@ class JournalEntry(object):
         self.t_recv_us = t_recv_us
         self.t_start_us = None
         self.t_done_us = None
+        # (local day, first child order ID); a None ID marks a split for the rest of the day.
+        self.callback_order_ref = None
 
     def to_status_dict(self):
         d = {

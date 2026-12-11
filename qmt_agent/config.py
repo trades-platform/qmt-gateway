@@ -42,6 +42,11 @@ class AgentConfig(object):
         "max_frame_bytes",
         "max_cells",
         "io_timeout_s",
+        "connect_mode",
+        "connect_timeout_s",
+        "callback_account_filter",
+        "readonly_coalesce",
+        "register_callback_arg",
         "sysid_placeholders",
         "normalize_include_raw",
         "debug_tracebacks",
@@ -190,8 +195,21 @@ class AgentConfig(object):
         self.max_frame_bytes = int(data.get("max_frame_bytes", DEFAULT_MAX_FRAME_BYTES))
         self.max_cells = int(data.get("max_cells", 2000000))
         self.io_timeout_s = float(data.get("io_timeout_s", 5.0))
-        if self.io_timeout_s <= 0:
+        if not math.isfinite(self.io_timeout_s) or self.io_timeout_s <= 0:
             raise AgentConfigError("io_timeout_s must be > 0")
+
+        self.connect_mode = data.get("connect_mode", "auto")
+        if self.connect_mode not in ("auto", "blocking", "nonblocking"):
+            raise AgentConfigError("connect_mode must be 'auto', 'blocking' or 'nonblocking'")
+        self.connect_timeout_s = _opt_float(data, "connect_timeout_s", min(1.0, self.io_timeout_s), 0.05, 10.0)
+        self.callback_account_filter = data.get("callback_account_filter", "configured")
+        if self.callback_account_filter not in ("configured", "all"):
+            raise AgentConfigError("callback_account_filter must be 'configured' or 'all'")
+        self.readonly_coalesce = _opt_bool(data, "readonly_coalesce", True)
+        self.register_callback_arg = data.get("register_callback_arg")
+        if self.register_callback_arg is not None and type(self.register_callback_arg) is not int:
+            raise AgentConfigError("register_callback_arg must be an int or null")
+
 
         placeholders = data.get("sysid_placeholders", list(DEFAULT_SYSID_PLACEHOLDERS))
         self.sysid_placeholders = frozenset(str(x) for x in placeholders)

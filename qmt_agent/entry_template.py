@@ -12,6 +12,8 @@ import qmt_agent  # noqa: E402
 # --- QGW-PACKAGE-PRELUDE-END ---
 
 # --- QGW-STRATEGY-BEGIN ---
+import uuid as _qgw_uuid  # noqa: E402
+
 INLINE_CONFIG = {
     "agent_id": "htsc-01",
     "provider": "htsc",
@@ -35,6 +37,10 @@ INLINE_CONFIG = {
     "sync_strategy_remark": True,
     "cancel_precheck": "on_fail",
     "trade_callback_mode": "hybrid",
+    "callback_account_filter": "configured",
+    "readonly_coalesce": True,
+    "connect_mode": "auto",
+    "register_callback_arg": None,
     # Resident pull-diff of get_trade_detail_data ("auto": push sources first, pull fills gaps; "off" disables).
     "trade_pull_mode": "auto",
     "download_thread": "main",
@@ -45,6 +51,7 @@ INLINE_CONFIG = {
 CONFIG_PATH = None
 # Optional external market-data extension module handle; disabled by default unless x_layer_enabled=True.
 X_MODULE = None
+_QGW_OWNER = "%s#%s" % (__name__, _qgw_uuid.uuid4().hex[:12])
 _AGENT_ID = None
 _RT = None
 
@@ -55,8 +62,9 @@ def init(ContextInfo):
         ContextInfo,
         INLINE_CONFIG if CONFIG_PATH is None else CONFIG_PATH,
         globals(),
-        owner_tag=__name__,
+        owner_tag=_QGW_OWNER,
         x_module=X_MODULE,
+        template_api=2,
     )
     _AGENT_ID = rt.config.agent_id
     _RT = rt
@@ -66,35 +74,39 @@ def init(ContextInfo):
         rt.run_forever()
 
 
+def after_init(ContextInfo):
+    qmt_agent.on_after_init(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
+
+
 def handlebar(ContextInfo):
-    qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def account_callback(ContextInfo, accountInfo):
-    qmt_agent.on_account(ContextInfo, accountInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_account(ContextInfo, accountInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def order_callback(ContextInfo, orderInfo):
-    qmt_agent.on_order(ContextInfo, orderInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_order(ContextInfo, orderInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def deal_callback(ContextInfo, dealInfo):
-    qmt_agent.on_deal(ContextInfo, dealInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_deal(ContextInfo, dealInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def position_callback(ContextInfo, positionInfo):
-    qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def orderError_callback(ContextInfo, orderArgs, errMsg):
-    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID)
+    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID, rt=_RT)
 
 
 def qgw_bridge_tick(ContextInfo):
-    qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_timer_tick(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
 
 
 def stop(ContextInfo):
     # ContextInfo-checked: a delayed stop() of a previous run never kills the generation now bound to _RT.
-    qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=__name__)
+    qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=_QGW_OWNER)
 # --- QGW-STRATEGY-END ---

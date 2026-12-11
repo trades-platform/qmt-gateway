@@ -191,8 +191,9 @@ class Conn(object):
 class AgentLink(object):
     """Manages Gateway connection lifecycle, reliable aseq RetxBuffer, LO quotes/state, and heartbeat."""
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, logger=None):
         self.rt = runtime
+        self.log = logger if logger is not None else log
         self.config = runtime.config
         self.emit_lock = threading.Lock()
         self.retx = deque(maxlen=RETX_BUFFER_CAPACITY)
@@ -200,6 +201,7 @@ class AgentLink(object):
         self.acked_aseq = 0
         self.retx_overflow = False
         self.current = None
+        self._addr_cache = {}
         self._active_transport = None
         self._active_conn = None
 
@@ -220,6 +222,7 @@ class AgentLink(object):
         self._whole_filter_lock = threading.Lock()
         self._whole_filter = None
         self._whole_bare_map = {}
+        self._whole_hook_keys = None
         self._bare_key_alert_at = -1e9
         self._auth_fail_code = None
         self._auth_fail_data = None
@@ -276,7 +279,7 @@ class AgentLink(object):
             return
         t = self.link_thread
         if t is not None and not t.is_alive():
-            log.error("qgw-link thread died unexpectedly; respawning")
+            self.log.error("qgw-link thread died unexpectedly; respawning")
             nt = threading.Thread(
                 target=self._link_loop,
                 name="qgw-link-%s" % self.config.agent_id,
@@ -295,9 +298,12 @@ class AgentLink(object):
 
     def set_whole_quote_filter(self, symbols_or_none):
         with self._whole_filter_lock:
+            if symbols_or_none == self._whole_filter:
+                return False
             if symbols_or_none is None:
                 self._whole_filter = None
                 self._whole_bare_map = {}
+                self._whole_hook_keys = None
             else:
                 filt = set(symbols_or_none)
                 self._whole_filter = filt
@@ -311,6 +317,15 @@ class AgentLink(object):
                         else:
                             bare_map[b] = _AMBIG
                 self._whole_bare_map = bare_map
+                self._whole_hook_keys = (tuple(sorted(filt)) + tuple(sorted(
+                    b for b, sym in bare_map.items() if sym is not _AMBIG and b not in filt
+                ))) if len(filt) <= 256 else None
+            return True
+
+    def whole_hook_keys(self):
+        """None means bulk merge; an empty tuple means no whole quote demand."""
+        with self._whole_filter_lock:
+            return self._whole_hook_keys
 
     def drop_quote_lo(self, symbols):
         # Serialized with push_lo (emit_quote_row) under emit_lock; lock order emit_lock -> sched lock.
@@ -399,12 +414,15 @@ class AgentLink(object):
                 io_timeout_s=cfg.io_timeout_s,
                 keepalive_idle_ms=cfg.keepalive_idle_ms,
                 keepalive_interval_ms=cfg.keepalive_interval_ms,
+                addr_cache=self._addr_cache,
+                logger=self.rt.log.getChild("transport_tcp"),
             )
         if scheme == "npipe":
             return SyncNamedPipeTransport(
                 pipe_name,
                 max_frame_bytes=PREAUTH_MAX_FRAME_BYTES,
                 io_timeout_s=cfg.io_timeout_s,
+                logger=self.rt.log.getChild("transport_npipe"),
             )
         raise ConnectError("unsupported scheme: %s" % scheme)
 
@@ -422,7 +440,7 @@ class AgentLink(object):
         fast = self.failover.fresh_switch()
         if fast:
             self._backoff.attempt = 0
-        log.warning("gateway transport failover: %s -> %s (%s)", prev, nxt, reason)
+        self.log.warning("gateway transport failover: %s -> %s (%s)", prev, nxt, reason)
         data = {
             "from": prev,
             "to": nxt,
@@ -456,6 +474,7 @@ class AgentLink(object):
             retx_low = self.retx[0][0] if self.retx else aseq_head
             retx_overflow = self.retx_overflow
         caps = list(self.rt.backend.capabilities())
+        caps.extend(cap for cap in ("readonly_coalesce", "readonly_ttl") if cap not in caps)
         if msgpack_available() and "msgpack" not in caps:
             caps.append("msgpack")
         if self.config.account_type_in_callbacks and "account_type_in_callbacks" not in caps:
@@ -515,7 +534,7 @@ class AgentLink(object):
                 if self._stop_ev.is_set():
                     # Local shutdown interrupted connect(): not a gateway failure.
                     break
-                log.warning("connect failed: %s", exc)
+                self.log.warning("connect failed: %s", exc)
                 if self.note_transport_failure("connect: %s" % exc):
                     delay = self._backoff.floor
                 else:
@@ -533,7 +552,7 @@ class AgentLink(object):
                         transport.join_io(0.5)
                 if self._stop_ev.is_set():
                     break
-                log.exception("unexpected connect error: %s", exc)
+                self.log.exception("unexpected connect error: %s", exc)
                 if self.note_transport_failure("connect: %s" % exc):
                     delay = self._backoff.floor
                 else:
@@ -590,7 +609,7 @@ class AgentLink(object):
                     try:
                         env, _codec = decode_envelope(raw)
                     except CodecError as exc:
-                        log.warning("bad frame from gateway: %s", exc)
+                        self.log.warning("bad frame from gateway: %s", exc)
                         break
 
                     mtype = env.get("t")
@@ -601,9 +620,9 @@ class AgentLink(object):
                         self._auth_fail_code = err.get("code", E_AUTH_FAILED)
                         self._auth_fail_data = err.get("data")
                         if self._auth_fail_code == E_DUPLICATE_AGENT_INSTANCE:
-                            log.critical("duplicate agent instance rejected by gateway: %s", err)
+                            self.log.critical("duplicate agent instance rejected by gateway: %s", err)
                         else:
-                            log.error("auth_fail from gateway: %s", err)
+                            self.log.error("auth_fail from gateway: %s", err)
                         break
                     elif mtype == MSG_RPC_REQ:
                         self.rt.dispatcher.submit(conn, env)
@@ -614,12 +633,12 @@ class AgentLink(object):
                         p = env.get("p") or {}
                         self._advance_ack(p.get("ack_aseq"))
                     elif mtype == MSG_BYE:
-                        log.info("received bye from gateway")
+                        self.log.info("received bye from gateway")
                         break
             except TransportClosed:
                 pass
             except Exception:
-                log.exception("link reader error on gen=%d", gen)
+                self.log.exception("link reader error on gen=%d", gen)
             finally:
                 with self.emit_lock:
                     conn.live = False
@@ -717,7 +736,7 @@ class AgentLink(object):
             )
         except Exception as exc:
             # Downgrade un-encodable reliable event to minimal safe payload instead of looping disconnects (Opus P2-7)
-            log.exception("reliable event encode failed (aseq=%d, t=%s); downgrading", seq, etype)
+            self.log.exception("reliable event encode failed (aseq=%d, t=%s); downgrading", seq, etype)
             safe_p = {}
             if isinstance(payload, dict):
                 for k in (
@@ -805,7 +824,7 @@ class AgentLink(object):
         except TransportClosed:
             pass
         except Exception:
-            log.exception("writer loop error on gen=%d", conn.gen)
+            self.log.exception("writer loop error on gen=%d", conn.gen)
             conn.transport.close("writer_error")
 
     def whole_batch_payloads(self, conn, raw_dict):
@@ -940,10 +959,10 @@ class AgentLink(object):
                         handshake_conn = pending
 
             if handshake_conn is not None:
-                log.warning("gateway handshake timeout on gen=%d", handshake_conn.gen)
+                self.log.warning("gateway handshake timeout on gen=%d", handshake_conn.gen)
                 self.request_disconnect(handshake_conn, "handshake_timeout")
             if timed_out_conn is not None:
-                log.warning("gateway heartbeat timeout on gen=%d", timed_out_conn.gen)
+                self.log.warning("gateway heartbeat timeout on gen=%d", timed_out_conn.gen)
                 self.request_disconnect(timed_out_conn, "hb_timeout")
             elif overflow_conn is not None:
                 self.request_disconnect(overflow_conn, "hi_overflow")

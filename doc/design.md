@@ -1171,9 +1171,12 @@ def _json_default(o):
 ```python
 # -*- coding: utf-8 -*-
 # qgw_agent_strategy.py —— 大 QMT「策略编辑器」新建 Python 策略并粘贴；以"实盘"运行
+import uuid as _qgw_uuid
+
 INLINE_CONFIG = { ... }  # 含 auth_token（≥32 字符）；也可改用 CONFIG_PATH 指向外部 agent.json
 CONFIG_PATH = None
 X_MODULE = None          # 可选外部行情扩展模块句柄，需同时设置 x_layer_enabled=True
+_QGW_OWNER = "%s#%s" % (__name__, _qgw_uuid.uuid4().hex[:12])
 _AGENT_ID = None
 _RT = None
 
@@ -1183,34 +1186,37 @@ def init(ContextInfo):
         ContextInfo,
         INLINE_CONFIG if CONFIG_PATH is None else CONFIG_PATH,
         globals(),
-        owner_tag=__name__,
+        owner_tag=_QGW_OWNER,
         x_module=X_MODULE,
+        template_api=2,
     )
     _AGENT_ID = rt.config.agent_id
     _RT = rt
     if rt.is_resident and rt.config.resident_blocking:   # resident（默认）：init 永不返回（§5.3a）
         rt.run_forever()
-def handlebar(ContextInfo):                         qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
-def account_callback(ContextInfo, accountInfo):     qmt_agent.on_account(ContextInfo, accountInfo, agent_id=_AGENT_ID)
-def order_callback(ContextInfo, orderInfo):         qmt_agent.on_order(ContextInfo, orderInfo, agent_id=_AGENT_ID)
-def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInfo, dealInfo, agent_id=_AGENT_ID)
-def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID)
+def after_init(ContextInfo):                        qmt_agent.on_after_init(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
+def handlebar(ContextInfo):                         qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
+def account_callback(ContextInfo, accountInfo):     qmt_agent.on_account(ContextInfo, accountInfo, agent_id=_AGENT_ID, rt=_RT)
+def order_callback(ContextInfo, orderInfo):         qmt_agent.on_order(ContextInfo, orderInfo, agent_id=_AGENT_ID, rt=_RT)
+def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInfo, dealInfo, agent_id=_AGENT_ID, rt=_RT)
+def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID, rt=_RT)
 def orderError_callback(ContextInfo, orderArgs, errMsg):
-    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID)
-def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_tick_main(ContextInfo, agent_id=_AGENT_ID)
+    qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID, rt=_RT)
+def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_timer_tick(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
 def stop(ContextInfo):          # ContextInfo 校验：延迟到达的旧 stop 不会误杀新一代 _RT（§5.3a）
-    qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=__name__)
+    qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=_QGW_OWNER)
 ```
 
-`boot(C, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None)`（M 线程，**必须 <5ms 返回**；resident 模式下阻塞的是随后的 `rt.run_forever()`，`boot()` 本身仍不阻塞、不建线程）：
-1. **回测拦截（fail-closed）**：第一步检测 `C.do_back_test`；判定为回测或读取失败立即返回 `_BacktestBlockedRuntime`，不碰 `sys._qgw_agents` 与孤儿账本、不建线程、不建连。模块级回调钩子首行同样按 fail-open 兜底过滤回测上下文。
-2. 解析配置（`dict` / `AgentConfig` / JSON 文件路径）与 G 命名空间；为内联订阅释放与孤儿回收设置共享的 **2ms 截止时间**（`BOOT_INLINE_UNSUB_BUDGET_MS=2`）。
-3. `old = reg.get(agent_id)`：存在则先 `revoke_lease(agent_id)`（§5.3a，旧泵立即失去租约），再同步释放旧日志句柄并 `old.begin_shutdown("reboot", release_deadline=deadline)` —— 在 M 线程上按 2ms 截止时间释放活跃行情订阅，未完成的同 `C` seq 记入进程级孤儿账本 `sys._qgw_orphan_subs`，线程模式下后台由 `qgw-reaper` join 旧线程（resident 模式无 reaper，旧泵在自身线程收尾）。`stop()` 路径使用 `quote_release_budget_ms`（默认 20ms）预算。
-4. 通过 `ApiResolver(C, g_ns, x_module=x_module, x_enabled=cfg.x_layer_enabled)` 在 G / C / CTX / X 三层四点静态解析全部白名单 API（只做 `getattr`，不调用任何函数，不遍历 `globals()`/`dir(C)`），构造 `RealQmtBackend`（不写入 `ContextInfo` 任何属性）。
-5. 创建 `AgentRuntime`、记录 `main_thread_ident`、resident 模式 `claim_lease(agent_id)` 取新代号、写入 `reg[agent_id]`，并在同一 2ms 截止时间内内联回收同 `C` 孤儿订阅（不同 `C` 的条目直接丢弃计数）。
-6. `start()`：初始化沙箱安全日志栈（始终创建 `MemoryRingHandler`，文件日志失败时自动降级为 `memory` 模式并排入 `SANDBOX_FILEIO_DISABLED` 告警）；resident 模式只做 `set_account` 与 `set_auto_trade_callback(True)` 并创建 `ResidentPump`（不注册定时器、不建线程）；线程模式下满足 6 条件之一（`dispatch_mode=="bridge"`、`subscribe_thread=="main"`、`log_console_level!="OFF"`、`trade_callback_mode=="hybrid"`、`download_thread=="main"`、仍有待回收孤儿）时注册 `run_time("qgw_bridge_tick", ...)`；启动 `qgw-dispatch`、`qgw-hb`、`qgw-link`（以及惰性 `qgw-dl-*` 下载线程）。
-7. 核对宿主注入的 `account`/`accountType` 面板账户与 `config.accounts`，不一致时排入 `ACCOUNT_PANEL_MISMATCH` 告警。
-8. 输出部署指纹（#7）：`[qmt_agent] boot agent_id=… mode=… bundle_sha=<单文件 SHA 前 12 位，包模式为 pkg> version=… lease_gen=… accounts=<掩码>`，写入日志并在 `log_console_level != "OFF"` 时打印到 QMT 日志窗口，运维据此核对引擎未运行缓存的旧策略文件。
+`boot(C, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None, template_api=1)` 由 M 线程调用。默认 resident 仍由模板调用 `rt.run_forever()`；`resident_blocking=false` 保留手工逐拍。Phase 1A 不给 resident 安装定时器，也不创建线程。
+
+1. **回测拦截**：`C.do_back_test` 为真或读取失败时返回无操作的 `_BlockedRuntime("backtest")`，不注册、不建连。模块级钩子同样过滤回测上下文。
+2. 解析配置与 G 命名空间；通过 `ApiResolver` 静态查找 G / C / CTX / X 白名单，构造后端时不调用宿主。
+3. 在进程内原子认领 `config.accounts` 的 `(broker_account_id, account_type)`、更新 `sys._qgw_agents`，并为 resident 分配新租约。异 Agent 占用时返回 `_BlockedRuntime("account_claim_conflict")`，不调用宿主，向占有者排入 `ACCOUNT_CLAIM_CONFLICT`。同 ID 后来者胜；旧代停止只释放仍指向自身的占用。共享注册表 ABI 为 `sys._qgw_abi=1`。
+4. 新代注册后，先前的同 ID 实例失去路由与租约；以共享的 2ms 截止时间停止旧代并回收同 `C` 的孤儿订阅。孤儿账本 `sys._qgw_orphan_subs` 保持 `(seq, ctx_ref, layer)` 元组。普通停止沿用 `quote_release_budget_ms`（默认 20ms）及 10s 的旧 `stop(ContextInfo)` 防护。
+5. 初始化实例日志、执行 `set_account`、按回调模式启用 `set_auto_trade_callback(True)`，并在显式配置时调用 `register_callback(arg)`。resident 创建现有 `ResidentPump`；bridge/direct 仍按需注册 `run_time("qgw_bridge_tick", ...)` 并启动原有线程。面板账户不匹配时报告 `ACCOUNT_PANEL_MISMATCH`。
+6. 打印并记录部署指纹：`agent_id`、模式、单文件 SHA 前 12 位（包模式为 `pkg`）、版本、租约与掩码账户。
+
+模板 API 2 用每次执行唯一的 `_QGW_OWNER` 和 `rt=_RT` 路由钩子；陈旧或已停止的运行时丢弃并计数，旧模板按 `agent_id` 兼容。未提供实例和 ID 时仅在单实例下路由，多实例时告警一次并丢弃。新模板需搭配支持 `template_api` 的包；打包器直接嵌入同一个策略段。`after_init` 每实例只执行一次，重放 hybrid/cache_poll 的自动回调开关及显式配置的注册调用；停止后到达时不执行宿主调用。`qgw_bridge_tick` 在 Phase 1A 保持原 bridge 周期行为。
 
 ### 5.11 `QmtBackend` 抽象与 `RealQmtBackend`
 
@@ -2589,6 +2595,18 @@ Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其
 
 **升级迁移**：先在旧 Gateway 启用 TCP 或同机 npipe，并切换 Agent 的 `gateway_url` 与 `gateway_fallback_urls`。确认新链路注册成功后，从 Gateway 配置删除 `zmq+tcp://` 端点与 `agent_listen.zmq_allow_ips`，从部署命令移除 `--extra zmq`，再升级 Gateway。若防火墙仍放行旧 ZMQ 监听端口，可关闭该规则。
 
+Phase 1A 新增 Agent 键（`agent.json` 与 `INLINE_CONFIG` 通用）：
+
+| 键 | 默认 | 行为 |
+|---|---|---|
+| `callback_account_filter` | `"configured"` | 按配置账户过滤回调、缓存和拉取事件；无账户号放行，无类型时仅匹配账户号。`"all"` 恢复原有过滤行为，账户占用仍生效。 |
+| `readonly_coalesce` | `true` | resident 与 bridge 出队时在最多 64 条候选项内合并同方法、参数、连接代和会话的只读查询；每条请求独立回包。 |
+| `connect_mode` | `"auto"` | Phase 1A 的 resident 默认阻塞建连（包括手工逐拍），仅显式 `"nonblocking"` 启用步进建连；`"blocking"` 强制原路径，bridge/direct 始终走阻塞建连。 |
+| `connect_timeout_s` | `min(1.0, io_timeout_s)` | 非阻塞建连总时限；显式值范围 0.05–10 秒。TCP 数值地址无需 DNS，主机名首次解析可能阻塞，解析结果缓存 300 秒；管道每次只尝试一次打开，BUSY 重试，NOT_FOUND 立即失败。 |
+| `register_callback_arg` | `null` | 设为整数时在启动和首次 `after_init` 各注册一次。 |
+
+`query_account`、`query_positions`、`query_orders`、`query_trades` 可带整数 `ttl_ms`（100–60000 毫秒），出队过期回 `E_DEADLINE_EXCEEDED`。TTL 不参与合并键，且可独立于合并使用。能力位追加 `readonly_coalesce` 与 `readonly_ttl`，既有 `dispatch_mode` 线值保持不变。
+
 ---
 
 ## 12. 语言中立契约（Gateway 可被 Rust 零侵入替换，RB §2.5）
@@ -2831,6 +2849,9 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 * **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。
 * **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
 * **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、或资金报负债而合约为空，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`，每运行时实例每原因一次）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
+* **Phase 1A Agent 隔离指标**：`sys.info` 返回 `foreign_account_events`、`stale_hook_drops`、`after_init_seen`、`accounts_claimed`（本实例当前认领数量）及 `abi`（1）。实例组件日志写入各自的日志与内存环，包级日志由进程当前日志所有者接收一次，交接后仍脱敏。
+* **Phase 1A Agent 告警**：`ACCOUNT_CLAIM_CONFLICT`（CRITICAL，拒启新 Agent，已有占用者接收告警）、`BUNDLE_SKEW`（INFO，检测同进程不同包 SHA）、`DUPLICATE_LOCAL_AGENT_ID`（WARNING，同 ID 的不同策略所有者，后来者接管）。
+* 同标的订阅使用代际栅栏保留同步首包，并丢弃已退订的回调。全市场回调无需求时不复制，resident 按标的保留最新值并每拍最多编码 256 只。成交和错单只按账户、市场、标的及委托 ID 的唯一命中回填本实例已提交订单；缓存按本地日期清空并拒绝拆单歧义。
 * `REMARK_NOT_ECHOED` 检测：订单 DONE_OK 后 10s 内无任何带其 tag 的回报，但同账户出现 symbol/side/qty 一致且 remark 为空或不同的外部委托 → 告警（柜台不回显投资备注；**不自动认领**）。
 
 ---

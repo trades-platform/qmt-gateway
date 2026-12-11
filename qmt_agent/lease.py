@@ -12,20 +12,80 @@ import weakref
 
 from qmt_agent.compat import mono
 
+ABI_VERSION = 1
+
+
+def registry_lock():
+    lock = getattr(sys, "_qgw_registry_lock", None)
+    return lock if lock is not None else sys.__dict__.setdefault("_qgw_registry_lock", threading.RLock())
+
+
 def get_process_registry():
-    reg = getattr(sys, "_qgw_agents", None)
-    if reg is None:
-        reg = {}
-        setattr(sys, "_qgw_agents", reg)
-    return reg
+    return sys.__dict__.setdefault("_qgw_agents", {})
 
 
 def _table_lock():
-    lk = getattr(sys, "_qgw_lease_lock", None)
-    if lk is None:
-        lk = threading.Lock()
-        setattr(sys, "_qgw_lease_lock", lk)
-    return lk
+    lock = getattr(sys, "_qgw_lease_lock", None)
+    return lock if lock is not None else sys.__dict__.setdefault("_qgw_lease_lock", threading.Lock())
+
+
+def account_keys(config):
+    return {(a["broker_account_id"], a["account_type"]) for a in config.accounts}
+
+
+def claim_accounts(config, rt):
+    """Claim every configured pair or return the live conflicting runtime, without partial claims.
+
+    Boot holds registry_lock across both the claim and registration so another boot never sees
+    an unregistered reservation. A legacy bundle can be present without a claim table.
+    """
+    with registry_lock():
+        claims = sys.__dict__.setdefault("_qgw_accounts", {})
+        reg = get_process_registry()
+        keys = account_keys(config)
+        for key in sorted(keys):
+            entry = claims.get(key)
+            owner = entry["rt"]() if entry is not None else None
+            if (owner is not None and entry["agent_id"] != config.agent_id
+                    and not owner._stopping and reg.get(entry["agent_id"]) is owner):
+                return owner
+        for aid, owner in list(reg.items()):
+            if aid != config.agent_id and not owner._stopping and keys & account_keys(owner.config):
+                return owner
+        entry = {
+            "agent_id": config.agent_id, "instance_id": rt.instance_id, "rt": weakref.ref(rt), "since": mono(),
+        }
+        for key in keys:
+            claims[key] = entry
+        return None
+
+
+def release_accounts(rt):
+    with registry_lock():
+        claims = getattr(sys, "_qgw_accounts", {})
+        for key in account_keys(rt.config):
+            entry = claims.get(key)
+            if entry is not None and entry["rt"]() is rt:
+                del claims[key]
+
+
+def accounts_claimed(rt):
+    with registry_lock():
+        claims = getattr(sys, "_qgw_accounts", {})
+        count = 0
+        for key in account_keys(rt.config):
+            entry = claims.get(key)
+            if entry is not None and entry["rt"]() is rt:
+                count += 1
+        return count
+
+
+def unregister_runtime(rt):
+    with registry_lock():
+        reg = get_process_registry()
+        aid = rt.config.agent_id
+        if reg.get(aid) is rt:
+            del reg[aid]
 
 
 def _lease_entry(agent_id):

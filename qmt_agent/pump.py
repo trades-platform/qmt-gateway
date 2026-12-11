@@ -66,7 +66,7 @@ JITTER_ALERT_INTERVAL_S = 10.0
 CRASH_WINDOW_S = 60.0
 CRASH_MAX = 10
 DISCONNECTED_SLICE_S = 0.2
-CONNECT_TIMEOUT_CAP_S = 1.0
+CONNECT_POLL_S = 0.01
 PREDECESSOR_SETTLE_WINDOW_S = 0.1
 PREDECESSOR_SETTLE_S = 0.05
 DUP_FAST_RETRY_S = 0.5
@@ -75,13 +75,16 @@ DUP_FAST_RETRY_S = 0.5
 class ResidentPump(object):
     """Owns the gateway connection lifecycle and every periodic duty of a resident AgentRuntime."""
 
-    def __init__(self, rt):
+    def __init__(self, rt, logger=None):
         self.rt = rt
+        self.log = logger if logger is not None else log
         self.link = rt.link
         self.dispatcher = rt.dispatcher
         self.config = rt.config
         self.conn = None
         self.transport = None
+        self._connecting = None
+        self._connect_deadline = None
         self.decoder = None
         self.conn_started_mono = 0.0
         self.backoff_until = 0.0
@@ -153,7 +156,7 @@ class ResidentPump(object):
 
     def _on_tick_crash(self):
         """Self-heal after an unexpected tick exception (never BaseException); False once the crash budget is spent."""
-        log.exception("resident pump tick failed")
+        self.log.exception("resident pump tick failed")
         try:
             self._disconnect("pump_exception")
         except Exception:
@@ -168,7 +171,7 @@ class ResidentPump(object):
                 "[qmt_agent] CRITICAL: resident pump crashed %d times within %ds; agent %s stopped, "
                 "manual restart required" % (len(self.crashes), int(CRASH_WINDOW_S), self.config.agent_id)
             )
-            log.critical(msg)
+            self.log.critical(msg)
             try:
                 print(msg)
             except Exception:
@@ -197,7 +200,7 @@ class ResidentPump(object):
         try:
             rt.release_resident_subscriptions()
         except Exception:
-            log.exception("resident finalize: quote subscription release failed")
+            self.log.exception("resident finalize: quote subscription release failed")
         rt.finalize_resident()
 
     # ---- one pump tick ----
@@ -212,7 +215,10 @@ class ResidentPump(object):
         max_wait = self.config.pump_interval_s if timeout_s is None else max(0.0, float(timeout_s))
 
         if self.conn is None and mono() >= self.backoff_until:
-            self._try_connect()
+            if self.config.connect_mode == "nonblocking":
+                self._connect_step()
+            else:
+                self._try_connect()
             if not self.lease_active():
                 return False
 
@@ -238,7 +244,7 @@ class ResidentPump(object):
         self.rt.flush_deferred_alerts()
         if self.dispatcher.peek_resident() is None:
             self.rt.resident_chores()
-        self._flush()
+        self._flush(max_whole_items=256)
         return True
 
     # ---- connection management ----
@@ -255,32 +261,76 @@ class ResidentPump(object):
             return
         transport = None
         try:
-            transport = link._make_transport()
-            with link.emit_lock:
-                stopping = link._stop_ev.is_set() or not self.lease_active()
-                if not stopping:
-                    link._active_transport = transport
-            if stopping:
-                transport.close("shutdown")
+            transport = self._open_transport()
+            if transport is None:
                 return
-            transport.connect(timeout_s=min(CONNECT_TIMEOUT_CAP_S, self.config.io_timeout_s))
+            transport.connect(timeout_s=min(1.0, self.config.io_timeout_s))
         except Exception as exc:
-            with link.emit_lock:
-                if link._active_transport is transport:
-                    link._active_transport = None
-            if transport is not None:
-                transport.close("connect_failed")
-            if link._stop_ev.is_set() or not self.lease_active():
-                # Local shutdown/supersede interrupted connect(): not a gateway failure.
-                return
-            log.warning("connect failed: %s", exc)
-            if link.note_transport_failure("connect: %s" % exc):
-                delay = link._backoff.floor
-            else:
-                delay = link._backoff.next_delay()
-            self.backoff_until = mono() + delay
+            self._connect_failed(transport, exc)
             return
+        self._finish_connect(transport)
 
+    def _open_transport(self):
+        link = self.link
+        transport = link._make_transport()
+        with link.emit_lock:
+            stopping = link._stop_ev.is_set() or not self.lease_active()
+            if not stopping:
+                link._active_transport = transport
+        if stopping:
+            transport.close("shutdown")
+            return None
+        return transport
+
+    def _connect_step(self):
+        """Advance one explicit nonblocking connection attempt, before the existing handshake."""
+        transport = self._connecting
+        if transport is None:
+            pred = self.rt._predecessor_shutdown_mono
+            self.rt._predecessor_shutdown_mono = None
+            if pred is not None and mono() < pred + PREDECESSOR_SETTLE_S:
+                self.backoff_until = pred + PREDECESSOR_SETTLE_S
+                return
+        try:
+            if transport is None:
+                transport = self._open_transport()
+                if transport is None:
+                    return
+                self._connecting = transport
+                self._connect_deadline = mono() + self.config.connect_timeout_s
+                transport.begin_connect(self._connect_deadline)
+            if transport.poll_connect() == "pending":
+                return
+        except Exception as exc:
+            self._connect_failed(transport, exc)
+            return
+        self._connecting = None
+        self._connect_deadline = None
+        self._finish_connect(transport)
+
+    def _close_connecting(self, transport, reason):
+        self._connecting = None
+        self._connect_deadline = None
+        with self.link.emit_lock:
+            if self.link._active_transport is transport:
+                self.link._active_transport = None
+        if transport is not None:
+            transport.close(reason)
+
+    def _connect_failed(self, transport, exc):
+        self._close_connecting(transport, "connect_failed")
+        link = self.link
+        if link._stop_ev.is_set() or not self.lease_active():
+            return
+        self.log.warning("connect failed: %s", exc)
+        if link.note_transport_failure("connect: %s" % exc):
+            delay = link._backoff.floor
+        else:
+            delay = link._backoff.next_delay()
+        self.backoff_until = mono() + delay
+
+    def _finish_connect(self, transport):
+        link = self.link
         link._gen_seq += 1
         sched = OutboundBuffer(hi_max_bytes=self.config.hi_max_bytes, lo_max_keys=10000)
         conn = Conn(link._gen_seq, transport, sched, PREAUTH_MAX_FRAME_BYTES)
@@ -311,6 +361,8 @@ class ResidentPump(object):
         conn = self.conn
         transport = self.transport
         if conn is None:
+            if self._connecting is not None:
+                self._close_connecting(self._connecting, reason)
             return
         link = self.link
         self.last_disconnect_reason = reason
@@ -324,6 +376,8 @@ class ResidentPump(object):
                 link._active_conn = None
             if link._active_transport is transport:
                 link._active_transport = None
+        with self.rt._quote_subs_lock:
+            self.rt._whole_latest.clear()
         conn.closed = True
         self.conn = None
         self.transport = None
@@ -349,7 +403,7 @@ class ResidentPump(object):
         else:
             delay = link._backoff.next_delay()
         self.backoff_until = mono() + delay
-        log.warning("gateway link gen=%d lost (%s); reconnect in %.2fs", conn.gen, reason, delay)
+        self.log.warning("gateway link gen=%d lost (%s); reconnect in %.2fs", conn.gen, reason, delay)
 
     # ---- receive path ----
 
@@ -362,7 +416,8 @@ class ResidentPump(object):
                 deadlines.append(self.heavy_deferred_since + HEAVY_DEFER_S - now)
             else:
                 return 0.0
-        if rt._hook_inbox or rt._hook_quote_inbox or rt._cb_backlog or rt._hook_dirty or rt._deferred_alerts:
+        if (rt._hook_inbox or rt._hook_quote_inbox or rt._whole_latest
+                or rt._cb_backlog or rt._hook_dirty or rt._deferred_alerts):
             return 0.0
         conn = self.conn
         if conn is not None and conn.sched.has_pending():
@@ -377,7 +432,10 @@ class ResidentPump(object):
         if self.burst_due:
             deadlines.append(self.burst_due[0] - now)
         if conn is None:
-            deadlines.append(self.backoff_until - now)
+            if self._connect_deadline is None:
+                deadlines.append(self.backoff_until - now)
+            else:
+                deadlines.append(min(CONNECT_POLL_S, self._connect_deadline - now))
         else:
             if conn.live:
                 deadlines.append(self.next_hb_due - now)
@@ -454,7 +512,7 @@ class ResidentPump(object):
             try:
                 payload = self.decoder.pop_frame()
             except FrameError as exc:
-                log.warning("bad frame from gateway: %s", exc)
+                self.log.warning("bad frame from gateway: %s", exc)
                 self._disconnect("bad_frame")
                 return
             if payload is None:
@@ -462,7 +520,7 @@ class ResidentPump(object):
             try:
                 env, _codec = decode_envelope(payload)
             except CodecError as exc:
-                log.warning("bad frame from gateway: %s", exc)
+                self.log.warning("bad frame from gateway: %s", exc)
                 self._disconnect("bad_frame")
                 return
             mtype = env.get("t")
@@ -488,13 +546,13 @@ class ResidentPump(object):
                 link._auth_fail_code = err.get("code", E_AUTH_FAILED)
                 link._auth_fail_data = err.get("data")
                 if link._auth_fail_code == E_DUPLICATE_AGENT_INSTANCE:
-                    log.critical("duplicate agent instance rejected by gateway: %s", err)
+                    self.log.critical("duplicate agent instance rejected by gateway: %s", err)
                 else:
-                    log.error("auth_fail from gateway: %s", err)
+                    self.log.error("auth_fail from gateway: %s", err)
                 self._disconnect("auth_fail")
                 return
             elif mtype == MSG_BYE:
-                log.info("received bye from gateway")
+                self.log.info("received bye from gateway")
                 self._disconnect("bye")
                 return
         if self._rx_eof is not None and self.conn is not None:
@@ -510,12 +568,12 @@ class ResidentPump(object):
         dec = self.decoder
         stalled_for = (now - dec.partial_since) if (dec.has_partial() and dec.partial_since is not None) else 0.0
         if stalled_for >= self.config.io_timeout_s:
-            log.warning("partial frame stalled %.2fs on gen=%d", stalled_for, conn.gen)
+            self.log.warning("partial frame stalled %.2fs on gen=%d", stalled_for, conn.gen)
             self._disconnect("partial_frame_timeout")
             return
         if conn.live:
             if (now - conn.last_rx_mono) >= self.link._hb_timeout_s:
-                log.warning("gateway heartbeat timeout on gen=%d", conn.gen)
+                self.log.warning("gateway heartbeat timeout on gen=%d", conn.gen)
                 self._disconnect("hb_timeout")
                 return
             if now >= self.next_hb_due:
@@ -543,7 +601,7 @@ class ResidentPump(object):
             self.jitter_alert_at = now
             link.emit_alert("PUMP_JITTER", msg="pump_jitter_p99_ms=%.2f" % p99, data={"pump_jitter_p99_ms": p99})
 
-    def _flush(self):
+    def _flush(self, max_whole_items=0):
         conn = self.conn
         if conn is None:
             return
@@ -555,11 +613,12 @@ class ResidentPump(object):
                 mono(),
                 self.config.io_timeout_s,
                 MAX_TX_BYTES_PER_FLUSH,
+                max_whole_items=max_whole_items,
             )
         except TransportClosed as exc:
             self._disconnect("send: %s" % exc)
         except Exception:
-            log.exception("outbound encode/flush failed on gen=%d", conn.gen)
+            self.log.exception("outbound encode/flush failed on gen=%d", conn.gen)
             self._disconnect("writer_error")
 
     # ---- RPC execution ----
@@ -676,17 +735,18 @@ class ResidentPump(object):
         n = 0
         while inbox and n < HOOK_INBOX_MAX_PER_TICK:
             try:
-                sym, data, t_hook = inbox.popleft()
+                sym, gen, row, t_hook = inbox.popleft()
             except IndexError:
                 break
             n += 1
-            if sym is None:
-                # Whole-market batch: bare-code mapping, filtering and per-symbol fingerprint/freshness bookkeeping
-                # happen in link.whole_batch_payloads (rt._on_whole_row) for watched symbols only.
-                self.link.update_whole_quotes(data)
-            elif sym in rt.quote_subs:
+            if sym in rt.quote_subs and rt._quote_gen.get(sym) == gen:
                 rt._last_hook_quote_mono[sym] = t_hook
-                self.emit_quote_if_changed(sym, data)
+                self.emit_quote_if_changed(sym, row)
+        conn = self.conn
+        if conn is not None and conn.live and not conn.closed:
+            whole = rt.take_whole_latest(256)
+            if whole:
+                self.link.update_whole_quotes(whole)
 
     def emit_quote_if_changed(self, sym, row):
         """Ship ``row`` unless its fingerprint (everything but the symbol) equals the last emitted one."""
@@ -740,12 +800,12 @@ class ResidentPump(object):
             except RpcError as exc:
                 if exc.code == E_QMT_API_UNAVAILABLE:
                     self.quote_poll_disabled = True
-                    log.warning("get_full_tick unavailable; quote polling fallback disabled")
+                    self.log.warning("get_full_tick unavailable; quote polling fallback disabled")
                     return
-                log.debug("get_full_tick poll failed: %s", exc.msg)
+                self.log.debug("get_full_tick poll failed: %s", exc.msg)
                 break
             except Exception:
-                log.debug("get_full_tick poll failed", exc_info=True)
+                self.log.debug("get_full_tick poll failed", exc_info=True)
                 break
             if isinstance(ticks, dict):
                 for sym in batch:

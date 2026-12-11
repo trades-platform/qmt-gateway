@@ -82,6 +82,7 @@ def build_singlefile(
     bundle_sha = h.hexdigest()
 
     entry_src = (agent_dir / "entry_template.py").read_text(encoding="utf-8").replace("\r\n", "\n")
+    # Embed the canonical strategy, including its template API and per-execution owner.
     strategy_src = _extract_strategy_section(entry_src)
     if inline_config is not None:
         strategy_src = _replace_inline_config(strategy_src, inline_config)

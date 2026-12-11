@@ -190,8 +190,9 @@ class _Acct(object):
 class TradePullDiff(object):
     """Per-account ORDER/DEAL snapshot diff with independent tiered timers (HOT / OPEN / IDLE)."""
 
-    def __init__(self, rt, clock=None):
+    def __init__(self, rt, clock=None, logger=None):
         self.rt = rt
+        self.log = logger if logger is not None else log
         cfg = rt.config
         self.config = cfg
         self.clock = clock or mono
@@ -246,7 +247,7 @@ class TradePullDiff(object):
         now = self.clock()
         for st in self._accts.values():
             self._pull_account(st, now)
-        log.info(
+        self.log.info(
             "trade pull-diff seeded: %s",
             ", ".join(
                 "%s/%s=%s(%d orders, %d deals)"
@@ -310,7 +311,7 @@ class TradePullDiff(object):
                 del tags[tag]
                 self.place_not_seen += 1
                 age = round(now - ent[1], 3)
-                log.warning("placed order %s not visible in ORDER snapshot after %.1fs", tag, age)
+                self.log.warning("placed order %s not visible in ORDER snapshot after %.1fs", tag, age)
                 self._defer_alert(
                     "PLACE_NOT_SEEN",
                     "placed order %s not visible in ORDER snapshot after %.1fs" % (tag, age),
@@ -334,7 +335,7 @@ class TradePullDiff(object):
         for st in accts:
             if not st.push_active:
                 st.push_active = True
-                log.info(
+                self.log.info(
                     "trade pull-diff: %s/%s push source active; pull switches to gap-fill only",
                     _mask(st.baid),
                     st.atype,
@@ -521,6 +522,7 @@ class TradePullDiff(object):
                     fallback_account_type=st.atype,
                     placeholders=self.placeholders,
                     include_raw=self.include_raw,
+                    include_order_id=True,
                 )
                 dstate = order_dstate(norm)
                 st.orders[key] = dstate
@@ -583,6 +585,7 @@ class TradePullDiff(object):
                 fallback_account_type=st.atype,
                 placeholders=self.placeholders,
                 include_raw=self.include_raw,
+                include_order_id=True,
             )
         self.rt._emit_pull_order(norm)
         self.emits_order += 1
@@ -811,6 +814,7 @@ class TradePullDiff(object):
             fallback_account_type=st.atype,
             placeholders=self.placeholders,
             include_raw=self.include_raw,
+            include_order_id=True,
         )
 
     def _emit_deal(self, st, dkey, obj, norm):
@@ -834,7 +838,7 @@ class TradePullDiff(object):
         if last is not None and (now - last) < PULL_ALERT_INTERVAL_S:
             return
         self._alert_at[code] = now
-        log.warning("%s: %s", code, msg)
+        self.log.warning("%s: %s", code, msg)
         self._defer_alert(code, msg, data)
 
     def stats(self):

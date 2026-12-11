@@ -81,6 +81,10 @@ class ThreadedDualPriorityScheduler(object):
             self._whole_inbox = {}
             return batch
 
+    def clear_whole_inbox(self):
+        with self._inbox_lock:
+            self._whole_inbox.clear()
+
     def drop_lo(self, keys):
         n = 0
         with self.cv:
@@ -183,7 +187,7 @@ class OutboundBuffer(object):
         self.lo_evicted = 0
         self.closed = False
         self._lo_lock = threading.Lock()
-        self._whole_inbox = {}
+        self._whole_inbox = OrderedDict()
         self._lo_frames = deque()
         self._tx_head = None
         self._tx_off = 0
@@ -218,13 +222,17 @@ class OutboundBuffer(object):
             if not self.closed:
                 self._whole_inbox.update(data_dict)
 
-    def take_whole_inbox(self):
+    def take_whole_inbox(self, max_items=256):
         with self._lo_lock:
-            if not self._whole_inbox:
+            count = min(max_items, len(self._whole_inbox))
+            if count <= 0:
                 return None
-            batch = self._whole_inbox
-            self._whole_inbox = {}
-            return batch
+            return dict(self._whole_inbox.popitem(last=False) for _ in range(count))
+
+    def clear_whole_inbox(self):
+        with self._lo_lock:
+            self._whole_inbox.clear()
+        self._lo_frames.clear()
 
     def drop_lo(self, keys):
         n = 0
@@ -249,7 +257,7 @@ class OutboundBuffer(object):
         self.hi_bytes = 0
         with self._lo_lock:
             self.lo.clear()
-            self._whole_inbox = {}
+            self._whole_inbox = OrderedDict()
         self._lo_frames.clear()
         self._tx_head = None
         self._tx_off = 0
@@ -285,7 +293,7 @@ class OutboundBuffer(object):
             return link.encode_quote_rows(conn, rows)
         return link.encode_state(conn, state)
 
-    def _next_payload(self, link, conn):
+    def _next_payload(self, link, conn, whole_budget):
         """Return the next encoded payload (without length header) by priority, or None when idle."""
         while self.hi and not self.closed:
             try:
@@ -303,23 +311,26 @@ class OutboundBuffer(object):
                 return self._lo_frames.popleft()
             except IndexError:
                 return None
-        whole = self.take_whole_inbox()
+        whole = self.take_whole_inbox(whole_budget[0])
         if whole is not None:
+            whole_budget[0] -= len(whole)
             payloads = link.whole_batch_payloads(conn, whole)
             if payloads:
                 self._lo_frames.extend(payloads[1:])
                 return payloads[0]
         return self._pop_lo_payload(link, conn)
 
-    def flush_nonblocking(self, transport, link, conn, now, stall_timeout_s, max_bytes=2097152):
+    def flush_nonblocking(self, transport, link, conn, now, stall_timeout_s, max_bytes=2097152,
+                          max_whole_items=256):
         """Write pending frames with non-blocking send(); raise TransportClosed on stall >= stall_timeout_s."""
+        whole_budget = [max_whole_items]
         sent_total = 0
         progressed = False
         while sent_total < max_bytes and not self.closed:
             head = self._tx_head
             off = self._tx_off
             if head is None:
-                payload = self._next_payload(link, conn)
+                payload = self._next_payload(link, conn, whole_budget)
                 if payload is None:
                     break
                 try:

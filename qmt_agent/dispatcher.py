@@ -3,6 +3,7 @@
 
 from collections import deque
 import heapq
+import json
 import logging
 import threading
 import traceback
@@ -32,6 +33,7 @@ from qmt_agent.methods import RpcError, classify_host_exc, get_method, validate
 
 log = logging.getLogger("qmt_agent.dispatcher")
 QUEUE_MAX_SIZE = 1024
+COALESCE_SCAN_LIMIT = 64
 
 
 class _DispatchItem(object):
@@ -46,6 +48,8 @@ class _DispatchItem(object):
         "params",
         "journal_key",
         "deadline_mono",
+        "coalesce_key",
+        "duplicates",
         "cancelled",
     )
 
@@ -61,13 +65,16 @@ class _DispatchItem(object):
         self.journal_key = journal_key
         self.deadline_mono = deadline_mono
         self.cancelled = False
+        self.coalesce_key = None
+        self.duplicates = []
 
 
 class Dispatcher(object):
     """Executes whitelisted RPC methods with session epoch fencing, deduplication, and watchdog."""
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, logger=None):
         self.rt = runtime
+        self.log = logger if logger is not None else log
         self.config = runtime.config
         self.journal = DispatchJournal(capacity=self.config.journal_capacity)
         self.api_lock = threading.RLock()
@@ -211,6 +218,9 @@ class Dispatcher(object):
             jkey,
             deadline_mono,
         )
+        if spec.coalesce and self.config.readonly_coalesce and (use_bridge or self.config.dispatch_mode == "resident"):
+            param_key = json.dumps({k: v for k, v in params.items() if k != "ttl_ms"}, sort_keys=True)
+            item.coalesce_key = (spec.name, param_key, conn.gen, req_sid)
         if use_bridge:
             with self._br_lock:
                 if len(self._br_queue) >= QUEUE_MAX_SIZE:
@@ -252,15 +262,29 @@ class Dispatcher(object):
             if not self._dir_heap:
                 return None
             _p, _s, item = heapq.heappop(self._dir_heap)
+            if item.coalesce_key is not None:
+                skipped = []
+                for _ in range(min(COALESCE_SCAN_LIMIT, len(self._dir_heap))):
+                    entry = heapq.heappop(self._dir_heap)
+                    peer = entry[2]
+                    if peer.coalesce_key == item.coalesce_key:
+                        item.duplicates.append(peer)
+                    else:
+                        skipped.append(entry)
+                    # Lower-priority items cannot have the same method.
+                    if peer.prio > item.prio:
+                        break
+                for entry in skipped:
+                    heapq.heappush(self._dir_heap, entry)
             return item
 
     def execute_resident(self, item):
         """Execute one RPC synchronously on the pump thread and enqueue its response; returns elapsed ms."""
         t0 = mono()
-        ok, result, err_code, err_msg, err_data = self._invoke_item(item, acquire_api_lock=False, slot="resident")
+        outcomes = self._invoke_coalesced(item, "resident")
         elapsed_ms = (mono() - t0) * 1000.0
-        if ok is not None:
-            self._finish_item(item, ok, result, err_code, err_msg, err_data)
+        for target, outcome in outcomes:
+            self._finish_item(target, *outcome)
         return elapsed_ms
 
     def _abort_queued_journal(self, jkey, state):
@@ -372,6 +396,15 @@ class Dispatcher(object):
                 if not self._br_queue:
                     break
                 item = self._br_queue.popleft()
+                if item.coalesce_key is not None:
+                    skipped = []
+                    for _ in range(min(COALESCE_SCAN_LIMIT, len(self._br_queue))):
+                        peer = self._br_queue.popleft()
+                        if peer.coalesce_key == item.coalesce_key:
+                            item.duplicates.append(peer)
+                        else:
+                            skipped.append(peer)
+                    self._br_queue.extendleft(reversed(skipped))
 
             if need_api_lock:
                 # In direct mode, serialize M-thread affinity=main calls with qgw-dispatch via QMT_API_LOCK
@@ -383,32 +416,47 @@ class Dispatcher(object):
                         self._br_queue.appendleft(item)
                     break
                 try:
-                    ok, result, err_code, err_msg, err_data = self._invoke_item(
-                        item, acquire_api_lock=False, slot="bridge"
-                    )
+                    outcomes = self._invoke_coalesced(item, "bridge")
                 finally:
                     self.api_lock.release()
             else:
-                ok, result, err_code, err_msg, err_data = self._invoke_item(
-                    item, acquire_api_lock=False, slot="bridge"
-                )
+                outcomes = self._invoke_coalesced(item, "bridge")
 
             # Hand pure dict result to qgw-dispatch for encoding & frame size checking (§5.9)
-            if ok is not None:
+            if outcomes:
                 with self._dir_cv:
-                    self._bridge_done_q.append((item, ok, result, err_code, err_msg, err_data))
+                    self._bridge_done_q.extend((target,) + outcome for target, outcome in outcomes)
                     self._dir_cv.notify()
             executed += 1
             if mono() >= deadline:
                 break
         return executed
 
+    def _invoke_coalesced(self, item, slot):
+        if not item.duplicates:
+            outcome = self._invoke_item(item, acquire_api_lock=False, slot=slot)
+            return [(item, outcome)] if outcome[0] is not None else []
+        now = mono()
+        result = None
+        outcomes = []
+        for target in [item] + item.duplicates:
+            if target.cancelled or not self._fence_ok(target.conn, target.sid):
+                outcome = (False, None, E_SESSION_EXPIRED, "stale session", None)
+            elif target.deadline_mono is not None and now >= target.deadline_mono:
+                outcome = (False, None, E_DEADLINE_EXCEEDED, "ttl expired before dispatch", None)
+            else:
+                if result is None:
+                    result = self._invoke_item(target, acquire_api_lock=False, slot=slot, dispatch_mono=now)
+                outcome = result
+            outcomes.append((target, outcome))
+        return outcomes
+
     def _execute_direct(self, item):
         ok, result, err_code, err_msg, err_data = self._invoke_item(item, acquire_api_lock=True, slot="dispatch")
         if ok is not None:
             self._finish_item(item, ok, result, err_code, err_msg, err_data)
 
-    def _invoke_item(self, item, acquire_api_lock, slot="dispatch"):
+    def _invoke_item(self, item, acquire_api_lock, slot="dispatch", dispatch_mono=None):
         """Execute a single RPC item. Returns (ok_bool_or_none_if_skipped, result, err_code, err_msg, err_data)."""
         if item.cancelled or not self._fence_ok(item.conn, item.sid):
             if item.journal_key is not None and item.spec.name == "place_order":
@@ -419,7 +467,9 @@ class Dispatcher(object):
                         je.t_done_us = now_us()
             return (False, None, E_SESSION_EXPIRED, "stale session", None)
 
-        if item.deadline_mono is not None and mono() >= item.deadline_mono:
+        if item.deadline_mono is not None and (
+            (mono() if dispatch_mono is None else dispatch_mono) >= item.deadline_mono
+        ):
             if item.journal_key is not None:
                 with self.journal.lock:
                     je = self.journal.get(item.journal_key)
@@ -506,7 +556,7 @@ class Dispatcher(object):
         try:
             raw = encode_envelope(env, codec=conn.codec)
         except Exception as exc:
-            log.exception("failed to encode rpc_resp ok for req_id=%s", req_id)
+            self.log.exception("failed to encode rpc_resp ok for req_id=%s", req_id)
             self._send_err(conn, req_id, E_INTERNAL, "response encode failed: %s" % str(exc)[:300])
             return
         if len(raw) > conn.max_frame_bytes:
