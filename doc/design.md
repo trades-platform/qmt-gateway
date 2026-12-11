@@ -237,7 +237,9 @@ qmt-gateway/
 ├── tools/
 │   ├── package_agent.py / gen_token.py
 │   ├── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
-│   └── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
+│   ├── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
+│   ├── qmt_probe/probe_coop_timer.py  # Phase 0 主探针：协作定时器与非阻塞 I/O
+│   └── qmt_probe/probe_coop_peer.py  # Phase 0 伴随探针：同进程策略隔离与共存
 └── deploy/
     ├── windows/README_NSSM.md, install_gateway_service.ps1
     └── linux/qmt-gateway.service
@@ -3172,7 +3174,7 @@ nssm start qmt-gateway
 
 ## 18. 待实测确认清单（VERIFY）与风险
 
-Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT 运行）：打印各回调线程 id、`dir()` 对象属性、注入函数清单、`run_time` 最小周期、remark 回显、`m_nAccountType` 取值；可选"冒烟模式"（需人工确认开关）下一笔远离市价的限价单并撤单，用于决定 `dispatch_mode`。Stage-2 真机实测结论见 §18.2。
+Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT 运行）：打印各回调线程 id、`dir()` 对象属性、注入函数清单、remark 回显、`m_nAccountType` 取值；可选"冒烟模式"（需人工确认开关）下一笔远离市价的限价单并撤单，用于决定 `dispatch_mode`。Stage-2 真机实测结论见 §18.2。
 
 | ID | 待确认 | 方法 | 不成立时的预案 |
 |---|---|---|---|
@@ -3200,6 +3202,9 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | VERIFY-22 | `m_nOrderStatus` 码集合是否有额外值 | 长期观测 | 未知码告警已覆盖 |
 | VERIFY-23 | 回调对象是否携带 `m_nAccountType`（取值 2/3） | 探针 | 同 Agent 内资金号保持唯一类型 |
 | VERIFY-24 | tick 字典 `volume` 单位（股/手） | 探针对照柜台 | 行布局升级或单位换算配置 |
+| VERIFY-COOP | 非阻塞 init、定时器精度与取消范围、双策略共存、连接与缓存行为（待实机） | 先粘贴 `tools/qmt_probe/probe_coop_peer.py` 到 Tab B，再在 Tab A 运行 `tools/qmt_probe/probe_coop_timer.py`；盘中与盘外各跑一次，保留 SUMMARY/STOP/PREV。A 停止后重跑 5 次、直接重跑 5 次，每次等待 PREV；另用 `PEER_BLOCK_INIT_S=20` 复测启动阻塞（先启动 B，在其阻塞窗口内启动 A）。将两边日志及 `probe_strategy.py` 的 V-15..V-17 回贴 Issue #4 | 按 DECISION 定 Phase 1B 参数；定时器与 `run_time` 均不可用则保留 blocking |
+
+可选交易回报核验：只在模拟账户开启主探针的 `ENABLE_ORDER_SMOKE`，设置远离市价的限价并确认撤单结果；B 分别绑定相同账户和不同账户各跑一次。
 
 ### 18.1 Phase 2B 真机只读核验清单（`V-01..V-14`，`probe_strategy.py` `PROBE_P2B` 段）
 

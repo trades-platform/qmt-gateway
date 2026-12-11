@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
-"""Big-QMT Python 3.6 probe strategy for closing §18 VERIFY items (V-01..V-14).
+"""Big-QMT Python 3.6 probe strategy for closing §18 VERIFY items (V-01..V-17).
 
 Paste into big-QMT Strategy Editor. Set ENABLE_ORDER_SMOKE=True only after manual confirmation
-on a test/simulation account with a far-away limit price.
+on a test/simulation account with a far-away limit price. Enable
+ENABLE_LEGACY_ACTIVE_PROBES separately to verify subscriptions or set_account.
 """
 
 import sys
 import threading
+import time
 
 ENABLE_ORDER_SMOKE = False
+ENABLE_LEGACY_ACTIVE_PROBES = False  # opt in to V-01 live subscriptions and VERIFY-16 set_account
 ACCOUNTS = []  # e.g. [("8880001", "STOCK"), ("8880002", "CREDIT")]
 SMOKE_SYMBOL = "600000.SH"
 ETF_SYMBOL = "510300.SH"
@@ -20,6 +23,9 @@ _SMOKE_CANCELLED = False
 _ACTIVE_SUBS = []  # [(label, seq, unsub_fn)]
 _QUOTE_CB_SEEN = 0
 _WHOLE_CB_SEEN = 0
+_INIT_END = None
+_HANDLEBAR_COUNT = 0
+_BEFORE_LAST_BAR = None
 
 API_CANDIDATES = (
     "passorder",
@@ -113,9 +119,36 @@ def _release_probe_subs(ContextInfo=None):
             print("[PROBE_P2B][V-01] stop unsub %s(%d) skipped (no unsubscribe_quote)" % (label, sid))
 
 
+def _probe_v08(ContextInfo, phase):
+    for layer, target in (("CTX", getattr(ContextInfo, "context", None)), ("C", ContextInfo)):
+        try:
+            fn = getattr(target, "get_trading_dates", None)
+            if callable(fn):
+                res = fn("000001.SH", "20261101", "20261110", -1, "1d")
+                print("[PROBE_P2B][V-08] phase=%s %s.get_trading_dates sample=%r" %
+                      (phase, layer, (res or [])[:5]))
+            else:
+                print("[PROBE_P2B][V-08] phase=%s %s.get_trading_dates present=False" % (phase, layer))
+        except Exception as exc:
+            print("[PROBE_P2B][V-08] phase=%s %s.get_trading_dates err=%r" % (phase, layer, exc))
+
+
+def _probe_v15(ContextInfo, g):
+    names = ("schedule_run", "cancel_schedule_run", "cancel_scheduled_run", "run_time",
+             "is_last_bar", "register_callback", "set_auto_trade_callback")
+    for label, obj in (("C", ContextInfo), ("CTX", getattr(ContextInfo, "context", None)), ("G", g)):
+        for name in names:
+            try:
+                value = obj.get(name) if label == "G" else getattr(obj, name, None)
+                doc = (getattr(value, "__doc__", None) or "")[:200]
+                print("[PROBE_P2B][V-15] %s.%s present=%s doc=%r" % (label, name, value is not None, doc))
+            except Exception as exc:
+                print("[PROBE_P2B][V-15] %s.%s err=%s" % (label, name, type(exc).__name__))
+
+
 def _probe_p2b(ContextInfo, g):
-    """Read-only Phase 2B verification probe covering V-01..V-14 (no orders, no cancels, no downloads)."""
-    print("[PROBE_P2B] === BEGIN V-01..V-14 READ-ONLY PROBE ===")
+    """Read-only Phase 2B verification probe covering V-01..V-17 (no orders, no cancels, no downloads)."""
+    print("[PROBE_P2B] === BEGIN READ-ONLY PROBE ===")
     inner = getattr(ContextInfo, "context", None)
 
     # V-10: do_back_test type & value
@@ -139,7 +172,7 @@ def _probe_p2b(ContextInfo, g):
             "[PROBE_P2B][V-01] %s subscribe_quote=%r unsubscribe_quote=%r"
             % (layer_name, fn is not None, callable(unsub))
         )
-        if callable(fn):
+        if callable(fn) and ENABLE_LEGACY_ACTIVE_PROBES:
             for arity, args in (
                 (5, (SMOKE_SYMBOL, "tick", "none", "dict", _on_probe_quote)),
                 (4, (SMOKE_SYMBOL, "tick", "none", _on_probe_quote)),
@@ -154,7 +187,7 @@ def _probe_p2b(ContextInfo, g):
                     print("[PROBE_P2B][V-01] %s subscribe_quote arity=%d err=%r" % (layer_name, arity, exc))
 
         wfn = getattr(target, "subscribe_whole_quote", None)
-        if callable(wfn):
+        if callable(wfn) and ENABLE_LEGACY_ACTIVE_PROBES:
             try:
                 wsid = wfn(["SH"], _on_probe_whole_quote)
                 print("[PROBE_P2B][V-01] %s subscribe_whole_quote(['SH']) -> seq=%r" % (layer_name, wsid))
@@ -261,15 +294,7 @@ def _probe_p2b(ContextInfo, g):
     for dname in ("download_history_data", "down_history_data"):
         print("[PROBE_P2B][V-07] G.%s present=%s" % (dname, callable(g.get(dname))))
 
-    # V-08: get_trading_dates on CTX / C
-    for layer_name, target in (("CTX", inner), ("C", ContextInfo)):
-        td_fn = getattr(target, "get_trading_dates", None) if target is not None else None
-        if callable(td_fn):
-            try:
-                res = td_fn("000001.SH", "20261101", "20261110", -1, "1d")
-                print("[PROBE_P2B][V-08] %s.get_trading_dates sample=%r" % (layer_name, (res or [])[:5]))
-            except Exception as exc:
-                print("[PROBE_P2B][V-08] %s.get_trading_dates err=%r" % (layer_name, exc))
+    _probe_v08(ContextInfo, "init")
 
     # V-09: get_etf_iopv & get_etf_info (maxCashRatio / nav / latency)
     iopv_fn = g.get("get_etf_iopv")
@@ -319,13 +344,17 @@ def _probe_p2b(ContextInfo, g):
     print("[PROBE_P2B][V-14] can_cancel_order=%s run_time=%s" % (
         callable(cco_fn), callable(getattr(ContextInfo, "run_time", None))
     ))
-    print("[PROBE_P2B] === END V-01..V-14 READ-ONLY PROBE ===")
+    _probe_v15(ContextInfo, g)
+    print("[PROBE_P2B] === END READ-ONLY PROBE ===")
 
 
 def init(ContextInfo):
     global _SMOKE_CANCELLED, _QUOTE_CB_SEEN, _WHOLE_CB_SEEN
+    global _INIT_END, _HANDLEBAR_COUNT, _BEFORE_LAST_BAR
     _release_probe_subs(ContextInfo)
     _SMOKE_CANCELLED = False
+    _INIT_END = _BEFORE_LAST_BAR = None
+    _HANDLEBAR_COUNT = 0
     _QUOTE_CB_SEEN = 0
     _WHOLE_CB_SEEN = 0
     print("[PROBE] init thread_id=%s py=%s" % (threading.get_ident(), sys.version))
@@ -334,7 +363,7 @@ def init(ContextInfo):
     missing = [n for n in API_CANDIDATES if n not in g]
     print("[PROBE] APIs found=%s missing=%s" % (found, missing))
 
-    for acc_id, acc_type in ACCOUNTS:
+    for acc_id, acc_type in ACCOUNTS if ENABLE_LEGACY_ACTIVE_PROBES else ():
         try:
             ContextInfo.set_account(acc_id)
             print("[PROBE] set_account ok: %s (%s)" % (acc_id, acc_type))
@@ -369,11 +398,6 @@ def init(ContextInfo):
 
     _probe_p2b(ContextInfo, g)
 
-    try:
-        ContextInfo.run_time("probe_timer_cb", "1nSecond", "2020-01-01 09:00:00")
-    except Exception as exc:
-        print("[PROBE] run_time err: %s" % exc)
-
     if ENABLE_ORDER_SMOKE and ACCOUNTS:
         acc_id, _acc_type = ACCOUNTS[0]
         fn = g.get("passorder")
@@ -381,13 +405,40 @@ def init(ContextInfo):
             print("[PROBE] submitting smoke order tag=%s (will auto-cancel on sysid)" % SMOKE_TAG)
             fn(23, 1101, acc_id, SMOKE_SYMBOL, 11, SMOKE_PRICE, SMOKE_QTY, "QGW_PROBE", 2, SMOKE_TAG, ContextInfo)
 
+    _INIT_END = time.perf_counter()
+
+
+def after_init(ContextInfo):
+    ms = "%.2f" % ((time.perf_counter() - _INIT_END) * 1000) if _INIT_END is not None else "n/a"
+    print("[PROBE_P2B][V-16] thread_id=%s since_init_ms=%s" % (threading.get_ident(), ms))
+    _probe_v08(ContextInfo, "after_init")
+
 
 def handlebar(ContextInfo):
+    global _HANDLEBAR_COUNT, _BEFORE_LAST_BAR
+    _HANDLEBAR_COUNT += 1
     print("[PROBE] handlebar thread_id=%s" % threading.get_ident())
-
-
-def probe_timer_cb(ContextInfo):
-    print("[PROBE] timer thread_id=%s" % threading.get_ident())
+    n = _HANDLEBAR_COUNT
+    if n > 3 and _BEFORE_LAST_BAR is not None:
+        return
+    start = time.perf_counter()
+    try:
+        fn = getattr(ContextInfo, "is_last_bar", None)
+        if not callable(fn):
+            fn = getattr(getattr(ContextInfo, "context", None), "is_last_bar", None)
+        if not callable(fn):
+            fn = globals().get("is_last_bar")
+        value = fn() if callable(fn) else "missing"
+    except Exception as exc:
+        value = "err:%s" % type(exc).__name__
+    cost = (time.perf_counter() - start) * 1000000
+    first_true = value is True and _BEFORE_LAST_BAR is None
+    if first_true:
+        _BEFORE_LAST_BAR = n - 1
+    if n <= 3 or first_true:
+        before = _BEFORE_LAST_BAR if _BEFORE_LAST_BAR is not None else n
+        print("[PROBE_P2B][V-17] call=%d is_last_bar=%r cost_us=%.2f before_true=%d true_seen=%s" %
+              (n, value, cost, before, _BEFORE_LAST_BAR is not None))
 
 
 def account_callback(ContextInfo, accountInfo):
@@ -408,7 +459,7 @@ def order_callback(ContextInfo, orderInfo):
                 acc_id, acc_type = ACCOUNTS[0]
                 _SMOKE_CANCELLED = True
                 try:
-                    ok = cancel_fn(acc_id, acc_type, sysid, ContextInfo)
+                    ok = cancel_fn(sysid, acc_id, acc_type, ContextInfo)
                     print("[PROBE] auto-cancel smoke order sysid=%s ok=%r" % (sysid, ok))
                 except Exception as exc:
                     print("[PROBE] auto-cancel smoke order err: %s" % exc)
