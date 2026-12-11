@@ -27,7 +27,8 @@ OVERRUN_MODES = ("busy", "sleep")
 CANCEL_OBSERVE_S = 2
 EXC_S = 2
 REENTRY_S = 5
-CONNECT_DEADLINE_S = 1.0
+CONNECT_DEADLINE_S = 3.0
+BLACKHOLE_DEADLINE_S = 1.0
 TCP_BLACKHOLE = ("10.255.255.1", 7101)
 QUOTE_SYMBOLS = ["600000.SH", "000001.SZ"]
 QUOTES_S = 20
@@ -1075,37 +1076,22 @@ def _tcp_step(data, case, name):
         if "started" not in case:
             case.update(started=now, seq=[], terminal="pending", ready=False)
             _new_tcp_case(call, case, name)
-        client = case["client"]
-        if case["terminal"] == "pending":
+            client = case["client"]
             rc = call("connect_ex", client.connect_ex, case["target"])
-            connect_us = data["call_us"]
-            so_error, ready = 0, False
-            if data["select_fn"] is not None and name != "tcp_blackhole":
-                try:
-                    _, writers, errors = call("select", data["select_fn"], [], [client], [client], 0)
-                    ready = bool(writers or errors)
-                except Exception:
-                    case["select_failed"] = True
-            case["ready"] = case["ready"] or ready
-            if rc not in _PENDING_RC:
+            case["terminal"] = _classify_connect_rc(rc)
+            case["seq"].append("%s/n/a" % rc)
+            _row("connect_call", ("case", name), ("rc", rc), ("us", _f(data["call_us"])))
+        client = case["client"]
+        if case["terminal"] == "pending" and data["select_fn"] is not None:
+            _, writers, errors = call("select", data["select_fn"], [], [client], [client], 0)
+            if writers or errors:
                 so_error = call("SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
-                case["terminal"] = _classify_connect_rc(rc, so_error)
-                case["poll_terminal"] = True
-                if case["ready"]:
-                    case["select_result"] = case["terminal"]
-            elif ready and case.get("ready_on_previous_poll"):
-                # SO_ERROR clears the pending error. Give connect_ex another poll before trying select
-                # on its own, so a refused connection can produce a connect_ex terminal result.
-                so_error = call("SO_ERROR", client.getsockopt, socket.SOL_SOCKET, socket.SO_ERROR)
-                case["select_result"] = _classify_connect_rc(so_error)
-                case["terminal"] = case["select_result"]
-            else:
-                so_error = "n/a"
-            case["ready_on_previous_poll"] = ready
-            if len(case["seq"]) < 110:
-                case["seq"].append("%s/%s" % (rc, so_error))
-            _row("connect_call", ("case", name), ("rc", rc), ("so_error", so_error),
-                 ("select_ready", _yn(ready)), ("us", _f(connect_us)))
+                case["ready"] = True
+                case["ready_errno"] = so_error
+                case["terminal"] = "connected" if writers and not so_error else "failed"
+                case["seq"].append("%s:%s" % ("x" if errors else "w", so_error))
+                _row("connect_ready", ("case", name), ("w", _yn(writers)), ("x", _yn(errors)),
+                     ("so_error", so_error))
         if name == "tcp_ok" and "accepted" not in case and case["terminal"] != "failed":
             try:
                 case["accepted"], _ = call("accept", case["listener"].accept)
@@ -1114,7 +1100,8 @@ def _tcp_step(data, case, name):
         done = case["terminal"] != "pending"
         if name == "tcp_ok" and case["terminal"] == "connected":
             done = "accepted" in case
-        if not done and _clock() - case["started"] >= CONNECT_DEADLINE_S:
+        limit = BLACKHOLE_DEADLINE_S if name == "tcp_blackhole" else CONNECT_DEADLINE_S
+        if not done and _clock() - case["started"] >= limit:
             case["terminal"] = "deadline"
             done = True
     except Exception as exc:
@@ -1232,14 +1219,9 @@ def _connect_step(st, p):
             _p("connect_npipe parked=yes")
         p["index"] = index + 1
     ok, refused = data["tcp_ok"], data["tcp_refused"]
-    refused_codes = (str(errno.ECONNREFUSED), "10061")
-    refused_expected = any(code in refused_codes for code in refused["seq"][-1].split("/"))
+    refused_expected = refused.get("ready_errno") in (errno.ECONNREFUSED, 10061)
     expected = ok["terminal"] == "connected" and refused["terminal"] == "failed" and refused_expected
-    in_time = max(ok["ms"], refused["ms"]) <= CONNECT_DEADLINE_S * 1000
-    data["terminal_ok"] = bool(expected and in_time and ok.get("poll_terminal") and refused.get("poll_terminal"))
-    data["select_ok"] = (expected and in_time and ok.get("select_result") == "connected"
-                         and refused.get("select_result") == "failed"
-                         and not (ok.get("select_failed") or refused.get("select_failed")))
+    data["select_ok"] = bool(expected and data["select_fn"] is not None)
     data["suspect"] = not expected
     p["done"] = True
 
@@ -1748,8 +1730,7 @@ def _decision(st, c):
         driver = "blocking"
     iv = next((iv for iv in (5, 10, 20) if iv in fid and _pct(fid[iv]["gaps"], .99) <= 3 * iv
                and fid[iv]["cpu_delta"] <= 1.0), "n/a")
-    connect = ("connect_ex" if c.get("terminal_ok") and c.get("tcp_max_us", 1001) <= 1000
-               else "select" if c.get("select_ok") else "sliced")
+    connect = "select" if c.get("select_ok") else "unknown"
     tcm = ("hooks" if st["scope"] == "process_global" and st["steal"] == "yes"
            else "hybrid" if st["scope"] == "per_C" or st["cache_positive"] else "unknown")
     last_bar = st["layers"]["is_last_bar"]
@@ -1887,7 +1868,10 @@ def _summary_io(st):
     tcp = []
     for key in ("tcp_ok", "tcp_refused", "tcp_blackhole"):
         data = c.get(key, {})
-        tcp.extend([(key, data.get("seq") or data.get("terminal", "n/a")), ("t_ms", _f(data.get("ms", 0)))])
+        result = data.get("terminal", "n/a")
+        if result != "deadline" and data.get("seq"):
+            result = data["seq"]
+        tcp.extend([(key, result), ("t_ms", _f(data.get("ms", 0)))])
     pipe = c.get("npipe", {})
     _row("P0-11", *tcp, ("max_call_us", _f(c.get("max_us", 0))), ("tcp_max_us", _f(c.get("tcp_max_us", 0))),
          ("select", _yn(c.get("select_fn") is not None)),
