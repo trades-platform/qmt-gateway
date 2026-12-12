@@ -567,7 +567,8 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
     # pause_writing/resume_writing/push_*/close 都只调用 self._writer_wake.set()
     async def _writer_loop(self) -> None:
         t, s, o = self._transport, self._sched, self._opts
-        t.set_write_buffer_limits(high=o.lo_write_watermark, low=o.lo_write_watermark // 4)
+        high = min(o.lo_write_watermark, o.hi_write_watermark) - 1  # asyncio 在 size > high 才 pause，减 1 对齐 >= 水位
+        t.set_write_buffer_limits(high=high, low=min(high, max(1, o.lo_write_watermark // 4)))
         while not self._closed:
             f = self._next_frame(t.get_write_buffer_size())
             if f is None:

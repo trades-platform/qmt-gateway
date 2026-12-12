@@ -39,7 +39,11 @@ def _write_buffer_limits(opts: TransportOptions) -> tuple[int, int]:
     the writer only drains LO while ``buffered < lo_write_watermark`` (and HI while ``< hi_write_watermark``),
     so filling the buffer to the exact watermark must pause the protocol to guarantee ``resume_writing``.
     """
-    high = max(0, min(opts.lo_write_watermark, opts.hi_write_watermark) - 1)
+    if opts.lo_write_watermark <= 0:
+        raise ValueError(f"lo_write_watermark must be > 0, got {opts.lo_write_watermark!r}")
+    if opts.hi_write_watermark <= 0:
+        raise ValueError(f"hi_write_watermark must be > 0, got {opts.hi_write_watermark!r}")
+    high = min(opts.lo_write_watermark, opts.hi_write_watermark) - 1
     low = min(high, max(1, opts.lo_write_watermark // 4))
     return high, low
 
@@ -54,6 +58,7 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
         limiter: ConnectionLimiter,
         on_session_closed: Callable[[TcpPeerSession], None] | None = None,
     ) -> None:
+        self._write_limits = _write_buffer_limits(opts)
         self._opts = opts
         self._handler = handler
         self._limiter = limiter
@@ -111,7 +116,7 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
 
-        high, low = _write_buffer_limits(self._opts)
+        high, low = self._write_limits
         tr.set_write_buffer_limits(high=high, low=low)
         loop = asyncio.get_running_loop()
         self._writer_task = loop.create_task(self._writer_loop(), name=f"tcp-wr-{self.peer_id}")
@@ -337,6 +342,7 @@ class TcpServerTransport(ServerTransport):
         limiter: ConnectionLimiter | None = None,
         clock: Clock | None = None,
     ) -> None:
+        _write_buffer_limits(opts)
         super().__init__(ep, opts, handler)
         self._clock = clock or SystemClock()
         self.limiter = limiter or ConnectionLimiter(
@@ -412,6 +418,7 @@ class _TcpClientProtocol(asyncio.Protocol):
         opts: TransportOptions,
         handler: ClientHandler,
     ) -> None:
+        self._write_limits = _write_buffer_limits(opts)
         self._opts = opts
         self._handler = handler
         self._transport: asyncio.Transport | None = None
@@ -440,7 +447,7 @@ class _TcpClientProtocol(asyncio.Protocol):
                 keepalive_cnt=self._opts.keepalive_cnt,
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
-        high, low = _write_buffer_limits(self._opts)
+        high, low = self._write_limits
         tr.set_write_buffer_limits(high=high, low=low)
         self._writer_task = asyncio.get_running_loop().create_task(self._writer_loop())
 
@@ -537,6 +544,7 @@ class TcpClientTransport(ClientTransport):
         *,
         clock: Clock | None = None,
     ) -> None:
+        _write_buffer_limits(opts)
         self._ep = ep
         self._opts = opts
         self._handler = handler

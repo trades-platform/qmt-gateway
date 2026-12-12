@@ -9,6 +9,8 @@ import sys
 import time
 from typing import Any
 
+import pytest
+
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.transport.framing import encode_frame
 from qmt_gateway.transport.limits import ConnectionLimiter
@@ -18,6 +20,7 @@ from qmt_gateway.transport.tcp import (
     TcpPeerSession,
     TcpServerTransport,
     _TcpClientProtocol,
+    _write_buffer_limits,
 )
 
 
@@ -417,3 +420,36 @@ async def test_exact_lo_watermark_loopback_delivers_lo() -> None:
         if cli is not None:
             cli.close("done")
         await srv.stop()
+
+
+def test_nonpositive_write_watermarks_rejected() -> None:
+    """Nonpositive lo/hi write watermarks must fail fast before opening any TCP connection."""
+    ep = Endpoint.parse("tcp://127.0.0.1:0")
+    sh = _RecordingServerHandler()
+    ch = _RecordingClientHandler()
+    limiter = ConnectionLimiter(
+        max_total=8,
+        max_preauth=8,
+        max_per_ip=8,
+        ban_max_failures=5,
+        ban_window_s=60.0,
+        ban_duration_s=300.0,
+    )
+    for bad in (
+        TransportOptions(lo_write_watermark=0),
+        TransportOptions(lo_write_watermark=-1),
+        TransportOptions(hi_write_watermark=0),
+        TransportOptions(hi_write_watermark=-1),
+    ):
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            _write_buffer_limits(bad)
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            TcpPeerSession(bad, sh, limiter)
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            TcpServerTransport(ep, bad, sh)
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            _TcpClientProtocol(bad, ch)
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            TcpClientTransport(ep, bad, ch)
+
+    assert _write_buffer_limits(TransportOptions(lo_write_watermark=1, hi_write_watermark=1)) == (0, 0)

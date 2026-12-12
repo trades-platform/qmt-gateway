@@ -299,6 +299,36 @@ async def test_s2_probe_and_bench_param_validation(wb_env: WorkbenchEnv) -> None
         assert r_422.status_code == 422, f"{probe_id} expected 422, got {r_422.status_code}"
         assert r_422.json()["error"]["code"] == "E_INVALID_PARAM"
 
+    # Bench targets that need an account / symbol reject requests without them
+    for bad_bench in ({"target": "query_positions"}, {"target": "get_market_data"}):
+        r_bad = await c.post(
+            "/api/v1/workbench/bench",
+            headers=hdrs,
+            json={"agent_id": "htsc-01", "warmup": 0, "rounds": 20, "interval_ms": 0, **bad_bench},
+        )
+        assert r_bad.status_code == 422, f"{bad_bench}: {r_bad.text}"
+        assert r_bad.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    # l1_subscribe_300: sector / symbol_count are validated before any quote-source lookup or Agent RPC
+    l1_base: dict[str, Any] = {"target": "l1_subscribe_300", "agent_id": "htsc-01", "warmup": 0, "rounds": 20}
+    for bad_l1 in (
+        {"sector": ""},
+        {"sector": "沪深\u0001300"},
+        {"sector": "x" * 129},
+        {"symbol_count": 0},
+        {"symbol_count": 501},
+        {"symbol_count": True},
+        {"symbol_count": "300"},
+    ):
+        r_l1 = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, **bad_l1})
+        assert r_l1.status_code == 422, f"{bad_l1}: {r_l1.text}"
+        assert r_l1.json()["error"]["code"] == "E_INVALID_PARAM"
+    # Valid params but the configured quote source Agent is offline -> 503, nothing started
+    r_src = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, "sector": "沪深300"})
+    assert r_src.status_code == 503, r_src.text
+    assert r_src.json()["error"]["code"] == "E_QUOTE_SOURCE_UNAVAILABLE"
+    assert not wb_env.app.state.benches.has_any_running()
+
 
 async def test_sys_info_probe_and_agents_driver_legacy_compat(
     wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
@@ -414,36 +444,6 @@ async def test_sys_info_probe_and_agents_driver_legacy_compat(
     assert agents["htsc-01"]["hb"]["mode"] == "bridge"
     assert agents["htsc-02"]["dispatch_mode"] is None
     assert agents["htsc-02"]["hb"] is None
-
-    # Bench targets that need an account / symbol reject requests without them
-    for bad_bench in ({"target": "query_positions"}, {"target": "get_market_data"}):
-        r_bad = await c.post(
-            "/api/v1/workbench/bench",
-            headers=hdrs,
-            json={"agent_id": "htsc-01", "warmup": 0, "rounds": 20, "interval_ms": 0, **bad_bench},
-        )
-        assert r_bad.status_code == 422, f"{bad_bench}: {r_bad.text}"
-        assert r_bad.json()["error"]["code"] == "E_INVALID_PARAM"
-
-    # l1_subscribe_300: sector / symbol_count are validated before any quote-source lookup or Agent RPC
-    l1_base: dict[str, Any] = {"target": "l1_subscribe_300", "agent_id": "htsc-01", "warmup": 0, "rounds": 20}
-    for bad_l1 in (
-        {"sector": ""},
-        {"sector": "沪深\u0001300"},
-        {"sector": "x" * 129},
-        {"symbol_count": 0},
-        {"symbol_count": 501},
-        {"symbol_count": True},
-        {"symbol_count": "300"},
-    ):
-        r_l1 = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, **bad_l1})
-        assert r_l1.status_code == 422, f"{bad_l1}: {r_l1.text}"
-        assert r_l1.json()["error"]["code"] == "E_INVALID_PARAM"
-    # Valid params but the configured quote source Agent is offline -> 503, nothing started
-    r_src = await c.post("/api/v1/workbench/bench", headers=hdrs, json={**l1_base, "sector": "沪深300"})
-    assert r_src.status_code == 503, r_src.text
-    assert r_src.json()["error"]["code"] == "E_QUOTE_SOURCE_UNAVAILABLE"
-    assert not wb_env.app.state.benches.has_any_running()
 
 
 async def test_probe_symbol_name_enrichment_and_skip_when_present() -> None:
