@@ -1,4 +1,4 @@
-"""Static boundary and architecture invariant checks (T-STA-01..13)."""
+"""Static boundary and architecture invariant checks (T-STA-01..14)."""
 
 from __future__ import annotations
 
@@ -593,3 +593,113 @@ def test_sta_13_resident_driver_blocking_wait_boundaries() -> None:
 
     for file in ("pump.py", "driver.py"):
         visit(ast.parse((AGENT_DIR / file).read_text(encoding="utf-8")))
+
+
+_FORBIDDEN_AGENT_IMPORTS = {"queue", "zmq", "_thread"}
+_FORBIDDEN_AGENT_FROM_NAMES = {
+    "threading": {"Thread", "Timer", "Condition"},
+    "logging.handlers": {"QueueListener", "QueueHandler"},
+    "sys": {"setswitchinterval"},
+    "concurrent": {"futures"},
+}
+_FORBIDDEN_AGENT_ATTRS = {
+    "QueueListener",
+    "QueueHandler",
+    "setswitchinterval",
+    "start_new_thread",
+}
+_FORBIDDEN_THREADING_ATTRS = {"Thread", "Timer", "Condition"}
+
+
+def _resident_only_violations(tree: ast.AST, filename: str) -> list[str]:
+    """T-STA-14 rules for qmt_agent/**: zero threads/legacy queues/zmq/setswitchinterval/bridge/direct."""
+    out: list[str] = []
+    threading_aliases = {"threading"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                if top in _FORBIDDEN_AGENT_IMPORTS or alias.name == "concurrent.futures" or alias.name.startswith(
+                    "concurrent.futures."
+                ):
+                    out.append(f"forbidden import {alias.name} line {node.lineno}")
+                if alias.name == "threading" and alias.asname:
+                    threading_aliases.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            top = mod.split(".")[0]
+            if top in _FORBIDDEN_AGENT_IMPORTS or mod == "concurrent.futures" or mod.startswith("concurrent.futures."):
+                out.append(f"forbidden from-import {mod} line {node.lineno}")
+            bad_names = _FORBIDDEN_AGENT_FROM_NAMES.get(mod)
+            if bad_names:
+                for alias in node.names:
+                    if alias.name in bad_names or alias.name == "*":
+                        out.append(f"forbidden import {mod}.{alias.name} line {node.lineno}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_AGENT_ATTRS:
+                out.append(f"forbidden attribute .{node.attr} line {node.lineno}")
+            if (
+                node.attr in _FORBIDDEN_THREADING_ATTRS
+                and isinstance(node.value, ast.Name)
+                and node.value.id in threading_aliases
+            ):
+                out.append(f"forbidden {node.value.id}.{node.attr} line {node.lineno}")
+            if "bridge" in node.attr.lower() and node.attr != "qgw_bridge_tick":
+                out.append(f"forbidden bridge identifier .{node.attr} line {node.lineno}")
+        elif isinstance(node, ast.Name):
+            if node.id in _FORBIDDEN_AGENT_ATTRS:
+                out.append(f"forbidden name {node.id} line {node.lineno}")
+            if "bridge" in node.id.lower() and node.id != "qgw_bridge_tick":
+                out.append(f"forbidden bridge identifier {node.id} line {node.lineno}")
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if "bridge" in node.name.lower() and node.name != "qgw_bridge_tick":
+                out.append(f"forbidden bridge def {node.name} line {node.lineno}")
+        elif isinstance(node, ast.arg):
+            if "bridge" in node.arg.lower() and node.arg != "qgw_bridge_tick":
+                out.append(f"forbidden bridge arg {node.arg} line {node.lineno}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in ("bridge", "direct") and filename != "config.py":
+                out.append(f"forbidden legacy mode literal {node.value!r} line {node.lineno}")
+    return out
+
+
+@pytest.mark.contract
+def test_sta_14_agent_creates_no_threads_and_has_no_legacy_dispatch() -> None:
+    """T-STA-14: qmt_agent is strictly resident-only with zero threads, no zmq, and no bridge/direct dispatch."""
+    assert not (AGENT_DIR / "transport_zmq.py").exists(), "qmt_agent/transport_zmq.py must not exist"
+    for p in _py_files(AGENT_DIR):
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        assert _resident_only_violations(tree, p.name) == [], f"T-STA-14 violations in {p}"
+
+    # Positive self-checks
+    assert _resident_only_violations(
+        ast.parse("import threading\nlk = threading.Lock()\nev = threading.Event()\n"), "ok.py"
+    ) == []
+    assert _resident_only_violations(ast.parse("def qgw_bridge_tick(ctx):\n    return ctx\n"), "ok.py") == []
+    assert _resident_only_violations(
+        ast.parse('if mode in ("bridge", "direct"):\n    raise ValueError("removed")\n'), "config.py"
+    ) == []
+
+    # Negative self-checks
+    for bad in (
+        "import threading\nthreading.Thread(target=f)\n",
+        "import threading as th\nth.Timer(1.0, f)\n",
+        "import threading\nthreading.Condition()\n",
+        "from threading import Thread\n",
+        "import _thread\n_thread.start_new_thread(f, ())\n",
+        "import concurrent.futures\n",
+        "from concurrent import futures\n",
+        "import logging.handlers\nlogging.handlers.QueueListener(q)\n",
+        "from logging.handlers import QueueHandler\n",
+        "import queue\n",
+        "import zmq\n",
+        "import sys\nsys.setswitchinterval(0.001)\n",
+        'mode = "bridge"\n',
+        'mode = "direct"\n',
+        "def drain_bridge():\n    pass\n",
+        "x = rt.bridge_queue\n",
+    ):
+        assert _resident_only_violations(ast.parse(bad), "bad.py"), f"expected T-STA-14 violation for {bad!r}"
