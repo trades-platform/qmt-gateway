@@ -2,7 +2,7 @@
 """Single-thread resident pump for big-QMT ``init()`` (Issue #4 + #5, Python 3.6, zero third-party deps).
 
 Big-QMT only schedules the init thread reliably (host C++ holds the GIL for seconds, starving helper threads),
-so in ``dispatch_mode="resident"`` everything runs on the thread that calls run_forever()/pump_once():
+so everything runs on the resident pump thread that calls run_forever()/pump_once() or timer ticks:
 
 - TCP sends and receives are pure socket calls; select is confined to connect completion. Incremental FrameDecoder,
   non-blocking OutboundBuffer with exact partial-send offsets;

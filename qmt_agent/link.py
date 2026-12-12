@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Agent link: connection generations, RetxBuffer(4096), emit_lock ordering, writer & hb (Py3.6, §4.8, §5.2, §5.9)."""
+"""Agent link: connection generations, RetxBuffer(4096), emit_lock ordering, and framing/codec helpers (Py3.6)."""
 
 from collections import deque
 import logging
 import random
 import threading
 
-from qmt_agent.codec import CODEC_JSON, CodecError, decode_envelope, encode_envelope, msgpack_available
+from qmt_agent.codec import CODEC_JSON, encode_envelope, msgpack_available
 from qmt_agent.compat import hostname, mono, now_us, py_version_str
 from qmt_agent.config import is_active_timer
 from qmt_agent.constants import (
@@ -15,23 +15,16 @@ from qmt_agent.constants import (
     E_AUTH_FAILED,
     E_DUPLICATE_AGENT_INSTANCE,
     MSG_ALERT,
-    MSG_AUTH_FAIL,
-    MSG_BYE,
-    MSG_EV_ACK,
-    MSG_HB,
     MSG_QUOTE,
     MSG_REGISTER,
-    MSG_REGISTER_ACK,
-    MSG_RPC_REQ,
     PREAUTH_MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
     QUOTE_BATCH_MAX_ROWS,
     QUOTE_ROW_FORMAT_V1,
     RETX_BUFFER_CAPACITY,
 )
-from qmt_agent.framing import ConnectError, TransportClosed
+from qmt_agent.framing import ConnectError
 from qmt_agent.normalize import normalize_quote_row
-from qmt_agent.sched import ThreadedDualPriorityScheduler
 from qmt_agent.transport_npipe import SyncNamedPipeTransport
 from qmt_agent.transport_tcp import SyncTcpTransport
 
@@ -153,7 +146,7 @@ def _merge_failover_alert(old_data, new_data):
 
 
 class Conn(object):
-    """Generational connection container: every connection owns its transport, scheduler, and writer (§5.2)."""
+    """Generational connection container: every connection owns its transport and outbound buffer (§5.2)."""
 
     __slots__ = (
         "gen",
@@ -162,7 +155,6 @@ class Conn(object):
         "sid",
         "live",
         "closed",
-        "writer",
         "codec",
         "max_frame_bytes",
         "last_rx_mono",
@@ -179,7 +171,6 @@ class Conn(object):
         self.sid = 0
         self.live = False
         self.closed = False
-        self.writer = None
         self.codec = CODEC_JSON
         self.max_frame_bytes = int(max_frame_bytes)
         self.last_rx_mono = mono()
@@ -190,7 +181,7 @@ class Conn(object):
 
 
 class AgentLink(object):
-    """Manages Gateway connection lifecycle, reliable aseq RetxBuffer, LO quotes/state, and heartbeat."""
+    """Manages Gateway connection state, reliable aseq RetxBuffer, LO quotes/state, and heartbeat payloads."""
 
     def __init__(self, runtime, logger=None):
         self.rt = runtime
@@ -208,7 +199,6 @@ class AgentLink(object):
 
         self._gen_seq = 0
         self._stop_ev = threading.Event()
-        self._hb_wake = threading.Event()
         self._backoff = AgentBackoff(
             base=self.config.reconnect_base_s,
             cap=self.config.reconnect_cap_s,
@@ -218,8 +208,6 @@ class AgentLink(object):
         self._hb_interval_s = 1.0
         self._hb_timeout_s = 5.0
         self._last_cb_us = 0
-        self._gil_lags = deque(maxlen=60)
-        self._gil_alert_at = -1e9
         self._whole_filter_lock = threading.Lock()
         self._whole_filter = None
         self._whole_bare_map = {}
@@ -230,27 +218,8 @@ class AgentLink(object):
         self._on_connect_hook = None  # optional test hook
         self.on_whole_row = None  # resident: callback(sym, row, filtered) after bare-map + filter (pump thread)
 
-        self.link_thread = None
-        self.hb_thread = None
-        self.all_writers = []
-
-    def start(self):
-        self.link_thread = threading.Thread(
-            target=self._link_loop,
-            name="qgw-link-%s" % self.config.agent_id,
-            daemon=True,
-        )
-        self.hb_thread = threading.Thread(
-            target=self._hb_loop,
-            name="qgw-hb-%s" % self.config.agent_id,
-            daemon=True,
-        )
-        self.link_thread.start()
-        self.hb_thread.start()
-
     def begin_shutdown(self, reason="shutdown"):
         self._stop_ev.set()
-        self._hb_wake.set()
         with self.emit_lock:
             conn = self.current
             active_conn = self._active_conn
@@ -273,21 +242,6 @@ class AgentLink(object):
                 c.sched.close()
         if active_transport is not None and id(active_transport) not in seen_transports:
             active_transport.close(reason)
-
-    def ensure_link_thread_alive(self):
-        """Called by qgw-hb to respawn qgw-link if it ever exited unexpectedly (Carbon P1-5)."""
-        if self._stop_ev.is_set():
-            return
-        t = self.link_thread
-        if t is not None and not t.is_alive():
-            self.log.error("qgw-link thread died unexpectedly; respawning")
-            nt = threading.Thread(
-                target=self._link_loop,
-                name="qgw-link-%s" % self.config.agent_id,
-                daemon=True,
-            )
-            self.link_thread = nt
-            nt.start()
 
     def aseq_head(self):
         with self.emit_lock:
@@ -342,7 +296,7 @@ class AgentLink(object):
             conn.transport.close(reason)
 
     def emit_reliable(self, etype, payload_dict):
-        """Emit reliable event (order_update / trade / order_error) with strict lock order emit_lock -> sched.cv."""
+        """Emit reliable event (order_update / trade / order_error) with strict lock order emit_lock -> sched lock."""
         self._last_cb_us = now_us()
         overflow_conn = None
         with self.emit_lock:
@@ -499,7 +453,7 @@ class AgentLink(object):
                 "codecs": self._supported_codecs(),
                 "agent_version": AGENT_VERSION,
                 "py_version": py_version_str(),
-                "dispatch_mode": self.config.dispatch_mode,
+                "dispatch_mode": "resident",
                 "caps": caps,
                 "missing_api": list(self.rt.missing_api),
                 "aseq_head": aseq_head,
@@ -511,171 +465,6 @@ class AgentLink(object):
                 "host": hostname(),
             },
         }
-
-    def _link_loop(self):
-        while not self._stop_ev.is_set():
-            with self.emit_lock:
-                self.current = None
-                self._active_conn = None
-                self._active_transport = None
-            self._auth_fail_code = None
-            self._auth_fail_data = None
-
-            transport = None
-            try:
-                transport = self._make_transport()
-                with self.emit_lock:
-                    if self._stop_ev.is_set():
-                        break
-                    self._active_transport = transport
-                transport.connect(timeout_s=min(5.0, self.config.io_timeout_s))
-            except ConnectError as exc:
-                with self.emit_lock:
-                    if self._active_transport is transport:
-                        self._active_transport = None
-                if transport is not None:
-                    transport.close("connect_failed")
-                    if self._stop_ev.is_set() and hasattr(transport, "join_io"):
-                        transport.join_io(0.5)
-                if self._stop_ev.is_set():
-                    # Local shutdown interrupted connect(): not a gateway failure.
-                    break
-                self.log.warning("connect failed: %s", exc)
-                if self.note_transport_failure("connect: %s" % exc):
-                    delay = self._backoff.floor
-                else:
-                    delay = self._backoff.next_delay()
-                if self._stop_ev.wait(delay):
-                    break
-                continue
-            except Exception as exc:
-                with self.emit_lock:
-                    if self._active_transport is transport:
-                        self._active_transport = None
-                if transport is not None:
-                    transport.close("connect_error")
-                    if self._stop_ev.is_set() and hasattr(transport, "join_io"):
-                        transport.join_io(0.5)
-                if self._stop_ev.is_set():
-                    break
-                self.log.exception("unexpected connect error: %s", exc)
-                if self.note_transport_failure("connect: %s" % exc):
-                    delay = self._backoff.floor
-                else:
-                    delay = self._backoff.next_delay()
-                if self._stop_ev.wait(delay):
-                    break
-                continue
-
-            self._gen_seq += 1
-            gen = self._gen_seq
-            sched = ThreadedDualPriorityScheduler(
-                hi_max_bytes=self.config.hi_max_bytes,
-                lo_max_keys=10000,
-            )
-            conn = Conn(gen, transport, sched, PREAUTH_MAX_FRAME_BYTES)
-
-            stopping = False
-            with self.emit_lock:
-                if self._stop_ev.is_set():
-                    stopping = True
-                    if self._active_transport is transport:
-                        self._active_transport = None
-                else:
-                    self._active_conn = conn
-            if stopping:
-                conn.closed = True
-                transport.close("shutdown")
-                sched.close()
-                if hasattr(transport, "join_io"):
-                    transport.join_io(0.5)
-                break
-
-            # Entire post-connect lifecycle inside try/finally so transport is always closed
-            # and qgw-link never dies on unexpected errors (Carbon P1-5).
-            try:
-                reg_bytes = encode_envelope(self._build_register_envelope(), codec=CODEC_JSON)
-                conn.sched.push_hi(("bytes", reg_bytes), len(reg_bytes))
-
-                writer = threading.Thread(
-                    target=self._writer_loop,
-                    args=(conn,),
-                    name="qgw-writer-%s-%d" % (self.config.agent_id, gen),
-                    daemon=True,
-                )
-                conn.writer = writer
-                self.all_writers.append(writer)
-                if len(self.all_writers) > 16:
-                    self.all_writers = [w for w in self.all_writers if w.is_alive()]
-                writer.start()
-
-                while not self._stop_ev.is_set() and not conn.closed:
-                    raw = transport.recv_frame()
-                    conn.last_rx_mono = mono()
-                    try:
-                        env, _codec = decode_envelope(raw)
-                    except CodecError as exc:
-                        self.log.warning("bad frame from gateway: %s", exc)
-                        break
-
-                    mtype = env.get("t")
-                    if mtype == MSG_REGISTER_ACK:
-                        self._handle_register_ack(conn, env)
-                    elif mtype == MSG_AUTH_FAIL:
-                        err = env.get("e") or {}
-                        self._auth_fail_code = err.get("code", E_AUTH_FAILED)
-                        self._auth_fail_data = err.get("data")
-                        if self._auth_fail_code == E_DUPLICATE_AGENT_INSTANCE:
-                            self.log.critical("duplicate agent instance rejected by gateway: %s", err)
-                        else:
-                            self.log.error("auth_fail from gateway: %s", err)
-                        break
-                    elif mtype == MSG_RPC_REQ:
-                        self.rt.dispatcher.submit(conn, env)
-                    elif mtype == MSG_EV_ACK:
-                        p = env.get("p") or {}
-                        self._advance_ack(p.get("aseq"))
-                    elif mtype == MSG_HB:
-                        p = env.get("p") or {}
-                        self._advance_ack(p.get("ack_aseq"))
-                    elif mtype == MSG_BYE:
-                        self.log.info("received bye from gateway")
-                        break
-            except TransportClosed:
-                pass
-            except Exception:
-                self.log.exception("link reader error on gen=%d", gen)
-            finally:
-                with self.emit_lock:
-                    conn.live = False
-                    conn.sid = 0
-                    if self.current is conn:
-                        self.current = None
-                    if self._active_conn is conn:
-                        self._active_conn = None
-                    if self._active_transport is transport:
-                        self._active_transport = None
-                conn.closed = True
-                transport.close("link_lost")
-                sched.close()
-                if self._stop_ev.is_set() and conn.writer is not None and conn.writer.is_alive():
-                    conn.writer.join(1.0)
-                if hasattr(transport, "join_io"):
-                    transport.join_io(0.5)
-                self.rt.dispatcher.on_conn_lost(gen)
-                self._backoff.on_disconnect()
-
-            if self._stop_ev.is_set():
-                break
-            if self._auth_fail_code is not None:
-                self.failover.on_reachable()
-                delay = self._backoff.delay_for_auth_error(self._auth_fail_code, self._auth_fail_data)
-            elif not conn.acked and self.note_transport_failure("link lost before register_ack"):
-                delay = self._backoff.floor
-            else:
-                delay = self._backoff.next_delay()
-            if self._stop_ev.wait(delay):
-                break
 
     def _handle_register_ack(self, conn, env):
         p = env.get("p") or {}
@@ -714,7 +503,6 @@ class AgentLink(object):
             self.request_disconnect(conn, "hi_overflow")
             return
         self._backoff.on_handshake_ok(mono())
-        self._hb_wake.set()
         self.rt.flush_pending_alerts()
         if self._on_connect_hook is not None:
             try:
@@ -810,29 +598,6 @@ class AgentLink(object):
             codec=conn.codec,
         )
 
-    def _writer_loop(self, conn):
-        try:
-            while not conn.closed:
-                kind, data = conn.sched.pop_next(max_lo_quotes=QUOTE_BATCH_MAX_ROWS, timeout_s=0.5)
-                if kind is None:
-                    continue
-                if kind == "hi":
-                    frame = self.encode_hi_item(conn, data)
-                    if frame is None:
-                        continue
-                    conn.transport.send_frame(frame)
-                elif kind == "whole":
-                    self._flush_whole_batch(conn, data)
-                elif kind == "lo_quotes":
-                    conn.transport.send_frame(self.encode_quote_rows(conn, data))
-                elif kind == "lo_state":
-                    conn.transport.send_frame(self.encode_state(conn, data))
-        except TransportClosed:
-            pass
-        except Exception:
-            self.log.exception("writer loop error on gen=%d", conn.gen)
-            conn.transport.close("writer_error")
-
     def whole_batch_payloads(self, conn, raw_dict):
         """Filter + normalize a whole-market tick batch into encoded quote payloads (<= 64 rows each)."""
         with self._whole_filter_lock:
@@ -875,10 +640,6 @@ class AgentLink(object):
             payloads.append(self.encode_quote_rows(conn, rows))
         return payloads
 
-    def _flush_whole_batch(self, conn, raw_dict):
-        for payload in self.whole_batch_payloads(conn, raw_dict):
-            conn.transport.send_frame(payload)
-
     def whole_filter_symbols(self):
         """Explicit whole-quote filter symbols (empty when unfiltered full-market) for resident polling."""
         with self._whole_filter_lock:
@@ -899,76 +660,9 @@ class AgentLink(object):
             "disp_busy_ms": disp_busy_ms,
             "gil_lag_p99_ms": gil_lag_p99_ms,
             "last_cb_us": self._last_cb_us,
-            "mode": self.config.dispatch_mode,
+            "mode": "resident",
             "degraded": degraded,
         }
         if extra:
             payload.update(extra)
         return payload
-
-    def _gil_lag_p99(self):
-        if not self._gil_lags:
-            return 0.0
-        ordered = sorted(self._gil_lags)
-        idx = min(len(ordered) - 1, int(len(ordered) * 0.99))
-        return round(ordered[idx], 3)
-
-    def _hb_loop(self):
-        while not self._stop_ev.is_set():
-            interval = self._hb_interval_s
-            t0 = mono()
-            woke = self._hb_wake.wait(interval)
-            if self._stop_ev.is_set():
-                break
-            if woke:
-                self._hb_wake.clear()
-                continue
-            now_m = mono()
-            lag_ms = max(0.0, (now_m - t0 - interval) * 1000.0)
-            self._gil_lags.append(lag_ms)
-            p99 = self._gil_lag_p99()
-            if p99 > 20.0 and (now_m - self._gil_alert_at) >= 10.0:
-                self._gil_alert_at = now_m
-                self.emit_alert("GIL_LAG", msg="gil_lag_p99_ms=%.2f" % p99, data={"gil_lag_p99_ms": p99})
-
-            self._backoff.maybe_reset(now_m)
-
-            # Supervise dispatch and link threads (Opus / Carbon P1-5)
-            self.rt.ensure_dispatch_thread_alive()
-            self.ensure_link_thread_alive()
-
-            slow_info, degraded = self.rt.dispatcher.check_watchdog()
-            if slow_info is not None:
-                self.emit_alert("DISPATCH_SLOW", msg="slow RPC %s" % slow_info["method"], data=slow_info)
-
-            # Sample dispatcher stats OUTSIDE emit_lock to preserve strict lock order (Opus P2-6)
-            disp_q = self.rt.dispatcher.queue_depth()
-            disp_busy_ms = self.rt.dispatcher.busy_ms()
-
-            timed_out_conn = None
-            overflow_conn = None
-            handshake_conn = None
-            with self.emit_lock:
-                conn = self.current
-                if conn is not None and conn.live and not conn.closed:
-                    if (now_m - conn.last_rx_mono) >= self._hb_timeout_s:
-                        timed_out_conn = conn
-                    else:
-                        hb_payload = self.build_hb_payload(disp_q, disp_busy_ms, p99, degraded)
-                        if not conn.sched.push_hi(("ctrl", MSG_HB, hb_payload), 512):
-                            overflow_conn = conn
-                pending = self._active_conn
-                if pending is not None and not (pending is conn or pending.live or pending.acked or pending.closed):
-                    # Connected but no register_ack (silent peer / blackholed stream): recv_frame() alone would
-                    # wait forever and never reach the failover; mirrors the resident pump's handshake_timeout.
-                    if (now_m - pending.started_mono) >= max(HANDSHAKE_TIMEOUT_S, self.config.io_timeout_s):
-                        handshake_conn = pending
-
-            if handshake_conn is not None:
-                self.log.warning("gateway handshake timeout on gen=%d", handshake_conn.gen)
-                self.request_disconnect(handshake_conn, "handshake_timeout")
-            if timed_out_conn is not None:
-                self.log.warning("gateway heartbeat timeout on gen=%d", timed_out_conn.gen)
-                self.request_disconnect(timed_out_conn, "hb_timeout")
-            elif overflow_conn is not None:
-                self.request_disconnect(overflow_conn, "hi_overflow")

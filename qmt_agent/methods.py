@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """@rpc_method whitelist registry and strict parameter validation (Py3.6, §5.6, §5.7)."""
 
-from collections import deque
 from datetime import date
 import math
 import re
@@ -220,9 +219,9 @@ class RpcError(Exception):
 
 
 class MethodSpec(object):
-    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "affinity", "coalesce")
+    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "coalesce")
 
-    def __init__(self, name, fn, prio, params, post_validate, journal_key, needs_api, affinity, coalesce):
+    def __init__(self, name, fn, prio, params, post_validate, journal_key, needs_api, coalesce):
         self.name = name
         self.fn = fn
         self.prio = prio
@@ -230,22 +229,20 @@ class MethodSpec(object):
         self.post_validate = post_validate
         self.journal_key = journal_key
         self.needs_api = needs_api
-        self.affinity = affinity
         self.coalesce = coalesce
 
 
 _REGISTRY = {}
 
 
-def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, affinity="any",
-               coalesce=False):
+def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, coalesce=False):
     if coalesce:
         params = dict(params, ttl_ms=((int,), False, lambda v: 100 <= v <= 60000))
 
     def deco(fn):
         if name in _REGISTRY:
             raise RuntimeError("duplicate rpc method: %s" % name)
-        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, affinity, coalesce)
+        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, coalesce)
         return fn
     return deco
 
@@ -367,7 +364,6 @@ def _post_validate_quote_level(p):
     post_validate=_post_validate_place_order,
     journal_key=lambda p: p["broker_tag"],
     needs_api=True,
-    affinity="any",
 )
 def m_place_order(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -404,7 +400,6 @@ def m_place_order(rt, p):
     }),
     journal_key=lambda p: "C:" + p["cancel_key"],
     needs_api=True,
-    affinity="any",
 )
 def m_cancel_order(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -427,7 +422,6 @@ def m_cancel_order(rt, p):
         "broker_order_id": ((str,), True, _non_empty_str),
     }),
     needs_api=True,
-    affinity="any",
 )
 def m_can_cancel_order(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -471,7 +465,6 @@ def _raw_remark_sysid(obj, placeholders):
         "only_sysids": ((list,), False, _valid_str_list(1000)),
     }),
     needs_api=True,
-    affinity="any",
 )
 def m_query_orders(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -514,7 +507,6 @@ def m_query_orders(rt, p):
         "only_sysids": ((list,), False, _valid_str_list(1000)),
     }),
     needs_api=True,
-    affinity="any",
 )
 def m_query_trades(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -561,7 +553,6 @@ def m_query_trades(rt, p):
     prio=2,
     params=dict(_P_ACC),
     needs_api=True,
-    affinity="any",
 )
 def m_query_positions(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -583,7 +574,6 @@ def m_query_positions(rt, p):
         "include_debts": ((bool,), False, None),
     }),
     needs_api=True,
-    affinity="any",
 )
 def m_query_account(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -684,7 +674,6 @@ def _note_credit_debts(rt, raw_rows, rows, account=None):
     },
     post_validate=_post_validate_quote_level,
     needs_api=True,
-    affinity="main",
 )
 def m_subscribe_quote(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -702,30 +691,20 @@ def m_subscribe_quote(rt, p):
                 continue
             if rt._stopping:
                 break
-            pump_sub_id = rt._pump_subs.get(sym)
-            if pump_sub_id is not None:
-                rt._quote_gen[sym] = rt._pump_quote_gen[sym]
-                rt.quote_subs[sym] = pump_sub_id
-                subscribed[sym] = pump_sub_id
-                continue
             gen = next(rt._quote_gen_seq)
             rt._quote_gen[sym] = gen
-            rt._quote_pending[sym] = deque(maxlen=4)
         try:
             sub_id = rt.backend.subscribe_quote(sym, period, rt.make_single_quote_cb(sym, gen))
         except Exception as exc:
             with rt._quote_subs_lock:
                 if rt._quote_gen.get(sym) == gen:
                     del rt._quote_gen[sym]
-                    rt._quote_pending.pop(sym, None)
             failed[sym] = exc.code if isinstance(exc, RpcError) else classify_host_exc(exc)
             continue
         with rt._quote_subs_lock:
             committed = rt._quote_gen.get(sym) == gen and not rt._stopping
             if committed:
                 rt.quote_subs[sym] = sub_id
-                for row in rt._quote_pending.pop(sym):
-                    rt.link.emit_quote_row(sym, row)
         if committed:
             subscribed[sym] = sub_id
         else:
@@ -744,7 +723,6 @@ def m_subscribe_quote(rt, p):
         "symbols": ((list,), True, _valid_str_list(500)),
     },
     needs_api=True,
-    affinity="main",
 )
 def m_unsubscribe_quote(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -752,13 +730,9 @@ def m_unsubscribe_quote(rt, p):
     for sym in p["symbols"]:
         with rt._quote_subs_lock:
             rt._quote_gen.pop(sym, None)
-            rt._quote_pending.pop(sym, None)
             sub_id = rt.quote_subs.pop(sym, None)
-            is_pump = sym in rt._pump_subs
         if sub_id is not None:
-            # Never unsubscribe bridge_pump_symbols from backend; only stop forwarding to Gateway (Opus P1-5)
-            if not is_pump:
-                rt.backend.unsubscribe_quote(sub_id)
+            rt.backend.unsubscribe_quote(sub_id)
             unsubscribed.append(sym)
     if unsubscribed:
         rt.link.drop_quote_lo(unsubscribed)
@@ -812,7 +786,6 @@ def _whole_filter_released(rt, old_filter, new_filter, released=False):
     },
     post_validate=_post_validate_quote_level,
     needs_api=True,
-    affinity="main",
 )
 def m_subscribe_whole_quote(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -866,7 +839,6 @@ def m_subscribe_whole_quote(rt, p):
         "symbol": ((str,), True, lambda v: bool(_INSTRUMENT_RE.match(v))),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_instrument_detail(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -895,7 +867,6 @@ def m_get_instrument_detail(rt, p):
         "fill_data": ((bool,), False, None),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_market_data(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -930,7 +901,6 @@ def m_get_market_data(rt, p):
     prio=0,
     params={},
     needs_api=False,
-    affinity="any",
 )
 def m_sys_ping(rt, p):
     return {"pong": True, "instance_id": rt.instance_id, "aseq_at": rt.link.aseq_head()}
@@ -941,7 +911,6 @@ def m_sys_ping(rt, p):
     prio=0,
     params={},
     needs_api=False,
-    affinity="any",
 )
 def m_sys_info(rt, p):
     return rt.sys_info()
@@ -954,7 +923,6 @@ def m_sys_info(rt, p):
         "keys": ((list,), True, _valid_str_list(2000)),
     },
     needs_api=False,
-    affinity="any",
 )
 def m_sys_dispatch_status(rt, p):
     evicted, entries = rt.dispatcher.journal.snapshot_keys(p["keys"])
@@ -976,7 +944,6 @@ def m_sys_dispatch_status(rt, p):
         "since_seq": ((int,), False, lambda v: v >= 0),
     },
     needs_api=False,
-    affinity="any",
 )
 def m_sys_logs(rt, p):
     records, next_seq, dropped = rt.snapshot_logs(
@@ -1042,7 +1009,6 @@ def _no_ctrl_str(min_len, max_len):
         "symbols": ((list,), True, _valid_instrument_list(1, 500)),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_full_tick(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1069,7 +1035,6 @@ def m_get_full_tick(rt, p):
         "with_nav": ((bool,), False, None),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_etf_iopv(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1169,7 +1134,6 @@ def m_get_etf_iopv(rt, p):
         "include_stocks": ((bool,), False, None),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_etf_info(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1203,7 +1167,6 @@ def m_get_etf_info(rt, p):
         "category": ((str,), False, lambda v: len(v) <= 64),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_sector_list(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1219,7 +1182,6 @@ def m_get_sector_list(rt, p):
         "sector": ((str,), True, _no_ctrl_str(1, 128)),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_sector_stocks(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1264,7 +1226,6 @@ def _post_validate_divid_dates(p):
     },
     post_validate=_post_validate_divid_dates,
     needs_api=True,
-    affinity="any",
 )
 def m_get_divid_factors(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1291,7 +1252,6 @@ def _post_validate_trading_dates(p):
     },
     post_validate=_post_validate_trading_dates,
     needs_api=True,
-    affinity="any",
 )
 def m_get_trading_dates(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1320,7 +1280,6 @@ def m_get_trading_dates(rt, p):
         "strict_cb": ((bool,), False, None),
     },
     needs_api=True,
-    affinity="any",
 )
 def m_get_bond_info(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1442,7 +1401,6 @@ def _post_validate_download(p):
     },
     post_validate=_post_validate_download,
     needs_api=False,
-    affinity="any",
 )
 def m_download_history_data(rt, p):
     aseq_at = rt.link.aseq_head()
@@ -1464,7 +1422,6 @@ def m_download_history_data(rt, p):
         "job_id": ((str,), True, lambda v: 0 < len(v.strip()) <= 64),
     },
     needs_api=False,
-    affinity="any",
 )
 def m_download_status(rt, p):
     aseq_at = rt.link.aseq_head()

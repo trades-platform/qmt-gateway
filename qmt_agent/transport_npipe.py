@@ -197,9 +197,9 @@ def _wait_ms(timeout_s):
 class SyncNamedPipeTransport(SyncTransport):
     """One-shot overlapped named pipe client with the SyncTcpTransport surface.
 
-    Resident pump: recv_some()/send_nonblocking() from one thread, zero helper threads. Bridge/direct: recv_frame()
-    on the reader thread and send_frame() on the writer thread concurrently (full duplex needs FILE_FLAG_OVERLAPPED:
-    a synchronous handle serializes every I/O on the file object). close() is idempotent from any thread.
+    Resident pump uses recv_some()/send_nonblocking() from one thread, zero helper threads. Blocking
+    send_frame()/recv_frame() are a convenience API (probe npipe_selftest, tests; full duplex needs
+    FILE_FLAG_OVERLAPPED so a synchronous handle does not serialize concurrent I/O). close() is thread-safe.
     """
 
     __slots__ = (

@@ -5,9 +5,7 @@ import builtins
 from collections import OrderedDict, deque
 import itertools
 import logging
-import logging.handlers
 import os
-import queue
 import sys
 import threading
 import uuid
@@ -47,9 +45,8 @@ from qmt_agent.lease import (
 )
 from qmt_agent.link import AgentLink
 from qmt_agent.logsink import (
-    DirectRedactingHandler,
+    InlineRedactingHandler,
     MemoryRingHandler,
-    RedactingQueueHandler,
     SafeRotatingFileHandler,
     redact_text,
 )
@@ -123,7 +120,7 @@ def _mark_timer_registered(ctx_ref, func_name):
     timers[(id(ctx_ref), func_name)] = ref
 
 
-def _forget_timer(rt, func_name="qgw_bridge_tick"):
+def _forget_timer(rt, func_name="qgw_bridge_tick"):  # legacy name; host ABI
     be = getattr(rt, "backend", None)
     ctx_fn = getattr(be, "context_ref", None) if be is not None else None
     ctx = ctx_fn() if callable(ctx_fn) else None
@@ -407,11 +404,8 @@ class AgentRuntime(object):
         self.quote_subs = {}
         self._quote_gen = {}
         self._quote_gen_seq = itertools.count(1)
-        self._quote_pending = {}
-        self._pump_quote_gen = {}
         self._whole_gen = 0
         self._whole_latest = OrderedDict()
-        self._pump_subs = {}
         self.whole_quote_sub_id = None
         self.whole_quote_codes = []
         self._stopping = False
@@ -427,9 +421,7 @@ class AgentRuntime(object):
         self.link = AgentLink(self, logger=self.log.getChild("link"))
         self.dispatcher = Dispatcher(self, logger=self.log.getChild("dispatcher"))
         self._order_cache = OrderCallbackCache(self.dispatcher.journal)
-        self.dispatch_thread = None
         self._log_lock = threading.Lock()
-        self._log_listener = None
         self._log_handler = None
         self._log_file_handler = None
         self._log_ring = MemoryRingHandler(self.config.log_ring_capacity, secrets_fn=self._active_secrets)
@@ -452,7 +444,6 @@ class AgentRuntime(object):
         self._cb_dedup_lock = threading.Lock()
         self._weak_credits = OrderedDict()
         self._order_last = OrderedDict()
-        self._reaper = None
         self._started = False
 
         # Resident pump state (Issue #4/#5). Hook inboxes are lock-free deques (CPython-atomic append).
@@ -484,7 +475,8 @@ class AgentRuntime(object):
 
     @property
     def is_resident(self):
-        return self.config.dispatch_mode == "resident"
+        """Template ABI: short-circuits _BlockedRuntime before accessing resident_blocking."""
+        return True
 
     def _active_secrets(self):
         return _collect_active_secrets(self.config.auth_token)
@@ -524,7 +516,7 @@ class AgentRuntime(object):
                 pass
 
     def snapshot_quote_subs(self):
-        """Thread-safe snapshot of Gateway-managed quote subscriptions (excluding pump subs)."""
+        """Thread-safe snapshot of Gateway-managed quote subscriptions."""
         with self._quote_subs_lock:
             return sorted(self.quote_subs.keys())
 
@@ -548,18 +540,6 @@ class AgentRuntime(object):
     def orphans_pending(self):
         return self._orphans_pending_count() > 0
 
-    def _needs_main_timer(self):
-        """Return True whenever any M-thread periodic task requires qgw_bridge_tick (D-22, §4.5)."""
-        c = self.config
-        return (
-            c.dispatch_mode == "bridge"
-            or c.subscribe_thread == "main"
-            or c.log_console_level != "OFF"
-            or c.trade_callback_mode in ("hybrid", "cache_poll")
-            or c.download_thread == "main"
-            or self.orphans_pending()
-        )
-
     def start(self):
         if self._started:
             return
@@ -578,51 +558,7 @@ class AgentRuntime(object):
             except Exception:
                 self.log.exception("set_account failed for %s", acc["broker_account_id"])
 
-        if self.is_resident:
-            self._start_resident()
-            return
-
-        if self.config.trade_callback_mode in ("hybrid", "cache_poll"):
-            try:
-                self.backend.set_auto_trade_callback(True)
-            except Exception:
-                self.log.exception("set_auto_trade_callback(True) failed")
-        self._register_callback()
-
-        self.main_timer = False
-        self.main_timer_reused = False
-        if self._needs_main_timer():
-            ctx_ref = self.backend.context_ref()
-            if _timer_already_registered(ctx_ref, "qgw_bridge_tick"):
-                self.main_timer = True
-                self.main_timer_reused = True
-            else:
-                try:
-                    self.backend.register_timer("qgw_bridge_tick", self.config.bridge_timer_period)
-                    _mark_timer_registered(ctx_ref, "qgw_bridge_tick")
-                    self.main_timer = True
-                except Exception:
-                    self.log.exception("register_timer failed")
-
-        # Optional bridge pump symbols stored separately in _pump_subs so Gateway diff-sync
-        # never unsubscribes them (Opus P1-5, Carbon P1-3)
-        for sym in self.config.bridge_pump_symbols:
-            try:
-                gen = next(self._quote_gen_seq)
-                sub_id = self.backend.subscribe_quote(sym, "tick", self.make_single_quote_cb(sym, gen))
-                with self._quote_subs_lock:
-                    self._pump_subs[sym] = sub_id
-                    self._pump_quote_gen[sym] = gen
-            except Exception:
-                self.log.exception("bridge pump subscribe failed for %s", sym)
-
-        self.dispatch_thread = threading.Thread(
-            target=self._run_dispatch_guarded,
-            name="qgw-dispatch-%s" % self.config.agent_id,
-            daemon=True,
-        )
-        self.dispatch_thread.start()
-        self.link.start()
+        self._start_resident()
 
     def _register_callback(self):
         arg = self.config.register_callback_arg
@@ -654,12 +590,6 @@ class AgentRuntime(object):
             self._guard("after_init/set_auto_trade_callback", lambda: self.backend.set_auto_trade_callback(True))
         self._register_callback()
         return True
-
-    def _run_dispatch_guarded(self):
-        try:
-            self.dispatcher.run_dispatch_loop()
-        except BaseException:
-            self.log.exception("qgw-dispatch thread exited abnormally")
 
     # ---- Resident single-thread mode (Issue #4/#5) ----
 
@@ -701,7 +631,7 @@ class AgentRuntime(object):
 
     def _register_resident_run_time(self):
         ctx_ref = self.backend.context_ref()
-        if not _timer_already_registered(ctx_ref, "qgw_bridge_tick"):
+        if not _timer_already_registered(ctx_ref, "qgw_bridge_tick"):  # legacy name; host ABI
             self.backend.register_timer("qgw_bridge_tick", self.config.timer_fallback_period)
             _mark_timer_registered(ctx_ref, "qgw_bridge_tick")
         else:
@@ -744,9 +674,7 @@ class AgentRuntime(object):
         self.pull = pull
 
     def run_forever(self):
-        """Resident mode: block the calling (big-QMT init) thread in the pump until stopped or superseded."""
-        if not self.is_resident:
-            raise RuntimeError("run_forever() requires dispatch_mode='resident'")
+        """Block the calling (big-QMT init) thread in the pump until stopped or superseded."""
         if self.config.resident_driver == "timer":
             if is_active_timer(self.config):
                 raise RuntimeError("timer driver: init must return")
@@ -757,9 +685,7 @@ class AgentRuntime(object):
         return self.driver.run_forever()
 
     def pump_once(self, timeout_s=None):
-        """Resident mode: run exactly one pump tick (tests and custom drivers); False once stopped/superseded."""
-        if not self.is_resident:
-            raise RuntimeError("pump_once() requires dispatch_mode='resident'")
+        """Run exactly one pump tick (tests and custom drivers); False once stopped/superseded."""
         if is_active_timer(self.config):
             raise RuntimeError("timer driver: use the host timer callback")
         if not self._started:
@@ -810,7 +736,7 @@ class AgentRuntime(object):
     def flush_log_buffer(self, max_records=LOG_FILE_FLUSH_PER_TICK):
         """Resident: write up to max_records buffered log records to the file sink (never holds agent locks)."""
         handler = self._log_handler
-        if isinstance(handler, DirectRedactingHandler):
+        if isinstance(handler, InlineRedactingHandler):
             return handler.flush_file(max_records=max_records)
         return 0
 
@@ -930,30 +856,12 @@ class AgentRuntime(object):
                 self._guard("hook_order_error", lambda p=payload: self._emit_order_error_norm(p, "hook"))
         return n
 
-    def ensure_dispatch_thread_alive(self):
-        """Called by qgw-hb to respawn dispatch thread if it died unexpectedly (§5.4)."""
-        if self._stopping:
-            return
-        t = self.dispatch_thread
-        if t is not None and not t.is_alive():
-            self.log.error("qgw-dispatch thread died unexpectedly; respawning")
-            nt = threading.Thread(
-                target=self._run_dispatch_guarded,
-                name="qgw-dispatch-%s" % self.config.agent_id,
-                daemon=True,
-            )
-            self.dispatch_thread = nt
-            nt.start()
-
     def _on_file_log_fail(self, exc):
         err_text = repr(exc)[:300]
         self._log_mode = "memory"
         self._log_error = err_text
-        if self.is_resident:
-            # Called from inside a logging handler: never touch emit_lock/sockets here, the pump ships it later.
-            self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", err_text, "WARNING", None))
-            return
-        self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=err_text, level="WARNING")
+        # Called from inside a logging handler: never touch emit_lock/sockets here, the pump ships it later.
+        self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", err_text, "WARNING", None))
 
     def _setup_logging(self):
         # Step 1: Set this instance level independently of any other strategy.
@@ -966,7 +874,6 @@ class AgentRuntime(object):
         if ring is None:
             ring = MemoryRingHandler(self.config.log_ring_capacity, secrets_fn=self._active_secrets)
             self._log_ring = ring
-        handlers = [ring]
         fh = None
 
         # Step 3: Optional file handler with sandbox fail-safe degradation
@@ -988,52 +895,29 @@ class AgentRuntime(object):
                 cand_fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
                 cand_fh.stream = cand_fh._open()
                 fh = cand_fh
-                handlers.append(fh)
                 self._log_mode = "file+memory"
                 self._log_error = None
             except Exception as exc:
                 self._log_mode = "memory"
                 self._log_error = repr(exc)[:300]
-                if self.is_resident:
-                    self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", self._log_error, "WARNING", None))
-                else:
-                    self.queue_alert("SANDBOX_FILEIO_DISABLED", msg=self._log_error, level="WARNING")
+                self._deferred_alerts.append(("SANDBOX_FILEIO_DISABLED", self._log_error, "WARNING", None))
         else:
             self._log_mode = "memory"
             self._log_error = None
 
-        if self.is_resident:
-            # Step 4 (resident): synchronous zero-thread handler; no QueueListener background thread (Issue #4).
-            # The ring is written inline; file records are buffered and flushed by the pump (resident_chores).
-            dh = DirectRedactingHandler([ring], secrets_fn=self._active_secrets, file_handler=fh)
-            dh.setLevel(self.log.level)
-            dh.addFilter(_TokenRedactingFilter(self.config.auth_token, self))
-            root_logger.addHandler(dh)
-            with self._log_lock:
-                self._log_handler = dh
-                self._log_listener = None
-                self._log_file_handler = fh
-            _update_log_owner(self, acquiring=True)
-            return
-
-        # Step 4: RedactingQueueHandler + QueueListener
-        log_q = queue.Queue(maxsize=10000)
-        qh = RedactingQueueHandler(log_q, secrets_fn=self._active_secrets)
-        qh.setLevel(self.log.level)
-        qh.addFilter(_TokenRedactingFilter(self.config.auth_token, self))
-        listener = logging.handlers.QueueListener(log_q, *handlers, respect_handler_level=True)
-        listener.start()
-        root_logger.addHandler(qh)
+        # Step 4: synchronous zero-thread handler; ring is written inline, file records are flushed by the pump.
+        dh = InlineRedactingHandler([ring], secrets_fn=self._active_secrets, file_handler=fh)
+        dh.setLevel(self.log.level)
+        dh.addFilter(_TokenRedactingFilter(self.config.auth_token, self))
+        root_logger.addHandler(dh)
         with self._log_lock:
-            self._log_handler = qh
-            self._log_listener = listener
+            self._log_handler = dh
             self._log_file_handler = fh
         _update_log_owner(self, acquiring=True)
 
     def _detach_logging(self):
-        """Non-blocking detach on reboot: remove handler, close file handle, wake listener without joining."""
+        """Non-blocking detach on reboot: remove handler, bounded file flush, close file handle."""
         with self._log_lock:
-            listener = self._log_listener
             handler = self._log_handler
             fh = self._log_file_handler
             self._log_handler = None
@@ -1044,17 +928,12 @@ class AgentRuntime(object):
                 logging.getLogger("qmt_agent").removeHandler(handler)
             except Exception:
                 pass
-            if isinstance(handler, DirectRedactingHandler):
+            if isinstance(handler, InlineRedactingHandler):
                 # Reboot path runs on the new boot() thread: bounded flush only (never stall boot on disk I/O).
                 handler.detach_targets(flush_max=LOG_FILE_FLUSH_PER_TICK)
         if fh is not None:
             try:
                 fh.close()
-            except Exception:
-                pass
-        if listener is not None:
-            try:
-                listener.queue.put_nowait(listener._sentinel)
             except Exception:
                 pass
 
@@ -1065,12 +944,10 @@ class AgentRuntime(object):
         self.log.log(level, msg, *args, exc_info=exc_info)
 
     def _close_logging(self):
-        """Stop QueueListener and explicitly close RotatingFileHandler (prevents Windows WinError 32)."""
+        """Detach inline handler and explicitly close RotatingFileHandler (prevents Windows WinError 32)."""
         with self._log_lock:
-            listener = self._log_listener
             handler = self._log_handler
             fh = self._log_file_handler
-            self._log_listener = None
             self._log_handler = None
             self._log_file_handler = None
         _update_log_owner(self, acquiring=False)
@@ -1079,13 +956,8 @@ class AgentRuntime(object):
                 logging.getLogger("qmt_agent").removeHandler(handler)
             except Exception:
                 pass
-            if isinstance(handler, DirectRedactingHandler):
+            if isinstance(handler, InlineRedactingHandler):
                 handler.detach_targets(flush_max=None)
-        if listener is not None:
-            try:
-                listener.stop()
-            except Exception:
-                pass
         if fh is not None:
             try:
                 fh.close()
@@ -1114,14 +986,11 @@ class AgentRuntime(object):
         seen = set()
         items = []
         with self._quote_subs_lock:
-            all_seqs = list(self.quote_subs.values()) + list(self._pump_subs.values())
+            all_seqs = list(self.quote_subs.values())
             if self.whole_quote_sub_id is not None:
                 all_seqs.append(self.whole_quote_sub_id)
             self.quote_subs.clear()
             self._quote_gen.clear()
-            self._quote_pending.clear()
-            self._pump_subs.clear()
-            self._pump_quote_gen.clear()
             self._whole_gen += 1
             self._whole_latest.clear()
             self.whole_quote_sub_id = None
@@ -1133,14 +1002,6 @@ class AgentRuntime(object):
             items.append((seq, self.backend.seq_layer(seq)))
         return items
 
-    def _acquire_m_api_lock(self, deadline, force_min=False):
-        if self.config.dispatch_mode != "direct":
-            return False, True
-        if not force_min and mono() >= deadline:
-            return False, False
-        acquired = self.dispatcher.api_lock.acquire(False)
-        return acquired, acquired
-
     def release_quote_subs(self, deadline):
         """Release active quote subscriptions on M thread within deadline; return leftover [(seq, layer)] (§3.3)."""
         items = self._collect_and_clear_quote_subs()
@@ -1149,17 +1010,10 @@ class AgentRuntime(object):
             if mono() >= deadline:
                 left.extend(items[idx:])
                 break
-            acquired, ok = self._acquire_m_api_lock(deadline)
-            if not ok:
-                left.extend(items[idx:])
-                break
             try:
                 self.backend.unsubscribe_seq(seq, layer)
             except Exception:
                 self._log_lifecycle(logging.DEBUG, "release unsubscribe_seq(%s) failed", seq, exc_info=True)
-            finally:
-                if acquired:
-                    self.dispatcher.api_lock.release()
         return left
 
     def _append_orphans(self, items):
@@ -1217,16 +1071,10 @@ class AgentRuntime(object):
                 break
             if processed >= min_items and mono() >= deadline:
                 break
-            acquired, ok = self._acquire_m_api_lock(deadline, force_min=(processed < min_items))
-            if not ok:
-                break
             try:
                 self.backend.unsubscribe_seq(seq, layer)
             except Exception:
                 self.log.debug("reclaim orphan unsubscribe_seq(%s) failed", seq, exc_info=True)
-            finally:
-                if acquired:
-                    self.dispatcher.api_lock.release()
             processed += 1
 
         self.orphan_subs_reclaimed += processed
@@ -1269,7 +1117,6 @@ class AgentRuntime(object):
         owner = threading.get_ident() == self.main_thread_ident
         if first:
             self.link.begin_shutdown(reason)
-            self.dispatcher.stop()
             if self.downloader is not None:
                 self.downloader.stop()
             if not owner:
@@ -1352,18 +1199,16 @@ class AgentRuntime(object):
             self._whole_gen += 1
             self._whole_latest.clear()
             self._quote_gen.clear()
-            self._quote_pending.clear()
         release_accounts(self)
         _update_log_owner(self, acquiring=False)
-        if self.is_resident and self.lease_gen is not None:
+        if self.lease_gen is not None:
             revoke_lease(self.config.agent_id, up_to_gen=self.lease_gen)
-        if self.is_resident:
-            note_stop(self.config.agent_id, self)
+        note_stop(self.config.agent_id, self)
 
-        # Resident + stop() from a foreign (UI/rerun) thread while the pump runs: do NOT orphan the live quote
+        # stop() from a foreign (UI/rerun) thread while the pump runs: do NOT orphan the live quote
         # subscriptions here; the M thread is about to leave run_forever() and releases them in pump.finalize()
         # with ContextInfo still valid (only the over-budget remainder goes to the orphan ledger).
-        pump = self.pump if self.is_resident else None
+        pump = self.pump
         owner_releases = pump is not None and pump.running and threading.get_ident() != self.main_thread_ident
         if self.main_thread_ident is not None and not owner_releases:
             if threading.get_ident() == self.main_thread_ident:
@@ -1383,51 +1228,21 @@ class AgentRuntime(object):
                 self.downloader.stop()
             except Exception:
                 pass
-        self.dispatcher.stop()
         self.link.begin_shutdown(reason)
 
-        if self.is_resident:
-            # Zero threads: closing the transport wakes a pump blocked in recv(); the pump thread finalizes
-            # itself. Without an active pump (never run / stepped manually) clean up inline right now.
-            if pump is None or not pump.running:
-                if pump is not None:
-                    pump.finalized = True
-                self.finalize_resident()
-            return None
-
-        threads = []
-        for t in [self.link.link_thread, self.link.hb_thread, self.dispatch_thread] + list(self.link.all_writers):
-            if t is not None and t.is_alive():
-                threads.append(t)
-
-        def _reap():
-            deadline = mono() + 5.0
-            for t in threads:
-                rem = max(0.05, deadline - mono())
-                t.join(rem)
-            self._close_logging()
-
-        reaper = threading.Thread(
-            target=_reap,
-            name="qgw-reaper-%s" % self.config.agent_id,
-            daemon=True,
-        )
-        self._reaper = reaper
-        reaper.start()
-        return reaper
+        # Zero threads: closing the transport wakes a pump blocked in recv(); the pump thread finalizes
+        # itself. Without an active pump (never run / stepped manually) clean up inline right now.
+        if pump is None or not pump.running:
+            if pump is not None:
+                pump.finalized = True
+            self.finalize_resident()
+        return None
 
     def stop_sync(self, reason="shutdown", timeout_s=5.0):
-        if self.is_resident:
-            self.begin_shutdown(reason)
-            pump = self.pump
-            if pump is not None and pump.running and threading.get_ident() != self.main_thread_ident:
-                pump.wait_exit(timeout_s)
-            return
-        reaper = self.begin_shutdown(reason)
-        if reaper is None:
-            reaper = self._reaper
-        if reaper is not None:
-            reaper.join(timeout_s)
+        self.begin_shutdown(reason)
+        pump = self.pump
+        if pump is not None and pump.running and threading.get_ident() != self.main_thread_ident:
+            pump.wait_exit(timeout_s)
 
     def sys_info(self):
         return {
@@ -1436,7 +1251,7 @@ class AgentRuntime(object):
             "instance_id": self.instance_id,
             "agent_version": AGENT_VERSION,
             "py_version": py_version_str(),
-            "dispatch_mode": self.config.dispatch_mode,
+            "dispatch_mode": "resident",
             "subscribe_thread": "main",
             "boot_us": self.boot_us,
             "aseq_head": self.link.aseq_head(),
@@ -1484,10 +1299,6 @@ class AgentRuntime(object):
                     self.link.emit_alert("CALLBACK_ERROR", msg="%s: %s" % (label, str(exc)[:300]))
                 except Exception:
                     pass
-
-    def _maybe_drain_bridge(self):
-        if self.config.dispatch_mode == "bridge" or self.config.subscribe_thread == "main":
-            self._guard("drain_bridge", self.dispatcher.drain_bridge)
 
     def _dedup_enabled(self):
         return self.config.trade_callback_mode in ("hybrid", "cache_poll")
@@ -1585,8 +1396,6 @@ class AgentRuntime(object):
 
     def _track_order_activity(self, norm):
         """Adaptive-tick bookkeeping: non-terminal orders keep the pump WARM (50ms) for WARM_WINDOW_S."""
-        if not self.is_resident:
-            return
         baid = norm.get("broker_account_id") or ""
         atype = norm.get("account_type") or ""
         keys = []
@@ -1734,27 +1543,17 @@ class AgentRuntime(object):
 
     def _drain_trade_callback_caches(self, max_items=HYBRID_TICK_MAX_ITEMS, deadline=None):
         """Drain QMT callback caches into _cb_backlog and process at most 200 items per tick (§5.5)."""
-        acquired = False
-        can_drain = True
-        if self.config.dispatch_mode == "direct":
-            acquired = self.dispatcher.api_lock.acquire(False)
-            can_drain = acquired
-        if can_drain:
+        for kind in ("order", "deal", "ordererror"):
+            if deadline is not None and (mono() >= deadline or self._stopping):
+                self._hook_dirty = True  # An unread cache should be serviced next tick.
+                break
             try:
-                for kind in ("order", "deal", "ordererror"):
-                    if deadline is not None and (mono() >= deadline or self._stopping):
-                        self._hook_dirty = True  # An unread cache should be serviced next tick.
-                        break
-                    try:
-                        items = self.backend.drain_callback_cache(kind) or []
-                    except Exception:
-                        self.log.debug("drain_callback_cache(%s) failed", kind, exc_info=True)
-                        continue
-                    for obj in items:
-                        self._cb_backlog.append((kind, obj))
-            finally:
-                if acquired:
-                    self.dispatcher.api_lock.release()
+                items = self.backend.drain_callback_cache(kind) or []
+            except Exception:
+                self.log.debug("drain_callback_cache(%s) failed", kind, exc_info=True)
+                continue
+            for obj in items:
+                self._cb_backlog.append((kind, obj))
 
         processed = 0
         while self._cb_backlog and processed < max_items:
@@ -1775,24 +1574,11 @@ class AgentRuntime(object):
 
         return processed
 
-    def _legacy_trade_hooks_enabled(self):
-        return self.config.trade_callback_mode != "cache_poll"
-
     def on_order(self, context_info, order_info):
-        if self.is_resident:
-            self._hook_enqueue("on_order", "order", lambda: self._normalize_order(order_info))
-            return
-        if self._legacy_trade_hooks_enabled():
-            self._guard("on_order", lambda: self._handle_order(order_info, source="hook"))
-        self._maybe_drain_bridge()
+        self._hook_enqueue("on_order", "order", lambda: self._normalize_order(order_info))
 
     def on_deal(self, context_info, deal_info):
-        if self.is_resident:
-            self._hook_enqueue("on_deal", "deal", lambda: self._normalize_deal(deal_info))
-            return
-        if self._legacy_trade_hooks_enabled():
-            self._guard("on_deal", lambda: self._handle_deal(deal_info, source="hook"))
-        self._maybe_drain_bridge()
+        self._hook_enqueue("on_deal", "deal", lambda: self._normalize_deal(deal_info))
 
     def _account_state(self, account_info):
         norm = normalize_account(account_info, config=self.config)
@@ -1809,61 +1595,22 @@ class AgentRuntime(object):
         return MSG_POSITION_UPDATE, ckey, norm
 
     def on_account(self, context_info, account_info):
-        if self.is_resident:
-            self._hook_enqueue("on_account", "state", lambda: self._account_state(account_info))
-            return
-
-        def _work():
-            etype, ckey, norm = self._account_state(account_info)
-            self._emit_state(etype, ckey, norm)
-        self._guard("on_account", _work)
-        self._maybe_drain_bridge()
+        self._hook_enqueue("on_account", "state", lambda: self._account_state(account_info))
 
     def on_position(self, context_info, position_info):
-        if self.is_resident:
-            self._hook_enqueue("on_position", "state", lambda: self._position_state(position_info))
-            return
-
-        def _work():
-            etype, ckey, norm = self._position_state(position_info)
-            self._emit_state(etype, ckey, norm)
-        self._guard("on_position", _work)
-        self._maybe_drain_bridge()
+        self._hook_enqueue("on_position", "state", lambda: self._position_state(position_info))
 
     def on_order_error(self, context_info, order_args, err_msg):
-        if self.is_resident:
-            self._hook_enqueue(
-                "on_order_error",
-                "order_error",
-                lambda: normalize_order_error(order_args, err_msg, config=self.config),
-            )
-            return
-        if self._legacy_trade_hooks_enabled():
-            self._guard("on_order_error", lambda: self._handle_order_error(order_args, err_msg, source="hook"))
-        self._maybe_drain_bridge()
+        self._hook_enqueue(
+            "on_order_error",
+            "order_error",
+            lambda: normalize_order_error(order_args, err_msg, config=self.config),
+        )
 
     def on_tick_main(self, context_info):
-        """M-thread periodic pipeline: bridge drain, orphan reclaim, hybrid cache, main download, console (§4.5)."""
-        if self.is_resident:
-            if self.driver is not None and is_active_timer(self.config):
-                self.driver.assist()
-            return
-        self._maybe_drain_bridge()
-        if self.orphans_pending():
-            self._guard(
-                "reclaim_orphans",
-                lambda: self.reclaim_orphans(
-                    mono() + ORPHAN_TICK_BUDGET_MS / 1000.0,
-                    min_items=1,
-                    max_items=ORPHAN_TICK_MAX_ITEMS,
-                ),
-            )
-        if self._dedup_enabled():
-            self._guard("drain_cb_cache", self._drain_trade_callback_caches)
-        if self.config.download_thread == "main" and self.downloader is not None:
-            self._guard("download_step", self.downloader.step_main)
-        if self.config.log_console_level != "OFF":
-            self._guard("pump_console", self.pump_console)
+        """M-thread periodic hook (handlebar): assist active timer driver when enabled."""
+        if self.driver is not None and is_active_timer(self.config):
+            self.driver.assist()
 
     @staticmethod
     def _pick_tick(symbol, datas):
@@ -1875,44 +1622,16 @@ class AgentRuntime(object):
         return tick if isinstance(tick, dict) else None
 
     def make_single_quote_cb(self, symbol, gen):
-        def _pump_active():
-            return self._pump_quote_gen.get(symbol) == gen and symbol in self._pump_subs
-
         def _cb(datas):
-            if self._stopping:
+            if self._stopping or self._quote_gen.get(symbol) != gen:
                 return
-            if self._quote_gen.get(symbol) != gen:
-                if not self.is_resident and _pump_active():
-                    self._maybe_drain_bridge()
-                return
-
-            def _work():
+            try:
                 tick = self._pick_tick(symbol, datas)
                 row = normalize_quote_row(symbol, tick) if tick is not None else None
-                if row is None:
-                    return
-                if self.is_resident:
+                if row is not None:
                     self._hook_quote_inbox.append((symbol, gen, row, mono()))
-                    return
-                with self._quote_subs_lock:
-                    if self._quote_gen.get(symbol) != gen:
-                        return
-                    if symbol in self.quote_subs:
-                        self.link.emit_quote_row(symbol, row)
-                    else:
-                        self._quote_pending[symbol].append(row)
-
-            if self.is_resident:
-                try:
-                    _work()
-                except Exception as exc:
-                    self._defer_hook_error("quote_cb", exc)
-            else:
-                self._guard("quote_cb", _work)
-                # A synchronous callback during subscribe must not recursively drain bridge RPCs.
-                forwarding = self._quote_gen.get(symbol) == gen and symbol in self.quote_subs
-                if not self._stopping and (forwarding or _pump_active()):
-                    self._maybe_drain_bridge()
+            except Exception as exc:
+                self._defer_hook_error("quote_cb", exc)
         return _cb
 
     def make_whole_quote_cb(self, gen):
@@ -1942,16 +1661,15 @@ class AgentRuntime(object):
         if self._stopping or gen != self._whole_gen or not isinstance(datas, dict):
             return
         conn = self.link.current
-        if self.is_resident and (conn is None or not conn.live or conn.closed):
+        if conn is None or not conn.live or conn.closed:
             return
         if self.link.whole_hook_keys() == ():
             return
-
-        def _work():
+        try:
             with self._quote_subs_lock:
                 if self._stopping or gen != self._whole_gen:
                     return
-                if self.is_resident and (self.link.current is not conn or not conn.live or conn.closed):
+                if self.link.current is not conn or not conn.live or conn.closed:
                     return
                 keys = self.link.whole_hook_keys()
                 if keys == ():
@@ -1965,20 +1683,9 @@ class AgentRuntime(object):
                 else:
                     batch = datas
                 if batch:
-                    if self.is_resident:
-                        self._whole_latest.update(batch)
-                    else:
-                        self.link.update_whole_quotes(batch)
-
-        if self.is_resident:
-            try:
-                _work()
-            except Exception as exc:
-                self._defer_hook_error("whole_quote_cb", exc)
-        else:
-            self._guard("whole_quote_cb", _work)
-            if self.whole_quote_sub_id is not None:
-                self._maybe_drain_bridge()
+                    self._whole_latest.update(batch)
+        except Exception as exc:
+            self._defer_hook_error("whole_quote_cb", exc)
 
 
 # ---- Strategy-facing module functions (§4.1, §5.10) ----
@@ -2070,10 +1777,7 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
         peers = list(reg.values())
         conflict = claim_accounts(cfg, rt)
         if conflict is None:
-            if rt.is_resident:
-                rt.lease_gen = claim_lease(cfg.agent_id)
-            elif old is not None and getattr(old, "lease_gen", None) is not None:
-                revoke_lease(cfg.agent_id, up_to_gen=old.lease_gen)
+            rt.lease_gen = claim_lease(cfg.agent_id)
             rt._registered = True
             reg[cfg.agent_id] = rt
 
@@ -2085,8 +1789,7 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
             queue_alert("ACCOUNT_CLAIM_CONFLICT", msg=msg, level="CRITICAL", data={"claimant": cfg.agent_id})
         return _BlockedRuntime("account_claim_conflict", cfg.agent_id)
 
-    if rt.is_resident:
-        rt._prepare_resident_driver()
+    rt._prepare_resident_driver()
     # The registry swap fences the old generation before its host calls or asynchronous cleanup.
     pred = old
     pred_mono = None
@@ -2114,9 +1817,8 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
             recent = last_stop is not None and (mono() - last_stop) < PREDECESSOR_RECENT_S
             if still_running or recent:
                 pred, pred_mono = last, last_stop
-    if rt.is_resident:
-        rt._replaced_local_predecessor = pred is not None
-        rt._predecessor_shutdown_mono = pred_mono
+    rt._replaced_local_predecessor = pred is not None
+    rt._predecessor_shutdown_mono = pred_mono
     unsub_s = mono() - t_unsub0
 
     # 7. Inline orphan reclaim sharing the same 2ms deadline
@@ -2124,7 +1826,7 @@ def boot(context_info, config_or_path, api_bundle=None, backend=None, owner_tag=
     rt.reclaim_orphans(deadline=deadline)
     rt.boot_inline_unsub_us = int((unsub_s + (mono() - t_rc0)) * 1000000)
 
-    # 8. Detach old logging outside the 2ms window without joining QueueListener, then start new runtime
+    # 8. Detach old logging outside the 2ms window with bounded file flush, then start new runtime
     if pred is not None and pred is not rt:
         detach = getattr(pred, "_detach_logging", None)
         if callable(detach):

@@ -24,43 +24,18 @@ def redact_text(text, secrets):
     return out
 
 
-class RedactingQueueHandler(logging.handlers.QueueHandler):
-    """QueueHandler that redacts formatted messages (including exc_info/non-str args) and clears exc_text."""
+class InlineRedactingHandler(logging.Handler):
+    """Synchronous zero-thread logging handler for the resident agent.
 
-    def __init__(self, log_queue, secrets_fn=None):
-        super(RedactingQueueHandler, self).__init__(log_queue)
-        self._secrets_fn = secrets_fn
-
-    def _secrets(self):
-        if self._secrets_fn is None:
-            return ()
-        try:
-            return self._secrets_fn() or ()
-        except Exception:
-            return ()
-
-    def prepare(self, record):
-        record = copy.copy(record)
-        msg = redact_text(self.format(record), self._secrets())
-        record.message = record.msg = msg
-        record.args = None
-        record.exc_info = None
-        record.exc_text = None
-        record.stack_info = None
-        return record
-
-
-class DirectRedactingHandler(logging.Handler):
-    """Synchronous zero-thread handler for resident mode (Issue #4): no QueueListener background thread.
-
-    Each record is redacted once (same contract as RedactingQueueHandler.prepare) and handed synchronously to
-    the in-memory targets (MemoryRingHandler) honoring their levels. File output never happens inline: prepared
-    records are buffered (bounded) and written by the pump via flush_file() in small slices, keeping disk I/O
-    (antivirus scans, rollover) off the trading hot path. Re-entrant emits/flushes are dropped, never recursed.
+    Each record is formatted and redacted once (including exc_info/non-str args), clearing args/exc_info/
+    exc_text/stack_info, and handed synchronously to the in-memory targets (MemoryRingHandler) honoring their
+    levels. File output never happens inline: prepared records are buffered (bounded) and written by the pump
+    via flush_file() in small slices, keeping disk I/O (antivirus scans, rollover) off the trading hot path.
+    Re-entrant emits/flushes are dropped, never recursed.
     """
 
     def __init__(self, targets, secrets_fn=None, file_handler=None, file_buffer_cap=4096):
-        super(DirectRedactingHandler, self).__init__()
+        super(InlineRedactingHandler, self).__init__()
         self._targets = [t for t in targets if t is not None]
         self._secrets_fn = secrets_fn
         self._file_handler = file_handler
