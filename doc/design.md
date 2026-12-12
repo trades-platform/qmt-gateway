@@ -71,7 +71,7 @@ Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本�
 * 账户四元组与 `UNIQUE(provider, broker_account_id, account_type)`；`orders` 唯一键纳入 `exchange`；取消共享口令；重复 Agent 实例探测 + 翻动熔断。
 * 全面 int64 `_e4` 定点；确定性 `req_fingerprint v1`；`DIRECT_REPAY` 全链路打通；风控 `REDUCE` 集合与纯函数差值更新。
 * ZMQ：每连接唯一 `ROUTING_ID`、`RECONNECT_IVL=-1`、`MAXMSGSIZE`、`SNDHWM=64/RCVHWM=256`、`staged_frame`；Agent 端 ZMQ 严格实现同步传输 SPI。（2026-12 随 Agent 链路 ZMQ 一并移除，见 §3.8。）
-* Agent：锁序固定、连接代际隔离、`shutdown(SHUT_RDWR)` + 写超时、重复 tag 等待者、按 `agent_id` 的进程注册表、`RetxBuffer` 4096 条、只保留显式 `bridge|direct`。
+* Agent：单线程 resident 泵（零自建线程，§5.3a）、锁序固定、连接代际隔离、`shutdown(SHUT_RDWR)`、重复 tag 等待者、按 `agent_id` 的进程注册表、`RetxBuffer` 4096 条；历史 `bridge`/`direct` 已移除。
 * 状态机：`ObsKey` 三元组、`CANCEL_PENDING` 守卫、`order_sys_id` 清洗、`TagConflict` 不回滚、宽限期持久化进入点、T4 离线守卫。
 * 语言中立契约章节：全部 DTO 字段表、`payload_json`、时间戳后缀、YAML AST 后展开环境变量、〔P2+〕REST 统一错误包络预留、黄金测试向量。
 * 精简：移除 `auto` 自检、`parallel_readonly_worker`、`PENDING_SUBMIT` 离线囤单、行情全推双向切换、资金/持仓事件的 aseq 刷盘、20ms 确认定时器。
@@ -139,7 +139,7 @@ flowchart LR
     direction TB
     A1["传输层<br/>SyncTcpTransport · SyncNamedPipeTransport"]
     A2["协议层<br/>register · 心跳 · RPC 响应 · RetxBuffer"]
-    A3["执行调度层<br/>@rpc_method 白名单 · direct / bridge<br/>投递日志 · 会话纪元栅栏"]
+    A3["执行调度层<br/>@rpc_method 白名单 · resident 单线程泵<br/>投递日志 · 会话纪元栅栏"]
     A4["大 QMT 内置 API 与回调<br/>passorder · cancel · get_trade_detail_data"]
     A1 --> A2 --> A3 --> A4
   end
@@ -150,7 +150,7 @@ flowchart LR
 |---|---|---|---|
 | 传输层 | `qmt_gateway.transport` | `qmt_agent.transport_*`、`sched` | 连接生命周期、成帧、收发、背压、双优先级调度 |
 | 协议层 | `qmt_gateway.protocol` | `qmt_agent.codec`、`link`、`retx` | 信封、编解码、握手鉴权、RPC 关联、心跳、aseq 可靠事件 |
-| 执行调度层 | —（不在 Gateway） | `qmt_agent.dispatcher`、`methods`、`journal`、`normalize` | 白名单调度、线程桥接、异常隔离、对象规范化 |
+| 执行调度层 | —（不在 Gateway） | `qmt_agent.dispatcher`、`pump`、`driver`、`methods`、`journal`、`normalize` | 白名单调度、resident 单线程泵、异常隔离、对象规范化 |
 | 领域与核心层 | `qmt_gateway.domain`、`core`、`storage` | — | 账户路由、状态机、seq、对账、风控、LVC、持久化 |
 | 管理与接入层 | `qmt_gateway.service`（〔P2+〕`admin`、`strategy_hub`、`sdk`） | — | Python async 服务门面；〔P2+〕REST 管理面与策略接入 |
 
@@ -218,14 +218,15 @@ qmt-gateway/
 │   │   └── account_cache.py       # 资金/持仓/负债缓存
 │   ├── service.py                 # GatewayService：Python async 服务门面（管理与接入层，§10）
 │   └── errors.py                  # GatewayError(code, msg, data)
-├── qmt_agent/                     # ★ 可整目录拷入大 QMT（Py3.6 + 零依赖）
+├── qmt_agent/                     # ★ 可整目录拷入大 QMT（Py3.6 + 零依赖，单线程 resident）
 │   ├── __init__.py                # boot(), shutdown(), on_* 钩子, collect_api()
 │   ├── constants.py / compat.py / config.py
 │   ├── framing.py / codec.py / sockopts.py
 │   ├── transport_tcp.py           # SyncTcpTransport
 │   ├── transport_npipe.py         # SyncNamedPipeTransport（内建 _winapi Overlapped，§3.10）
-│   ├── sched.py                   # 线程版 DualPriorityScheduler
+│   ├── sched.py                   # 单线程 OutboundBuffer（HI FIFO + LO 合并 + 非阻塞部分写）
 │   ├── link.py                    # 连接代际、register、心跳、RetxBuffer、emit_lock
+│   ├── pump.py / driver.py / lease.py / pulldiff.py / ordercache.py
 │   ├── journal.py / dispatcher.py / methods.py / normalize.py
 │   ├── backend.py
 │   └── entry_template.py          # 粘贴进 QMT 策略编辑器的入口
@@ -423,20 +424,23 @@ class ClientTransport(abc.ABC):          # Phase 1 仅供测试与工具；〔P2
 ```
 重连不在传输插件内部实现：每次重连都是 **新会话**，必须重新 `register`（TCP 与 npipe 语义一致）。
 
-### 3.3 同步线程 SPI（大 QMT Agent，Python 3.6）
+### 3.3 常驻单线程传输 SPI（大 QMT Agent，Python 3.6）
 
 ```python
 class SyncTransport(object):
     """单连接、一次性对象（断开后不可复用，重连须新建实例）。
-    线程约定：recv_frame 只由该连接的 reader（qgw-link）调用；send_frame 只由该连接专属 writer 调用；
-    close 可由任意线程调用（幂等），必须使阻塞中的 recv_frame/send_frame 在有限时间内抛 TransportClosed。"""
-    def connect(self, timeout_s): raise NotImplementedError       # 失败抛 ConnectError
-    def send_frame(self, payload): raise NotImplementedError      # bytes；阻塞直至交给内核；超时抛 TransportClosed
-    def recv_frame(self): raise NotImplementedError               # 阻塞返回 bytes；断开抛 TransportClosed
+    由 ResidentPump 单线程驱动；close 可由任意线程调用（幂等），必须使阻塞中的 recv_some/connect 在有限时间内抛 TransportClosed/ConnectError。"""
+    def connect(self, timeout_s): raise NotImplementedError                    # 阻塞建连（blocking/manual auto）；失败抛 ConnectError
+    def begin_connect(self, deadline_mono): raise NotImplementedError          # 非阻塞建连发起（timer 强制，blocking/manual 可选）
+    def poll_connect(self): raise NotImplementedError                          # 返回 "pending" | "connected"；失败抛 ConnectError
+    def extend_connect_deadline(self, delta_s): ...                            # 饥饿时钟补偿
+    def recv_some(self, timeout_s, max_bytes=65536): raise NotImplementedError # 有界/零等待读字节；超时返回 None，EOF/错误抛 TransportClosed
+    def send_nonblocking(self, data): raise NotImplementedError                # 单次非阻塞写，返回已写字节数（0 表示满）
     def close(self, reason): raise NotImplementedError
     def set_max_frame_bytes(self, n): raise NotImplementedError
+    def is_closed(self): raise NotImplementedError
 ```
-`SyncTcpTransport` 与 `SyncNamedPipeTransport`（§3.10）都 **严格** 只实现这五个方法，不触碰调度器或分派器，二者可互换（INV-1）。
+`SyncTcpTransport` 与 `SyncNamedPipeTransport`（§3.10）实现上述常驻泵 SPI；`SyncNamedPipeTransport` 另保留阻塞 `send_frame`/`recv_frame` 便利方法供探针 `npipe_selftest` 与传输测试使用。ZMQ 传输已移除（§3.8）。
 
 ### 3.4 成帧
 
@@ -523,7 +527,7 @@ flowchart LR
 | 适用 | Agent 上行链路（Phase 1）；同机/低带宽策略 | 跨机、大量行情的策略 |
 
 ```python
-# qmt_gateway/transport/sched.py（Agent 线程版接口相同，以 threading.Condition 代替唤醒回调）
+# qmt_gateway/transport/sched.py（Agent 侧使用单线程非阻塞 OutboundBuffer，见 §5.3a）
 class DualPriorityScheduler:
     __slots__ = ("hi", "hi_bytes", "hi_max", "lo", "lo_max_keys", "coalesced", "lo_evicted", "_wake")
     def __init__(self, hi_max_bytes: int, lo_max_keys: int, wake: Callable[[], None]):
@@ -743,11 +747,12 @@ class Authenticator:
       "accounts":[{"broker_account_id":"8880001","account_type":"STOCK"},
                   {"broker_account_id":"8880002","account_type":"CREDIT"}],
       "codecs":["json","msgpack"],"agent_version":"1.0.0","py_version":"3.6.8",
-      "dispatch_mode":"bridge","caps":["msgpack","get_market_data_ex"],"missing_api":[],
+      "dispatch_mode":"resident","caps":["msgpack","get_market_data_ex","resident_pump"],"missing_api":[],
       "aseq_head":1834,"retx_low_aseq":1790,"retx_overflow":false,
       "active_quote_subs":["600000.SH","000001.SZ"],"whole_quote_active":false,
       "boot_us":1764630000000000,"host":"WIN-QMT-01"}}
 ```
+注：线协议 v1 冻结（§12.1），`dispatch_mode` 与心跳 `mode` 仍为必填不透明字符串；当前 Agent 固定发送 `"resident"`，Gateway 仍接受历史标签（`"bridge"`/`"direct"`）以兼容旧版 Agent。
 
 Gateway 按以下顺序校验，任一失败即 `auth_fail` 并关闭：
 
@@ -866,77 +871,49 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 | F4 | `passorder/cancel/get_trade_detail_data/...` 注入在策略模块全局命名空间，被 import 的包不可直接访问【VERIFY-2】 | 入口模板 `collect_api(globals(), names)` 显式传入 |
 | F5 | `passorder(opType, orderType, accountid, orderCode, prType, price, volume, strategyName, quickTrade, userOrderId, C)` 无同步委托号；`userOrderId` 回显为委托/成交对象的 `m_strRemark`【VERIFY-3】 | broker_tag 认领（§6.6）；下单 RPC 成功仅表示"已交给 QMT" |
 | F6 | `quickTrade=2` 在回调/定时器/非 handlebar 上下文立即下单【VERIFY-4】 | 固定传 2 |
-| F7 | 非 M 线程调用 QMT API 的线程安全性未文档化；实测子线程只能捡漏调度（忙时饿死 3s+）【VERIFY-5 已证伪，#8】 | 默认 `dispatch_mode: resident`（§5.3a：`init` 线程常驻单线程泵，零自建线程）；`bridge` \| `direct` 仅保留兼容 |
-| F8 | 宿主只在回调期间持有 GIL【VERIFY-6 已证伪：`gil_lag_p99=3308ms`，#8】 | resident 模式不再依赖子线程；心跳 `gil_lag_p99_ms` 字段改报泵拍抖动 p99 |
-| F9 | 同一 QMT 进程内重启策略会重新执行模块，旧线程/旧 socket 仍存活【VERIFY-7】 | 进程级注册表 `sys._qgw_agents[agent_id]`（§5.10） |
-| F10 | `C.run_time(funcName, period, startTime)` 最小周期为秒级【VERIFY-8】 | 仅作 bridge 与 M 线程亲和方法的安全网 |
+| F7 | 非 M 线程调用 QMT API 的线程安全性未文档化；实测子线程只能捡漏调度（忙时饿死 3s+）【VERIFY-5 已证伪，#8】 | 唯一执行模型 `resident`（§5.3a：`init`/boot 线程单线程泵，零自建线程）；历史 `bridge` \| `direct` 已移除 |
+| F8 | 宿主只在回调期间持有 GIL【VERIFY-6 已证伪：`gil_lag_p99=3308ms`，#8】 | resident 单线程模型不创建子线程；心跳 `gil_lag_p99_ms` 字段改报泵拍抖动 p99 |
+| F9 | 同一 QMT 进程内重启策略会重新执行模块，旧运行时/旧 socket 仍存活【VERIFY-7】 | 进程级注册表 `sys._qgw_agents[agent_id]` + 代数租约 `sys._qgw_lease`（§5.3a、§5.10） |
+| F10 | `C.run_time(funcName, period, startTime)` 最小周期为秒级【VERIFY-8】 | 仅作 `resident_driver="timer"` 显式 `timer_fallback="run_time"` 的宿主回调安全网（沿用 `qgw_bridge_tick` 名称）；历史 bridge 模式已移除 |
 
-### 5.2 线程模型与连接代际
+### 5.2 单线程执行模型与连接代际
 
-| 线程 | 生命周期 | 职责 | 阻塞点 |
-|---|---|---|---|
-| **M** | QMT | 回调：规范化 + `emit`；bridge 模式下执行 RPC 函数体 | 不得阻塞 |
-| `qgw-link` | 进程 | 建连循环；对 **当前连接** 读帧（reader）；处理 `register_ack`；断线清理与退避 | `recv_frame` |
-| `qgw-writer-<gen>` | **每连接一个** | 只从本连接调度器取帧 → 编码事件/行情批 → `transport.send_frame` | Condition / `send_frame` |
-| `qgw-dispatch` | 进程 | direct：按优先级执行 RPC；两种模式下都负责 `rpc_resp` 编码与大小校验 | QMT API / 队列 |
-| `qgw-hb` | 进程 | 心跳、`gil_lag`、看门狗、线程存活监督 | `Event.wait(1.0)` |
-| `qgw-log` | 进程 | `QueueListener` → RotatingFileHandler | 队列 |
-| `qgw-reaper` | 临时 | 后台 join 旧运行时线程（§5.10） | `join` |
+Agent **零自建线程**（由静态契约 T-STA-14 守卫）：所有建连、收帧、解码、RPC 执行、回调缓存/pull-diff、行情、下载步进、心跳与日志刷盘均由 `ResidentPump` 在策略 boot/M 线程上完成（日志写入内存环同步完成，文件由 `InlineRedactingHandler` 缓冲并分片落盘）。
+
+| 角色 | 运行上下文 | 职责 |
+|---|---|---|
+| **M / boot 线程（`ResidentPump`）** | `init`（blocking）、调用方（manual）或 `schedule_run`/`run_time`/`handlebar`（timer） | 建连/非阻塞步进建连、`recv_some` + `FrameDecoder`、`OutboundBuffer.flush_nonblocking`、RPC 优先级堆就地执行、心跳与抖动观测、callback cache / pull-diff、行情/下载/孤儿退订/日志落盘 |
+| **宿主回调钩子（`on_*`）** | QMT M 线程 | 纯 Python 规范化 + 无锁收件箱入队（目标 ≤50µs），绝不做网络 I/O 或宿主调用 |
+| **外线程 `stop()`** | QMT UI/重跑线程 | 仅撤租约 + 关传输唤醒 `recv_some` + 分离日志；宿主机退订与 finalize 交由 M/boot 线程完成（§5.3a） |
 
 ```python
-class Conn(object):                       # 一条连接 = 一个代际，所有可写资源都挂在它上面
-    __slots__ = ("gen", "transport", "sched", "sid", "live", "closed", "writer")
-    # sid=0 直到收到 register_ack；sched 为该连接专属的线程版 DualPriorityScheduler
-
-# qgw-link 主循环（简化）
-while not stopping:
-    with emit_lock: link.current = None                     # 断线/重连前同步清空：新事件只进 RetxBuffer
-    t = make_transport(); t.connect(timeout_s=5)            # 失败 → Backoff
-    conn = Conn(gen=next_gen(), transport=t, sched=ThreadedScheduler(...), sid=0, live=False)
-    conn.sched.push_hi(encode(register_payload()))          # register 也经由本连接 writer 发出（单写者）
-    conn.writer = start_thread(writer_loop, conn)           # writer 只认这个 conn
-    try:
-        while True:
-            env = decode(t.recv_frame())
-            if env.t == "register_ack":
-                with emit_lock:                              # 锁序：emit_lock → conn.sched.cv
-                    retx_requeue(conn, after=env.p.last_aseq)
-                    conn.sid = env.p.link_epoch; conn.live = True; link.current = conn
-                continue
-            route(conn, env)                                 # rpc_req → dispatcher.submit(conn, env)；ev_ack/hb/bye
-    except TransportClosed:
-        pass
-    finally:
-        with emit_lock:
-            conn.live = False; conn.sid = 0
-            if link.current is conn: link.current = None
-        conn.closed = True; t.close("link_lost"); conn.sched.close()   # 唤醒并终止本连接 writer
-        dispatcher.on_conn_lost(conn.gen)                    # 丢弃该连接上排队未执行的请求（§5.5）
+class Conn(object):                       # 一条连接 = 一个代际，所有连接态挂在它上面
+    __slots__ = ("gen", "transport", "sched", "sid", "live", "closed", "codec",
+                 "max_frame_bytes", "last_rx_mono", "session_id", "instance_gen", "acked", "started_mono")
+    # sid=0 直到收到 register_ack；sched 为该连接专属的单线程 OutboundBuffer
 ```
-* **代际隔离**：每条连接拥有独立的调度器与 writer 线程；旧 writer 只能向旧 transport 写旧帧，新连接的帧不可能经旧 writer 写出，`register` 与业务帧也只有一个写者（解决重连串帧）。
-* RPC 响应绑定其请求所属 `conn.gen`：完成时若该连接已不是当前 live 连接 → 丢弃响应（结果保留在投递日志，§5.5）。
-* Windows 半开连接：§3.5 的 `io_timeout_s` + `shutdown(SHUT_RDWR)` 保证旧 writer 在 ≤5s 内退出阻塞写。
+* **代际隔离**：每条连接拥有独立的 `SyncTransport` 与 `OutboundBuffer`；断线时同步清空 `link.current`、置 `conn.live=False / conn.sid=0`、关闭 transport 与 buffer，并调用 `dispatcher.on_conn_lost(conn.gen)` 取消该代际尚未执行的排队请求。
+* RPC 响应绑定其请求所属 `conn`：完成时若该连接已不是当前 live 连接 → 丢弃响应（结果保留在投递日志，§5.5）。
 
-### 5.3 调度模式：`resident`（默认，§5.3a）| `bridge` | `direct`
+### 5.3 调度模型：`resident`（唯一）
 
-| 模式 | 执行线程 | 延迟 | 适用 |
+Agent 仅保留单线程 `resident` 调度模型（§5.3a），通过 `resident_driver` 选择三种驱动：
+
+| 驱动（`resident_driver`） | 入口行为 | 延迟 | 适用 |
 |---|---|---|---|
-| `resident`（默认） | `init` 线程常驻单线程泵就地执行（§5.3a） | 帧到达即唤醒 `recv`，下单 RPC 往返 < 10ms | 大 QMT 生产形态（Issue #4/#5） |
-| `bridge`（兼容） | M 线程在每次 QMT 回调结尾 `_drain_bridge(C, budget_ms=20)` 执行；`run_time` 定时器兜底 | 距下一次 M 回调的时间（交易时段配合 `bridge_pump_symbols` 行情泵一般为数十毫秒；最坏为定时器周期） | 未经实测验证的终端（安全默认） |
-| `direct` | `qgw-dispatch` 被 Condition 唤醒立即执行，持 `QMT_API_LOCK` | 线程交接约 20–50µs | `tools/qmt_probe` 在目标券商终端冒烟通过后，由运维在 `agent.json` 显式开启 |
+| `blocking`（默认） | `init(C)` 调用 `rt.run_forever()` 阻塞泵循环 | 帧到达即唤醒 `recv`，下单 RPC 往返 < 10ms | 大 QMT 生产默认形态（Issue #4/#5） |
+| `manual` | `init(C)` 返回，由调用方/测试逐拍调用 `rt.pump_once(timeout_s)` | 取决于调用节奏 | 离线单测与自定义驱动 |
+| `timer` | `init(C)` 注册 `schedule_run` 后返回（<5ms），由宿主定时拍驱动 `ResidentPump.step` | 约 15.6ms 量化周期（5ms 软预算） | 同终端多策略协作（Phase 1B，§5.3a） |
 
-* **不存在** `auto` 自检与 `parallel_readonly_worker`：只读查询不崩不能证明跨线程 `passorder` 安全，且冷启动时的自检超时会造成全天误降级。
-* 方法级 `affinity`：`subscribe_quote / unsubscribe_quote / subscribe_whole_quote` 默认 `"main"`（`subscribe_thread: main`），即使 direct 模式也经 bridge 在 M 线程执行。
-* **定时器注册规则**：`dispatch_mode == "bridge"` **或** `subscribe_thread == "main"` 时，`init` 中必须注册 `C.run_time("qgw_bridge_tick", bridge_timer_period, "2020-01-01 09:00:00")`，保证 M 线程亲和方法在无行情回调时也能被执行。
-* direct 优先级（小者先执行）：`0 cancel_order` < `1 place_order` < `2 query_*` < `3 subscribe_* / get_instrument_detail` < `4 get_market_data`。
-* `QMT_API_LOCK = threading.RLock()` 串行化 Agent 自身全部 QMT API 调用（direct 模式）。
-* 启动时 `sys.setswitchinterval(gil_switch_interval_s)`（默认 0.0005；resident 模式忽略）。
+* **历史模式已移除（T-23）**：配置中显式指定 `dispatch_mode: "bridge"` 或 `"direct"` 会在启动期 fail-closed 报错 `AgentConfigError`；`dispatch_mode` 缺省或 `"resident"` 均合法。已移除的旧配置键（`subscribe_thread`、`gil_switch_interval_s`、`bridge_*`、`download_thread`、`dispatch_hang_ms`）被静默忽略并在 `start()` 记录单条 `WARNING`。
+* **无方法级 `affinity` / `QMT_API_LOCK` / `sys.setswitchinterval`**：全部宿主 API 都在 pump 线程串行执行。
+* **优先级堆（小者先执行）**：`0 cancel_order` < `1 place_order` < `2 query_* / get_full_tick / get_etf_iopv` < `3 subscribe_* / get_instrument_detail / refdata` < `4 get_market_data`。
 
-### 5.3a 常驻单线程泵：`dispatch_mode = "resident"`（Issue #4 + #5，默认）
+### 5.3a 常驻单线程泵：`resident`（Issue #4 + #5，唯一执行模型）
 
 实测（#8）大 QMT 宿主 C++ 会长时间持有 GIL，唯一可靠被调度的是 `init(ContextInfo)` 线程。默认 blocking 驱动在 `init` 中调用 `rt.run_forever()`，直到 stop 或被新代顶替；该路径的所有职责由 `qmt_agent/pump.py` 的 `ResidentPump` 在该线程上单线程完成：
 
-* **零自建线程**：不创建 `qgw-link/qgw-hb/qgw-writer/qgw-dispatch/qgw-dl/qgw-reaper`，日志改用同步 `DirectRedactingHandler`（无 `QueueListener`），下载强制 `download_thread="main"`。单测以 monkeypatch `threading.Thread.start` 断言全流程 0 次线程启动。
+* **零自建线程**：不创建任何后台工作线程，日志使用同步 `InlineRedactingHandler`（内存在线写入，文件由泵分片刷盘），下载始终在泵的杂务阶段步进；`zmq+tcp://` 已移除并在配置期直接拒绝。由静态契约 T-STA-14 与单测共同守卫。
 * **收发仍是纯 socket**：`select.select(..., 0)` 只用于非阻塞建连完成判定（P0-11，T-STA-12）。blocking 驱动中，每拍 `sock.settimeout(wait)` + 单次 `recv(65536)`（帧到达内核即返回），随后 `recv_some(0.0)` 非阻塞收干（每拍 ≤2MB）；`FrameDecoder` 增量拼帧、逐帧 `pop_frame()`（`register_ack` 先抬高 `max_frame_bytes` 再取下一帧），半包跨拍保留、永不为半包阻塞，半包 `io_timeout_s` 无进展判 `partial_frame_timeout` 断连。发送走 `OutboundBuffer`：HI FIFO（register/rpc_resp/可靠事件/hb/alert，溢出契约同线程版调度器）+ LO 合并（行情/状态，仅在 HI 空且无在途半帧时编码），`settimeout(0.0)` + 单次 `send()` 记录在途帧偏移，`io_timeout_s` 零进展判 `send_timeout`；有待发字节时下一拍 `recv` 等待收紧到 2ms 防全双工死锁。建连 `connect(timeout=min(1.0, io_timeout_s))`，断线退避按 ≤0.2s 切片休眠以便 `stop()`/重跑及时生效。
 * **一拍顺序**：租约栅栏 → 断线且退避到期则建连并发 `register` → 自适应等待 `recv` 并收干 → **再次租约栅栏** → 逐帧处理（控制帧与 `needs_api=False` 的 `sys.*` 就地执行，`sys.ping` 永不饿死；业务 RPC 校验 + 投递日志后入优先级堆）→ **收干之后**判心跳超时并按期发 hb（慢调用期间到达的网关 hb 已在内核缓冲中，不会误判断连）→ flush → 按优先级执行 RPC（prio≤1 每拍 ≤32 个/100ms，每笔下单/撤单后立即 flush 响应、立即拉 cache、非阻塞收包让新到的撤单插队；prio 2 每拍 ≤16 个/40ms；prio≥3 每拍 ≤1 个，交易刚发生或突发拉取到期时最多推迟 200ms）→ hook 收件箱 + `get_*_callback_cache` 排水 → 交易 pull-diff（到期账户）→ 行情 → 堆空时做下载步进/孤儿退订/console/延迟告警 → flush。
 * **自适应等待**：有就绪工作 0；有待发字节 2ms；下单/撤单后 5s 内或突发拉取（+15/+40/+100ms）待执行为 HOT 20ms；存在 10s 内活跃的非终态委托（`_hot_orders`，终态同时清 remark 与 sysid 两个键）为 WARM 50ms；否则 IDLE `pump_interval_s`（默认 0.2s）；并夹紧到 hb/行情轮询/pull-diff/退避/半包超时的下一到期时间，下载步进到期时间仅在 RPC 堆为空时计入；延迟告警每拍排空，重型 RPC 被推迟期间不会 0ms 空转。
@@ -959,7 +936,7 @@ while not stopping:
 
 #### Phase 1B：协作定时驱动（显式 `resident_driver="timer"`）
 
-`init` 在安装定时器后返回（本地目标 <5ms）。默认仍为 blocking；手工驱动沿用 `pump_once`。定时器固定使用 boot 的 C 层 `schedule_run`，首选 datetime + timedelta，10ms 请求在华泰实测约 15.6ms。安装失败时默认按 `is_last_bar() is True` 门控 handlebar，距上拍至少半个估计周期；缺少 API 时须见过定时器拍才允许辅助。显式 `run_time` 降级使用 `qgw_bridge_tick`；after_init 可重试安装一次。基线见 §18.3。
+`init` 在安装定时器后返回（本地目标 <5ms）。默认仍为 blocking；手工驱动沿用 `pump_once`。定时器固定使用 boot 的 C 层 `schedule_run`，首选 datetime + timedelta，10ms 请求在华泰实测约 15.6ms。安装失败时默认按 `is_last_bar() is True` 门控 handlebar，距上拍至少半个估计周期；缺少 API 时须见过定时器拍才允许辅助。显式 `run_time` 降级沿用宿主回调名 `qgw_bridge_tick`（历史名称，宿主 ABI 保留）；after_init 可重试安装一次。基线见 §18.3。
 
 * **预算与互斥**：所有 resident 驱动先尝试进程门，重入或并发直接跳过。timer 的 `ResidentPump.step` 用 5ms 软预算：步进建连 → 零等待收包、逐帧处理 → 判活/心跳 → flush → RPC → 交易/行情/杂务 → flush。在截止前，每拍 RX/TX 各最多 256 KiB；连续服务时 32 MiB 帧传输约 2s。prio≤1 至少前进一项，至多 8 项；prio2 至多 4 项；prio≥3 至多 1 项，需 ≥3ms 余量且距上笔交易 RPC ≥200ms，连续推迟 500ms 后强制放行。单次宿主调用不可抢占。进程内 Agent 占用达到 50ms/100ms 窗时，拍仍处理连接、优先交易及其收件箱，跳过行情、杂务和低优先级 RPC。
 * **建连**：默认强制非阻塞。TCP 每个 socket 仅调用一次 `connect_ex`，之后用零超时 select 的可写/异常集与一次 `SO_ERROR` 判断；已挂起时先查就绪再查 deadline。npipe 每拍一次 CreateFileW，先尝试再判 BUSY 超时，无网络模块、无 WaitNamedPipe；断开时保留既有重叠 I/O 取消和完成确认。退避、前任沉降和异常退避均以时间戳推进。
@@ -967,13 +944,13 @@ while not stopping:
 * **收件箱与 seed**：非阻塞 init 按 hooks + pull-diff 启动。seed 在 after_init（或首拍）完成，早于建连及 RPC。交易事件 FIFO ≤100 条/拍，资金和持仓按类型与键合并、≤50 条/拍；显式使用 cache 时按 HOT/WARM/IDLE 20/50/200ms 或 dirty 触发，每拍处理 ≤200 条，pull-diff 每拍最多一个到期账户。行情 hooks ≤200 行，whole ≤256 只（软预算 2ms），回退轮询每拍 ≤25 只；下载步进至少间隔 0.5s。
 * **两阶段 stop**：任意线程撤租、清除注册和账户占用、关闭传输、停分派/下载并分离日志（A）；启动线程按 int id 取消、限时退订并 finalize（B）。外线程 stop 把活跃订阅以原三元组记账，下一拍与新代回收按对象身份互斥。宿主已清理定时器时取消返回 False 很正常，只记一次 INFO。直接重跑时 boot 先用旧 C 取消旧 id，非 True 再试新 C；旧闭包失租后最多自取消一次，其余只累加 zombie 计数。
 
-### 5.4 异常隔离与看门狗
+### 5.4 异常隔离与慢调用监测
 
-* 每个 `on_*` 钩子 `try/except Exception` → 限频日志 + `alert`；**绝不向 QMT 宿主抛异常**。
+* 每个 `on_*` 钩子 `try/except Exception` → 延迟告警 + 限频日志；**绝不向 QMT 宿主抛异常**。
 * RPC：`RpcError` 原样返回；其他 `Exception` → `E_QMT_EXCEPTION`（`msg="%s: %s" % (type(e).__name__, str(e)[:500])`，`debug_tracebacks=true` 时附 ≤2 KiB 回溯）。
-* 线程顶层 `try/except BaseException` 记录后退出；`qgw-hb` 发现 `qgw-dispatch` 意外死亡（非卡死）时重建。
-* 看门狗：当前调用运行 > `dispatch_slow_ms`(500) → `alert{DISPATCH_SLOW}`；> `dispatch_hang_ms`(10000) → `hb.degraded=true` → Gateway 将该 Agent 全部账户置 `DEGRADED`（新单 `E_AGENT_DEGRADED`），调用返回后自动恢复。
-* 分派队列与 bridge 队列上限各 1024 → `E_BUSY`。
+* 泵拍异常隔离：单拍捕获 `Exception` 后毒化当前连接（帧边界不可信）继续重试；60s 内超过 10 次崩溃则响亮停止；`BaseException`（如 `KeyboardInterrupt`/`SystemExit`）从不吞掉。
+* 慢调用告警：单次 RPC 执行耗时 ≥ `dispatch_slow_ms`(500) → 泵立即发出 `alert{DISPATCH_SLOW}`；心跳 `degraded` 字段保留于 v1 线协议（resident 固定报 `false`，Gateway 仍对旧版 Agent 的 `degraded=true` 响应）。
+* 单一优先级分派堆上限 1024 → `E_BUSY`。
 
 ### 5.5 会话纪元栅栏、投递日志与 TTL
 
@@ -991,10 +968,10 @@ class DispatchJournal(object):
     def __init__(self, capacity=65536): self.lock = threading.Lock(); self._map = {}; self._order = deque(); self.evicted = 0
 ```
 * key：`place_order` 用 `broker_tag`；`cancel_order` 用 `"C:" + cancel_key`。满时只淘汰最旧的已终结条目，计数 `evicted`。
-* **重复 key 不阻塞读线程**（`submit` 在 `qgw-link` 中执行，必须 O(1) 返回）：
+* **重复 key 不阻塞收帧**（`submit` 在泵线程的帧处理循环中执行，必须 O(1) 返回）：
 
 ```python
-def submit(self, conn, env):                                   # qgw-link 读线程
+def submit(self, conn, env):                                   # 泵线程
     spec = _REGISTRY.get(env.m)
     if spec is None:                     return self.reply_err(conn, env, E_METHOD_NOT_FOUND)
     if not self.fence_ok(conn, env):     return self.reject_stale(conn, env, spec)
@@ -1010,7 +987,7 @@ def submit(self, conn, env):                                   # qgw-link 读线
             if je is not None and je.state in (DONE_OK, DONE_ERR):
                 return self.reply_from_journal(conn, env, je)                      # 已执行：直接复用结果
             self.journal.put(key, RECEIVED, env, conn.gen)
-    self.enqueue(conn, env, spec)                                                  # 堆（direct）或 bridge 队列
+    self.enqueue_heap(conn, env, spec)                                             # 入优先级堆
 ```
 * **`sys.dispatch_status{keys:[...]}`**（inline）→ `{instance_id, evicted, boot_us, entries:{key:{state, err_code, err_msg, sid, t_recv_us, t_done_us}}}`；不存在的 key 不出现。Gateway 判定表见 §7.9.4。
 
@@ -1020,13 +997,13 @@ def submit(self, conn, env):                                   # qgw-link 读线
 _REGISTRY = {}
 
 class MethodSpec(object):
-    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "affinity")
+    __slots__ = ("name", "fn", "prio", "params", "post_validate", "journal_key", "needs_api", "coalesce")
 
-def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, affinity="any"):
+def rpc_method(name, prio, params, post_validate=None, journal_key=None, needs_api=True, coalesce=False):
     def deco(fn):
         if name in _REGISTRY:
             raise RuntimeError("duplicate rpc method: %s" % name)
-        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, affinity)
+        _REGISTRY[name] = MethodSpec(name, fn, prio, params, post_validate, journal_key, needs_api, coalesce)
         return fn
     return deco
 
@@ -1070,34 +1047,34 @@ def validate(spec, p):
 
 QMT 调用：`passorder(op_type, order_type, broker_account_id, symbol, pr_type, price, volume, strategy_name, quick_trade, broker_tag, C)`；返回 `{dispatched: true, broker_tag, aseq_at}`。上述跨字段规则由 `post_validate` 实现。
 
-| 方法 | prio / affinity | 参数 | QMT 调用 | 返回 |
+| 方法 | prio | 参数 | QMT 调用 | 返回 |
 |---|---|---|---|---|
-| `cancel_order` | 0 / any | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_order_id, broker_account_id, account_type, C)`（**合同号在第 1 位**，Issue #4 E3/E4 真机实测；失败且 `cancel_precheck="on_fail"` 时调用 `can_cancel_order(sysid, acc, type)` 复核） | `{accepted: bool, cancellable?: bool, aseq_at}` |
-| `can_cancel_order` | 2 / any | P_ACC + `broker_order_id` | `can_cancel_order(broker_order_id, broker_account_id, account_type)` | `{cancellable: bool, aseq_at}` |
-| `query_orders` | 2 / any | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`（**3 参优先**；4 参 `(…, C)` 仅兼容回退——官方第 4 参为 `strategyName:str`，真机传 `C` 抛 `TypeError`，V-02）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
-| `query_trades` | 2 / any | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
-| `query_positions` | 2 / any | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
-| `query_account` | 2 / any | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`；CREDIT 负债走官方专用接口 `get_unclosed_compacts(acc, "CREDIT")`（G 层，仅 2 参单一形态；签名不匹配抛 `E_QMT_EXCEPTION`，绝不静默回退；宿主返回非序列（标量/字符串/dict）按空列表处理）——真机证实 `"COMPACT"` 不是 `get_trade_detail_data` 的数据类型、返回空列表（VERIFY-11，#11）；宿主无该接口时才回退 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（默认 `"COMPACT"`，形态随其 3 参优先探测）。剔除已了结合约，状态未知保留；走旧形态回退、整批行映射不出剩余金额/数量（字段漂移）、或合约为空而同次资金快照 `total_debt/fin_debt/slo_debt` 任一 >0 时，每运行时实例每原因一次 WARNING 并排入 `CREDIT_DEBTS_DEGRADED` 告警（`data.reason ∈ {legacy_compact, shape_drift, empty_with_debt}`；只含行类型名/属性名与来源名，不含字段值、资金号与金额） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
-| `subscribe_quote` | 3 / main | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | 位置参数：`subscribe_quote(code, "tick", "none", "dict", cb)` 或 4 参回退（C/CTX 自动探测） | `{subscribed:{code:sub_id}, already:[...], failed?:{code:err}, aseq_at}` |
-| `unsubscribe_quote` | 3 / main | `symbols:[str]` | 同层 `unsubscribe_quote(sub_id)` | `{unsubscribed:[...], aseq_at}` |
-| `subscribe_whole_quote` | 3 / main | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | 位置参数：`subscribe_whole_quote(codes, whole_cb)`；`codes==[]` 表示释放 | `{sub_id, released?:bool, aseq_at}` |
-| `get_full_tick` | 2 / any | `symbols:[str] 1..500` | `get_full_tick(symbols)`（C/CTX/X） | `{f:1, rows:[f1 行], missing:[str], aseq_at}` |
-| `get_instrument_detail` | 3 / any | `symbol` | `get_instrument_detail` / `get_instrumentdetail(symbol)`（C/CTX/X，经 `sanitize_tree`，宿主 `DBL_MAX` 未设置哨兵 → `null`；键名原样（含官方错拼 `FloatVolumn`）） | `{detail: object, aseq_at}` |
-| `get_market_data` | 4 / any | `symbols:[str]≤50`、`period`、`start_time`、`end_time`、`count`、`fields`、`dividend_type`、`fill_data` | 优先 `C.get_market_data_ex(...)`，缺失回退 `C.get_market_data(...)`（唯一允许 kwargs 的包装调用） | `{data:{code:{columns, index, rows}}, aseq_at}`；单元格 > `max_cells` → `E_PAYLOAD_TOO_LARGE` |
-| `get_etf_iopv` | 2 / any | `symbols:1..200`、`with_tick=true`、`with_nav=true` | G 层 `get_etf_iopv(sym)` + 单次 `get_full_tick` + 进程内 300s 缓存 `get_etf_info(sym)` | `{items:{sym:{iopv, tick, nav, nav_trading_day}}, missing, errors?, nav_errors?, aseq_at}` |
-| `get_etf_info` | 3 / any | `symbol`、`include_stocks=false` | G/X 层单参 `get_etf_info(sym)` | `{info:{…}, aseq_at}` |
-| `get_sector_list` / `get_sector_stocks` | 3 / any | `category=""` / `sector` | G 层 `get_sector_list(cat)` / G,X 层 `get_stock_list_in_sector(sec)` | `{sectors}` / `{sector, symbols}` |
-| `get_divid_factors` | 3 / any | `symbol`、`start_date?`、`end_date?` | C/CTX/X 层严格单参 `get_divid_factors(sym)`，Python 端区间裁剪 | `{symbol, columns:[9], rows, aseq_at}` |
-| `get_trading_dates` | 3 / any | `market`、`start_date`、`end_date`、`count=-1` | CTX/C 层 5 参或 X 层 4 参 | `{market, dates:[YYYYMMDD], aseq_at}` |
-| `get_bond_info` | 3 / any | `symbol`、`include_cb=true`、`strict_cb=false` | G 层 12 个 `get_bond_*`（形态缓存）+ 可选 X 层 `get_cb_info`；数值 ≤0/哨兵（模拟盘 `get_bond_facevalue→-1.0`）、空串（`get_bond_market→''`）、日期 0 视为未就绪：该字段不进 `bond`、记 `errors[field]="E_QMT_DATA_NOT_READY"`；无任何有效字段（或仅剩孤立的 `is_municipal`）→ `E_QMT_DATA_NOT_READY`；但若此时没有任何字段未就绪、全为宿主异常/权限错误，则保留 `E_QMT_EXCEPTION`（其次 `E_QMT_PERMISSION`），不降级为跳过 | `{bond, errors, cb, cb_state, aseq_at}` |
-| `download_history_data` / `download_status` | 4 / inline | `symbols, period, start_date, end_date, client_job_id?` / `job_id` | 异步 `DownloadWorker`（`qgw-dl-*` 线程，不持 `api_lock`、不计入看门狗） | `{job_id, state, total, deduped, aseq_at}` / 状态快照 |
+| `cancel_order` | 0 | P_ACC + `broker_order_id`、`cancel_key` | `cancel(broker_order_id, broker_account_id, account_type, C)`（**合同号在第 1 位**，Issue #4 E3/E4 真机实测；失败且 `cancel_precheck="on_fail"` 时调用 `can_cancel_order(sysid, acc, type)` 复核） | `{accepted: bool, cancellable?: bool, aseq_at}` |
+| `can_cancel_order` | 2 | P_ACC + `broker_order_id` | `can_cancel_order(broker_order_id, broker_account_id, account_type)` | `{cancellable: bool, aseq_at}` |
+| `query_orders` | 2 | P_ACC + 可选 `only_tags:[str]≤1000`、`only_sysids:[str]≤1000` | `get_trade_detail_data(acc, type, "ORDER")`（**3 参优先**；4 参 `(…, C)` 仅兼容回退——官方第 4 参为 `strategyName:str`，真机传 `C` 抛 `TypeError`，V-02）；有过滤参数时先按 remark/sysid 过滤再规范化 | `{orders:[BrokerOrder], count, total_seen, aseq_at}` |
+| `query_trades` | 2 | 同上 | `get_trade_detail_data(acc, type, "DEAL")` | `{trades:[BrokerTrade], count, total_seen, aseq_at}` |
+| `query_positions` | 2 | P_ACC | `get_trade_detail_data(acc, type, "POSITION")` | `{positions:[BrokerPosition], aseq_at}` |
+| `query_account` | 2 | P_ACC + `include_debts:bool=false` | `get_trade_detail_data(acc, type, "ACCOUNT")`；CREDIT 负债走官方专用接口 `get_unclosed_compacts(acc, "CREDIT")`（G 层，仅 2 参单一形态；签名不匹配抛 `E_QMT_EXCEPTION`，绝不静默回退；宿主返回非序列（标量/字符串/dict）按空列表处理）——真机证实 `"COMPACT"` 不是 `get_trade_detail_data` 的数据类型、返回空列表（VERIFY-11，#11）；宿主无该接口时才回退 `get_trade_detail_data(acc, "CREDIT", credit_compact_kind)`（默认 `"COMPACT"`，形态随其 3 参优先探测）。剔除已了结合约，状态未知保留；走旧形态回退、整批行映射不出剩余金额/数量（字段漂移）、或合约为空而同次资金快照 `total_debt/fin_debt/slo_debt` 任一 >0 时，每运行时实例每原因一次 WARNING 并排入 `CREDIT_DEBTS_DEGRADED` 告警（`data.reason ∈ {legacy_compact, shape_drift, empty_with_debt}`；只含行类型名/属性名与来源名，不含字段值、资金号与金额） | `{account: BrokerAccount, debts?:[BrokerDebt], debts_closed_dropped?:int, aseq_at}` |
+| `subscribe_quote` | 3 | `symbols:[str]≤500`、`period:"tick"`、`level:"LEVEL_1"`（其他值 → `E_UNSUPPORTED_QUOTE_LEVEL`） | 位置参数：`subscribe_quote(code, "tick", "none", "dict", cb)` 或 4 参回退（C/CTX 自动探测） | `{subscribed:{code:sub_id}, already:[...], failed?:{code:err}, aseq_at}` |
+| `unsubscribe_quote` | 3 | `symbols:[str]` | 同层 `unsubscribe_quote(sub_id)` | `{unsubscribed:[...], aseq_at}` |
+| `subscribe_whole_quote` | 3 | `codes:[str]`、`filter_symbols:[str]\|null`、`level:"LEVEL_1"` | 位置参数：`subscribe_whole_quote(codes, whole_cb)`；`codes==[]` 表示释放 | `{sub_id, released?:bool, aseq_at}` |
+| `get_full_tick` | 2 | `symbols:[str] 1..500` | `get_full_tick(symbols)`（C/CTX/X） | `{f:1, rows:[f1 行], missing:[str], aseq_at}` |
+| `get_instrument_detail` | 3 | `symbol` | `get_instrument_detail` / `get_instrumentdetail(symbol)`（C/CTX/X，经 `sanitize_tree`，宿主 `DBL_MAX` 未设置哨兵 → `null`；键名原样（含官方错拼 `FloatVolumn`）） | `{detail: object, aseq_at}` |
+| `get_market_data` | 4 | `symbols:[str]≤50`、`period`、`start_time`、`end_time`、`count`、`fields`、`dividend_type`、`fill_data` | 优先 `C.get_market_data_ex(...)`，缺失回退 `C.get_market_data(...)`（唯一允许 kwargs 的包装调用） | `{data:{code:{columns, index, rows}}, aseq_at}`；单元格 > `max_cells` → `E_PAYLOAD_TOO_LARGE` |
+| `get_etf_iopv` | 2 | `symbols:1..200`、`with_tick=true`、`with_nav=true` | G 层 `get_etf_iopv(sym)` + 单次 `get_full_tick` + 进程内 300s 缓存 `get_etf_info(sym)` | `{items:{sym:{iopv, tick, nav, nav_trading_day}}, missing, errors?, nav_errors?, aseq_at}` |
+| `get_etf_info` | 3 | `symbol`、`include_stocks=false` | G/X 层单参 `get_etf_info(sym)` | `{info:{…}, aseq_at}` |
+| `get_sector_list` / `get_sector_stocks` | 3 | `category=""` / `sector` | G 层 `get_sector_list(cat)` / G,X 层 `get_stock_list_in_sector(sec)` | `{sectors}` / `{sector, symbols}` |
+| `get_divid_factors` | 3 | `symbol`、`start_date?`、`end_date?` | C/CTX/X 层严格单参 `get_divid_factors(sym)`，Python 端区间裁剪 | `{symbol, columns:[9], rows, aseq_at}` |
+| `get_trading_dates` | 3 | `market`、`start_date`、`end_date`、`count=-1` | CTX/C 层 5 参或 X 层 4 参 | `{market, dates:[YYYYMMDD], aseq_at}` |
+| `get_bond_info` | 3 | `symbol`、`include_cb=true`、`strict_cb=false` | G 层 12 个 `get_bond_*`（形态缓存）+ 可选 X 层 `get_cb_info`；数值 ≤0/哨兵（模拟盘 `get_bond_facevalue→-1.0`）、空串（`get_bond_market→''`）、日期 0 视为未就绪：该字段不进 `bond`、记 `errors[field]="E_QMT_DATA_NOT_READY"`；无任何有效字段（或仅剩孤立的 `is_municipal`）→ `E_QMT_DATA_NOT_READY`；但若此时没有任何字段未就绪、全为宿主异常/权限错误，则保留 `E_QMT_EXCEPTION`（其次 `E_QMT_PERMISSION`），不降级为跳过 | `{bond, errors, cb, cb_state, aseq_at}` |
+| `download_history_data` / `download_status` | 4 / inline | `symbols, period, start_date, end_date, client_job_id?` / `job_id` | `DownloadWorker` 作业队列，在泵内杂务阶段步进（≥200ms/标的，timer 额外受 `download_main_interval_s` 与拍预算约束） | `{job_id, state, total, deduped, aseq_at}` / 状态快照 |
 | `sys.ping` / `sys.info` / `sys.dispatch_status` / `sys.logs` | 0 / inline | — | — | §5.5 与内存环形日志分页 |
 
 DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()`、`obj.values.tolist()`（鸭子类型），日期类对象由 `_json_default` 处理（§5.9）。
 
 ### 5.8 回调钩子与字段规范化（`normalize.py`）
 
-* 钩子：`on_order / on_deal / on_account / on_position / on_order_error / on_tick_main`；每个钩子 `_guard(fn, *args)` → 规范化 → `link.emit_reliable(...)`（委托/成交/废单）或 `link.emit_state(...)`（资金/持仓，LO）→ bridge 模式下 `_drain_bridge()`。
+* 钩子：`on_order / on_deal / on_account / on_position / on_order_error / on_tick_main`；交易/状态钩子内只做纯 Python 规范化并入无锁收件箱，由泵线程统一去重并调用 `link.emit_reliable(...)`（委托/成交/废单）或 `link.emit_state(...)`（资金/持仓，LO）；`on_tick_main` 仅在 timer 驱动启用 handlebar 辅助时调用 `driver.assist()`。
 * 读取方式：每类对象一张 `(std_key, (候选属性…))` 表，`getattr(obj, name, _MISSING)` 取第一个存在者（属性名为代码常量）。所有候选名须经 `tools/qmt_probe` 的 `dir()` 导出校准【VERIFY-9】。负债表例外：逐候选清洗并取**第一个清洗后可用**的值（`None`/空串视为不可用，继续下一拼写；全部不可用时取首个存在者的清洗值），避免 `DBL_MAX`/`NaN`/`0` 日期/空编号的先序拼写遮蔽后序有效拼写（#11）。
 * **清洗规则**（Agent 与 Gateway 入口各执行一次，纵深防御）：
 
@@ -1128,10 +1105,10 @@ DataFrame 转换不 import pandas：`obj.columns.tolist()`、`obj.index.tolist()
 
 ### 5.9 Agent 发送路径：锁序、编码职责与 JSON 回退
 
-**锁序（固定，禁止反向）**：`emit_lock` → `conn.sched.cv`。`journal.lock` 与上述两把锁不嵌套。
+**锁序（固定，禁止反向）**：`emit_lock` → `conn.sched._lo_lock`。`journal.lock` 与上述两把锁不嵌套。
 
 ```python
-def emit_reliable(self, etype, obj):                  # M 线程（委托/成交/废单）
+def emit_reliable(self, etype, obj):                  # 泵线程（委托/成交/废单）
     overflow_conn = None
     with self.emit_lock:
         self.aseq += 1
@@ -1140,16 +1117,16 @@ def emit_reliable(self, etype, obj):                  # M 线程（委托/成交
         self.retx.append((self.aseq, etype, obj))
         conn = self.current
         if conn is not None and conn.live:
-            if not conn.sched.push_hi_obj((self.aseq, etype, obj), est_bytes=1024):
+            if not conn.sched.push_hi(("ev", (self.aseq, etype, obj)), 1024):
                 overflow_conn = conn                  # 只记录，不在锁内断开
     if overflow_conn is not None:
         self.request_disconnect(overflow_conn, "hi_overflow")   # 仅 transport.close()，不取任何 Agent 锁
 ```
-* 断线清理（`qgw-link` 的 `finally`）才获取 `emit_lock`，而 `request_disconnect` 从不获取它，因此不存在 v1 中"持锁触发断线再重入取锁"的自死锁。
-* **编码职责**：
-  * `rpc_resp`：由 `qgw-dispatch` 编码为 `bytes`（bridge 模式下 M 线程只执行 API 与对象规范化，把纯 dict 结果交回 `qgw-dispatch` 编码），**当场** 检查 `len(frame) > max_frame_bytes` → 替换为 `E_PAYLOAD_TOO_LARGE` 错误帧；HI 字节计数使用真实 `len(frame)`。
-  * 可靠事件：小型定形 dict，由 writer 编码；HI 计数按 1 KiB 估算（数量受 RetxBuffer 4096 约束）。
-  * 行情：单标的回调规范化为 §12.6 定义的行 → `push_lo(symbol, row)`；全推回调 M 线程只做 `with inbox_lock: whole_inbox.update(data)`，由 writer 交换 inbox 后逐码规范化与过滤；writer 在 HI 为空时最多取 64 行组成一帧 `quote`。
+* 断线清理（泵线程 `_disconnect`）与外线程 `begin_shutdown` 才获取 `emit_lock`，而 `request_disconnect` 从不获取它，不存在持锁重入自死锁。
+* **编码职责**（均在泵线程完成）：
+  * `rpc_resp`：由 `Dispatcher._send_ok/_send_err` 在泵线程就地编码为 `bytes`，**当场** 检查 `len(frame) > max_frame_bytes` → 替换为 `E_PAYLOAD_TOO_LARGE` 错误帧；HI 字节计数使用真实 `len(frame)`。
+  * 可靠事件：小型定形 dict，由 `OutboundBuffer.flush_nonblocking` 在出队发送前编码；HI 计数按 1 KiB 估算（数量受 RetxBuffer 4096 约束）。
+  * 行情：单标的回调规范化后入 `_hook_quote_inbox`，由泵线程指纹去重后 `push_lo("q:"+symbol, ("quote", row))`；全推回调先合并入 `_whole_latest`，泵线程每拍最多取 256 只转入 `OutboundBuffer` 并在 HI 为空时每帧 ≤64 行编码写出。
   * 资金/持仓：`push_lo("acct:...", dict)` / `push_lo("pos:...", dict)`，断线即丢弃。
 * `hi_max_bytes` 默认 32 MiB；超限 → 主动断开重连（与 Gateway 侧 INV-5 对称）。
 * **`_json_default`**（不 import pandas/numpy，鸭子类型）：
@@ -1214,21 +1191,22 @@ def deal_callback(ContextInfo, dealInfo):           qmt_agent.on_deal(ContextInf
 def position_callback(ContextInfo, positionInfo):   qmt_agent.on_position(ContextInfo, positionInfo, agent_id=_AGENT_ID, rt=_RT)
 def orderError_callback(ContextInfo, orderArgs, errMsg):
     qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID, rt=_RT)
-def qgw_bridge_tick(ContextInfo):                   qmt_agent.on_timer_tick(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
+def qgw_bridge_tick(ContextInfo):                   # 历史回调名（宿主 ABI，供 timer run_time 降级使用）
+    qmt_agent.on_timer_tick(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
 def stop(ContextInfo):          # ContextInfo 校验：延迟到达的旧 stop 不会误杀新一代 _RT（§5.3a）
     qmt_agent.stop_strategy(ContextInfo, agent_id=_AGENT_ID, rt=_RT, owner_tag=_QGW_OWNER)
 ```
 
-`boot(C, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None, template_api=1)` 由 M 线程调用。默认 resident 仍由模板调用 `rt.run_forever()`；`resident_blocking=false` 保留手工逐拍。Phase 1A 不给 resident 安装定时器，也不创建线程。
+`boot(C, config_or_path, api_bundle=None, backend=None, owner_tag=None, x_module=None, template_api=1)` 由 M 线程调用。默认 blocking 驱动由模板调用 `rt.run_forever()`；`resident_blocking=false`（或 `resident_driver="manual"`）保留手工逐拍；`resident_driver="timer"` 在 `boot()` 中安装定时器并立即返回。
 
 1. **回测拦截**：`C.do_back_test` 为真或读取失败时返回无操作的 `_BlockedRuntime("backtest")`，不注册、不建连。模块级钩子同样过滤回测上下文。
 2. 解析配置与 G 命名空间；通过 `ApiResolver` 静态查找 G / C / CTX / X 白名单，构造后端时不调用宿主。
-3. 在进程内原子认领 `config.accounts` 的 `(broker_account_id, account_type)`、更新 `sys._qgw_agents`，并为 resident 分配新租约。异 Agent 占用时返回 `_BlockedRuntime("account_claim_conflict")`，不调用宿主，向占有者排入 `ACCOUNT_CLAIM_CONFLICT`。同 ID 后来者胜；旧代停止只释放仍指向自身的占用。共享注册表 ABI 为 `sys._qgw_abi=1`。
+3. 在进程内原子认领 `config.accounts` 的 `(broker_account_id, account_type)`、更新 `sys._qgw_agents` 并分配新租约。异 Agent 占用时返回 `_BlockedRuntime("account_claim_conflict")`，不调用宿主，向占有者排入 `ACCOUNT_CLAIM_CONFLICT`。同 ID 后来者胜；旧代停止只释放仍指向自身的占用。共享注册表 ABI 为 `sys._qgw_abi=1`。
 4. 新代注册后，先前的同 ID 实例失去路由与租约；以共享的 2ms 截止时间停止旧代并回收同 `C` 的孤儿订阅。孤儿账本 `sys._qgw_orphan_subs` 保持 `(seq, ctx_ref, layer)` 元组。普通停止沿用 `quote_release_budget_ms`（默认 20ms）及 10s 的旧 `stop(ContextInfo)` 防护。
-5. 初始化实例日志、执行 `set_account`、按回调模式启用 `set_auto_trade_callback(True)`，并在显式配置时调用 `register_callback(arg)`。resident 创建现有 `ResidentPump`；bridge/direct 仍按需注册 `run_time("qgw_bridge_tick", ...)` 并启动原有线程。面板账户不匹配时报告 `ACCOUNT_PANEL_MISMATCH`。
-6. 打印并记录部署指纹：`agent_id`、模式、单文件 SHA 前 12 位（包模式为 `pkg`）、版本、租约与掩码账户。
+5. 初始化实例日志（同步 `InlineRedactingHandler`）、执行 `set_account`、按回调模式启用 `set_auto_trade_callback(True)`，并在显式配置时调用 `register_callback(arg)`，随后准备 `ResidentPump` 与所选驱动（`BlockingDriver` 或 `TimerDriver`）。面板账户不匹配时报告 `ACCOUNT_PANEL_MISMATCH`。
+6. 打印并记录部署指纹：`agent_id`、`mode=resident`、单文件 SHA 前 12 位（包模式为 `pkg`）、版本、租约与掩码账户。
 
-模板 API 2 用每次执行唯一的 `_QGW_OWNER` 和 `rt=_RT` 路由钩子；陈旧或已停止的运行时丢弃并计数，旧模板按 `agent_id` 兼容。未提供实例和 ID 时仅在单实例下路由，多实例时告警一次并丢弃。新模板需搭配支持 `template_api` 的包；打包器直接嵌入同一个策略段。`after_init` 每实例只执行一次，重放 hybrid/cache_poll 的自动回调开关及显式配置的注册调用；停止后到达时不执行宿主调用。`qgw_bridge_tick` 在 Phase 1A 保持原 bridge 周期行为。
+模板 API 2 用每次执行唯一的 `_QGW_OWNER` 和 `rt=_RT` 路由钩子；陈旧或已停止的运行时丢弃并计数，旧模板按 `agent_id` 兼容。未提供实例和 ID 时仅在单实例下路由，多实例时告警一次并丢弃。新模板需搭配支持 `template_api` 的包；打包器直接嵌入同一个策略段。`after_init` 每实例只执行一次，重放 hybrid/cache_poll 的自动回调开关及显式配置的注册调用（timer 驱动还会触发 seed 与定时器安装重试）；停止后到达时不执行宿主调用。`qgw_bridge_tick` 作为宿主 ABI 回调名保留，供 `resident_driver="timer"` 显式 `timer_fallback="run_time"` 路由。
 
 ### 5.11 `QmtBackend` 抽象与 `RealQmtBackend`
 
@@ -1287,17 +1265,10 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "accounts": [{"broker_account_id": "8880001", "account_type": "STOCK"},
                {"broker_account_id": "8880002", "account_type": "CREDIT"}],
   "codecs": ["json", "msgpack"],
-  "dispatch_mode": "resident",
   "resident_blocking": true,
   "pump_interval_s": 0.2,
   "quote_poll_interval_s": 0.2,
-  "subscribe_thread": "main",
-  "gil_switch_interval_s": null,
-  "bridge_timer_period": "1nSecond",
-  "bridge_drain_budget_ms": 20,
-  "bridge_pump_symbols": [],
   "dispatch_slow_ms": 500,
-  "dispatch_hang_ms": 10000,
   "journal_capacity": 65536,
   "hi_max_bytes": 33554432,
   "max_frame_bytes": 33554432,
@@ -1318,14 +1289,13 @@ class QmtBackend(object):                          # qmt_agent/backend.py
   "cancel_precheck": "on_fail",
   "trade_callback_mode": "hybrid",
   "trade_pull_mode": "auto",
-  "download_thread": "main",
   "download_queue_max": 8,
   "quote_release_budget_ms": 20
 }
 ```
-网关地址：`gateway_url` 支持 `tcp://`、`npipe://./pipe/<name>`（§3.10，同机 Windows 命名管道，resident/bridge/direct 均可用，单行切换即可绕开 Winsock Hook）。可选 `gateway_fallback_urls`（≤8 个，默认 `[]`，与 `gateway_url` 同样校验、去重）构成有序候选列表：当前地址连续 3 次建连失败、或在收到 `register_ack` 之前即断开，就轮转到下一个候选（循环），粘滞保持、不自动回切；任何 `auth_fail`（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_DUPLICATE_AGENT_INSTANCE`/`E_AGENT_QUARANTINED` 等）与 `register_ack`（即使随后本地重放 RetxBuffer 触发 `hi_overflow`）都证明链路可达并清零计数，因此鉴权/业务拒绝永不触发切换；鉴权前 `max(10s, io_timeout_s)` 收不到 `register_ack` 判 `handshake_timeout` 计一次失败（resident 泵与线程化 `_hb_loop` 一致），本地停机打断建连不计失败。本轮离线首次切到尚未尝试的候选时退避清零、以 50ms 下限立即重连；所有候选都失败一轮（网关整体不可达）后继续轮转但保持指数退避增长至 `reconnect.cap_s`。每次切换缓冲一条 `INFO` 级 `TRANSPORT_FAILOVER` 告警（`data={from,to,initial_from,reason,failovers,switches}`），离线期间按 code 原地合并为一条（保留首次 `initial_from` 与最新 `to`，不挤占 64 条离线告警缓冲），在新链路 `register_ack` 后送达；`sys.info` 报告 `gateway_url_active` 与 `transport_failovers`。`gateway_fallback_urls` 去重按 scheme/host 小写与管道名 `casefold()` 归一。resident 泵与线程化 `link_loop` 行为一致。典型兜底：`"gateway_url": "tcp://127.0.0.1:7101", "gateway_fallback_urls": ["npipe://./pipe/qgw"]`（网关同时监听两者）。
-resident 相关（均可选）：`dispatch_mode`（`resident` 默认 / `bridge` / `direct`）、`resident_blocking`（bool，默认 true：入口模板在 `init` 内 `run_forever()`；false 供测试/自定义驱动逐拍调用 `rt.pump_once(timeout_s)`）、`pump_interval_s`（IDLE 拍上限，默认 0.2）、`quote_poll_interval_s`（`get_full_tick` 保底轮询周期，默认 0.2）；resident 下 `trade_callback_mode` 默认 `hybrid`（另可选 `cache_poll`：cache 为唯一事件源），`trade_pull_mode` 默认 `auto`（`off` 关闭 pull-diff；非 resident 恒为 `off`），可调 `trade_pull_hot_ms`(5..1000，默认 20)、`trade_pull_open_ms`(10..1000，默认 80)、`trade_pull_idle_ms`(20..5000，默认 300)、`trade_pull_gap_grace_s`(0.5..60，默认 3.0)、`trade_pull_place_unseen_s`(1..600，默认 10.0)，`download_thread` 固定为 `main`，`bridge_*`、`subscribe_thread`、`gil_switch_interval_s` 被忽略。
-新增配置项均可选：`log_ring_capacity`(100..10000)、`log_console_level`(DEBUG/INFO/WARNING/ERROR/OFF)、`x_layer_enabled`(bool)、`credit_compact_kind`(非空 ≤32 字符；仅用于无 `get_unclosed_compacts` 宿主的负债回退查询，#11)、`sync_strategy_remark`(bool)、`cancel_precheck`(`off`/`on_fail`)、`trade_callback_mode`(`hooks`/`hybrid`/`cache_poll`)、`download_thread`(`worker`/`main`，其中 `main` 会阻塞 M 线程，仅作跨线程不安全时的回退)、`download_queue_max`(1..64)、`quote_release_budget_ms`(1..200，仅 `stop()` 路径；`boot()` 路径固定 2ms)。`RetxBuffer` 容量固定 4096。同一资金号在一个 Agent 内只能配置一种类型，除非确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
+网关地址：`gateway_url` 仅支持 `tcp://` 与 `npipe://./pipe/<name>`（§3.10，同机 Windows 命名管道，单行切换即可绕开 Winsock Hook）；`zmq+tcp://` 在主备地址中均直接报错拒绝。可选 `gateway_fallback_urls`（≤8 个，默认 `[]`，与 `gateway_url` 同样校验、去重）构成有序候选列表：当前地址连续 3 次建连失败、或在收到 `register_ack` 之前即断开，就轮转到下一个候选（循环），粘滞保持、不自动回切；任何 `auth_fail`（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_DUPLICATE_AGENT_INSTANCE`/`E_AGENT_QUARANTINED` 等）与 `register_ack`（即使随后本地重放 RetxBuffer 触发 `hi_overflow`）都证明链路可达并清零计数，因此鉴权/业务拒绝永不触发切换；鉴权前 `max(10s, io_timeout_s)` 收不到 `register_ack` 判 `handshake_timeout` 计一次失败，本地停机打断建连不计失败。本轮离线首次切到尚未尝试的候选时退避清零、以 50ms 下限立即重连；所有候选都失败一轮（网关整体不可达）后继续轮转但保持指数退避增长至 `reconnect.cap_s`。每次切换缓冲一条 `INFO` 级 `TRANSPORT_FAILOVER` 告警（`data={from,to,initial_from,reason,failovers,switches}`），离线期间按 code 原地合并为一条（保留首次 `initial_from` 与最新 `to`，不挤占 64 条离线告警缓冲），在新链路 `register_ack` 后送达；`sys.info` 报告 `gateway_url_active` 与 `transport_failovers`。`gateway_fallback_urls` 去重按 scheme/host 小写与管道名 `casefold()` 归一。典型兜底：`"gateway_url": "tcp://127.0.0.1:7101", "gateway_fallback_urls": ["npipe://./pipe/qgw"]`（网关同时监听两者）。
+调度与兼容策略：`dispatch_mode` 可省略或填 `"resident"`；显式填写 `"bridge"` / `"direct"` 或非法值均在配置校验期 fail-closed 抛 `AgentConfigError`。已移除的历史配置键（`subscribe_thread`、`gil_switch_interval_s`、`bridge_timer_period`、`bridge_drain_budget_ms`、`bridge_pump_symbols`、`download_thread`、`dispatch_hang_ms`）仍可被旧 resident 配置文件携带，启动时忽略不校验并在 `AgentRuntime.start()` 记录一条 `WARNING`。驱动由 `resident_driver`（`"blocking"` 默认 / `"manual"` / `"timer"`）或兼容别名 `resident_blocking` 控制；`pump_interval_s`（IDLE 拍上限，默认 0.2）、`quote_poll_interval_s`（`get_full_tick` 保底轮询周期，默认 0.2）；`trade_callback_mode` 在 blocking/manual 下默认 `hybrid`、在 timer 下默认 `hooks`（另可选 `cache_poll`：cache 为唯一事件源）；`trade_pull_mode` 默认 `auto`（`off` 关闭 pull-diff），可调 `trade_pull_hot_ms`(5..1000，默认 20)、`trade_pull_open_ms`(10..1000，默认 80)、`trade_pull_idle_ms`(20..5000，默认 300)、`trade_pull_gap_grace_s`(0.5..60，默认 3.0)、`trade_pull_place_unseen_s`(1..600，默认 10.0)。
+其余可选配置项：`log_ring_capacity`(100..10000)、`log_console_level`(DEBUG/INFO/WARNING/ERROR/OFF)、`x_layer_enabled`(bool)、`credit_compact_kind`(非空 ≤32 字符；仅用于无 `get_unclosed_compacts` 宿主的负债回退查询，#11)、`sync_strategy_remark`(bool)、`cancel_precheck`(`off`/`on_fail`)、`download_queue_max`(1..64)、`quote_release_budget_ms`(1..200，仅 `stop()` 路径；`boot()` 路径固定 2ms)。`RetxBuffer` 容量固定 4096。同一资金号在一个 Agent 内只能配置一种类型，除非确认回调携带 `m_nAccountType`（`caps` 含 `account_type_in_callbacks`）。
 
 ---
 
@@ -2612,8 +2582,8 @@ Phase 1A 新增 Agent 键（`agent.json` 与 `INLINE_CONFIG` 通用）：
 | 键 | 默认 | 行为 |
 |---|---|---|
 | `callback_account_filter` | `"configured"` | 按配置账户过滤回调、缓存和拉取事件；无账户号放行，无类型时仅匹配账户号。`"all"` 恢复原有过滤行为，账户占用仍生效。 |
-| `readonly_coalesce` | `true` | resident 与 bridge 出队时在最多 64 条候选项内合并同方法、参数、连接代和会话的只读查询；bridge 不跨过更高优先级的订单请求，每条请求独立回包。 |
-| `connect_mode` | `"auto"` | timer 的 `"auto"` 强制 nonblocking，显式 `"blocking"` 报 `AgentConfigError`；blocking/manual 的 `"auto"` 仍阻塞，显式 `"nonblocking"` 可启用步进建连；bridge/direct 始终阻塞。 |
+| `readonly_coalesce` | `true` | resident 优先级堆出队时在最多 64 条候选项内合并同方法、参数、连接代和会话的只读查询；每条请求独立回包。 |
+| `connect_mode` | `"auto"` | timer 的 `"auto"` 强制 nonblocking，显式 `"blocking"` 报 `AgentConfigError`；blocking/manual 的 `"auto"` 仍阻塞，显式 `"nonblocking"` 可启用步进建连。 |
 | `connect_timeout_s` | `min(1.0, io_timeout_s)` | 非阻塞建连总时限；显式值范围 0.05–10 秒。TCP 数值地址无需 DNS，主机名首次解析可能阻塞，解析结果缓存 300 秒；管道每次只尝试一次打开，BUSY 重试，NOT_FOUND 立即失败。 |
 | `register_callback_arg` | `null` | 设为整数且宿主提供 API 时，在启动和首次 `after_init` 各注册一次；缺 API 时每实例只记录一次 WARNING。 |
 
@@ -2623,7 +2593,7 @@ Phase 1B 新增 Agent 键：
 
 | 键 | 默认 | 约束与行为 |
 |---|---|---|
-| `resident_driver` | `"blocking"` | 仅在 resident 生效，允许 blocking/manual/timer。没写时用旧 `resident_blocking` 推导：true 或缺省→blocking，false→manual。显式 timer 忽略旧键，其他显式 driver 与旧键冲突时报错。 |
+| `resident_driver` | `"blocking"` | 允许 blocking/manual/timer。没写时用旧 `resident_blocking` 推导：true 或缺省→blocking，false→manual。显式 timer 忽略旧键，其他显式 driver 与旧键冲突时报错。 |
 | `timer_interval_ms` | 10 | 1..1000；请求周期，宿主可能量化。 |
 | `timer_first_delay_ms` | 50 | 0..1000；首拍延迟。 |
 | `tick_budget_ms` | 5 | 1..50；单拍软截止。 |
@@ -2635,7 +2605,7 @@ Phase 1B 新增 Agent 键：
 | `allow_blocking_fallback` | false | bool；无可用回调驱动才允许显式回退旧阻塞循环。 |
 | `download_main_interval_s` | 0.5 | 0.05..10 秒；timer 两次主线程下载步进的最小间隔。 |
 | `contention_gap_ms` | 250 | 20..5000；idle_gap p99 进入节流的阈值；低于一半持续 10s 退出。 |
-| `trade_callback_mode`（既有） | timer/bridge/direct 为 hooks，blocking/manual 为 hybrid | 显式 hooks/hybrid/cache_poll 均可；`trade_pull_mode=auto` 仍为 resident 默认。 |
+| `trade_callback_mode`（既有） | timer 为 hooks，blocking/manual 为 hybrid | 显式 hooks/hybrid/cache_poll 均可；`trade_pull_mode=auto` 为默认。 |
 
 timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mode` 仍为 `"resident"`。
 
@@ -2924,7 +2894,7 @@ nssm start qmt-gateway
 1. 解压 `qmt_agent-<ver>.zip` 到 `C:\qgw\agent`，编辑 `agent.json`（`agent_id`、`provider`、口令、`broker_account_id` 列表、`gateway_url`）；账户集合必须与 Gateway 配置精确一致。
 2. 大 QMT 登录目标资金账号；策略编辑器新建 Python 策略，粘贴 `entry_template.py`，修改 `QGW_HOME/CONFIG_PATH`，以 **实盘** 模式运行。
 3. 大 QMT 是 GUI 程序，必须运行在已登录的交互式会话中（不能作为 Windows 服务）：Windows 自动登录 + QMT 启动项 + 策略随终端自动运行（若支持【VERIFY-20】）。
-4. 首次上线：先在目标终端运行 `tools/qmt_probe/probe_resident_init.py`（第零步，§5.3a）并把 SUMMARY 回贴 Issue #4，确认阻塞 `init` 的引擎行为后以默认 `dispatch_mode: resident` 运行；`bridge`/`direct` 仅作兼容回退。
+4. 首次上线：先在目标终端运行 `tools/qmt_probe/probe_resident_init.py`（第零步，§5.3a）并把 SUMMARY 回贴 Issue #4，确认阻塞 `init` 的引擎行为后以 resident 模式运行（默认 `resident_driver="blocking"`，多策略协作可选 `"timer"`）。历史 `bridge`/`direct` 模式与 Agent 端 `zmq+tcp://` 已移除。
 5. 每个终端使用独立的 `agent_id` 与口令；误把同一份 `agent.json` 部署到两个终端时，第二个会被 `E_DUPLICATE_AGENT_INSTANCE` 稳定拒绝（§4.4.4）。
 6. **TCP 执法（#7）**：模拟/实盘模式下 QMT 会校验并掐断策略进程的"非法"外连（`utils!isAllowedIP`），须以 hook 注入方式启动 QMT（运维侧启动器把该校验补丁为恒真）。忘启 Hook 或 QMT 升级致 Hook 失效时，网关侧会报 `AGENT_LINK_CHURN`（注册后短时反复断开，§4.4.4）或在半开顶替时报 `AGENT_FLAPPING`（30s 内 3 次顶替 → 隔离 60s，TCP 下附同样提示），二者均在 Workbench TopBar 告警中心可见。**同机部署的根治方案**：改用 `npipe://./pipe/<name>`（§3.10，零 Winsock，不经 `utils!isAllowedIP`），或保留 TCP 主地址并配置 `gateway_fallback_urls: ["npipe://./pipe/<name>"]`——注意自动切换只由"建连失败/注册前断开"触发，注册后被周期性掐断不会自动切换。
 7. **部署指纹核对（#7）**：引擎存在策略文件缓存（"拷了没生效"）。`bundle_sha` 是 `tools/package_agent.py` 对**按模块名排序**的各模块 `module_name + "\0" + 源码(LF)` **逐模块拼接**计算的 sha256，完整 64 位十六进制写在单文件 `dist/qmt_agent_singlefile.py` **第 4 行** `# sha256: <64hex>`；QMT 日志 boot 行 `[qmt_agent] boot … bundle_sha=<12hex>` 打印其**前 12 位**。核对：`sed -n 4p dist/qmt_agent_singlefile.py` 的前 12 位与 boot 行一致即部署正确。**不要**对整文件 `sha256sum`（整文件另含 loader、`INLINE_CONFIG` 与策略段，必然不同；同理仅改 `INLINE_CONFIG` 不会改变 `bundle_sha`）。实测 `31ceb95dd4ad` 一致（#7）。
@@ -2944,9 +2914,9 @@ nssm start qmt-gateway
 | SQLite UoW 提交（2 insert + 1 update，WAL+NORMAL） | 60µs | 300µs |
 | 编码 + 写 Agent 链路 | 10µs | 30µs |
 | 千兆 LAN | 100µs | 300µs |
-| Agent 解码（json，Py3.6）+ submit + 线程交接（direct） | 80µs | 500µs |
-| **服务调用 → passorder 被调用（direct，不含 QMT 内部）** | **≤0.3ms** | **≤1.5ms** |
-| bridge 模式附加 | 距下一次 M 回调的时间（行情泵下数十毫秒；最坏为定时器周期） | |
+| Agent 解码（json，Py3.6）+ submit + 泵就地执行（resident blocking） | 80µs | 500µs |
+| **服务调用 → passorder 被调用（resident blocking，不含 QMT 内部）** | **≤0.3ms** | **≤1.5ms** |
+| resident timer 驱动附加 | 距下一次定时拍的时间（华泰实测 15.6ms 量化周期） | |
 
 吞吐：Gateway 持续 ≥2000 单/秒（SQLite 约束）；Agent 行情上行 ≥20k 行/秒（批量成帧）。Agent 链路 HOL：行情洪泛 + Gateway 慢读取下，HI 帧入队到写出 p99 <5ms（TCP 与 npipe）。对账：10,000 委托 / 15,000 成交账户的周期对账，增量短路后每批主循环停顿 <5ms。
 
@@ -3037,14 +3007,14 @@ nssm start qmt-gateway
 | T-AGT-02 | U | 参数校验：bool 冒充 int、NaN、未知参数；`DIRECT_REPAY` 条件规则（空 symbol、小数金额、price=0）；`RETURN_STOCK` price=0 | 通过 |
 | T-AGT-03 | C | passorder 抛异常 → `E_QMT_EXCEPTION`，Agent 继续服务 | 通过 |
 | T-AGT-04 | C | 回调规范化异常不传播到宿主 + alert | 通过 |
-| T-AGT-05 | C | direct 优先级：撤单先于排队查询 | 通过 |
+| T-AGT-05 | C | resident 优先级堆：撤单先于排队查询且合并读看到撤单后状态 | 通过 |
 | T-AGT-06 | C | TTL 过期 → `E_DEADLINE_EXCEEDED`，passorder 0 次 | 通过 |
 | T-AGT-07 | C | 重注册窗口（新连接已建、`register_ack` 未到）注入旧纪元请求 → 不执行；断线时排队请求 `DROPPED_STALE` | 通过 |
-| T-AGT-08 | C | 同 `broker_tag` 重复请求：passorder 1 次；passorder 卡 6s 期间读线程照常处理 hb/撤单；全部等待者收到响应 | 通过 |
-| T-AGT-09 | C | `sys.dispatch_status` inline、不被长查询阻塞 | 通过 |
-| T-AGT-10 | C | passorder 卡 11s → DEGRADED → 恢复 | 通过 |
-| T-AGT-11 | C | bridge：RPC 在 Mock M 线程执行（线程 id 断言）、预算生效 | 通过 |
-| T-AGT-12 | C | direct + `subscribe_thread=main` 且无任何行情回调：`run_time` 已注册，订阅在 ≤2 个定时周期内完成 | 通过 |
+| T-AGT-08 | C | 同 `broker_tag` 重复请求：passorder 1 次；全部等待者收到响应 | 通过 |
+| T-AGT-09 | C | `sys.dispatch_status` inline、不被排队查询阻塞 | 通过 |
+| T-AGT-10 | C | 慢 RPC 超过 `dispatch_slow_ms` 发 `DISPATCH_SLOW` 告警 | 通过 |
+| T-AGT-11 | C | （已移除，T-23：bridge 模式已删除） | — |
+| T-AGT-12 | C | （已移除，T-23：direct 模式与 `subscribe_thread` 配置已删除） | — |
 | T-AGT-13 | C | 进程注册表：两个 `agent_id` 并存；重启其一不影响另一；旧运行时线程卡死时 `boot()` 仍 <5ms 返回 | 通过 |
 | T-AGT-14 | C | 断链重传：Gateway 恰好一次应用 | 通过 |
 | T-AGT-15 | C | RetxBuffer 4096 溢出 → `retx_overflow` + 全量对账；资金/持仓通知不分配 aseq、不刷盘 | 通过 |
@@ -3062,6 +3032,8 @@ nssm start qmt-gateway
 | T-AGT-27（STOP/SUPERSEDE/ASSIST/CAP） | U/C | 两阶段停止与账本恰好一次、旧 C 退订、自取消、末 bar 门、双实例全局占空 | 同上 |
 | T-STA-12 | S | Agent 仅 TCP `_poll_inflight` 可惰性导入 select；恰好一处零超时 select 与一处 connect_ex | 静态契约 + Linux/Windows 真实回环 |
 | T-STA-13 | S | 仅两个 blocking helper 可 sleep；driver 禁 join/wait/WaitNamedPipe；step 不走同步等待 | 静态契约 |
+| T-STA-14 | S | `qmt_agent/**` 零自建线程（禁 `Thread/Timer/Condition/_thread/concurrent.futures/QueueListener/QueueHandler/queue/zmq/setswitchinterval`）、无 `transport_zmq.py`、非 `config.py` 无 `"bridge"`/`"direct"` 常量、含 `bridge` 标识符仅允许 `qgw_bridge_tick` | 静态契约 + 正反自检 |
+| T-AGT-28（T-23 兼容/拒绝） | U/C | 显式 `dispatch_mode="bridge"\|"direct"` 与 `zmq+tcp://` 启动期 fail-closed；7 个已移除旧键静默忽略并在 `start()` 发单条 WARNING；resident TCP 完整往返（register→ACK→RPC→ev_ack→断链清旧代）；Gateway 兼容旧版标签注册与心跳 | `test_resident_pump.py` / `test_phase1a.py` / `test_protocol_auth.py` |
 
 
 ### 17.5 领域模型
@@ -3171,13 +3143,13 @@ nssm start qmt-gateway
 | T-CFG-03 | U | §11.3 交叉校验各条 | 通过 |
 | T-E2E-01 | E | STOCK 全生命周期：限价买 → ack → SUBMITTED → ACCEPTED → 部成 → 全成；持仓更新 | 通过 |
 | T-E2E-02 | E | CREDIT 8 类业务（含分精度直接还款、现券还券）：Mock 收到 opType/orderType/volume 正确、负债变化正确 | 通过 |
-| T-E2E-03 | E | 矩阵：Agent 传输 {tcp, npipe} × 编码 {json, msgpack} × 调度 {bridge, direct} | 全绿 |
+| T-E2E-03 | E | 矩阵：Agent 传输 {tcp, npipe} × 编码 {json, msgpack} × 驱动 {blocking, manual, timer} | 全绿 |
 | T-E2E-04 | E | 2 Agent × 3 账户（含跨券商同号）路由隔离 | 通过 |
 | T-E2E-05 | E | 市价类型按交易所映射到 prType | 通过 |
 | T-E2E-06 | E | Agent 运行于真实 Python 3.6（docker）对接宿主 Gateway | 通过 |
 | T-E2E-07 | E | 10 分钟混沌：随机断链、半开、Agent 崩溃、Gateway 重启 | 每 cid ≤1 次 passorder；终态与 Mock 真相一致；事件流无缺口 |
 | T-E2E-08 | E | 同一 `agent.json` 双进程 → 第二个稳定被拒，无翻动、无额外全量对账 | 通过 |
-| T-PERF-01 | P | 服务调用 → passorder 被调用延迟（direct） | 达 §16 |
+| T-PERF-01 | P | 服务调用 → passorder 被调用延迟（resident） | 达 §16 |
 | T-PERF-02 | P | 下单吞吐 | ≥2000/s |
 | T-PERF-03 | P | Agent 链路 HOL（TCP 与 npipe） | HI p99 <5ms |
 | T-PERF-04 | P | Py3.6 Agent：M 回调耗时、JSON 编码吞吐 | 回调 ≤50µs |
@@ -3204,7 +3176,7 @@ nssm start qmt-gateway
 | T-P2B-15 | E | 沙箱子进程（S1 受限 `__builtins__` / S2 补丁 file I/O）加载单文件包完成下单成交、`log_mode=="memory"`、`SANDBOX_FILEIO_DISABLED`、零 token 泄漏 | 通过 |
 | T-P2B-16 | U | 单文件包可复现、Py3.6 AST 合法、无 `sys.path`、无函数体内 `qmt_agent` 导入、子进程 Finder 去重 | 通过 |
 | T-P2B-17 | C | Workbench 23 项探针契约（17 selftest + 6 手动固定夹具）与前端 vitest | 通过 |
-| T-P2B-18 | U | `_needs_main_timer()` 6 条件全覆盖、direct+any+WARNING 在 M 线程打印 stdout、`download_thread="main"` 在 M 线程执行 | 通过 |
+| T-P2B-18 | U | resident 泵杂务：M 线程 `pump_console` 打印 stdout、下载 `step_main` 在泵内步进、孤儿退订渐进回收（历史 `_needs_main_timer()` 随 bridge/direct 移除，T-23） | 通过 |
 | T-P2B-19 | U/C | `_invoke` 空解析 3108 / 签名全不匹配 3103 / 缓存命中零重试 / 语义 TypeError 上抛 / accept 回退；Workbench 3108→SKIP vs 3103→FAIL | 通过 |
 | T-P2B-20 | U | `trade_callback_mode="hybrid"` 钩子+缓存双路 LRU 去重、>200 条 backlog 跨 tick 排空无丢失 | 通过 |
 | T-P2B-21 | U | `DBL_MAX`/`-DBL_MAX`/缩放哨兵 → `null`、整数不转 float、超大整数不抛溢出；Gateway `FloatVolume/FloatVolumn` 双拼写与 INT64 守卫 | 通过 |
@@ -3235,7 +3207,7 @@ nssm start qmt-gateway
 
 ## 18. 待实测确认清单（VERIFY）与风险
 
-Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT 运行）：打印各回调线程 id、`dir()` 对象属性、注入函数清单、remark 回显、`m_nAccountType` 取值；可选"冒烟模式"（需人工确认开关）下一笔远离市价的限价单并撤单，用于决定 `dispatch_mode`。Stage-2 真机实测结论见 §18.2。
+Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT 运行）：打印各回调线程 id、`dir()` 对象属性、注入函数清单、remark 回显、`m_nAccountType` 取值；可选"冒烟模式"（需人工确认开关）下一笔远离市价的限价单并撤单。Stage-2 真机实测结论见 §18.2（历史：下表中引用 `bridge`/`direct` 的旧预案项对应移除前的背景记录，`bridge`/`direct` 已在 T-23 中移除）。
 
 | ID | 待确认 | 方法 | 不成立时的预案 |
 |---|---|---|---|
@@ -3288,9 +3260,9 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 
 | 风险 | 影响 | 缓解 |
 |---|---|---|
-| 跨线程调用 QMT API 不安全 | 崩溃/卡死 | 默认 bridge；direct 需探针冒烟；看门狗 DEGRADED |
+| 跨线程调用 QMT API 不安全（历史：bridge/direct 已移除，T-23） | 崩溃/卡死 | 唯一执行模型为单线程 `resident` 泵（零自建线程，T-STA-14 守卫） |
 | 柜台不回显投资备注 | 悬空单无法自动认领 | 检测告警 + UNKNOWN 人工流程；合同编号仍可关联在线回报 |
-| GIL 饥饿 | 报单延迟 | `setswitchinterval`、`gil_lag` 监测、bridge + 行情泵 |
+| GIL 饥饿（历史：bridge/direct 已移除，T-23） | 报单延迟 | resident 单线程泵在 M/init 线程就地执行；心跳上报泵拍抖动/timer 饥饿补偿 |
 | 同一 `agent.json` 被部署两份 | 互踢与柜台查询风暴 | 存活探测 + `E_DUPLICATE_AGENT_INSTANCE` + 翻动熔断 |
 | SQLite 磁盘故障 | 无法落库 | SAFE_MODE（拒新单、保撤单） |
 | Agent 链路慢读取 | 内存膨胀 | HI 上限断开 + 重传/对账恢复；LO 合并 |
@@ -3396,4 +3368,4 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | M4 | AgentManager（四元组路由、就绪状态机）、OMS、EventBus、Reconciler（增量短路、宽限期、EOD） | T-ACC、T-SEQ、T-REC、T-DB-03/04/06/07、T-E2E-01/02 绿 |
 | M5 | RiskEngine、QuoteHub、`GatewayService`、配置加载与主入口 | T-RSK、T-QTE、T-SVC、T-CFG、T-E2E-03/04/05/08 绿 |
 | M6 | 契约黄金向量、混沌测试、性能基准、部署脚本（systemd/NSSM）、`tools/package_agent.py` | T-CON、T-STA、T-E2E-06/07、T-PERF 达标 |
-| M7 | `tools/qmt_probe` 在目标券商大 QMT 实测，关闭 VERIFY 项并更新默认配置（含 `dispatch_mode`） | VERIFY 清单逐项结论入库 |
+| M7 | `tools/qmt_probe` 在目标券商大 QMT 实测，关闭 VERIFY 项并定型默认配置（历史：后续 T-23 已收敛为 resident-only） | VERIFY 清单逐项结论入库 |
