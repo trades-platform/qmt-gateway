@@ -299,6 +299,122 @@ async def test_s2_probe_and_bench_param_validation(wb_env: WorkbenchEnv) -> None
         assert r_422.status_code == 422, f"{probe_id} expected 422, got {r_422.status_code}"
         assert r_422.json()["error"]["code"] == "E_INVALID_PARAM"
 
+
+async def test_sys_info_probe_and_agents_driver_legacy_compat(
+    wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sys.info probe passes resident_driver/driver through and tolerates legacy payloads without them."""
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+    payloads = [
+        {
+            "agent_id": "htsc-01",
+            "agent_version": "2.3.0",
+            "py_version": "3.6.8",
+            "dispatch_mode": "resident",
+            "resident_driver": "blocking",
+            "driver": {"kind": "blocking", "ticks": 42},
+        },
+        {
+            "agent_id": "htsc-01",
+            "agent_version": "1.0.0",
+            "py_version": "3.6.8",
+            "dispatch_mode": "bridge",
+            "subscribe_thread": "main",
+        },
+    ]
+
+    async def _fake_diag_rpc(_caller: Any, method: str, *, agent_id: str, **_kw: Any) -> Any:
+        assert method == "sys.info"
+        assert agent_id == "htsc-01"
+        return SimpleNamespace(payload=payloads.pop(0))
+
+    monkeypatch.setattr(wb_env.svc, "diag_rpc", _fake_diag_rpc)
+
+    # Current resident payload: preserves resident_driver and driver
+    r_cur = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "sys.info", "agent_id": "htsc-01"},
+    )
+    assert r_cur.status_code == 200
+    body_cur = r_cur.json()
+    assert body_cur["status"] == "OK"
+    assert body_cur["result"]["resident_driver"] == "blocking"
+    assert body_cur["result"]["driver"] == {"kind": "blocking", "ticks": 42}
+    assert "subscribe_thread" not in body_cur["result"]
+    assert "mode=resident" in body_cur["summary"]
+
+    # Legacy payload without resident_driver: tolerated cleanly
+    r_leg = await c.post(
+        "/api/v1/workbench/probe",
+        headers=hdrs,
+        json={"probe": "sys.info", "agent_id": "htsc-01"},
+    )
+    assert r_leg.status_code == 200
+    body_leg = r_leg.json()
+    assert body_leg["status"] == "OK"
+    assert "resident_driver" not in body_leg["result"]
+    assert body_leg["result"]["dispatch_mode"] == "bridge"
+    assert body_leg["result"]["subscribe_thread"] == "main"
+    assert "mode=bridge" in body_leg["summary"]
+
+    # /api/v1/agents exposes legacy heartbeat mode and null when no heartbeat is present
+    legacy_hb = SimpleNamespace(
+        aseq_head=10,
+        retx_len=0,
+        retx_overflow=False,
+        disp_q=0,
+        disp_busy_ms=0,
+        gil_lag_p99_ms=0.5,
+        last_cb_us=100,
+        mode="bridge",
+        degraded=False,
+    )
+    monkeypatch.setattr(
+        wb_env.svc,
+        "agents_status",
+        lambda: [
+            SimpleNamespace(
+                agent_id="htsc-01",
+                provider="htsc",
+                connected=True,
+                degraded=False,
+                transport="tcp",
+                instance_id="inst-1",
+                link_epoch=1,
+                instance_gen=1,
+                codec="json",
+                remote_ip="127.0.0.1",
+                accounts={},
+                last_hb=legacy_hb,
+                last_hb_us=wb_env.svc.now_us(),
+            ),
+            SimpleNamespace(
+                agent_id="htsc-02",
+                provider="htsc",
+                connected=False,
+                degraded=False,
+                transport="tcp",
+                instance_id=None,
+                link_epoch=0,
+                instance_gen=0,
+                codec=None,
+                remote_ip=None,
+                accounts={},
+                last_hb=None,
+                last_hb_us=None,
+            ),
+        ],
+    )
+    r_agents = await c.get("/api/v1/agents", headers=hdrs)
+    assert r_agents.status_code == 200
+    agents = {a["agent_id"]: a for a in r_agents.json()["agents"]}
+    assert agents["htsc-01"]["dispatch_mode"] == "bridge"
+    assert agents["htsc-01"]["hb"]["mode"] == "bridge"
+    assert agents["htsc-02"]["dispatch_mode"] is None
+    assert agents["htsc-02"]["hb"] is None
+
     # Bench targets that need an account / symbol reject requests without them
     for bad_bench in ({"target": "query_positions"}, {"target": "get_market_data"}):
         r_bad = await c.post(

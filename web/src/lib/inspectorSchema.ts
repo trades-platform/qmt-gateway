@@ -53,6 +53,7 @@ import {
   QMT_STATUS_OPEN,
   RECON_RESULT,
   RECON_TRIGGER,
+  RESIDENT_DRIVER,
   SIDE,
   type Tone,
 } from "./qmtEnums";
@@ -726,7 +727,7 @@ const INFO_IDENT: KvDef[] = [
   { key: "py_version", label: "Python 版本" },
   { key: "dispatch_mode", label: "分发模式", cell: (v) => enumCell(DISPATCH_MODE, v, { rawFallback: true }) },
   { key: "trade_callback_mode", label: "成交回报模式" },
-  { key: "subscribe_thread", label: "行情订阅线程" },
+  { key: "resident_driver", label: "常驻驱动", cell: (v) => enumCell(RESIDENT_DRIVER, v, { rawFallback: true }) },
   { key: "boot_us", label: "启动时间", cell: (v) => epochUsCell(v) },
   { key: "aseq_head", label: "最新事件序号", cell: (v) => intCell(v) },
   { key: "lease_gen", label: "租约代次", cell: (v) => intCell(v) },
@@ -772,6 +773,18 @@ const PUMP_DEFS: KvDef[] = [
   { key: "disconnects", label: "断连次数", cell: (v) => intCell(v, "", gtZero("warn")) },
   { key: "last_disconnect_reason", label: "最近断连原因" },
 ];
+const DRIVER_DEFS: KvDef[] = [
+  { key: "kind", label: "驱动类型", rawKey: "driver.kind", cell: (v) => enumCell(RESIDENT_DRIVER, v, { rawFallback: true }), optional: true },
+  { key: "ticks", label: "驱动循环次数", rawKey: "driver.ticks", cell: (v) => intCell(v), optional: true },
+  { key: "gate_skips", label: "门控跳过次数", rawKey: "driver.gate_skips", cell: (v) => intCell(v, "", gtZero("warn")), optional: true },
+  { key: "reentry_skips", label: "重入跳过次数", rawKey: "driver.reentry_skips", cell: (v) => intCell(v, "", gtZero("warn")), optional: true },
+  { key: "timer_api", label: "定时器接口", rawKey: "driver.timer_api", optional: true },
+  { key: "timer_id", label: "定时器 ID", rawKey: "driver.timer_id", cell: (v) => intCell(v), optional: true },
+  { key: "fallback", label: "降级路径", rawKey: "driver.fallback", optional: true },
+  { key: "overruns", label: "超时节拍数", rawKey: "driver.overruns", cell: (v) => intCell(v, "", gtZero("warn")), optional: true },
+  { key: "starved_ticks", label: "饥饿节拍数", rawKey: "driver.starved_ticks", cell: (v) => intCell(v, "", gtZero("warn")), optional: true },
+  { key: "throttled", label: "节流中", rawKey: "driver.throttled", cell: (v) => boolCell(v, "是", "否", { yes: "warn", no: "ok" }, "dot"), optional: true },
+];
 
 export interface ApiLayerRow {
   canonical: string;
@@ -802,9 +815,17 @@ function buildInfo(r: unknown): Parts {
     : group("pump", "常驻泵统计（pump）", [
         { label: "常驻泵", rawKey: "pump", value: { text: "未启用（pump=null）", tone: "muted" } },
       ]);
+  const driver = r["driver"];
+  const driverGroup: KvGroupVM | null = isRecord(driver)
+    ? group("driver", "驱动统计（driver）", [
+        ...kvItems(driver, DRIVER_DEFS),
+        ...(extraGroup(driver, keysOf(DRIVER_DEFS))?.items ?? []).map((it) => ({ ...it, rawKey: `driver.${it.rawKey}` })),
+      ])
+    : null;
   const known = keysOf(INFO_IDENT, INFO_LOG, INFO_QUOTE, INFO_CAPS);
   known.add("pump");
   known.add("api_layers");
+  known.add("driver");
   const missing = Array.isArray(r["missing_api"]) ? (r["missing_api"] as unknown[]).length : null;
   const kpis = [
     stat("Agent 版本", "agent_version", textCell(r["agent_version"])),
@@ -823,6 +844,7 @@ function buildInfo(r: unknown): Parts {
     group("quote", "行情订阅与孤儿回收", kvItems(r, INFO_QUOTE)),
     group("caps", "能力与缺失", kvItems(r, INFO_CAPS)),
     pumpGroup,
+    driverGroup,
     extraGroup(r, known),
   ]);
   const tabs: SubTabVM[] = [{ id: "overview", label: "运行概况", body: overview }];
