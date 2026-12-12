@@ -297,8 +297,7 @@ class Dispatcher(object):
 
     def _invoke_coalesced(self, item):
         if not item.duplicates:
-            outcome = self._invoke_item(item)
-            return [(item, outcome)] if outcome[0] is not None else []
+            return [(item, self._invoke_item(item))]
         now = mono()
         result = None
         outcomes = []

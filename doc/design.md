@@ -2906,7 +2906,7 @@ nssm start qmt-gateway
 
 ---
 
-## 16. 性能预算（目标值，T-PERF 验证）
+## 16. 性能预算（设计目标值，待 T-PERF 真机/基准验证）
 
 | 阶段 | p50 | p99 |
 |---|---|---|
@@ -2914,9 +2914,9 @@ nssm start qmt-gateway
 | SQLite UoW 提交（2 insert + 1 update，WAL+NORMAL） | 60µs | 300µs |
 | 编码 + 写 Agent 链路 | 10µs | 30µs |
 | 千兆 LAN | 100µs | 300µs |
-| Agent 解码（json，Py3.6）+ submit + 泵就地执行（resident blocking） | 80µs | 500µs |
-| **服务调用 → passorder 被调用（resident blocking，不含 QMT 内部）** | **≤0.3ms** | **≤1.5ms** |
-| resident timer 驱动附加 | 距下一次定时拍的时间（华泰实测 15.6ms 量化周期） | |
+| Agent 解码（json，Py3.6）+ submit + 分派（历史 `direct` 基线目标；`resident blocking` 就地执行待实测） | 80µs | 500µs |
+| **服务调用 → passorder 被调用（不含 QMT 内部；历史 `direct` 目标，`resident blocking` 端到端待 T-PERF-01 实测）** | **≤0.3ms** | **≤1.5ms** |
+| `resident timer` 驱动附加 | 距下一次定时拍的时间（华泰盘外实测 15.6ms 量化周期，§18.3） | |
 
 吞吐：Gateway 持续 ≥2000 单/秒（SQLite 约束）；Agent 行情上行 ≥20k 行/秒（批量成帧）。Agent 链路 HOL：行情洪泛 + Gateway 慢读取下，HI 帧入队到写出 p99 <5ms（TCP 与 npipe）。对账：10,000 委托 / 15,000 成交账户的周期对账，增量短路后每批主循环停顿 <5ms。
 
@@ -3143,13 +3143,13 @@ nssm start qmt-gateway
 | T-CFG-03 | U | §11.3 交叉校验各条 | 通过 |
 | T-E2E-01 | E | STOCK 全生命周期：限价买 → ack → SUBMITTED → ACCEPTED → 部成 → 全成；持仓更新 | 通过 |
 | T-E2E-02 | E | CREDIT 8 类业务（含分精度直接还款、现券还券）：Mock 收到 opType/orderType/volume 正确、负债变化正确 | 通过 |
-| T-E2E-03 | E | 矩阵：Agent 传输 {tcp, npipe} × 编码 {json, msgpack} × 驱动 {blocking, manual, timer} | 全绿 |
+| T-E2E-03 | E | 矩阵：Agent 传输 {tcp, npipe} × 编码 {json, msgpack} × 驱动 {blocking, manual, timer} | 待验证（目标：全绿；完整 12 组合矩阵待 Windows/真机验收） |
 | T-E2E-04 | E | 2 Agent × 3 账户（含跨券商同号）路由隔离 | 通过 |
 | T-E2E-05 | E | 市价类型按交易所映射到 prType | 通过 |
 | T-E2E-06 | E | Agent 运行于真实 Python 3.6（docker）对接宿主 Gateway | 通过 |
 | T-E2E-07 | E | 10 分钟混沌：随机断链、半开、Agent 崩溃、Gateway 重启 | 每 cid ≤1 次 passorder；终态与 Mock 真相一致；事件流无缺口 |
 | T-E2E-08 | E | 同一 `agent.json` 双进程 → 第二个稳定被拒，无翻动、无额外全量对账 | 通过 |
-| T-PERF-01 | P | 服务调用 → passorder 被调用延迟（resident） | 达 §16 |
+| T-PERF-01 | P | 服务调用 → passorder 被调用延迟（resident） | 待验证（目标：达 §16；历史记录为已移除的 direct 基线） |
 | T-PERF-02 | P | 下单吞吐 | ≥2000/s |
 | T-PERF-03 | P | Agent 链路 HOL（TCP 与 npipe） | HI p99 <5ms |
 | T-PERF-04 | P | Py3.6 Agent：M 回调耗时、JSON 编码吞吐 | 回调 ≤50µs |

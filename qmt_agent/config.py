@@ -179,6 +179,8 @@ class AgentConfig(object):
         self.codecs = list(codecs)
 
         raw_mode = data["dispatch_mode"] if "dispatch_mode" in data else "resident"
+        if not isinstance(raw_mode, str):
+            raise AgentConfigError("dispatch_mode must be 'resident'")
         if raw_mode in ("bridge", "direct"):
             raise AgentConfigError(
                 "dispatch_mode %r was removed; only 'resident' is supported "
