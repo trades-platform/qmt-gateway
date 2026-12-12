@@ -127,9 +127,6 @@ class OutboundBuffer(object):
 
     # ---- pump-side API ----
 
-    def has_pending_bytes(self):
-        return self._tx_head is not None or bool(self._lo_frames)
-
     def has_pending(self):
         if self.closed:
             return False

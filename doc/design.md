@@ -219,7 +219,7 @@ qmt-gateway/
 │   ├── service.py                 # GatewayService：Python async 服务门面（管理与接入层，§10）
 │   └── errors.py                  # GatewayError(code, msg, data)
 ├── qmt_agent/                     # ★ 可整目录拷入大 QMT（Py3.6 + 零依赖，单线程 resident）
-│   ├── __init__.py                # boot(), shutdown(), on_* 钩子, collect_api()
+│   ├── __init__.py                # boot(), shutdown(), on_* 钩子
 │   ├── constants.py / compat.py / config.py
 │   ├── framing.py / codec.py / sockopts.py
 │   ├── transport_tcp.py           # SyncTcpTransport
@@ -868,7 +868,7 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 | F1 | 策略文件运行在 QMT 客户端进程内嵌 CPython 3.6（win_amd64）；生命周期 `init(C)`、`handlebar(C)`、`stop(C)` | `init` 中启动 Agent 且 <5ms 返回；`stop` 中非阻塞关闭 |
 | F2 | 交易回调 `account_callback / order_callback / deal_callback / position_callback / orderError_callback` 需在 `init` 中对每个资金号 `C.set_account(acc)`【VERIFY-16】 | 按配置逐一 `set_account` |
 | F3 | handlebar、交易回调、行情回调、`run_time` 定时回调由 QMT 在 **同一策略线程（M 线程）串行** 调用【VERIFY-1】 | 回调内只做规范化 + 入队（目标 ≤50µs），绝不做网络 I/O |
-| F4 | `passorder/cancel/get_trade_detail_data/...` 注入在策略模块全局命名空间，被 import 的包不可直接访问【VERIFY-2】 | 入口模板 `collect_api(globals(), names)` 显式传入 |
+| F4 | `passorder/cancel/get_trade_detail_data/...` 注入在策略模块全局命名空间，被 import 的包不可直接访问【VERIFY-2】 | 入口模板 `qmt_agent.boot(ContextInfo, cfg, globals(), ...)` 传入策略命名空间，由 `ApiResolver` 按 G（含 builtins 回退）/C/CTX/X 层解析（§5.11） |
 | F5 | `passorder(opType, orderType, accountid, orderCode, prType, price, volume, strategyName, quickTrade, userOrderId, C)` 无同步委托号；`userOrderId` 回显为委托/成交对象的 `m_strRemark`【VERIFY-3】 | broker_tag 认领（§6.6）；下单 RPC 成功仅表示"已交给 QMT" |
 | F6 | `quickTrade=2` 在回调/定时器/非 handlebar 上下文立即下单【VERIFY-4】 | 固定传 2 |
 | F7 | 非 M 线程调用 QMT API 的线程安全性未文档化；实测子线程只能捡漏调度（忙时饿死 3s+）【VERIFY-5 已证伪，#8】 | 唯一执行模型 `resident`（§5.3a：`init`/boot 线程单线程泵，零自建线程）；历史 `bridge` \| `direct` 已移除 |
@@ -3212,7 +3212,7 @@ Stage 2 交付 `tools/qmt_probe/probe_strategy.py`（Py3.6，粘贴进大 QMT �
 | ID | 待确认 | 方法 | 不成立时的预案 |
 |---|---|---|---|
 | VERIFY-1 | 回调、行情回调、定时回调同一线程串行 | 探针记录线程 id | 钩子已线程安全（只入队），无需改动 |
-| VERIFY-2 | QMT API 注入在策略全局命名空间 | `collect_api` | 已显式传递，兼容 builtins |
+| VERIFY-2 | QMT API 注入在策略全局命名空间 | `ApiResolver`（G 层含 builtins 回退） | 已显式传递，兼容 builtins |
 | VERIFY-3 | passorder 无同步委托号；userOrderId 回显到委托/成交/查询的 `m_strRemark` | 冒烟 | 不回显 → `REMARK_NOT_ECHOED`；悬空单走人工核查 |
 | VERIFY-4 | `quickTrade=2` 在非 handlebar 上下文立即下单 | 冒烟 | 只用 bridge 且在 handlebar 中执行 |
 | VERIFY-5 | 非 M 线程调用 passorder/cancel/查询的安全性 | direct 冒烟 + 压测 | 保持 `bridge` |

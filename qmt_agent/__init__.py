@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """qmt_agent entrypoint: boot(), shutdown_all(), process registry, hooks, and logging (Py3.6, §5.10)."""
 
-import builtins
 from collections import OrderedDict, deque
 import itertools
 import logging
@@ -370,21 +369,6 @@ class _BlockedRuntime(object):
 
     def on_order_error(self, context_info, order_args, err_msg):
         pass
-
-
-def collect_api(global_ns, names):
-    """Collect injected QMT API callables from strategy globals or builtins (§5.10)."""
-    api = {}
-    missing = []
-    for name in names:
-        fn = global_ns.get(name)
-        if fn is None:
-            fn = getattr(builtins, name, None)
-        if fn is None:
-            missing.append(name)
-        else:
-            api[name] = fn
-    return {"api": api, "missing": missing}
 
 
 class AgentRuntime(object):
@@ -1704,8 +1688,6 @@ def _split_bundle(api_bundle, owner_tag):
             if owner_tag is None:
                 owner_tag = api_bundle.get("__name__")
             return api_bundle, owner_tag
-        if "api" in api_bundle and "missing" in api_bundle and isinstance(api_bundle["api"], dict):
-            return api_bundle["api"], owner_tag
         return api_bundle, owner_tag
     return {}, owner_tag
 

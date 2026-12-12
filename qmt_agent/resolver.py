@@ -3,9 +3,6 @@
 
 import builtins
 
-from qmt_agent.constants import E_QMT_API_UNAVAILABLE
-from qmt_agent.methods import RpcError
-
 LAYER_G = "G"
 LAYER_C = "C"
 LAYER_CTX = "CTX"
@@ -156,16 +153,6 @@ class ApiResolver(object):
 
     def has(self, canonical):
         return bool(self.all(canonical))
-
-    def require(self, canonical, layer=None):
-        api = self.get(canonical, layer=layer)
-        if api is None:
-            raise RpcError(
-                E_QMT_API_UNAVAILABLE,
-                "QMT API unavailable: %s" % canonical,
-                {"api": canonical},
-            )
-        return api
 
     def caps(self):
         return sorted(c for c, apis in self._resolved.items() if apis)

@@ -57,8 +57,8 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
                 if node.func.id == "getattr" and len(node.args) >= 2:
                     attr_arg = node.args[1]
                     if not isinstance(attr_arg, ast.Constant):
-                        # Only permitted in normalize.py and sockopts.py constant iteration,
-                        # __init__.py collect_api, and resolver.py.
+                        # Only permitted in normalize.py/sockopts.py constant iteration,
+                        # __init__.py host-object probing, and resolver.py.
                         assert p.name in (
                             "normalize.py",
                             "sockopts.py",

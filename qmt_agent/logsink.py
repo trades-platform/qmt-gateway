@@ -85,9 +85,6 @@ class InlineRedactingHandler(logging.Handler):
         finally:
             self._emitting.active = False
 
-    def pending_file_records(self):
-        return len(self._file_q)
-
     def flush_file(self, max_records=64, block=False):
         """Write up to max_records buffered records to the file sink (None = all); returns the count written.
 

@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """Python 3.6 compatibility helpers (zero third-party deps)."""
 
-import math
 import re
 import socket
 import sys
@@ -31,28 +30,6 @@ def hostname():
         return socket.gethostname()
     except Exception:
         return "unknown"
-
-
-def is_windows():
-    return sys.platform == "win32"
-
-
-def is_finite_number(val):
-    if type(val) is bool:
-        return False
-    if isinstance(val, int):
-        return True
-    if isinstance(val, float):
-        return math.isfinite(val)
-    return False
-
-
-def has_msgpack():
-    try:
-        import msgpack  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 def parse_npipe_name(url):
