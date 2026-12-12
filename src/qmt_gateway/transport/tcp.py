@@ -32,6 +32,18 @@ log = logging.getLogger("qmt_gateway.transport.tcp")
 _LEN = struct.Struct(">I")
 
 
+def _write_buffer_limits(opts: TransportOptions) -> tuple[int, int]:
+    """Return (high, low) so asyncio transports (which pause at size > high) pause at >= watermark.
+
+    Aligns TCP flow control with ``_NpipeStreamTransport._maybe_pause_protocol`` (``npipe.py``):
+    the writer only drains LO while ``buffered < lo_write_watermark`` (and HI while ``< hi_write_watermark``),
+    so filling the buffer to the exact watermark must pause the protocol to guarantee ``resume_writing``.
+    """
+    high = max(0, min(opts.lo_write_watermark, opts.hi_write_watermark) - 1)
+    low = min(high, max(1, opts.lo_write_watermark // 4))
+    return high, low
+
+
 class TcpPeerSession(PeerSession, asyncio.Protocol):
     """Single TCP connection managed on the asyncio event loop thread."""
 
@@ -99,10 +111,8 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
 
-        tr.set_write_buffer_limits(
-            high=self._opts.lo_write_watermark,
-            low=max(1, self._opts.lo_write_watermark // 4),
-        )
+        high, low = _write_buffer_limits(self._opts)
+        tr.set_write_buffer_limits(high=high, low=low)
         loop = asyncio.get_running_loop()
         self._writer_task = loop.create_task(self._writer_loop(), name=f"tcp-wr-{self.peer_id}")
         self._handler.on_connect(self)
@@ -430,10 +440,8 @@ class _TcpClientProtocol(asyncio.Protocol):
                 keepalive_cnt=self._opts.keepalive_cnt,
                 tcp_user_timeout_ms=self._opts.tcp_user_timeout_ms,
             )
-        tr.set_write_buffer_limits(
-            high=self._opts.lo_write_watermark,
-            low=max(1, self._opts.lo_write_watermark // 4),
-        )
+        high, low = _write_buffer_limits(self._opts)
+        tr.set_write_buffer_limits(high=high, low=low)
         self._writer_task = asyncio.get_running_loop().create_task(self._writer_loop())
 
     def data_received(self, data: bytes) -> None:

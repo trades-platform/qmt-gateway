@@ -1,8 +1,7 @@
-"""Pytest session setup — configure WindowsSelectorEventLoopPolicy and isolate process state."""
+"""Pytest session setup — isolate process-wide agent registry state and flag leaked qgw-* threads."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 import sys
 import threading
@@ -10,16 +9,10 @@ import warnings
 
 import pytest
 
-if sys.platform == "win32":
-    _policy_cls = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
-    if _policy_cls is not None:
-        asyncio.set_event_loop_policy(_policy_cls())
-
 
 @pytest.fixture(autouse=True)
 def _isolate_process_state() -> Iterator[None]:
-    """Restore sys.getswitchinterval(), clean up sys._qgw_agents, and warn on leaked agent threads."""
-    before_iv = sys.getswitchinterval()
+    """Clean up sys._qgw_agents and warn on leaked qgw-* threads (e.g. gateway npipe reactors)."""
     yield
     reg = getattr(sys, "_qgw_agents", None)
     if isinstance(reg, dict) and reg:
@@ -30,8 +23,6 @@ def _isolate_process_state() -> Iterator[None]:
                     rt.stop_sync("conftest_cleanup", timeout_s=2.0)
                 except Exception:
                     pass
-    if sys.getswitchinterval() != before_iv:
-        sys.setswitchinterval(before_iv)
 
     leaked = [t for t in threading.enumerate() if t.is_alive() and t.name.startswith("qgw-")]
     if leaked:
@@ -39,4 +30,4 @@ def _isolate_process_state() -> Iterator[None]:
             t.join(2.0)
         still_alive = [t.name for t in leaked if t.is_alive()]
         if still_alive:
-            warnings.warn(f"Leaked agent threads after test: {still_alive}", RuntimeWarning, stacklevel=1)
+            warnings.warn(f"Leaked qgw-* threads after test: {still_alive}", RuntimeWarning, stacklevel=1)

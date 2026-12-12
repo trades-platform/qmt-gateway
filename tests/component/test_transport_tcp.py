@@ -13,7 +13,12 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.transport.framing import encode_frame
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.spi import Endpoint, PeerSession, Prio, TransportOptions
-from qmt_gateway.transport.tcp import TcpClientTransport, TcpServerTransport
+from qmt_gateway.transport.tcp import (
+    TcpClientTransport,
+    TcpPeerSession,
+    TcpServerTransport,
+    _TcpClientProtocol,
+)
 
 
 async def _wait_until(pred: Any, timeout: float = 5.0, interval: float = 0.01) -> None:
@@ -256,4 +261,159 @@ async def test_trn_07_connection_limits_and_ban() -> None:
                 s.close()
             except OSError:
                 pass
+        await srv.stop()
+
+
+class _ProactorLikeTransport(asyncio.transports._FlowControlMixin):
+    """Test transport inheriting CPython's _FlowControlMixin with Proactor write accounting.
+
+    Mirrors ``_ProactorBaseWritePipeTransport``: even the first write on an idle connection remains
+    counted in ``get_write_buffer_size()`` until IOCP completion drains it, and ``_FlowControlMixin``
+    pauses the protocol only when ``size > _high_water``.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, protocol: asyncio.Protocol) -> None:
+        super().__init__(extra={"peername": ("127.0.0.1", 50000)}, loop=loop)
+        self._protocol = protocol
+        self._pending_write = 0
+        self._buffer = bytearray()
+        self._closing = False
+        self.submitted: list[bytes] = []
+
+    def get_write_buffer_size(self) -> int:
+        return self._pending_write + len(self._buffer)
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        if self._closing or not data:
+            return
+        chunk = bytes(data)
+        if self._pending_write == 0:
+            self._pending_write = len(chunk)
+            self.submitted.append(chunk)
+        else:
+            self._buffer.extend(chunk)
+        self._maybe_pause_protocol()
+
+    def complete_write(self) -> None:
+        if self._pending_write == 0:
+            return
+        self._pending_write = 0
+        if self._buffer:
+            nxt = bytes(self._buffer)
+            self._buffer.clear()
+            self._pending_write = len(nxt)
+            self.submitted.append(nxt)
+            self._maybe_pause_protocol()
+        else:
+            self._maybe_resume_protocol()
+
+    def close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        self._pending_write = 0
+        self._buffer.clear()
+        self._loop.call_soon(self._protocol.connection_lost, None)
+
+    def abort(self) -> None:
+        self.close()
+
+
+async def test_exact_lo_watermark_does_not_stall_lo_on_proactor_transport() -> None:
+    """Filling the write buffer to exact lo_write_watermark must still wake and deliver queued LO."""
+    loop = asyncio.get_running_loop()
+    opts = TransportOptions(lo_write_watermark=4096, hi_write_watermark=64 * 1024)
+    hi_payload = b"h" * (opts.lo_write_watermark - 4)  # 4B header + payload == exact lo_write_watermark
+    lo_payload = b"lo-after"
+
+    # 1) Server side: TcpPeerSession
+    sh = _RecordingServerHandler()
+    limiter = ConnectionLimiter(
+        max_total=8,
+        max_preauth=8,
+        max_per_ip=8,
+        ban_max_failures=5,
+        ban_window_s=60.0,
+        ban_duration_s=300.0,
+    )
+    sess = TcpPeerSession(opts, sh, limiter)
+    tr = _ProactorLikeTransport(loop, sess)
+    sess.connection_made(tr)
+    try:
+        sess.send(hi_payload, prio=Prio.HI)
+        sess.send(lo_payload, prio=Prio.LO, coalesce_key="q:000001.SZ")
+        await _wait_until(lambda: len(tr.submitted) == 1, timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert tr.get_write_buffer_size() == opts.lo_write_watermark
+        assert len(tr.submitted) == 1  # LO held back while buffered >= lo_write_watermark
+
+        # Completion drains the write buffer to 0 without any second producer event.
+        tr.complete_write()
+        await _wait_until(lambda: len(tr.submitted) == 2, timeout=1.0)
+        assert tr.submitted == [encode_frame(hi_payload), encode_frame(lo_payload)]
+
+        # Also cover two writes summing to exact lo_write_watermark (_pending_write + _buffer == watermark).
+        tr.complete_write()
+        tr.submitted.clear()
+        p1 = b"a" * 1996  # 2000 wire bytes
+        p2 = b"b" * (opts.lo_write_watermark - 2000 - 4)  # 2096 wire bytes -> total 4096
+        lo2 = b"lo-split"
+        sess.send(p1, prio=Prio.HI)
+        sess.send(p2, prio=Prio.HI)
+        sess.send(lo2, prio=Prio.LO, coalesce_key="q:000002.SZ")
+        await _wait_until(lambda: tr.get_write_buffer_size() == opts.lo_write_watermark, timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert len(tr.submitted) == 1
+        tr.complete_write()  # submits p2 (2096 bytes)
+        tr.complete_write()  # drains to 0 -> resume_writing wakes writer for lo2
+        await _wait_until(lambda: len(tr.submitted) == 3, timeout=1.0)
+        assert tr.submitted == [encode_frame(p1), encode_frame(p2), encode_frame(lo2)]
+    finally:
+        sess.close("done")
+        await asyncio.wait_for(sh.disconnect_ev.wait(), timeout=1.0)
+
+    # 2) Client side: _TcpClientProtocol
+    ch = _RecordingClientHandler()
+    cli_proto = _TcpClientProtocol(opts, ch)
+    tr2 = _ProactorLikeTransport(loop, cli_proto)
+    cli_proto.connection_made(tr2)
+    try:
+        cli_proto.send(hi_payload, prio=Prio.HI)
+        cli_proto.send(lo_payload, prio=Prio.LO, coalesce_key="q:000001.SZ")
+        await _wait_until(lambda: len(tr2.submitted) == 1, timeout=1.0)
+        await asyncio.sleep(0.02)
+        assert tr2.get_write_buffer_size() == opts.lo_write_watermark
+        assert len(tr2.submitted) == 1
+
+        tr2.complete_write()
+        await _wait_until(lambda: len(tr2.submitted) == 2, timeout=1.0)
+        assert tr2.submitted == [encode_frame(hi_payload), encode_frame(lo_payload)]
+    finally:
+        cli_proto.close("done")
+        await asyncio.wait_for(ch.disconnect_ev.wait(), timeout=1.0)
+
+
+async def test_exact_lo_watermark_loopback_delivers_lo() -> None:
+    """End-to-end loopback check (runs on real ProactorEventLoop on Windows)."""
+    sh = _RecordingServerHandler()
+    opts = TransportOptions(lo_write_watermark=4096, hi_write_watermark=64 * 1024)
+    srv = TcpServerTransport(Endpoint.parse("tcp://127.0.0.1:0"), opts, sh)
+    await srv.start()
+    cli = None
+    try:
+        ch = _RecordingClientHandler()
+        cli = TcpClientTransport(Endpoint.parse(srv.bound_address), opts, ch)
+        await cli.connect(timeout_s=2.0)
+        await asyncio.wait_for(sh.connect_ev.wait(), timeout=5.0)
+        sess = sh.connected[0]
+
+        hi_payload = b"w" * (opts.lo_write_watermark - 4)
+        lo_payload = b"lo-after"
+        sess.send(hi_payload, prio=Prio.HI)
+        sess.send(lo_payload, prio=Prio.LO, coalesce_key="k")
+        await _wait_until(lambda: len(ch.frames) >= 2, timeout=2.0)
+        assert ch.frames[:2] == [hi_payload, lo_payload]
+    finally:
+        if cli is not None:
+            cli.close("done")
         await srv.stop()
