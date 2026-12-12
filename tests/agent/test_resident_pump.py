@@ -206,6 +206,7 @@ class TestResidentPump(unittest.TestCase):
     # ---- Config ----
 
     def test_config_resident_defaults_and_validation(self):
+        from collections import UserString
         import qmt_agent
         from qmt_agent.backend import RealQmtBackend
         from qmt_agent.resolver import ApiResolver
@@ -226,8 +227,8 @@ class TestResidentPump(unittest.TestCase):
         for legacy in ("bridge", "direct"):
             with self.assertRaisesRegex(AgentConfigError, "removed"):
                 AgentConfig(dict(base, dispatch_mode=legacy))
-        for bad in (None, 123, "threaded"):
-            with self.assertRaises(AgentConfigError):
+        for bad in (None, 123, "threaded", UserString("resident"), UserString("bridge")):
+            with self.assertRaisesRegex(AgentConfigError, "must be 'resident'"):
                 AgentConfig(dict(base, dispatch_mode=bad))
 
         # Removed keys are accepted without value validation and recorded in ignored_keys.

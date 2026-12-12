@@ -23,7 +23,7 @@ from qmt_agent.codec import decode_envelope, encode_envelope, msgpack_available
 from qmt_agent.compat import mono, now_us
 from qmt_agent.config import AgentConfig, AgentConfigError
 from qmt_agent.constants import (
-    E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING, MSG_ORDER_ERROR, MSG_TRADE,
+    E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING, MSG_ORDER_ERROR, MSG_ORDER_UPDATE, MSG_TRADE,
 )
 from qmt_agent.framing import ConnectError, FrameDecoder, encode_frame, recv_frame
 from qmt_agent.journal import DispatchJournal
@@ -622,18 +622,28 @@ class TestPhase1aRuntime(unittest.TestCase):
                         rt.pump_once(0.01)
                     self.assertTrue(pred(), "condition not met before timeout")
 
+                decoders = {}
+
                 def read_matching(peer, expected_t, timeout_s=2.0):
-                    peer.settimeout(0.05)
+                    dec = decoders.setdefault(peer, FrameDecoder(MAX_FRAME))
+                    peer.settimeout(0.01)
                     deadline = mono() + timeout_s
                     while mono() < deadline:
+                        while True:
+                            raw = dec.pop_frame()
+                            if raw is None:
+                                break
+                            env, c = decode_envelope(raw)
+                            if env["t"] == expected_t:
+                                return env, c
                         rt.pump_once(0.01)
                         try:
-                            raw = recv_frame(peer, MAX_FRAME, lambda: False)
-                        except socket.timeout:
+                            chunk = peer.recv(65536)
+                        except (socket.timeout, BlockingIOError):
                             continue
-                        env, c = decode_envelope(raw)
-                        if env["t"] == expected_t:
-                            return env, c
+                        if not chunk:
+                            self.fail("peer EOF while waiting for %r" % (expected_t,))
+                        dec.feed(chunk)
                     self.fail("did not receive frame type %r" % (expected_t,))
 
                 # 1. Connect and JSON register
@@ -685,10 +695,10 @@ class TestPhase1aRuntime(unittest.TestCase):
                 queries_before_disconnect = len([c for c in host.calls if c[0] == "query"])
 
                 # 4. Reliable event + ev_ack advances acked_aseq
-                rt.link.emit_reliable("order", {"broker_account_id": acct, "account_type": "STOCK"})
+                rt.link.emit_reliable(MSG_ORDER_UPDATE, {"broker_account_id": acct, "account_type": "STOCK"})
                 seq = rt.link.aseq
                 self.assertGreater(seq, 0)
-                ev_env, c_ev = read_matching(peer1, "order")
+                ev_env, c_ev = read_matching(peer1, MSG_ORDER_UPDATE)
                 self.assertEqual(c_ev, neg_codec)
                 self.assertEqual(ev_env["aseq"], seq)
                 ev_ack = {"v": 1, "t": "ev_ack", "ts_us": now_us(), "p": {"aseq": seq}}
