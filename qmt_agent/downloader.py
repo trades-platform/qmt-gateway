@@ -109,8 +109,7 @@ class DownloadWorker(object):
             self._finished.popitem(last=False)
 
     def _ensure_worker_thread_locked(self):
-        if self._rt.config.download_thread != "worker":
-            return
+        return
         if self._thread is not None and self._thread.is_alive():
             return
         t = threading.Thread(

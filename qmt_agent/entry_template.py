@@ -24,7 +24,6 @@ INLINE_CONFIG = {
         {"broker_account_id": "8880002", "account_type": "CREDIT"},
     ],
     "codecs": ["json", "msgpack"],
-    "dispatch_mode": "resident",
     "resident_blocking": True,
     "pump_interval_s": 0.2,
     "quote_poll_interval_s": 0.2,
@@ -43,7 +42,6 @@ INLINE_CONFIG = {
     "register_callback_arg": None,
     # Resident pull-diff of get_trade_detail_data ("auto": push sources first, pull fills gaps; "off" disables).
     "trade_pull_mode": "auto",
-    "download_thread": "main",
     "download_queue_max": 8,
     "quote_release_budget_ms": 20,
 }

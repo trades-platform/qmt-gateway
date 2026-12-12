@@ -6,7 +6,7 @@ from unittest import mock
 
 from qmt_agent import AgentRuntime
 from qmt_agent.backend import QmtBackend
-from qmt_agent.config import AgentConfig
+from qmt_agent.config import AgentConfig, AgentConfigError
 from qmt_agent.constants import MSG_ORDER_UPDATE, MSG_TRADE
 from qmt_agent.methods import m_place_order, m_query_trades
 from qmt_agent import pulldiff as pulldiff_mod
@@ -631,8 +631,10 @@ class TestPullDiffPump(_PullTestBase):
 class TestPullDiffConfig(unittest.TestCase):
     def test_mode_defaults_and_start(self):
         self.assertEqual(AgentConfig(_cfg()).trade_pull_mode, "auto")
-        self.assertEqual(AgentConfig(_cfg(dispatch_mode="direct")).trade_pull_mode, "off")
-        self.assertEqual(AgentConfig(_cfg(dispatch_mode="direct", trade_pull_mode="auto")).trade_pull_mode, "off")
+        with self.assertRaisesRegex(AgentConfigError, "removed"):
+            AgentConfig(_cfg(dispatch_mode="direct"))
+        with self.assertRaisesRegex(AgentConfigError, "removed"):
+            AgentConfig(_cfg(dispatch_mode="direct", trade_pull_mode="auto"))
         with self.assertRaises(Exception):
             AgentConfig(_cfg(trade_pull_mode="always"))
         be = _FakeBackend()

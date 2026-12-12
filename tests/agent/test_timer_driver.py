@@ -137,9 +137,8 @@ class TestTimerDriver(unittest.TestCase):
                     self.assertEqual(cfg.connect_mode, "nonblocking" if expected == "timer" else "auto")
                     self.assertEqual(cfg.trade_callback_mode, "hooks" if expected == "timer" else "hybrid")
         for mode in ("bridge", "direct"):
-            with self.assertLogs("qmt_agent.config", "INFO"):
-                cfg = AgentConfig(self._config("cfg", dispatch_mode=mode, resident_driver="timer"))
-            self.assertIsNone(cfg.resident_driver)
+            with self.assertRaisesRegex(AgentConfigError, "removed"):
+                AgentConfig(self._config("cfg", dispatch_mode=mode, resident_driver="timer"))
         cfg = AgentConfig(self._config("cfg", resident_driver="timer", trade_callback_mode="hybrid"))
         self.assertEqual(cfg.trade_callback_mode, "hybrid")
         self.assertEqual((cfg.contention_gap_ms, cfg.global_mthread_cap_ms, cfg.timer_fallback), (250, 50, "handlebar"))

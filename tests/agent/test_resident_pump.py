@@ -10,7 +10,7 @@ import unittest
 
 from qmt_agent.codec import encode_envelope
 from qmt_agent.compat import mono, now_us
-from qmt_agent.config import AgentConfig, AgentConfigError
+from qmt_agent.config import AgentConfig, AgentConfigError, REMOVED_IGNORED_KEYS
 from qmt_agent.constants import PROTOCOL_VERSION
 from qmt_agent.framing import FrameDecoder, FrameError, TransportClosed, encode_frame
 from qmt_agent.lease import claim_lease, lease_state, revoke_lease
@@ -206,6 +206,10 @@ class TestResidentPump(unittest.TestCase):
     # ---- Config ----
 
     def test_config_resident_defaults_and_validation(self):
+        import qmt_agent
+        from qmt_agent.backend import RealQmtBackend
+        from qmt_agent.resolver import ApiResolver
+
         base = _cfg("res-cfg")
         for k in ("dispatch_mode", "resident_blocking", "trade_callback_mode"):
             base.pop(k)
@@ -213,16 +217,58 @@ class TestResidentPump(unittest.TestCase):
         self.assertEqual(cfg.dispatch_mode, "resident")
         self.assertTrue(cfg.resident_blocking)
         self.assertEqual(cfg.trade_callback_mode, "hybrid")
-        self.assertEqual(cfg.download_thread, "main")
-        self.assertEqual(AgentConfig(dict(base, download_thread="worker")).download_thread, "main")
-        self.assertEqual(AgentConfig(dict(base, dispatch_mode="direct")).trade_callback_mode, "hooks")
-        for mode in ("resident", "direct"):
+        self.assertEqual(cfg.ignored_keys, ())
+
+        # Explicit "resident" stays accepted for existing templates/configs.
+        self.assertEqual(AgentConfig(dict(base, dispatch_mode="resident")).dispatch_mode, "resident")
+
+        # Legacy dispatch modes fail closed with migration message.
+        for legacy in ("bridge", "direct"):
             with self.assertRaisesRegex(AgentConfigError, "removed"):
-                AgentConfig(dict(base, dispatch_mode=mode, gateway_url="zmq+tcp://127.0.0.1:7101"))
+                AgentConfig(dict(base, dispatch_mode=legacy))
+        for bad in (None, 123, "threaded"):
+            with self.assertRaises(AgentConfigError):
+                AgentConfig(dict(base, dispatch_mode=bad))
+
+        # Removed keys are accepted without value validation and recorded in ignored_keys.
+        dl_cfg = AgentConfig(dict(base, download_thread="worker"))
+        self.assertIn("download_thread", dl_cfg.ignored_keys)
+
+        legacy_keys = {
+            "subscribe_thread": "any",
+            "gil_switch_interval_s": 0.0005,
+            "bridge_timer_period": "1nSecond",
+            "bridge_drain_budget_ms": 20,
+            "bridge_pump_symbols": ["600000.SH"],
+            "download_thread": "worker",
+            "dispatch_hang_ms": 10000,
+        }
+        full_cfg = AgentConfig(dict(base, resident_blocking=False, trade_pull_mode="off", **legacy_keys))
+        self.assertEqual(full_cfg.ignored_keys, REMOVED_IGNORED_KEYS)
+
+        class _NoopCtx(object):
+            def set_account(self, _a):
+                pass
+
+            def set_auto_trade_callback(self, _e):
+                pass
+
+        ctx = _NoopCtx()
+        rt = qmt_agent.AgentRuntime(full_cfg, RealQmtBackend(ctx, ApiResolver(ctx, {}), {}, full_cfg))
+        rt.start()
+        try:
+            recs, _nxt, _drp = rt.snapshot_logs(since_seq=0, min_level="WARNING", limit=50)
+            warn_lines = [r[4] for r in recs if r[2] == "WARNING" and "ignored removed config keys" in r[4]]
+            self.assertEqual(len(warn_lines), 1)
+            for key in REMOVED_IGNORED_KEYS:
+                self.assertIn(key, warn_lines[0])
+        finally:
+            rt.stop_sync()
+
+        with self.assertRaisesRegex(AgentConfigError, "removed"):
+            AgentConfig(dict(base, gateway_url="zmq+tcp://127.0.0.1:7101"))
         with self.assertRaises(AgentConfigError):
             AgentConfig(dict(base, pump_interval_s=0))
-        with self.assertRaises(AgentConfigError):
-            AgentConfig(dict(base, dispatch_mode="threaded"))
 
 
 if __name__ == "__main__":

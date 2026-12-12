@@ -4,12 +4,20 @@
 import json
 import logging
 import math
-import sys
 
 from qmt_agent.compat import parse_gateway_endpoint
 from qmt_agent.constants import DEFAULT_MAX_FRAME_BYTES, DEFAULT_SYSID_PLACEHOLDERS
 
 MAX_GATEWAY_FALLBACK_URLS = 8
+REMOVED_IGNORED_KEYS = (
+    "bridge_drain_budget_ms",
+    "bridge_pump_symbols",
+    "bridge_timer_period",
+    "dispatch_hang_ms",
+    "download_thread",
+    "gil_switch_interval_s",
+    "subscribe_thread",
+)
 log = logging.getLogger("qmt_agent.config")
 
 
@@ -37,13 +45,8 @@ class AgentConfig(object):
         "accounts",
         "codecs",
         "dispatch_mode",
-        "subscribe_thread",
-        "gil_switch_interval_s",
-        "bridge_timer_period",
-        "bridge_drain_budget_ms",
-        "bridge_pump_symbols",
+        "ignored_keys",
         "dispatch_slow_ms",
-        "dispatch_hang_ms",
         "journal_capacity",
         "hi_max_bytes",
         "max_frame_bytes",
@@ -78,7 +81,6 @@ class AgentConfig(object):
         "trade_pull_idle_ms",
         "trade_pull_gap_grace_s",
         "trade_pull_place_unseen_s",
-        "download_thread",
         "download_queue_max",
         "quote_release_budget_ms",
         "resident_blocking",
@@ -176,39 +178,19 @@ class AgentConfig(object):
                 raise AgentConfigError("unsupported codec: %r" % (c,))
         self.codecs = list(codecs)
 
-        self.dispatch_mode = str(data.get("dispatch_mode", "resident"))
-        if self.dispatch_mode not in ("resident", "bridge", "direct"):
-            raise AgentConfigError("dispatch_mode must be 'resident', 'bridge' or 'direct'")
-        resident = self.dispatch_mode == "resident"
+        raw_mode = data["dispatch_mode"] if "dispatch_mode" in data else "resident"
+        if raw_mode in ("bridge", "direct"):
+            raise AgentConfigError(
+                "dispatch_mode %r was removed; only 'resident' is supported "
+                "(choose resident_driver: 'blocking'|'manual'|'timer')" % (raw_mode,)
+            )
+        if raw_mode != "resident":
+            raise AgentConfigError("dispatch_mode must be 'resident'")
+        self.dispatch_mode = "resident"
 
-        self.subscribe_thread = str(data.get("subscribe_thread", "main"))
-        if self.subscribe_thread not in ("main", "any"):
-            raise AgentConfigError("subscribe_thread must be 'main' or 'any'")
-
-        if "gil_switch_interval_s" in data:
-            raw_iv = data["gil_switch_interval_s"]
-        else:
-            # On Windows, CPython condvar.h truncates (DWORD)(us/1000); leaving None preserves safe 5ms default.
-            raw_iv = None if sys.platform == "win32" else 0.0005
-        if raw_iv is None:
-            self.gil_switch_interval_s = None
-        else:
-            if isinstance(raw_iv, bool):
-                raise AgentConfigError("gil_switch_interval_s must be > 0 or null")
-            iv = float(raw_iv)
-            if not (iv > 0 and math.isfinite(iv)):
-                raise AgentConfigError("gil_switch_interval_s must be > 0 or null")
-            if sys.platform == "win32":
-                # CPython win32 condvar.h truncates (DWORD)(us/1000); <1ms becomes 0ms busy-poll storm.
-                iv = max(iv, 0.001)
-            self.gil_switch_interval_s = iv
-
-        self.bridge_timer_period = str(data.get("bridge_timer_period", "1nSecond"))
-        self.bridge_drain_budget_ms = int(data.get("bridge_drain_budget_ms", 20))
-        self.bridge_pump_symbols = list(data.get("bridge_pump_symbols", []))
+        self.ignored_keys = tuple(k for k in REMOVED_IGNORED_KEYS if k in data)
 
         self.dispatch_slow_ms = int(data.get("dispatch_slow_ms", 500))
-        self.dispatch_hang_ms = int(data.get("dispatch_hang_ms", 10000))
         self.journal_capacity = int(data.get("journal_capacity", 65536))
         self.hi_max_bytes = int(data.get("hi_max_bytes", DEFAULT_MAX_FRAME_BYTES))
         self.max_frame_bytes = int(data.get("max_frame_bytes", DEFAULT_MAX_FRAME_BYTES))
@@ -217,7 +199,7 @@ class AgentConfig(object):
         if not math.isfinite(self.io_timeout_s) or self.io_timeout_s <= 0:
             raise AgentConfigError("io_timeout_s must be > 0")
 
-        self.resident_driver = self._parse_driver(data, resident)
+        self.resident_driver = self._parse_driver(data)
         self.resident_blocking = self.resident_driver == "blocking"
 
         self.connect_mode = data.get("connect_mode", "auto")
@@ -278,27 +260,21 @@ class AgentConfig(object):
             raise AgentConfigError("cancel_precheck must be 'off' or 'on_fail'")
         self.cancel_precheck = cp
 
-        tcm = data.get("trade_callback_mode", "hybrid" if resident and self.resident_driver != "timer" else "hooks")
+        tcm = data.get("trade_callback_mode", "hooks" if self.resident_driver == "timer" else "hybrid")
         if not isinstance(tcm, str) or tcm not in ("hooks", "hybrid", "cache_poll"):
             raise AgentConfigError("trade_callback_mode must be 'hooks', 'hybrid' or 'cache_poll'")
         self.trade_callback_mode = tcm
 
         # Resident pull-diff (Issue #4): synthesize order/trade events from get_trade_detail_data snapshots.
-        tpm = data.get("trade_pull_mode", "auto" if resident else "off")
+        tpm = data.get("trade_pull_mode", "auto")
         if not isinstance(tpm, str) or tpm not in ("off", "auto"):
             raise AgentConfigError("trade_pull_mode must be 'off' or 'auto'")
-        self.trade_pull_mode = tpm if resident else "off"
+        self.trade_pull_mode = tpm
         self.trade_pull_hot_ms = _opt_int(data, "trade_pull_hot_ms", 20, 5, 1000)
         self.trade_pull_open_ms = _opt_int(data, "trade_pull_open_ms", 80, 10, 1000)
         self.trade_pull_idle_ms = _opt_int(data, "trade_pull_idle_ms", 300, 20, 5000)
         self.trade_pull_gap_grace_s = _opt_float(data, "trade_pull_gap_grace_s", 3.0, 0.5, 60.0)
         self.trade_pull_place_unseen_s = _opt_float(data, "trade_pull_place_unseen_s", 10.0, 1.0, 600.0)
-
-        dt = data.get("download_thread", "main" if resident else "worker")
-        if not isinstance(dt, str) or dt not in ("worker", "main"):
-            raise AgentConfigError("download_thread must be 'worker' or 'main'")
-        # Resident mode never spawns qgw-dl: downloads always step inside the pump.
-        self.download_thread = "main" if resident else dt
 
         self.download_queue_max = _opt_int(data, "download_queue_max", 8, 1, 64)
         self.quote_release_budget_ms = _opt_int(data, "quote_release_budget_ms", 20, 1, 200)
@@ -324,12 +300,8 @@ class AgentConfig(object):
         self.quote_poll_interval_s = _opt_float(data, "quote_poll_interval_s", 0.2, 0.001, 60.0)
 
     @staticmethod
-    def _parse_driver(data, resident):
+    def _parse_driver(data):
         blocking = _opt_bool(data, "resident_blocking", True)
-        if not resident:
-            if "resident_driver" in data:
-                log.info("resident_driver ignored outside resident dispatch")
-            return None
         if "resident_driver" not in data:
             return "blocking" if blocking else "manual"
         driver = data["resident_driver"]
