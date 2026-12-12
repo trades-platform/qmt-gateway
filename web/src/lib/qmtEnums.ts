@@ -193,8 +193,6 @@ export const LOG_LEVEL: EnumTable = {
 
 export const DISPATCH_MODE: EnumTable = {
   resident: { label: "常驻单线程", tone: "muted" },
-  bridge: { label: "主线程桥接（旧版，已移除）", tone: "warn" },
-  direct: { label: "直连（旧版，已移除）", tone: "warn" },
 };
 
 export const RESIDENT_DRIVER: EnumTable = {
