@@ -164,7 +164,7 @@ async def test_p2_8_bench_hb_peak_excludes_hb_before() -> None:
         disp_busy_ms=500,
         gil_lag_p99_ms=99.0,
         last_cb_us=100,
-        mode="direct",
+        mode="resident",
         degraded=False,
     )
     hb_during = SimpleNamespace(
@@ -175,7 +175,7 @@ async def test_p2_8_bench_hb_peak_excludes_hb_before() -> None:
         disp_busy_ms=10,
         gil_lag_p99_ms=1.5,
         last_cb_us=200,
-        mode="direct",
+        mode="resident",
         degraded=False,
     )
     state = {"hb": hb_before, "hb_us": 1_000_000, "now_us": 1_000_100, "emit_during": False}

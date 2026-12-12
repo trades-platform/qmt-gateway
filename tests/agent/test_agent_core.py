@@ -45,7 +45,7 @@ class _DummyDt64(object):
 _DummyDt64.__name__ = "datetime64"
 
 
-def _make_cfg(agent_id="htsc-01", mode="direct", subscribe_thread="main"):
+def _make_cfg(agent_id="htsc-01"):
     return AgentConfig(
         {
             "agent_id": agent_id,
@@ -56,18 +56,12 @@ def _make_cfg(agent_id="htsc-01", mode="direct", subscribe_thread="main"):
                 {"broker_account_id": "8880001", "account_type": "STOCK"},
                 {"broker_account_id": "8880002", "account_type": "CREDIT"},
             ],
-            "dispatch_mode": mode,
-            "subscribe_thread": subscribe_thread,
-            "gil_switch_interval_s": None,
             "io_timeout_s": 0.2,
         }
     )
 
 
 class TestAgentCore(unittest.TestCase):
-    def setUp(self):
-        self._orig_switchinterval = sys.getswitchinterval()
-
     def tearDown(self):
         reg = getattr(sys, "_qgw_agents", None)
         runtimes = []
@@ -79,8 +73,6 @@ class TestAgentCore(unittest.TestCase):
         for rt in runtimes:
             rt.stop_sync("test_teardown", timeout_s=2.0)
         qmt_agent.shutdown_all("test_teardown")
-        if sys.getswitchinterval() != self._orig_switchinterval:
-            sys.setswitchinterval(self._orig_switchinterval)
 
     def test_agt_01_whitelist_methods(self):
         methods = set(list_methods().keys())

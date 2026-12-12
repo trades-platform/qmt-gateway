@@ -274,3 +274,25 @@ def test_con_08_required_non_nullable_zero_values_not_omitted() -> None:
             CODEC_JSON,
             RegisterDTO,
         )
+
+
+@pytest.mark.contract
+def test_con_09_dispatch_mode_wire_v1_compat() -> None:
+    """Protocol v1 RegisterDTO/HbAgentDTO accept both resident and frozen legacy labels."""
+    reg_env, reg_c = decode_envelope((GOLDEN_DIR / "frames" / "register.json").read_bytes())
+    reg_dto = decode_payload(reg_env.p, reg_c, RegisterDTO)
+    assert reg_dto.dispatch_mode == "bridge"
+    reg_dict = decode_payload_dict(reg_env.p, reg_c)
+    reg_res_raw = encode_envelope(
+        t="register", id=1, ts_us=1, codec=CODEC_JSON, p=dict(reg_dict, dispatch_mode="resident")
+    )
+    reg_res_env, reg_res_c = decode_envelope(reg_res_raw)
+    assert decode_payload(reg_res_env.p, reg_res_c, RegisterDTO).dispatch_mode == "resident"
+
+    hb_env, hb_c = decode_envelope((GOLDEN_DIR / "frames" / "hb_agent.json").read_bytes())
+    hb_dto = decode_payload(hb_env.p, hb_c, HbAgentDTO)
+    assert hb_dto.mode == "direct"
+    hb_dict = decode_payload_dict(hb_env.p, hb_c)
+    hb_res_raw = encode_envelope(t="hb", ts_us=1, codec=CODEC_JSON, p=dict(hb_dict, mode="resident"))
+    hb_res_env, hb_res_c = decode_envelope(hb_res_raw)
+    assert decode_payload(hb_res_env.p, hb_res_c, HbAgentDTO).mode == "resident"

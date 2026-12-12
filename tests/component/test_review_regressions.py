@@ -141,7 +141,7 @@ def _reg_payload(
         "codecs": ["json"],
         "agent_version": "1.0.0",
         "py_version": "3.6.8",
-        "dispatch_mode": "bridge",
+        "dispatch_mode": "resident",
         "caps": [],
         "missing_api": [],
         "aseq_head": 0,
@@ -163,7 +163,7 @@ def _hb_payload(**kw: Any) -> dict[str, Any]:
         "disp_busy_ms": 0,
         "gil_lag_p99_ms": 0.0,
         "last_cb_us": 0,
-        "mode": "bridge",
+        "mode": "resident",
         "degraded": False,
     }
     base.update(kw)
