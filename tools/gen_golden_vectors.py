@@ -91,7 +91,7 @@ def generate_frames() -> None:
                 codecs=["json", "msgpack"],
                 agent_version="1.0.0",
                 py_version="3.6.8",
-                dispatch_mode="bridge",
+                dispatch_mode="bridge",  # intentional frozen legacy v1 golden sample
                 caps=["msgpack", "get_market_data_ex"],
                 missing_api=[],
                 aseq_head=1834,
@@ -137,7 +137,7 @@ def generate_frames() -> None:
                 disp_busy_ms=0,
                 gil_lag_p99_ms=1.25,
                 last_cb_us=TS_US - 1000,
-                mode="direct",
+                mode="direct",  # intentional frozen legacy v1 golden sample
                 degraded=False,
             ),
         },
@@ -362,6 +362,7 @@ def generate_frames() -> None:
         (
             "sys.info",
             {},
+            # intentional frozen legacy v1 golden sample
             {"agent_id": "htsc-01", "provider": "htsc", "dispatch_mode": "direct"},
         ),
         (
@@ -791,7 +792,7 @@ def generate_sample_db(snap: OrderSnapshot, trade: TradeReport, ack: AckPayload)
             host="WIN-QMT-01",
             agent_version="1.0.0",
             py_version="3.6.8",
-            dispatch_mode="direct",
+            dispatch_mode="direct",  # intentional frozen legacy v1 golden sample
             now_us=TS_US,
         )
         repo.set_ingest_aseq(uow, "htsc-01", "5f0c1e8a9b0123456789abcdef012345", 1, 10, TS_US)
