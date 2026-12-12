@@ -292,11 +292,6 @@ class BondInfoRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     aseq_at: int = 0
 
 
-class CanCancelRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    cancellable: bool
-    aseq_at: int = 0
-
-
 class DownloadJobDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     job_id: str
     state: str
@@ -308,12 +303,4 @@ class DownloadJobDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     started_us: int | None = None
     finished_us: int | None = None
     deduped: bool = False
-    aseq_at: int = 0
-
-
-class SysLogsRespDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    records: list[list[Any]]
-    next_seq: int
-    dropped: int
-    log_mode: str
     aseq_at: int = 0

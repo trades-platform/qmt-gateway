@@ -33,7 +33,7 @@ def install_shutdown_signals(loop: asyncio.AbstractEventLoop, stop_event: asynci
                 signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(stop_event.set))
 
 
-def configure_event_loop_policy(cfg: GatewayConfig) -> None:
+def configure_event_loop_policy() -> None:
     """Use uvloop on Linux when available; Windows keeps the default Proactor loop (§15)."""
     if sys.platform != "win32":
         try:
@@ -68,7 +68,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = load_config(args.config)
-    configure_event_loop_policy(cfg)
+    configure_event_loop_policy()
     asyncio.run(run_gateway(cfg, allow_account_remap=args.allow_account_remap))
     return 0
 

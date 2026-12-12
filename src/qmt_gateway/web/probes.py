@@ -361,13 +361,8 @@ def _fmt_bar_ts(t_ms: int, period: str) -> str:
     return dt.strftime("%Y%m%d" if period == "1d" else "%Y%m%d %H:%M")
 
 
-def parse_kline_bars(table: dict[str, Any]) -> list[KBar]:
-    """Convert Agent dataframe_to_table dict to strictly ascending, deduplicated KBar list (§6.2)."""
-    return [bar for bar, _ in _parse_kline_bars_indexed(table)]
-
-
 def _parse_kline_bars_indexed(table: dict[str, Any]) -> list[tuple[KBar, int]]:
-    """parse_kline_bars plus each surviving bar's source row number (last duplicate wins)."""
+    """Convert dataframe_to_table dict to ascending deduplicated (KBar, source_row) pairs (§6.2; last dup wins)."""
     cols = [str(c) for c in (table.get("columns") or [])]
     index = list(table.get("index") or [])
     rows = list(table.get("rows") or [])
