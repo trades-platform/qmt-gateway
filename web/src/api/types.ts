@@ -61,7 +61,7 @@ export interface AgentView {
   connected: boolean;
   status: "ONLINE" | "DEGRADED" | "OFFLINE";
   transport: "tcp" | "npipe" | null;
-  dispatch_mode: "resident" | "bridge" | "direct" | null;
+  dispatch_mode: string | null;
   instance_id: string | null;
   link_epoch: number;
   instance_gen: number;

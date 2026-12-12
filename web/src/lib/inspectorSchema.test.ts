@@ -784,16 +784,17 @@ describe("sys.info：分组、API 路由表、泵统计", () => {
     expect(kvItem(k2, "missing_api")).toEqual({ text: "无", tone: "ok" });
   });
 
-  it("旧版 dispatch_mode 显示 warn；无 resident_driver 的旧载荷回退为破折号且保留透传字段", () => {
-    const legacyBridge = kv(view("sys.info", { ...FIXTURES["sys.info"], dispatch_mode: "bridge" }));
-    expect(kvItem(legacyBridge, "dispatch_mode")).toMatchObject({ tone: "warn", title: "bridge" });
+  it("未知/旧版 dispatch_mode 走 rawFallback 原样透传；无 resident_driver 的旧载荷回退为破折号且保留透传字段", () => {
+    const legacyBridgeVm = view("sys.info", { ...FIXTURES["sys.info"], dispatch_mode: "bridge" });
+    expect(kvItem(kv(legacyBridgeVm), "dispatch_mode")).toEqual({ text: "bridge", title: "bridge", tone: "muted" });
+    expect(kpi(legacyBridgeVm, "dispatch_mode")).toEqual({ text: "bridge", title: "bridge", tone: "muted" });
 
     const { resident_driver: _dropDriver, driver: _dropStats, ...rest } = FIXTURES["sys.info"];
     void _dropDriver;
     void _dropStats;
     const legacyPayload = { ...rest, dispatch_mode: "direct", subscribe_thread: "main" };
     const kLegacy = kv(view("sys.info", legacyPayload));
-    expect(kvItem(kLegacy, "dispatch_mode")).toMatchObject({ tone: "warn", title: "direct" });
+    expect(kvItem(kLegacy, "dispatch_mode")).toEqual({ text: "direct", title: "direct", tone: "muted" });
     expect(kvItem(kLegacy, "resident_driver")).toEqual({ text: "--" });
     expect(kLegacy.groups.some((g) => g.title === "驱动统计（driver）")).toBe(false);
     const extra = kLegacy.groups.find((g) => g.title === "其他字段");
