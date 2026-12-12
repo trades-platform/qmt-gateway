@@ -132,9 +132,7 @@ cfg_dict = {{
     "gateway_url": "tcp://127.0.0.1:1",
     "auth_token": "bundle_secret_token_must_be_at_least_32_characters_01",
     "accounts": [{{"broker_account_id": "8880001", "account_type": "STOCK"}}],
-    "dispatch_mode": "direct",
-    "subscribe_thread": "any",
-    "gil_switch_interval_s": None,
+    "resident_driver": "manual",
     "io_timeout_s": 0.2,
     "log_console_level": "OFF",
 }}

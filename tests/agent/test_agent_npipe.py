@@ -436,7 +436,7 @@ class TestSyncNamedPipeTransport(_NpipeTestBase):
         for i in range(5):
             self.assertEqual(t.recv_frame(), b"r%d" % i)
 
-    def test_np18_bridge_reader_writer_concurrent_with_close(self):
+    def test_np18_concurrent_reader_writer_with_cross_thread_close(self):
         name = _unique("np18")
         srv = self.server(name)
         t = self.client(name, max_frame_bytes=1 << 20)

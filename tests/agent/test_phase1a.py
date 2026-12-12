@@ -17,15 +17,15 @@ import unittest
 from unittest import mock
 
 import qmt_agent
-from qmt_agent import transport_npipe, transport_tcp
+from qmt_agent import codec as agent_codec, transport_npipe, transport_tcp
 from qmt_agent.backend import RealQmtBackend
-from qmt_agent.codec import decode_envelope
-from qmt_agent.compat import mono
+from qmt_agent.codec import decode_envelope, encode_envelope, msgpack_available
+from qmt_agent.compat import mono, now_us
 from qmt_agent.config import AgentConfig, AgentConfigError
 from qmt_agent.constants import (
     E_DEADLINE_EXCEEDED, E_INVALID_PARAM, JOURNAL_DISPATCHING, MSG_ORDER_ERROR, MSG_TRADE,
 )
-from qmt_agent.framing import ConnectError, FrameDecoder, recv_frame
+from qmt_agent.framing import ConnectError, FrameDecoder, encode_frame, recv_frame
 from qmt_agent.journal import DispatchJournal
 from qmt_agent.link import Conn
 from qmt_agent.methods import m_subscribe_quote, m_subscribe_whole_quote, m_unsubscribe_quote
@@ -202,7 +202,7 @@ class TestPhase1aRuntime(unittest.TestCase):
         self.assertFalse(any(call[0] == "unsubscribe" for call in host.calls))
 
     def test_aborted_quote_commit_survives_unsubscribe_failure(self):
-        rt, _ = self._runtime("bridge")
+        rt, _ = self._runtime()
         self._live(rt)
 
         def subscribe_single(symbol, period, callback):
@@ -224,36 +224,30 @@ class TestPhase1aRuntime(unittest.TestCase):
             self.assertEqual(unsub.call_args_list, [mock.call(9), mock.call(10)])
 
     def test_single_quote_sync_first_packet_generation_and_failed_reservation(self):
-        for mode in ("resident", "bridge", "direct"):
-            with self.subTest(mode=mode):
-                rt, host = self._runtime(mode)
-                self._live(rt)
-                with mock.patch.object(rt.link, "emit_quote_row") as emit:
-                    out = m_subscribe_quote(rt, {"symbols": [SYMBOL]})
-                    if rt.is_resident:
-                        rt.pump._drain_hook_quotes()
-                    self.assertEqual(out["subscribed"], {SYMBOL: 1})
-                    self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0])
+        rt, host = self._runtime()
+        self._live(rt)
+        with mock.patch.object(rt.link, "emit_quote_row") as emit:
+            out = m_subscribe_quote(rt, {"symbols": [SYMBOL]})
+            rt.pump._drain_hook_quotes()
+            self.assertEqual(out["subscribed"], {SYMBOL: 1})
+            self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0])
 
-                    first_cb = host.quote_callbacks[0]
-                    if rt.is_resident:
-                        first_cb({SYMBOL: {"lastPrice": 99}})
-                    m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
-                    first_cb({SYMBOL: {"lastPrice": 100}})
-                    m_subscribe_quote(rt, {"symbols": [SYMBOL]})
-                    first_cb({SYMBOL: {"lastPrice": 101}})
-                    if rt.is_resident:
-                        rt.pump._drain_hook_quotes()
-                    self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0, 2.0])
+            first_cb = host.quote_callbacks[0]
+            first_cb({SYMBOL: {"lastPrice": 99}})
+            m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
+            first_cb({SYMBOL: {"lastPrice": 100}})
+            m_subscribe_quote(rt, {"symbols": [SYMBOL]})
+            first_cb({SYMBOL: {"lastPrice": 101}})
+            rt.pump._drain_hook_quotes()
+            self.assertEqual([c[0][1][2] for c in emit.call_args_list], [1.0, 2.0])
 
-                    m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
-                    host.fail_quote = True
-                    self.assertIn(SYMBOL, m_subscribe_quote(rt, {"symbols": [SYMBOL]})["failed"])
-                    self.assertNotIn(SYMBOL, rt._quote_gen)
-                    self.assertNotIn(SYMBOL, rt._quote_pending)
-                    if rt.is_resident:
-                        rt.pump._drain_hook_quotes()
-                    self.assertEqual(emit.call_count, 2)
+            m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})
+            host.fail_quote = True
+            self.assertIn(SYMBOL, m_subscribe_quote(rt, {"symbols": [SYMBOL]})["failed"])
+            self.assertNotIn(SYMBOL, rt._quote_gen)
+            self.assertNotIn(SYMBOL, rt._quote_pending)
+            rt.pump._drain_hook_quotes()
+            self.assertEqual(emit.call_count, 2)
 
     def test_whole_quote_no_demand_and_bare_code_filter(self):
         class NoRead(dict):
@@ -263,35 +257,33 @@ class TestPhase1aRuntime(unittest.TestCase):
             def keys(self):
                 raise AssertionError("unexpected copy")
 
-        for mode in ("resident", "bridge"):
-            rt, host = self._runtime(mode)
-            conn = self._live(rt)
-            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": []})
-            first_cb = host.whole_callbacks[-1]
-            untouched = NoRead({SYMBOL: {"lastPrice": 99}})
-            with mock.patch.object(rt.link, "update_whole_quotes") as update:
-                first_cb(untouched)
-                update.assert_not_called()
-            self.assertFalse(rt._whole_latest)
-            self.assertIsNone(conn.sched.take_whole_inbox())
+        rt, host = self._runtime()
+        conn = self._live(rt)
+        m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": []})
+        first_cb = host.whole_callbacks[-1]
+        untouched = NoRead({SYMBOL: {"lastPrice": 99}})
+        with mock.patch.object(rt.link, "update_whole_quotes") as update:
+            first_cb(untouched)
+            update.assert_not_called()
+        self.assertFalse(rt._whole_latest)
+        self.assertIsNone(conn.sched.take_whole_inbox())
 
-            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL, "000002.SH", "000002.SZ"]})
-            first_cb({"600001": {"lastPrice": 3}, "000002": {"lastPrice": 4}, "000002.SZ": {"lastPrice": 5}})
-            if rt.is_resident:
-                rt.pump._drain_hook_quotes()
-            batch = conn.sched.take_whole_inbox()
-            with mock.patch.object(rt.link, "encode_quote_rows", return_value=b"encoded") as encode:
-                rt.link.whole_batch_payloads(conn, batch)
-                rows = encode.call_args[0][1]
-                self.assertEqual({row[0]: row[2] for row in rows}, {SYMBOL: 3, "000002.SZ": 5})
+        m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL, "000002.SH", "000002.SZ"]})
+        first_cb({"600001": {"lastPrice": 3}, "000002": {"lastPrice": 4}, "000002.SZ": {"lastPrice": 5}})
+        rt.pump._drain_hook_quotes()
+        batch = conn.sched.take_whole_inbox()
+        with mock.patch.object(rt.link, "encode_quote_rows", return_value=b"encoded") as encode:
+            rt.link.whole_batch_payloads(conn, batch)
+            rows = encode.call_args[0][1]
+            self.assertEqual({row[0]: row[2] for row in rows}, {SYMBOL: 3, "000002.SZ": 5})
 
-            m_subscribe_whole_quote(rt, {"codes": []})
-            m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL]})
-            with mock.patch.object(rt.link, "update_whole_quotes") as update:
-                first_cb(untouched)
-                update.assert_not_called()
-            self.assertFalse(rt._whole_latest)
-            self.assertIsNone(conn.sched.take_whole_inbox())
+        m_subscribe_whole_quote(rt, {"codes": []})
+        m_subscribe_whole_quote(rt, {"codes": ["SH"], "filter_symbols": [SYMBOL]})
+        with mock.patch.object(rt.link, "update_whole_quotes") as update:
+            first_cb(untouched)
+            update.assert_not_called()
+        self.assertFalse(rt._whole_latest)
+        self.assertIsNone(conn.sched.take_whole_inbox())
 
     def test_whole_quote_bulk_encodes_at_most_256_rows_per_pump_tick(self):
         rt, host = self._runtime()
@@ -317,37 +309,35 @@ class TestPhase1aRuntime(unittest.TestCase):
         self.assertEqual(len(conn.sched.take_whole_inbox(5000)), 4744)
 
     def test_foreign_accounts_all_event_types_hook_cache_and_pull(self):
-        for mode in ("resident", "bridge"):
-            for policy in ("configured", "all"):
-                with self.subTest(mode=mode, policy=policy):
-                    rt, host = self._runtime(mode, callback_account_filter=policy)
-                    self._live(rt)
-                    raw = {"accountID": "foreign", "account_type": "CREDIT", "stock_code": SYMBOL}
-                    own = dict(raw, accountID="acct-A", account_type="STOCK")
-                    with mock.patch.object(rt.link, "emit_reliable") as reliable:
-                        with mock.patch.object(rt.link, "emit_state") as state:
-                            rt.on_order(host, raw)
-                            rt.on_deal(host, raw)
-                            rt.on_order_error(host, raw, "error")
-                            rt.on_account(host, raw)
-                            rt.on_position(host, raw)
-                            rt.on_order(host, own)
-                            rt.on_account(host, own)
-                            if rt.is_resident:
-                                rt.process_hook_inbox(20)
-                            rt._emit_pull_order(rt._normalize_order(raw))
-                            rt._emit_pull_deal(rt._normalize_deal(raw))
-                            with mock.patch.object(rt.backend, "drain_callback_cache", return_value=[raw]):
-                                rt._drain_trade_callback_caches()
-                            if policy == "configured":
-                                self.assertEqual((reliable.call_count, state.call_count), (1, 1))
-                                self.assertEqual(rt.sys_info()["foreign_account_events"], 10)
-                            else:
-                                self.assertGreaterEqual(reliable.call_count, 6)
-                                self.assertEqual(state.call_count, 3)
-                                self.assertEqual(rt.foreign_account_events, 0)
-                    self.assertTrue(rt._owned_event({"broker_account_id": "acct-A"}))
-                    self.assertTrue(rt._owned_event({"account_type": "CREDIT"}))
+        for policy in ("configured", "all"):
+            with self.subTest(policy=policy):
+                rt, host = self._runtime(callback_account_filter=policy)
+                self._live(rt)
+                raw = {"accountID": "foreign", "account_type": "CREDIT", "stock_code": SYMBOL}
+                own = dict(raw, accountID="acct-A", account_type="STOCK")
+                with mock.patch.object(rt.link, "emit_reliable") as reliable:
+                    with mock.patch.object(rt.link, "emit_state") as state:
+                        rt.on_order(host, raw)
+                        rt.on_deal(host, raw)
+                        rt.on_order_error(host, raw, "error")
+                        rt.on_account(host, raw)
+                        rt.on_position(host, raw)
+                        rt.on_order(host, own)
+                        rt.on_account(host, own)
+                        rt.process_hook_inbox(20)
+                        rt._emit_pull_order(rt._normalize_order(raw))
+                        rt._emit_pull_deal(rt._normalize_deal(raw))
+                        with mock.patch.object(rt.backend, "drain_callback_cache", return_value=[raw]):
+                            rt._drain_trade_callback_caches()
+                        if policy == "configured":
+                            self.assertEqual((reliable.call_count, state.call_count), (1, 1))
+                            self.assertEqual(rt.sys_info()["foreign_account_events"], 10)
+                        else:
+                            self.assertGreaterEqual(reliable.call_count, 6)
+                            self.assertEqual(state.call_count, 3)
+                            self.assertEqual(rt.foreign_account_events, 0)
+                self.assertTrue(rt._owned_event({"broker_account_id": "acct-A"}))
+                self.assertTrue(rt._owned_event({"account_type": "CREDIT"}))
 
     def test_cache_poll_counts_foreign_cache_events_once(self):
         rt, host = self._runtime(trade_callback_mode="cache_poll")
@@ -445,10 +435,10 @@ class TestPhase1aRuntime(unittest.TestCase):
         self.assertFalse(rt._handle_order_error(reject, "error", source="cache"))
         self.assertEqual([entry[1] for entry in rt.link.retx], [MSG_ORDER_ERROR])
 
-    def test_readonly_coalescing_resident_bridge_ttl_and_config_opt_out(self):
-        for mode, enabled in (("resident", True), ("bridge", True), ("resident", False)):
-            with self.subTest(mode=mode, enabled=enabled):
-                rt, host = self._runtime(mode, readonly_coalesce=enabled)
+    def test_readonly_coalescing_ttl_and_config_opt_out(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                rt, host = self._runtime(readonly_coalesce=enabled)
                 conn = self._live(rt)
                 p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
                 dsp = rt.dispatcher
@@ -460,13 +450,8 @@ class TestPhase1aRuntime(unittest.TestCase):
                     dsp.submit(conn, _rpc_env(5, "query_account", dict(p, ttl_ms=True)))
                     dsp.submit(conn, _rpc_env(6, "query_positions", p))
                 with mock.patch("qmt_agent.dispatcher.mono", return_value=10.2):
-                    if rt.is_resident:
-                        while dsp.peek_resident() is not None:
-                            dsp.execute_resident(dsp.pop_resident())
-                    else:
-                        dsp.drain_bridge()
-                        for args in dsp._bridge_done_q:
-                            dsp._finish_item(*args)
+                    while dsp.peek_resident() is not None:
+                        dsp.execute_resident(dsp.pop_resident())
                 self.assertEqual(len([call for call in host.calls if call[0] == "query"]), 3 if enabled else 4)
                 queued = conn.sched.hi
                 responses = {msg["id"]: msg for msg in (decode_envelope(item[0][1])[0] for item in queued)}
@@ -474,6 +459,38 @@ class TestPhase1aRuntime(unittest.TestCase):
                 self.assertEqual(responses[1]["e"]["code"], E_DEADLINE_EXCEEDED)
                 self.assertEqual(responses[5]["e"]["code"], E_INVALID_PARAM)
                 self.assertEqual(responses[2]["p"], responses[3]["p"])
+
+    def test_resident_trade_rpc_runs_before_coalesced_reads(self):
+        rt, _ = self._runtime()
+        conn = self._live(rt)
+        dsp = rt.dispatcher
+        p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+        balance = [100]
+        calls = []
+
+        def query(*args):
+            calls.append("query")
+            return [{"m_dAvailable": balance[0]}]
+
+        def cancel(*args):
+            calls.append("cancel")
+            balance[0] -= 10
+            return True
+
+        for req_id in (1, 2):
+            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
+        dsp.submit(conn, _rpc_env(3, "cancel_order", dict(p, broker_order_id="B", cancel_key="C")))
+        for req_id in (4, 5):
+            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
+        with mock.patch.object(rt.backend, "get_trade_detail_data", side_effect=query):
+            with mock.patch.object(rt.backend, "cancel", side_effect=cancel):
+                while dsp.peek_resident() is not None:
+                    dsp.execute_resident(dsp.pop_resident())
+        self.assertEqual(calls, ["cancel", "query"])
+        responses = {msg["id"]: msg for msg in (decode_envelope(item[0][1])[0] for item in conn.sched.hi)}
+        self.assertEqual(set(responses), {1, 2, 3, 4, 5})
+        balances = {req_id: responses[req_id]["p"]["account"]["available"] for req_id in (1, 2, 4, 5)}
+        self.assertEqual(balances, {1: 90, 2: 90, 4: 90, 5: 90})
 
     def test_bridge_readonly_coalescing_does_not_cross_order(self):
         rt, _ = self._runtime("bridge")
@@ -640,6 +657,150 @@ class TestPhase1aRuntime(unittest.TestCase):
                 self.assertEqual(codec, "json")
                 self.assertEqual(register["t"], "register")
                 self.assertEqual(register["p"]["dispatch_mode"], "resident")
+
+    def test_resident_tcp_roundtrip_codec_ev_ack_and_reconnect_drops_stale_gen(self):
+        plugin = None
+        if not msgpack_available():
+            try:
+                import msgspec as _msgspec
+            except ImportError:
+                _msgspec = None
+            if _msgspec is not None:
+                class _MsgspecPlugin(object):
+                    @staticmethod
+                    def packb(obj, use_bin_type=True):
+                        return _msgspec.msgpack.encode(obj)
+
+                    @staticmethod
+                    def unpackb(data, raw=False, strict_map_key=True):
+                        return _msgspec.msgpack.decode(data)
+
+                plugin = _MsgspecPlugin
+        codecs_to_test = ["json", "msgpack"] if (msgpack_available() or plugin is not None) else ["json"]
+        for neg_codec in codecs_to_test:
+            with self.subTest(codec=neg_codec):
+                if neg_codec == "msgpack" and plugin is not None:
+                    patcher = mock.patch.object(agent_codec, "_msgpack", plugin)
+                    patcher.start()
+                    self.addCleanup(patcher.stop)
+                acct = "acct-" + neg_codec
+                listener = _Listener()
+                self.addCleanup(listener.close)
+                rt, host = self._boot(
+                    "tcp-rt-" + neg_codec,
+                    acct,
+                    codecs=["json", "msgpack"] if neg_codec == "msgpack" else ["json"],
+                    gateway_url="tcp://127.0.0.1:%d" % listener.port,
+                    reconnect={"base_s": 0.02, "cap_s": 0.05, "stable_reset_s": 2.0},
+                )
+
+                def pump_until(pred, timeout_s=2.0):
+                    deadline = mono() + timeout_s
+                    while mono() < deadline:
+                        if pred():
+                            return
+                        rt.pump_once(0.01)
+                    self.assertTrue(pred(), "condition not met before timeout")
+
+                def read_matching(peer, expected_t, timeout_s=2.0):
+                    peer.settimeout(0.05)
+                    deadline = mono() + timeout_s
+                    while mono() < deadline:
+                        rt.pump_once(0.01)
+                        try:
+                            raw = recv_frame(peer, MAX_FRAME, lambda: False)
+                        except socket.timeout:
+                            continue
+                        env, c = decode_envelope(raw)
+                        if env["t"] == expected_t:
+                            return env, c
+                    self.fail("did not receive frame type %r" % (expected_t,))
+
+                # 1. Connect and JSON register
+                pump_until(lambda: rt.pump.conn is not None)
+                peer1 = listener.accept()
+                self.addCleanup(peer1.close)
+                reg1, reg_codec = read_matching(peer1, "register")
+                self.assertEqual(reg_codec, "json")
+                self.assertEqual(reg1["p"]["dispatch_mode"], "resident")
+
+                # 2. Fake register_ack negotiating codec, max_frame_bytes, link_epoch
+                ack1 = {
+                    "v": 1,
+                    "t": "register_ack",
+                    "id": reg1["id"],
+                    "ts_us": now_us(),
+                    "p": {
+                        "session_id": "sess-1",
+                        "instance_gen": 1,
+                        "codec": neg_codec,
+                        "max_frame_bytes": 262144,
+                        "hb_interval_ms": 5000,
+                        "hb_timeout_ms": 20000,
+                        "last_aseq": 0,
+                        "link_epoch": 11,
+                    },
+                }
+                peer1.sendall(encode_frame(encode_envelope(ack1, codec="json")))
+                pump_until(lambda: rt.pump.conn is not None and rt.pump.conn.live)
+                conn1 = rt.pump.conn
+                self.assertEqual(conn1.codec, neg_codec)
+                self.assertEqual(conn1.max_frame_bytes, 262144)
+                self.assertEqual(conn1.sid, 11)
+
+                # 3. RPC roundtrip (sys.ping + query_account) in negotiated codec
+                peer1.sendall(encode_frame(encode_envelope(_rpc_env(10, "sys.ping", {}, sid=11), codec=neg_codec)))
+                resp_ping, c_ping = read_matching(peer1, "rpc_resp")
+                self.assertEqual(c_ping, neg_codec)
+                self.assertEqual(resp_ping["id"], 10)
+                self.assertTrue(resp_ping["p"]["pong"])
+
+                params = {"broker_account_id": acct, "account_type": "STOCK"}
+                q_req = encode_envelope(_rpc_env(11, "query_account", params, sid=11), codec=neg_codec)
+                peer1.sendall(encode_frame(q_req))
+                resp_q, c_q = read_matching(peer1, "rpc_resp")
+                self.assertEqual(c_q, neg_codec)
+                self.assertEqual(resp_q["id"], 11)
+                self.assertIn("account", resp_q["p"])
+                queries_before_disconnect = len([c for c in host.calls if c[0] == "query"])
+
+                # 4. Reliable event + ev_ack advances acked_aseq
+                rt.link.emit_reliable("order", {"broker_account_id": acct, "account_type": "STOCK"})
+                seq = rt.link.aseq
+                self.assertGreater(seq, 0)
+                ev_env, c_ev = read_matching(peer1, "order")
+                self.assertEqual(c_ev, neg_codec)
+                self.assertEqual(ev_env["aseq"], seq)
+                ev_ack = {"v": 1, "t": "ev_ack", "ts_us": now_us(), "p": {"aseq": seq}}
+                peer1.sendall(encode_frame(encode_envelope(ev_ack, codec=neg_codec)))
+                pump_until(lambda: rt.link.acked_aseq >= seq)
+                self.assertEqual(rt.link.acked_aseq, seq)
+
+                # 5. Queue gen-1 work, drop connection, verify reconnect drops stale gen-1 work
+                rt.dispatcher.submit(conn1, _rpc_env(99, "query_account", params, sid=11))
+                self.assertEqual(rt.dispatcher.queue_depth(), 1)
+                peer1.close()
+                listener.conn = None
+                pump_until(lambda: rt.pump.conn is None)
+                self.assertEqual(rt.dispatcher.queue_depth(), 0)
+                self.assertEqual(len([c for c in host.calls if c[0] == "query"]), queries_before_disconnect)
+
+                # 6. Reconnect gen-2 and confirm fresh RPC succeeds without executing stale gen-1 item
+                pump_until(lambda: rt.pump.conn is not None and rt.pump.conn.gen > conn1.gen)
+                peer2 = listener.accept()
+                self.addCleanup(peer2.close)
+                reg2, reg2_codec = read_matching(peer2, "register")
+                self.assertEqual(reg2_codec, "json")
+                self.assertEqual(reg2["p"]["dispatch_mode"], "resident")
+                ack2 = dict(ack1, id=reg2["id"], p=dict(ack1["p"], session_id="sess-2", last_aseq=seq, link_epoch=12))
+                peer2.sendall(encode_frame(encode_envelope(ack2, codec="json")))
+                pump_until(lambda: rt.pump.conn is not None and rt.pump.conn.live and rt.pump.conn.sid == 12)
+                peer2.sendall(encode_frame(encode_envelope(_rpc_env(20, "sys.ping", {}, sid=12), codec=neg_codec)))
+                resp_ping2, c_ping2 = read_matching(peer2, "rpc_resp")
+                self.assertEqual(c_ping2, neg_codec)
+                self.assertEqual(resp_ping2["id"], 20)
+                self.assertTrue(resp_ping2["p"]["pong"])
+                self.assertEqual(len([c for c in host.calls if c[0] == "query"]), queries_before_disconnect)
 
 
 class TestOrderCallbackCache(unittest.TestCase):

@@ -143,6 +143,7 @@ def _reg_payload(
     instance_id: str = "inst-1",
     accounts: list[dict[str, str]] | None = None,
     codecs: list[str] | None = None,
+    dispatch_mode: str = "resident",
 ) -> dict[str, Any]:
     return {
         "agent_id": agent_id,
@@ -153,7 +154,7 @@ def _reg_payload(
         "codecs": codecs if codecs is not None else ["json", "msgpack"],
         "agent_version": "1.0.0",
         "py_version": "3.6.8",
-        "dispatch_mode": "bridge",
+        "dispatch_mode": dispatch_mode,
         "caps": [],
         "missing_api": [],
         "aseq_head": 0,
@@ -175,7 +176,7 @@ def _hb_payload(**overrides: Any) -> dict[str, Any]:
         "disp_busy_ms": 0,
         "gil_lag_p99_ms": 0.0,
         "last_cb_us": 0,
-        "mode": "bridge",
+        "mode": "resident",
         "degraded": False,
     }
     base.update(overrides)
@@ -528,3 +529,35 @@ def test_link_churn_tracker_cooldown_settlement() -> None:
 
     off = LinkChurnTracker(enabled=False, threshold=1, clock=clock)
     assert off.record_loss("a", lifetime_s=0.0) == ChurnVerdict(0, False, False, 0)
+
+
+@pytest.mark.parametrize("dispatch_mode", ["resident", "bridge", "direct"])
+async def test_gateway_accepts_resident_and_legacy_dispatch_modes(tmp_path: Path, dispatch_mode: str) -> None:
+    """Protocol v1 compatibility: Gateway accepts register and heartbeat carrying resident or legacy labels."""
+    clock = FakeClock()
+    cfg = _make_gw_config(tmp_path / f"gw_mode_{dispatch_mode}.db", scheme="tcp")
+    svc = await GatewayService.start(cfg, clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False)
+    url = svc.bound_addresses[0]
+    cl = _ScriptedClient(url)
+    try:
+        await cl.connect()
+        cl.send(t=MSG_REGISTER, id=1, p=_reg_payload(dispatch_mode=dispatch_mode))
+        ack, _ = await cl.recv_type(MSG_REGISTER_ACK)
+        assert ack.t == MSG_REGISTER_ACK
+        await _wait_until(lambda: svc._app.agents.current_link("htsc-01") is not None)
+        cl.send(t=MSG_HB, p=_hb_payload(mode=dispatch_mode))
+        await _wait_until(
+            lambda: (
+                (lnk := svc._app.agents.current_link("htsc-01")) is not None
+                and lnk.latest_hb is not None
+                and lnk.latest_hb.mode == dispatch_mode
+            )
+        )
+        link = svc._app.agents.current_link("htsc-01")
+        assert link is not None and link.latest_hb is not None
+        assert link.latest_hb.mode == dispatch_mode
+        assert svc.agents_status()[0].last_hb is not None
+        assert svc.agents_status()[0].last_hb.mode == dispatch_mode
+    finally:
+        cl.close()
+        await svc.stop()
