@@ -565,17 +565,9 @@ class AgentRuntime(object):
             return
         self._started = True
 
-        iv = self.config.gil_switch_interval_s
-        if iv is not None and not self.is_resident:
-            if sys.platform == "win32":
-                # CPython win32 condvar.h truncates (DWORD)(us/1000); <1ms becomes 0ms busy-poll storm.
-                iv = max(iv, 0.001)
-            try:
-                sys.setswitchinterval(iv)
-            except Exception:
-                pass
-
         self._setup_logging()
+        if self.config.ignored_keys:
+            self.log.warning("ignored removed config keys: %s", ", ".join(self.config.ignored_keys))
         cancel_result, self._supersede_cancel_result = self._supersede_cancel_result, None
         if cancel_result is not None:
             self.log.info("supersede timer cancel id=%s old=%s new=%s", *cancel_result)
@@ -683,8 +675,6 @@ class AgentRuntime(object):
                 "resident mode with trade_callback_mode='hooks': trade events rely on opportunistic hooks only"
             )
         self._register_callback()
-        if self.config.bridge_pump_symbols:
-            self.log.info("bridge_pump_symbols ignored in resident mode (quotes use get_full_tick fallback)")
         self.main_timer = False
         self.main_timer_reused = False
         self.link.on_whole_row = self._on_whole_row
@@ -783,7 +773,7 @@ class AgentRuntime(object):
         if deadline is not None:
             self._timer_chores(deadline, throttled)
             return
-        if self.downloader is not None and self.config.download_thread == "main":
+        if self.downloader is not None:
             self._guard("download_step", self.downloader.step_main)
         if self.orphans_pending():
             self._guard(
@@ -1447,7 +1437,7 @@ class AgentRuntime(object):
             "agent_version": AGENT_VERSION,
             "py_version": py_version_str(),
             "dispatch_mode": self.config.dispatch_mode,
-            "subscribe_thread": self.config.subscribe_thread,
+            "subscribe_thread": "main",
             "boot_us": self.boot_us,
             "aseq_head": self.link.aseq_head(),
             "missing_api": list(self.missing_api),

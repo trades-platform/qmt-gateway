@@ -570,7 +570,7 @@ class ResidentPump(object):
                 # Wake in time to enforce partial_frame_timeout even when pump_interval_s > io_timeout_s.
                 deadlines.append(dec.partial_since + self.config.io_timeout_s - now)
         dl = rt.downloader
-        if root is None and dl is not None and rt.config.download_thread == "main":
+        if root is None and dl is not None:
             # Download steps only run in chores (heap empty); a due step must not force 0ms waits while a heavy
             # RPC is deferred, otherwise the pump would busy-spin for the whole deferral window.
             due = dl.next_main_step_due()

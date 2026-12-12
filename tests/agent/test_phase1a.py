@@ -31,7 +31,7 @@ from qmt_agent.link import Conn
 from qmt_agent.methods import m_subscribe_quote, m_subscribe_whole_quote, m_unsubscribe_quote
 from qmt_agent.ordercache import OrderCallbackCache
 from qmt_agent.resolver import ApiResolver
-from qmt_agent.sched import OutboundBuffer, ThreadedDualPriorityScheduler
+from qmt_agent.sched import OutboundBuffer
 from qmt_agent.transport_npipe import SyncNamedPipeTransport
 from qmt_agent.transport_tcp import SyncTcpTransport
 from tests.agent.fake_npfs import FakeAgentPipeIo, FakeNpfs, FakePipeServer
@@ -116,33 +116,31 @@ class TestPhase1aRuntime(unittest.TestCase):
         self.addCleanup(rt.stop_sync)
         return rt, host
 
-    def _runtime(self, mode="resident", **overrides):
+    def _runtime(self, **overrides):
         host = _Host()
         options = _overrides("acct-A")
         options.update(overrides)
-        cfg = AgentConfig(_cfg("phase1a-unregistered", dispatch_mode=mode, **options))
+        cfg = AgentConfig(_cfg("phase1a-unregistered", **options))
         ns = {"get_trade_detail_data": host.get_trade_detail_data}
         rt = qmt_agent.AgentRuntime(cfg, RealQmtBackend(host, ApiResolver(host, ns), ns, cfg))
-        if rt.is_resident:
-            rt.start()
-            self.addCleanup(rt.stop_sync)
+        rt.start()
+        self.addCleanup(rt.stop_sync)
         return rt, host
 
     def _live(self, rt, gen=1, sid=7):
         transport = mock.Mock()
         transport.send_nonblocking.side_effect = lambda data: len(data)
         transport.recv_some.return_value = None
-        sched = OutboundBuffer() if rt.is_resident else ThreadedDualPriorityScheduler()
+        sched = OutboundBuffer()
         conn = Conn(gen, transport, sched, MAX_FRAME)
         conn.live = True
         conn.sid = sid
         rt.link.current = conn
-        if rt.is_resident:
-            rt.pump.conn = conn
-            rt.pump.transport = transport
-            rt.pump.decoder = FrameDecoder(MAX_FRAME)
-            rt.pump.next_hb_due = mono() + 100
-            rt.pump.next_quote_poll = mono() + 100
+        rt.pump.conn = conn
+        rt.pump.transport = transport
+        rt.pump.decoder = FrameDecoder(MAX_FRAME)
+        rt.pump.next_hb_due = mono() + 100
+        rt.pump.next_quote_poll = mono() + 100
         return conn
 
     def test_config_defaults_validation_and_capabilities(self):
@@ -168,38 +166,6 @@ class TestPhase1aRuntime(unittest.TestCase):
         caps = rt.link._build_register_envelope()["p"]["caps"]
         self.assertNotIn("readonly_coalesce", caps)
         self.assertIn("readonly_ttl", caps)
-
-    def test_bridge_pump_quote_drains_before_subscribe_and_after_unsubscribe(self):
-        rt, host = self._runtime("bridge", bridge_pump_symbols=[SYMBOL])
-        # Run the startup subscription path; drive Dispatcher explicitly without background I/O.
-        with mock.patch.object(rt, "_setup_logging"), mock.patch.object(rt.link, "start"):
-            with mock.patch("qmt_agent.threading.Thread"):
-                rt.start()
-        self.assertEqual(len(host.quote_callbacks), 1)
-        conn = self._live(rt)
-        dsp = rt.dispatcher
-        params = {"broker_account_id": "acct-A", "account_type": "STOCK"}
-        data = {SYMBOL: {"lastPrice": 10}}
-        callback = host.quote_callbacks[0]
-        with mock.patch.object(rt.link, "emit_quote_row") as emit:
-            dsp.submit(conn, _rpc_env(1, "query_account", params))
-            rt.make_single_quote_cb(SYMBOL, rt._pump_quote_gen[SYMBOL] - 1)(data)
-            self.assertFalse(dsp._bridge_done_q)
-
-            callback(data)
-            self.assertEqual([args[0].req_id for args in dsp._bridge_done_q], [1])
-            emit.assert_not_called()
-
-            self.assertEqual(m_subscribe_quote(rt, {"symbols": [SYMBOL]})["subscribed"], {SYMBOL: 1})
-            callback(data)
-            self.assertEqual(emit.call_args[0][1][2], 10)
-
-            self.assertEqual(m_unsubscribe_quote(rt, {"symbols": [SYMBOL]})["unsubscribed"], [SYMBOL])
-            dsp.submit(conn, _rpc_env(2, "query_account", params))
-            callback(data)
-            self.assertEqual([args[0].req_id for args in dsp._bridge_done_q], [1, 2])
-            emit.assert_called_once()
-        self.assertFalse(any(call[0] == "unsubscribe" for call in host.calls))
 
     def test_aborted_quote_commit_survives_unsubscribe_failure(self):
         rt, _ = self._runtime()
@@ -492,39 +458,6 @@ class TestPhase1aRuntime(unittest.TestCase):
         balances = {req_id: responses[req_id]["p"]["account"]["available"] for req_id in (1, 2, 4, 5)}
         self.assertEqual(balances, {1: 90, 2: 90, 4: 90, 5: 90})
 
-    def test_bridge_readonly_coalescing_does_not_cross_order(self):
-        rt, _ = self._runtime("bridge")
-        conn = self._live(rt)
-        dsp = rt.dispatcher
-        p = {"broker_account_id": "acct-A", "account_type": "STOCK"}
-        balance = [100]
-        calls = []
-
-        def query(*args):
-            calls.append("query")
-            return [{"m_dAvailable": balance[0]}]
-
-        def cancel(*args):
-            calls.append("cancel")
-            balance[0] -= 10
-            return True
-
-        for req_id in (1, 2):
-            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
-        dsp.submit(conn, _rpc_env(3, "cancel_order", dict(p, broker_order_id="B", cancel_key="C")))
-        for req_id in (4, 5):
-            dsp.submit(conn, _rpc_env(req_id, "query_account", p))
-        with mock.patch.object(rt.backend, "get_trade_detail_data", side_effect=query):
-            with mock.patch.object(rt.backend, "cancel", side_effect=cancel):
-                self.assertEqual(dsp.drain_bridge(budget_ms=1000), 3)
-        self.assertEqual(calls, ["query", "cancel", "query"])
-        balances = {
-            item.req_id: result["account"]["available"]
-            for item, ok, result, _, _, _ in dsp._bridge_done_q
-            if ok and item.req_id != 3
-        }
-        self.assertEqual(balances, {1: 100, 2: 100, 4: 90, 5: 90})
-
     def test_readonly_groups_do_not_cross_connection_generation_or_sid(self):
         rt, host = self._runtime()
         first = self._live(rt, gen=11)
@@ -623,17 +556,6 @@ class TestPhase1aRuntime(unittest.TestCase):
         # Context identity, not the owner token, distinguishes a live same-ID collision.
         third, _ = self._boot("rerun", owner_tag="same-module#2")
         self.assertIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in third._pending_alerts])
-
-    def test_stopping_bridge_predecessor_does_not_warn_of_collision(self):
-        skip_logging = mock.patch.object(qmt_agent.AgentRuntime, "_setup_logging")
-        skip_link = mock.patch.object(qmt_agent.AgentLink, "start")
-        with skip_logging, skip_link, mock.patch("qmt_agent.threading.Thread"):
-            old, old_host = self._boot("stopping-rerun", dispatch_mode="bridge", owner_tag="same-module#1")
-            old.begin_shutdown()
-            self.assertIs(qmt_agent._get_process_registry()[old.config.agent_id], old)
-            new, new_host = self._boot("stopping-rerun", owner_tag="same-module#2")
-        self.assertIsNot(old_host, new_host)
-        self.assertNotIn("DUPLICATE_LOCAL_AGENT_ID", [alert[0] for alert in new._pending_alerts])
 
     def test_resident_connect_mode_loopback_register_and_default_blocking(self):
         for mode in ("nonblocking", "auto", "blocking"):
