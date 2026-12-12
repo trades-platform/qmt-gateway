@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
-"""RPC Dispatcher: direct (priority heap + QMT_API_LOCK) and bridge (M-thread drain) (Py3.6, §5.3-5.6)."""
+"""RPC dispatcher for the resident pump: whitelist, fencing, journal, priority heap, readonly coalescing (Py3.6)."""
 
-from collections import deque
 import heapq
 import json
 import logging
@@ -70,70 +69,21 @@ class _DispatchItem(object):
 
 
 class Dispatcher(object):
-    """Executes whitelisted RPC methods with session epoch fencing, deduplication, and watchdog."""
+    """Executes whitelisted RPC methods with session epoch fencing, deduplication, and priority scheduling."""
 
     def __init__(self, runtime, logger=None):
         self.rt = runtime
         self.log = logger if logger is not None else log
         self.config = runtime.config
         self.journal = DispatchJournal(capacity=self.config.journal_capacity)
-        self.api_lock = threading.RLock()
 
-        self._stopping = False
         self._seq = 0
-
-        # Direct-mode priority heap & response-encoding queue (used for bridge results too)
-        self._dir_cv = threading.Condition(threading.Lock())
-        self._dir_heap = []
-        self._bridge_done_q = deque()
-
-        # Bridge-mode M-thread queue
-        self._br_lock = threading.Lock()
-        self._br_queue = deque()
-
-        # Per-execution-slot watchdog state so direct & bridge threads never clobber each other (Opus P1-6)
-        self._busy_lock = threading.Lock()
-        self._busy_slots = {}  # slot_name -> [since_mono, method_name, slow_alerted_bool]
-        self.degraded = False
-
-    def stop(self):
-        self._stopping = True
-        with self._dir_cv:
-            self._dir_cv.notify_all()
+        self._lock = threading.Lock()
+        self._heap = []
 
     def queue_depth(self):
-        with self._dir_cv:
-            d = len(self._dir_heap)
-        with self._br_lock:
-            b = len(self._br_queue)
-        return d + b
-
-    def busy_ms(self):
-        now_m = mono()
-        with self._busy_lock:
-            if not self._busy_slots:
-                return 0
-            return max(int((now_m - info[0]) * 1000) for info in self._busy_slots.values())
-
-    def check_watchdog(self):
-        """Called periodically by qgw-hb. Returns (slow_alert_info_or_none, degraded_bool)."""
-        slow_info = None
-        now_m = mono()
-        with self._busy_lock:
-            if not self._busy_slots:
-                self.degraded = False
-                return None, False
-            any_hang = False
-            for slot, info in self._busy_slots.items():
-                elapsed_ms = int((now_m - info[0]) * 1000)
-                if elapsed_ms >= self.config.dispatch_slow_ms and not info[2]:
-                    info[2] = True
-                    if slow_info is None:
-                        slow_info = {"method": info[1], "slot": slot, "elapsed_ms": elapsed_ms}
-                if elapsed_ms >= self.config.dispatch_hang_ms:
-                    any_hang = True
-            self.degraded = any_hang
-            return slow_info, self.degraded
+        with self._lock:
+            return len(self._heap)
 
     def _fence_ok(self, conn, req_sid):
         if conn.sid == 0 or not conn.live or conn.closed:
@@ -143,7 +93,7 @@ class Dispatcher(object):
         return self.rt.link.is_current_live(conn)
 
     def submit(self, conn, env):
-        """Called on qgw-link reader thread; MUST return in O(1) without blocking."""
+        """Called on the pump thread; MUST return in O(1) without blocking."""
         req_id = env.get("id")
         method = env.get("m")
         req_sid = env.get("sid")
@@ -206,7 +156,6 @@ class Dispatcher(object):
         ttl_ms = params.get("ttl_ms")
         deadline_mono = (mono() + ttl_ms / 1000.0) if ttl_ms is not None else None
 
-        use_bridge = self._should_use_bridge(spec)
         item = _DispatchItem(
             spec.prio,
             0,
@@ -218,64 +167,46 @@ class Dispatcher(object):
             jkey,
             deadline_mono,
         )
-        if spec.coalesce and self.config.readonly_coalesce and (use_bridge or self.config.dispatch_mode == "resident"):
+        if spec.coalesce and self.config.readonly_coalesce:
             param_key = json.dumps({k: v for k, v in params.items() if k != "ttl_ms"}, sort_keys=True)
             item.coalesce_key = (spec.name, param_key, conn.gen, req_sid)
-        if use_bridge:
-            with self._br_lock:
-                if len(self._br_queue) >= QUEUE_MAX_SIZE:
-                    self._abort_queued_journal(jkey, JOURNAL_DROPPED_STALE)
-                    self._send_err(conn, req_id, E_BUSY, "bridge queue full")
-                    return
-                self._br_queue.append(item)
-        else:
-            with self._dir_cv:
-                if len(self._dir_heap) >= QUEUE_MAX_SIZE:
-                    self._abort_queued_journal(jkey, JOURNAL_DROPPED_STALE)
-                    self._send_err(conn, req_id, E_BUSY, "dispatch queue full")
-                    return
-                self._seq += 1
-                item.seq = self._seq
-                heapq.heappush(self._dir_heap, (item.prio, item.seq, item))
-                self._dir_cv.notify()
+        with self._lock:
+            if len(self._heap) >= QUEUE_MAX_SIZE:
+                self._abort_queued_journal(jkey, JOURNAL_DROPPED_STALE)
+                self._send_err(conn, req_id, E_BUSY, "dispatch queue full")
+                return
+            self._seq += 1
+            item.seq = self._seq
+            heapq.heappush(self._heap, (item.prio, item.seq, item))
 
-    def _should_use_bridge(self, spec):
-        if self.config.dispatch_mode == "resident":
-            return False
-        if self.config.dispatch_mode == "bridge":
-            return True
-        if spec.affinity == "main" and self.config.subscribe_thread == "main":
-            return True
-        return False
-
-    # ---- Resident single-thread pump API (Issue #4): heap is drained in-place by the init thread ----
+    # ---- Resident single-thread pump API: heap is drained in-place by the pump thread ----
 
     def peek_resident(self, min_prio=None):
         """Return the highest-priority queued item without removing it (None when empty)."""
-        with self._dir_cv:
-            if not self._dir_heap:
+        with self._lock:
+            if not self._heap:
                 return None
             if min_prio is None:
-                return self._dir_heap[0][2]
-            entry = min((e for e in self._dir_heap if e[0] >= min_prio), default=None)
+                return self._heap[0][2]
+            entry = min((e for e in self._heap if e[0] >= min_prio), default=None)
             return None if entry is None else entry[2]
 
     def pop_resident(self, seq=None):
-        with self._dir_cv:
-            if not self._dir_heap:
+        with self._lock:
+            if not self._heap:
                 return None
             if seq is None:
-                _p, _s, item = heapq.heappop(self._dir_heap)
+                _p, _s, item = heapq.heappop(self._heap)
             else:
-                idx = next((i for i, entry in enumerate(self._dir_heap) if entry[1] == seq), None)
+                idx = next((i for i, entry in enumerate(self._heap) if entry[1] == seq), None)
                 if idx is None:
                     return None
-                _p, _s, item = self._dir_heap.pop(idx)
-                heapq.heapify(self._dir_heap)
+                _p, _s, item = self._heap.pop(idx)
+                heapq.heapify(self._heap)
             if item.coalesce_key is not None:
                 skipped = []
-                for _ in range(min(COALESCE_SCAN_LIMIT, len(self._dir_heap))):
-                    entry = heapq.heappop(self._dir_heap)
+                for _ in range(min(COALESCE_SCAN_LIMIT, len(self._heap))):
+                    entry = heapq.heappop(self._heap)
                     peer = entry[2]
                     if peer.coalesce_key == item.coalesce_key:
                         item.duplicates.append(peer)
@@ -285,13 +216,13 @@ class Dispatcher(object):
                     if peer.prio > item.prio:
                         break
                 for entry in skipped:
-                    heapq.heappush(self._dir_heap, entry)
+                    heapq.heappush(self._heap, entry)
             return item
 
     def execute_resident(self, item):
         """Execute one RPC synchronously on the pump thread and enqueue its response; returns elapsed ms."""
         t0 = mono()
-        outcomes = self._invoke_coalesced(item, "resident")
+        outcomes = self._invoke_coalesced(item)
         elapsed_ms = (mono() - t0) * 1000.0
         for target, outcome in outcomes:
             self._finish_item(target, *outcome)
@@ -327,21 +258,11 @@ class Dispatcher(object):
     def on_conn_lost(self, conn_gen):
         """Mark queued-but-unstarted items from dead conn_gen as DROPPED_STALE and notify waiters (§5.5, P2-8)."""
         dropped_items = []
-        with self._dir_cv:
-            for _prio, _seq, item in self._dir_heap:
+        with self._lock:
+            for _prio, _seq, item in self._heap:
                 if item.conn_gen == conn_gen:
                     item.cancelled = True
                     dropped_items.append(item)
-        with self._br_lock:
-            kept = deque()
-            while self._br_queue:
-                item = self._br_queue.popleft()
-                if item.conn_gen == conn_gen:
-                    item.cancelled = True
-                    dropped_items.append(item)
-                else:
-                    kept.append(item)
-            self._br_queue = kept
 
         if dropped_items:
             ts = now_us()
@@ -374,80 +295,9 @@ class Dispatcher(object):
         except Exception as exc:
             self._send_err(conn, req_id, classify_host_exc(exc), "%s: %s" % (type(exc).__name__, str(exc)[:500]))
 
-    def run_dispatch_loop(self):
-        """Main loop of qgw-dispatch thread: runs direct RPCs and encodes bridge RPC results."""
-        while not self._stopping:
-            bridge_res = None
-            item = None
-            with self._dir_cv:
-                while not self._stopping and not self._bridge_done_q and not self._dir_heap:
-                    self._dir_cv.wait(0.2)
-                if self._stopping:
-                    break
-                if self._bridge_done_q:
-                    bridge_res = self._bridge_done_q.popleft()
-                elif self._dir_heap:
-                    _p, _s, item = heapq.heappop(self._dir_heap)
-
-            if bridge_res is not None:
-                self._finish_item(*bridge_res)
-            elif item is not None:
-                self._execute_direct(item)
-
-    def drain_bridge(self, budget_ms=None):
-        """Called on QMT M thread at end of callbacks and qgw_bridge_tick (§5.3, Opus P1-6)."""
-        if budget_ms is None:
-            budget_ms = self.config.bridge_drain_budget_ms
-        deadline = mono() + (budget_ms / 1000.0)
-        need_api_lock = self.config.dispatch_mode == "direct"
-        executed = 0
-        while True:
-            with self._br_lock:
-                if not self._br_queue:
-                    break
-                item = self._br_queue.popleft()
-                if item.coalesce_key is not None:
-                    skipped = []
-                    for _ in range(min(COALESCE_SCAN_LIMIT, len(self._br_queue))):
-                        peer = self._br_queue.popleft()
-                        if peer.coalesce_key == item.coalesce_key:
-                            item.duplicates.append(peer)
-                        else:
-                            skipped.append(peer)
-                            # Keep the FIFO boundary: a later read must see an intervening order RPC.
-                            if peer.prio < item.prio:
-                                break
-                    self._br_queue.extendleft(reversed(skipped))
-
-            if need_api_lock:
-                # In direct mode, serialize M-thread affinity=main calls with qgw-dispatch via QMT_API_LOCK
-                # using a short bounded timeout so M-thread is never blocked indefinitely (Opus P1-6).
-                rem_s = max(0.001, min(0.005, deadline - mono()))
-                acquired = self.api_lock.acquire(True, rem_s)
-                if not acquired:
-                    with self._br_lock:
-                        self._br_queue.appendleft(item)
-                    break
-                try:
-                    outcomes = self._invoke_coalesced(item, "bridge")
-                finally:
-                    self.api_lock.release()
-            else:
-                outcomes = self._invoke_coalesced(item, "bridge")
-
-            # Hand pure dict result to qgw-dispatch for encoding & frame size checking (§5.9)
-            if outcomes:
-                with self._dir_cv:
-                    self._bridge_done_q.extend((target,) + outcome for target, outcome in outcomes)
-                    self._dir_cv.notify()
-            executed += 1
-            if mono() >= deadline:
-                break
-        return executed
-
-    def _invoke_coalesced(self, item, slot):
+    def _invoke_coalesced(self, item):
         if not item.duplicates:
-            outcome = self._invoke_item(item, acquire_api_lock=False, slot=slot)
+            outcome = self._invoke_item(item)
             return [(item, outcome)] if outcome[0] is not None else []
         now = mono()
         result = None
@@ -459,18 +309,13 @@ class Dispatcher(object):
                 outcome = (False, None, E_DEADLINE_EXCEEDED, "ttl expired before dispatch", None)
             else:
                 if result is None:
-                    result = self._invoke_item(target, acquire_api_lock=False, slot=slot, dispatch_mono=now)
+                    result = self._invoke_item(target, dispatch_mono=now)
                 outcome = result
             outcomes.append((target, outcome))
         return outcomes
 
-    def _execute_direct(self, item):
-        ok, result, err_code, err_msg, err_data = self._invoke_item(item, acquire_api_lock=True, slot="dispatch")
-        if ok is not None:
-            self._finish_item(item, ok, result, err_code, err_msg, err_data)
-
-    def _invoke_item(self, item, acquire_api_lock, slot="dispatch", dispatch_mono=None):
-        """Execute a single RPC item. Returns (ok_bool_or_none_if_skipped, result, err_code, err_msg, err_data)."""
+    def _invoke_item(self, item, dispatch_mono=None):
+        """Execute a single RPC item. Returns (ok_bool, result, err_code, err_msg, err_data)."""
         if item.cancelled or not self._fence_ok(item.conn, item.sid):
             if item.journal_key is not None and item.spec.name == "place_order":
                 with self.journal.lock:
@@ -500,25 +345,8 @@ class Dispatcher(object):
                     je.state = JOURNAL_DISPATCHING
                     je.t_start_us = now_us()
 
-        with self._busy_lock:
-            self._busy_slots[slot] = [mono(), item.spec.name, False]
-
         try:
-            if acquire_api_lock:
-                with self.api_lock:
-                    if item.deadline_mono is not None and mono() >= item.deadline_mono:
-                        if item.journal_key is not None:
-                            with self.journal.lock:
-                                je = self.journal.get(item.journal_key)
-                                if je is not None:
-                                    je.state = JOURNAL_DEADLINE
-                                    je.err_code = E_DEADLINE_EXCEEDED
-                                    je.err_msg = "ttl expired before dispatch"
-                                    je.t_done_us = now_us()
-                        return (False, None, E_DEADLINE_EXCEEDED, "ttl expired before dispatch", None)
-                    res = item.spec.fn(self.rt, item.params)
-            else:
-                res = item.spec.fn(self.rt, item.params)
+            res = item.spec.fn(self.rt, item.params)
             return (True, res, None, None, None)
         except RpcError as exc:
             return (False, None, exc.code, exc.msg, exc.data)
@@ -528,11 +356,6 @@ class Dispatcher(object):
             if self.config.debug_tracebacks:
                 data = {"traceback": traceback.format_exc()[:2048]}
             return (False, None, classify_host_exc(exc), msg, data)
-        finally:
-            with self._busy_lock:
-                self._busy_slots.pop(slot, None)
-                if not self._busy_slots:
-                    self.degraded = False
 
     def _finish_item(self, item, ok, result, err_code, err_msg, err_data):
         waiters = []

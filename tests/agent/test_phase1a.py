@@ -184,7 +184,6 @@ class TestPhase1aRuntime(unittest.TestCase):
                 result = m_subscribe_quote(rt, {"symbols": [SYMBOL]})
                 self.assertEqual(result["subscribed"], {})
                 self.assertNotIn(SYMBOL, rt._quote_gen)
-                self.assertNotIn(SYMBOL, rt._quote_pending)
             with mock.patch.object(rt.backend, "subscribe_whole_quote", side_effect=subscribe_whole):
                 self.assertIsNone(m_subscribe_whole_quote(rt, {"codes": ["SH"]})["sub_id"])
             self.assertEqual(unsub.call_args_list, [mock.call(9), mock.call(10)])
@@ -211,7 +210,6 @@ class TestPhase1aRuntime(unittest.TestCase):
             host.fail_quote = True
             self.assertIn(SYMBOL, m_subscribe_quote(rt, {"symbols": [SYMBOL]})["failed"])
             self.assertNotIn(SYMBOL, rt._quote_gen)
-            self.assertNotIn(SYMBOL, rt._quote_pending)
             rt.pump._drain_hook_quotes()
             self.assertEqual(emit.call_count, 2)
 

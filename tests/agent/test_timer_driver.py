@@ -674,7 +674,7 @@ class TestTimerDriver(unittest.TestCase):
                                    spec=SimpleNamespace(name="test"))
 
         def enqueue(seq, prio):
-            heapq.heappush(disp._dir_heap, (prio, seq, make(seq, prio)))
+            heapq.heappush(disp._heap, (prio, seq, make(seq, prio)))
 
         enqueue(1, 0)
         enqueue(2, 3)
@@ -697,7 +697,7 @@ class TestTimerDriver(unittest.TestCase):
                 for seq in range(quota + 2):
                     item = SimpleNamespace(seq=seq, prio=prio, cancelled=(seq == 0), coalesce_key=None,
                                            spec=SimpleNamespace(name="test"))
-                    heapq.heappush(disp._dir_heap, (prio, seq, item))
+                    heapq.heappush(disp._heap, (prio, seq, item))
                 with mock.patch.object(disp, "execute_resident", return_value=0) as execute:
                     # The lean case has exhausted its budget before dispatch and still owes one live urgent RPC.
                     rt.pump._run_timer_rpcs(self.now if lean else self.now + 0.005, lean)

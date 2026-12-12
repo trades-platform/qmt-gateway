@@ -567,8 +567,7 @@ class RealQmtBackend(QmtBackend):
             has_cache = all(self._resolver.has(api) for api in _CB_CACHE_API.values())
             if self._cfg.trade_callback_mode in ("hybrid", "cache_poll") and has_cache:
                 caps.add("trade_callback_cache")
-            if self._cfg.dispatch_mode == "resident":
-                caps.add("resident_pump")
+            caps.add("resident_pump")
             if self._cfg.x_layer_enabled:
                 caps.add("x_layer")
         return sorted(caps)

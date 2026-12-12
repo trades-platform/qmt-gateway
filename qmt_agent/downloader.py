@@ -69,18 +69,16 @@ class _DownloadJob(object):
 
 
 class DownloadWorker(object):
-    """Runs download_history_data jobs asynchronously without holding api_lock or watchdog slots (D-13)."""
+    """Queued history-download jobs stepped incrementally on the resident pump thread (D-13)."""
 
     def __init__(self, rt):
         self._rt = rt
         self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
         self._queue = deque()
         self._active = None
         self._jobs = {}  # job_id -> _DownloadJob (queued/running)
         self._finished = OrderedDict()  # job_id -> _DownloadJob (max _FINISHED_JOB_CAP)
         self._client_ids = OrderedDict()  # client_job_id -> job_id (max _CLIENT_JOB_DEDUP_CAP)
-        self._thread = None
         self._stopping = False
         self._last_main_step_mono = -1e9
 
@@ -108,20 +106,8 @@ class DownloadWorker(object):
         while len(self._finished) > _FINISHED_JOB_CAP:
             self._finished.popitem(last=False)
 
-    def _ensure_worker_thread_locked(self):
-        return
-        if self._thread is not None and self._thread.is_alive():
-            return
-        t = threading.Thread(
-            target=self._worker_loop,
-            name="qgw-dl-%s" % self._rt.config.agent_id,
-            daemon=True,
-        )
-        self._thread = t
-        t.start()
-
     def submit(self, symbols, period, start, end, client_job_id=None):
-        with self._cv:
+        with self._lock:
             if client_job_id is not None:
                 prev_id = self._client_ids.get(client_job_id)
                 if prev_id is not None:
@@ -145,8 +131,6 @@ class DownloadWorker(object):
                 self._client_ids.move_to_end(client_job_id)
                 while len(self._client_ids) > _CLIENT_JOB_DEDUP_CAP:
                     self._client_ids.popitem(last=False)
-            self._ensure_worker_thread_locked()
-            self._cv.notify_all()
             return {
                 "job_id": job.job_id,
                 "state": job.state,
@@ -198,40 +182,8 @@ class DownloadWorker(object):
             job.state = "PARTIAL"
         self._archive_locked(job)
 
-    def _worker_loop(self):
-        while True:
-            with self._cv:
-                while not self._stopping and not self._queue:
-                    self._cv.wait(0.5)
-                if self._stopping:
-                    break
-                job = self._queue.popleft()
-                if job.state == "CANCELLED":
-                    continue
-                job.state = "RUNNING"
-                job.started_us = now_us()
-                self._active = job
-
-            for sym in job.symbols:
-                with self._lock:
-                    if self._stopping:
-                        break
-                    job.current_symbol = sym
-                err_entry = self._run_one_symbol(job, sym)
-                with self._lock:
-                    if err_entry is not None:
-                        job.failed_count += 1
-                        if len(job.failed) < _FAILED_CAP:
-                            job.failed.append(err_entry)
-                    job.done += 1
-
-            with self._lock:
-                self._finalize_job_locked(job)
-                if self._active is job:
-                    self._active = None
-
     def step_main(self):
-        """Fallback M-thread download execution (download_thread='main'): max 1 symbol every >=200ms."""
+        """Incremental pump-thread download execution: max 1 symbol every >=200ms."""
         now_m = mono()
         if (now_m - self._last_main_step_mono) < _MAIN_STEP_INTERVAL_S:
             return
@@ -255,16 +207,7 @@ class DownloadWorker(object):
             sym = job.symbols[job._idx]
             job.current_symbol = sym
 
-        acquired = False
-        if self._rt.config.dispatch_mode == "direct":
-            acquired = self._rt.dispatcher.api_lock.acquire(False)
-            if not acquired:
-                return
-        try:
-            err_entry = self._run_one_symbol(job, sym)
-        finally:
-            if acquired:
-                self._rt.dispatcher.api_lock.release()
+        err_entry = self._run_one_symbol(job, sym)
 
         self._last_main_step_mono = mono()
         with self._lock:
@@ -280,7 +223,7 @@ class DownloadWorker(object):
                     self._active = None
 
     def stop(self):
-        with self._cv:
+        with self._lock:
             self._stopping = True
             ts = now_us()
             while self._queue:
@@ -288,4 +231,3 @@ class DownloadWorker(object):
                 job.state = "CANCELLED"
                 job.finished_us = ts
                 self._archive_locked(job)
-            self._cv.notify_all()

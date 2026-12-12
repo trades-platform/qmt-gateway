@@ -100,7 +100,7 @@ def orderError_callback(ContextInfo, orderArgs, errMsg):
     qmt_agent.on_order_error(ContextInfo, orderArgs, errMsg, agent_id=_AGENT_ID, rt=_RT)
 
 
-def qgw_bridge_tick(ContextInfo):
+def qgw_bridge_tick(ContextInfo):  # legacy name; host ABI
     qmt_agent.on_timer_tick(ContextInfo, agent_id=_AGENT_ID, rt=_RT)
 
 

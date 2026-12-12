@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""SyncTransport SPI and blocking SyncTcpTransport (Python 3.6 compatible, §3.3, §3.5)."""
+"""SyncTransport SPI and SyncTcpTransport (Python 3.6 compatible, §3.3, §3.5)."""
 
 import errno
 import logging
@@ -10,10 +10,7 @@ from qmt_agent.compat import mono
 from qmt_agent.constants import PREAUTH_MAX_FRAME_BYTES
 from qmt_agent.framing import (
     ConnectError,
-    FrameError,
     TransportClosed,
-    encode_frame,
-    recv_frame,
 )
 from qmt_agent.sockopts import apply_tcp_sockopts
 
@@ -68,11 +65,11 @@ def is_transient_socket_error(exc):
 
 
 class SyncTransport(object):
-    """Single-connection, one-shot synchronous transport SPI (§3.3).
+    """Single-connection, one-shot resident transport SPI (§3.3).
 
-    - recv_frame: called only by reader thread (qgw-link).
-    - send_frame: called only by dedicated writer thread (qgw-writer-<gen>).
-    - close: callable from any thread, idempotent, unblocks recv_frame/send_frame.
+    - connect / begin_connect / poll_connect / extend_connect_deadline: driven on the pump thread.
+    - recv_some / send_nonblocking: driven single-threaded by the resident pump.
+    - close: callable from any thread, idempotent, unblocks a pump blocked in recv_some/connect.
     """
 
     def connect(self, timeout_s):
@@ -87,16 +84,19 @@ class SyncTransport(object):
     def extend_connect_deadline(self, delta_s):
         """Allow a resident pump to credit time spent off the host thread."""
 
-    def send_frame(self, payload):
+    def recv_some(self, timeout_s, max_bytes=65536):
         raise NotImplementedError
 
-    def recv_frame(self):
+    def send_nonblocking(self, data):
         raise NotImplementedError
 
     def close(self, reason):
         raise NotImplementedError
 
     def set_max_frame_bytes(self, n):
+        raise NotImplementedError
+
+    def is_closed(self):
         raise NotImplementedError
 
 
@@ -339,38 +339,6 @@ class SyncTcpTransport(SyncTransport):
         if n <= 0:
             raise ValueError("max_frame_bytes must be positive")
         self._max_frame_bytes = int(n)
-
-    def send_frame(self, payload):
-        sock = self._sock
-        if self._closed or sock is None:
-            raise TransportClosed(self._close_reason or "closed")
-        try:
-            framed = encode_frame(payload, max_frame_bytes=self._max_frame_bytes)
-        except FrameError as exc:
-            self.close("bad_outbound_frame")
-            raise TransportClosed(str(exc))
-
-        try:
-            sock.sendall(framed)
-        except socket.timeout:
-            self.close("send_timeout")
-            raise TransportClosed("send_timeout")
-        except OSError as exc:
-            self.close("send_error")
-            raise TransportClosed("send error: %s" % exc)
-
-    def recv_frame(self):
-        sock = self._sock
-        if self._closed or sock is None:
-            raise TransportClosed(self._close_reason or "closed")
-        try:
-            return recv_frame(sock, self._max_frame_bytes, self._is_closed)
-        except FrameError as exc:
-            self.close("bad_frame")
-            raise TransportClosed(str(exc))
-
-    def _is_closed(self):
-        return self._closed
 
     def _set_timeout(self, sock, timeout_s):
         if self._cur_timeout != timeout_s:
