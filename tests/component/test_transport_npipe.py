@@ -28,6 +28,7 @@ from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.npipe import (
     RX_CREDIT,
     NpipeClientTransport,
+    NpipePeerSession,
     NpipeReactor,
     NpipeServerTransport,
     RxCredit,
@@ -775,6 +776,68 @@ async def test_exact_lo_watermark_write_does_not_stall_lo_frames(fake_env: NpEnv
         await _wait_until(lambda: len(h.disconnects) == 1)
     finally:
         await srv.stop()
+
+
+async def test_npipe_nonpositive_write_watermarks_rejected_without_leaks(fake_env: NpEnv) -> None:
+    """NpipeServerTransport and NpipeClientTransport reject nonpositive watermarks with zero leaked resources."""
+    npfs = fake_env.npfs
+    assert npfs is not None
+    name = _name("bad-wm")
+    ep = Endpoint.parse(f"npipe://./pipe/{name}")
+    before_threads = {t.name for t in threading.enumerate() if t.name.startswith("qgw-")}
+    limiter = ConnectionLimiter(
+        max_total=8,
+        max_preauth=8,
+        max_per_ip=8,
+        ban_max_failures=5,
+        ban_window_s=60.0,
+        ban_duration_s=300.0,
+    )
+
+    bad_opts = (
+        TransportOptions(lo_write_watermark=0),
+        TransportOptions(lo_write_watermark=-1),
+        TransportOptions(hi_write_watermark=0),
+        TransportOptions(hi_write_watermark=-1),
+    )
+    for bad in bad_opts:
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            NpipeServerTransport(ep, bad, _Handler(), backend_factory=fake_env.backend_factory())
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            NpipeClientTransport(ep, bad, _ClientHandler(), backend_factory=fake_env.backend_factory())
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            NpipePeerSession(bad, _Handler(), limiter)
+
+    assert npfs.open_handles() == []
+    assert [p for p in npfs.ports.values() if not p.closed] == []
+    assert {t.name for t in threading.enumerate() if t.name.startswith("qgw-")} == before_threads
+
+    # Also verify start() and connect() fail before opening handles/ports/threads even if opts are swapped later.
+    srv_mut = NpipeServerTransport(ep, TransportOptions(), _Handler(), backend_factory=fake_env.backend_factory())
+    srv_mut.opts = TransportOptions(lo_write_watermark=0)
+    with pytest.raises(ValueError, match="write_watermark must be > 0"):
+        await srv_mut.start()
+    assert srv_mut.reactor is None
+    assert npfs.open_handles() == []
+    assert [p for p in npfs.ports.values() if not p.closed] == []
+
+    srv_ok = fake_env.server(name, _Handler())
+    await srv_ok.start()
+    try:
+        cli_mut = NpipeClientTransport(
+            ep, TransportOptions(), _ClientHandler(), backend_factory=fake_env.backend_factory()
+        )
+        cli_mut._opts = TransportOptions(hi_write_watermark=0)
+        handles_before = len(npfs.open_handles())
+        ports_before = sum(1 for p in npfs.ports.values() if not p.closed)
+        with pytest.raises(ValueError, match="write_watermark must be > 0"):
+            await cli_mut.connect(1.0)
+        assert cli_mut.reactor is None
+        assert len(npfs.open_handles()) == handles_before
+        assert sum(1 for p in npfs.ports.values() if not p.closed) == ports_before
+    finally:
+        await srv_ok.stop()
+    assert {t.name for t in threading.enumerate() if t.name.startswith("qgw-")} == before_threads
 
 
 async def test_last_instance_is_anchored_while_replacements_fail(fake_env: NpEnv) -> None:
