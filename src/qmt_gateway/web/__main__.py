@@ -93,7 +93,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     cfg = load_config(args.config)
-    configure_event_loop_policy(cfg)
+    configure_event_loop_policy()
     static_dir = Path(args.static_dir) if args.static_dir else None
     asyncio.run(
         _run(
