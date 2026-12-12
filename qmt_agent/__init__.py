@@ -1236,7 +1236,6 @@ class AgentRuntime(object):
             "agent_version": AGENT_VERSION,
             "py_version": py_version_str(),
             "dispatch_mode": "resident",
-            "subscribe_thread": "main",
             "boot_us": self.boot_us,
             "aseq_head": self.link.aseq_head(),
             "missing_api": list(self.missing_api),

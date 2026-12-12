@@ -193,8 +193,14 @@ export const LOG_LEVEL: EnumTable = {
 
 export const DISPATCH_MODE: EnumTable = {
   resident: { label: "常驻单线程", tone: "muted" },
-  bridge: { label: "主线程桥接", tone: "muted" },
-  direct: { label: "直连", tone: "muted" },
+  bridge: { label: "主线程桥接（旧版，已移除）", tone: "warn" },
+  direct: { label: "直连（旧版，已移除）", tone: "warn" },
+};
+
+export const RESIDENT_DRIVER: EnumTable = {
+  blocking: { label: "阻塞常驻（init 内循环）", tone: "muted" },
+  manual: { label: "手动泵（pump_once）", tone: "muted" },
+  timer: { label: "定时器驱动", tone: "accent" },
 };
 
 export const LOG_MODE: EnumTable = {

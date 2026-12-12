@@ -92,13 +92,14 @@ const FIXTURES = {
   "sys.ping": { pong: true, instance_id: "abcdef0123456789", aseq_at: 4321 },
   "sys.info": {
     agent_id: "qmt-a", provider: "qmt", instance_id: "abcdef0123456789", agent_version: "2.3.0", py_version: "3.6.8",
-    dispatch_mode: "resident", subscribe_thread: "main", boot_us: OBS_US, aseq_head: 99, missing_api: ["get_etf_info"],
+    dispatch_mode: "resident", resident_driver: "blocking", boot_us: OBS_US, aseq_head: 99, missing_api: ["get_etf_info"],
     active_quote_subs: ["510300.SH", "000001.SZ"], whole_quote_active: false, log_mode: "memory", log_error: null,
     log_ring_dropped: 3, api_layers: { order_stock: "C:order_stock", passorder: "G:passorder", get_full_tick: "CTX:get_full_tick" },
     x_layer_enabled: false, orphan_subs_pending: 0, orphan_subs_reclaimed: 2, orphan_subs_discarded: 0,
     boot_inline_unsub_us: 1234, main_timer: true, main_timer_reused: false, download_queue: 0,
     trade_callback_mode: "push", lease_gen: 7,
     pump: { ticks: 1000, rpcs_executed: 50, pump_jitter_p99_ms: 1.25, rx_bytes: 204_800, running: true, connected: true, disconnects: 1, last_disconnect_reason: "eof" },
+    driver: { kind: "blocking", ticks: 1000, gate_skips: 0, reentry_skips: 2 },
     gateway_url_active: "tcp://127.0.0.1:8781", transport_failovers: 0,
   },
   "sys.dispatch_status": {
@@ -756,21 +757,47 @@ describe("sys.info：分组、API 路由表、泵统计", () => {
     expect(filterRows(t.rows, "passorder", null)).toHaveLength(1);
   });
 
-  it("pump 8 字段展开；pump=null 显示未启用；缺失 API 红色芯片；caps 缺省不显示", () => {
+  it("pump 8 字段展开；driver 统计分组；pump=null 显示未启用；缺失 API 红色芯片；caps 缺省不显示", () => {
     const k = kv(view("sys.info"));
-    expect(k.groups.map((g) => g.title)).toEqual(["身份与运行", "日志与任务队列", "行情订阅与孤儿回收", "能力与缺失", "常驻泵统计（pump）"]);
+    expect(k.groups.map((g) => g.title)).toEqual([
+      "身份与运行",
+      "日志与任务队列",
+      "行情订阅与孤儿回收",
+      "能力与缺失",
+      "常驻泵统计（pump）",
+      "驱动统计（driver）",
+    ]);
     expect(k.groups[4]!.items).toHaveLength(8);
     expect(kvItem(k, "pump_jitter_p99_ms").text).toBe("1.25 ms");
     expect(kvItem(k, "rx_bytes").text).toBe("204,800 B");
     const miss = kvItem(k, "missing_api");
     expect(miss.chips!.map((c) => [c.text, c.tone])).toEqual([["get_etf_info", "danger"]]);
     expect(kvItem(k, "dispatch_mode")).toMatchObject({ text: "常驻单线程", title: "resident" });
+    expect(kvItem(k, "resident_driver")).toMatchObject({ text: "阻塞常驻（init 内循环）", title: "blocking" });
+    expect(k.groups[5]!.items.some((i) => i.rawKey === "driver.ticks")).toBe(true);
     expect(kvItem(k, "log_ring_dropped").tone).toBe("warn");
     expect(k.groups.flatMap((g) => g.items).some((i) => i.rawKey === "caps")).toBe(false);
-    const k2 = kv(view("sys.info", { ...FIXTURES["sys.info"], pump: null, caps: ["x"], missing_api: [] }));
+    const k2 = kv(view("sys.info", { ...FIXTURES["sys.info"], pump: null, driver: null, caps: ["x"], missing_api: [] }));
     expect(kvItem(k2, "pump").text).toBe("未启用（pump=null）");
+    expect(k2.groups.some((g) => g.title === "驱动统计（driver）")).toBe(false);
     expect(kvItem(k2, "caps").chips).toHaveLength(1);
     expect(kvItem(k2, "missing_api")).toEqual({ text: "无", tone: "ok" });
+  });
+
+  it("旧版 dispatch_mode 显示 warn；无 resident_driver 的旧载荷回退为破折号且保留透传字段", () => {
+    const legacyBridge = kv(view("sys.info", { ...FIXTURES["sys.info"], dispatch_mode: "bridge" }));
+    expect(kvItem(legacyBridge, "dispatch_mode")).toMatchObject({ tone: "warn", title: "bridge" });
+
+    const { resident_driver: _dropDriver, driver: _dropStats, ...rest } = FIXTURES["sys.info"];
+    void _dropDriver;
+    void _dropStats;
+    const legacyPayload = { ...rest, dispatch_mode: "direct", subscribe_thread: "main" };
+    const kLegacy = kv(view("sys.info", legacyPayload));
+    expect(kvItem(kLegacy, "dispatch_mode")).toMatchObject({ tone: "warn", title: "direct" });
+    expect(kvItem(kLegacy, "resident_driver")).toEqual({ text: "--" });
+    expect(kLegacy.groups.some((g) => g.title === "驱动统计（driver）")).toBe(false);
+    const extra = kLegacy.groups.find((g) => g.title === "其他字段");
+    expect(extra?.items.some((i) => i.rawKey === "subscribe_thread" && i.value.text === "main")).toBe(true);
   });
 });
 
