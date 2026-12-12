@@ -53,7 +53,7 @@ from qmt_gateway.transport.spi import (
     ServerTransport,
     TransportOptions,
 )
-from qmt_gateway.transport.tcp import TcpPeerSession, _TcpClientProtocol
+from qmt_gateway.transport.tcp import TcpPeerSession, _TcpClientProtocol, _write_buffer_limits
 
 log = logging.getLogger("qmt_gateway.transport.npipe")
 
@@ -1032,9 +1032,10 @@ class NpipeServerTransport(ServerTransport):
         clock: Clock | None = None,
         backend_factory: BackendFactory | None = None,
     ) -> None:
-        super().__init__(ep, opts, handler)
         if ep.scheme != "npipe" or not ep.path:
             raise ValueError(f"not an npipe endpoint: {ep.raw!r}")
+        _write_buffer_limits(opts)
+        super().__init__(ep, opts, handler)
         self._clock = clock or SystemClock()
         self.limiter = limiter or ConnectionLimiter(
             max_total=opts.max_total_connections,
@@ -1056,6 +1057,7 @@ class NpipeServerTransport(ServerTransport):
         return self._reactor
 
     async def start(self) -> None:
+        _write_buffer_limits(self.opts)
         loop = asyncio.get_running_loop()
         reactor = NpipeReactor(
             pipe_name=self.ep.path,
@@ -1184,6 +1186,7 @@ class NpipeClientTransport(ClientTransport):
     ) -> None:
         if ep.scheme != "npipe" or not ep.path:
             raise ValueError(f"not an npipe endpoint: {ep.raw!r}")
+        _write_buffer_limits(opts)
         self._ep = ep
         self._opts = opts
         self._handler = handler
@@ -1198,7 +1201,9 @@ class NpipeClientTransport(ClientTransport):
         return self._reactor
 
     async def connect(self, timeout_s: float) -> None:
+        _write_buffer_limits(self._opts)
         loop = asyncio.get_running_loop()
+        proto = _TcpClientProtocol(self._opts, self._handler)
         backend = self._backend_factory()
         reactor = NpipeReactor(
             pipe_name=self._ep.path,
@@ -1230,7 +1235,6 @@ class NpipeClientTransport(ClientTransport):
                 pass
             raise
         tr = _NpipeStreamTransport(reactor, cid, credit, {"peername": (self._ep.pipe_path, 0), "socket": None})
-        proto = _TcpClientProtocol(self._opts, self._handler)
         tr.set_protocol(proto)
         self._reactor = reactor
         self._tr = tr
