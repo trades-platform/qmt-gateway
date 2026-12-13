@@ -5,6 +5,13 @@ Computes the static AST transitive import closure of ``qmt_gateway.sdk`` directl
 target modules or consulting ambient ``find_spec``), fails closed if the closure drifts from ``EXPECTED_SDK_MODULES``
 or introduces forbidden/dynamic/non-msgspec dependencies, and builds a reproducible ``py3-none-any`` wheel whose
 shipped Python files are byte-identical to ``src/``.
+
+Dynamic-import AST detection covers direct and aliased ``import_module``, ``__import__``, and
+``importlib.{util,machinery}`` loaders (indirect forms such as ``__builtins__.__import__``, ``pkgutil.resolve_name``,
+``runpy.run_module``, arbitrary variable rebinding, ``getattr``, and ``exec`` are outside AST static detection and are
+guarded by the 40-module pin plus code review). ``Requires-Python`` is validated against a narrow 3-part final-release
+CPython grammar (``major[.minor[.micro]]`` and 1–2 segment ``.*`` wildcards, no pre/post/dev/local/epoch tags) with
+exact half-open interval floor (``>=3.11``) and satisfiability checks over ``(major, minor, micro)`` triples.
 """
 
 from __future__ import annotations
@@ -240,15 +247,17 @@ def _attr_chain(node: ast.Attribute) -> tuple[str, ...] | None:
 
 
 def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
-    """Detect known dynamic-import and loader forms (importlib, importlib.util/machinery, builtins, with aliases).
+    """Detect direct & aliased ``import_module``, ``__import__``, and ``importlib.{util,machinery}`` loaders.
 
     Covers ``import importlib [as il]`` (``import_module``/``__import__``/``reload`` and chained ``util``/``machinery``
     loader APIs), ``from importlib import import_module/__import__/reload/util/machinery [as ...]``,
     ``import importlib.util [as iu]`` / ``import importlib.machinery [as im]`` and ``from importlib.{util,machinery}``
     loader APIs (``spec_from_file_location``, ``spec_from_loader``, ``module_from_spec``, ``LazyLoader``,
     ``SourceFileLoader``, etc.), ``exec_module``/``load_module`` when ``importlib`` is imported, ``import builtins
-    [as bi]``, ``from builtins import __import__ [as g]``, and bare ``__import__``. Arbitrary computed execution
-    (``getattr``, ``exec``, custom import hooks) is outside AST static detection and must be caught in review.
+    [as bi]``, ``from builtins import __import__ [as g]``, and bare ``__import__``. Indirect forms
+    (``__builtins__.__import__``, ``pkgutil.resolve_name``, ``runpy.run_module``, ``x = importlib`` rebinding,
+    ``getattr``, ``exec``, custom import hooks) are outside AST static detection and guarded by the 40-module pin
+    and code review.
     """
     importlib_aliases: set[str] = set()
     importlib_util_aliases: set[str] = set()
@@ -495,15 +504,6 @@ def _read_init_version(init_py: Path) -> str:
     return found[0]
 
 
-_VersionCmpKey = tuple[
-    int,
-    tuple[int, ...],
-    tuple[int, str, int],
-    tuple[int, int],
-    tuple[int, int],
-]
-
-
 @dataclass(frozen=True)
 class _Pep440Version:
     epoch: int
@@ -512,31 +512,16 @@ class _Pep440Version:
     post: int | None = None
     dev: int | None = None
 
-    @property
-    def trimmed_release(self) -> tuple[int, ...]:
-        trimmed = list(self.release)
-        while trimmed and trimmed[-1] == 0:
-            trimmed.pop()
-        return tuple(trimmed)
-
-    @property
-    def cmp_key(self) -> _VersionCmpKey:
-        if self.pre is None and self.post is None and self.dev is not None:
-            pre_key = (-1, "", 0)
-        elif self.pre is None:
-            pre_key = (1, "", 0)
-        else:
-            pre_key = (0, self.pre[0], self.pre[1])
-        post_key = (-1, 0) if self.post is None else (0, self.post)
-        dev_key = (1, 0) if self.dev is None else (0, self.dev)
-        return (self.epoch, self.trimmed_release, pre_key, post_key, dev_key)
-
 
 @dataclass(frozen=True)
 class _Specifier:
     op: str
     version: _Pep440Version
     wildcard: bool = False
+
+
+_PyRelease = tuple[int, int, int]
+_PyInterval = tuple[_PyRelease, _PyRelease | None]  # half-open [lo, hi); hi=None means +inf
 
 
 def _parse_canonical_version(raw: str) -> _Pep440Version:
@@ -592,157 +577,127 @@ def _parse_specifier_set(raw: str, *, context: str) -> tuple[_Specifier, ...]:
     return tuple(clauses)
 
 
-def _prefix_matches(cand: _Pep440Version, prefix_ver: _Pep440Version) -> bool:
-    if cand.epoch != prefix_ver.epoch:
-        return False
-    prefix = prefix_ver.release
-    padded = cand.release + (0,) * max(0, len(prefix) - len(cand.release))
-    return padded[: len(prefix)] == prefix
+def _py_release_3(release: tuple[int, ...]) -> _PyRelease:
+    padded = release + (0,) * (3 - len(release))
+    return (padded[0], padded[1], padded[2])
 
 
-def _matches_specifier(cand: _Pep440Version, spec: _Specifier) -> bool:
-    op = spec.op
-    target = spec.version
-    if spec.wildcard:
-        matched = _prefix_matches(cand, target)
-        return matched if op == "==" else not matched
-    if op == "==":
-        return cand.cmp_key == target.cmp_key
-    if op == "!=":
-        return cand.cmp_key != target.cmp_key
-    if op == ">=":
-        return cand.cmp_key >= target.cmp_key
-    if op == "<=":
-        return cand.cmp_key <= target.cmp_key
-    if op == ">":
-        if cand.cmp_key <= target.cmp_key:
-            return False
-        if (
-            target.post is None
-            and cand.epoch == target.epoch
-            and cand.trimmed_release == target.trimmed_release
-            and cand.pre == target.pre
-            and cand.post is not None
-        ):
-            return False
-        return True
-    if op == "<":
-        if cand.cmp_key >= target.cmp_key:
-            return False
-        if (
-            target.pre is None
-            and target.post is None
-            and target.dev is None
-            and cand.epoch == target.epoch
-            and cand.trimmed_release == target.trimmed_release
-            and (cand.pre is not None or cand.dev is not None)
-        ):
-            return False
-        return True
-    if op == "~=":
-        prefix_ver = _Pep440Version(epoch=target.epoch, release=target.release[:-1])
-        return cand.cmp_key >= target.cmp_key and _prefix_matches(cand, prefix_ver)
-    raise SdkPackagingError(f"unexpected specifier operator: {op!r}")
+def _py_succ(ver: _PyRelease) -> _PyRelease:
+    return (ver[0], ver[1], ver[2] + 1)
+
+
+def _py_prefix_interval(prefix: tuple[int, ...]) -> tuple[_PyRelease, _PyRelease]:
+    if len(prefix) == 1:
+        return (prefix[0], 0, 0), (prefix[0] + 1, 0, 0)
+    return (prefix[0], prefix[1], 0), (prefix[0], prefix[1] + 1, 0)
+
+
+def _subtract_interval(intervals: list[_PyInterval], excl_lo: _PyRelease, excl_hi: _PyRelease) -> list[_PyInterval]:
+    out: list[_PyInterval] = []
+    for lo, hi in intervals:
+        if excl_hi <= lo or (hi is not None and hi <= excl_lo):
+            out.append((lo, hi))
+            continue
+        if lo < excl_lo:
+            out.append((lo, excl_lo))
+        if hi is None or excl_hi < hi:
+            out.append((excl_hi, hi))
+    return out
 
 
 def _validate_requires_python(raw: object, *, context: str = "[project].requires-python") -> str:
+    """Validate ``Requires-Python`` against a narrow 3-part final-release CPython grammar and enforce ``>=3.11``.
+
+    Accepted grammar: comma-separated PEP 440 clauses using ``==``/``!=``/``<=``/``>=``/``<``/``>``/``~=`` over
+    canonical 1-to-3-part final numeric CPython releases ``major[.minor[.micro]]`` (``~=`` requires 2 or 3 segments;
+    ``.*`` wildcards on ``==``/``!=`` accept 1 or 2 segments ``major.*`` / ``major.minor.*``). Epochs, pre/post/dev
+    tags, local labels, and 4+-segment releases are rejected. Floor and satisfiability are evaluated exactly over
+    3-part ``(major, minor, micro)`` final CPython releases via half-open interval algebra.
+    """
     if not isinstance(raw, str):
         raise SdkPackagingError(f"missing or invalid {context}: {raw!r}")
     clauses = _parse_specifier_set(raw, context=context)
     spec_str = raw.strip(" \t")
 
-    for clause in clauses:
-        if clause.version.epoch != 0:
-            raise SdkPackagingError(f"{context} must not use PEP 440 epochs: {spec_str!r}")
-
-    floor_ver = _Pep440Version(epoch=0, release=MIN_PYTHON_VERSION)
-    floor_lb: tuple[_VersionCmpKey, int] = (floor_ver.cmp_key, 0)
-
-    lb: tuple[_VersionCmpKey, int] | None = None
-    lb_ver: _Pep440Version | None = None
-    ub: tuple[_VersionCmpKey, int] | None = None
+    pos_lo: _PyRelease = (0, 0, 0)
+    pos_hi: _PyRelease | None = None
+    exclusions: list[tuple[_PyRelease, _PyRelease]] = []
 
     for clause in clauses:
-        op = clause.op
         ver = clause.version
-        cand_lb: tuple[_VersionCmpKey, int] | None = None
-        cand_lb_ver: _Pep440Version | None = None
-        cand_ub: tuple[_VersionCmpKey, int] | None = None
+        if ver.epoch != 0:
+            raise SdkPackagingError(f"{context} must not use PEP 440 epochs: {spec_str!r}")
+        if ver.pre is not None or ver.post is not None or ver.dev is not None:
+            raise SdkPackagingError(
+                f"{context} must use final CPython releases (no pre/post/dev tags): {spec_str!r}"
+            )
+        if clause.wildcard:
+            if len(ver.release) > 2:
+                raise SdkPackagingError(
+                    f"{context} wildcard '.*' accepts only 1 or 2 release segments (major.* or major.minor.*): "
+                    f"{spec_str!r}"
+                )
+            clo, chi = _py_prefix_interval(ver.release)
+            if clause.op == "==":
+                if clo > pos_lo:
+                    pos_lo = clo
+                if pos_hi is None or chi < pos_hi:
+                    pos_hi = chi
+            else:
+                exclusions.append((clo, chi))
+            continue
 
+        if len(ver.release) > 3:
+            raise SdkPackagingError(
+                f"{context} must use 1-to-3-part final CPython releases (major[.minor[.micro]]): {spec_str!r}"
+            )
+        v3 = _py_release_3(ver.release)
+        op = clause.op
         if op == ">=":
-            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
+            if v3 > pos_lo:
+                pos_lo = v3
         elif op == ">":
-            cand_lb, cand_lb_ver = (ver.cmp_key, 1), ver
-        elif op == "<=":
-            cand_ub = (ver.cmp_key, 1)
+            sv = _py_succ(v3)
+            if sv > pos_lo:
+                pos_lo = sv
         elif op == "<":
-            cand_ub = (ver.cmp_key, 0)
-        elif op == "==" and not clause.wildcard:
-            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
-            cand_ub = (ver.cmp_key, 1)
-        elif op == "==" and clause.wildcard:
-            prefix = ver.release
-            prefix_ver = _Pep440Version(epoch=0, release=prefix)
-            next_ver = _Pep440Version(epoch=0, release=(*prefix[:-1], prefix[-1] + 1))
-            cand_lb, cand_lb_ver = (prefix_ver.cmp_key, 0), prefix_ver
-            cand_ub = (next_ver.cmp_key, 0)
+            if pos_hi is None or v3 < pos_hi:
+                pos_hi = v3
+        elif op == "<=":
+            sv = _py_succ(v3)
+            if pos_hi is None or sv < pos_hi:
+                pos_hi = sv
+        elif op == "==":
+            if v3 > pos_lo:
+                pos_lo = v3
+            sv = _py_succ(v3)
+            if pos_hi is None or sv < pos_hi:
+                pos_hi = sv
         elif op == "~=":
-            prefix = ver.release[:-1]
-            next_ver = _Pep440Version(epoch=0, release=(*prefix[:-1], prefix[-1] + 1))
-            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
-            cand_ub = (next_ver.cmp_key, 0)
+            _, chi = _py_prefix_interval(ver.release[:-1])
+            if v3 > pos_lo:
+                pos_lo = v3
+            if pos_hi is None or chi < pos_hi:
+                pos_hi = chi
+        elif op == "!=":
+            exclusions.append((v3, _py_succ(v3)))
+        else:
+            raise SdkPackagingError(f"unexpected specifier operator {op!r} in {context}: {spec_str!r}")
 
-        if cand_lb is not None and (lb is None or cand_lb > lb):
-            lb = cand_lb
-            lb_ver = cand_lb_ver
-        if cand_ub is not None and (ub is None or cand_ub < ub):
-            ub = cand_ub
+    intervals: list[_PyInterval] = [] if (pos_hi is not None and pos_lo >= pos_hi) else [(pos_lo, pos_hi)]
+    for excl_lo, excl_hi in exclusions:
+        intervals = _subtract_interval(intervals, excl_lo, excl_hi)
+        if not intervals:
+            break
 
+    min_floor: _PyRelease = (MIN_PYTHON_VERSION[0], MIN_PYTHON_VERSION[1], 0)
     min_str = ".".join(str(x) for x in MIN_PYTHON_VERSION)
-    if lb is None or lb < floor_lb:
+    if not intervals:
+        raise SdkPackagingError(f"{context} {spec_str!r} is unsatisfiable (admits no 3-part CPython release)")
+    if intervals[0][0] < min_floor:
         raise SdkPackagingError(
             f"{context} {spec_str!r} admits Python versions below {min_str} (must enforce >={min_str})"
         )
-
-    if ub is not None:
-        lb_key, lb_excl = lb
-        ub_key, ub_incl = ub
-        if lb_key > ub_key or (lb_key == ub_key and not (lb_excl == 0 and ub_incl == 1)):
-            raise SdkPackagingError(f"{context} {spec_str!r} is unsatisfiable (admits no Python >={min_str})")
-
-    assert lb_ver is not None
-    witness_releases: list[tuple[int, ...]] = [
-        (3, 11, 0),
-        (3, 11, 1),
-        (3, 12, 0),
-        (3, 13, 0),
-        (3, 14, 0),
-        (4, 0, 0),
-    ]
-    r = lb_ver.release
-    r3 = r if len(r) >= 3 else (*r, *(0,) * (3 - len(r)))
-    witness_releases.extend(
-        [
-            r,
-            (*r, 1),
-            (*r[:-1], r[-1] + 1),
-            (r3[0], r3[1] + 1, 0),
-            (r3[0] + 1, 0, 0),
-            *((r3[0], r3[1], r3[2] + k) for k in range(1, 16)),
-        ]
-    )
-    for clause in clauses:
-        if clause.op == "!=":
-            cr = clause.version.release
-            witness_releases.append((*cr, 1))
-            witness_releases.append((*cr[:-1], cr[-1] + 1))
-
-    witnesses: list[_Pep440Version] = [lb_ver, *(_Pep440Version(epoch=0, release=rel) for rel in witness_releases)]
-    if not any(
-        w.cmp_key >= floor_ver.cmp_key and all(_matches_specifier(w, c) for c in clauses) for w in witnesses
-    ):
-        raise SdkPackagingError(f"{context} {spec_str!r} is unsatisfiable (admits no Python >={min_str})")
-
     return spec_str
 
 
