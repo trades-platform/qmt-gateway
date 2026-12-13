@@ -509,6 +509,8 @@ def _carrier_decision(carrier):
     if _ST["observed"].get(carrier, 0) == 0:
         return "inconclusive(no_callbacks)", agent_path
     if carrier == "runt_named":
+        if agent_path != "callback":
+            return "inconclusive(unverified_boot_path)", agent_path
         b = _ST["stats"].get(("runt_named", "none"))
         if b is None or b["n"] < MIN_SAMPLES:
             return "inconclusive(low_samples)", agent_path
@@ -516,8 +518,6 @@ def _carrier_decision(carrier):
             return "inconclusive(unexpected_error)", agent_path
         if b["mixed"] > 0:
             return "inconclusive(mixed)", agent_path
-        if agent_path != "callback":
-            return "inconclusive(unverified_boot_path)", agent_path
         if b["ok"] == b["n"]:
             return "ok", agent_path
         if b["sig"] == b["n"]:
