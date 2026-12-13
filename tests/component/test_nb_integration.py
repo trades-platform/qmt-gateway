@@ -11,6 +11,7 @@ import signal
 import socket
 import stat
 import sys
+from asyncio import proactor_events
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,10 @@ from tests.helpers.scripted_agent import TOK_A
 # change left `GatewayApp.start()` untouched and added northbound tasks (`nb-ticker`, replay pumps, policy timers,
 # `nb-tls-poll-reload`, `nb-sighup-reload`, …) that only exist once `start_northbound` returns a handle.
 BASELINE_TASKS = {"qgw-ticker": "GatewayApp._ticker_loop"}
+# Windows' default ProactorEventLoop runs one loop-internal ``IocpProactor.accept.<locals>.accept_coro`` task per
+# listening socket while it accepts (``asyncio/windows_events.py``), named ``Task-N`` afresh on every accept; it
+# belongs to the event loop, not the Gateway. Selector loops and uvloop have none.
+_PROACTOR_ACCEPT_TASK = "IocpProactor.accept.<locals>.accept_coro"
 _ENTRY_SIGNALS = tuple(
     getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP") if hasattr(signal, name)
 )
@@ -112,6 +117,15 @@ def _listening_sockets() -> set[str]:
     return out
 
 
+def _assert_single_loopback_tcp(bound: list[str]) -> None:
+    """Fixture configures one ``tcp://127.0.0.1:0`` endpoint: assert exactly one loopback TCP address with port > 0."""
+    assert len(bound) == 1, f"expected 1 bound loopback TCP listener, got {bound!r}"
+    url = bound[0]
+    assert url.startswith("tcp://127.0.0.1:"), f"expected loopback TCP listener, got {url!r}"
+    port = int(url[len("tcp://127.0.0.1:") :])
+    assert 1 <= port <= 65535, f"expected nonzero bound port, got {url!r}"
+
+
 def _expected_listeners(bound: list[str]) -> set[str]:
     out = set()
     for url in bound:
@@ -120,8 +134,15 @@ def _expected_listeners(bound: list[str]) -> set[str]:
     return out
 
 
-def _task_shape(tasks: set[asyncio.Task[Any]]) -> dict[str, str]:
-    """``{task name: coroutine qualname}``; fails on a task whose coroutine lives in ``qmt_gateway.northbound``."""
+def _task_shape(tasks: set[asyncio.Task[Any]], *, listeners: int) -> dict[str, str]:
+    """``{task name: coroutine qualname}``; fails on a task whose coroutine lives in ``qmt_gateway.northbound``.
+
+    Proactor accept tasks are not part of the shape: there must be exactly one per listening socket on a Proactor
+    loop (``listeners``) and none elsewhere."""
+    accepts = {t for t in tasks if getattr(t.get_coro(), "__qualname__", None) == _PROACTOR_ACCEPT_TASK}
+    proactor = isinstance(asyncio.get_running_loop(), proactor_events.BaseProactorEventLoop)
+    assert len(accepts) == (listeners if proactor else 0), sorted(t.get_name() for t in accepts)
+    tasks = tasks - accepts
     shape: dict[str, str] = {}
     for task in tasks:
         coro: Any = task.get_coro()
@@ -165,7 +186,8 @@ async def test_nb_pro_35_no_northbound_section_binds_nothing_new_and_keeps_task_
     bare = await GatewayService.start(cfg)
     try:
         await _settle()
-        bare_shape = _task_shape(set(asyncio.all_tasks()) - tasks_before)
+        _assert_single_loopback_tcp(bare.bound_addresses)
+        bare_shape = _task_shape(set(asyncio.all_tasks()) - tasks_before, listeners=len(bare.bound_addresses))
         assert _listening_sockets() - sock_before == _expected_listeners(bare.bound_addresses)
     finally:
         await bare.stop(grace_s=0.2)
@@ -222,7 +244,11 @@ async def test_nb_pro_35_no_northbound_section_binds_nothing_new_and_keeps_task_
         await _settle()
 
         assert forbidden == [] and nb_results == [None] and len(services) == 1 and len(stop_events) == 1
-        assert _task_shape(set(asyncio.all_tasks()) - tasks_before - {entry}) == bare_shape == BASELINE_TASKS
+        _assert_single_loopback_tcp(services[0].bound_addresses)
+        entry_shape = _task_shape(
+            set(asyncio.all_tasks()) - tasks_before - {entry}, listeners=len(services[0].bound_addresses)
+        )
+        assert entry_shape == bare_shape == BASELINE_TASKS
         new_listeners = _listening_sockets() - sock_before
         assert new_listeners == _expected_listeners(services[0].bound_addresses)
         assert not any(s.startswith("unix ") for s in new_listeners)

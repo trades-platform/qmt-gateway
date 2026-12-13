@@ -37,7 +37,13 @@ from qmt_gateway.transport.ws import (
     ws_accept,
 )
 from tests.helpers.pki import PkiMaterial
-from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, port_of, wait_until
+from tests.helpers.transport_kit import (
+    RecordingClientHandler,
+    RecordingServerHandler,
+    assert_closed_by_server,
+    port_of,
+    wait_until,
+)
 
 NB_OPTS: dict[str, Any] = dict(
     auth_timeout_ms=5000,
@@ -414,11 +420,7 @@ async def test_nb_ws_33_slow_upgrades_closed_at_deadline() -> None:
         assert failures == ["127.0.0.1"] * 32
         assert srv.metrics.get("nb_ws_upgrade_fail_total{status=timeout}") == 32
         for sk in socks:
-            sk.settimeout(2.0)
-            try:
-                assert sk.recv(64) == b""  # no HTTP response at all
-            except ConnectionResetError:
-                pass
+            await assert_closed_by_server(sk)  # no HTTP response at all
         assert h.connected == [] and h.disconnected == []
 
         # Capacity is back: a fresh, well-behaved client upgrades normally.

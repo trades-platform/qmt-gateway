@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import socket
 import time
 from collections.abc import Callable
@@ -24,6 +25,7 @@ from tests.helpers.transport_kit import (
     LoopTurns,
     RecordingClientHandler,
     RecordingServerHandler,
+    assert_closed_by_server,
     lp,
     port_of,
     wait_until,
@@ -213,11 +215,26 @@ async def test_nb_trn_05_tick_closes_unhanded_connections_once(pki: PkiMaterial)
         assert tls_srv.metrics.get("nb_tls_handshake_fail_total{kind=timeout}") == 3
         assert ws_srv.metrics.get("nb_ws_upgrade_fail_total{status=timeout}") == 3
         for s in socks:
-            s.settimeout(2.0)
-            try:
-                assert s.recv(1) == b""
-            except ConnectionResetError:
-                pass
+            await assert_closed_by_server(s)
+        assert h.connected == [] and h.disconnected == []
+
+        # Expired before its gate task first ran (the Windows Proactor interleaving): finalize() alone releases the
+        # ticket and aborts; the socket still closes, failure counted once.
+        states: list[str] = []
+
+        def expire_on_accept(gate: Any) -> None:
+            assert gate.task is not None
+            states.append(inspect.getcoroutinestate(gate.task.get_coro()))
+            gate.check_deadline(gate.accepted_mono + 5.0)
+
+        tls_srv._on_gate_created = expire_on_accept  # type: ignore[method-assign]
+        late = socket.create_connection(("127.0.0.1", port_of(tls_srv.bound_address)))
+        socks.append(late)
+        await wait_until(lambda: states != [] and lim.preauth_connections == 0 and lim.total_connections == 0)
+        assert states == [inspect.CORO_CREATED] and tls_srv.inflight_handshakes == 0
+        assert tls_srv.metrics.get("nb_tls_handshake_fail_total{kind=timeout}") == 4
+        assert len(lim._failures["127.0.0.1"]) == 7
+        await assert_closed_by_server(late)
         assert h.connected == [] and h.disconnected == []
     finally:
         for s in socks:
