@@ -531,7 +531,56 @@ class TestProbeTradeSession(unittest.TestCase):
 
             out = _run_captured(drive)
             self.assertIn(
-                "[TSESS] DECISION carrier=runt_named result=inconclusive(low_samples) agent_path=boot",
+                "[TSESS] DECISION carrier=runt_named result=inconclusive(unverified_boot_path) agent_path=boot",
+                out,
+            )
+            self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+        with self.subTest(case="mixed_fewer_than_min_samples"):
+            host = FakeProbeHost(mode="type", accept_boot=True, accept_cb=True)
+            ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+            def drive():
+                _host_dispatch(ns["init"], ctx)
+                for step in range(28):
+                    if ns["_ST"]["done"]:
+                        break
+                    host.now += 0.5
+                    _host_dispatch(host.sched_cb, ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns["probe_runt_var"], ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        # Beat 0: 1 real vote (< MIN_SAMPLES); beat 1: foreign skip completes runt_named with n=1.
+                        named_arg = ctx.clone() if step == 0 else object()
+                        _host_dispatch(ns["qgw_bridge_tick"], named_arg)
+
+            out = _run_captured(drive)
+            self.assertIn(
+                "[TSESS] DECISION carrier=runt_named result=inconclusive(unverified_boot_path) agent_path=both",
+                out,
+            )
+            self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+        with self.subTest(case="mixed_with_host_error"):
+            host = FakeProbeHost(extra_error=RuntimeError("host error"))
+            ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+            def drive():
+                _host_dispatch(ns["init"], ctx)
+                for step in range(28):
+                    if ns["_ST"]["done"]:
+                        break
+                    host.now += 0.5
+                    _host_dispatch(host.sched_cb, ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns["probe_runt_var"], ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        named_arg = object() if step == 2 else ctx.clone()
+                        _host_dispatch(ns["qgw_bridge_tick"], named_arg)
+
+            out = _run_captured(drive)
+            self.assertIn(
+                "[TSESS] DECISION carrier=runt_named result=inconclusive(unverified_boot_path) agent_path=both",
                 out,
             )
             self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
