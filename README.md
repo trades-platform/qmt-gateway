@@ -17,7 +17,7 @@ uv run pytest -q
 uv run python tools/package_agent.py --single-file
 uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/agent dist/qmt_agent_singlefile.py
 uv run python -m unittest discover -s tests/agent
-uv run python tools/package_sdk.py -o dist && uv run python tools/package_sdk.py --verify dist/qmt_gateway_sdk-*.whl
+SDK_WHL=$(uv run python tools/package_sdk.py -o dist) && uv run python tools/package_sdk.py --verify "${SDK_WHL#Built SDK wheel -> }"
 uv run ruff check src qmt_agent tests tools
 uv run mypy src
 uv run mypy --platform win32 src

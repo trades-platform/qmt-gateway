@@ -14,7 +14,7 @@ import ast
 import base64
 import csv
 from dataclasses import dataclass
-from email.parser import BytesParser
+from email.parser import Parser
 import hashlib
 import io
 from pathlib import Path
@@ -91,17 +91,33 @@ ZIP_COMPRESS_LEVEL = 6
 # Declared CPython stdlib baseline (platform-independent on CPython >=3.11; includes fcntl/msvcrt/_winapi/_overlapped).
 STDLIB_MODULES: frozenset[str] = frozenset(sys.stdlib_module_names)
 
+MIN_PYTHON_VERSION: tuple[int, int] = (3, 11)
+
+_INT_SEG = r"(?:0|[1-9][0-9]*)"
 _CANONICAL_VERSION_RE = re.compile(
-    r"^[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?$"
+    rf"^(?:(?P<epoch>[1-9][0-9]*)!)?(?P<release>{_INT_SEG}(?:\.{_INT_SEG})*)"
+    rf"(?:(?P<pre_l>a|b|rc)(?P<pre_n>{_INT_SEG}))?"
+    rf"(?:\.post(?P<post>{_INT_SEG}))?"
+    rf"(?:\.dev(?P<dev>{_INT_SEG}))?$"
 )
-_SPECIFIER_ITEM = r"(?:===|==|!=|<=|>=|~=|<(?!>)|>)\s*[0-9][0-9A-Za-z._*-]*"
-_SPECIFIER_SET_RE = re.compile(rf"^{_SPECIFIER_ITEM}(?:\s*,\s*{_SPECIFIER_ITEM})*$")
-_DEP_NAME_RE = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
-_UNMARKED_MSGSPEC_RE = re.compile(
-    rf"^msgspec\s*{_SPECIFIER_ITEM}(?:\s*,\s*{_SPECIFIER_ITEM})*$",
-    re.IGNORECASE,
+_PREFIX_WILDCARD_RE = re.compile(
+    rf"^(?:(?P<epoch>[1-9][0-9]*)!)?(?P<release>{_INT_SEG}(?:\.{_INT_SEG})*)\.\*$"
 )
+_SPECIFIER_CLAUSE_RE = re.compile(r"^(===|==|!=|<=|>=|~=|<(?!>)|>)[ \t]*(\S+)$")
+_DEP_NAME_RE = re.compile(r"^[ \t]*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
+_MSGSPEC_HEAD_RE = re.compile(r"^msgspec[ \t]*(.*)$", re.IGNORECASE)
+_RFC2047_RE = re.compile(r"=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=")
 _BINARY_EXT_SUFFIXES = (".so", ".pyd", ".dylib")
+
+_IMPORTLIB_DIRECT_DYNAMIC_ATTRS: frozenset[str] = frozenset({"import_module", "__import__", "reload"})
+_IMPORTLIB_UTIL_DYNAMIC_ATTRS: frozenset[str] = frozenset(
+    {"spec_from_file_location", "spec_from_loader", "module_from_spec", "LazyLoader"}
+)
+_IMPORTLIB_MACHINERY_DYNAMIC_ATTRS: frozenset[str] = frozenset(
+    {"SourceFileLoader", "SourcelessFileLoader", "ExtensionFileLoader", "FileFinder", "PathFinder"}
+)
+_IMPORTLIB_LOADER_METHODS: frozenset[str] = frozenset({"exec_module", "load_module"})
+_IMPORTLIB_PRIVATE_MODS: frozenset[str] = frozenset({"importlib._bootstrap", "importlib._bootstrap_external"})
 
 _ALLOWED_METADATA_HEADERS = frozenset(
     {
@@ -211,47 +227,143 @@ def _dir_has_code(directory: Path) -> bool:
     return False
 
 
-def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
-    """Detect known dynamic-import loader forms (importlib.import_module and __import__, including aliases).
+def _attr_chain(node: ast.Attribute) -> tuple[str, ...] | None:
+    parts: list[str] = [node.attr]
+    cur: ast.expr = node.value
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return tuple(reversed(parts))
+    return None
 
-    Covers ``import importlib [as il]``, ``from importlib import import_module [as f]``, ``import builtins [as bi]``,
-    ``from builtins import __import__ [as g]``, and bare ``__import__``. Arbitrary computed execution (``getattr``,
-    ``exec``, custom import hooks) is outside AST static detection and must be caught in review.
+
+def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
+    """Detect known dynamic-import and loader forms (importlib, importlib.util/machinery, builtins, with aliases).
+
+    Covers ``import importlib [as il]`` (``import_module``/``__import__``/``reload`` and chained ``util``/``machinery``
+    loader APIs), ``from importlib import import_module/__import__/reload/util/machinery [as ...]``,
+    ``import importlib.util [as iu]`` / ``import importlib.machinery [as im]`` and ``from importlib.{util,machinery}``
+    loader APIs (``spec_from_file_location``, ``spec_from_loader``, ``module_from_spec``, ``LazyLoader``,
+    ``SourceFileLoader``, etc.), ``exec_module``/``load_module`` when ``importlib`` is imported, ``import builtins
+    [as bi]``, ``from builtins import __import__ [as g]``, and bare ``__import__``. Arbitrary computed execution
+    (``getattr``, ``exec``, custom import hooks) is outside AST static detection and must be caught in review.
     """
     importlib_aliases: set[str] = set()
+    importlib_util_aliases: set[str] = set()
+    importlib_machinery_aliases: set[str] = set()
     builtins_aliases: set[str] = set()
     direct_fn_aliases: set[str] = set()
+    has_importlib = False
     hits: set[int] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib":
+                    has_importlib = True
                     importlib_aliases.add(alias.asname or "importlib")
-                elif alias.name.startswith("importlib.") and alias.asname is None:
-                    importlib_aliases.add("importlib")
+                elif alias.name == "importlib.util":
+                    has_importlib = True
+                    if alias.asname is None:
+                        importlib_aliases.add("importlib")
+                    else:
+                        importlib_util_aliases.add(alias.asname)
+                elif alias.name == "importlib.machinery":
+                    has_importlib = True
+                    if alias.asname is None:
+                        importlib_aliases.add("importlib")
+                    else:
+                        importlib_machinery_aliases.add(alias.asname)
+                elif alias.name in _IMPORTLIB_PRIVATE_MODS:
+                    has_importlib = True
+                    hits.add(node.lineno)
+                elif alias.name.startswith("importlib."):
+                    has_importlib = True
+                    if alias.asname is None:
+                        importlib_aliases.add("importlib")
                 elif alias.name == "builtins":
                     builtins_aliases.add(alias.asname or "builtins")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
             if node.module == "importlib":
+                has_importlib = True
                 for alias in node.names:
-                    if alias.name == "import_module":
-                        direct_fn_aliases.add(alias.asname or "import_module")
+                    if alias.name in _IMPORTLIB_DIRECT_DYNAMIC_ATTRS:
+                        direct_fn_aliases.add(alias.asname or alias.name)
+                        hits.add(node.lineno)
+                    elif alias.name == "util":
+                        importlib_util_aliases.add(alias.asname or "util")
+                    elif alias.name == "machinery":
+                        importlib_machinery_aliases.add(alias.asname or "machinery")
+                    elif alias.name in ("_bootstrap", "_bootstrap_external", "*"):
+                        hits.add(node.lineno)
+            elif node.module == "importlib.util":
+                has_importlib = True
+                for alias in node.names:
+                    if alias.name in _IMPORTLIB_UTIL_DYNAMIC_ATTRS:
+                        direct_fn_aliases.add(alias.asname or alias.name)
                         hits.add(node.lineno)
                     elif alias.name == "*":
                         hits.add(node.lineno)
+            elif node.module == "importlib.machinery":
+                has_importlib = True
+                for alias in node.names:
+                    if alias.name in _IMPORTLIB_MACHINERY_DYNAMIC_ATTRS:
+                        direct_fn_aliases.add(alias.asname or alias.name)
+                        hits.add(node.lineno)
+                    elif alias.name == "*":
+                        hits.add(node.lineno)
+            elif node.module in _IMPORTLIB_PRIVATE_MODS:
+                has_importlib = True
+                hits.add(node.lineno)
+            elif node.module.startswith("importlib."):
+                has_importlib = True
             elif node.module == "builtins":
                 for alias in node.names:
                     if alias.name == "__import__":
                         direct_fn_aliases.add(alias.asname or "__import__")
                         hits.add(node.lineno)
+                    elif alias.name == "*":
+                        hits.add(node.lineno)
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.attr == "import_module" and node.value.id in importlib_aliases:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute):
+            chain = _attr_chain(node.value)
+            if chain is not None and len(chain) == 2 and chain[0] in importlib_aliases:
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        if chain[1] == "util":
+                            importlib_util_aliases.add(tgt.id)
+                        elif chain[1] == "machinery":
+                            importlib_machinery_aliases.add(tgt.id)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if has_importlib and node.attr in _IMPORTLIB_LOADER_METHODS:
                 hits.add(node.lineno)
-            elif node.attr == "__import__" and node.value.id in builtins_aliases:
-                hits.add(node.lineno)
+            chain = _attr_chain(node)
+            if chain is not None:
+                if len(chain) == 2:
+                    base, attr = chain
+                    if base in importlib_aliases and attr in _IMPORTLIB_DIRECT_DYNAMIC_ATTRS:
+                        hits.add(node.lineno)
+                    elif base in builtins_aliases and attr == "__import__":
+                        hits.add(node.lineno)
+                    elif base in importlib_util_aliases and attr in _IMPORTLIB_UTIL_DYNAMIC_ATTRS:
+                        hits.add(node.lineno)
+                    elif base in importlib_machinery_aliases and attr in _IMPORTLIB_MACHINERY_DYNAMIC_ATTRS:
+                        hits.add(node.lineno)
+                elif len(chain) == 3:
+                    base, sub, attr = chain
+                    if base in importlib_aliases and sub == "util" and attr in _IMPORTLIB_UTIL_DYNAMIC_ATTRS:
+                        hits.add(node.lineno)
+                    elif (
+                        base in importlib_aliases
+                        and sub == "machinery"
+                        and attr in _IMPORTLIB_MACHINERY_DYNAMIC_ATTRS
+                    ):
+                        hits.add(node.lineno)
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id == "__import__" or node.id in direct_fn_aliases:
                 hits.add(node.lineno)
@@ -383,6 +495,271 @@ def _read_init_version(init_py: Path) -> str:
     return found[0]
 
 
+_VersionCmpKey = tuple[
+    int,
+    tuple[int, ...],
+    tuple[int, str, int],
+    tuple[int, int],
+    tuple[int, int],
+]
+
+
+@dataclass(frozen=True)
+class _Pep440Version:
+    epoch: int
+    release: tuple[int, ...]
+    pre: tuple[str, int] | None = None
+    post: int | None = None
+    dev: int | None = None
+
+    @property
+    def trimmed_release(self) -> tuple[int, ...]:
+        trimmed = list(self.release)
+        while trimmed and trimmed[-1] == 0:
+            trimmed.pop()
+        return tuple(trimmed)
+
+    @property
+    def cmp_key(self) -> _VersionCmpKey:
+        if self.pre is None and self.post is None and self.dev is not None:
+            pre_key = (-1, "", 0)
+        elif self.pre is None:
+            pre_key = (1, "", 0)
+        else:
+            pre_key = (0, self.pre[0], self.pre[1])
+        post_key = (-1, 0) if self.post is None else (0, self.post)
+        dev_key = (1, 0) if self.dev is None else (0, self.dev)
+        return (self.epoch, self.trimmed_release, pre_key, post_key, dev_key)
+
+
+@dataclass(frozen=True)
+class _Specifier:
+    op: str
+    version: _Pep440Version
+    wildcard: bool = False
+
+
+def _parse_canonical_version(raw: str) -> _Pep440Version:
+    m = _CANONICAL_VERSION_RE.fullmatch(raw)
+    if m is None:
+        raise SdkPackagingError(f"invalid or non-canonical PEP 440 version: {raw!r}")
+    epoch = int(m.group("epoch")) if m.group("epoch") is not None else 0
+    release = tuple(int(seg) for seg in m.group("release").split("."))
+    pre = (m.group("pre_l"), int(m.group("pre_n"))) if m.group("pre_l") is not None else None
+    post = int(m.group("post")) if m.group("post") is not None else None
+    dev = int(m.group("dev")) if m.group("dev") is not None else None
+    return _Pep440Version(epoch=epoch, release=release, pre=pre, post=post, dev=dev)
+
+
+def _parse_specifier_set(raw: str, *, context: str) -> tuple[_Specifier, ...]:
+    if any(ch in raw for ch in ("\n", "\r", "\v", "\f", "\x00")):
+        raise SdkPackagingError(f"invalid control/newline character in {context}: {raw!r}")
+    stripped = raw.strip(" \t")
+    if not stripped:
+        raise SdkPackagingError(f"empty specifier in {context}: {raw!r}")
+    clauses: list[_Specifier] = []
+    for part in stripped.split(","):
+        clause = part.strip(" \t")
+        if not clause:
+            raise SdkPackagingError(f"empty specifier clause in {context}: {raw!r}")
+        m = _SPECIFIER_CLAUSE_RE.fullmatch(clause)
+        if m is None:
+            raise SdkPackagingError(f"invalid PEP 440 specifier clause {clause!r} in {context}: {raw!r}")
+        op, ver_str = m.group(1), m.group(2)
+        if op == "===":
+            raise SdkPackagingError(f"unsupported arbitrary-equality operator '===' in {context}: {raw!r}")
+        if ver_str.endswith(".*"):
+            if op not in ("==", "!="):
+                raise SdkPackagingError(
+                    f"wildcard '.*' is only allowed with '==' or '!=' (got {clause!r}) in {context}: {raw!r}"
+                )
+            wm = _PREFIX_WILDCARD_RE.fullmatch(ver_str)
+            if wm is None:
+                raise SdkPackagingError(f"invalid wildcard version {ver_str!r} in {context}: {raw!r}")
+            epoch = int(wm.group("epoch")) if wm.group("epoch") is not None else 0
+            release = tuple(int(seg) for seg in wm.group("release").split("."))
+            clauses.append(_Specifier(op=op, version=_Pep440Version(epoch=epoch, release=release), wildcard=True))
+            continue
+        try:
+            ver = _parse_canonical_version(ver_str)
+        except SdkPackagingError as exc:
+            raise SdkPackagingError(f"invalid PEP 440 version {ver_str!r} in {context} ({raw!r}): {exc}") from exc
+        if op == "~=" and len(ver.release) < 2:
+            raise SdkPackagingError(
+                f"compatible release specifier {clause!r} requires at least two release segments in {context}: {raw!r}"
+            )
+        clauses.append(_Specifier(op=op, version=ver, wildcard=False))
+    return tuple(clauses)
+
+
+def _prefix_matches(cand: _Pep440Version, prefix_ver: _Pep440Version) -> bool:
+    if cand.epoch != prefix_ver.epoch:
+        return False
+    prefix = prefix_ver.release
+    padded = cand.release + (0,) * max(0, len(prefix) - len(cand.release))
+    return padded[: len(prefix)] == prefix
+
+
+def _matches_specifier(cand: _Pep440Version, spec: _Specifier) -> bool:
+    op = spec.op
+    target = spec.version
+    if spec.wildcard:
+        matched = _prefix_matches(cand, target)
+        return matched if op == "==" else not matched
+    if op == "==":
+        return cand.cmp_key == target.cmp_key
+    if op == "!=":
+        return cand.cmp_key != target.cmp_key
+    if op == ">=":
+        return cand.cmp_key >= target.cmp_key
+    if op == "<=":
+        return cand.cmp_key <= target.cmp_key
+    if op == ">":
+        if cand.cmp_key <= target.cmp_key:
+            return False
+        if (
+            target.post is None
+            and cand.epoch == target.epoch
+            and cand.trimmed_release == target.trimmed_release
+            and cand.pre == target.pre
+            and cand.post is not None
+        ):
+            return False
+        return True
+    if op == "<":
+        if cand.cmp_key >= target.cmp_key:
+            return False
+        if (
+            target.pre is None
+            and target.post is None
+            and target.dev is None
+            and cand.epoch == target.epoch
+            and cand.trimmed_release == target.trimmed_release
+            and (cand.pre is not None or cand.dev is not None)
+        ):
+            return False
+        return True
+    if op == "~=":
+        prefix_ver = _Pep440Version(epoch=target.epoch, release=target.release[:-1])
+        return cand.cmp_key >= target.cmp_key and _prefix_matches(cand, prefix_ver)
+    raise SdkPackagingError(f"unexpected specifier operator: {op!r}")
+
+
+def _validate_requires_python(raw: object, *, context: str = "[project].requires-python") -> str:
+    if not isinstance(raw, str):
+        raise SdkPackagingError(f"missing or invalid {context}: {raw!r}")
+    clauses = _parse_specifier_set(raw, context=context)
+    spec_str = raw.strip(" \t")
+
+    for clause in clauses:
+        if clause.version.epoch != 0:
+            raise SdkPackagingError(f"{context} must not use PEP 440 epochs: {spec_str!r}")
+
+    floor_ver = _Pep440Version(epoch=0, release=MIN_PYTHON_VERSION)
+    floor_lb: tuple[_VersionCmpKey, int] = (floor_ver.cmp_key, 0)
+
+    lb: tuple[_VersionCmpKey, int] | None = None
+    lb_ver: _Pep440Version | None = None
+    ub: tuple[_VersionCmpKey, int] | None = None
+
+    for clause in clauses:
+        op = clause.op
+        ver = clause.version
+        cand_lb: tuple[_VersionCmpKey, int] | None = None
+        cand_lb_ver: _Pep440Version | None = None
+        cand_ub: tuple[_VersionCmpKey, int] | None = None
+
+        if op == ">=":
+            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
+        elif op == ">":
+            cand_lb, cand_lb_ver = (ver.cmp_key, 1), ver
+        elif op == "<=":
+            cand_ub = (ver.cmp_key, 1)
+        elif op == "<":
+            cand_ub = (ver.cmp_key, 0)
+        elif op == "==" and not clause.wildcard:
+            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
+            cand_ub = (ver.cmp_key, 1)
+        elif op == "==" and clause.wildcard:
+            prefix = ver.release
+            prefix_ver = _Pep440Version(epoch=0, release=prefix)
+            next_ver = _Pep440Version(epoch=0, release=(*prefix[:-1], prefix[-1] + 1))
+            cand_lb, cand_lb_ver = (prefix_ver.cmp_key, 0), prefix_ver
+            cand_ub = (next_ver.cmp_key, 0)
+        elif op == "~=":
+            prefix = ver.release[:-1]
+            next_ver = _Pep440Version(epoch=0, release=(*prefix[:-1], prefix[-1] + 1))
+            cand_lb, cand_lb_ver = (ver.cmp_key, 0), ver
+            cand_ub = (next_ver.cmp_key, 0)
+
+        if cand_lb is not None and (lb is None or cand_lb > lb):
+            lb = cand_lb
+            lb_ver = cand_lb_ver
+        if cand_ub is not None and (ub is None or cand_ub < ub):
+            ub = cand_ub
+
+    min_str = ".".join(str(x) for x in MIN_PYTHON_VERSION)
+    if lb is None or lb < floor_lb:
+        raise SdkPackagingError(
+            f"{context} {spec_str!r} admits Python versions below {min_str} (must enforce >={min_str})"
+        )
+
+    if ub is not None:
+        lb_key, lb_excl = lb
+        ub_key, ub_incl = ub
+        if lb_key > ub_key or (lb_key == ub_key and not (lb_excl == 0 and ub_incl == 1)):
+            raise SdkPackagingError(f"{context} {spec_str!r} is unsatisfiable (admits no Python >={min_str})")
+
+    assert lb_ver is not None
+    witness_releases: list[tuple[int, ...]] = [
+        (3, 11, 0),
+        (3, 11, 1),
+        (3, 12, 0),
+        (3, 13, 0),
+        (3, 14, 0),
+        (4, 0, 0),
+    ]
+    r = lb_ver.release
+    r3 = r if len(r) >= 3 else (*r, *(0,) * (3 - len(r)))
+    witness_releases.extend(
+        [
+            r,
+            (*r, 1),
+            (*r[:-1], r[-1] + 1),
+            (r3[0], r3[1] + 1, 0),
+            (r3[0] + 1, 0, 0),
+            *((r3[0], r3[1], r3[2] + k) for k in range(1, 16)),
+        ]
+    )
+    for clause in clauses:
+        if clause.op == "!=":
+            cr = clause.version.release
+            witness_releases.append((*cr, 1))
+            witness_releases.append((*cr[:-1], cr[-1] + 1))
+
+    witnesses: list[_Pep440Version] = [lb_ver, *(_Pep440Version(epoch=0, release=rel) for rel in witness_releases)]
+    if not any(
+        w.cmp_key >= floor_ver.cmp_key and all(_matches_specifier(w, c) for c in clauses) for w in witnesses
+    ):
+        raise SdkPackagingError(f"{context} {spec_str!r} is unsatisfiable (admits no Python >={min_str})")
+
+    return spec_str
+
+
+def _validate_msgspec_requirement(raw: str, *, context: str = "msgspec requirement") -> str:
+    if any(ch in raw for ch in ("\n", "\r", "\v", "\f", "\x00")):
+        raise SdkPackagingError(f"invalid multiline/control {context}: {raw!r}")
+    spec = raw.strip(" \t")
+    m = _MSGSPEC_HEAD_RE.fullmatch(spec)
+    if m is None:
+        raise SdkPackagingError(f"unsupported msgspec requirement form (extras/markers/urls forbidden): {spec!r}")
+    rest = m.group(1)
+    if not rest or rest[0] in "[;@(" or ";" in rest or "@" in rest or "[" in rest or "]" in rest:
+        raise SdkPackagingError(f"unsupported msgspec requirement form (extras/markers/urls forbidden): {spec!r}")
+    _parse_specifier_set(rest, context=f"{context} ({spec!r})")
+    return spec
+
+
 def sdk_metadata(repo_root: Path) -> tuple[str, str, list[str]]:
     """Extract ``(version, requires_python, [msgspec_spec])`` from ``pyproject.toml`` and check ``__version__``."""
     pyproject_path = repo_root / "pyproject.toml"
@@ -402,22 +779,18 @@ def sdk_metadata(repo_root: Path) -> tuple[str, str, list[str]]:
         raise SdkPackagingError("dynamic [project].version is not supported by package_sdk.py")
 
     version = project.get("version")
-    if not isinstance(version, str) or not _CANONICAL_VERSION_RE.fullmatch(version):
+    if not isinstance(version, str):
         raise SdkPackagingError(f"invalid or non-canonical [project].version: {version!r}")
+    try:
+        _parse_canonical_version(version)
+    except SdkPackagingError as exc:
+        raise SdkPackagingError(f"invalid or non-canonical [project].version: {version!r}") from exc
 
     init_ver = _read_init_version(repo_root / "src" / "qmt_gateway" / "__init__.py")
     if init_ver != version:
         raise SdkPackagingError(f"version mismatch: pyproject.toml={version!r} vs __init__.py={init_ver!r}")
 
-    requires_python = project.get("requires-python")
-    if (
-        not isinstance(requires_python, str)
-        or "\n" in requires_python
-        or "\r" in requires_python
-        or not _SPECIFIER_SET_RE.fullmatch(requires_python.strip())
-    ):
-        raise SdkPackagingError(f"missing or invalid [project].requires-python: {requires_python!r}")
-    requires_python = requires_python.strip()
+    requires_python = _validate_requires_python(project.get("requires-python"))
 
     deps = project.get("dependencies")
     if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
@@ -431,15 +804,13 @@ def sdk_metadata(repo_root: Path) -> tuple[str, str, list[str]]:
         if m is None:
             raise SdkPackagingError(f"unparseable dependency entry: {raw!r}")
         if _norm_dep_name(m.group(1)) == "msgspec":
-            msgspec_specs.append(raw.strip())
+            msgspec_specs.append(raw.strip(" \t"))
 
     if len(msgspec_specs) != 1:
         raise SdkPackagingError(
             f"expected exactly 1 msgspec dependency in pyproject.toml, found {len(msgspec_specs)}: {msgspec_specs!r}"
         )
-    spec = msgspec_specs[0]
-    if not _UNMARKED_MSGSPEC_RE.fullmatch(spec):
-        raise SdkPackagingError(f"unsupported msgspec requirement form (extras/markers/urls forbidden): {spec!r}")
+    spec = _validate_msgspec_requirement(msgspec_specs[0])
 
     return version, requires_python, [spec]
 
@@ -598,16 +969,25 @@ def _check_singular_header(
     if len(vals) != 1:
         errors.append(f"{label}: header {header!r} expected cardinality 1, got {len(vals)}")
         return
+    val = vals[0]
+    if not isinstance(val, str):
+        errors.append(f"{label}: header {header!r} has non-string value ({type(val).__name__})")
+        return
     if expected is None:
-        if not vals[0].strip():
+        if not val.strip():
             errors.append(f"{label}: header {header!r} must be non-empty")
-    elif vals[0] != expected:
-        errors.append(f"{label}: header {header!r} expected {expected!r}, got {vals[0]!r}")
+    elif val != expected:
+        errors.append(f"{label}: header {header!r} expected {expected!r}, got {val!r}")
 
 
 def _parse_rfc822_headers(raw: bytes, label: str, errors: list[str]) -> dict[str, list[str]] | None:
     try:
-        msg = BytesParser().parsebytes(raw)
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{label}: invalid UTF-8: {exc}")
+        return None
+    try:
+        msg = Parser().parsestr(text)
     except Exception as exc:
         errors.append(f"{label}: failed to parse RFC 822 headers: {exc}")
         return None
@@ -615,6 +995,15 @@ def _parse_rfc822_headers(raw: bytes, label: str, errors: list[str]) -> dict[str
         errors.append(f"{label}: header parse defects: {[type(d).__name__ for d in msg.defects]}")
     out: dict[str, list[str]] = {}
     for key, value in msg.items():
+        if not isinstance(value, str):
+            errors.append(f"{label}: header {key!r} has non-string value ({type(value).__name__})")
+            continue
+        if "\x00" in value or "\r" in value or "\n" in value:
+            errors.append(f"{label}: header {key!r} contains forbidden control/newline characters: {value!r}")
+            continue
+        if _RFC2047_RE.search(value) is not None:
+            errors.append(f"{label}: header {key!r} must not use RFC 2047 encoded-words: {value!r}")
+            continue
         out.setdefault(key, []).append(value)
     return out
 
@@ -706,53 +1095,52 @@ def verify_sdk_wheel(wheel: Path, repo_root: Path) -> list[str]:
         if extra_zip:
             errors.append(f"unexpected ZIP members: {extra_zip}")
 
-        # 2. Verify RECORD CSV rows BEFORE collapsing to dict.
+        # 2. Verify RECORD CSV rows strictly BEFORE collapsing to dict.
         rec_raw = member_bytes.get(record_path)
         if rec_raw is not None:
             try:
                 rec_text = rec_raw.decode("utf-8")
-                rows = list(csv.reader(io.StringIO(rec_text, newline="")))
+                rows = list(csv.reader(io.StringIO(rec_text, newline=""), strict=True))
             except (UnicodeDecodeError, csv.Error) as exc:
                 errors.append(f"RECORD parse error: {exc}")
-                rows = []
+            else:
+                seen_rec: set[str] = set()
+                dup_rec: list[str] = []
+                for idx, row in enumerate(rows, start=1):
+                    if len(row) != 3:
+                        errors.append(f"RECORD line {idx}: expected 3 columns, got {len(row)}")
+                        continue
+                    rpath, rhash, rsize = row
+                    if not _is_canonical_arcname(rpath):
+                        errors.append(f"RECORD line {idx}: non-canonical path {rpath!r}")
+                    if rpath in seen_rec:
+                        dup_rec.append(rpath)
+                        continue
+                    seen_rec.add(rpath)
+                    if rpath == record_path:
+                        if rhash != "" or rsize != "":
+                            errors.append(
+                                f"RECORD self-entry must have empty hash and size, got ({rhash!r}, {rsize!r})"
+                            )
+                        continue
+                    data = member_bytes.get(rpath)
+                    if data is None:
+                        errors.append(f"RECORD references absent ZIP member: {rpath!r}")
+                        continue
+                    exp_hash = _record_hash(data)
+                    if rhash != exp_hash:
+                        errors.append(f"RECORD hash mismatch for {rpath!r}: expected {exp_hash}, got {rhash!r}")
+                    if rsize != str(len(data)):
+                        errors.append(f"RECORD size mismatch for {rpath!r}: expected {len(data)}, got {rsize!r}")
 
-            seen_rec: set[str] = set()
-            dup_rec: list[str] = []
-            for idx, row in enumerate(rows, start=1):
-                if len(row) != 3:
-                    errors.append(f"RECORD line {idx}: expected 3 columns, got {len(row)}")
-                    continue
-                rpath, rhash, rsize = row
-                if not _is_canonical_arcname(rpath):
-                    errors.append(f"RECORD line {idx}: non-canonical path {rpath!r}")
-                if rpath in seen_rec:
-                    dup_rec.append(rpath)
-                    continue
-                seen_rec.add(rpath)
-                if rpath == record_path:
-                    if rhash != "" or rsize != "":
-                        errors.append(
-                            f"RECORD self-entry must have empty hash and size, got ({rhash!r}, {rsize!r})"
-                        )
-                    continue
-                data = member_bytes.get(rpath)
-                if data is None:
-                    errors.append(f"RECORD references absent ZIP member: {rpath!r}")
-                    continue
-                exp_hash = _record_hash(data)
-                if rhash != exp_hash:
-                    errors.append(f"RECORD hash mismatch for {rpath!r}: expected {exp_hash}, got {rhash!r}")
-                if rsize != str(len(data)):
-                    errors.append(f"RECORD size mismatch for {rpath!r}: expected {len(data)}, got {rsize!r}")
-
-            if dup_rec:
-                errors.append(f"duplicate RECORD rows: {sorted(set(dup_rec))}")
-            missing_rec = sorted(seen_zip - seen_rec)
-            extra_rec = sorted(seen_rec - seen_zip)
-            if missing_rec:
-                errors.append(f"ZIP members missing from RECORD: {missing_rec}")
-            if extra_rec:
-                errors.append(f"RECORD rows not in ZIP: {extra_rec}")
+                if dup_rec:
+                    errors.append(f"duplicate RECORD rows: {sorted(set(dup_rec))}")
+                missing_rec = sorted(seen_zip - seen_rec)
+                extra_rec = sorted(seen_rec - seen_zip)
+                if missing_rec:
+                    errors.append(f"ZIP members missing from RECORD: {missing_rec}")
+                if extra_rec:
+                    errors.append(f"RECORD rows not in ZIP: {extra_rec}")
 
         # 3. Verify byte-identity of shipped source files and PEP 561 marker.
         for arcname, src_data in expected_src_bytes.items():
@@ -778,9 +1166,24 @@ def verify_sdk_wheel(wheel: Path, repo_root: Path) -> list[str]:
                 _check_singular_header(headers, "Summary", None, "METADATA", errors)
                 _check_singular_header(headers, "Requires-Python", requires_python, "METADATA", errors)
                 _check_singular_header(headers, "Description-Content-Type", "text/markdown", "METADATA", errors)
+                if len(headers.get("Version", [])) == 1:
+                    try:
+                        _parse_canonical_version(headers["Version"][0])
+                    except SdkPackagingError as exc:
+                        errors.append(f"METADATA: {exc}")
+                if len(headers.get("Requires-Python", [])) == 1:
+                    try:
+                        _validate_requires_python(headers["Requires-Python"][0], context="METADATA Requires-Python")
+                    except SdkPackagingError as exc:
+                        errors.append(f"METADATA: {exc}")
                 got_reqs = headers.get("Requires-Dist", [])
                 if got_reqs != req_dists:
                     errors.append(f"METADATA Requires-Dist mismatch: expected {req_dists!r}, got {got_reqs!r}")
+                for req in got_reqs:
+                    try:
+                        _validate_msgspec_requirement(req, context="METADATA Requires-Dist")
+                    except SdkPackagingError as exc:
+                        errors.append(f"METADATA: {exc}")
                 if "Provides-Extra" in headers:
                     errors.append(f"METADATA must not declare Provides-Extra: {headers['Provides-Extra']!r}")
 

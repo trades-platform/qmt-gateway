@@ -202,8 +202,9 @@ async def test_pkg_05_wheel_client_e2e_against_repo_fake_server(
     unix_dir: Path | None = None
     listen_url: str | None = None
     if scheme == "unix":
-        # Keep Unix socket path short (<92 bytes URL / <103 bytes staging) and private 0700.
-        unix_tmp = tempfile.TemporaryDirectory(prefix="qgw-")
+        # Keep Unix socket path short (<92 bytes URL / <103 bytes staging) and private 0700 even with long $TMPDIR.
+        short_root = "/tmp" if os.path.isdir("/tmp") and os.access("/tmp", os.W_OK | os.X_OK) else None
+        unix_tmp = tempfile.TemporaryDirectory(prefix="qgw-", dir=short_root)
         unix_dir = Path(unix_tmp.name)
         os.chmod(unix_dir, 0o700)
     elif scheme == "npipe":
