@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import struct
 import time
 from collections.abc import Callable
@@ -11,6 +12,20 @@ from typing import Any
 from qmt_gateway.transport.spi import PeerSession, Prio
 
 _LEN = struct.Struct(">I")
+
+
+async def assert_closed_by_server(s: socket.socket, timeout: float = 2.0) -> None:
+    """Assert the peer closed ``s`` without sending any byte, awaiting EOF/reset on the running loop.
+
+    Transports close their underlying socket in a later loop turn (``_call_connection_lost``), which a
+    blocking ``s.recv(...)`` on the event-loop thread would never allow to run.
+    """
+    s.setblocking(False)
+    try:
+        data = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(s, 1), timeout)
+    except (ConnectionResetError, ConnectionAbortedError):
+        return
+    assert data == b"", f"expected server close with 0 bytes, got {data!r}"
 
 
 async def wait_until(pred: Callable[[], Any], timeout: float = 5.0, interval: float = 0.005) -> None:

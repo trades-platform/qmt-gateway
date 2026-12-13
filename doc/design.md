@@ -3829,7 +3829,7 @@ systemctl start qmt-gateway
 | T-NB-PERF-03 | P | 5 万事件冷补发吞吐（json/msgpack）与 20 会话 × 300 symbol 行情扇出编码次数 | 补发 > 6000 事件/s 且无漏无重；每次更新每编解码器恰 1 次编码；扇出每更新中位数 < 0.14 ms |
 | T-NB-DOC-04 | C | README SDK 示例按注释中的替换规则（URL/口令环境变量/工作目录）在回环 `tcp://` 上原样执行：wait_ready 进入 LIVE、下单到达脚本 Agent、close 写出游标文件 | 通过 |
 | T-NB-DOC-05 | S | `tools/check_nb_traceability.py` 双模式（均不 skip、缺少 `tasks.md` 不报错）：**完整模式**（本地存在 `tasks.md`）[a] tasks.md 每个 `T-NB-*` 恰定义一次、引用均已定义、族清单一致，[b] §17 表行恰覆盖全部 ID 且无多余/重复，[c] `--collect-only -q` 每个 ID 恰一个 `test_<id>_` 函数且 `-k` 只选中它、无未知 ID 测试，[d] tasks.md `-k` 无方括号/正则/范围写法；**已跟踪模式**（干净 Git 检出无 `openspec/`）以本表展开集合为全集（非空、每 ID 恰一次）并与收集到的 `T-NB-*` 测试 1:1 相等；两种模式各以合成违约样例自证检出缺漏/孤儿/重复，并以同一次收集结果在只含已跟踪 `doc/design.md` 的模拟干净检出目录中实跑已跟踪模式 | 0 违例 |
-| T-NB-PRO-35 | C | 未配置 `northbound` 经生产入口（`load_entry_config` → `run_gateway`）启动：进程监听套接字只增加 Agent 端点（Linux `/proc` inode 匹配，其余平台 `SO_ACCEPTCONN`）、无 unix 监听/套接字文件；新增 asyncio 任务与变更前基线（仅 `qgw-ticker`）及裸 `GatewayService.start` 逐名一致、无 `nb-*`/northbound 协程；`start_northbound` 返回 `None` 且未构造 Hub/Handle、未装 `SIGHUP`；停止后全部释放 | 通过 |
+| T-NB-PRO-35 | C | 未配置 `northbound` 经生产入口（`load_entry_config` → `run_gateway`）启动：进程监听套接字只增加 Agent 端点（Linux `/proc` inode 匹配，其余平台 `SO_ACCEPTCONN`）、无 unix 监听/套接字文件；新增 asyncio 任务与变更前基线（仅 `qgw-ticker`）及裸 `GatewayService.start` 逐名一致、无 `nb-*`/northbound 协程（Windows Proactor 事件循环空闲态每个监听套接字另有一个循环内部 `IocpProactor.accept` 任务，按监听数计数、不计入基线）；`start_northbound` 返回 `None` 且未构造 Hub/Handle、未装 `SIGHUP`；停止后全部释放 | 通过 |
 
 ---
 

@@ -49,6 +49,7 @@ from tests.helpers.nb_harness import STOCK, NbHarness, build_config, config_yaml
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, order_params, place
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.scripted_agent import ScriptedAgent, connect_ready_agent, wait_until
+from tests.helpers.transport_kit import assert_closed_by_server
 
 SID = "alpha1"
 DSC: dict[str, Any] = {"cancel_on_disconnect": True, "disconnect_grace_ms": 1000}
@@ -169,9 +170,7 @@ async def test_nb_pro_28_second_bind_failure_closes_first_listener(tmp_path: Pat
             first = hub.listeners[0].srv.bound_address
             assert len(hub.listeners) == 1 and len(early) == 1  # the never-started listener was dropped
             assert _refused(first)
-            early[0].settimeout(2.0)
-            with contextlib.suppress(ConnectionError):
-                assert early[0].recv(1) == b""  # closed without a single byte (no challenge)
+            await assert_closed_by_server(early[0])  # closed without a single byte (no challenge)
             assert hub.connects == 0 and hub.frames == 0 and hub.sessions() == [] and hub.active == {}
             assert hub.admission_open_mono is None and hub.stopping
             assert not any(lim.admission_open for lim in hub.pools.values())
