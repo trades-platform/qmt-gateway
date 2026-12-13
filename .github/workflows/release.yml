@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag to build and attach assets to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-assets:
+    name: Build & Upload Release Assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Build and verify release packages
+        run: |
+          rm -rf dist "$RUNNER_TEMP/sdk-rebuild"
+          uv run python tools/package_sdk.py -o dist
+          sdk_wheels=(dist/qmt_gateway_sdk-*.whl)
+          test "${#sdk_wheels[@]}" -eq 1
+          SDK_WHL="${sdk_wheels[0]}"
+          uv run python tools/package_sdk.py --verify "$SDK_WHL"
+          mkdir -p "$RUNNER_TEMP/sdk-rebuild"
+          uv run python tools/package_sdk.py -o "$RUNNER_TEMP/sdk-rebuild"
+          cmp "$SDK_WHL" "$RUNNER_TEMP/sdk-rebuild/$(basename "$SDK_WHL")"
+
+          uv build --out-dir dist
+          uv run python tools/package_agent.py -o dist/qmt_agent.zip
+          uv run python tools/package_agent.py --single-file -o dist/qmt_agent_singlefile.py
+
+      - name: Smoke-test built wheels
+        run: |
+          sdk_wheels=(dist/qmt_gateway_sdk-*.whl)
+          gw_wheels=(dist/qmt_gateway-*.whl)
+          test "${#sdk_wheels[@]}" -eq 1
+          test "${#gw_wheels[@]}" -eq 1
+          SDK_WHL="$GITHUB_WORKSPACE/${sdk_wheels[0]}"
+          GW_WHL="$GITHUB_WORKSPACE/${gw_wheels[0]}"
+
+          uv venv --seed --python 3.11 "$RUNNER_TEMP/sdk-venv"
+          SDK_PY="$RUNNER_TEMP/sdk-venv/bin/python"
+          "$SDK_PY" -m pip install "$SDK_WHL"
+          (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$SDK_PY" -I "$GITHUB_WORKSPACE/tools/sdk_consumer_smoke.py")
+
+          uv run --isolated --no-project --with "$GW_WHL" python -c \
+            "import importlib.util as u, qmt_gateway.web, qmt_gateway.web.__main__ as m; assert u.find_spec('fastapi') is None; assert m.main(['-c', 'unused.yaml']) == 2; from qmt_gateway.service import GatewayService"
+
+      - name: Generate SHA256SUMS
+        run: |
+          uv run python - <<'PY'
+          import hashlib, pathlib
+          dist = pathlib.Path("dist")
+          lines = []
+          for path in sorted(p for p in dist.iterdir() if p.is_file() and p.name != "SHA256SUMS"):
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {path.name}")
+          assert lines, "no release assets found in dist/"
+          (dist / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist/* --clobber
