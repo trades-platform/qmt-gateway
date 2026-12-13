@@ -293,7 +293,7 @@ def _sample_ident(carrier, beat, argc, obj):
     type_eq = boot is not None and type(obj) is type(boot)
     boot_inner = _safe_inner(boot) if boot is not None else None
     arg_inner = _safe_inner(obj)
-    if boot_inner in (None, _MISSING) or arg_inner in (None, _MISSING):
+    if boot_inner is None or boot_inner is _MISSING or arg_inner is None or arg_inner is _MISSING:
         inner_is = "n/a"
     else:
         inner_is = "yes" if arg_inner is boot_inner else "no"
@@ -302,7 +302,10 @@ def _sample_ident(carrier, beat, argc, obj):
     if b_req is _MISSING or a_req is _MISSING:
         reqid_eq = "unreadable"
     else:
-        reqid_eq = "eq" if a_req == b_req else "ne"
+        try:
+            reqid_eq = "eq" if bool(a_req == b_req) else "ne"
+        except Exception:
+            reqid_eq = "unreadable"
     row = (
         "ident carrier=%s beat=%d argc=%d arg_type=%s arg_mod=%s "
         "is_boot=%s type_eq=%s inner_is=%s reqid_eq=%s"
@@ -354,6 +357,15 @@ def _check_finish():
     return False
 
 
+def _cb_arg_eligible():
+    return (
+        _ST["cb_argc"] > 0
+        and _ST["cb_arg"] is not None
+        and _ST["init_C"] is not None
+        and type(_ST["cb_arg"]) is type(_ST["init_C"])
+    )
+
+
 def _run_matrix_variant(carrier, variant):
     _ST["slot"] = None
     try:
@@ -361,7 +373,7 @@ def _run_matrix_variant(carrier, variant):
             _exec_vote(carrier, variant, _call_g_plain)
             return
         if variant == "cb@ContextInfo":
-            if _ST["cb_argc"] <= 0:
+            if not _cb_arg_eligible():
                 _record_skip(carrier, variant)
                 return
             _ST["slot"] = _ST["cb_arg"]
@@ -376,7 +388,7 @@ def _run_matrix_variant(carrier, variant):
             _exec_vote(carrier, variant, _call_g_near_c)
             return
         if variant == "cb@C":
-            if _ST["cb_argc"] <= 0:
+            if not _cb_arg_eligible():
                 _record_skip(carrier, variant)
                 return
             _ST["slot"] = _ST["cb_arg"]
@@ -384,18 +396,18 @@ def _run_matrix_variant(carrier, variant):
             return
         if variant == "boot.inner@ContextInfo":
             _ST["slot"] = _safe_inner(_ST["init_C"])
-            if _ST["slot"] in (None, _MISSING):
+            if _ST["slot"] is None or _ST["slot"] is _MISSING:
                 _ST["slot"] = None
                 _record_skip(carrier, variant)
                 return
             _exec_vote(carrier, variant, _call_g_near_ctxinfo)
             return
         if variant == "cb.inner@ContextInfo":
-            if _ST["cb_argc"] <= 0:
+            if not _cb_arg_eligible():
                 _record_skip(carrier, variant)
                 return
             _ST["slot"] = _safe_inner(_ST["cb_arg"])
-            if _ST["slot"] in (None, _MISSING):
+            if _ST["slot"] is None or _ST["slot"] is _MISSING:
                 _ST["slot"] = None
                 _record_skip(carrier, variant)
                 return
@@ -447,18 +459,28 @@ def probe_runt_var(*args):
         _ST["cb_argc"] = 0
 
 
-def qgw_bridge_tick(ContextInfo):
+def qgw_bridge_tick(ContextInfo=_MISSING):
     if _ST["done"] or not _ST["active"]:
         return
     if _check_finish():
         return
     beat = _ST["observed"]["runt_named"]
     _ST["observed"]["runt_named"] = beat + 1
-    _note_carrier_path("runt_named", 1, ContextInfo)
+    has_arg = ContextInfo is not _MISSING
+    _note_carrier_path("runt_named", 1 if has_arg else 0, ContextInfo if has_arg else None)
     if beat in (0, 1) or beat % 10 == 0:
-        _sample_ident("runt_named", beat, 1, ContextInfo)
+        _sample_ident("runt_named", beat, 1 if has_arg else 0, ContextInfo if has_arg else None)
     if not _carrier_complete("runt_named"):
-        _exec_vote("runt_named", "none", _call_g_plain)
+        eligible = (
+            has_arg
+            and ContextInfo is not None
+            and _ST["init_C"] is not None
+            and type(ContextInfo) is type(_ST["init_C"])
+        )
+        if eligible:
+            _exec_vote("runt_named", "none", _call_g_plain)
+        else:
+            _record_skip("runt_named", "none")
     _check_finish()
 
 
@@ -494,6 +516,10 @@ def _carrier_decision(carrier):
             return "inconclusive(unexpected_error)", agent_path
         if b["mixed"] > 0:
             return "inconclusive(mixed)", agent_path
+        if agent_path != "callback":
+            if b["sig"] == b["n"]:
+                return "unavailable", agent_path
+            return "inconclusive(unverified_boot_path)", agent_path
         if b["ok"] == b["n"]:
             return "ok", agent_path
         if b["sig"] == b["n"]:
@@ -536,7 +562,7 @@ def _carrier_decision(carrier):
 
 def _carrier_agent_ok(carrier, result, agent_path):
     if carrier == "runt_named":
-        return result == "ok"
+        return result == "ok" and agent_path == "callback"
     if result == "global_ok":
         return True
     if result not in ("boot_local", "callback_local_only"):

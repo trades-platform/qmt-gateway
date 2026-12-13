@@ -366,14 +366,11 @@ class TimerDriver(object):
         ctx, kind = self._call_context(source, context)
         bound = False
         prev = None
-        before = self.call_ctx["misses"]
         try:
             if ctx is not None:
                 prev = self._bind_ctx(ctx)
                 bound = True
                 self.call_ctx[kind] += 1
-                if self._ctx_misses is not None:
-                    before = self._ctx_misses()[0]
             self._record_gap(start)
             lean = mthread_used(start) * 1000 >= self.config.global_mthread_cap_ms
             self.lean_ticks += lean
@@ -382,7 +379,7 @@ class TimerDriver(object):
         finally:
             try:
                 if bound and self._ctx_misses is not None:
-                    self._check_ctx_misses(before, source)
+                    self._check_ctx_misses(source)
             except Exception:
                 self.rt.log.debug("call_context_misses check failed", exc_info=True)
             finally:
@@ -396,9 +393,9 @@ class TimerDriver(object):
             self.overruns += tick_ms > 4 * self.config.tick_budget_ms
             mthread_note(elapsed, end)
 
-    def _check_ctx_misses(self, before, source):
+    def _check_ctx_misses(self, source):
         count, api = self._ctx_misses()
-        if count <= before:
+        if count <= self.call_ctx["misses"]:
             return
         self.call_ctx["misses"] = count
         now = mono()

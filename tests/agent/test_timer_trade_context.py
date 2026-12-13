@@ -427,24 +427,46 @@ class TestTimerTradeContext(unittest.TestCase):
         self.assertEqual(alerts[0][3]["api"], "get_trade_detail_data")
 
     def test_ctx_misses_raising_still_restores_call_context(self):
-        with self.subTest(when="entry_raises"):
-            rt, host = self._boot("misses-entry-err")
-            with mock.patch.object(rt.driver, "_ctx_misses", side_effect=RuntimeError("entry read failed")):
+        with self.subTest(when="exit_raises"):
+            rt, host = self._boot("misses-exit-err")
+            with mock.patch.object(rt.driver, "_ctx_misses", side_effect=RuntimeError("exit read failed")):
+                self._fire(host, host.wrapper())
+            self.assertEqual(rt.driver.tick_crashes, 0)
+            self.assertIsNone(rt.backend._call_ctx)
+
+        with self.subTest(when="bind_raises"):
+            rt, host = self._boot("bind-entry-err")
+            with mock.patch.object(rt.driver, "_bind_ctx", side_effect=RuntimeError("bind failed")):
                 self._fire(host, host.wrapper())
             self.assertEqual(rt.driver.tick_crashes, 1)
             self.assertIsNone(rt.backend._call_ctx)
 
-        with self.subTest(when="exit_raises"):
-            rt, host = self._boot("misses-exit-err")
-            calls = [0]
+    def test_transient_ctx_misses_error_reports_on_next_clean_tick(self):
+        host = FrameHost(reject=True)
+        rt, host = self._boot("transient-misses-recover", host, trade_pull_mode="auto")
+        # Tick 1: seed records G-layer request_id misses, step crashes, AND exit _ctx_misses() transiently fails.
+        with mock.patch.object(rt.pump, "step", side_effect=RuntimeError("step boom")), \
+                mock.patch.object(rt.driver, "_ctx_misses", side_effect=RuntimeError("transient read error")):
+            self._fire(host, host.wrapper())
+        self.assertEqual(rt.driver.tick_crashes, 1)
+        self.assertIsNone(rt.backend._call_ctx)
+        self.assertEqual(rt.driver.stats()["call_ctx"]["misses"], 0)
+        self.assertEqual(self._ctx_alerts(rt), [])
+        self.assertGreaterEqual(rt.backend.call_context_misses()[0], 1)
 
-            def flaky():
-                calls[0] += 1
-                if calls[0] == 1:
-                    return 0, None
-                raise RuntimeError("exit read failed")
+        # Tick 2: clean tick (no new host errors, _ctx_misses recovered) still surfaces the missed count & alert.
+        host.reject = False
+        self._fire(host, host.wrapper(), delay=0.1)
+        self.assertEqual(rt.driver.tick_crashes, 1)
+        self.assertIsNone(rt.backend._call_ctx)
+        recorded = rt.driver.stats()["call_ctx"]["misses"]
+        self.assertGreaterEqual(recorded, 1)
+        alerts = self._ctx_alerts(rt)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][2], "CRITICAL")
+        self.assertEqual(alerts[0][3]["api"], "get_trade_detail_data")
 
-            with mock.patch.object(rt.driver, "_ctx_misses", side_effect=flaky):
-                self._fire(host, host.wrapper())
-            self.assertEqual(rt.driver.tick_crashes, 0)
-            self.assertIsNone(rt.backend._call_ctx)
+        # Tick 3: subsequent clean tick past rate-limit window does not duplicate the already-reported alert.
+        self._fire(host, host.wrapper(), delay=61.0)
+        self.assertEqual(rt.driver.stats()["call_ctx"]["misses"], recorded)
+        self.assertEqual(len(self._ctx_alerts(rt)), 1)
