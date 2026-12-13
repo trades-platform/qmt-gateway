@@ -62,14 +62,19 @@ class ProbeCtx(object):
         return self._last_bar
 
 
+class _ForeignAccepted(object):
+    pass
+
+
 class FakeProbeHost(object):
     def __init__(self, mode="type", accept_boot=True, accept_cb=True, accept_inner=False,
-                 global_ok=False, global_accounts=(), always_fail=False, rows=None,
-                 extra_error=None, slow_once=False):
+                 accept_foreign=False, global_ok=False, global_accounts=(), always_fail=False,
+                 rows=None, extra_error=None, slow_once=False):
         self.mode = mode
         self.accept_boot = accept_boot
         self.accept_cb = accept_cb
         self.accept_inner = accept_inner
+        self.accept_foreign = accept_foreign
         self.global_ok = global_ok
         self.global_accounts = set(global_accounts)
         self.always_fail = always_fail
@@ -95,9 +100,11 @@ class FakeProbeHost(object):
             for key, val in frame.f_locals.items():
                 if self.mode == "name" and key != "ContextInfo":
                     continue
+                if self.accept_foreign and type(val) is _ForeignAccepted:
+                    return val
                 if self.accept_inner and type(val) is _InnerCtx:
                     return val
-                if type(val) is ProbeCtx:
+                if type(val) is ProbeCtx or isinstance(val, ProbeCtx):
                     if val is self.boot_ctx and self.accept_boot:
                         return val
                     if val is not self.boot_ctx and self.accept_cb:
@@ -454,3 +461,115 @@ class TestProbeTradeSession(unittest.TestCase):
             self.assertIn("refuse no_account", out)
             self.assertEqual(host.sched_calls, [])
             self.assertEqual(host.rt_calls, [])
+
+    def test_callback_variants_skip_foreign_args_instead_of_qualifying(self):
+        host = FakeProbeHost(mode="type", accept_boot=True, accept_cb=False, accept_foreign=True)
+        ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+        def drive():
+            _host_dispatch(ns["init"], ctx)
+            for step in range(28):
+                if ns["_ST"]["done"]:
+                    break
+                host.now += 0.5
+                # Beats 1 and 15 are the two cb@ContextInfo slots; pass a foreign object accepted by host.
+                arg = _ForeignAccepted() if step in (1, 15) else ctx.clone()
+                _host_dispatch(host.sched_cb, arg)
+                for name in list(host.rt_names):
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns[name], ctx.clone())
+
+        out = _run_captured(drive)
+        cb_line = next(row for row in out.splitlines() if "carrier=sched variant=cb@ContextInfo " in row)
+        self.assertIn("ok=0/0 sig=0 err=0 none=0 mixed=0 skip=2", cb_line)
+        self.assertIn("[TSESS] DECISION carrier=sched result=boot_local agent_path=both", out)
+        self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+    def test_runt_named_mixed_paths_does_not_qualify(self):
+        with self.subTest(case="same_type_then_foreign"):
+            host = FakeProbeHost(mode="type", accept_boot=True, accept_cb=True)
+            ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+            def drive():
+                _host_dispatch(ns["init"], ctx)
+                for step in range(28):
+                    if ns["_ST"]["done"]:
+                        break
+                    host.now += 0.5
+                    _host_dispatch(host.sched_cb, ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns["probe_runt_var"], ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        named_arg = object() if step == 2 else ctx.clone()
+                        _host_dispatch(ns["qgw_bridge_tick"], named_arg)
+
+            out = _run_captured(drive)
+            self.assertIn(
+                "[TSESS] DECISION carrier=runt_named result=inconclusive(unverified_boot_path) agent_path=both",
+                out,
+            )
+            self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+        with self.subTest(case="only_foreign_or_zero_arg"):
+            host = FakeProbeHost(global_ok=True)
+            ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+            def drive():
+                _host_dispatch(ns["init"], ctx)
+                for step in range(28):
+                    if ns["_ST"]["done"]:
+                        break
+                    host.now += 0.5
+                    _host_dispatch(host.sched_cb, ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns["probe_runt_var"], ctx.clone())
+                    if not ns["_ST"]["done"]:
+                        if step % 2 == 0:
+                            _host_dispatch(ns["qgw_bridge_tick"], object())
+                        else:
+                            _host_dispatch(ns["qgw_bridge_tick"])
+
+            out = _run_captured(drive)
+            self.assertIn(
+                "[TSESS] DECISION carrier=runt_named result=inconclusive(low_samples) agent_path=boot",
+                out,
+            )
+            self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+    def test_raising_eq_and_bool_on_context_and_request_id_survives(self):
+        class _HostileReqId(object):
+            def __eq__(self, _other):
+                raise RuntimeError("HOSTILE_REQID_EQ")
+
+            def __bool__(self):
+                raise RuntimeError("HOSTILE_REQID_BOOL")
+
+        class _HostileInner(object):
+            def __init__(self):
+                self.request_id = _HostileReqId()
+
+            def __eq__(self, _other):
+                raise RuntimeError("HOSTILE_INNER_EQ")
+
+            def __bool__(self):
+                raise RuntimeError("HOSTILE_INNER_BOOL")
+
+        class HostileCtx(ProbeCtx):
+            def __init__(self, host, do_back_test=False, req_id=None, last_bar=True):
+                ProbeCtx.__init__(self, host, do_back_test=do_back_test, last_bar=last_bar)
+                self.context = _HostileInner()
+
+            def clone(self):
+                c = HostileCtx(self._host, do_back_test=False, last_bar=self._last_bar)
+                c.context = self.context
+                return c
+
+        host = FakeProbeHost(mode="type", accept_boot=True, accept_cb=True)
+        ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")], ctx_cls=HostileCtx)
+        out = _run_captured(lambda: self._drive_all(host, ns, ctx))
+        self.assertIn("[TSESS] ===== SUMMARY reason=done =====", out)
+        self.assertIn("[TSESS] ===== END =====", out)
+        self.assertIn("inner_is=yes reqid_eq=unreadable", out)
+        self.assertIn("[TSESS] AGENT_EXPECT=ok", out)
+        for leaked in ("HOSTILE_REQID_EQ", "HOSTILE_REQID_BOOL", "HOSTILE_INNER_EQ", "HOSTILE_INNER_BOOL"):
+            self.assertNotIn(leaked, out)
