@@ -573,3 +573,61 @@ class TestProbeTradeSession(unittest.TestCase):
         self.assertIn("[TSESS] AGENT_EXPECT=ok", out)
         for leaked in ("HOSTILE_REQID_EQ", "HOSTILE_REQID_BOOL", "HOSTILE_INNER_EQ", "HOSTILE_INNER_BOOL"):
             self.assertNotIn(leaked, out)
+
+    def test_skipped_observed_callback_path_is_inconclusive_not_unavailable(self):
+        # T-48B #1: sched observes both same-type and foreign args; all cb* slots receive foreign args
+        # (skipped -> n=0) while every executed vote returns SIG. Must NOT claim unavailable/blocking_only.
+        host = FakeProbeHost(always_fail=True)
+        ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+        cb_steps = set((1, 7, 11, 15, 21, 25))  # cb@ContextInfo, cb@C, cb.inner@ContextInfo across 2 cycles
+
+        def drive():
+            _host_dispatch(ns["init"], ctx)
+            for step in range(28):
+                if ns["_ST"]["done"]:
+                    break
+                host.now += 0.5
+                arg = object() if step in cb_steps else ctx.clone()
+                _host_dispatch(host.sched_cb, arg)
+                for name in list(host.rt_names):
+                    if not ns["_ST"]["done"]:
+                        _host_dispatch(ns[name], ctx.clone())
+
+        out = _run_captured(drive)
+        cb_line = next(row for row in out.splitlines() if "carrier=sched variant=cb@ContextInfo " in row)
+        self.assertIn("ok=0/0 sig=0 err=0 none=0 mixed=0 skip=2", cb_line)
+        self.assertIn(
+            "[TSESS] DECISION carrier=sched result=inconclusive(unverified_observed_path) agent_path=both",
+            out,
+        )
+        self.assertNotIn("carrier=sched result=unavailable", out)
+        self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)
+
+    def test_runt_named_sig_then_zero_arg_is_inconclusive_not_unavailable(self):
+        # T-48B #2: two named SIG votes followed by a 0-arg beat make agent_path=both; boot fallback
+        # was never tested, so runt_named must be inconclusive(unverified_boot_path), NOT unavailable.
+        host = FakeProbeHost(mode="type", accept_boot=True, accept_cb=False)
+        ns, ctx = _load_probe(host, accounts=[("660012345689", "STOCK")])
+
+        def drive():
+            _host_dispatch(ns["init"], ctx)
+            for step in range(28):
+                if ns["_ST"]["done"]:
+                    break
+                host.now += 0.5
+                _host_dispatch(host.sched_cb, ctx.clone())
+                if not ns["_ST"]["done"]:
+                    _host_dispatch(ns["probe_runt_var"], ctx.clone())
+                if not ns["_ST"]["done"]:
+                    if step == 2:
+                        _host_dispatch(ns["qgw_bridge_tick"])
+                    else:
+                        _host_dispatch(ns["qgw_bridge_tick"], ctx.clone())
+
+        out = _run_captured(drive)
+        self.assertIn(
+            "[TSESS] DECISION carrier=runt_named result=inconclusive(unverified_boot_path) agent_path=both",
+            out,
+        )
+        self.assertNotIn("carrier=runt_named result=unavailable", out)
+        self.assertIn("[TSESS] AGENT_EXPECT=rerun", out)

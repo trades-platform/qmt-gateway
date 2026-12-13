@@ -517,8 +517,6 @@ def _carrier_decision(carrier):
         if b["mixed"] > 0:
             return "inconclusive(mixed)", agent_path
         if agent_path != "callback":
-            if b["sig"] == b["n"]:
-                return "unavailable", agent_path
             return "inconclusive(unverified_boot_path)", agent_path
         if b["ok"] == b["n"]:
             return "ok", agent_path
@@ -549,14 +547,19 @@ def _carrier_decision(carrier):
         return "boot_local", agent_path
     if _bucket_clean_ok(cb_b):
         return "callback_local_only", agent_path
+    observed_buckets = []
+    if agent_path in ("boot", "both"):
+        observed_buckets.append(boot_b)
+    if agent_path in ("callback", "both"):
+        observed_buckets.append(cb_b)
+    if any(b is None or b["n"] < MIN_SAMPLES for b in observed_buckets):
+        return "inconclusive(unverified_observed_path)", agent_path
     executed = [
         _ST["stats"].get((carrier, v)) for v in _ALL_MATRIX_VARIANTS
         if _ST["stats"].get((carrier, v)) is not None and _ST["stats"][(carrier, v)]["n"] > 0
     ]
     if executed and all(_bucket_all_sig(b) for b in executed):
         return "unavailable", agent_path
-    if boot_b is None or boot_b["n"] < MIN_SAMPLES:
-        return "inconclusive(low_samples)", agent_path
     return "inconclusive(mixed)", agent_path
 
 
