@@ -1114,3 +1114,14 @@ class TestPhase1aTemplate(unittest.TestCase):
             self.assertIn("qmt_agent.driver", modules)
             for name, source in modules.items():
                 ast.parse(source, filename=name)
+            be_tree = ast.parse(modules["qmt_agent.backend"], filename="qmt_agent.backend")
+            invoke_fn = next(
+                n for n in ast.walk(be_tree) if isinstance(n, ast.FunctionDef) and n.name == "_invoke"
+            )
+            self.assertTrue(
+                any(
+                    isinstance(n, ast.Name) and n.id == "ContextInfo" and isinstance(n.ctx, ast.Store)
+                    for n in ast.walk(invoke_fn)
+                ),
+                "bundled RealQmtBackend._invoke must preserve frame-local ContextInfo assignment",
+            )
