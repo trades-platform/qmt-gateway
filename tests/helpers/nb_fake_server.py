@@ -74,7 +74,7 @@ from qmt_gateway.protocol.envelope import ErrorBody
 from qmt_gateway.sdk import ClientHandlers, GatewayClient, TlsClientSettings
 from qmt_gateway.sdk.client import ClientHooks
 from qmt_gateway.transport import registry
-from qmt_gateway.transport.spi import PeerSession, Prio, ServerTransport, TransportOptions
+from qmt_gateway.transport.spi import Endpoint, PeerSession, Prio, ServerTransport, TransportOptions
 from qmt_gateway.transport.tls import TlsServerSettings
 from tests.helpers.nb_client import Frame, _decode_frame
 from tests.helpers.pki import PkiMaterial
@@ -515,6 +515,7 @@ class FakeNbServer:
         *,
         pki: PkiMaterial | None = None,
         unix_dir: Path | None = None,
+        listen_url: str | None = None,
         gateway_id: str = "qgw-fake",
         strategies: Mapping[str, str] | None = None,
         codecs: Sequence[str] = ("msgpack", "json"),
@@ -522,9 +523,14 @@ class FakeNbServer:
         tls_settings: TlsServerSettings | None = None,
         clock: Clock | None = None,
     ) -> None:
+        if listen_url is not None:
+            ep = Endpoint.parse(listen_url)
+            if ep.scheme != scheme:
+                raise ValueError(f"listen_url scheme {ep.scheme!r} does not match scheme {scheme!r}")
         self.scheme = scheme
         self.pki = pki
         self.unix_dir = unix_dir
+        self.listen_url = listen_url
         self.gateway_id = gateway_id
         self.strategies: dict[str, str] = dict(strategies or {"alpha1": fake_secret("alpha1")})
         self.codecs = list(codecs)
@@ -576,6 +582,8 @@ class FakeNbServer:
     # ------------------------------------------------------------------ lifecycle
 
     def _listen_url(self) -> str:
+        if self.listen_url is not None:
+            return self.listen_url
         _SEQ[0] += 1
         if self.scheme == "unix":
             assert self.unix_dir is not None, "unix needs unix_dir"
