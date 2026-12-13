@@ -1980,13 +1980,13 @@ def on_timer_tick(context_info, agent_id=None, rt=None):
     driver = getattr(rt, "driver", None)
     if driver is not None and is_active_timer(rt.config) and rt._stopping and driver.timer_api == "run_time":
         if _context_matches(rt, context_info):
-            driver.tick(source="run_time")
+            driver.tick(context_info, source="run_time")
         return
     for target in _hook_targets(context_info, agent_id, rt):
         driver = getattr(target, "driver", None)
         if driver is not None and is_active_timer(target.config):
             if driver.timer_api == "run_time":
-                driver.tick(source="run_time")
+                driver.tick(context_info, source="run_time")
         else:
             target.on_tick_main(context_info)
 

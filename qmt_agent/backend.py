@@ -196,6 +196,16 @@ class QmtBackend(object):
     def api_layers(self):
         return {}
 
+    # ---- Issue #30: frame-local host context ----
+
+    def bind_call_context(self, ctx):
+        """Scope ``ctx`` for G-layer stack lookups during one scheduler tick; returns the previous value."""
+        return None
+
+    def call_context_misses(self):
+        """(count, last canonical) of G-layer ``request_id`` failures while a call context was bound."""
+        return 0, None
+
 
 class RealQmtBackend(QmtBackend):
     """Concrete big-QMT backend routing all host invocations through ApiResolver and positional _invoke()."""
@@ -209,9 +219,30 @@ class RealQmtBackend(QmtBackend):
         self._form_cache = {}
         self._seq_layer = {}
         self._bond2_idx = None
+        self._call_ctx = None
+        self._ctx_misses = 0
+        self._ctx_miss_api = None
+
+    def bind_call_context(self, ctx):
+        prev, self._call_ctx = self._call_ctx, ctx
+        return prev
+
+    def call_context_misses(self):
+        return self._ctx_misses, self._ctx_miss_api
+
+    def _note_ctx_miss(self, canonical, api, exc):
+        if self._call_ctx is not None and api.layer == LAYER_G and "request_id" in str(exc):
+            self._ctx_misses += 1
+            self._ctx_miss_api = canonical
 
     def _invoke(self, canonical, forms, layer=None, accept=None):
-        """Sole host call gateway (D-05, T-STA-08): positional-only api.fn(*args) with cached form dispatch."""
+        """Sole host call gateway (D-05, T-STA-08): positional-only api.fn(*args) with cached form dispatch.
+
+        Issue #30: big-QMT G-layer trade calls find ContextInfo among the direct locals of the calling Python
+        frames. During a timer/run_time tick the owner binds it here, in the same frame as both host calls.
+        """
+        if self._call_ctx is not None:
+            ContextInfo = self._call_ctx  # noqa: F841  read by the host's frame walk, not by Python
         apis = self._resolver.all(canonical)
         if layer is not None:
             apis = [a for a in apis if a.layer == layer]
@@ -229,7 +260,12 @@ class RealQmtBackend(QmtBackend):
                 if api.layer == hit[0]:
                     fl = forms(api.layer) if callable(forms) else forms
                     if hit[1] < len(fl):
-                        return api.fn(*fl[hit[1]]), api, hit[1]
+                        try:
+                            r = api.fn(*fl[hit[1]])
+                        except AttributeError as exc:
+                            self._note_ctx_miss(canonical, api, exc)
+                            raise
+                        return r, api, hit[1]
         tried = []
         last_sig = None
         fallback = None
@@ -244,6 +280,9 @@ class RealQmtBackend(QmtBackend):
                     tried.append([api.layer, len(args)])
                     last_sig = str(exc)[:300]
                     continue
+                except AttributeError as exc:
+                    self._note_ctx_miss(canonical, api, exc)
+                    raise
                 if accept is not None and not accept(r):
                     tried.append([api.layer, len(args)])
                     if fallback is None:

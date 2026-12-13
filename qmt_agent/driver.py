@@ -13,10 +13,17 @@ import weakref
 
 from qmt_agent.compat import mono
 from qmt_agent.config import is_active_timer
-from qmt_agent.constants import ALERT_MTHREAD_CONTENTION, ALERT_TICK_STARVED, ALERT_TIMER_DRIVER_DEGRADED
+from qmt_agent.constants import (
+    ALERT_MTHREAD_CONTENTION,
+    ALERT_TICK_STARVED,
+    ALERT_TIMER_DRIVER_DEGRADED,
+    ALERT_TIMER_TRADE_CONTEXT,
+)
 from qmt_agent.lease import _table_lock
 
 BLOCKING, TIMER, LEAN = "blocking", "timer", "lean"
+SCHEDULER_SOURCES = ("timer", "run_time")
+CTX_ALERT_INTERVAL_S = 60.0
 CRASH_WINDOW_S = 60.0
 CRASH_MAX = 10
 MTHREAD_WINDOW_S = 0.100
@@ -223,6 +230,10 @@ class TimerDriver(object):
         self._self_cancel_attempted = False
         self.zombie_ticks = 0
         self._predecessor = None
+        self.call_ctx = {"callback": 0, "boot": 0, "misses": 0}
+        self._ctx_alert_at = float("-inf")
+        self._bind_ctx = getattr(self.backend, "bind_call_context", None)
+        self._ctx_misses = getattr(self.backend, "call_context_misses", None)
 
     def install(self, register_run_time):
         if self.timer_api == "schedule_run" or self._installing or not self.pump.lease_active():
@@ -279,8 +290,9 @@ class TimerDriver(object):
             self.rt.queue_alert(ALERT_TIMER_DRIVER_DEGRADED, msg=msg, level="CRITICAL",
                                 data={"fallback": self.fallback})
 
-    def _tick_cb(self, *_args):
-        return self.tick(source="timer")
+    def _tick_cb(self, *args):
+        # Issue #30: the host passes its context wrapper as args[0]; forward it instead of discarding it.
+        return self.tick(args[0] if args else None, source="timer")
 
     def assist(self):
         if not self._assist or not self.pump.lease_active():
@@ -322,7 +334,7 @@ class TimerDriver(object):
                 now = mono()
                 if self._installing or now < self.crash_backoff_until:
                     return
-                self._run_tick(now, source)
+                self._run_tick(now, source, _context)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:
@@ -331,19 +343,42 @@ class TimerDriver(object):
             if _record_crash(self.pump, now):
                 self.crash_backoff_until = now + 0.05
 
-    def _run_tick(self, start, source):
+    def _call_context(self, source, context):
+        """Scheduler ticks only: the host's callback wrapper when it has the boot wrapper's type, else boot C."""
+        if source not in SCHEDULER_SOURCES or self._bind_ctx is None:
+            return None, None
+        try:
+            boot = self.backend.context_ref()
+        except Exception:
+            return None, None
+        if boot is None:
+            return None, None
+        if context is not None and type(context) is type(boot):
+            return context, "callback"
+        return boot, "boot"
+
+    def _run_tick(self, start, source, context=None):
         self.ticks += 1
         if source == "handlebar":
             self.handlebar_ticks += 1
         else:
             self.timer_ticks += 1
+        ctx, kind = self._call_context(source, context)
+        prev = self._bind_ctx(ctx) if ctx is not None else None
+        if ctx is not None:
+            self.call_ctx[kind] += 1
+            before = self._ctx_misses()[0] if self._ctx_misses is not None else 0
         try:
             self._record_gap(start)
             lean = mthread_used(start) * 1000 >= self.config.global_mthread_cap_ms
             self.lean_ticks += lean
             if self.rt.ensure_timer_seed() and self.pump.lease_active():
                 self.pump.step(start + self.config.tick_budget_ms / 1000.0, LEAN if lean else TIMER, 0.0)
+            if ctx is not None and self._ctx_misses is not None:
+                self._check_ctx_misses(before, source)
         finally:
+            if ctx is not None:
+                self._bind_ctx(prev)
             end = mono()
             elapsed = end - start
             tick_ms = elapsed * 1000
@@ -351,6 +386,27 @@ class TimerDriver(object):
             self.durations.append(tick_ms)
             self.overruns += tick_ms > 4 * self.config.tick_budget_ms
             mthread_note(elapsed, end)
+
+    def _check_ctx_misses(self, before, source):
+        count, api = self._ctx_misses()
+        if count <= before:
+            return
+        self.call_ctx["misses"] = count
+        now = mono()
+        if now - self._ctx_alert_at < CTX_ALERT_INTERVAL_S:
+            return
+        self._ctx_alert_at = now
+        msg = (
+            "QMT rejected %s in a %s callback ('request_id'): timer trading is unavailable on this "
+            "terminal; restart the strategy with resident_driver='blocking'" % (api, source)
+        )
+        self.rt.log.critical("%s", msg)
+        self.rt.queue_alert(
+            ALERT_TIMER_TRADE_CONTEXT,
+            msg=msg,
+            level="CRITICAL",
+            data={"api": api, "source": source, "misses": count, "hint": "resident_driver=blocking"},
+        )
 
     def _record_gap(self, now):
         if self.prev_start is None:
@@ -465,6 +521,7 @@ class TimerDriver(object):
             "contention": {"state": self.throttled, "since": self.contention_since},
             "credit_applied_s": self.credit_applied_s, "cancel": dict(self.cancel),
             "zombie_ticks": self.zombie_ticks, "pred_zombie_ticks": pred.zombie_ticks if pred is not None else 0,
+            "call_ctx": dict(self.call_ctx),
         }
 
 

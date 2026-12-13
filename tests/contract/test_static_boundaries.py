@@ -225,24 +225,78 @@ def _is_ctx_expr(node: ast.expr) -> bool:
     if isinstance(node, ast.Name):
         return node.id in {"C", "ContextInfo", "context_info", "_C"}
     if isinstance(node, ast.Attribute):
-        if isinstance(node.value, ast.Name) and node.value.id == "self" and node.attr in {"_C", "context_info"}:
+        if (
+            isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+            and node.attr in {"_C", "_call_ctx", "context_info"}
+        ):
             return True
         if node.attr == "context" and _is_ctx_expr(node.value):
             return True
     return False
 
 
+def _sta_07_violations(tree: ast.AST, filename: str) -> list[str]:
+    out: list[str] = []
+
+    def visit(node: ast.AST, scope: tuple[str, ...] = ()) -> None:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            scope = scope + (node.name,)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
+            if _is_ctx_expr(node.value):
+                out.append(f"ContextInfo mutation {filename}:{node.lineno}")
+            elif isinstance(node.value, ast.Name) and node.value.id == "self":
+                if node.attr == "_C" and not (filename == "backend.py" and scope == ("RealQmtBackend", "__init__")):
+                    out.append(f"self._C store outside RealQmtBackend.__init__ {filename}:{node.lineno}")
+                elif node.attr == "_call_ctx" and not (
+                    filename == "backend.py"
+                    and scope in {("RealQmtBackend", "__init__"), ("RealQmtBackend", "bind_call_context")}
+                ):
+                    out.append(f"self._call_ctx store outside allowed backend methods {filename}:{node.lineno}")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == "ContextInfo":
+            if not (filename == "backend.py" and scope == ("RealQmtBackend", "_invoke")):
+                out.append(f"ContextInfo local store outside RealQmtBackend._invoke {filename}:{node.lineno}")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+            if node.args and _is_ctx_expr(node.args[0]):
+                out.append(f"setattr on ContextInfo {filename}:{node.lineno}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree)
+    return out
+
+
 @pytest.mark.contract
 def test_sta_07_zero_contextinfo_mutation() -> None:
-    """T-STA-07: qmt_agent/** must never mutate any attribute on ContextInfo or ContextInfo.context."""
+    """T-STA-07: qmt_agent/** never mutates ContextInfo and scopes _C/_call_ctx/ContextInfo stores tightly."""
     for p in _py_files(AGENT_DIR):
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
-                assert not _is_ctx_expr(node.value), f"ContextInfo mutation {p}:{node.lineno}"
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
-                if node.args:
-                    assert not _is_ctx_expr(node.args[0]), f"setattr on ContextInfo {p}:{node.lineno}"
+        assert _sta_07_violations(tree, p.name) == [], f"T-STA-07 violations in {p}"
+
+    # Positive self-checks
+    ok_backend = ast.parse(
+        "class RealQmtBackend:\n"
+        "    def __init__(self, c):\n"
+        "        self._C = c\n"
+        "        self._call_ctx = None\n"
+        "    def bind_call_context(self, c):\n"
+        "        prev, self._call_ctx = self._call_ctx, c\n"
+        "        return prev\n"
+        "    def _invoke(self):\n"
+        "        ContextInfo = self._call_ctx\n"
+        "        return ContextInfo\n"
+    )
+    assert _sta_07_violations(ok_backend, "backend.py") == []
+    assert _sta_07_violations(ast.parse("def init(ContextInfo):\n    return ContextInfo.barpos\n"), "entry.py") == []
+
+    # Negative self-checks
+    for snippet, fname in (
+        ("def f(self, x):\n    self._C = x\n", "backend.py"),
+        ("class RealQmtBackend:\n    def other(self, x):\n        self._call_ctx = x\n", "backend.py"),
+        ("def g(x):\n    ContextInfo = x\n", "driver.py"),
+        ("def h(ContextInfo):\n    ContextInfo.foo = 1\n", "driver.py"),
+    ):
+        assert _sta_07_violations(ast.parse(snippet), fname), f"expected T-STA-07 violation for {snippet!r}"
 
 
 _HOST_FILES = ("backend.py", "downloader.py", "resolver.py")
