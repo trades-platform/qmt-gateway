@@ -467,11 +467,49 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
             "py_floor_pre_311a1",
             '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11a1"\ndependencies = ["msgspec>=0.18.6"]\n',
             '__version__ = "0.1.0"\n',
-            "below 3.11",
+            "final CPython releases",
+        ),
+        (
+            "py_compound_eq_star_and_pre",
+            '[project]\nversion = "0.1.0"\nrequires-python = "==3.11.*,>=3.11a1"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "final CPython releases",
+        ),
+        (
+            "py_compound_rc_range",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11.1rc1,!=3.11.1rc1,<3.11.1rc3"\n'
+            'dependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "final CPython releases",
+        ),
+        (
+            "py_post_tag",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11.post1"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "final CPython releases",
+        ),
+        (
+            "py_4_segment_ver",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11.0.1"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "1-to-3-part final CPython releases",
+        ),
+        (
+            "py_3_segment_wildcard",
+            '[project]\nversion = "0.1.0"\nrequires-python = "==3.11.0.*"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "1 or 2 release segments",
         ),
         (
             "py_floor_unsatisfiable",
             '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11,<3.11"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "unsatisfiable",
+        ),
+        (
+            "py_compound_gap_unsatisfiable",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">3.11.0,<3.11.2,!=3.11.1"\n'
+            'dependencies = ["msgspec>=0.18.6"]\n',
             '__version__ = "0.1.0"\n',
             "unsatisfiable",
         ),
@@ -496,10 +534,11 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
 
     # Valid PEP 440/508 metadata variations (>=3.11 floor enforced)
     for label, req_py, req_msgspec in (
-        ("ge_lt", ">=3.11, <4", "msgspec>=0.18.6,<1.0"),
+        ("ge_lt", ">=3.11,<4", "msgspec>=0.18.6,<1.0"),
         ("compat_311", "~=3.11", "msgspec~=0.18.6"),
         ("gt_311", ">3.11", "msgspec==0.18.*"),
         ("eq_311_star", "==3.11.*", "msgspec>=0.18.6,!=0.19.0"),
+        ("compound_3part_ok", ">3.11.0,<3.11.3,!=3.11.1", "msgspec>=0.18.6"),
     ):
         ok_repo = tmp_path / f"meta_ok_{label}"
         _write_files(
@@ -537,6 +576,20 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
             'requires-python = ">=3.10"',
             None,
             "below 3.11",
+        ),
+        (
+            "py_compound_pre",
+            f'requires-python = "{expected_py}"',
+            'requires-python = "==3.11.*,>=3.11a1"',
+            None,
+            "final CPython releases",
+        ),
+        (
+            "py_compound_gap",
+            f'requires-python = "{expected_py}"',
+            'requires-python = ">3.11.0,<3.11.2,!=3.11.1"',
+            None,
+            "unsatisfiable",
         ),
     ):
         bad_repo = _clone_minimal_repo(tmp_path / f"build_meta_{label}")
