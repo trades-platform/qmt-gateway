@@ -17,6 +17,7 @@ uv run pytest -q
 uv run python tools/package_agent.py --single-file
 uv run vermin -t=3.6- --no-tips --violations qmt_agent tools/qmt_probe tests/agent dist/qmt_agent_singlefile.py
 uv run python -m unittest discover -s tests/agent
+uv run python tools/package_sdk.py -o dist && uv run python tools/package_sdk.py --verify dist/qmt_gateway_sdk-*.whl
 uv run ruff check src qmt_agent tests tools
 uv run mypy src
 uv run mypy --platform win32 src
@@ -173,6 +174,29 @@ asyncio.run(main())
 ```
 
 Trading calls (`place_order`, `cancel_order`, `cancel_all`) are never re-sent automatically; `GatewayError.data["outcome"]` reports what happened locally: `"not_sent"` = the request never entered the send queue (nothing was executed), `"unknown"` = it was sent but no response arrived (disconnect, local timeout, cancellation). After `unknown`, retry `place_order`/`cancel_order` with the same `client_order_id`/`client_cancel_id` (idempotent) or look the order up with `get_order`/`query_orders`. `cancel_all` is **not** idempotent — it cancels whatever is open when it executes, including orders placed after the lost call — so query `query_orders` first and only then decide deliberately whether to send it again or to cancel single orders. Full SDK reference: [doc/design.md §20.11](doc/design.md).
+
+### 6. Use the SDK from another repository (standalone wheel)
+
+External strategy repositories can install the slim pure-Python `qmt-gateway-sdk` wheel without checking out `qmt-gateway` or installing Gateway server/service packages (`app`/`config`/`service`/`core`/`storage`/`northbound`/`web`, `pyyaml`, or `[web]`):
+
+```bash
+# Build from a qmt-gateway checkout (stdlib-only, deterministic; clean stale wheels in dist/ first) ...
+uv run python tools/package_sdk.py -o dist        # -> dist/qmt_gateway_sdk-0.1.0-py3-none-any.whl
+uv run python tools/package_sdk.py --verify dist/qmt_gateway_sdk-0.1.0-py3-none-any.whl
+
+# ... or download the CI artifact (includes SHA256SUMS; verify the checksum before installing)
+gh run download <run-id> -R trades-platform/qmt-gateway -n qmt-gateway-sdk-wheel -D vendor/
+
+# Install into the strategy repository (record an immutable vendor path + SHA-256 for reproducible locks)
+uv add ./vendor/qmt_gateway_sdk-0.1.0-py3-none-any.whl    # writes [tool.uv.sources] path entry
+pip install ./vendor/qmt_gateway_sdk-0.1.0-py3-none-any.whl
+```
+
+- **Import path unchanged**: `from qmt_gateway.sdk import ClientHandlers, GatewayClient, TlsClientSettings` (same API as §5).
+- **Runtime & typing**: Python `>=3.11`, single runtime dependency (`msgspec>=0.18.6`), PEP 561 typed (`qmt_gateway/py.typed`), universal `py3-none-any` wheel.
+- **Supported URLs by OS**: `tcp://` and `ws://` (canonical loopback IP literals only) plus `tls://` and `wss://` on all OSes; `unix://` on Linux/macOS (POSIX); `npipe://./pipe/<name>` on Windows.
+- **One distribution per environment**: do **not** install `qmt-gateway-sdk` alongside the full `qmt-gateway` package in the same virtualenv — both install under `site-packages/qmt_gateway/` (the full `qmt-gateway` wheel already includes the SDK), so uninstalling or upgrading either can break the other. If both were installed in one env, recreate a clean virtualenv and install only one.
+- **Snapshot updates**: pre-release CI artifacts share the release version (`0.1.0`) and are identified by workflow run / commit SHA plus `SHA256SUMS`. When replacing a local same-version wheel file, run `uv sync --reinstall-package qmt-gateway-sdk` or `pip install --force-reinstall ./vendor/...` (or vendor under an immutable digest-tagged directory).
 
 ## Web Workbench (Phase 2A)
 

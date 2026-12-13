@@ -199,6 +199,7 @@ qmt-gateway/
 │   └── agent.example.json         # §5.12
 ├── src/qmt_gateway/
 │   ├── __init__.py / __main__.py  # `python -m qmt_gateway -c gateway.yaml`
+│   ├── py.typed                   # PEP 561 顶层类型标记（全量 wheel 与独立 SDK wheel 共用）
 │   ├── app.py                     # GatewayApp 组合根：装配、启动/停止顺序、信号
 │   ├── config.py                  # YAML 安全解析 → AST 环境变量展开 → msgspec 严格转换 → 交叉校验
 │   ├── clock.py                   # Clock 接口（可注入假时钟）、now_us()、trading_day()
@@ -282,6 +283,9 @@ qmt-gateway/
 ├── typings/_overlapped.pyi        # typeshed 缺失的 _overlapped 最小 stub（mypy --platform win32）
 ├── tools/
 │   ├── package_agent.py / gen_token.py   # gen_token：Agent / 策略 / 代理口令
+│   ├── package_sdk.py             # 〔2C〕独立 qmt-gateway-sdk 纯 Python wheel 构建与校验器（仅标准库，确定性构建）
+│   ├── sdk_consumer_smoke.py      # 〔2C〕无源码签出隔离环境 SDK 消费端冒烟脚本（python -I）
+│   ├── sdk_typing_probe.py        # 〔2C〕独立 SDK wheel 的 mypy --strict PEP 561 类型探针
 │   ├── rotate_seq_epoch.py        # 〔2C〕事件纪元轮换（备份恢复、降级后再升级，§15.5）
 │   ├── qmt_probe/probe_strategy.py  # Py3.6 探针：关闭 VERIFY 项
 │   ├── qmt_probe/probe_resident_init.py  # 常驻 init 探针，含 (h) npipe_selftest
@@ -3469,6 +3473,11 @@ systemctl start qmt-gateway
 | T-CON-06 | K | `sample.db` 与 DDL 一致；Gateway 打开样本库可完整恢复 | 通过 |
 | T-CON-07 | K | 线协议硬规则：JSON 首字节 `{`、msgpack 顶层 map、NaN 拒绝、未知字段忽略 | 通过 |
 | T-CON-08 | K | Gateway / Agent 协议常量一致性 | 一致 |
+| T-PKG-01 | S | `qmt_gateway.sdk` 静态 AST 传递闭包精确等于 40 模块锁表（含 4 个懒加载传输目标）、零禁止服务端前缀、仅 `msgspec` 第三方依赖、零动态导入（含合成树正负自检） | 通过 |
+| T-PKG-02 | S | 独立 SDK wheel 双次构建逐字节可复现、ZIP/RECORD 独立核验（44 条目、无重复）、全部 40 模块及 `py.typed` 与 `src/` 逐字节一致 | 通过 |
+| T-PKG-03 | S | SDK wheel 元数据单源来自 `pyproject.toml` 与 `__version__`（仅 `msgspec`，无 `pyyaml`/extras），且校验器对注入服务端模块、篡改/缺失/重复 ZIP/RECORD 与重算哈希后的非法 METADATA/WHEEL 头均报错 | 通过 |
+| T-PKG-04 | C | 无仓库源码路径的隔离 venv（仅 `qmt-gateway-sdk` + `msgspec`）以 `python -I` 运行 `tools/sdk_consumer_smoke.py`：来源在 purelib、无服务端模块与 `yaml`、6 协议注册、URL 校验与离线退避/游标锁全通过 | 通过 |
+| T-PKG-05 | C | 隔离 wheel 子进程客户端对仓库 `FakeNbServer` 完成跨进程握手 + `sys.ping` RPC（`tcp`/`ws`/`tls`/`wss` + POSIX `unix` / Windows 真 `npipe`） | 全部通过 |
 
 ### 17.2 传输层
 
@@ -4819,7 +4828,9 @@ finally:
 
 官方异步客户端 `qmt_gateway.sdk.GatewayClient`（D21）。代码：`src/qmt_gateway/sdk/{client,_conn,cursor,backoff,rpc,seqstore,errors,types}.py`；验收：`tests/component/test_nb_sdk_*.py`（`T-NB-SDK-*`，伪服务端 `tests/helpers/nb_fake_server.py` 运行在真实传输上，部分用例同时对真实 Hub 验证）。本节描述**已实现**的行为；与 D21 文字不同之处集中列在末尾"实现取舍"并给出理由。README §5 的最小示例由 `T-NB-DOC-04` 在回环 `tcp://` 上原样执行。
 
-**导入边界**：SDK 只依赖 `qmt_gateway.{protocol,domain,transport,constants,clock,errors}`、标准库与 `msgspec`；从不导入 Gateway 运行时（`app`、`config`、`service`、`core`、`storage`、`northbound`、`web`、`__main__`），也不导入 Web 框架、`zmq`、`websockets`、`cryptography`；Gateway 运行时同样从不导入 SDK。两条方向分别由 import-linter 契约 `sdk-client-boundary` 与 `gateway-runtime-no-sdk` 守护，并在只安装 `msgspec`/`pyyaml` 的隔离环境中验证可导入且不加载运行时模块（`T-NB-SDK-46`）。平台专属调用（`fcntl`/`msvcrt` 文件锁、目录 `fsync`）都位于 `sys.platform` 分支内。
+**导入边界**：SDK 只依赖 `qmt_gateway.{protocol,domain,transport,constants,clock,errors}`、标准库与 `msgspec`；从不导入 Gateway 运行时（`app`、`config`、`service`、`core`、`storage`、`northbound`、`web`、`__main__`），也不导入 Web 框架、`zmq`、`websockets`、`cryptography`；Gateway 运行时同样从不导入 SDK。两条方向分别由 import-linter 契约 `sdk-client-boundary` 与 `gateway-runtime-no-sdk` 守护，并在只安装 `msgspec`/`pyyaml` 的隔离环境中验证可导入且不加载运行时模块（`T-NB-SDK-46`），同时由独立 SDK wheel 隔离消费测试在无 `pyyaml`、无源码路径环境中做更严格的产物级验证（`T-PKG-04`）。平台专属调用（`fcntl`/`msvcrt` 文件锁、目录 `fsync`）都位于 `sys.platform` 分支内。
+
+**分发（独立 SDK wheel）**：`tools/package_sdk.py`（仅标准库，确定性构建）生成纯 Python 通用 wheel `qmt_gateway_sdk-<version>-py3-none-any.whl`（分发名 `qmt-gateway-sdk`，导入路径保持 `qmt_gateway.sdk`，版本与根 `pyproject.toml` 及 `qmt_gateway.__version__` 单源一致），内容严格锁定为 `qmt_gateway.sdk` 的 40 模块静态传递闭包（排除 `app`/`config`/`service`/`core`/`storage`/`northbound`/`web`/`__main__` 等 Gateway 服务端/服务层包；共享传输模块中的纯标准库基础类暂随闭包一起打包）+ 顶层 PEP 561 标记 `qmt_gateway/py.typed` + `.dist-info/{METADATA,WHEEL,RECORD}`，唯一运行时依赖为根 `pyproject.toml` 中的 `msgspec` 约束（无 `pyyaml`、无 extras）。`qmt-gateway-sdk` 与全量 `qmt-gateway` 共享 `site-packages/qmt_gateway/`，**同一 Python 环境只能安装其中之一**（全量包已包含 SDK；若混装后卸载其一会破坏另一方，需重建干净 venv；同提交构建的共享文件由 `T-PKG-02` 保证与 `src/` 逐字节一致）。CI 由 `sdk-wheel` 与无签出 `sdk-wheel-consumer` 两个作业构建、核验、跨进程 E2E、校验 `msgspec` 下界与 `mypy --strict` 类型探针，并上传产物 `qmt-gateway-sdk-wheel`（含 `SHA256SUMS`，以工作流运行/提交与校验和标识）。
 
 **构造**（全部参数在构造时校验，错误一律 `ConfigError`，属永久错误、从不重试）：
 

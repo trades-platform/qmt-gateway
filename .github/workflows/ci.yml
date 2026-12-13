@@ -132,3 +132,201 @@ jobs:
 
       - name: Run qmt_agent stdlib unittest suite
         run: uv run python -m unittest discover -s tests/agent -v
+
+  sdk-wheel:
+    name: SDK Wheel (build, verify, isolated E2E, upload)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Build SDK wheel (fail-closed closure), verify, check reproducibility & checksum
+        run: |
+          rm -rf dist "$RUNNER_TEMP/sdk-rebuild"
+          uv run python tools/package_sdk.py -o dist
+          wheels=(dist/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="${wheels[0]}"
+          uv run python tools/package_sdk.py --verify "$WHL"
+          mkdir -p "$RUNNER_TEMP/sdk-rebuild"
+          uv run python tools/package_sdk.py -o "$RUNNER_TEMP/sdk-rebuild"
+          cmp "$WHL" "$RUNNER_TEMP/sdk-rebuild/$(basename "$WHL")"
+          uv run python - "$WHL" <<'PY'
+          import hashlib, pathlib, sys
+          whl = pathlib.Path(sys.argv[1])
+          digest = hashlib.sha256(whl.read_bytes()).hexdigest()
+          (whl.parent / "SHA256SUMS").write_text(f"{digest}  {whl.name}\n", encoding="utf-8")
+          print(f"SHA256 {whl.name} = {digest}")
+          PY
+
+      - name: pip-install into fresh seeded venv (no repo on sys.path) and smoke
+        run: |
+          wheels=(dist/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="$GITHUB_WORKSPACE/${wheels[0]}"
+          uv venv --seed --python 3.11 "$RUNNER_TEMP/sdk-venv"
+          SDK_PY="$RUNNER_TEMP/sdk-venv/bin/python"
+          "$SDK_PY" -m pip install "$WHL"
+          (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$SDK_PY" -I "$GITHUB_WORKSPACE/tools/sdk_consumer_smoke.py")
+          echo "QGW_SDK_WHEEL_PYTHON=$SDK_PY" >> "$GITHUB_ENV"
+
+      - name: Cross-process E2E (repo FakeNbServer <-> pip-installed wheel client)
+        run: uv run pytest -v tests/component/test_sdk_wheel_install.py
+
+      - name: Lower-bound msgspec==0.18.6 smoke + 1-RPC E2E (py3.11)
+        run: |
+          wheels=(dist/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="$GITHUB_WORKSPACE/${wheels[0]}"
+          uv venv --python 3.11 "$RUNNER_TEMP/sdk-min-venv"
+          MIN_PY="$RUNNER_TEMP/sdk-min-venv/bin/python"
+          uv pip install --python "$MIN_PY" "$WHL" "msgspec==0.18.6"
+          "$MIN_PY" -I -c "import importlib.metadata as m; assert m.version('msgspec') == '0.18.6'"
+          (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$MIN_PY" -I "$GITHUB_WORKSPACE/tools/sdk_consumer_smoke.py")
+          QGW_SDK_WHEEL_PYTHON="$MIN_PY" uv run pytest -v -k "test_pkg_05 and tcp" tests/component/test_sdk_wheel_install.py
+
+      - name: Upload SDK wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qmt-gateway-sdk-wheel
+          path: |
+            dist/qmt_gateway_sdk-*.whl
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload SDK consumer smoke & typing probes
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-consumer-smoke
+          path: |
+            tools/sdk_consumer_smoke.py
+            tools/sdk_typing_probe.py
+          if-no-files-found: error
+          retention-days: 30
+
+  sdk-wheel-consumer:
+    name: SDK Wheel Consumer (${{ matrix.label }}, no checkout)
+    needs: sdk-wheel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+            min-deps: true
+            label: linux-py311-min-deps
+          - os: ubuntu-latest
+            python-version: "3.13"
+            min-deps: false
+            label: linux-py313
+          - os: windows-latest
+            python-version: "3.12"
+            min-deps: false
+            label: windows-py312-consumer-smoke
+          - os: macos-latest
+            python-version: "3.12"
+            min-deps: false
+            label: macos-py312-consumer-smoke
+    steps:
+      # Deliberately NO actions/checkout: verifies install & typing without any repository checkout.
+      - name: Download SDK wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: qmt-gateway-sdk-wheel
+          path: wheel
+
+      - name: Download consumer smoke & typing probes
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-consumer-smoke
+          path: smoke
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "${{ matrix.python-version }}"
+          enable-cache: false
+
+      - name: Verify wheel checksum (portable Python hashlib)
+        run: |
+          uv run --no-project python - "$GITHUB_WORKSPACE/wheel" <<'PY'
+          import hashlib, pathlib, sys
+          wdir = pathlib.Path(sys.argv[1])
+          wheels = sorted(wdir.glob("qmt_gateway_sdk-*.whl"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          whl = wheels[0]
+          lines = [ln.strip() for ln in (wdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if ln.strip()]
+          assert len(lines) == 1, f"expected 1 SHA256SUMS line, found {lines}"
+          expected, fname = lines[0].split(None, 1)
+          assert fname == whl.name, f"filename mismatch: {fname} vs {whl.name}"
+          actual = hashlib.sha256(whl.read_bytes()).hexdigest()
+          assert actual == expected, f"checksum mismatch: {actual} != {expected}"
+          print(f"OK SHA256 {whl.name} = {actual}")
+          PY
+
+      - name: pip install into fresh seeded venv + consumer smoke
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/wheel/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="${wheels[0]}"
+          uv venv --seed --python "${{ matrix.python-version }}" "$RUNNER_TEMP/v"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            PY="$RUNNER_TEMP/v/Scripts/python.exe"
+          else
+            PY="$RUNNER_TEMP/v/bin/python"
+          fi
+          test -f "$PY"
+          "$PY" -I -c "import sys; assert f'{sys.version_info.major}.{sys.version_info.minor}' == '${{ matrix.python-version }}'"
+          "$PY" -m pip install "$WHL"
+          (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$PY" -I "$GITHUB_WORKSPACE/smoke/sdk_consumer_smoke.py")
+
+      - name: uv add into isolated consumer project + runtime smoke + mypy --strict probe
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/wheel/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="${wheels[0]}"
+          WNAME="$(basename "$WHL")"
+          mkdir -p "$RUNNER_TEMP/consumer/vendor"
+          cp "$WHL" "$RUNNER_TEMP/consumer/vendor/$WNAME"
+          cd "$RUNNER_TEMP/consumer"
+          uv init --bare --no-workspace --name strat-demo --python "${{ matrix.python-version }}" .
+          uv add "./vendor/$WNAME"
+          env -u PYTHONPATH uv run python -I "$GITHUB_WORKSPACE/smoke/sdk_consumer_smoke.py"
+          uv add --dev "mypy>=1.10"
+          cp "$GITHUB_WORKSPACE/smoke/sdk_typing_probe.py" .
+          printf '[mypy]\n' > mypy.ini
+          env -u MYPYPATH -u PYTHONPATH uv run mypy --strict --config-file mypy.ini sdk_typing_probe.py
+
+      - name: Consumer lower-bound smoke (msgspec==0.18.6)
+        if: matrix.min-deps
+        run: |
+          wheels=("$GITHUB_WORKSPACE"/wheel/qmt_gateway_sdk-*.whl)
+          test "${#wheels[@]}" -eq 1
+          WHL="${wheels[0]}"
+          uv venv --python "${{ matrix.python-version }}" "$RUNNER_TEMP/low"
+          PY="$RUNNER_TEMP/low/bin/python"
+          uv pip install --python "$PY" "$WHL" "msgspec==0.18.6"
+          "$PY" -I -c "import importlib.metadata as m; assert m.version('msgspec') == '0.18.6'"
+          (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$PY" -I "$GITHUB_WORKSPACE/smoke/sdk_consumer_smoke.py")
