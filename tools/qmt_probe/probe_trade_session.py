@@ -57,7 +57,7 @@ def _new_state():
         "bar_hist_voted": False,
         "bar_ident_sampled": False,
         "idents": [],
-        "carrier_ident_ok": {},
+        "carrier_paths": {},
         "stats": {},
         "cursor": {"sched": 0, "runt_var": 0},
     }
@@ -78,7 +78,7 @@ def _scrub(text):
     for secret, repl in _ST["raw_secrets"]:
         if secret:
             out = out.replace(secret, repl)
-    return out[:160]
+    return out
 
 
 def _p(msg):
@@ -86,6 +86,14 @@ def _p(msg):
         print("[TSESS] " + _scrub(msg))
     except Exception:
         pass
+
+
+def _finalize_secrets(secrets):
+    seen = {}
+    for secret, repl in secrets:
+        if secret and secret not in seen:
+            seen[secret] = repl
+    return sorted(seen.items(), key=lambda kv: len(kv[0]), reverse=True)
 
 
 def _resolve_g(name):
@@ -120,21 +128,21 @@ def _resolve_accounts():
         out = []
         for item in list(ACCOUNTS)[:2]:
             if not isinstance(item, (list, tuple)) or len(item) != 2:
-                return None, "invalid_account_entry", secrets
+                return None, "invalid_account_entry", _finalize_secrets(secrets)
             acc = str(item[0] or "").strip()
             atype = str(item[1] or "").strip().upper()
             if not acc or atype not in _VALID_TYPES:
-                return None, "invalid_account_type", secrets
+                return None, "invalid_account_type", _finalize_secrets(secrets)
             out.append((acc, atype))
-        return out, None, secrets
+        return out, None, _finalize_secrets(secrets)
     if not panel_acc:
-        return [], "no_account", secrets
+        return [], "no_account", _finalize_secrets(secrets)
     acc = str(panel_acc).strip()
     if not acc:
-        return [], "no_account", secrets
+        return [], "no_account", _finalize_secrets(secrets)
     raw_kind = str(globals().get("accountType") or "").strip().upper()
     atype = "CREDIT" if raw_kind == "3" or "CREDIT" in raw_kind else "STOCK"
-    return [(acc, atype)], None, secrets
+    return [(acc, atype)], None, _finalize_secrets(secrets)
 
 
 def _stat_bucket(carrier, variant):
@@ -142,7 +150,7 @@ def _stat_bucket(carrier, variant):
     bucket = _ST["stats"].get(key)
     if bucket is None:
         bucket = {
-            "ok": 0, "n": 0, "sig": 0, "err": 0, "none": 0, "odd": 0, "skip": 0,
+            "ok": 0, "n": 0, "sig": 0, "err": 0, "none": 0, "odd": 0, "mixed": 0, "skip": 0,
             "slow": 0, "apis_failed": set(),
         }
         _ST["stats"][key] = bucket
@@ -179,11 +187,12 @@ def _classify_call(invoker, fn, args):
     except AttributeError as exc:
         slow = (_clock() - t0) > 1.0
         if "request_id" in str(exc):
-            return "sig", _scrub(exc), slow
-        return "err:AttributeError", _scrub(exc), slow
+            return "sig", "AttributeError:request_id", slow
+        return "err:AttributeError", "AttributeError", slow
     except Exception as exc:
         slow = (_clock() - t0) > 1.0
-        return "err:%s" % type(exc).__name__, _scrub(exc), slow
+        exc_name = type(exc).__name__
+        return "err:%s" % exc_name, exc_name, slow
     slow = (_clock() - t0) > 1.0
     if res is None:
         return "none", None, slow
@@ -204,35 +213,37 @@ def _exec_vote(carrier, variant, invoker):
             status, info, slow = _classify_call(invoker, _ST["g_fn"], (acc, atype, dtype))
             any_slow = any_slow or slow
             if status.startswith("err:") and bucket["err"] == 0:
-                _p("error carrier=%s variant=%s api=%s detail=%s" % (carrier, variant, dtype, info))
+                _p("error carrier=%s variant=%s api=%s exc=%s" % (carrier, variant, dtype, info))
             statuses.append(("get_trade_detail_data:" + dtype, status))
         if atype == "CREDIT":
             status, info, slow = _classify_call(invoker, _ST["compacts_fn"], (acc, "CREDIT"))
             any_slow = any_slow or slow
             if status.startswith("err:") and bucket["err"] == 0:
-                _p("error carrier=%s variant=%s api=compacts detail=%s" % (carrier, variant, info))
+                _p("error carrier=%s variant=%s api=compacts exc=%s" % (carrier, variant, info))
             statuses.append(("get_unclosed_compacts", status))
         if CAN_CANCEL_SYSID:
             status, info, slow = _classify_call(invoker, _ST["can_cancel_fn"], (CAN_CANCEL_SYSID, acc, atype))
             any_slow = any_slow or slow
             if status.startswith("err:") and bucket["err"] == 0:
-                _p("error carrier=%s variant=%s api=can_cancel detail=%s" % (carrier, variant, info))
+                _p("error carrier=%s variant=%s api=can_cancel exc=%s" % (carrier, variant, info))
             statuses.append(("can_cancel_order", status))
     if any_slow:
         bucket["slow"] += 1
-    failed = [label for label, st in statuses if st != "ok"]
-    if not failed:
+    all_statuses = [st for _label, st in statuses]
+    if all(st == "ok" for st in all_statuses):
         bucket["ok"] += 1
         return
-    for label in failed:
-        bucket["apis_failed"].add(label)
-    bad_statuses = [st for _label, st in statuses if st != "ok"]
-    if all(st == "sig" for st in bad_statuses):
+    for label, st in statuses:
+        if st != "ok":
+            bucket["apis_failed"].add(label)
+    if all(st == "sig" for st in all_statuses):
         bucket["sig"] += 1
-    elif any(st == "none" for st in bad_statuses):
+    elif any(st == "none" for st in all_statuses):
         bucket["none"] += 1
-    elif any(st.startswith("odd:") for st in bad_statuses):
+    elif any(st.startswith("odd:") for st in all_statuses):
         bucket["odd"] += 1
+    elif any(st == "ok" for st in all_statuses):
+        bucket["mixed"] += 1
     else:
         bucket["err"] += 1
 
@@ -242,12 +253,28 @@ def _record_skip(carrier, variant):
     bucket["skip"] += 1
 
 
+def _safe_inner(obj):
+    try:
+        return getattr(obj, "context", None)
+    except Exception:
+        return _MISSING
+
+
 def _safe_reqid(obj):
     try:
         val = getattr(obj, "request_id", _MISSING)
     except Exception:
         return _MISSING
     return val
+
+
+def _note_carrier_path(carrier, argc, obj):
+    boot = _ST["init_C"]
+    paths = _ST["carrier_paths"].setdefault(carrier, set())
+    if argc >= 1 and obj is not None and boot is not None and type(obj) is type(boot):
+        paths.add("callback")
+    else:
+        paths.add("boot")
 
 
 def _sample_ident(carrier, beat, argc, obj):
@@ -259,22 +286,18 @@ def _sample_ident(carrier, beat, argc, obj):
             % (carrier, beat, argc)
         )
         _ST["idents"].append(row)
-        _ST["carrier_ident_ok"][carrier] = False
         return
     arg_type = type(obj).__name__
     arg_mod = getattr(type(obj), "__module__", "-")
     is_boot = obj is boot
-    type_eq = type(obj) is type(boot)
-    try:
-        boot_inner = getattr(boot, "context", None)
-        arg_inner = getattr(obj, "context", None)
-    except Exception:
-        boot_inner = arg_inner = None
-    if boot_inner is None or arg_inner is None:
+    type_eq = boot is not None and type(obj) is type(boot)
+    boot_inner = _safe_inner(boot) if boot is not None else None
+    arg_inner = _safe_inner(obj)
+    if boot_inner in (None, _MISSING) or arg_inner in (None, _MISSING):
         inner_is = "n/a"
     else:
         inner_is = "yes" if arg_inner is boot_inner else "no"
-    b_req = _safe_reqid(boot)
+    b_req = _safe_reqid(boot) if boot is not None else _MISSING
     a_req = _safe_reqid(obj)
     if b_req is _MISSING or a_req is _MISSING:
         reqid_eq = "unreadable"
@@ -291,9 +314,6 @@ def _sample_ident(carrier, beat, argc, obj):
         )
     )
     _ST["idents"].append(row)
-    prev = _ST["carrier_ident_ok"].get(carrier)
-    ok_cb = argc >= 1 and type_eq
-    _ST["carrier_ident_ok"][carrier] = ok_cb if prev is None else (prev and ok_cb)
 
 
 def _interleaved_variant(index):
@@ -363,17 +383,22 @@ def _run_matrix_variant(carrier, variant):
             _exec_vote(carrier, variant, _call_g_near_c)
             return
         if variant == "boot.inner@ContextInfo":
-            if getattr(_ST["init_C"], "context", None) is None:
+            _ST["slot"] = _safe_inner(_ST["init_C"])
+            if _ST["slot"] in (None, _MISSING):
+                _ST["slot"] = None
                 _record_skip(carrier, variant)
                 return
-            _ST["slot"] = getattr(_ST["init_C"], "context", None)
             _exec_vote(carrier, variant, _call_g_near_ctxinfo)
             return
         if variant == "cb.inner@ContextInfo":
-            if _ST["cb_argc"] <= 0 or getattr(_ST["cb_arg"], "context", None) is None:
+            if _ST["cb_argc"] <= 0:
                 _record_skip(carrier, variant)
                 return
-            _ST["slot"] = getattr(_ST["cb_arg"], "context", None)
+            _ST["slot"] = _safe_inner(_ST["cb_arg"])
+            if _ST["slot"] in (None, _MISSING):
+                _ST["slot"] = None
+                _record_skip(carrier, variant)
+                return
             _exec_vote(carrier, variant, _call_g_near_ctxinfo)
             return
         if variant == "boot@ContextInfo/far":
@@ -388,6 +413,7 @@ def _step_matrix_carrier(carrier):
         return
     beat = _ST["observed"][carrier]
     _ST["observed"][carrier] = beat + 1
+    _note_carrier_path(carrier, _ST["cb_argc"], _ST["cb_arg"])
     if beat in (0, 1) or beat % 10 == 0:
         _sample_ident(carrier, beat, _ST["cb_argc"], _ST["cb_arg"])
     if not _carrier_complete(carrier):
@@ -428,6 +454,7 @@ def qgw_bridge_tick(ContextInfo):
         return
     beat = _ST["observed"]["runt_named"]
     _ST["observed"]["runt_named"] = beat + 1
+    _note_carrier_path("runt_named", 1, ContextInfo)
     if beat in (0, 1) or beat % 10 == 0:
         _sample_ident("runt_named", beat, 1, ContextInfo)
     if not _carrier_complete("runt_named"):
@@ -436,15 +463,27 @@ def qgw_bridge_tick(ContextInfo):
 
 
 def _bucket_clean_ok(b):
-    return b is not None and b["n"] >= MIN_SAMPLES and b["ok"] == b["n"] and b["none"] == 0 and b["odd"] == 0
+    return (
+        b is not None and b["n"] >= MIN_SAMPLES and b["ok"] == b["n"]
+        and b["none"] == 0 and b["odd"] == 0 and b["mixed"] == 0
+    )
 
 
 def _bucket_all_sig(b):
     return b is not None and b["n"] >= MIN_SAMPLES and b["sig"] == b["n"]
 
 
+def _carrier_agent_path(carrier):
+    paths = _ST["carrier_paths"].get(carrier) or set()
+    if "callback" in paths and "boot" in paths:
+        return "both"
+    if "callback" in paths:
+        return "callback"
+    return "boot"
+
+
 def _carrier_decision(carrier):
-    agent_path = "callback" if _ST["carrier_ident_ok"].get(carrier) is True else "boot"
+    agent_path = _carrier_agent_path(carrier)
     if _ST["observed"].get(carrier, 0) == 0:
         return "inconclusive(no_callbacks)", agent_path
     if carrier == "runt_named":
@@ -453,6 +492,8 @@ def _carrier_decision(carrier):
             return "inconclusive(low_samples)", agent_path
         if b["none"] > 0 or b["odd"] > 0 or b["err"] > 0:
             return "inconclusive(unexpected_error)", agent_path
+        if b["mixed"] > 0:
+            return "inconclusive(mixed)", agent_path
         if b["ok"] == b["n"]:
             return "ok", agent_path
         if b["sig"] == b["n"]:
@@ -464,6 +505,8 @@ def _carrier_decision(carrier):
         return "inconclusive(low_samples)", agent_path
     if base["none"] > 0 or base["odd"] > 0 or base["err"] > 0:
         return "inconclusive(unexpected_error)", agent_path
+    if base["mixed"] > 0:
+        return "inconclusive(mixed)", agent_path
     if base["ok"] == base["n"]:
         return "global_ok", agent_path
     if base["sig"] != base["n"]:
@@ -474,6 +517,8 @@ def _carrier_decision(carrier):
     for key_b in (boot_b, cb_b):
         if key_b is not None and (key_b["none"] > 0 or key_b["odd"] > 0 or key_b["err"] > 0):
             return "inconclusive(unexpected_error)", agent_path
+        if key_b is not None and key_b["mixed"] > 0:
+            return "inconclusive(mixed)", agent_path
     if _bucket_clean_ok(boot_b):
         return "boot_local", agent_path
     if _bucket_clean_ok(cb_b):
@@ -494,6 +539,13 @@ def _carrier_agent_ok(carrier, result, agent_path):
         return result == "ok"
     if result == "global_ok":
         return True
+    if result not in ("boot_local", "callback_local_only"):
+        return False
+    if agent_path == "both":
+        return (
+            _bucket_clean_ok(_ST["stats"].get((carrier, "cb@ContextInfo")))
+            and _bucket_clean_ok(_ST["stats"].get((carrier, "boot@ContextInfo")))
+        )
     target = "cb@ContextInfo" if agent_path == "callback" else "boot@ContextInfo"
     return _bucket_clean_ok(_ST["stats"].get((carrier, target)))
 
@@ -519,12 +571,12 @@ def _cancel_schedule():
     _ST["sched_handle"] = None
     if handle is None or _ST["init_C"] is None:
         return
-    fn = getattr(_ST["init_C"], "cancel_schedule_run", None)
-    if callable(fn):
-        try:
+    try:
+        fn = getattr(_ST["init_C"], "cancel_schedule_run", None)
+        if callable(fn):
             fn(handle)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
 
 def _summary(reason):
@@ -535,8 +587,13 @@ def _summary(reason):
     boot = _ST["init_C"]
     boot_type = type(boot).__name__ if boot is not None else "-"
     boot_mod = getattr(type(boot), "__module__", "-") if boot is not None else "-"
-    inner = getattr(boot, "context", None) if boot is not None else None
-    inner_type = type(inner).__name__ if inner is not None else "none"
+    inner = _safe_inner(boot) if boot is not None else None
+    if inner is _MISSING:
+        inner_type = "err"
+    elif inner is None:
+        inner_type = "none"
+    else:
+        inner_type = type(inner).__name__
     types_csv = ",".join(sorted(set(t for _a, t in _ST["accounts"]))) or "-"
     acct_masks = ",".join(_mask(a) for a, _t in _ST["accounts"]) or "-"
 
@@ -555,8 +612,11 @@ def _summary(reason):
         b = _ST["stats"][(carrier, variant)]
         failed_csv = ",".join(sorted(b["apis_failed"])) if b["apis_failed"] else "-"
         _p(
-            "RESULT carrier=%s variant=%s ok=%d/%d sig=%d err=%d none=%d skip=%d apis_failed=%s"
-            % (carrier, variant, b["ok"], b["n"], b["sig"], b["err"], b["none"], b["skip"], failed_csv)
+            "RESULT carrier=%s variant=%s ok=%d/%d sig=%d err=%d none=%d mixed=%d skip=%d slow=%d apis_failed=%s"
+            % (
+                carrier, variant, b["ok"], b["n"], b["sig"], b["err"], b["none"],
+                b["mixed"], b["skip"], b["slow"], failed_csv,
+            )
         )
     _p(
         "PLANNED/OBSERVED sched=%d/%d runt_var=%d/%d runt_named=%d/%d bar=%d last_bar_true=%d"
@@ -639,8 +699,11 @@ def init(ContextInfo):
 def after_init(ContextInfo):
     if _ST["done"] or not _ST["active"]:
         return
+    if _check_finish():
+        return
     _sample_ident("after_init", 0, 1, ContextInfo)
     _exec_vote("after_init", "entry", _call_g_plain)
+    _check_finish()
 
 
 def handlebar(ContextInfo):
@@ -666,13 +729,17 @@ def handlebar(ContextInfo):
             _exec_vote("bar", "entry", _call_g_plain)
     elif not _ST["bar_hist_voted"]:
         _ST["bar_hist_voted"] = True
-        _p("bar_non_last is_last_bar=%r" % (last_val,))
+        label = repr(last_val) if (last_val is None or isinstance(last_val, bool)) else type(last_val).__name__
+        _p("bar_non_last is_last_bar=%s" % label)
         _exec_vote("bar_hist", "entry", _call_g_plain)
 
 
 def stop(ContextInfo):
     if not _ST["active"]:
         return
-    _sample_ident("stop", 0, 1 if ContextInfo is not None else 0, ContextInfo)
     if not _ST["done"]:
+        try:
+            _sample_ident("stop", 0, 1 if ContextInfo is not None else 0, ContextInfo)
+        except Exception:
+            pass
         _summary("stop")

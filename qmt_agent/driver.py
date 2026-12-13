@@ -364,21 +364,30 @@ class TimerDriver(object):
         else:
             self.timer_ticks += 1
         ctx, kind = self._call_context(source, context)
-        prev = self._bind_ctx(ctx) if ctx is not None else None
-        if ctx is not None:
-            self.call_ctx[kind] += 1
-            before = self._ctx_misses()[0] if self._ctx_misses is not None else 0
+        bound = False
+        prev = None
+        before = self.call_ctx["misses"]
         try:
+            if ctx is not None:
+                prev = self._bind_ctx(ctx)
+                bound = True
+                self.call_ctx[kind] += 1
+                if self._ctx_misses is not None:
+                    before = self._ctx_misses()[0]
             self._record_gap(start)
             lean = mthread_used(start) * 1000 >= self.config.global_mthread_cap_ms
             self.lean_ticks += lean
             if self.rt.ensure_timer_seed() and self.pump.lease_active():
                 self.pump.step(start + self.config.tick_budget_ms / 1000.0, LEAN if lean else TIMER, 0.0)
-            if ctx is not None and self._ctx_misses is not None:
-                self._check_ctx_misses(before, source)
         finally:
-            if ctx is not None:
-                self._bind_ctx(prev)
+            try:
+                if bound and self._ctx_misses is not None:
+                    self._check_ctx_misses(before, source)
+            except Exception:
+                self.rt.log.debug("call_context_misses check failed", exc_info=True)
+            finally:
+                if bound:
+                    self._bind_ctx(prev)
             end = mono()
             elapsed = end - start
             tick_ms = elapsed * 1000

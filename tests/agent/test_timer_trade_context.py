@@ -412,3 +412,39 @@ class TestTimerTradeContext(unittest.TestCase):
             self.assertEqual(self._decode_responses(s4)[0]["e"]["code"], E_QMT_EXCEPTION)
             self.assertEqual(self._ctx_alerts(rt4), [])
             self.assertEqual(rt4.backend.call_context_misses()[0], 0)
+
+    def test_step_crash_after_miss_restores_context_and_alerts(self):
+        host = FrameHost(reject=True)
+        rt, host = self._boot("step-crash-miss", host, trade_pull_mode="auto")
+        with mock.patch.object(rt.pump, "step", side_effect=RuntimeError("step boom")):
+            self._fire(host, host.wrapper())
+        self.assertEqual(rt.driver.tick_crashes, 1)
+        self.assertIsNone(rt.backend._call_ctx)
+        self.assertGreaterEqual(rt.driver.stats()["call_ctx"]["misses"], 1)
+        alerts = self._ctx_alerts(rt)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0][2], "CRITICAL")
+        self.assertEqual(alerts[0][3]["api"], "get_trade_detail_data")
+
+    def test_ctx_misses_raising_still_restores_call_context(self):
+        with self.subTest(when="entry_raises"):
+            rt, host = self._boot("misses-entry-err")
+            with mock.patch.object(rt.driver, "_ctx_misses", side_effect=RuntimeError("entry read failed")):
+                self._fire(host, host.wrapper())
+            self.assertEqual(rt.driver.tick_crashes, 1)
+            self.assertIsNone(rt.backend._call_ctx)
+
+        with self.subTest(when="exit_raises"):
+            rt, host = self._boot("misses-exit-err")
+            calls = [0]
+
+            def flaky():
+                calls[0] += 1
+                if calls[0] == 1:
+                    return 0, None
+                raise RuntimeError("exit read failed")
+
+            with mock.patch.object(rt.driver, "_ctx_misses", side_effect=flaky):
+                self._fire(host, host.wrapper())
+            self.assertEqual(rt.driver.tick_crashes, 0)
+            self.assertIsNone(rt.backend._call_ctx)
