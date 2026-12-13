@@ -172,7 +172,7 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
     assert pcl.third_party == frozenset({"msgspec", "optional_fallback"})
     assert pcl.dynamic == ()
 
-    # ---- Dynamic import detection (all alias variants)
+    # ---- Dynamic import detection (all alias & loader variants)
     dyn = tmp_path / "dyn"
     _write_files(
         dyn,
@@ -184,9 +184,17 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
             "dp/d.py": "__import__('x')\n",
             "dp/e.py": "import builtins as bi\nbi.__import__('x')\n",
             "dp/f.py": "from builtins import __import__ as imp\nimp('x')\n",
+            "dp/g.py": "import importlib as il\nil.__import__('x')\n",
+            "dp/h.py": "from importlib import __import__ as load\nload('x')\n",
+            "dp/i.py": "import importlib.util as iu\niu.spec_from_file_location('x', 'x.py')\n",
+            "dp/j.py": "from importlib.util import spec_from_file_location as sffl\nsffl('x', 'x.py')\n",
+            "dp/k.py": "import importlib as il\nil.util.spec_from_file_location('x', 'x.py')\n",
+            "dp/l.py": "from importlib import util as u\nu.module_from_spec(None)\n",
+            "dp/m.py": "import importlib.machinery as im\nim.SourceFileLoader('x', 'x.py').load_module()\n",
+            "dp/n.py": "import importlib.util as iu\ns = iu.find_spec('x')\ns.loader.exec_module(None)\n",
         },
     )
-    for letter in ("a", "b", "c", "d", "e", "f"):
+    for letter in ("a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n"):
         dcl = pkg.sdk_closure(dyn, seed=f"dp.{letter}")
         assert dcl.dynamic, f"expected dynamic import detection in dp.{letter}"
 
@@ -252,6 +260,21 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
     )
     with pytest.raises(pkg.SdkPackagingError, match="unexpected third-party"):
         pkg.build_sdk_wheel(repo_tp, tmp_path / "out_tp")
+
+    # (d) builder-level dynamic import rejections (aliased importlib.__import__ & spec_from_file_location)
+    for tag, snippet in (
+        ("il_dunder", '\nimport importlib as il\nil.__import__("qmt_gateway.service")\n'),
+        ("from_dunder", '\nfrom importlib import __import__ as load\nload("qmt_gateway.service")\n'),
+        (
+            "spec_file_loc",
+            '\nimport importlib.util as iu\niu.spec_from_file_location("qmt_gateway.service", "service.py")\n',
+        ),
+    ):
+        repo_dyn = _clone_minimal_repo(tmp_path / f"repo_dyn_{tag}")
+        target_py = repo_dyn / "src" / "qmt_gateway" / "sdk" / "errors.py"
+        target_py.write_text(target_py.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+        with pytest.raises(pkg.SdkPackagingError, match="dynamic imports forbidden"):
+            pkg.build_sdk_wheel(repo_dyn, tmp_path / f"out_dyn_{tag}")
 
 
 @pytest.mark.contract
@@ -374,11 +397,161 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
             '__version__ = "0.1.0"\n',
             "dynamic",
         ),
+        (
+            "noncanonical_version",
+            '[project]\nversion = "00.01.0"\nrequires-python = ">=3.11"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "00.01.0"\n',
+            "invalid or non-canonical",
+        ),
+        (
+            "invalid_compat_single_seg",
+            '[project]\nversion = "0.1.0"\nrequires-python = "~=3"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "at least two release segments",
+        ),
+        (
+            "invalid_msgspec_star",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11"\ndependencies = ["msgspec>=0.18.6*"]\n',
+            '__version__ = "0.1.0"\n',
+            "invalid PEP 440 version",
+        ),
+        (
+            "invalid_msgspec_dot_star_ge",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11"\ndependencies = ["msgspec>=0.18.*"]\n',
+            '__version__ = "0.1.0"\n',
+            "wildcard",
+        ),
+        (
+            "invalid_msgspec_compat_single",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11"\ndependencies = ["msgspec~=0"]\n',
+            '__version__ = "0.1.0"\n',
+            "at least two release segments",
+        ),
+        (
+            "py_floor_ge_310",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.10"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_ge_3",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_compat_310",
+            '[project]\nversion = "0.1.0"\nrequires-python = "~=3.10"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_lt_311",
+            '[project]\nversion = "0.1.0"\nrequires-python = "<3.11"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_gt_310",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">3.10"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_eq_310_star",
+            '[project]\nversion = "0.1.0"\nrequires-python = "==3.10.*"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_pre_311a1",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11a1"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "below 3.11",
+        ),
+        (
+            "py_floor_unsatisfiable",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11,<3.11"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "unsatisfiable",
+        ),
+        (
+            "py_floor_excluded_range",
+            '[project]\nversion = "0.1.0"\nrequires-python = ">=3.11,<3.12,!=3.11.*"\n'
+            'dependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "unsatisfiable",
+        ),
+        (
+            "py_arbitrary_eq",
+            '[project]\nversion = "0.1.0"\nrequires-python = "===3.11"\ndependencies = ["msgspec>=0.18.6"]\n',
+            '__version__ = "0.1.0"\n',
+            "arbitrary-equality",
+        ),
     ):
         fake_repo = tmp_path / f"meta_{label}"
         _write_files(fake_repo, {"pyproject.toml": toml_text, "src/qmt_gateway/__init__.py": init_text})
         with pytest.raises(pkg.SdkPackagingError, match=pattern):
             pkg.sdk_metadata(fake_repo)
+
+    # Valid PEP 440/508 metadata variations (>=3.11 floor enforced)
+    for label, req_py, req_msgspec in (
+        ("ge_lt", ">=3.11, <4", "msgspec>=0.18.6,<1.0"),
+        ("compat_311", "~=3.11", "msgspec~=0.18.6"),
+        ("gt_311", ">3.11", "msgspec==0.18.*"),
+        ("eq_311_star", "==3.11.*", "msgspec>=0.18.6,!=0.19.0"),
+    ):
+        ok_repo = tmp_path / f"meta_ok_{label}"
+        _write_files(
+            ok_repo,
+            {
+                "pyproject.toml": (
+                    f'[project]\nversion = "0.1.0"\nrequires-python = "{req_py}"\n'
+                    f'dependencies = ["{req_msgspec}"]\n'
+                ),
+                "src/qmt_gateway/__init__.py": '__version__ = "0.1.0"\n',
+            },
+        )
+        assert pkg.sdk_metadata(ok_repo) == ("0.1.0", req_py, [req_msgspec])
+
+    # ---- Build-level metadata negatives (actual build_sdk_wheel rejects invalid metadata)
+    for label, old_toml, new_toml, init_ver, pattern in (
+        ("noncanonical_ver", f'version = "{expected_ver}"', 'version = "00.01.0"', "00.01.0", "non-canonical"),
+        (
+            "invalid_compat_3",
+            f'requires-python = "{expected_py}"',
+            'requires-python = "~=3"',
+            None,
+            "at least two release segments",
+        ),
+        (
+            "invalid_msgspec_star",
+            f'"{expected_msgspec}"',
+            '"msgspec>=0.18.6*"',
+            None,
+            "invalid PEP 440 version",
+        ),
+        (
+            "py_floor_310",
+            f'requires-python = "{expected_py}"',
+            'requires-python = ">=3.10"',
+            None,
+            "below 3.11",
+        ),
+    ):
+        bad_repo = _clone_minimal_repo(tmp_path / f"build_meta_{label}")
+        pp = bad_repo / "pyproject.toml"
+        pp_text = pp.read_text(encoding="utf-8")
+        assert old_toml in pp_text
+        pp.write_text(pp_text.replace(old_toml, new_toml, 1), encoding="utf-8")
+        if init_ver is not None:
+            init_p = bad_repo / "src" / "qmt_gateway" / "__init__.py"
+            init_p.write_text(
+                init_p.read_text(encoding="utf-8").replace(f'"{expected_ver}"', f'"{init_ver}"', 1),
+                encoding="utf-8",
+            )
+        with pytest.raises(pkg.SdkPackagingError, match=pattern):
+            pkg.build_sdk_wheel(bad_repo, tmp_path / f"out_meta_{label}")
 
     # ---- Verifier negative samples (with rehashed RECORD where testing metadata/structure!)
     # (a) injected forbidden server module (with valid rehashed RECORD)
@@ -404,11 +577,12 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
     assert any("missing from RECORD" in e and "qmt_gateway/py.typed" in e for e in errs), errs
 
     # (d) duplicate ZIP member
-    errs = _run_rewrite_verify(
-        whl,
-        tmp_path / "neg_dup_zip" / whl.name,
-        extra_infos=[("qmt_gateway/py.typed", b"tampered")],
-    )
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        errs = _run_rewrite_verify(
+            whl,
+            tmp_path / "neg_dup_zip" / whl.name,
+            extra_infos=[("qmt_gateway/py.typed", b"tampered")],
+        )
     assert any("duplicate ZIP member" in e and "qmt_gateway/py.typed" in e for e in errs), errs
 
     # (e) duplicate RECORD row
@@ -468,6 +642,42 @@ def test_pkg_03_metadata_single_sourced_and_verifier_negative_samples(tmp_path: 
     shutil.copy2(whl, bad_name)
     errs = pkg.verify_sdk_wheel(bad_name, REPO_ROOT)
     assert any("wheel filename mismatch" in e for e in errs), errs
+
+    # (k) unterminated quotes in RECORD self-row (both trailing and leading quote forms)
+    orig_rec_prefix = "".join(f"{r[0]},{r[1]},{r[2]}\n" for r in orig_rec_rows if r[0] != record_name)
+    for tag, bad_self_line in (
+        ("trailing_quote", f'{record_name},,"'),
+        ("leading_quote", f'"{record_name},,\n'),
+    ):
+        errs = _run_rewrite_verify(
+            whl,
+            tmp_path / f"neg_rec_{tag}" / whl.name,
+            mutate_members={record_name: (orig_rec_prefix + bad_self_line).encode("utf-8")},
+        )
+        assert any("RECORD parse error" in e for e in errs), errs
+
+    # (l) rehashed METADATA with invalid UTF-8 byte in Summary (must return clean diagnostic, never AttributeError)
+    summary_line = next(ln for ln in orig_meta.splitlines(keepends=True) if ln.startswith(b"Summary:"))
+    meta_bad_utf8 = orig_meta.replace(summary_line, b"Summary: bad \xff byte\n", 1)
+    errs = _run_rewrite_verify(
+        whl,
+        tmp_path / "neg_meta_bad_utf8" / whl.name,
+        mutate_members={meta_name: meta_bad_utf8},
+        rehash_record=True,
+    )
+    assert any("METADATA" in e and "UTF-8" in e for e in errs), errs
+    assert not any("hash mismatch" in e for e in errs), errs
+
+    # (m) rehashed METADATA with RFC-2047 encoded-word in Summary (must reject cleanly, never crash)
+    meta_rfc2047 = orig_meta.replace(summary_line, b"Summary: =?utf-8?q?Northbound_SDK?=\n", 1)
+    errs = _run_rewrite_verify(
+        whl,
+        tmp_path / "neg_meta_rfc2047" / whl.name,
+        mutate_members={meta_name: meta_rfc2047},
+        rehash_record=True,
+    )
+    assert any("METADATA" in e and "RFC 2047" in e for e in errs), errs
+    assert not any("hash mismatch" in e for e in errs), errs
 
 
 def _run_rewrite_verify(
