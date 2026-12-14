@@ -38,6 +38,9 @@ import importlib.util, json, sys
 import qmt_gateway.sdk as sdk
 c = sdk.GatewayClient("tcp://127.0.0.1:7201", "alpha1", "s" * 43, accounts=["htsc_stock_01"])
 assert c.state is sdk.ClientState.CLOSED
+c_tls = sdk.GatewayClient("tls://127.0.0.1:7443", "alpha1", "s" * 43, accounts=["htsc_stock_01"])
+assert c_tls.state is sdk.ClientState.CLOSED
+assert "zmq" not in sys.modules
 names = sorted(sys.modules)
 third = sorted({
     n.split(".")[0] for n in names

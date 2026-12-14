@@ -19,12 +19,19 @@ import ipaddress
 import logging
 import random
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from qmt_gateway.clock import Clock
-from qmt_gateway.config import FlapConfig, GatewayConfig, NbListenerConfig, NorthboundConfig
+from qmt_gateway.config import (
+    FlapConfig,
+    GatewayConfig,
+    NbListenerConfig,
+    NbQuoteChannelConfig,
+    NorthboundConfig,
+    StrategyConfig,
+)
 from qmt_gateway.constants import (
     E_DUPLICATE_SESSION,
     E_PAYLOAD_TOO_LARGE,
@@ -45,6 +52,7 @@ from qmt_gateway.northbound.handshake import AuthReject, Handshaker, HelloOk, es
 from qmt_gateway.northbound.limits import SessionLimits
 from qmt_gateway.northbound.metrics import POOLS, NbMetrics, metric_key
 from qmt_gateway.northbound.policy import DisconnectPolicy
+from qmt_gateway.northbound.quote_channel import NbQuoteChannelManager
 from qmt_gateway.northbound.rpc import NbRpcDispatcher
 from qmt_gateway.northbound.session import (
     POLICY_TERMINAL_KINDS,
@@ -68,8 +76,14 @@ from qmt_gateway.service import GatewayService
 from qmt_gateway.transport import registry
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.errors import ConfigError
-from qmt_gateway.transport.spi import PeerSession, ServerTransport, TransportOptions, is_canonical_loopback_literal
-from qmt_gateway.transport.tcp import TcpPeerSession, TcpServerTransport
+from qmt_gateway.transport.spi import (
+    PeerSession,
+    ServerTransport,
+    TransportOptions,
+    ZmqServerSettings,
+    is_canonical_loopback_literal,
+)
+from qmt_gateway.transport.tcp import TcpServerTransport
 from qmt_gateway.transport.tls import RevokedFingerprints
 from qmt_gateway.transport.ws import WsSettings
 
@@ -106,7 +120,7 @@ def _is_lan_private_or_local(addr: ipaddress.IPv4Address | ipaddress.IPv6Address
     return any(addr.version == net.version and addr in net for net in _LAN_PRIVATE_NETS)
 
 
-def lan_listener_class(lc: NbListenerConfig) -> str | None:
+def lan_listener_class(lc: NbListenerConfig | NbQuoteChannelConfig) -> str | None:
     """``"wildcard"`` / ``"public"`` for an ``exposure: lan`` listener that deserves the D6 warning, else None."""
     if lc.effective_exposure() != "lan":
         return None
@@ -224,8 +238,14 @@ def build_limiter(nb: NorthboundConfig, pool: str, clock: Clock) -> ConnectionLi
     return lim
 
 
-def listener_options(nb: NorthboundConfig, lc: NbListenerConfig) -> TransportOptions:
-    """Per-listener ``TransportOptions`` (pool limits, unified deadline, budgets, TLS/WS/proxy/unix settings)."""
+def listener_options(
+    nb: NorthboundConfig,
+    lc: NbListenerConfig,
+    *,
+    strategies: Mapping[str, StrategyConfig] | None = None,
+    listener_index: int = 0,
+) -> TransportOptions:
+    """Per-listener ``TransportOptions`` (pool limits, unified deadline, budgets, TLS/WS/proxy/unix/ZMQ settings)."""
     pool = lc.pool()
     sess = nb.session
     ban = nb.auth_fail_ban
@@ -263,6 +283,25 @@ def listener_options(nb: NorthboundConfig, lc: NbListenerConfig) -> TransportOpt
         ws = lc.ws.to_settings()
     elif scheme in ("ws", "wss"):
         ws = WsSettings()
+    zmq_settings: ZmqServerSettings | None = None
+    if scheme == "zmq+tcp":
+        client_keys: tuple[tuple[str, str], ...] = ()
+        if strategies:
+            client_keys = tuple((k, sid) for sid, st in strategies.items() for k in st.zmq_curve_public_keys)
+        if lc.zmq is not None:
+            zmq_settings = lc.zmq.to_settings(
+                hb_timeout_ms=nb.hb_timeout_ms,
+                client_curve_keys=client_keys,
+                listener_id=f"nb-zmq-{listener_index}",
+                pool=pool,
+            )
+        else:
+            zmq_settings = ZmqServerSettings(
+                hb_timeout_ms=nb.hb_timeout_ms,
+                client_curve_keys=client_keys,
+                listener_id=f"nb-zmq-{listener_index}",
+                pool=pool,
+            )
     return TransportOptions(
         max_frame_bytes=nb.max_frame_bytes,
         preauth_max_frame_bytes=nb.preauth_max_frame_bytes,
@@ -283,6 +322,7 @@ def listener_options(nb: NorthboundConfig, lc: NbListenerConfig) -> TransportOpt
         ws=ws,
         proxy=lc.proxy.to_settings(float(nb.tls_reload_timeout_s)) if lc.proxy is not None else None,
         unix=lc.unix.to_settings() if lc.unix is not None else None,
+        zmq=zmq_settings,
         **kw,
     )
 
@@ -302,7 +342,13 @@ class NorthboundHub:
         self.nb_cfg: NorthboundConfig = nb
         self.clock: Clock = clock or service.clock
         self.metrics = NbMetrics()
-        self.handshaker = Handshaker(cfg, server_codecs=nb.codec_preference)
+        qc = nb.quote_channel
+        self.handshaker = Handshaker(
+            cfg,
+            server_codecs=nb.codec_preference,
+            quote_channel_enabled=qc is not None,
+            quote_channel_requires_curve=qc is not None and (qc.curve is not None or qc.pool() == "remote"),
+        )
         self.pools: dict[str, ConnectionLimiter] = {p: build_limiter(nb, p, self.clock) for p in POOLS}
         self.revoked_fps = RevokedFingerprints()
         self.listeners: list[NbListener] = []
@@ -331,6 +377,17 @@ class NorthboundHub:
         self.policy = DisconnectPolicy(service, cfg, is_active=self.has_active)
         self.rpc = NbRpcDispatcher(self)
         self.tls_ops = NbTlsOps(self)
+        self.quote_channel: NbQuoteChannelManager | None = (
+            NbQuoteChannelManager(
+                qc,
+                strategies=cfg.strategies,
+                limiter=self.pools[qc.pool()],
+                clock=self.clock,
+                listener_urls=[lc.url for lc in nb.listeners],
+            )
+            if qc is not None
+            else None
+        )
 
     # ================================================================== listeners & admission
 
@@ -352,7 +409,7 @@ class NorthboundHub:
             limiter = self.pools[pool]
             srv = self.server_factory(
                 lc.url,
-                listener_options(self.nb_cfg, lc),
+                listener_options(self.nb_cfg, lc, strategies=self.cfg.strategies, listener_index=i),
                 _ListenerHandler(self, info),
                 limiter=limiter,
                 clock=self.clock,
@@ -365,21 +422,26 @@ class NorthboundHub:
         return self.listeners
 
     def warn_lan_exposure(self) -> None:
-        """Startup WARNING (D6) for every ``exposure: lan`` listener bound to a wildcard or to an address outside the
-        private/local networks; the same classification drives the ``nb_lan_wildcard_listener`` and
+        """Startup WARNING (D6) for every ``exposure: lan`` listener/publisher bound to a wildcard or to an address
+        outside the private/local networks; the same classification drives the ``nb_lan_wildcard_listener`` and
         ``nb_lan_public_listener`` gauges."""
-        for lst in self.listeners:
-            cls = lan_listener_class(lst.cfg)
+        targets: list[tuple[str, NbListenerConfig | NbQuoteChannelConfig]] = [
+            (lst.url, lst.cfg) for lst in self.listeners
+        ]
+        if self.quote_channel is not None:
+            targets.append((self.quote_channel.cfg.url, self.quote_channel.cfg))
+        for url, cfg in targets:
+            cls = lan_listener_class(cfg)
             if cls == "wildcard":
                 log.warning(
-                    "northbound listener %s (exposure: lan) binds a wildcard address: it may also be reachable on "
+                    "northbound endpoint %s (exposure: lan) binds a wildcard address: it may also be reachable on "
                     "public interfaces",
-                    lst.url,
+                    url,
                 )
             elif cls == "public":
                 log.warning(
-                    "northbound listener %s (exposure: lan) binds an address outside the private/local networks",
-                    lst.url,
+                    "northbound endpoint %s (exposure: lan) binds an address outside the private/local networks",
+                    url,
                 )
 
     def set_admission(self, open_: bool) -> None:
@@ -523,9 +585,7 @@ class NorthboundHub:
             return
         s.auth_fail_recorded = True
         self.metrics.inc("nb_auth_fail_total", reason=reason)
-        peer = s.peer
-        if isinstance(peer, TcpPeerSession):
-            peer.record_auth_failure(f"nb_{reason}")
+        s.peer.record_auth_failure(f"nb_{reason}")
 
     def _auth_failure(self, s: NbSession, rej: AuthReject, now: float, *, sid: str | None = None) -> None:
         """Failure path: count first (before any delay), then answer at ``fail_at`` (capped by the deadline)."""
@@ -708,6 +768,7 @@ class NorthboundHub:
         s.observe_all = cfg.observe_all
         s.allow_download = cfg.allow_download
         s.client_max_frame_bytes = ok.client_max_frame_bytes
+        s.channel_mode = ok.channel_mode
         s.last_seq_map = dict(ok.last_seq_map)
         s.seq_epoch = ok.seq_epoch
         s.ctx = CallerContext(
@@ -734,6 +795,8 @@ class NorthboundHub:
         s.last_rx_mono = now
         s.next_hb_mono = now + self.hb_interval_s
         self.active[sid] = s
+        if s.channel_mode == "split" and self.quote_channel is not None:
+            self.quote_channel.register_session(s, now)
         s.send(ack)
         s.codec = ok.codec  # every later frame uses the negotiated codec
         if log.isEnabledFor(logging.DEBUG):
@@ -872,6 +935,11 @@ class NorthboundHub:
                 lst.srv.tick(now)
             except Exception:
                 log.error("listener tick failed for %s", lst.url, exc_info=True)
+        if self.quote_channel is not None:
+            try:
+                self.quote_channel.tick(now)
+            except Exception:
+                log.error("quote channel tick failed", exc_info=True)
 
     def _tick_sessions(self, now: float) -> None:
         for s in list(self._by_peer.values()):
@@ -946,6 +1014,11 @@ class NorthboundHub:
                 await lst.srv.stop(grace_s)
             except Exception:
                 log.exception("northbound listener stop failed for %s", lst.url)
+        if self.quote_channel is not None:
+            try:
+                await self.quote_channel.stop(grace_s)
+            except Exception:
+                log.exception("northbound quote channel stop failed")
 
     async def _cancel_owned_tasks(self) -> None:
         """Cancel and await every task the hub owns: session tasks (handshake probes, RPCs, replay pumps — also of
@@ -1003,12 +1076,17 @@ class NorthboundHub:
             cls = lan_listener_class(lst.cfg)
             wildcard += int(cls == "wildcard")
             public += int(cls == "public")
+        if self.quote_channel is not None:
+            qcls = lan_listener_class(self.quote_channel.cfg)
+            wildcard += int(qcls == "wildcard")
+            public += int(qcls == "public")
         out["nb_lan_wildcard_listener"] = float(wildcard)
         out["nb_lan_public_listener"] = float(public)
         out["nb_quotes_coalesced_total"] = float(self.fanout.coalesced_total())
         for lst in self.listeners:
-            srv = lst.srv
-            if isinstance(srv, TcpServerTransport):
-                for key, n in srv.metrics.items():
-                    out[key] = out.get(key, 0.0) + float(n)
+            for key, mval in lst.srv.metrics_snapshot().items():
+                out[key] = out.get(key, 0.0) + float(mval)
+        if self.quote_channel is not None:
+            for key, mval in self.quote_channel.metrics_snapshot().items():
+                out[key] = out.get(key, 0.0) + float(mval)
         return out

@@ -9,7 +9,7 @@ shipped Python files are byte-identical to ``src/``.
 Dynamic-import AST detection covers direct and aliased ``import_module``, ``__import__``, and
 ``importlib.{util,machinery}`` loaders (indirect forms such as ``__builtins__.__import__``, ``pkgutil.resolve_name``,
 ``runpy.run_module``, arbitrary variable rebinding, ``getattr``, and ``exec`` are outside AST static detection and are
-guarded by the 40-module pin plus code review). ``Requires-Python`` is validated against a narrow 3-part final-release
+guarded by the 42-module pin plus code review). ``Requires-Python`` is validated against a narrow 3-part final-release
 CPython grammar (``major[.minor[.micro]]`` and 1–2 segment ``.*`` wildcards, no pre/post/dev/local/epoch tags) with
 exact half-open interval floor (``>=3.11``) and satisfiability checks over ``(major, minor, micro)`` triples.
 """
@@ -43,6 +43,15 @@ FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "qmt_gateway.__main__",
 )
 ALLOWED_THIRD_PARTY: frozenset[str] = frozenset({"msgspec"})
+OPTIONAL_THIRD_PARTY_BY_MODULE: dict[str, frozenset[str]] = {
+    "qmt_gateway.transport.zmq_nb": frozenset({"zmq"}),
+    "qmt_gateway.transport.zmq_pubsub": frozenset({"zmq"}),
+}
+ALLOWED_PLUGIN_IMPORTS: dict[str, frozenset[str]] = {
+    "qmt_gateway.transport.registry": frozenset(
+        {"qmt_gateway.transport.zmq_nb", "qmt_gateway.transport.zmq_pubsub"}
+    ),
+}
 EXPECTED_SDK_MODULES: tuple[str, ...] = (
     "qmt_gateway",
     "qmt_gateway.clock",
@@ -84,6 +93,8 @@ EXPECTED_SDK_MODULES: tuple[str, ...] = (
     "qmt_gateway.transport.tls",
     "qmt_gateway.transport.unix",
     "qmt_gateway.transport.ws",
+    "qmt_gateway.transport.zmq_nb",
+    "qmt_gateway.transport.zmq_pubsub",
 )
 EXTRA_FILES: tuple[str, ...] = ("qmt_gateway/py.typed",)
 
@@ -151,6 +162,7 @@ class Closure:
     modules: tuple[str, ...]
     third_party: frozenset[str]
     dynamic: tuple[str, ...]  # "mod:lineno"
+    third_party_by_module: tuple[tuple[str, frozenset[str]], ...] = ()
 
 
 def normalize_dist_name(name: str) -> str:
@@ -256,7 +268,7 @@ def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
     ``SourceFileLoader``, etc.), ``exec_module``/``load_module`` when ``importlib`` is imported, ``import builtins
     [as bi]``, ``from builtins import __import__ [as g]``, and bare ``__import__``. Indirect forms
     (``__builtins__.__import__``, ``pkgutil.resolve_name``, ``runpy.run_module``, ``x = importlib`` rebinding,
-    ``getattr``, ``exec``, custom import hooks) are outside AST static detection and guarded by the 40-module pin
+    ``getattr``, ``exec``, custom import hooks) are outside AST static detection and guarded by the 42-module pin
     and code review.
     """
     importlib_aliases: set[str] = set()
@@ -347,8 +359,29 @@ def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
                         elif chain[1] == "machinery":
                             importlib_machinery_aliases.add(tgt.id)
 
+    allowed_targets = ALLOWED_PLUGIN_IMPORTS.get(mod, frozenset())
+    allowed_attr_nodes: set[int] = set()
+    if allowed_targets:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                chain = _attr_chain(node.func)
+                if (
+                    chain is not None
+                    and len(chain) == 2
+                    and chain[0] in importlib_aliases
+                    and chain[1] == "import_module"
+                    and len(node.args) == 1
+                    and not node.keywords
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and node.args[0].value in allowed_targets
+                ):
+                    allowed_attr_nodes.add(id(node.func))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
+            if id(node) in allowed_attr_nodes:
+                continue
             if has_importlib and node.attr in _IMPORTLIB_LOADER_METHODS:
                 hits.add(node.lineno)
             chain = _attr_chain(node)
@@ -380,6 +413,38 @@ def _find_dynamic_imports(mod: str, tree: ast.AST) -> list[str]:
     return [f"{mod}:{lineno}" for lineno in sorted(hits)]
 
 
+def _extract_allowed_plugin_targets(mod: str, tree: ast.AST) -> list[str]:
+    """Extract allowlisted literal ``importlib.import_module(...)`` targets for ``mod``."""
+    allowed = ALLOWED_PLUGIN_IMPORTS.get(mod)
+    if not allowed:
+        return []
+    importlib_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or "importlib")
+    if not importlib_aliases:
+        return []
+    targets: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            chain = _attr_chain(node.func)
+            if (
+                chain is not None
+                and len(chain) == 2
+                and chain[0] in importlib_aliases
+                and chain[1] == "import_module"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value in allowed
+            ):
+                targets.append(node.args[0].value)
+    return targets
+
+
 def sdk_closure(src_root: Path, seed: str = SDK_SEED) -> Closure:
     """Compute the full static AST transitive import closure starting at ``seed``."""
     root_pkg = seed.split(".", 1)[0]
@@ -390,6 +455,7 @@ def sdk_closure(src_root: Path, seed: str = SDK_SEED) -> Closure:
     visited: set[str] = set()
     stack: list[str] = [seed]
     third_party: set[str] = set()
+    third_party_by_mod: dict[str, set[str]] = {}
     dynamic: list[str] = []
 
     while stack:
@@ -415,6 +481,11 @@ def sdk_closure(src_root: Path, seed: str = SDK_SEED) -> Closure:
             raise SdkPackagingError(f"failed to parse {path}: {exc}") from exc
 
         dynamic.extend(_find_dynamic_imports(mod, tree))
+        for target in _extract_allowed_plugin_targets(mod, tree):
+            if target not in index:
+                raise SdkPackagingError(f"missing allowlisted plugin target {target!r} referenced by {mod}")
+            if target not in visited:
+                stack.append(target)
         pkg_parts = parts if mod in packages else parts[:-1]
 
         for node in ast.walk(tree):
@@ -432,6 +503,7 @@ def sdk_closure(src_root: Path, seed: str = SDK_SEED) -> Closure:
                         top = target.split(".", 1)[0]
                         if top not in STDLIB_MODULES:
                             third_party.add(top)
+                            third_party_by_mod.setdefault(mod, set()).add(top)
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
                     up = node.level - 1
@@ -465,11 +537,13 @@ def sdk_closure(src_root: Path, seed: str = SDK_SEED) -> Closure:
                     top = base.split(".", 1)[0]
                     if top not in STDLIB_MODULES:
                         third_party.add(top)
+                        third_party_by_mod.setdefault(mod, set()).add(top)
 
     return Closure(
         modules=tuple(sorted(visited)),
         third_party=frozenset(third_party),
         dynamic=tuple(sorted(set(dynamic))),
+        third_party_by_module=tuple((m, frozenset(third_party_by_mod[m])) for m in sorted(third_party_by_mod)),
     )
 
 
@@ -776,13 +850,25 @@ def _validate_closure(closure: Closure) -> None:
     forbidden = [m for m in closure.modules if any(_matches_prefix(m, p) for p in FORBIDDEN_MODULE_PREFIXES)]
     if forbidden:
         raise SdkPackagingError(f"forbidden server modules in SDK closure: {', '.join(forbidden)}")
-    extra_tp = sorted(closure.third_party - ALLOWED_THIRD_PARTY)
+    if closure.third_party_by_module:
+        bad_by_mod: list[str] = []
+        for mod, tps in closure.third_party_by_module:
+            allowed_for_mod = ALLOWED_THIRD_PARTY | OPTIONAL_THIRD_PARTY_BY_MODULE.get(mod, frozenset())
+            extra = sorted(tps - allowed_for_mod)
+            if extra:
+                bad_by_mod.append(f"{mod}:{','.join(extra)}")
+        if bad_by_mod:
+            raise SdkPackagingError(f"unexpected third-party dependencies in SDK closure: {', '.join(bad_by_mod)}")
+    all_optional = (
+        frozenset().union(*OPTIONAL_THIRD_PARTY_BY_MODULE.values()) if OPTIONAL_THIRD_PARTY_BY_MODULE else frozenset()
+    )
+    extra_tp = sorted(closure.third_party - (ALLOWED_THIRD_PARTY | all_optional))
     if extra_tp:
         raise SdkPackagingError(f"unexpected third-party dependencies in SDK closure: {', '.join(extra_tp)}")
-    if closure.third_party != ALLOWED_THIRD_PARTY:
+    if not (ALLOWED_THIRD_PARTY <= closure.third_party):
         raise SdkPackagingError(
-            f"SDK closure third-party mismatch: got {sorted(closure.third_party)}, "
-            f"expected {sorted(ALLOWED_THIRD_PARTY)}"
+            f"SDK closure missing required third-party dependencies: got {sorted(closure.third_party)}, "
+            f"expected at least {sorted(ALLOWED_THIRD_PARTY)}"
         )
     if closure.modules != EXPECTED_SDK_MODULES:
         actual = set(closure.modules)

@@ -270,7 +270,7 @@ MSG_ACCOUNT_STATUS: str = "account_status"
 NB_PROTO: str = "qgw-nb/1"
 NB_WS_SUBPROTOCOL: str = "qgw.nb.v1"
 NB_ALPN_TLS: str = "qgw-nb/1"
-NB_SCHEMES: frozenset[str] = frozenset({"unix", "npipe", "tcp", "ws", "tls", "wss"})
+NB_SCHEMES: frozenset[str] = frozenset({"unix", "npipe", "tcp", "ws", "tls", "wss", "zmq+tcp"})
 
 E_DUPLICATE_SESSION: str = "E_DUPLICATE_SESSION"
 E_SESSION_QUARANTINED: str = "E_SESSION_QUARANTINED"

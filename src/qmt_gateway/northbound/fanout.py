@@ -126,6 +126,8 @@ class NbQuoteFanout:
     def __init__(self, hub: NorthboundHub) -> None:
         self.hub = hub
         self._index: dict[str, set[NbSession]] = {}
+        self._mux_index: dict[str, set[NbSession]] = {}
+        self._split_index: dict[str, set[NbSession]] = {}
         # session -> symbol -> number of pending subscribe calls reserving it
         self._reserved: dict[NbSession, dict[str, int]] = {}
         self._attached = False
@@ -151,21 +153,28 @@ class NbQuoteFanout:
     # ---- QuoteSink protocol
 
     def on_quote(self, snapshot: QuoteSnapshot) -> None:
-        sessions = self._index.get(snapshot.symbol)
-        if not sessions:
+        sym = snapshot.symbol
+        mux_sessions = self._mux_index.get(sym)
+        has_split = bool(self._split_index.get(sym))
+        if not mux_sessions and not has_split:
             return
         try:
-            self._fan_out(snapshot, tuple(sessions))
+            self._fan_out(snapshot, tuple(mux_sessions) if mux_sessions else (), has_split)
         except Exception:
             # Never propagate into QuoteHub's ingest loop (other sinks, the Agent link's frame handler).
             log.exception("northbound quote fan-out failed")
 
-    def _fan_out(self, snapshot: QuoteSnapshot, sessions: tuple[NbSession, ...]) -> None:
+    def _fan_out(
+        self,
+        snapshot: QuoteSnapshot,
+        mux_sessions: tuple[NbSession, ...],
+        has_split: bool,
+    ) -> None:
         key = quote_key(snapshot.symbol)
         ts_us = self.hub.clock.now_us()
         frames: dict[str, bytes | None] = {}
         sent = 0
-        for s in sessions:
+        for s in mux_sessions:
             if s.closed:
                 continue
             codec = s.codec
@@ -177,6 +186,15 @@ class NbQuoteFanout:
                     self._note_unsendable()
             if frame is not None and s.send(frame, Prio.LO, key):
                 sent += 1
+        if has_split and self.hub.quote_channel is not None:
+            if "msgpack" in frames:
+                mp_frame = frames["msgpack"]
+            else:
+                mp_frame = frames["msgpack"] = encode_quote_frame(snapshot, "msgpack", ts_us)
+                if mp_frame is None:
+                    self._note_unsendable()
+            if mp_frame is not None:
+                sent += self.hub.quote_channel.publish_quote(snapshot.symbol, mp_frame)
         if sent:
             self.hub.metrics.inc("nb_quotes_sent_total", sent)
 
@@ -196,11 +214,14 @@ class NbQuoteFanout:
     # ---- index
 
     def _index_add(self, s: NbSession, symbols: Iterable[str]) -> None:
+        target = self._split_index if s.channel_mode == "split" else self._mux_index
         for sym in symbols:
             self._index.setdefault(sym, set()).add(s)
+            target.setdefault(sym, set()).add(s)
             s.quote_symbols.add(sym)
 
     def _index_remove(self, s: NbSession, symbols: Iterable[str]) -> list[str]:
+        target = self._split_index if s.channel_mode == "split" else self._mux_index
         removed: list[str] = []
         for sym in symbols:
             peers = self._index.get(sym)
@@ -208,6 +229,11 @@ class NbQuoteFanout:
                 peers.discard(s)
                 if not peers:
                     del self._index[sym]
+            tpeers = target.get(sym)
+            if tpeers is not None:
+                tpeers.discard(s)
+                if not tpeers:
+                    del target[sym]
             if sym in s.quote_symbols:
                 s.quote_symbols.discard(sym)
                 removed.append(sym)
@@ -301,6 +327,8 @@ class NbQuoteFanout:
         if s.closed:
             return _empty_subscribe_result()
         self._index_add(s, out.subscribed)
+        if s.channel_mode == "split" and self.hub.quote_channel is not None:
+            self.hub.quote_channel.subscribe(s, out.subscribed)
         return w.SubscribeQuotesResultDTO(
             subscribed=list(out.subscribed),
             newly_subscribed=list(out.newly_subscribed),
@@ -318,12 +346,16 @@ class NbQuoteFanout:
             if s.closed or ctx is None:
                 return w.UnsubscribeQuotesResultDTO(unsubscribed=[])
             self._index_remove(s, syms)
+            if s.channel_mode == "split" and self.hub.quote_channel is not None:
+                self.hub.quote_channel.unsubscribe(s, syms)
             s.peer.drop_lo([quote_key(sym) for sym in syms])
             released = await self.hub.service.unsubscribe_quotes(ctx, syms, level)
             return w.UnsubscribeQuotesResultDTO(unsubscribed=list(released))
 
     def on_session_closed(self, s: NbSession) -> None:
         self._index_remove(s, tuple(s.quote_symbols))
+        if self.hub.quote_channel is not None:
+            self.hub.quote_channel.on_session_closed(s)
         self._reserved.pop(s, None)
         self._coalesced_closed += self._coalesced_of(s)
         if s.ctx is not None:

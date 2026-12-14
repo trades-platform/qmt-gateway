@@ -34,6 +34,8 @@ from qmt_gateway.transport.spi import (
     Prio,
     ServerTransport,
     TransportOptions,
+    ZmqClientSettings,
+    ZmqServerSettings,
 )
 from qmt_gateway.transport.tcp import TcpPeerSession
 from qmt_gateway.transport.tls import TlsClientSettings, TlsServerSettings
@@ -43,7 +45,7 @@ from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, wait_until
 from tests.helpers.wire_capture import WireCapture
 
-ALL_SCHEMES = ("unix", "tcp", "tls", "ws", "wss", "npipe")
+ALL_SCHEMES = ("unix", "tcp", "tls", "ws", "wss", "npipe", "zmq+tcp", "zmq+tcp+curve")
 CAPTURED = frozenset({"unix", "tls", "wss"})  # tasks §2.3: WireCapture exercised on unix/tls/wss
 TUNABLE = ("tcp", "tls", "ws", "wss")  # design: ``tuning`` only on tcp/tls/ws/wss listeners
 NB_OPTS: dict[str, Any] = dict(
@@ -60,6 +62,8 @@ CLIENT_CLOSE_REASON = {
     "npipe": "eof",
     "ws": "peer_close",
     "wss": "peer_close",
+    "zmq+tcp": "eof",
+    "zmq+tcp+curve": "eof",
 }
 FILLER = b"F" * 65536
 HOL_SAMPLES = 300
@@ -68,20 +72,67 @@ MEASUREMENT_BOUNDARY = "Gateway in-process queue -> transport.write, excludes ke
 _SEQ = itertools.count()
 
 
+def _is_proactor_loop() -> bool:
+    if sys.platform == "win32" and os.environ.get("QGW_WIN_LOOP", "").lower() != "selector":
+        return True
+    proactor = getattr(asyncio, "ProactorEventLoop", None)
+    if proactor is None:
+        return False
+    try:
+        return isinstance(asyncio.get_running_loop(), proactor)
+    except RuntimeError:
+        return False
+
+
 def _matrix(schemes: tuple[str, ...] = ALL_SCHEMES) -> tuple[str, ...]:
-    return tuple(s for s in schemes if not (s == "unix" and sys.platform == "win32"))
+    has_zmq = importlib.util.find_spec("zmq") is not None and not _is_proactor_loop()
+    return tuple(
+        s
+        for s in schemes
+        if not (s == "unix" and sys.platform == "win32") and not (s.startswith("zmq") and not has_zmq)
+    )
 
 
 @dataclass(frozen=True)
 class _Env:
     pki: PkiMaterial
     unix_dir: Path
+    zmq_dir: Path | None = None
+    zmq_srv_pub: str = ""
+    zmq_srv_pub_file: str = ""
+    zmq_srv_sec_file: str = ""
+    zmq_cli_pub: str = ""
+    zmq_cli_sec: str = ""
 
 
 @pytest.fixture
 def env(pki: PkiMaterial, tmp_path_factory: pytest.TempPathFactory) -> _Env:
     # Short private (0700) directory: unix:// paths are limited to 92 bytes.
-    return _Env(pki=pki, unix_dir=tmp_path_factory.mktemp("mtx"))
+    zdir = tmp_path_factory.mktemp("mtx_zmq")
+    srv_pub = srv_pub_f = srv_sec_f = cli_pub = cli_sec = ""
+    if importlib.util.find_spec("zmq") is not None:
+        import zmq
+
+        sp, ss = zmq.curve_keypair()
+        cp, cs = zmq.curve_keypair()
+        pub_p = zdir / "srv.pub"
+        sec_p = zdir / "srv.key"
+        pub_p.write_text(sp.decode("ascii") + "\n", encoding="utf-8")
+        sec_p.write_text(ss.decode("ascii") + "\n", encoding="utf-8")
+        if sys.platform != "win32":
+            os.chmod(sec_p, 0o600)
+        srv_pub, srv_pub_f, srv_sec_f = sp.decode("ascii"), str(pub_p), str(sec_p)
+        cli_pub, cli_sec = cp.decode("ascii"), cs.decode("ascii")
+    return _Env(
+        pki=pki,
+        unix_dir=tmp_path_factory.mktemp("mtx"),
+        zmq_dir=zdir,
+        zmq_srv_pub=srv_pub,
+        zmq_srv_pub_file=srv_pub_f,
+        zmq_srv_sec_file=srv_sec_f,
+        zmq_cli_pub=cli_pub,
+        zmq_cli_sec=cli_sec,
+    )
 
 
 @dataclass
@@ -106,14 +157,37 @@ class _Pair:
 
 def _server_opts(scheme: str, env: _Env, **kw: Any) -> TransportOptions:
     tls = None
+    zmq_srv = None
     if scheme in ("tls", "wss"):
         tls = TlsServerSettings(cert_file=str(env.pki.server_a_cert), key_file=str(env.pki.server_a_key))
-    return TransportOptions(**{**NB_OPTS, **kw}, tls=tls)
+    if scheme == "zmq+tcp":
+        zmq_srv = ZmqServerSettings(sndhwm=4, rcvhwm=64)
+    elif scheme == "zmq+tcp+curve":
+        zmq_srv = ZmqServerSettings(
+            public_key_file=env.zmq_srv_pub_file,
+            secret_key_file=env.zmq_srv_sec_file,
+            client_curve_keys=((env.zmq_cli_pub, "alpha1"),),
+            sndhwm=4,
+            rcvhwm=64,
+            pool="remote",
+        )
+    return TransportOptions(**{**NB_OPTS, **kw}, tls=tls, zmq=zmq_srv)
 
 
 def _client_opts(scheme: str, env: _Env) -> TransportOptions:
     if scheme in ("tls", "wss"):
         return TransportOptions(tls_client=TlsClientSettings(ca_file=str(env.pki.ca_cert)))
+    if scheme == "zmq+tcp":
+        return TransportOptions(zmq_client=ZmqClientSettings(rcvhwm=4))
+    if scheme == "zmq+tcp+curve":
+        return TransportOptions(
+            zmq_client=ZmqClientSettings(
+                server_public_key=env.zmq_srv_pub,
+                public_key=env.zmq_cli_pub,
+                secret_key=env.zmq_cli_sec,
+                rcvhwm=4,
+            )
+        )
     return TransportOptions()
 
 
@@ -125,6 +199,8 @@ def _listen_url(scheme: str, env: _Env) -> str:
         return f"npipe://./pipe/qgw-mtx-{os.getpid()}-{n}"
     if scheme in ("ws", "wss"):
         return f"{scheme}://127.0.0.1:0/qgw"
+    if scheme.startswith("zmq+tcp"):
+        return "zmq+tcp://127.0.0.1:0"
     return f"{scheme}://127.0.0.1:0"
 
 
@@ -209,7 +285,8 @@ async def _roundtrip_case(scheme: str, env: _Env, *, capture: bool) -> None:
     pair = await _open_pair(scheme, env, echo=True, capture=cap, server_kw={"preauth_max_frame_bytes": 1 << 20})
     try:
         s = await pair.session()
-        assert s.transport_name == scheme and s.security().transport == scheme
+        expected_transport = "zmq+tcp" if scheme.startswith("zmq+tcp") else scheme
+        assert s.transport_name == expected_transport and s.security().transport == expected_transport
         pair.client.send(payload, Prio.HI)
         await wait_until(lambda: len(pair.ch.frames) >= 1)
         pair.client.close("done")
@@ -241,7 +318,10 @@ async def _max_frame_case(scheme: str, env: _Env) -> None:
         await wait_until(lambda: len(pair.sh.frames) == 1)
         assert not s.closed, scheme
         pair.client.send(b"b" * (limit + 1), Prio.HI)
-        await wait_until(lambda: pair.sh.disconnected != [] and pair.ch.disconnected != [])
+        if scheme.startswith("zmq"):
+            await wait_until(lambda: pair.sh.disconnected != [])
+        else:
+            await wait_until(lambda: pair.sh.disconnected != [] and pair.ch.disconnected != [])
         await asyncio.sleep(0.02)
     finally:
         await pair.aclose()
@@ -249,7 +329,8 @@ async def _max_frame_case(scheme: str, env: _Env) -> None:
     assert pair.sh.disconnected == [(s, "bad_frame")], (scheme, pair.sh.disconnected)
     if scheme in ("ws", "wss"):
         assert cast(WsPeerSession, s).close_code == 1009, scheme
-    assert len(pair.ch.disconnected) == 1, scheme
+    if not scheme.startswith("zmq"):
+        assert len(pair.ch.disconnected) == 1, scheme
 
 
 async def _pause_case(scheme: str, env: _Env) -> None:
@@ -267,6 +348,8 @@ async def _pause_case(scheme: str, env: _Env) -> None:
         assert pair.server_frames() == [b"a%d" % i for i in range(10)], scheme
 
         # (b) paused by the handler while a burst is being dispatched: the rest of the burst waits
+        base_len = len(pair.server_frames())
+
         def pause_on_b0(sess: PeerSession, frame: bytes) -> None:
             if frame == b"b0":
                 sess.pause_reading()
@@ -276,11 +359,11 @@ async def _pause_case(scheme: str, env: _Env) -> None:
             pair.client.send(b"b%d" % i, Prio.HI)
         await wait_until(lambda: b"b0" in pair.server_frames())
         await asyncio.sleep(0.08)
-        assert pair.server_frames()[10:] == [b"b0"], (scheme, pair.server_frames()[10:])
+        assert pair.server_frames()[base_len:] == [b"b0"], (scheme, pair.server_frames()[base_len:])
         pair.sh.on_frame_hook = None
         s.resume_reading()
-        await wait_until(lambda: len(pair.server_frames()) == 20)
-        assert pair.server_frames()[10:] == [b"b%d" % i for i in range(10)], scheme
+        await wait_until(lambda: len(pair.server_frames()) == base_len + 10)
+        assert pair.server_frames()[base_len:] == [b"b%d" % i for i in range(10)], scheme
         assert not s.closed and pair.sh.disconnected == [], scheme
     finally:
         await pair.aclose()
@@ -308,7 +391,7 @@ async def _lo_coalesce_case(scheme: str, env: _Env) -> None:
     try:
         s = await pair.session()
         pair.client.pause_reading()
-        n_filler = await _block_writer(s, 1 << 20)
+        n_filler = await _block_writer(s, (4 << 20) if scheme.startswith("zmq") else (1 << 20))
         keys = ("q:600000.SH", "q:000001.SZ")
         for i in range(100):
             for k in keys:
@@ -347,8 +430,9 @@ async def _slow_consumer_case(scheme: str, env: _Env) -> None:
         assert s.send(b"after", Prio.HI) is False
         await wait_until(lambda: pair.sh.disconnected != [])
         pair.client.resume_reading()
-        await wait_until(lambda: pair.ch.disconnected != [])
-        await asyncio.sleep(0.02)
+        if not scheme.startswith("zmq"):
+            await wait_until(lambda: pair.ch.disconnected != [])
+        await asyncio.sleep(0.05)
     finally:
         await pair.aclose()
     assert pair.sh.disconnected == [(s, "slow_consumer")], (scheme, pair.sh.disconnected)
@@ -531,7 +615,11 @@ async def _windows_subset(env: _Env) -> None:
 def test_nb_trn_14_windows_proactor_and_selector_loops(
     pki: PkiMaterial, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    env = _Env(pki=pki, unix_dir=tmp_path_factory.mktemp("mtx"))
+    env = _Env(
+        pki=pki,
+        unix_dir=tmp_path_factory.mktemp("mtx"),
+        zmq_dir=tmp_path_factory.mktemp("mtx_zmq"),
+    )
     factories: list[Callable[[], asyncio.AbstractEventLoop]] = [
         getattr(asyncio, "ProactorEventLoop"),
         getattr(asyncio, "SelectorEventLoop"),

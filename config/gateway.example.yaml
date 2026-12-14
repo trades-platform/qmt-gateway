@@ -105,6 +105,24 @@ northbound:                                # 北向（策略接入）；省略�
     #     secret: "${ENV:QGW_PROXY_SECRET}"     # 规则同策略口令，且与全部 Agent/策略口令两两不同
     #     cert_files: ["/etc/caddy/certs/gw.example.com.crt"]   # ≤ 4 个边缘证书
     #   ws: {allowed_origins: [], max_handshake_bytes: 8192}
+    # - url: "zmq+tcp://0.0.0.0:7211"      # ZMQ 会话通道（需 nb-zmq extra；非回环强制 CURVE + lan|wan）
+    #   exposure: lan
+    #   zmq:
+    #     curve:
+    #       public_key_file: /etc/qgw/curve/server.pub
+    #       secret_key_file: /etc/qgw/curve/server.key
+    #     sndhwm: 1000
+    #     rcvhwm: 1000
+    #     heartbeat_ivl_ms: 1000
+  # quote_channel:                         # 可选 split 行情通道（XPUB，仅 zmqpub+tcp；非回环强制 CURVE）
+  #   url: "zmqpub+tcp://0.0.0.0:7311"
+  #   exposure: lan
+  #   curve:
+  #     public_key_file: /etc/qgw/curve/quote.pub
+  #     secret_key_file: /etc/qgw/curve/quote.key
+  #   sndhwm: 10000
+  #   hb_interval_ms: 1000
+  #   max_subscribers: 256
   codec_preference: [msgpack, json]
   hb_interval_ms: 1000                     # [200, 10000]
   hb_timeout_ms: 10000                     # [3 × hb_interval_ms, 120000]
@@ -139,6 +157,7 @@ strategies:                                # 北向调用方；northbound.listen
     observe_all: false
     allowed_ips: ["127.0.0.1/32", "::1/128", "local"]   # null = 不限；local 只匹配 unix/npipe；可加 "10.8.0.0/24"
     tls_client_cert_sha256: []             # 非空即强制经验证客户端证书且指纹（64 位小写十六进制）匹配
+    zmq_curve_public_keys: []              # 非回环 ZMQ 会话 / CURVE 行情通道允许的 40 位 Z85 公钥（跨策略唯一）
     cancel_on_disconnect: false            # true 要求 can_trade: true
     disconnect_grace_ms: 3000              # [500, 600000]
     duplicate_session: reject              # reject | replace

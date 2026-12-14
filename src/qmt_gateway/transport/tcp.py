@@ -242,6 +242,9 @@ class TcpPeerSession(PeerSession, asyncio.Protocol):
         # uvloop.loop.TCPTransport duck-types asyncio.Transport without subclassing it.
         tr = cast(asyncio.Transport, transport)
         self._transport = tr
+        sockname = tr.get_extra_info("sockname")
+        if isinstance(sockname, tuple) and sockname and isinstance(sockname[0], str):
+            self.local_ip = normalize_ip(sockname[0])
         pre = self._preassigned
         if pre is not None:
             self._ticket, self.accepted_mono, self._security, self.remote_ip = pre
@@ -1103,6 +1106,9 @@ class TcpServerTransport(ServerTransport):
 
     def _count(self, key: str, n: int = 1) -> None:
         self.metrics[key] = self.metrics.get(key, 0) + n
+
+    def metrics_snapshot(self) -> dict[str, int | float]:
+        return dict(self.metrics)
 
     def _record_failure(self, key: str, kind: str) -> bool:
         newly = self.limiter.record_auth_failure(key)

@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_resp","ts_us":1765000000000001,"id":26,"p":{"url":"zmqpub+tcp://127.0.0.1:7311","server_curve_public_key":"rq:rM>}U?@Lns47E1%kR.o@n%FcmmsL/@{H8]yf7","topic_prefix":"q.0123456789abcdef012345.","hb_topic":"h.0123456789abcdef012345|","codec":"msgpack","hb_interval_ms":1000}}

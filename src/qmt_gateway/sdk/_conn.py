@@ -9,6 +9,7 @@ constant-time ``server_proof`` (no ``hello_ack`` field is used before it passed)
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -24,7 +25,7 @@ from qmt_gateway.protocol import nb_auth
 from qmt_gateway.protocol.codec import decode_json_strict_nodup
 from qmt_gateway.protocol.errors import BadFrameError
 from qmt_gateway.sdk.backoff import HandshakeProtocolError
-from qmt_gateway.sdk.types import TlsClientSettings
+from qmt_gateway.sdk.types import TlsClientSettings, ZmqClientSettings
 from qmt_gateway.transport.spi import Endpoint, is_canonical_loopback_literal
 from qmt_gateway.transport.tls import TlsClientSettings as TransportTlsSettings
 from qmt_gateway.transport.tls import build_client_context
@@ -32,8 +33,10 @@ from qmt_gateway.transport.tls import build_client_context
 AUTH_SCHEME = "hmac-sha256"
 CB_NONE = "none"
 CB_CERT = "qgw-cert-sha256"
+CB_CURVE = "qgw-curve-server-key"
 TLS_SCHEMES = frozenset({"tls", "wss"})
 _PIN_RE = re.compile(r"[0-9a-f]{64}")
+_Z85_RE = re.compile(r"[0-9A-Za-z.\-:+=^!/*?&<>()\[\]{}@%$#]{40}")
 _STRATEGY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}")
 _ACCOUNT_RE = re.compile(r"[a-z0-9_]{1,32}")
 _GATEWAY_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -66,6 +69,35 @@ def validate_url(url: str) -> Endpoint:
     if ep.scheme == "unix" and sys.platform == "win32":
         raise ConfigError("unix:// is not supported on Windows")
     return ep
+
+
+def validate_zmq_client(
+    scheme: str,
+    host: str,
+    zmq_cfg: ZmqClientSettings | None,
+    channel_mode: str,
+) -> ZmqClientSettings | None:
+    if channel_mode not in ("multiplexed", "split"):
+        raise ConfigError("channel_mode must be 'multiplexed' or 'split'")
+    if zmq_cfg is not None and scheme != "zmq+tcp" and channel_mode != "split":
+        raise ConfigError("zmq settings require a zmq+tcp:// URL or channel_mode='split'")
+    if scheme == "zmq+tcp":
+        has_srv_key = zmq_cfg is not None and bool(zmq_cfg.server_public_key)
+        if not has_srv_key and not is_canonical_loopback_literal(host):
+            raise ConfigError("plaintext zmq+tcp:// may only connect to canonical loopback IP literals")
+    if scheme == "zmq+tcp" or channel_mode == "split":
+        if importlib.util.find_spec("zmq") is None:
+            raise ConfigError("ZMQ / split mode requires optional dependency 'pyzmq' (install extra nb-zmq)")
+    if zmq_cfg is not None:
+        for attr in ("server_public_key", "quote_server_public_key", "public_key", "secret_key"):
+            val = getattr(zmq_cfg, attr)
+            if val is not None and _Z85_RE.fullmatch(val) is None:
+                raise ConfigError(f"zmq.{attr} must be a 40-character Z85 key")
+        if bool(zmq_cfg.public_key) != bool(zmq_cfg.secret_key):
+            raise ConfigError("zmq.public_key and zmq.secret_key must be provided together")
+        if bool(zmq_cfg.public_key_file) != bool(zmq_cfg.secret_key_file):
+            raise ConfigError("zmq.public_key_file and zmq.secret_key_file must be provided together")
+    return zmq_cfg
 
 
 def normalize_pin(pin: str) -> str:
@@ -194,6 +226,7 @@ def build_hello(
     last_seq_map: Mapping[str, int],
     seq_epoch: str | None,
     codecs: Sequence[str],
+    channel_mode: str = "multiplexed",
     max_frame_bytes: int,
     sdk: str,
     ts_us: int,
@@ -205,7 +238,7 @@ def build_hello(
         last_seq_map=dict(last_seq_map),
         seq_epoch=seq_epoch,
         codecs=list(codecs),
-        channel_mode=None,
+        channel_mode=channel_mode,
         max_frame_bytes=max_frame_bytes,
     )
     t_c = nb_auth.client_transcript(
@@ -231,6 +264,8 @@ def build_hello(
         "sdk": sdk,
         "proof": nb_auth.b64url_encode(nb_auth.client_proof(key, t_c)),
     }
+    if channel_mode != "multiplexed":
+        p["channel_mode"] = channel_mode
     if last_seq_map:
         p["last_seq_map"] = dict(last_seq_map)
     if seq_epoch:

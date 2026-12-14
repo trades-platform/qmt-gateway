@@ -49,7 +49,7 @@ from qmt_gateway.sdk.errors import (
     SeqStoreError,
     SeqStoreFailedError,
 )
-from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings
+from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings, ZmqClientSettings
 
 __all__ = [
     "AccountReadiness",
@@ -85,4 +85,5 @@ __all__ = [
     "SubscribeQuotesResultDTO",
     "TlsClientSettings",
     "TradeReport",
+    "ZmqClientSettings",
 ]

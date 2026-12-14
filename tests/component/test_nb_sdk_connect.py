@@ -69,13 +69,19 @@ async def test_nb_sdk_01_plaintext_remote_url_rejected_at_construction() -> None
         "ws://10.0.0.5:7280/qgw",
         "tcp://[::ffff:127.0.0.1]:7201",
         "tcp://127.1:7201",
-        "zmq+tcp://127.0.0.1:7201",
+        "zmq+tcp://203.0.113.7:7201",
         "http://127.0.0.1:7201",
     ):
         with pytest.raises(ConfigError):
             GatewayClient(url, "alpha1", SECRET, accounts=[STOCK])
     # Encrypted remote URLs and loopback plaintext are accepted (nothing is connected at construction).
-    for url in ("tls://203.0.113.7:7443", "wss://gw.example.com:8443/qgw", "tcp://127.0.0.1:7201", "ws://[::1]:7/q"):
+    for url in (
+        "tls://203.0.113.7:7443",
+        "wss://gw.example.com:8443/qgw",
+        "tcp://127.0.0.1:7201",
+        "ws://[::1]:7/q",
+        "zmq+tcp://127.0.0.1:7201",
+    ):
         cli = GatewayClient(url, "alpha1", SECRET, accounts=[STOCK])
         assert cli.state is ClientState.CLOSED and cli.stats.connect_attempts == 0
         assert SECRET not in repr(cli)

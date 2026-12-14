@@ -76,6 +76,7 @@ D17_PARAMS: dict[str, set[str]] = {
     "get_sector_stocks": {"sector"},
     "get_divid_factors": {"symbol", "start_date", "end_date"},
     "get_trading_dates": {"market", "start_date", "end_date"},
+    "get_quote_channel": set(),
     "sys.ping": set(),
 }
 D17_RESULT: dict[str, set[str]] = {
@@ -104,6 +105,7 @@ D17_RESULT: dict[str, set[str]] = {
     "get_sector_stocks": {"symbols"},
     "get_divid_factors": {"factors"},
     "get_trading_dates": {"dates"},
+    "get_quote_channel": {"url", "server_curve_public_key", "topic_prefix", "hb_topic", "codec", "hb_interval_ms"},
     "sys.ping": {"server_us"},
 }
 # D17 "类别" and "Agent" columns; D16 light/heavy southbound classes.
@@ -565,7 +567,7 @@ def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None
     """T-NB-CON-05: every method of the D17 catalog has a request and success-response vector; params/result field
     sets agree between the vectors, `northbound/rpc.py`, `nb_wire.RPC_TYPES`, the schema index and design D17."""
     assert list(NB_METHODS) == list(D17_PARAMS) == list(w.RPC_TYPES)
-    assert len(NB_METHODS) == 26
+    assert len(NB_METHODS) == 27
     schema = _load_json("nb_wire.schema.json")
     assert list(schema["x-qgw-methods"]) == sorted(NB_METHODS)
     for m, spec in NB_METHODS.items():

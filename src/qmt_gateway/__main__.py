@@ -93,9 +93,12 @@ def install_shutdown_signals(loop: asyncio.AbstractEventLoop, stop_event: asynci
                 signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(stop_event.set))
 
 
-def configure_event_loop_policy() -> None:
-    """Use uvloop on Linux when available; Windows keeps the default Proactor loop (§15)."""
-    if sys.platform != "win32":
+def configure_event_loop_policy(cfg: GatewayConfig | None = None) -> None:
+    """Use uvloop on Linux when available; on Windows pick Selector when ZMQ endpoints are configured (Z11)."""
+    if sys.platform == "win32":
+        if cfg is not None and cfg.has_zmq_endpoints():
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    else:
         try:
             import uvloop
 
@@ -183,7 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_entry_config(args.config)
     if cfg is None:
         return 2
-    configure_event_loop_policy()
+    configure_event_loop_policy(cfg)
     guard = StartupGuard("qmt-gateway")
     try:
         asyncio.run(run_gateway(cfg, allow_account_remap=args.allow_account_remap, guard=guard))

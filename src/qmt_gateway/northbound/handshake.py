@@ -88,6 +88,7 @@ class HelloOk:
     last_seq_map: dict[str, int]
     seq_epoch: str
     client_max_frame_bytes: int
+    channel_mode: str = "multiplexed"
 
 
 def check_source(strategy: StrategyAuth, sec: SessionSecurity) -> bool:
@@ -144,10 +145,19 @@ def _build_strategy(sid: str, cfg: StrategyConfig) -> StrategyAuth:
 class Handshaker:
     """Challenge / hello / hello_ack logic for one hub (keys precomputed at construction)."""
 
-    def __init__(self, cfg: GatewayConfig, *, server_codecs: Sequence[str]) -> None:
+    def __init__(
+        self,
+        cfg: GatewayConfig,
+        *,
+        server_codecs: Sequence[str],
+        quote_channel_enabled: bool = False,
+        quote_channel_requires_curve: bool = False,
+    ) -> None:
         self.gateway_id = cfg.northbound_gateway_id()
         self.server_codecs: tuple[str, ...] = tuple(server_codecs)
         self.auth: tuple[str, ...] = AUTH_SCHEMES
+        self.quote_channel_enabled = quote_channel_enabled
+        self.quote_channel_requires_curve = quote_channel_requires_curve
         self.strategies: dict[str, StrategyAuth] = {sid: _build_strategy(sid, st) for sid, st in cfg.strategies.items()}
         # Same length as a real K: unknown strategies cost exactly the same HMAC work.
         self._dummy_key: bytes = secrets.token_bytes(32)
@@ -246,9 +256,19 @@ class Handshaker:
             return AuthReject(E_AUTH_FAILED, "ip", True)
         if not check_pin(strat, s.security):
             return AuthReject(E_AUTH_FAILED, "pin", True)
+        if s.security.curve_strategy_id is not None and s.security.curve_strategy_id != strat.strategy_id:
+            return AuthReject(E_AUTH_FAILED, "pin", True)
         return strat, cands[idx]
 
     # ------------------------------------------------------------------ step 4: authorization (not counted)
+
+    def _supported_modes(self, strat: StrategyAuth) -> list[str]:
+        modes = ["multiplexed"]
+        if self.quote_channel_enabled and (
+            not self.quote_channel_requires_curve or bool(strat.cfg.zmq_curve_public_keys)
+        ):
+            modes.append("split")
+        return modes
 
     def authorize(self, hello: w.Hello, strat: StrategyAuth, t_c: bytes) -> HelloOk | AuthReject:
         allowed = strat.cfg.allowed_accounts
@@ -259,9 +279,10 @@ class Handshaker:
             if unexpected:
                 return AuthReject(E_FORBIDDEN, "accounts", False, {"unexpected": unexpected})
             requested = list(hello.accounts)
+        supported_modes = self._supported_modes(strat)
         mode = hello.channel_mode if hello.channel_mode is not None else nb_auth.NB_DEFAULT_CHANNEL_MODE
-        if mode not in w.SUPPORTED_CHANNEL_MODES:
-            return AuthReject(E_INVALID_PARAM, "channel_mode", False, {"supported": list(w.SUPPORTED_CHANNEL_MODES)})
+        if mode not in supported_modes:
+            return AuthReject(E_INVALID_PARAM, "channel_mode", False, {"supported": supported_modes})
         codec = negotiate_codec_strict(self.server_codecs, hello.codecs)
         if codec is None:
             return AuthReject(
@@ -282,6 +303,7 @@ class Handshaker:
             client_max_frame_bytes=(
                 hello.max_frame_bytes if hello.max_frame_bytes is not None else nb_auth.NB_DEFAULT_MAX_FRAME_BYTES
             ),
+            channel_mode=mode,
         )
 
     # ------------------------------------------------------------------ frames

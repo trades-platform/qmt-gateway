@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+import importlib
 from urllib.parse import urlparse
 
 from qmt_gateway.clock import Clock
@@ -12,9 +13,13 @@ from qmt_gateway.transport.spi import (
     ClientHandler,
     ClientTransport,
     Endpoint,
+    QuotePublisher,
+    QuoteSubscriber,
     ServerHandler,
     ServerTransport,
     TransportOptions,
+    ZmqClientSettings,
+    ZmqQuotePublisherSettings,
     is_canonical_loopback_literal,
 )
 
@@ -124,10 +129,21 @@ def create_server(
     _check_allowed_scheme(url, allowed_schemes)
     _ensure_builtin_registered()
     ep = _parse(url, allowed_schemes)
+    if ep.scheme == "zmq+tcp":
+        try:
+            mod = importlib.import_module("qmt_gateway.transport.zmq_nb")
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] == "zmq":
+                raise ConfigError(
+                    "northbound ZMQ endpoints require optional dependency 'pyzmq' (install extra nb-zmq)"
+                ) from None
+            raise
+        srv: ServerTransport = mod.ZmqSessionServerTransport(ep, opts, handler, limiter=limiter, clock=clock)
+        return srv
     factory = _SERVERS.get(ep.scheme)
     if factory is None:
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")
-    srv: ServerTransport = factory(ep, opts, handler, limiter, clock)
+    srv = factory(ep, opts, handler, limiter, clock)
     return srv
 
 
@@ -145,8 +161,73 @@ def create_client(
     if allowed_schemes is not None and ep.scheme in ("tcp", "ws") and not is_canonical_loopback_literal(ep.host):
         # Northbound plaintext clients never leave the host (D6).
         raise ConfigError("plaintext northbound clients may only connect to canonical loopback IP literals")
+    if ep.scheme == "zmq+tcp":
+        if (
+            allowed_schemes is not None
+            and (opts.zmq_client is None or not opts.zmq_client.server_public_key)
+            and not is_canonical_loopback_literal(ep.host)
+        ):
+            raise ConfigError("plaintext zmq+tcp northbound clients may only connect to canonical loopback IP literals")
+        try:
+            mod = importlib.import_module("qmt_gateway.transport.zmq_nb")
+        except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] == "zmq":
+                raise ConfigError(
+                    "northbound ZMQ endpoints require optional dependency 'pyzmq' (install extra nb-zmq)"
+                ) from None
+            raise
+        cli: ClientTransport = mod.ZmqClientTransport(ep, opts, handler, clock=clock)
+        return cli
     factory = _CLIENTS.get(ep.scheme)
     if factory is None:
         raise ConfigError(f"unsupported transport scheme: {ep.scheme}")
-    cli: ClientTransport = factory(ep, opts, handler, clock)
+    cli = factory(ep, opts, handler, clock)
     return cli
+
+
+def create_quote_publisher(
+    url: str,
+    settings: ZmqQuotePublisherSettings,
+    *,
+    limiter: ConnectionLimiter | None = None,
+    clock: Clock | None = None,
+) -> QuotePublisher:
+    """Create a ``zmqpub+tcp://`` XPUB quote publisher; loads ``transport.zmq_pubsub`` only on demand."""
+    ep = _parse(url, ("zmqpub+tcp",))
+    if ep.scheme != "zmqpub+tcp":
+        raise ConfigError(f"unsupported quote channel scheme: {ep.scheme}")
+    try:
+        mod = importlib.import_module("qmt_gateway.transport.zmq_pubsub")
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] == "zmq":
+            raise ConfigError(
+                "northbound ZMQ endpoints require optional dependency 'pyzmq' (install extra nb-zmq)"
+            ) from None
+        raise
+    pub: QuotePublisher = mod.ZmqQuotePublisher(ep, settings, limiter=limiter, clock=clock)
+    return pub
+
+
+def create_quote_subscriber(
+    on_message: Callable[[bytes, bytes], None],
+    *,
+    zmq_client: ZmqClientSettings | None = None,
+    max_frame_bytes: int = 1048576,
+    reconnect_ivl_ms: int = 200,
+) -> QuoteSubscriber:
+    """Create a ``SUB`` quote subscriber for SDK split mode; loads ``transport.zmq_pubsub`` only on demand."""
+    try:
+        mod = importlib.import_module("qmt_gateway.transport.zmq_pubsub")
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] == "zmq":
+            raise ConfigError(
+                "split quote channel requires optional dependency 'pyzmq' (install extra nb-zmq)"
+            ) from None
+        raise
+    sub: QuoteSubscriber = mod.ZmqQuoteSubscriber(
+        on_message,
+        zmq_client=zmq_client,
+        max_frame_bytes=max_frame_bytes,
+        reconnect_ivl_ms=reconnect_ivl_ms,
+    )
+    return sub

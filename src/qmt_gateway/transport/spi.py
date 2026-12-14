@@ -53,7 +53,7 @@ def parse_npipe_name(url: str) -> str:
     return name
 
 
-_HOST_SCHEMES = frozenset({"tcp", "tls", "ws", "wss"})
+_HOST_SCHEMES = frozenset({"tcp", "tls", "ws", "wss", "zmq+tcp", "zmqpub+tcp"})
 _WS_SCHEMES = frozenset({"ws", "wss"})
 _WS_PATH_RE = re.compile(r"^/[A-Za-z0-9._~/-]{0,127}$")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
@@ -164,8 +164,8 @@ class Endpoint:
             raise ValueError(f"missing scheme in endpoint URL: {url!r}")
         if scheme == "npipe":
             return cls(raw=url, scheme="npipe", host=".", port=0, path=parse_npipe_name(url))
-        if scheme.startswith("zmq"):
-            raise ValueError(f"zmq transport was removed; use tcp:// or npipe:// ({url!r})")
+        if scheme.startswith("zmq") and scheme not in {"zmq+tcp", "zmqpub+tcp"}:
+            raise ValueError(f"unsupported zmq endpoint scheme {scheme!r}: {url!r}")
         if scheme not in _HOST_SCHEMES and scheme != "unix":
             raise ValueError(f"unsupported endpoint scheme {scheme!r}: {url!r}")
         if parsed.query or parsed.fragment or parsed.params or "?" in url or "#" in url:
@@ -175,8 +175,8 @@ class Endpoint:
         host, port = _parse_host_port(url, parsed.netloc)
         if scheme in _WS_SCHEMES:
             return cls(raw=url, scheme=scheme, host=host, port=port, path=_parse_ws_path(url, parsed.path))
-        if scheme == "tls" and parsed.path:
-            raise ValueError(f"tls endpoint must not carry a path: {url!r}")
+        if scheme in {"tls", "zmq+tcp", "zmqpub+tcp"} and parsed.path:
+            raise ValueError(f"{scheme} endpoint must not carry a path: {url!r}")
         return cls(raw=url, scheme=scheme, host=host, port=port)
 
 
@@ -246,8 +246,101 @@ class SessionSecurity:
     unix_uid: int | None = None
     peer_pid: int | None = None
     limiter_key: str | None = None
+    curve_client_key: str | None = None
+    curve_strategy_id: str | None = None
     tls_gen: int | None = None
     tls_holder: TlsGenSource | None = field(default=None, compare=False, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ZmqServerSettings:
+    """Server settings for ``zmq+tcp://`` northbound listeners (pure stdlib; no ``zmq`` import)."""
+
+    public_key_file: str | None = None
+    secret_key_file: str | None = None
+    sndhwm: int = 1000
+    rcvhwm: int = 1000
+    heartbeat_ivl_ms: int = 1000
+    hb_timeout_ms: int = 10000
+    client_curve_keys: tuple[tuple[str, str], ...] = ()  # ((z85_pubkey, strategy_id), ...)
+    listener_id: str = "zmq-nb"
+    pool: str = "local"
+
+
+@dataclass(frozen=True, slots=True)
+class ZmqClientSettings:
+    """Client settings for ``zmq+tcp://`` or CURVE ``split`` quote channel (pure stdlib)."""
+
+    server_public_key: str | None = None
+    quote_server_public_key: str | None = None
+    public_key_file: str | None = None
+    secret_key_file: str | None = None
+    public_key: str | None = None
+    secret_key: str | None = None
+    sndhwm: int = 1000
+    rcvhwm: int = 1000
+    heartbeat_ivl_ms: int = 1000
+    hb_timeout_ms: int = 10000
+
+
+@dataclass(frozen=True, slots=True)
+class ZmqQuotePublisherSettings:
+    """Settings for ``zmqpub+tcp://`` split quote channel XPUB publisher (pure stdlib)."""
+
+    public_key_file: str | None = None
+    secret_key_file: str | None = None
+    sndhwm: int = 10000
+    hb_interval_ms: int = 1000
+    max_subscribers: int = 256
+    client_curve_keys: tuple[tuple[str, str], ...] = ()
+    listener_id: str = "nb-qch"
+    pool: str = "local"
+
+
+class QuotePublisher(abc.ABC):
+    """Abstract XPUB publisher SPI used by ``northbound/quote_channel.py`` (zero ``zmq`` import above transport)."""
+
+    @property
+    @abc.abstractmethod
+    def bound_address(self) -> str: ...
+
+    @property
+    @abc.abstractmethod
+    def server_public_key(self) -> str | None: ...
+
+    @abc.abstractmethod
+    async def start(self) -> None: ...
+
+    @abc.abstractmethod
+    async def stop(self, grace_s: float = 1.0) -> None: ...
+
+    @abc.abstractmethod
+    def publish(self, topic: bytes, payload: bytes) -> bool: ...
+
+    @abc.abstractmethod
+    def publish_many(self, topics: Iterable[bytes], payload: bytes) -> int: ...
+
+    def register_token(self, token: str, *, strategy_id: str | None = None) -> None:
+        return None
+
+    def unregister_token(self, token: str) -> None:
+        return None
+
+    def metrics_snapshot(self) -> dict[str, int | float]:
+        return {}
+
+
+class QuoteSubscriber(abc.ABC):
+    """Abstract SUB client SPI for SDK split quote channel (zero ``zmq`` import in ``sdk/``)."""
+
+    @abc.abstractmethod
+    async def connect(self, url: str, *, server_public_key: str | None = None) -> None: ...
+
+    @abc.abstractmethod
+    def set_topics(self, topics: Iterable[bytes]) -> None: ...
+
+    @abc.abstractmethod
+    async def close(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -304,6 +397,8 @@ class TransportOptions:
     ws: WsSettings | None = None
     proxy: ProxySettings | None = None
     unix: UnixSettings | None = None
+    zmq: ZmqServerSettings | None = None
+    zmq_client: ZmqClientSettings | None = None
 
 
 class PeerSession(abc.ABC):
@@ -312,6 +407,7 @@ class PeerSession(abc.ABC):
     peer_id: str
     remote_ip: str
     transport_name: str
+    local_ip: str | None = None
     # Monotonic accept time (unified pre-ACTIVE deadline origin, D8); 0.0 for transports without the notion.
     accepted_mono: float = 0.0
 
@@ -367,6 +463,10 @@ class PeerSession(abc.ABC):
     def mark_authenticated(self) -> None:
         """Notify transport connection limiter that this session left PREAUTH."""
 
+    def record_auth_failure(self, kind: str) -> bool:
+        """Record an authentication failure against this peer's admission bucket (default: no-op)."""
+        return False
+
     @property
     def limiter_key(self) -> str:
         """Admission bucket key (counted per-source/ban key); defaults to the peer address."""
@@ -415,6 +515,10 @@ class ServerTransport(abc.ABC):
     def tick(self, now_mono: float) -> None:
         """Close not-yet-handed-over connections past their unified deadline (default: nothing to do)."""
         return None
+
+    def metrics_snapshot(self) -> dict[str, int | float]:
+        """Transport-level counters merged into ``NorthboundHub.metrics_snapshot()`` (default: empty)."""
+        return {}
 
 
 class ClientTransport(abc.ABC):

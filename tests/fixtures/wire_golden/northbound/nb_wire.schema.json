@@ -596,7 +596,8 @@
         "cb_type": {
           "enum": [
             "none",
-            "qgw-cert-sha256"
+            "qgw-cert-sha256",
+            "qgw-curve-server-key"
           ]
         },
         "codecs": {
@@ -1844,6 +1845,56 @@
         "positions"
       ],
       "title": "GetPositionsResultDTO",
+      "type": "object"
+    },
+    "GetQuoteChannelParams": {
+      "properties": {},
+      "required": [],
+      "title": "GetQuoteChannelParams",
+      "type": "object"
+    },
+    "GetQuoteChannelResultDTO": {
+      "properties": {
+        "codec": {
+          "enum": [
+            "json",
+            "msgpack"
+          ]
+        },
+        "hb_interval_ms": {
+          "maximum": 10000,
+          "minimum": 200,
+          "type": "integer"
+        },
+        "hb_topic": {
+          "type": "string"
+        },
+        "server_curve_public_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "topic_prefix": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "topic_prefix",
+        "hb_topic",
+        "codec",
+        "hb_interval_ms"
+      ],
+      "title": "GetQuoteChannelResultDTO",
       "type": "object"
     },
     "GetSectorListParams": {
@@ -4182,6 +4233,10 @@
     "get_positions": {
       "params": "#/$defs/GetPositionsParams",
       "result": "#/$defs/GetPositionsResultDTO"
+    },
+    "get_quote_channel": {
+      "params": "#/$defs/GetQuoteChannelParams",
+      "result": "#/$defs/GetQuoteChannelResultDTO"
     },
     "get_sector_list": {
       "params": "#/$defs/GetSectorListParams",

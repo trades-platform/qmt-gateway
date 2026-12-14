@@ -1238,6 +1238,7 @@ def _nb_auth_vectors() -> dict[str, Any]:
         ("tc_server_codecs", _with(ch, codecs=["json"]), NB_CB_A, he),
         ("tc_auth", _with(ch, auth=["hmac-sha256", "x-future"]), NB_CB_A, he),
         ("tc_cb_type_none", _with(ch, cb_type="none"), b"", he),
+        ("tc_cb_type_curve", _with(ch, cb_type="qgw-curve-server-key"), NB_CB_A, he),
         ("tc_cb_data_candidate_b", ch, NB_CB_B, he),
         ("tc_client_nonce", ch, NB_CB_A, _with(he, client_nonce=nb_auth.b64url_encode(bytes(range(200, 232))))),
         ("tc_strategy_id", ch, NB_CB_A, _with(he, strategy_id="alpha2")),
@@ -1752,6 +1753,17 @@ def _nb_rpc_examples(sm: dict[str, Any]) -> dict[str, tuple[msgspec.Struct, msgs
         "get_trading_dates": (
             nbw.GetTradingDatesParams(market="SH", start_date="20261201", end_date="20261204"),
             nbw.GetTradingDatesResultDTO(dates=["20261201", "20261202", "20261203", "20261204"]),
+        ),
+        "get_quote_channel": (
+            nbw.GetQuoteChannelParams(),
+            nbw.GetQuoteChannelResultDTO(
+                url="zmqpub+tcp://127.0.0.1:7311",
+                server_curve_public_key="rq:rM>}U?@Lns47E1%kR.o@n%FcmmsL/@{H8]yf7",
+                topic_prefix="q.0123456789abcdef012345.",
+                hb_topic="h.0123456789abcdef012345|",
+                codec="msgpack",
+                hb_interval_ms=1000,
+            ),
         ),
         "sys.ping": (nbw.SysPingParams(), nbw.SysPingResultDTO(server_us=NB_TS_US + 5)),
     }
