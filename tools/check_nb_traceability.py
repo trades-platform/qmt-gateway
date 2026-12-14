@@ -63,6 +63,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_MD = Path("openspec/changes/northbound-protocol-transport/tasks.md")
+ZMQ_TASKS_MD = Path("openspec/changes/northbound-zmq-transport/tasks.md")
 DESIGN_MD = Path("doc/design.md")
 
 _ID = r"T-NB-([A-Z][A-Z0-9]*)-(\d+)(?:\.\.(\d+))?"
@@ -74,11 +75,14 @@ _DEF_FORMS = (
     re.compile(rf"`{_ID}`（"),
     re.compile(rf"（`{_ID}`）"),
     re.compile(rf"^`{_ID}`："),
+    re.compile(rf"(?:新增|定义)\s+`{_ID}`："),
+    re.compile(rf"(?:^|\s)-\s+`{_ID}`："),
     re.compile(rf"`{_ID}`。"),
     re.compile(rf"`{_ID}`[^`、，；。（）]{{1,12}}（`(\d+)`"),
 )
 _VERIFY = "验证："
 _FAMILIES_RE = re.compile(r"族：([^）]*)）")
+_EXTRA_FAMILY_RE = re.compile(r"`T-NB-([A-Z][A-Z0-9]*)-<nn>`")
 _K_EXPR_RE = re.compile(r"(?<![\w-])-k\s+(?:\"([^\"]*)\"|'([^']*)'|([^\s`\"'；，。）]+))")
 _K_FORBIDDEN_RE = re.compile(r"[\[\]*?^${}|\\]|\.\.")
 _K_ID_RE = re.compile(r"\bnb_([a-z][a-z0-9]*)_(\d{2,})\b")
@@ -179,7 +183,7 @@ def _k_token(tid: str) -> str:
 
 
 def _task_items(tasks_md: str) -> list[tuple[str, str]]:
-    """``(label, text)`` of every checkbox item; indented continuation lines are joined to their item."""
+    """``(label, text)`` of every checkbox item; indented continuations/sub-bullets join their item."""
     items: list[tuple[str, str]] = []
     current = False
     for line in tasks_md.splitlines():
@@ -187,7 +191,7 @@ def _task_items(tasks_md: str) -> list[tuple[str, str]]:
         if m:
             items.append((m.group(1), m.group(2)))
             current = True
-        elif current and line[:1].isspace() and line.strip() and not line.lstrip().startswith(("- ", "#", ">")):
+        elif current and line[:1].isspace() and line.strip() and not line.lstrip().startswith(("#", ">")):
             label, text = items[-1]
             items[-1] = (label, f"{text} {line.strip()}")
         else:
@@ -202,7 +206,7 @@ def _definitions(item_text: str) -> list[str]:
     for form in _DEF_FORMS:
         for m in form.finditer(head):
             fam, first, last = m.group(1), m.group(2), m.group(3)
-            if form is _DEF_FORMS[4] and (last is None or m.group(4) != first):
+            if form is _DEF_FORMS[-1] and (last is None or m.group(4) != first):
                 continue
             span = m.span(1)
             if span in spans:
@@ -228,13 +232,16 @@ def _check_tasks(tasks_md: str, report: TraceReport) -> None:
     referenced = {tid for m in _ID_RE.finditer(tasks_md) for tid in expand(*m.groups())}
     for tid in sorted(referenced - defined.keys(), key=_id_key):
         report.add("a", "referenced but never defined", tid)
+    declared_names: set[str] = set()
     declared = _FAMILIES_RE.search(tasks_md)
     if declared is not None:
-        names = {part.split()[0] for part in declared.group(1).split("、") if part.strip()}
+        declared_names.update(part.split()[0] for part in declared.group(1).split("、") if part.strip())
+    declared_names.update(_EXTRA_FAMILY_RE.findall(tasks_md))
+    if declared_names:
         used = {_family(tid) for tid in defined}
-        for fam in sorted(used - names):
+        for fam in sorted(used - declared_names):
             report.add("a", "family not declared in the 族 list", fam)
-        for fam in sorted(names - used):
+        for fam in sorted(declared_names - used):
             report.add("a", "declared family without IDs", fam)
 
 
@@ -423,16 +430,35 @@ def check_tracked_traceability(design_md: str, collect_output: str) -> TraceRepo
     return report
 
 
+def _find_tasks_files(root: Path) -> list[Path]:
+    """Locate northbound-protocol-transport (active or archived) and northbound-zmq-transport tasks.md files."""
+    files: list[Path] = []
+    archive_dir = root / "openspec" / "changes" / "archive"
+    for active in (TASKS_MD, ZMQ_TASKS_MD):
+        p = root / active
+        if p.is_file():
+            files.append(p)
+            continue
+        slug = active.parent.name
+        if archive_dir.is_dir():
+            archived = sorted(archive_dir.glob(f"*{slug}/tasks.md"))
+            if archived:
+                files.append(archived[-1])
+    return files
+
+
 def check_mode(root: Path = REPO_ROOT) -> str:
-    """``full`` when ``root`` has the (git-ignored) tasks.md, ``tracked`` otherwise (clean Git checkout)."""
-    return FULL if (root / TASKS_MD).is_file() else TRACKED
+    """``full`` when ``root`` has the (git-ignored) tasks.md (active or archived), ``tracked`` otherwise."""
+    return FULL if _find_tasks_files(root) else TRACKED
 
 
 def check_repo(root: Path, collect_output: str) -> TraceReport:
     """Mode dispatch over the files under ``root`` and a (pre-computed) ``pytest --collect-only -q`` output."""
     design_md = (root / DESIGN_MD).read_text(encoding="utf-8")
-    if check_mode(root) == FULL:
-        return check_traceability((root / TASKS_MD).read_text(encoding="utf-8"), design_md, collect_output)
+    task_files = _find_tasks_files(root)
+    if task_files:
+        tasks_md = "\n\n".join(p.read_text(encoding="utf-8") for p in task_files)
+        return check_traceability(tasks_md, design_md, collect_output)
     return check_tracked_traceability(design_md, collect_output)
 
 

@@ -60,6 +60,8 @@ class NorthboundHandle:
             for lst in hub.build_listeners():
                 await lst.srv.start()
                 self._started.append(lst)
+            if hub.quote_channel is not None:
+                await hub.quote_channel.start()
             hub.warn_lan_exposure()
             hub.fanout.attach()
             if self.run_ticker:
@@ -133,6 +135,11 @@ class NorthboundHandle:
                 await asyncio.wait_for(lst.srv.stop(0.0), timeout=ABORT_TIMEOUT_S)
             except Exception:
                 log.exception("northbound listener abort failed for %s", lst.url)
+        if self.hub.quote_channel is not None:
+            try:
+                await asyncio.wait_for(self.hub.quote_channel.stop(0.0), timeout=ABORT_TIMEOUT_S)
+            except Exception:
+                log.exception("northbound quote channel abort failed")
 
     # ---- operations
 

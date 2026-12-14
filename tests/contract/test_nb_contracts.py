@@ -45,7 +45,7 @@ def test_nb_sta_01_northbound_error_table_is_separate_and_disjoint() -> None:
     assert GatewayError(E_SESSION_QUARANTINED).numeric_code == 1018
     assert GatewayError("E_FORBIDDEN").numeric_code == 1004
     assert GatewayError("E_NOT_A_REAL_CODE").numeric_code == 1099
-    assert gw_const.NB_SCHEMES == frozenset({"unix", "npipe", "tcp", "ws", "tls", "wss"})
+    assert gw_const.NB_SCHEMES == frozenset({"unix", "npipe", "tcp", "ws", "tls", "wss", "zmq+tcp"})
     assert (gw_const.NB_PROTO, gw_const.NB_WS_SUBPROTOCOL, gw_const.NB_ALPN_TLS) == (
         "qgw-nb/1",
         "qgw.nb.v1",

@@ -89,9 +89,13 @@ def test_sta_04_core_runtime_boundaries() -> None:
     assert core_deps == {"msgspec", "pyyaml"}, f"unexpected core dependencies: {core_deps}"
 
     extras: dict[str, list[str]] = project.get("optional-dependencies", {})
-    assert set(extras.keys()) <= {"uvloop", "web"}
+    assert set(extras.keys()) <= {"uvloop", "web", "nb-zmq"}
     web_deps = {_dep_name(d) for d in extras["web"]}
     assert web_deps == {"fastapi", "uvicorn"}, f"unexpected [web] extra deps: {web_deps}"
+    if "nb-zmq" in extras:
+        assert {_dep_name(d) for d in extras["nb-zmq"]} == {"pyzmq"}, (
+            f"unexpected [nb-zmq] extra deps: {extras['nb-zmq']}"
+        )
 
     web_forbidden_elsewhere = {"fastapi", "uvicorn", "starlette", "pydantic"}
     assert not (core_deps & web_forbidden_elsewhere)
@@ -111,20 +115,28 @@ def test_sta_04_core_runtime_boundaries() -> None:
         SRC_DIR / "core" / "strategy_hub.py",
         SRC_DIR / "core" / "policies.py",
         SRC_DIR / "transport" / "uds.py",
-        SRC_DIR / "transport" / "zmq_pubsub.py",
         SRC_DIR / "transport" / "zmq_router.py",
         AGENT_DIR / "transport_zmq.py",
     ):
         assert not forbidden_path.exists(), f"forbidden module path exists: {forbidden_path}"
 
-    # Core runtime files must never import web deps, qmt_agent, zmq, or qmt_gateway.web*.
+    zmq_allowed_paths = {
+        (SRC_DIR / "transport" / "zmq_nb.py").resolve(),
+        (SRC_DIR / "transport" / "zmq_pubsub.py").resolve(),
+    }
+
+    # Core runtime files must never import web deps, qmt_agent, qmt_gateway.web*, or zmq (except NB ZMQ modules).
     for p in _py_files(SRC_DIR):
         in_web = p.resolve().is_relative_to(WEB_DIR.resolve())
+        allow_zmq = p.resolve() in zmq_allowed_paths
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         if not in_web:
             for mod in _import_modules(tree):
                 top = mod.split(".")[0]
-                assert top not in ("fastapi", "uvicorn", "starlette", "pydantic", "qmt_agent", "zmq"), (
+                forbidden_tops = ("fastapi", "uvicorn", "starlette", "pydantic", "qmt_agent")
+                if not allow_zmq:
+                    forbidden_tops = (*forbidden_tops, "zmq")
+                assert top not in forbidden_tops, (
                     f"forbidden import {mod} in core file {p}"
                 )
                 assert mod != "qmt_gateway.web" and not mod.startswith("qmt_gateway.web."), (
@@ -1000,3 +1012,102 @@ def test_nb_sta_06_platform_specific_names_are_guarded() -> None:
         "from os import O_DIRECTORY\n",
     ):
         assert _platform_guard_violations(ast.parse(bad)), f"expected T-NB-STA-06 violation for {bad!r}"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Northbound ZMQ static gates (T-NB-ZMQ-02..03)
+# ---------------------------------------------------------------------------------------------------------------
+
+ZMQ_ALLOWED_MODULES = frozenset(
+    {
+        (SRC_DIR / "transport" / "zmq_nb.py").resolve(),
+        (SRC_DIR / "transport" / "zmq_pubsub.py").resolve(),
+    }
+)
+
+
+def _zmq_import_violations(tree: ast.AST, path: Path) -> list[str]:
+    """T-NB-ZMQ-02: only transport/zmq_nb.py and transport/zmq_pubsub.py may import zmq."""
+    if path.resolve() in ZMQ_ALLOWED_MODULES:
+        return []
+    out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "zmq" or alias.name.startswith("zmq."):
+                    out.append(f"import {alias.name} in {path}:{node.lineno}")
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "zmq" or mod.startswith("zmq."):
+                out.append(f"from {mod} import in {path}:{node.lineno}")
+        elif isinstance(node, ast.Call):
+            callee = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                node.func.id if isinstance(node.func, ast.Name) else None
+            )
+            if callee in ("import_module", "__import__") and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    if arg0.value == "zmq" or arg0.value.startswith("zmq."):
+                        out.append(f"dynamic {callee}({arg0.value!r}) in {path}:{node.lineno}")
+    return out
+
+
+@pytest.mark.contract
+def test_nb_zmq_02_zmq_only_in_nb_transport_modules() -> None:
+    """T-NB-ZMQ-02: AST gate allowing zmq imports strictly in transport/zmq_nb.py and transport/zmq_pubsub.py."""
+    for directory in (SRC_DIR, AGENT_DIR):
+        for p in _py_files(directory):
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            assert _zmq_import_violations(tree, p) == [], f"T-NB-ZMQ-02 violation in {p}"
+
+    # Positive self-check on allowed paths.
+    for allowed in ZMQ_ALLOWED_MODULES:
+        assert _zmq_import_violations(ast.parse("import zmq\nimport zmq.asyncio\n"), allowed) == []
+
+    # Negative self-checks covering northbound, sdk, core, web, and qmt_agent.
+    for fake_path in (
+        SRC_DIR / "northbound" / "quote_channel.py",
+        SRC_DIR / "sdk" / "client.py",
+        SRC_DIR / "core" / "quotes.py",
+        SRC_DIR / "web" / "app.py",
+        AGENT_DIR / "link.py",
+    ):
+        for bad in (
+            "import zmq\n",
+            "from zmq import asyncio as za\n",
+            'import importlib\nimportlib.import_module("zmq.asyncio")\n',
+            '__import__("zmq")\n',
+        ):
+            assert _zmq_import_violations(ast.parse(bad), fake_path), (
+                f"expected T-NB-ZMQ-02 violation for {bad!r} in {fake_path}"
+            )
+
+
+CURVE_SECRET_KEY_RE = re.compile(rb'secret-key\s*=\s*"')
+
+
+@pytest.mark.contract
+def test_nb_zmq_03_no_curve_secret_key_in_tracked_files() -> None:
+    """T-NB-ZMQ-03: tracked files must never contain a ZMQ CURVE certificate secret-key section."""
+    # Self-check on synthetic sample (built at runtime so this source file never contains the literal).
+    sample = b"curve\n    public-key = \"AAAA\"\n    " + b"secret-" + b'key = "BBBB"\n'
+    assert CURVE_SECRET_KEY_RE.search(sample)
+    assert not CURVE_SECRET_KEY_RE.search(b'curve\n    public-key = "AAAA"\n')
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=str(REPO_ROOT), capture_output=True, check=False, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        pytest.skip("git not available")
+    if proc.returncode != 0:
+        pytest.skip("not a git work tree")
+    offenders = []
+    for rel in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not rel:
+            continue
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
+        if CURVE_SECRET_KEY_RE.search(path.read_bytes()):
+            offenders.append(rel)
+    assert offenders == [], f"tracked files contain ZMQ CURVE secret-key section: {offenders}"

@@ -113,7 +113,7 @@ def test_nb_pro_33_web_token_equal_to_a_secret_exits_2_without_listener(
     monkeypatch.setattr(runtime, "start_northbound", fake_start_northbound)
     monkeypatch.setitem(sys.modules, "qmt_gateway.web.server", _fake_web_module(fake_serve_web))
     monkeypatch.setattr(gw_main, "install_process_log_redaction", lambda *_a, **_kw: None)
-    monkeypatch.setattr(web_main, "configure_event_loop_policy", lambda: None)
+    monkeypatch.setattr(web_main, "configure_event_loop_policy", lambda *_a, **_kw: None)
     monkeypatch.setattr(web_main, "install_shutdown_signals", lambda *_a: started.append("signals"))
     for token in (secret_for("alpha1"), PROXY_SECRET, TOK_A):
         monkeypatch.setenv("QGW_WEB_TOKEN", token)
@@ -341,3 +341,63 @@ async def test_nb_pro_44_sigterm_during_slow_web_drain_cancels_nothing(
     final_orders, cancel_rows, codes = st["final"]
     assert (final_orders, cancel_rows) == (orders, 0)
     assert not codes & {"STRATEGY_OFFLINE", "STRATEGY_DISCONNECT_CANCEL"}
+
+
+# ============================================================================================== T-NB-ZMQ-20
+
+
+def test_nb_zmq_20_windows_event_loop_policy_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-NB-ZMQ-20: on win32, ZMQ endpoints select Selector policy while non-ZMQ keeps default; Linux uses uvloop."""
+    import msgspec
+
+    from qmt_gateway.config import NbQuoteChannelConfig
+
+    policies_set: list[Any] = []
+    fake_selector_policy = type("FakeSelectorPolicy", (), {})
+    monkeypatch.setattr(asyncio, "set_event_loop_policy", lambda p: policies_set.append(p))
+    monkeypatch.setattr(asyncio, "WindowsSelectorEventLoopPolicy", fake_selector_policy, raising=False)
+
+    non_zmq_cfg = build_config(tmp_path / "no_zmq.db", listeners=[{"url": "tcp://127.0.0.1:0"}])
+    zmq_listener_cfg = build_config(tmp_path / "zmq1.db", listeners=[{"url": "zmq+tcp://127.0.0.1:0"}])
+    base_qch_cfg = build_config(tmp_path / "zmq2.db", listeners=[{"url": "tcp://127.0.0.1:0"}])
+    assert base_qch_cfg.northbound is not None
+    zmq_qch_cfg = msgspec.structs.replace(
+        base_qch_cfg,
+        northbound=msgspec.structs.replace(
+            base_qch_cfg.northbound,
+            quote_channel=NbQuoteChannelConfig(url="zmqpub+tcp://127.0.0.1:0"),
+        ),
+    )
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    gw_main.configure_event_loop_policy(non_zmq_cfg)
+    assert policies_set == []
+    gw_main.configure_event_loop_policy(zmq_listener_cfg)
+    assert len(policies_set) == 1 and isinstance(policies_set[0], fake_selector_policy)
+    gw_main.configure_event_loop_policy(zmq_qch_cfg)
+    assert len(policies_set) == 2 and isinstance(policies_set[1], fake_selector_policy)
+
+    # Non-win32 tries uvloop when available.
+    policies_set.clear()
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_uvloop = types.ModuleType("uvloop")
+    fake_uvloop.EventLoopPolicy = lambda: "uvloop-policy"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uvloop", fake_uvloop)
+    gw_main.configure_event_loop_policy(non_zmq_cfg)
+    assert policies_set == ["uvloop-policy"]
+
+    # Both gateway and workbench entrypoints pass cfg to configure_event_loop_policy.
+    seen_cfgs: list[Any] = []
+    cfg_path = _config_file(tmp_path)
+    monkeypatch.setattr(gw_main, "configure_event_loop_policy", lambda c=None: seen_cfgs.append(("gw", c)))
+    monkeypatch.setattr(web_main, "configure_event_loop_policy", lambda c=None: seen_cfgs.append(("web", c)))
+    monkeypatch.setattr(gw_main.asyncio, "run", lambda coro: (coro.close(), None)[1])
+    assert gw_main.main(["-c", str(cfg_path)]) == 0
+    monkeypatch.setenv("QGW_WEB_TOKEN", WEB_TOKEN)
+    monkeypatch.setitem(sys.modules, "qmt_gateway.web.server", _fake_web_module(lambda *_a, **_kw: None))
+    monkeypatch.setattr(web_main.asyncio, "run", lambda coro: (coro.close(), None)[1])
+    assert web_main.main(["-c", str(cfg_path), "--port", "0"]) == 0
+    assert [tag for tag, _ in seen_cfgs] == ["gw", "web"]
+    assert all(isinstance(c, GatewayConfig) for _, c in seen_cfgs)

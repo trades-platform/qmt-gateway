@@ -106,20 +106,22 @@ def _clone_minimal_repo(dst: Path) -> Path:
 
 @pytest.mark.contract
 def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
-    """T-PKG-01: real closure matches exact 40-module pin; synthetic trees exercise walker & fail-closed guards."""
+    """T-PKG-01: real closure matches exact 42-module pin; synthetic trees exercise walker & fail-closed guards."""
     cl = pkg.sdk_closure(SRC_DIR)
     assert cl.modules == pkg.EXPECTED_SDK_MODULES
-    assert len(cl.modules) == 40
+    assert len(cl.modules) == 42
     for lazy_mod in (
         "qmt_gateway.transport.unix",
         "qmt_gateway.transport.npipe",
         "qmt_gateway.transport.npipe_backend",
         "qmt_gateway.transport.npipe_win",
+        "qmt_gateway.transport.zmq_nb",
+        "qmt_gateway.transport.zmq_pubsub",
     ):
         assert lazy_mod in cl.modules
     for mod in cl.modules:
         assert not any(mod == pref or mod.startswith(pref + ".") for pref in pkg.FORBIDDEN_MODULE_PREFIXES), mod
-    assert cl.third_party == pkg.ALLOWED_THIRD_PARTY == frozenset({"msgspec"})
+    assert cl.third_party == frozenset({"msgspec", "zmq"})
     assert cl.dynamic == ()
 
     # ---- Positive synthetic tree: function/TYPE_CHECKING/platform/try/relative/submodule/cycle/innocent attrs
@@ -251,7 +253,7 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
     with pytest.raises(pkg.SdkPackagingError, match="drifted from EXPECTED_SDK_MODULES"):
         pkg.build_sdk_wheel(repo_drift, tmp_path / "out_drift")
 
-    # (c) optional third-party dep under except ImportError
+    # (c) optional third-party dep under except ImportError & zmq outside ZMQ transport modules
     repo_tp = _clone_minimal_repo(tmp_path / "repo_tp")
     sdk_err_py3 = repo_tp / "src" / "qmt_gateway" / "sdk" / "errors.py"
     sdk_err_py3.write_text(
@@ -260,6 +262,12 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
     )
     with pytest.raises(pkg.SdkPackagingError, match="unexpected third-party"):
         pkg.build_sdk_wheel(repo_tp, tmp_path / "out_tp")
+
+    repo_zmq = _clone_minimal_repo(tmp_path / "repo_zmq")
+    sdk_err_py4 = repo_zmq / "src" / "qmt_gateway" / "sdk" / "errors.py"
+    sdk_err_py4.write_text(sdk_err_py4.read_text(encoding="utf-8") + "\nimport zmq\n", encoding="utf-8")
+    with pytest.raises(pkg.SdkPackagingError, match="unexpected third-party"):
+        pkg.build_sdk_wheel(repo_zmq, tmp_path / "out_zmq")
 
     # (d) builder-level dynamic import rejections (aliased importlib.__import__ & spec_from_file_location)
     for tag, snippet in (
@@ -276,6 +284,15 @@ def test_pkg_01_sdk_closure_is_pinned_and_server_free(tmp_path: Path) -> None:
         with pytest.raises(pkg.SdkPackagingError, match="dynamic imports forbidden"):
             pkg.build_sdk_wheel(repo_dyn, tmp_path / f"out_dyn_{tag}")
 
+    repo_reg_dyn = _clone_minimal_repo(tmp_path / "repo_reg_dyn")
+    reg_py = repo_reg_dyn / "src" / "qmt_gateway" / "transport" / "registry.py"
+    reg_py.write_text(
+        reg_py.read_text(encoding="utf-8") + '\nimportlib.import_module("qmt_gateway.service")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(pkg.SdkPackagingError, match="dynamic imports forbidden"):
+        pkg.build_sdk_wheel(repo_reg_dyn, tmp_path / "out_reg_dyn")
+
 
 @pytest.mark.contract
 def test_pkg_02_wheel_manifest_exact_reproducible_and_identical_to_src(tmp_path: Path) -> None:
@@ -290,7 +307,7 @@ def test_pkg_02_wheel_manifest_exact_reproducible_and_identical_to_src(tmp_path:
     with zipfile.ZipFile(whl_a, "r") as zf:
         infos = zf.infolist()
         names = [info.filename for info in infos]
-        assert len(names) == 44, f"expected 40 modules + py.typed + 3 dist-info, got {len(names)}"
+        assert len(names) == 46, f"expected 42 modules + py.typed + 3 dist-info, got {len(names)}"
         assert len(set(names)) == len(names), "duplicate ZIP member names"
         assert names[-1].endswith(".dist-info/RECORD"), f"RECORD not last: {names[-1]}"
 
@@ -305,9 +322,9 @@ def test_pkg_02_wheel_manifest_exact_reproducible_and_identical_to_src(tmp_path:
 
         record_name = names[-1]
         rec_rows = list(csv.reader(io.StringIO(zf.read(record_name).decode("utf-8"), newline="")))
-        assert len(rec_rows) == 44
+        assert len(rec_rows) == 46
         rec_map = {r[0]: (r[1], r[2]) for r in rec_rows}
-        assert len(rec_map) == 44
+        assert len(rec_map) == 46
         assert rec_map[record_name] == ("", "")
 
         # Independently verify marker and every shipped .py file against src/ and RECORD.
@@ -317,7 +334,7 @@ def test_pkg_02_wheel_manifest_exact_reproducible_and_identical_to_src(tmp_path:
         assert rec_map["qmt_gateway/py.typed"] == (_record_hash(b""), "0")
 
         py_members = [n for n in names if n.endswith(".py")]
-        assert len(py_members) == 40
+        assert len(py_members) == 42
         for member in py_members:
             data = zf.read(member)
             assert data == (SRC_DIR / member).read_bytes(), f"{member} differs from src/"

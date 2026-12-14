@@ -171,9 +171,12 @@ def test_nb_ep_08_existing_schemes_parse_unchanged() -> None:
     for url, fields in expected.items():
         ep = Endpoint.parse(url)
         assert (ep.raw, *_fields(url)) == (url, *fields)
-    # zmq+* endpoints were removed together with the Agent-link ZMQ transport.
-    for url in ("zmq+tcp://0.0.0.0:7111", "zmq+tcp://127.0.0.1:7211"):
-        with pytest.raises(ValueError, match="removed"):
+    # zmq+tcp / zmqpub+tcp parse as host+port endpoints; legacy zmq+ipc / zmq+* variants remain rejected.
+    assert _fields("zmq+tcp://0.0.0.0:7111") == ("zmq+tcp", "0.0.0.0", 7111, "")
+    assert _fields("zmq+tcp://127.0.0.1:7211") == ("zmq+tcp", "127.0.0.1", 7211, "")
+    assert _fields("zmqpub+tcp://[::1]:7311") == ("zmqpub+tcp", "::1", 7311, "")
+    for url in ("zmq+ipc:///run/qgw/x", "zmq+tcp://127.0.0.1:7211/bad"):
+        with pytest.raises(ValueError):
             Endpoint.parse(url)
     for url, name in NPIPE_URI_ACCEPT:
         assert _fields(url) == ("npipe", ".", 0, name)
@@ -193,8 +196,9 @@ class H:
     def on_frame(self, *a): pass
     def on_disconnect(self, *a): pass
 
-for fn in (lambda: create_server("zmq+tcp://127.0.0.1:7211", TransportOptions(), H(), allowed_schemes=NB_SCHEMES),
-           lambda: create_client("zmq+tcp://127.0.0.1:7211", TransportOptions(), H(), allowed_schemes=NB_SCHEMES),
+for fn in (lambda: create_server("zmq+ipc:///run/qgw/x", TransportOptions(), H(), allowed_schemes=NB_SCHEMES),
+           lambda: create_client("zmq+ipc:///run/qgw/x", TransportOptions(), H(), allowed_schemes=NB_SCHEMES),
+           lambda: create_server("zmqpub+tcp://127.0.0.1:7311", TransportOptions(), H(), allowed_schemes=NB_SCHEMES),
            lambda: create_server("http://127.0.0.1:80", TransportOptions(), H(), allowed_schemes=NB_SCHEMES)):
     try:
         fn()
@@ -212,5 +216,5 @@ print("OK")
         [sys.executable, "-c", script], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.count("REJECTED") == 3 and "northbound does not support zmq" in proc.stdout
+    assert proc.stdout.count("REJECTED") == 4 and "northbound does not support zmq" in proc.stdout
     assert proc.stdout.strip().endswith("OK")

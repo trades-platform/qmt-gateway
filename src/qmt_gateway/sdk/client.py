@@ -34,13 +34,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import ipaddress
 import logging
 import random
 import re
 import uuid
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
 import msgspec
@@ -79,9 +80,9 @@ from qmt_gateway.sdk.cursor import CursorBook, VisibilityMarker
 from qmt_gateway.sdk.errors import ClientFailedError, SdkUsageError, SeqStoreError, SeqStoreFailedError
 from qmt_gateway.sdk.rpc import DEFAULT_TIMEOUTS, SDK_METHODS, RpcKind, RpcMethods, SdkMethod, enum_param
 from qmt_gateway.sdk.seqstore import SeqStore, WriteHook
-from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings
+from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings, ZmqClientSettings
 from qmt_gateway.transport import registry
-from qmt_gateway.transport.spi import ClientHandler, ClientTransport, Prio, TransportOptions
+from qmt_gateway.transport.spi import ClientHandler, ClientTransport, Endpoint, Prio, QuoteSubscriber, TransportOptions
 from qmt_gateway.transport.ws import WsClientTransport, WsSettings, validate_client_headers
 
 log = logging.getLogger("qmt_gateway.sdk")
@@ -117,6 +118,7 @@ class ClientHooks:
 
     store_write_hook: WriteHook | None = None
     transport_factory: TransportFactory | None = None
+    quote_subscriber_factory: Callable[[Callable[[bytes, bytes], None]], QuoteSubscriber] | None = None
     poll_interval_s: float = 0.005
 
 
@@ -240,6 +242,15 @@ class _Gen:
         self.status_evt = asyncio.Event()
         self.sub_confirmed: set[str] = set()
         self.sub_wake = asyncio.Event()
+        self.live_evt = asyncio.Event()
+        self.qch_sub: QuoteSubscriber | None = None
+        self.qch_wake = asyncio.Event()
+        self.qch_prefix: str = ""
+        self.qch_prefix_b: bytes = b""
+        self.qch_hb_topic_b: bytes = b""
+        self.qch_last_hb: float = 0.0
+        self.qch_live_seq: dict[str, int] = {}
+        self.qch_last_quote_ts: dict[str, tuple[int, int]] = {}
         self.flush_now = asyncio.Event()
         self.decode_failure = False
         self.disconnect_reason: str | None = None
@@ -297,6 +308,8 @@ class GatewayClient(RpcMethods):
         *,
         accounts: Sequence[str],
         tls: TlsClientSettings | None = None,
+        zmq: ZmqClientSettings | None = None,
+        channel_mode: str = "multiplexed",
         channel_binding: str = "required",
         expected_gateway_id: str | None = None,
         seq_store_path: str | None = None,
@@ -332,6 +345,8 @@ class GatewayClient(RpcMethods):
         self._key = nb_auth.derive_key(secret)
         del secret
         self._tls = _conn.transport_tls_settings(self._scheme, tls)
+        self._zmq_client = _conn.validate_zmq_client(self._scheme, self._ep.host, zmq, channel_mode)
+        self._channel_mode = channel_mode
         if channel_binding not in ("required", "allow_none"):
             raise ConfigError("channel_binding must be 'required' or 'allow_none'")
         self._channel_binding = channel_binding
@@ -603,6 +618,7 @@ class GatewayClient(RpcMethods):
             max_frame_bytes=self._max_frame_bytes,
             tls_client=self._tls,
             ws=WsSettings(extra_headers=self._ws_headers) if self._ws_headers else None,
+            zmq_client=self._zmq_client,
         )
         handler = _GenHandler(self, gen)
         factory = self._hooks.transport_factory
@@ -621,6 +637,9 @@ class GatewayClient(RpcMethods):
         gen.transport = transport
         try:
             await transport.connect(self._connect_timeout_s)
+        except ConfigError as exc:
+            self._fail(gen, "config", exc)
+            return
         except Exception as exc:
             self._end(gen, "connect_failed", type(exc).__name__, force=True)
             return
@@ -641,13 +660,21 @@ class GatewayClient(RpcMethods):
         # The challenge is unauthenticated: a gateway_id that differs from the cursor store is only decided on (as a
         # permanent seq_store failure) after server_proof verified the hello_ack carrying the same id.
         cb_data = b""
+        is_curve_session = self._scheme == "zmq+tcp" and self._zmq_client is not None and bool(
+            self._zmq_client.server_public_key
+        )
+        expected_cb = (
+            _conn.CB_CERT
+            if self._scheme in _conn.TLS_SCHEMES
+            else (_conn.CB_CURVE if is_curve_session else _conn.CB_NONE)
+        )
         if ch.cb_type == _conn.CB_NONE:
-            if self._scheme in _conn.TLS_SCHEMES and self._channel_binding == "required":
+            if expected_cb != _conn.CB_NONE and self._channel_binding == "required":
                 self._end(gen, "channel_binding_unavailable", backoff="auth", force=True)
                 return
         else:
             cands = transport.security().cb_candidates
-            if self._scheme not in _conn.TLS_SCHEMES or not cands:
+            if ch.cb_type != expected_cb or not cands:
                 self._end(gen, "protocol", "unexpected cb_type", force=True)
                 return
             cb_data = cands[0]
@@ -665,6 +692,7 @@ class GatewayClient(RpcMethods):
             last_seq_map=last_seq_map,
             seq_epoch=seq_epoch,
             codecs=self._codecs,
+            channel_mode=self._channel_mode,
             max_frame_bytes=self._max_frame_bytes,
             sdk=f"qgw-sdk-py/{__version__}",
             ts_us=self._clock.now_us(),
@@ -798,6 +826,8 @@ class GatewayClient(RpcMethods):
             gen.tasks.append(task)
             if cb:
                 self._callback_tasks.add(task)
+        if self._channel_mode == "split":
+            gen.tasks.append(loop.create_task(self._split_quote_loop(gen), name=f"{name}-split-qch"))
         self._session_up.set()
         while not gen.hs_q.empty():
             f = gen.hs_q.get_nowait()
@@ -848,6 +878,13 @@ class GatewayClient(RpcMethods):
             await asyncio.gather(*tasks, return_exceptions=True)
         for task in tasks:
             self._callback_tasks.discard(task)
+        if gen.qch_sub is not None:
+            qsub = gen.qch_sub
+            gen.qch_sub = None
+            try:
+                await qsub.close()
+            except Exception:
+                pass
         for rid, pend in list(self._pending.items()):
             if pend.gen is gen:
                 self._pending.pop(rid, None)
@@ -1193,6 +1230,7 @@ class GatewayClient(RpcMethods):
             gen.flush_now.set()
             if book.all_live and self._state is ClientState.REPLAYING:
                 self._set_state(ClientState.LIVE, None)
+                gen.live_evt.set()
             return True
         pseq = env.pseq if env.pseq is not None else 0
         v = book.check_event(acc, seq, pseq, env.own)
@@ -1212,6 +1250,248 @@ class GatewayClient(RpcMethods):
         book.commit_event(acc, seq, env.own)
         self.stats.events_delivered += 1
         return True
+
+    def _split_topics(self, gen: _Gen) -> list[bytes]:
+        topics = [gen.qch_hb_topic_b]
+        for sym in list(self._desired):
+            topics.append(gen.qch_prefix_b + sym.encode("utf-8") + b"|")
+        return topics
+
+    def _wake_quote_channel(self) -> None:
+        gen = self._gen
+        if gen is not None and not gen.ended:
+            if gen.qch_sub is not None:
+                gen.qch_sub.set_topics(self._split_topics(gen))
+            gen.qch_wake.set()
+
+    def _on_qch_msg(self, gen: _Gen, topic: bytes, payload: bytes) -> None:
+        if gen.ended:
+            return
+        if topic == gen.qch_hb_topic_b:
+            gen.qch_last_hb = self._clock.mono()
+            return
+        if not gen.qch_prefix_b or not topic.startswith(gen.qch_prefix_b):
+            return
+        try:
+            env, codec = decode_envelope(payload, strict_inbound=True)
+        except (*_DECODE_ERRORS, UnsupportedVersionError):
+            return
+        if env.t != "quote":
+            return
+        try:
+            q = _decode_p(env.p, codec, QuoteSnapshot)
+        except _DECODE_ERRORS:
+            return
+        if q.symbol not in self._desired:
+            return
+        q_ts = (q.exch_ts_ms, q.recv_us)
+        prev_ts = gen.qch_last_quote_ts.get(q.symbol)
+        if prev_ts is not None and q_ts < prev_ts:
+            # Drop stale live quotes so out-of-order delivery cannot regress past a newer snapshot or quote.
+            return
+        gen.qch_live_seq[q.symbol] = gen.qch_live_seq.get(q.symbol, 0) + 1
+        gen.qch_last_quote_ts[q.symbol] = q_ts
+        gen.quotes[q.symbol] = q
+        gen.quote_evt.set()
+
+    def _normalize_qch_url(self, raw_url: str) -> str:
+        """Defense in depth: replace a wildcard host (``0.0.0.0``/``::``) with a family-compatible host."""
+        try:
+            ep = Endpoint.parse(raw_url)
+            addr = ipaddress.ip_address(ep.host)
+        except ValueError:
+            return raw_url
+        if not addr.is_unspecified:
+            return raw_url
+        want_v6 = isinstance(addr, ipaddress.IPv6Address)
+        fallback = self._ep.host if self._ep.host and self._ep.host != "." else ""
+        if fallback:
+            try:
+                faddr = ipaddress.ip_address(fallback)
+                if faddr.is_unspecified:
+                    fallback = ""
+                elif faddr.is_loopback:
+                    fallback = "::1" if want_v6 else "127.0.0.1"
+            except ValueError:
+                pass
+        if not fallback:
+            fallback = "::1" if want_v6 else "127.0.0.1"
+        url_host = f"[{fallback}]" if ":" in fallback else fallback
+        return f"{ep.scheme}://{url_host}:{ep.port}"
+
+    async def _backfill_snapshots(
+        self,
+        gen: _Gen,
+        sub_open_seq: Mapping[str, int] | None = None,
+        symbols: Sequence[str] | None = None,
+    ) -> list[str]:
+        """Fetch snapshots in batches; returns still-needed symbols from any failed batch for retry."""
+        syms = list(self._desired) if symbols is None else list(symbols)
+        if not syms or gen.ended:
+            return []
+        open_seq = sub_open_seq or {}
+        failed: list[str] = []
+        for i in range(0, len(syms), RESUBSCRIBE_BATCH):
+            batch = [
+                s
+                for s in syms[i : i + RESUBSCRIBE_BATCH]
+                if s in self._desired and gen.qch_live_seq.get(s, 0) == open_seq.get(s, 0)
+            ]
+            if not batch or gen.ended:
+                continue
+            snap_live_seq = {s: gen.qch_live_seq.get(s, 0) for s in batch}
+            try:
+                res: w.GetSnapshotResultDTO = await self._call_on(
+                    gen, "get_snapshot", w.GetSnapshotParams(symbols=batch, level=QuoteLevel.LEVEL_1), None, {}
+                )
+            except GatewayError:
+                if gen.ended:
+                    return []
+                failed.extend(
+                    s for s in batch if s in self._desired and gen.qch_live_seq.get(s, 0) == open_seq.get(s, 0)
+                )
+                continue
+            for sym, entry in res.entries.items():
+                if entry.q is None or sym not in self._desired:
+                    continue
+                snap_ts = (entry.q.exch_ts_ms, entry.q.recv_us)
+                live_ts = gen.qch_last_quote_ts.get(sym)
+                live_seq_now = gen.qch_live_seq.get(sym, 0)
+                if live_ts is not None:
+                    if snap_ts < live_ts:
+                        continue
+                    # A live quote arrived on the active SUB before or during get_snapshot: keep the live quote
+                    # unless the snapshot is strictly newer.
+                    if (live_seq_now != snap_live_seq.get(sym, 0) or live_seq_now > open_seq.get(sym, 0)) and (
+                        snap_ts <= live_ts
+                    ):
+                        continue
+                gen.qch_last_quote_ts[sym] = snap_ts
+                gen.quotes[sym] = entry.q
+                gen.quote_evt.set()
+        return failed
+
+    def _make_quote_subscriber(self, gen: _Gen) -> QuoteSubscriber:
+        def cb(topic: bytes, payload: bytes) -> None:
+            self._on_qch_msg(gen, topic, payload)
+
+        if self._hooks.quote_subscriber_factory is not None:
+            return self._hooks.quote_subscriber_factory(cb)
+        zmq_for_qch = self._zmq_client
+        if zmq_for_qch is not None and self._scheme == "zmq+tcp":
+            # On zmq+tcp RPC, server_public_key pins only the ROUTER key; the split quote
+            # channel pins quote_server_public_key (if configured) or accepts the key delivered
+            # over the authenticated and channel-bound get_quote_channel RPC.
+            zmq_for_qch = replace(zmq_for_qch, server_public_key=None)
+        return registry.create_quote_subscriber(
+            cb, zmq_client=zmq_for_qch, max_frame_bytes=self._max_frame_bytes
+        )
+
+    async def _split_quote_loop(self, gen: _Gen) -> None:
+        await self._waiter.wait_event(gen.live_evt, None)
+        if gen.ended:
+            return
+        qc: w.GetQuoteChannelResultDTO | None = None
+        while not gen.ended and qc is None:
+            try:
+                qc = await self._call_on(gen, "get_quote_channel", w.GetQuoteChannelParams(), None, {})
+            except GatewayError:
+                if gen.ended:
+                    return
+                await self._waiter.sleep_until(self._clock.mono() + 0.1)
+        if qc is None or gen.ended:
+            return
+        qch_url = self._normalize_qch_url(qc.url)
+        gen.qch_prefix = qc.topic_prefix
+        gen.qch_prefix_b = qc.topic_prefix.encode("utf-8")
+        gen.qch_hb_topic_b = qc.hb_topic.encode("utf-8")
+        hb_timeout_s = 3.0 * (qc.hb_interval_ms / 1000.0)
+        step_s = min(0.05, hb_timeout_s / 3.0)
+        retry_delay_s = min(0.1, hb_timeout_s / 3.0)
+        pending_backfill: list[str] = []
+        backfill_open_seq: dict[str, int] = {}
+        backfill_retry_at: float = 0.0
+        backfill_delay_s: float = retry_delay_s
+
+        async def _open_sub(*, backfill: bool) -> bool:
+            nonlocal pending_backfill, backfill_open_seq, backfill_retry_at, backfill_delay_s
+            old = gen.qch_sub
+            gen.qch_sub = None
+            if old is not None:
+                try:
+                    await old.close()
+                except Exception:
+                    pass
+            if gen.ended:
+                return False
+            sub = self._make_quote_subscriber(gen)
+            sub_open_seq = dict(gen.qch_live_seq)
+            gen.qch_sub = sub
+            gen.qch_last_hb = self._clock.mono()
+            sub.set_topics(self._split_topics(gen))
+            assert qc is not None
+            try:
+                await sub.connect(qch_url, server_public_key=qc.server_curve_public_key)
+            except ConfigError as exc:
+                gen.qch_sub = None
+                try:
+                    await sub.close()
+                except Exception:
+                    pass
+                self._fail(gen, "config", exc)
+                return False
+            except Exception as exc:
+                log.warning("split quote channel connect failed; will retry: %s", exc)
+                gen.qch_sub = None
+                try:
+                    await sub.close()
+                except Exception:
+                    pass
+                return False
+            pending_backfill = []
+            backfill_open_seq = sub_open_seq
+            backfill_delay_s = retry_delay_s
+            if backfill and self._desired and not gen.ended:
+                pending_backfill = await self._backfill_snapshots(gen, sub_open_seq)
+                if pending_backfill:
+                    backfill_retry_at = self._clock.mono() + backfill_delay_s
+            return True
+
+        connected = await _open_sub(backfill=bool(self._desired))
+        while not gen.ended:
+            now = self._clock.mono()
+            if not connected:
+                await self._waiter.sleep_until(now + retry_delay_s)
+                if gen.ended:
+                    return
+                connected = await _open_sub(backfill=True)
+                continue
+            deadline = gen.qch_last_hb + hb_timeout_s
+            if now >= deadline:
+                connected = await _open_sub(backfill=True)
+                continue
+            if pending_backfill:
+                pending_backfill = [
+                    s
+                    for s in pending_backfill
+                    if s in self._desired and gen.qch_live_seq.get(s, 0) == backfill_open_seq.get(s, 0)
+                ]
+                if pending_backfill and now >= backfill_retry_at:
+                    pending_backfill = await self._backfill_snapshots(gen, backfill_open_seq, pending_backfill)
+                    if pending_backfill:
+                        backfill_delay_s = min(hb_timeout_s, backfill_delay_s * 2.0)
+                        backfill_retry_at = self._clock.mono() + backfill_delay_s
+                    else:
+                        backfill_delay_s = retry_delay_s
+                    continue
+            wait_target = min(deadline, now + step_s)
+            if pending_backfill:
+                wait_target = min(wait_target, backfill_retry_at)
+            await self._waiter.wait_event(gen.qch_wake, wait_target)
+            if gen.qch_wake.is_set():
+                gen.qch_wake.clear()
+                if gen.qch_sub is not None and not gen.ended:
+                    gen.qch_sub.set_topics(self._split_topics(gen))
 
     async def _quote_loop(self, gen: _Gen) -> None:
         while True:
@@ -1325,6 +1605,7 @@ class GatewayClient(RpcMethods):
                     g = self._desired_gen
                     for s in syms:
                         self._desired[s] = g
+                    self._wake_quote_channel()
                 used_gen, res = await self._call_with_gen(
                     "subscribe_quotes", w.SubscribeQuotesParams(symbols=syms, level=lvl), timeout=timeout, sent=sent
                 )
@@ -1354,6 +1635,7 @@ class GatewayClient(RpcMethods):
             if res.failed:
                 self._drop_desired(list(res.failed), g)
             self._settle([s for s in syms if s not in res.failed], g)
+            self._wake_quote_channel()
         return res
 
     def _wake_resubscribe(self) -> None:
@@ -1394,7 +1676,9 @@ class GatewayClient(RpcMethods):
             if gen is not None:
                 for s in syms:
                     gen.quotes.pop(s, None)
+                    gen.qch_last_quote_ts.pop(s, None)
                     gen.sub_confirmed.discard(s)
+            self._wake_quote_channel()
         async with self._sub_lock:
             res: w.UnsubscribeQuotesResultDTO = await self._call(
                 "unsubscribe_quotes", w.UnsubscribeQuotesParams(symbols=syms, level=lvl), timeout=timeout
@@ -1416,6 +1700,7 @@ class GatewayClient(RpcMethods):
                     syms = [s for s, g in batch if self._desired.get(s) == g and s not in gen.sub_confirmed]
                     if not syms:
                         continue
+                    self._wake_quote_channel()
                     _record(self.stats.resubscribe_batches, len(syms))
                     try:
                         res: w.SubscribeQuotesResultDTO = await self._call_on(

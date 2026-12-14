@@ -1,4 +1,4 @@
-# Rejected: northbound does not support zmq.
+# Rejected: non-loopback zmq+tcp listener without CURVE keypair.
 node_id: "1"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:7101"]
@@ -8,6 +8,7 @@ accounts:
   htsc_stock_01: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
 northbound:
   listeners:
-    - url: "zmq+tcp://127.0.0.1:7211"
+    - url: "zmq+tcp://0.0.0.0:7211"
+      exposure: "lan"
 strategies:
   alpha1: {secret: "${ENV:GOLDEN_STRAT_SECRET}", allowed_accounts: [htsc_stock_01], can_trade: false}

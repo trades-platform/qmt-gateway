@@ -175,6 +175,26 @@ asyncio.run(main())
 
 Trading calls (`place_order`, `cancel_order`, `cancel_all`) are never re-sent automatically; `GatewayError.data["outcome"]` reports what happened locally: `"not_sent"` = the request never entered the send queue (nothing was executed), `"unknown"` = it was sent but no response arrived (disconnect, local timeout, cancellation). After `unknown`, retry `place_order`/`cancel_order` with the same `client_order_id`/`client_cancel_id` (idempotent) or look the order up with `get_order`/`query_orders`. `cancel_all` is **not** idempotent — it cancels whatever is open when it executes, including orders placed after the lost call — so query `query_orders` first and only then decide deliberately whether to send it again or to cancel single orders. Full SDK reference: [doc/design.md §20.11](doc/design.md).
 
+For high-volume cross-host quote fanout (`nb-zmq` extra installed), connect with `zmq+tcp://` + `ZmqClientSettings` and/or `channel_mode="split"` so quotes arrive on the isolated XPUB/SUB channel without delaying order RPCs or events:
+
+```python
+from qmt_gateway.sdk import ClientHandlers, GatewayClient, ZmqClientSettings
+
+client = GatewayClient(
+    "zmq+tcp://10.8.0.5:7211",
+    "alpha1",
+    os.environ["QGW_STRAT_ALPHA1_SECRET"],
+    accounts=["htsc_stock_01"],
+    zmq=ZmqClientSettings(
+        server_public_key="<40-char Z85 server pubkey>",
+        public_key_file="/etc/qgw/curve/alpha1.pub",
+        secret_key_file="/etc/qgw/curve/alpha1.key",
+    ),
+    channel_mode="split",
+    handlers=ClientHandlers(on_quote=lambda q: print("quote", q.symbol, q.last_e4)),
+)
+```
+
 ### 6. Use the SDK from another repository (standalone wheel)
 
 External strategy repositories can install the slim pure-Python `qmt-gateway-sdk` wheel without checking out `qmt-gateway` or installing Gateway server/service packages (`app`/`config`/`service`/`core`/`storage`/`northbound`/`web`, `pyyaml`, or `[web]`):
@@ -193,11 +213,10 @@ pip install ./vendor/qmt_gateway_sdk-0.1.0-py3-none-any.whl
 ```
 
 - **Import path unchanged**: `from qmt_gateway.sdk import ClientHandlers, GatewayClient, TlsClientSettings` (same API as §5).
-- **Runtime & typing**: Python `>=3.11`, single runtime dependency (`msgspec>=0.18.6`), PEP 561 typed (`qmt_gateway/py.typed`), universal `py3-none-any` wheel.
-- **Supported URLs by OS**: `tcp://` and `ws://` (canonical loopback IP literals only) plus `tls://` and `wss://` on all OSes; `unix://` on Linux/macOS (POSIX); `npipe://./pipe/<name>` on Windows.
+- **Runtime & typing**: Python `>=3.11`, single runtime dependency (`msgspec>=0.18.6`; optional `pyzmq>=26` if connecting over `zmq+tcp://` or `channel_mode="split"`), PEP 561 typed (`qmt_gateway/py.typed`), universal `py3-none-any` wheel.
+- **Supported URLs by OS**: `tcp://` and `ws://` (canonical loopback IP literals only) plus `tls://` and `wss://` on all OSes; `unix://` on Linux/macOS (POSIX); `npipe://./pipe/<name>` on Windows; `zmq+tcp://` (and `channel_mode="split"`) when `pyzmq>=26` is installed.
 - **One distribution per environment**: do **not** install `qmt-gateway-sdk` alongside the full `qmt-gateway` package in the same virtualenv — both install under `site-packages/qmt_gateway/` (the full `qmt-gateway` wheel already includes the SDK), so uninstalling or upgrading either can break the other. If both were installed in one env, recreate a clean virtualenv and install only one.
 - **Snapshot updates**: pre-release CI artifacts share the release version (`0.1.0`) and are identified by workflow run / commit SHA plus `SHA256SUMS`. When replacing a local same-version wheel file, run `uv sync --reinstall-package qmt-gateway-sdk` or `pip install --force-reinstall ./vendor/...` (or vendor under an immutable digest-tagged directory).
-
 ## Web Workbench (Phase 2A)
 
 The optional Web Workbench runs on the same process and asyncio loop as `GatewayService` (requires the `[web]` extra). It always talks to real big-QMT Agents; there is no mock/demo backend.

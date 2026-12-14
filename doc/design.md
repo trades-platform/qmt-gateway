@@ -519,11 +519,12 @@ forbidden_modules = ["qmt_gateway.sdk"]
 | `tls://10.8.0.5:7443` | `TcpServerTransport`（经 `_TlsAcceptGate`）/ `TcpClientTransport` | 2C | 北向长度前缀流 + TLS1.3（可 mTLS），ALPN `qgw-nb/1`（§3.11、§20.4）；`remote` 池 |
 | `ws://127.0.0.1:7280/qgw` | `WsServerTransport` / `WsClientTransport` | 2C | 北向 RFC 6455 最小子集（子协议 `qgw.nb.v1`，§3.12、§20.5）；只允许回环；无 `proxy` 时 `local` 池，配置同机受信代理时 `remote` 池（§3.14、§20.6） |
 | `wss://0.0.0.0:8443/qgw` | `WsServerTransport`（经 `_TlsAcceptGate`）/ `WsClientTransport` | 2C | 北向公网直连（TLS1.3 + `exposure: wan` 强制 mTLS）；禁止 `proxy`；`remote` 池 |
-| `zmqpub+tcp://…` / `zmqpub+ipc://…` | `ZmqXPubQuotePublisher` | 〔P2+〕 | split 行情通道（北向本期不做） |
+| `zmq+tcp://0.0.0.0:7211` | `ZmqSessionServerTransport` / `ZmqClientTransport` | 2C+ | 北向 ZMQ 会话通道（`nb-zmq` extra 按需加载）；ROUTER/DEALER + ZAP + CURVE（非回环强制），回环可明文（`local` 池），非回环 `remote` 池（§20.12.1） |
+| `zmqpub+tcp://0.0.0.0:7311` | `ZmqQuotePublisher` | 〔P2+〕 | split 行情通道（XPUB，§20.12.2） |
 
-`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler, *, limiter=, clock=, allowed_schemes=)` / `create_client(url, opts, handler, *, clock=, allowed_schemes=)`。`allowed_schemes` 非空时（北向传 `NB_SCHEMES = {"unix","npipe","tcp","ws","tls","wss"}`）白名单外 scheme 在任何动态导入之前即 `ConfigError`（`T-NB-EP-09`：`zmq` 不会被导入），且北向明文 `tcp`/`ws` 客户端只接受规范回环字面量。`zmq+*` 端点已于 2026-12 移除；旧配置及直接调用传输工厂均报 `ConfigError`（消息含 `removed`）；北向配置 `zmq+*` 报 `ConfigError("… northbound does not support zmq")`。`npipe` 始终注册（不覆盖测试注入的工厂）；默认后端在非 Windows 上 `start()` 抛 `ConfigError("npipe:// endpoints require Windows")`，因此 Linux 上可做配置校验与 Fake 后端测试。
+`registry.py`：`register_scheme(scheme, server_factory, client_factory)`；`create_server(url, opts, handler, *, limiter=, clock=, allowed_schemes=)` / `create_client(url, opts, handler, *, clock=, allowed_schemes=)`。`allowed_schemes` 非空时（北向传 `NB_SCHEMES = {"unix","npipe","tcp","ws","tls","wss","zmq+tcp"}`）白名单外 scheme（含 `zmq+ipc`、`zmqpub+tcp`）在任何动态导入之前即 `ConfigError`（`T-NB-EP-09`：`zmq` 不会被导入），仅当通过白名单且 scheme 为 `zmq+tcp` 时才由 `importlib` 按需加载 `qmt_gateway.transport.zmq_nb`；非 ZMQ 配置进程永不加载 `zmq`。北向明文 `tcp`/`ws` 与未配 CURVE 的 `zmq+tcp` 客户端只接受规范回环字面量。Agent 链路 `zmq+*` 已于 2026-12 移除且保持禁用。`npipe` 始终注册（不覆盖测试注入的工厂）；默认后端在非 Windows 上 `start()` 抛 `ConfigError("npipe:// endpoints require Windows")`，因此 Linux 上可做配置校验与 Fake 后端测试。
 
-`Endpoint.parse` 北向增量（`T-NB-EP-01..08`）：支持 `tls`、`ws`、`wss`、`unix` 与 IPv6 方括号主机（`bound_address` 对 IPv6 同样加方括号）；拒绝 URL userinfo、IPv6 zone、非规范 IP 字面量、查询/片段/参数；WS 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段；`unix` 为绝对路径、无点段与空段、≤ 100 字节（监听另受 §3.13 的 92 字节预算约束）；`tls` 不带路径；客户端 `tls`/`wss` 允许 DNS 主机名（SNI 与主机名校验所需）。服务端监听 host 的"规范 IP 字面量"与明文回环规则由配置层执行（§20.2）；既有 `tcp`/`npipe` 解析结果逐字段不变。
+`Endpoint.parse` 北向增量（`T-NB-EP-01..08`）：支持 `tls`、`ws`、`wss`、`unix`、`zmq+tcp`、`zmqpub+tcp` 与 IPv6 方括号主机（`bound_address` 对 IPv6 同样加方括号）；拒绝 URL userinfo、IPv6 zone、非规范 IP 字面量、查询/片段/参数及 `zmq+ipc` 等其余 `zmq+*` 变体；WS 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段；`unix` 为绝对路径、无点段与空段、≤ 100 字节（监听另受 §3.13 的 92 字节预算约束）；`tls`/`zmq+tcp`/`zmqpub+tcp` 不带路径；客户端 `tls`/`wss` 允许 DNS 主机名（SNI 与主机名校验所需）。服务端监听 host 的"规范 IP 字面量"与明文回环规则由配置层执行（§20.2）；既有 `tcp`/`npipe` 解析结果逐字段不变。
 
 ### 3.2 异步 SPI（Gateway，Python 3.11+）
 
@@ -2976,6 +2977,24 @@ northbound:                                # 北向（策略接入）；省略�
     #     secret: "${ENV:QGW_PROXY_SECRET}"     # 规则同策略口令，且与全部 Agent/策略口令两两不同
     #     cert_files: ["/etc/caddy/certs/gw.example.com.crt"]   # ≤ 4 个边缘证书
     #   ws: {allowed_origins: [], max_handshake_bytes: 8192}
+    # - url: "zmq+tcp://0.0.0.0:7211"      # ZMQ 会话通道（需 nb-zmq extra；非回环强制 CURVE + lan|wan）
+    #   exposure: lan
+    #   zmq:
+    #     curve:
+    #       public_key_file: /etc/qgw/curve/server.pub
+    #       secret_key_file: /etc/qgw/curve/server.key
+    #     sndhwm: 1000
+    #     rcvhwm: 1000
+    #     heartbeat_ivl_ms: 1000
+  # quote_channel:                         # 可选 split 行情通道（XPUB，仅 zmqpub+tcp；非回环强制 CURVE）
+  #   url: "zmqpub+tcp://0.0.0.0:7311"
+  #   exposure: lan
+  #   curve:
+  #     public_key_file: /etc/qgw/curve/quote.pub
+  #     secret_key_file: /etc/qgw/curve/quote.key
+  #   sndhwm: 10000
+  #   hb_interval_ms: 1000
+  #   max_subscribers: 256
   codec_preference: [msgpack, json]
   hb_interval_ms: 1000                     # [200, 10000]
   hb_timeout_ms: 10000                     # [3 × hb_interval_ms, 120000]
@@ -3010,6 +3029,7 @@ strategies:                                # 北向调用方；northbound.listen
     observe_all: false
     allowed_ips: ["127.0.0.1/32", "::1/128", "local"]   # null = 不限；local 只匹配 unix/npipe；可加 "10.8.0.0/24"
     tls_client_cert_sha256: []             # 非空即强制经验证客户端证书且指纹（64 位小写十六进制）匹配
+    zmq_curve_public_keys: []              # 非回环 ZMQ 会话 / CURVE 行情通道允许的 40 位 Z85 公钥（跨策略唯一）
     cancel_on_disconnect: false            # true 要求 can_trade: true
     disconnect_grace_ms: 3000              # [500, 600000]
     duplicate_session: reject              # reject | replace
@@ -3025,20 +3045,20 @@ strategies:                                # 北向调用方；northbound.listen
 
 **北向监听（`northbound.listeners`，D6/D19，纯结构校验；文件存在性、权限与端口占用在 `start()` 时检查）**：
 
-- scheme 白名单 `NB_SCHEMES = {unix, npipe, tcp, ws, tls, wss}`；`zmq+*` → `ConfigError("… northbound does not support zmq")`；其他 scheme 拒绝。
-- 服务端 host 必须是规范 IP 字面量（`str(ip_address(h)) == h`）：拒绝主机名（含 `localhost`）、`127.1`/前导零、非规范 IPv6、IPv4 映射、zone、userinfo；`ws`/`wss` 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段。明文 `tcp`/`ws` 只允许 `127.0.0.0/8` 或 `::1`（无逃生开关）。
-- `exposure`：`tls`/`wss` 与带 `proxy` 的 `ws` 必填 `lan`/`wan`；其余监听恒 `local`（显式写 `lan`/`wan` 即错，写 `local` 允许）。`wan` ⇒ `tls.client_auth: required` 且 `tls.min_version: TLSv1_3`；`tls`/`wss` 必须有 `tls` 段且 `cert_file`/`key_file` 非空；`client_auth ∈ {none, optional, required}`，≠ `none` ⇒ `client_ca_file` 非空；`crl_file` 非空 ⇒ `client_auth ≠ none`；`min_version ∈ {TLSv1_2, TLSv1_3}`。
-- 段落归属：`tls` 只在 `tls`/`wss`，`ws` 只在 `ws`/`wss`，`proxy` 只在 `ws`（因此 `tls`/`wss`/`tcp` 带 `proxy` 即错），`unix` 只在 `unix`，`npipe` 只在 `npipe`（沿用 `agent_listen.npipe` 结构与范围），`tuning` 只在 `tcp`/`tls`/`ws`/`wss`。
+- scheme 白名单 `NB_SCHEMES = {unix, npipe, tcp, ws, tls, wss, zmq+tcp}`；非 `zmq+tcp` 的 `zmq+*` 变体（如 `zmq+ipc`、`zmqpub+tcp` 出现在 `listeners`）→ `ConfigError`；其他 scheme 拒绝。`northbound.quote_channel.url` 只接受 `zmqpub+tcp`。配置了任何 ZMQ 端点但未安装 `pyzmq` 时报 `ConfigError("... nb-zmq")`。
+- 服务端 host 必须是规范 IP 字面量（`str(ip_address(h)) == h`）：拒绝主机名（含 `localhost`）、`127.1`/前导零、非规范 IPv6、IPv4 映射、zone、userinfo；`ws`/`wss` 路径匹配 `^/[A-Za-z0-9._~/-]{0,127}$` 且无 `.`/`..`/空段；`zmq+tcp`/`zmqpub+tcp` 不得带路径。明文 `tcp`/`ws` 与未配置 `curve` 的 ZMQ 端点只允许 `127.0.0.0/8` 或 `::1`（无逃生开关）。
+- `exposure`：`tls`/`wss`、带 `proxy` 的 `ws`、非回环 `zmq+tcp` 与非回环 `quote_channel` 必填 `lan`/`wan`；其余监听与回环 ZMQ 恒 `local`（显式写 `lan`/`wan` 即错，写 `local` 允许）。`wan` 的 `tls`/`wss` ⇒ `tls.client_auth: required` 且 `tls.min_version: TLSv1_3`；非回环 ZMQ 端点必须配置 `curve`（`public_key_file`/`secret_key_file` 非空且合法路径）；`tls`/`wss` 必须有 `tls` 段且 `cert_file`/`key_file` 非空；`client_auth ∈ {none, optional, required}`，≠ `none` ⇒ `client_ca_file` 非空；`crl_file` 非空 ⇒ `client_auth ≠ none`；`min_version ∈ {TLSv1_2, TLSv1_3}`。
+- 段落归属：`tls` 只在 `tls`/`wss`，`ws` 只在 `ws`/`wss`，`proxy` 只在 `ws`（因此 `tls`/`wss`/`tcp` 带 `proxy` 即错），`unix` 只在 `unix`，`npipe` 只在 `npipe`（沿用 `agent_listen.npipe` 结构与范围），`zmq` 只在 `zmq+tcp`（`sndhwm`/`rcvhwm ∈ [1, 1000000]`、`heartbeat_ivl_ms ∈ [100, 30000]`），`tuning` 只在 `tcp`/`tls`/`ws`/`wss`。`quote_channel`：`hb_interval_ms ∈ [200, 10000]`、`sndhwm ∈ [1000, 1000000]`、`max_subscribers ∈ [1, 2048]`。
 - `proxy.trusted` 非空且每项为回环 CIDR（`127.0.0.0/8` 内或 `::1/128`，拒绝映射地址）；`proxy.secret` 必填且满足策略口令规则；`proxy.cert_files` ≤ 4 项且非空路径。`ws.max_handshake_bytes ∈ [2048, 65536]`，`ws.allowed_origins` ≤ 64 项可打印 ASCII。
 - `unix`：win32 上加载即拒绝（提示改用 `npipe://`）；URL 路径为绝对路径、≤ 92 字节（§20.3）；`unix.mode` 匹配 `^0?[0-7]{3}$` 且无 other 位；`allowed_uids` 为非负 uid。
 - `tuning`：`sndbuf ∈ [16384, 8388608]`，`lo_write_watermark ∈ [1024, 16 MiB]`，`hi_write_watermark ∈ [lo_write_watermark, 64 MiB]`。
-- **端点冲突**：`agent_listen.endpoints` 与北向 TCP 类监听（`tcp`/`tls`/`ws`/`wss`）按 `(地址族, 端口)` 比较，同端口上地址相等或任一方为该族通配（`0.0.0.0`/`::`）即冲突；Agent 端点为主机名时与北向同端口一律冲突；北向内部同规则去重；端口 `0`（临时端口）不参与比较。`npipe` 名在 Agent 链路与北向之间大小写不敏感唯一；`unix` 路径唯一。南向既有端点解析不变。
+- **端点冲突**：`agent_listen.endpoints` 与北向 TCP 类监听及行情发布端（`tcp`/`tls`/`ws`/`wss`/`zmq+tcp`/`zmqpub+tcp`）按 `(地址族, 端口)` 比较，同端口上地址相等或任一方为该族通配（`0.0.0.0`/`::`）即冲突；Agent 端点为主机名时与北向同端口一律冲突；北向内部同规则去重；端口 `0`（临时端口）不参与比较。`npipe` 名在 Agent 链路与北向之间大小写不敏感唯一；`unix` 路径唯一。南向既有端点解析不变。
 
 **北向全局数值**：`gateway_id` 匹配 `^[A-Za-z0-9_.-]{1,64}$`（缺省 `"qgw-" + node_id`）；`codec_preference` 1–2 项、去重、⊆ `{json, msgpack}`；`hb_interval_ms ∈ [200, 10000]`、`hb_timeout_ms ∈ [3 × hb_interval_ms, 120000]`、`auth_timeout_ms ∈ [1000, 30000]`、`preauth_max_frame_bytes ∈ [4096, 65536]`、`max_frame_bytes ∈ [65536, 33554432]`、`duplicate_probe_timeout_ms ∈ [hb_interval_ms + 500, 60000]`；`account_status_reconcile_s ∈ [1, 60]`、`account_status_refresh_s ∈ [5, 300]`；`auth_fail_ban`、`flap`、`agent_bound`（各 `[1, 64]`）、`min_account_refresh_ms ∈ [0, 60000]`、`startup_disconnect_grace_s ∈ [0, 3600]`、`tls_reload_check_s ∈ [0, 86400]`（0 = 关闭轮询）、`tls_reload_timeout_s ∈ [1, 300]` 为正的有界值；会话令牌桶速率 > 0、突发与在途上限 ≥ 1。
 
 **资源区间与依赖**（保证 D13/D16 的上界）：每个池 `max_preauth_connections ≤ max_total_connections`、`max_connections_per_source ≤ max_total_connections`；`remote.max_preauth_per_listener ≤ remote.max_preauth_connections`；`local.max_total_connections + remote.max_total_connections ≤ 2048`；`max_frame_bytes ≤ session.hi_queue_max_bytes`；`replay_hi_watermark_bytes + replay_batch_max_bytes ≤ hi_queue_max_bytes / 2`（二者各 ≥ 65536）；`frame_cache_max_bytes ∈ [replay_batch_max_bytes, 1 GiB]`；`lo_max_keys ∈ [100, 16384]`；`inbound_bytes_per_turn ∈ [65536, max(max_frame_bytes, 1048576)]`、`inbound_frames_per_turn ∈ [16, 4096]`；`hi_queue_max_bytes ∈ [1 MiB, 256 MiB]`。
 
-**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
+**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`zmq_curve_public_keys` 各项为 40 位 Z85 公钥、列表内无重复且跨策略唯一（错误消息不回显公钥）；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`zmq_curve_public_keys: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
 
 Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
 
@@ -3277,9 +3297,7 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 
 ### 13.3 策略接入层（已移至 §20）
 
-原 Phase 2+ 策略接入层草案（`hello` 握手、通道模式、策略消息目录、断线策略、SDK 接口与预留配置键）已整体作废，由 Phase 2C 北向设计取代，以 §20「北向协议层与传输层」为准：传输与端点暴露见 §20.1–§20.7，鉴权握手（服务端先发质询、全字段双向 HMAC、口令永不上线）见 §20.8，会话、消息目录与事件补发见 §20.9，断线策略、配置与运行时见 §20.10，客户端 SDK 见 §20.11。北向本期不做 `split` 双通道与 ZMQ XPUB（线上保留 `channel_mode` 字段），也不提供北向 `zmq+tcp`。原 `T2-HUB-*`/`T2-CH-*`/`T2-SDK-*`/`T2-DSC-*` 预留测试族由 `T-NB-*`（§17.9）取代；`T2-API-*` 仍随 §13.2 管理面预留。
-
-〔P2+〕若实现 `ZmqXPubQuotePublisher`，仅为独立行情通道引入新 extra（如 `quotes-zmq = ["pyzmq>=26"]`）。Gateway 的 ZMQ 实现限于 `qmt_gateway.transport.zmq_pubsub`，届时同步更新模块与 extra 的静态门禁并保留 `no-zmq-above-transport`。Windows 上仅配置 `zmqpub+*` 时才启用 Selector，并回归验证 TCP 服务端在该循环下的行为。未配置 CURVE 时仍限于回环地址或 IPC；Agent 无需安装 pyzmq。
+原 Phase 2+ 策略接入层草案（`hello` 握手、通道模式、策略消息目录、断线策略、SDK 接口与预留配置键）已整体作废，由 Phase 2C 北向设计取代，以 §20「北向协议层与传输层」为准：传输与端点暴露见 §20.1–§20.7，鉴权握手（服务端先发质询、全字段双向 HMAC、口令永不上线）见 §20.8，会话、消息目录与事件补发见 §20.9，断线策略、配置与运行时见 §20.10，客户端 SDK 见 §20.11，北向 ZMQ 主通道与 `split` 行情通道（可选 extra `nb-zmq = ["pyzmq>=26"]`）见 §20.12。原 `T2-HUB-*`/`T2-CH-*`/`T2-SDK-*`/`T2-DSC-*` 预留测试族由 `T-NB-*`（§17.9）取代；`T2-API-*` 仍随 §13.2 管理面预留。
 
 ---
 
@@ -3391,6 +3409,14 @@ icacls $key                              # 核对：只剩上述三项，无 Use
 * **证书轮换与吊销**：多文件更新经版本化目录符号链接原子切换（§20.4）；常规轮换 `kill -HUP <pid>` 或等待 `tls_reload_check_s`；吊销按"更新 CRL → `reload_tls(revoke_inflight=True)` → `close_sessions(client_cert_sha256=…)` → 新 CRL 覆盖后 `clear_revoked(...)`"顺序处置。
 * **反向代理**：只支持同机边缘（Nginx/Caddy）终止 TLS 后经回环 `ws://` 上游，边缘必须覆盖写单项 `X-Forwarded-For` 并携带 `X-QGW-Proxy-Secret`；示例与受支持拓扑见 §20.6。
 * **UDS**：套接字父目录专用（推荐 `/run/qgw`，`0750` 属运行用户），默认套接字权限 `0600`，可用 `unix.allowed_uids` 进一步限定对端 uid（§20.3）。
+* **CURVE 密钥生成与撤销（ZMQ 北向）**：安装 `nb-zmq` extra 后，在**仓库外**目录（如 `/etc/qgw/curve` 或 `$HOME/qgw-curve`）用 `tools/gen_curve_keypair.py` 生成 Z85 公私钥对（私钥固定 `0600`，标准输出只打印公钥，拒绝写入仓库目录）；仓库中同样严禁任何 CURVE 证书私钥段（`T-NB-ZMQ-03`）：
+
+```bash
+uv run --extra nb-zmq python tools/gen_curve_keypair.py --out-dir "$HOME/qgw-curve" --name server
+uv run --extra nb-zmq python tools/gen_curve_keypair.py --out-dir "$HOME/qgw-curve" --name alpha1
+```
+
+  将 `alpha1.pub` 的 40 字符 Z85 公钥填入 `strategies.alpha1.zmq_curve_public_keys`。CURVE 密钥撤销需更新配置后重启 Gateway；紧急处置先执行 `close_sessions(strategy=...)` 再配合防火墙隔离。
 
 ### 15.5 运维手册：数据库备份恢复、降级后再升级与事件纪元轮换
 
@@ -3439,6 +3465,7 @@ systemctl start qmt-gateway
 | T-NB-PERF-03 | 5 万事件补发吞吐：环形缓存清空（冷启动 SQL 路径，每批 ≤500 行，默认 1 MiB 补发预算），每编解码器各一次全量补发 | > 6,000 事件/s，且无漏、无重、有序 | json 22.9k–26.7k 事件/s；msgpack 45.5k–70k 事件/s | 客户端收到 `hello_ack` → 客户端解出 `replay_done`（含客户端逐帧解码） |
 | 〃 | 20 会话（10 json + 10 msgpack）× 300 symbol 行情扇出的编码次数 | 每次行情更新每编解码器恰 1 次（D14） | 900 次更新 → 1800 次编码（非按会话的 18000 次），18000 帧入队；同编解码器各会话收到的字节相同；各会话收敛到每个 symbol 最新值 | `QuoteHub.ingest_rows` → `NbQuoteFanout`（`encode_envelope` 计数） |
 | 〃 | 扇出同步开销（每次更新 → 20 个会话 LO 入队） | 每更新 < 0.14 ms（10 轮每轮 300 次更新均值的中位数） | 中位数 0.027–0.034 ms，最差轮 0.044 ms | `ingest_rows(300 行)` 墙钟 ÷ 300 |
+| T-NB-QCH-30 | `split`（ZMQ `XPUB`）1000 会话 × 300 symbol 扇出 CPU 对比同规模 `multiplexed`（5 轮，预热 2 轮） | `split` 发布端 CPU ≤ `multiplexed` | `multiplexed` 0.770s / `split` 0.572s（0.74×，CPython 3.11.18，Ryzen 9 9900X） | `QuoteHub.ingest_rows(300 行)` × 5 轮进程 CPU 时间（`time.process_time()`）；`split` 走真实 `XPUB` 发送，`multiplexed` 走 `DualPriorityScheduler.push_lo` |
 
 - **计时接缝**：`NbRpcDispatcher.timing_probe`（默认 `None`），非空时在 `"decoded"`（`on_request` 入口）与 `"enqueued"`（每个 `rpc_resp` 经 `NbSession.send` 入队后，含错误应答）两点回调 `probe(session, id, phase)`；生产路径每请求/应答只多一次属性判空。`nb_rpc_latency_us_p50/_p99`（D22）同样以 `on_request` 为起点，但用 Hub 时钟、在入队前取样。
 - **SQLite WAL 自动检查点**：`wal_autocheckpoint=1000` 页在提交路径上同步执行检查点（`synchronous=NORMAL` 下含 fsync），持续下单时约每 48 单一次、单次约 4–5 ms（参考机 NVMe）。上表"SQLite UoW 提交 p99 300µs"在持续下单时因此不成立，北向 `place_order` 的端到端 p99 随之由检查点决定；本变更不改动存储行为，由存储层后续评估（例如由 ticker 在空闲时执行 PASSIVE 检查点）。
@@ -3473,8 +3500,8 @@ systemctl start qmt-gateway
 | T-CON-06 | K | `sample.db` 与 DDL 一致；Gateway 打开样本库可完整恢复 | 通过 |
 | T-CON-07 | K | 线协议硬规则：JSON 首字节 `{`、msgpack 顶层 map、NaN 拒绝、未知字段忽略 | 通过 |
 | T-CON-08 | K | Gateway / Agent 协议常量一致性 | 一致 |
-| T-PKG-01 | S | `qmt_gateway.sdk` 静态 AST 传递闭包精确等于 40 模块锁表（含 4 个懒加载传输目标）、零禁止服务端前缀、仅 `msgspec` 第三方依赖、零动态导入（含合成树正负自检） | 通过 |
-| T-PKG-02 | S | 独立 SDK wheel 双次构建逐字节可复现、ZIP/RECORD 独立核验（44 条目、无重复）、全部 40 模块及 `py.typed` 与 `src/` 逐字节一致 | 通过 |
+| T-PKG-01 | S | `qmt_gateway.sdk` 静态 AST 传递闭包精确等于 42 模块锁表（含 6 个懒加载传输目标）、零禁止服务端前缀、仅 `msgspec` 必选依赖（`zmq` 仅限可选 ZMQ 传输模块）、零动态导入（含合成树正负自检） | 通过 |
+| T-PKG-02 | S | 独立 SDK wheel 双次构建逐字节可复现、ZIP/RECORD 独立核验（46 条目、无重复）、全部 42 模块及 `py.typed` 与 `src/` 逐字节一致 | 通过 |
 | T-PKG-03 | S | SDK wheel 元数据单源来自 `pyproject.toml` 与 `__version__`（仅 `msgspec`，无 `pyyaml`/extras），且校验器对注入服务端模块、篡改/缺失/重复 ZIP/RECORD 与重算哈希后的非法 METADATA/WHEEL 头均报错 | 通过 |
 | T-PKG-04 | C | 无仓库源码路径的隔离 venv（仅 `qmt-gateway-sdk` + `msgspec`）以 `python -I` 运行 `tools/sdk_consumer_smoke.py`：来源在 purelib、无服务端模块与 `yaml`、6 协议注册、URL 校验与离线退避/游标锁全通过 | 通过 |
 | T-PKG-05 | C | 隔离 wheel 子进程客户端对仓库 `FakeNbServer` 完成跨进程握手 + `sys.ping` RPC（`tcp`/`ws`/`tls`/`wss` + POSIX `unix` / Windows 真 `npipe`） | 全部通过 |
@@ -3751,8 +3778,8 @@ systemctl start qmt-gateway
 | T-NB-DOC-01 | S | §13.3 只含指向 §20 的摘要（无 `####` 子节）；任何代码块都不同时含 `hello` 与 `auth_token` | 通过 |
 | T-NB-DOC-06 | S | 文档代码块不含追加式 XFF 变量；每个 `nginx` 代理示例含 `proxy_set_header X-Forwarded-For $remote_addr;` 与 `X-QGW-Proxy-Secret`，每个 `caddyfile` 代理示例含覆盖写 XFF 与 `header_up X-QGW-Proxy-Secret`（附违约样例） | 通过 |
 | T-NB-PKI-01 | U | `tests/helpers/pki.py` 运行期生成的 EC P-256 CA/服务端/客户端/CRL 可被 `ssl.SSLContext` 加载、链校验通过、CRL 生效，无需 `openssl` CLI | 通过 |
-| T-NB-EP-01..08 | U | `Endpoint.parse`：`01` 合法矩阵、`02` IPv6 方括号与端口、`03` userinfo 拒绝、`04` zone 拒绝、`05` WS 路径 `..`/`//`/查询拒绝、`06` unix 路径规则、`07` 客户端 `tls`/`wss` 主机名允许、`08` 既有 `tcp`/`zmq+tcp`/`npipe` 解析逐字段不变 | 通过 |
-| T-NB-EP-09 | U | `allowed_schemes=NB_SCHEMES` 创建 `zmq+tcp` → `ConfigError` 且 `zmq` 未导入 | 通过 |
+| T-NB-EP-01..08 | U | `Endpoint.parse`：`01` 合法矩阵、`02` IPv6 方括号与端口、`03` userinfo 拒绝、`04` zone 拒绝、`05` WS 路径 `..`/`//`/查询拒绝、`06` unix 路径规则、`07` 客户端 `tls`/`wss` 主机名允许、`08` 既有 `tcp`/`npipe` 与 `zmq+tcp`/`zmqpub+tcp` 解析 | 通过 |
+| T-NB-EP-09 | U | `allowed_schemes=NB_SCHEMES` 创建 `zmq+ipc`/`zmqpub+tcp` → `ConfigError` 且 `zmq` 未导入 | 通过 |
 | T-NB-LIM-01..11 | U | 准入票据：`01` 豁免只计总数与预鉴权、`02` 重绑定封禁/超限被拒且不计数、`03` 释放恰好一次、`04` 无跨监听豁免、`05` IPv6 `/64` 分桶不影响 `allowed_ips`、`06` 10 万伪造来源下两表 ≤ 16384、`07` 封禁与到期、`08` 旧 API 与 T-TRN-07 一致、`09` `admission_open=False` 拒绝且不计失败、`10` 每监听预鉴权子上限、`11` 单次插入清理 ≤ 64 项 | 通过 |
 | T-NB-TRN-01 | C | Fake npipe 会话安全上下文：`local_ipc=True`、`effective_ip=None`、`limiter_key="npipe:pid=<pid>"` | 通过 |
 | T-NB-TRN-02..06 | C | `02` `wait_hi_below` 总让出；`03` `tcp://[::1]:0` 收发且 `bound_address` 带方括号；`04` IPv4 映射地址规范化后进入 limiter；`05` FakeClock：未交接连接到期关闭、计一次失败、预鉴权归零；`06` `tcp` 与 Fake `npipe` 客户端 `pause_reading/resume_reading` | 通过 |
@@ -3839,6 +3866,20 @@ systemctl start qmt-gateway
 | T-NB-DOC-04 | C | README SDK 示例按注释中的替换规则（URL/口令环境变量/工作目录）在回环 `tcp://` 上原样执行：wait_ready 进入 LIVE、下单到达脚本 Agent、close 写出游标文件 | 通过 |
 | T-NB-DOC-05 | S | `tools/check_nb_traceability.py` 双模式（均不 skip、缺少 `tasks.md` 不报错）：**完整模式**（本地存在 `tasks.md`）[a] tasks.md 每个 `T-NB-*` 恰定义一次、引用均已定义、族清单一致，[b] §17 表行恰覆盖全部 ID 且无多余/重复，[c] `--collect-only -q` 每个 ID 恰一个 `test_<id>_` 函数且 `-k` 只选中它、无未知 ID 测试，[d] tasks.md `-k` 无方括号/正则/范围写法；**已跟踪模式**（干净 Git 检出无 `openspec/`）以本表展开集合为全集（非空、每 ID 恰一次）并与收集到的 `T-NB-*` 测试 1:1 相等；两种模式各以合成违约样例自证检出缺漏/孤儿/重复，并以同一次收集结果在只含已跟踪 `doc/design.md` 的模拟干净检出目录中实跑已跟踪模式 | 0 违例 |
 | T-NB-PRO-35 | C | 未配置 `northbound` 经生产入口（`load_entry_config` → `run_gateway`）启动：进程监听套接字只增加 Agent 端点（Linux `/proc` inode 匹配，其余平台 `SO_ACCEPTCONN`）、无 unix 监听/套接字文件；新增 asyncio 任务与变更前基线（仅 `qgw-ticker`）及裸 `GatewayService.start` 逐名一致、无 `nb-*`/northbound 协程（Windows Proactor 事件循环空闲态每个监听套接字另有一个循环内部 `IocpProactor.accept` 任务，按监听数计数、不计入基线）；`start_northbound` 返回 `None` 且未构造 Hub/Handle、未装 `SIGHUP`；停止后全部释放 | 通过 |
+| T-NB-ZMQ-01 | C | libzmq 能力探针（未安装 pyzmq 跳过）：`zmq.has("curve")`、ZAP `User-Id` 与 `X-Qgw-Ticket`、`Peer-Address`、`ROUTER_NOTIFY`/`ZMQ_SRCFD`+`EVENT_DISCONNECTED`、XPUB 前缀投递、Windows 循环兼容 | 通过 |
+| T-NB-ZMQ-02..03 | S | `02` AST：全仓仅 `transport/zmq_nb.py` 与 `transport/zmq_pubsub.py` 可导入 `zmq`（含 `northbound`/`sdk`/`core`/`web`/`qmt_agent` 负向自检）；`03` 已跟踪文件无 CURVE 证书私钥段（附负向自检） | 0 违例 |
+| T-NB-ZMQ-04 | U | `tools/gen_curve_keypair.py` 在仓库外写出 Z85 公钥与 `0600` 私钥、stdout 只打印公钥、拒绝写入仓库目录 | 通过 |
+| T-NB-ZMQ-10..19 | U | ZMQ 配置校验（§11.3）：scheme 矩阵、回环明文守卫、暴露级别、非回环强制 CURVE、Z85 格式与跨策略唯一（不回显公钥）、`zmq` 段落归属、端点冲突与 `quote_channel` 数值边界、缺失 pyzmq 报 `nb-zmq` | 通过 |
+| T-NB-ZMQ-20 | C | Windows `configure_event_loop_policy(cfg)`：配置 ZMQ 端点选 Selector、未配置保持 Proactor；Linux 保持 uvloop | 通过 |
+| T-NB-ZMQ-21..26 | C | ZMQ 按需加载与 ZAP 准入：`21` 无 ZMQ 配置全程不加载 `zmq`；`22` 未知公钥；`23` 已知公钥带出 `User-Id`；`24` 封禁来源拒；`25` 与 TLS 共享 `remote` 单来源上限；`26` 回环明文拒非回环 | 通过 |
+| T-NB-ZMQ-30..38 | C | ZMQ 会话与票据：`30` 单帧往返、`31` 多帧 `bad_frame`、`32` 预鉴权超限帧 `auth_fail{E_BAD_FRAME}`、`33` CURVE 安全上下文、`34` 回环明文安全上下文、`35` 握手中断开释放、`36` 逻辑关闭不断开仍占票据、`37` 静默到期计 `nb_preauth_timeout_total`、`38` 1000 次循环池计数归零 | 通过 |
+| T-NB-ZMQ-40..46 | C | ZMQ 调度、墓碑、心跳与 DEALER：`40` 慢读 HI 零丢失、`41` HI 超限 `slow_consumer`、`42` LO 洪泛 HI 延迟 ≤ 2× `tcp`、`43` 被取代墓碑丢弃计数、`44` ZMTP 心跳 ≤ `2×hb_timeout_ms` 断连、`45` 墓碑上限逐出、`46` 服务端公钥不符 CURVE 握手失败不发北向帧 | 通过 |
+| T-NB-ZMQ-50..53 | C | CURVE 安全与模式授权：`50` CURVE 中间人被拒、`51` 借用他人密钥被拒（不暴露持有者）、`52` 未配置行情通道请求 split 回 `E_INVALID_PARAM{supported:["multiplexed"]}`、`53` 错误证明时不泄露 `supported` | 通过 |
+| T-NB-QCH-01..15 | C | split 行情通道：`01` 非回环缺 CURVE 拒、`02` 回环发布端、`03` 未知公钥拒、`04` 订阅者总数上限、`05` split 主通道无 `quote`、`06` 帧载荷与 multiplexed 逐字节一致、`07` 他人订阅不外溢、`08` 退订后立即停发、`09` 吊销后停发与停心跳、`10` DEBUG 日志与指标无令牌、`11` split 调用 `get_quote_channel` 且重连换令牌、`12` 非 split 调用回 `E_FORBIDDEN`、`13` 心跳周期与信封格式、`14` 慢订阅者达 HWM 只丢自身行情且不拖累他人与主通道 HI 延迟、`15` 发布端绑定失败回滚已启动监听 | 通过 |
+| T-NB-ZMQ-60..63 | C | SDK ZMQ 接入：`60` 明文远程 `zmq+tcp` 构造失败、`61` 未安装 pyzmq 构造失败、`62` CURVE 会话收到 `qgw-cert-sha256` 中止、`63` 完整 RPC 往返与断线重连 | 通过 |
+| T-NB-QCH-20..23 | C | SDK split 行情通道：`20` 会话重连后行情自愈、`21` 仅行情通道中断时主通道不断连并补齐快照、`22` 退订返回后处理器不再收到在途行情、`23` 行情处理器阻塞不延迟事件投递 | 通过 |
+| T-NB-ZMQ-70 | E2E | CURVE `zmq+tcp` 下单/撤单/断线补发/全量重放 + `tls://` 主通道加 CURVE `split` 行情通道端到端 | 通过 |
+| T-NB-QCH-30 | Perf | 1000 个 `split` 会话 × 300 symbol 扇出发布端 CPU ≤ 同规模 `multiplexed` | 通过 |
 
 ---
 
@@ -4533,12 +4574,12 @@ T_s     := enc("qgw-nb/1 server") ‖ u16(1)
 server_proof := HMAC-SHA256(K, T_s)          # T_c* 为与 proof 匹配的那个 cb 候选的 T_c
 ```
 
-- `server_nonce`/`client_nonce`/`proof`/`server_proof` 线上为无填充 base64url（`nb_auth.b64url_decode_32` 严格解码），转录中使用解码后的 32 原始字节；`server_codecs` 与 `auth` 取 `challenge` 中的列表原序；`cb_type ∈ {"none","qgw-cert-sha256"}`，`qgw-cert-sha256` 时 `cb_data` 为 **32 字节原始 SHA-256 摘要**，`none` 时为 0 字节。
+- `server_nonce`/`client_nonce`/`proof`/`server_proof` 线上为无填充 base64url（`nb_auth.b64url_decode_32` 严格解码），转录中使用解码后的 32 原始字节；`server_codecs` 与 `auth` 取 `challenge` 中的列表原序；`cb_type ∈ {"none","qgw-cert-sha256","qgw-curve-server-key"}`，`qgw-cert-sha256` 时 `cb_data` 为 **32 字节原始 SHA-256 摘要**，`qgw-curve-server-key` 时为服务端 CURVE 公钥的 **32 字节原始值**，`none` 时为 0 字节。
 - `hello` 可选字段取 `null` 与省略等价，并在 `params` 中使用相同的规范值（`a=*`、`l=`、`e=`、`m=multiplexed`、`f=33554432`）；显式给出与全部授权账户相同的 `accounts` 仍得到不同于 `*` 的 `A`。
 - `hello_ack` 中除 `server_us` 外的全部字段都进入 `T_s`；`server_us` 仅供展示时钟偏差，SDK 不得据此做任何决策。`T_s` 以 `SHA-256(T_c*)` 承载客户端侧全部协商内容（含 `proof` 的全部输入），把应答绑定到本次握手。
 - 三个域标签（`qgw-nb/1 key`、`qgw-nb/1 client`、`qgw-nb/1 server`）互不相同：把 `proof` 原样反射为 `server_proof` 必然校验失败（`T-NB-AUTH-05`）；`T_c`/`T_s` 任一字段单点变异都改变对应证明（`T-NB-AUTH-06`、`T-NB-AUTH-07`）。
 
-**证书端点绑定 `qgw-cert-sha256`**（D10）：直连 `tls`/`wss` 的 `cb_data` 为服务端叶证书 DER 的 SHA-256（客户端从 `getpeercert(binary_form=True)` 计算，服务端以闸门捕获快照中的自身证书计算，不采信客户端声明）；经代理的回环 `ws` 在 `proxy.cert_files`（≤ 4 个边缘证书）非空时以其指纹为候选、`cb_type=qgw-cert-sha256`，为空则 `none`；本机 IPC 与无代理的回环明文为 `none`。SDK 默认 `channel_binding="required"`：经 `tls`/`wss` 而 `cb_type=none` 时在发送 `hello` 之前中止，`allow_none` 须显式配置。它是证书端点绑定而非连接唯一绑定：使持有其他证书的中间人鉴权失败，但不防持有同一证书私钥的实体（含被授权的 TLS 终止代理）对认证后流量的中继，部署须把 TLS 终止点视为可信计算基。
+**证书与 CURVE 端点绑定 `qgw-cert-sha256` / `qgw-curve-server-key`**（D10、Z7）：直连 `tls`/`wss` 的 `cb_data` 为服务端叶证书 DER 的 SHA-256（客户端从 `getpeercert(binary_form=True)` 计算，服务端以闸门捕获快照中的自身证书计算，不采信客户端声明）；经代理的回环 `ws` 在 `proxy.cert_files`（≤ 4 个边缘证书）非空时以其指纹为候选、`cb_type=qgw-cert-sha256`，为空则 `none`；启用 CURVE 的 `zmq+tcp` 监听 `cb_type=qgw-curve-server-key`、`cb_data` 为服务端 CURVE 公钥的 32 字节原始值（客户端使用其配置的服务端公钥，服务端以自身加载的公钥计算）；本机 IPC 与无代理/无 CURVE 的回环明文为 `none`。SDK 默认 `channel_binding="required"`：经 `tls`/`wss` 或带 CURVE 的 `zmq+tcp` 而 `cb_type=none`（或类型与当前传输安全机制不匹配）时在发送 `hello` 之前中止，`allow_none` 须显式配置。该机制是端点密钥绑定而非连接唯一绑定：使持有其他证书或其他 CURVE 服务端密钥的中间人鉴权失败，但不防持有同一证书私钥或同一 CURVE 服务端私钥的实体（含被授权的 TLS 终止代理），部署须把 TLS/CURVE 私钥持有者视为可信计算基。
 
 **全候选常量时间校验**：`nb_auth.verify_client_proof(key, candidates, proof)` 对本会话每个 `cb` 候选（1–4 个，数量由监听决定、与策略无关）各计算一次 HMAC 与一次 `hmac.compare_digest`，不提前退出，返回首个匹配候选的下标或 `-1`；未知 `strategy_id` 使用进程启动时随机生成的哑密钥执行相同工作量。HMAC 与比较经模块级接缝 `_hmac_sha256`/`_compare` 调用，`T-NB-AUTH-08` 以计数桩验证比较次数恒等于候选数。客户端以 `verify_server_proof` 常量时间校验 `server_proof`。
 
@@ -4671,6 +4712,7 @@ stateDiagram-v2
 | `get_sector_stocks` | `sector(1..64)` | quote | ✔ / heavy | — | `{symbols}` |
 | `get_divid_factors` | `symbol, start_date(^(\d{8})?$)="", end_date(同)=""`（空串 = 不限该端） | quote | ✔ / light | — | `{factors}` |
 | `get_trading_dates` | `market(^[A-Z]{2,4}$), start_date(YYYYMMDD), end_date(YYYYMMDD)` | quote | ✔ / light | — | `{dates}` |
+| `get_quote_channel` | `{}` | quote | — | — | `{url, server_curve_public_key?, topic_prefix, hb_topic, codec, hb_interval_ms}` |
 | `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
 
 - **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`——二者在参数解码与任何查找之前判定（只读策略的 `place_order`/`cancel_order`/`cancel_all` 即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
@@ -4830,7 +4872,7 @@ finally:
 
 **导入边界**：SDK 只依赖 `qmt_gateway.{protocol,domain,transport,constants,clock,errors}`、标准库与 `msgspec`；从不导入 Gateway 运行时（`app`、`config`、`service`、`core`、`storage`、`northbound`、`web`、`__main__`），也不导入 Web 框架、`zmq`、`websockets`、`cryptography`；Gateway 运行时同样从不导入 SDK。两条方向分别由 import-linter 契约 `sdk-client-boundary` 与 `gateway-runtime-no-sdk` 守护，并在只安装 `msgspec`/`pyyaml` 的隔离环境中验证可导入且不加载运行时模块（`T-NB-SDK-46`），同时由独立 SDK wheel 隔离消费测试在无 `pyyaml`、无源码路径环境中做更严格的产物级验证（`T-PKG-04`）。平台专属调用（`fcntl`/`msvcrt` 文件锁、目录 `fsync`）都位于 `sys.platform` 分支内。
 
-**分发（独立 SDK wheel）**：`tools/package_sdk.py`（仅标准库，确定性构建）生成纯 Python 通用 wheel `qmt_gateway_sdk-<version>-py3-none-any.whl`（分发名 `qmt-gateway-sdk`，导入路径保持 `qmt_gateway.sdk`，版本与根 `pyproject.toml` 及 `qmt_gateway.__version__` 单源一致），内容严格锁定为 `qmt_gateway.sdk` 的 40 模块静态传递闭包（排除 `app`/`config`/`service`/`core`/`storage`/`northbound`/`web`/`__main__` 等 Gateway 服务端/服务层包；共享传输模块中的纯标准库基础类暂随闭包一起打包）+ 顶层 PEP 561 标记 `qmt_gateway/py.typed` + `.dist-info/{METADATA,WHEEL,RECORD}`，唯一运行时依赖为根 `pyproject.toml` 中的 `msgspec` 约束（无 `pyyaml`、无 extras）。`qmt-gateway-sdk` 与全量 `qmt-gateway` 共享 `site-packages/qmt_gateway/`，**同一 Python 环境只能安装其中之一**（全量包已包含 SDK；若混装后卸载其一会破坏另一方，需重建干净 venv；同提交构建的共享文件由 `T-PKG-02` 保证与 `src/` 逐字节一致）。CI 由 `sdk-wheel` 与无签出 `sdk-wheel-consumer` 两个作业构建、核验、跨进程 E2E、校验 `msgspec` 下界与 `mypy --strict` 类型探针，并上传产物 `qmt-gateway-sdk-wheel`（含 `SHA256SUMS`，以工作流运行/提交与校验和标识）。
+**分发（独立 SDK wheel）**：`tools/package_sdk.py`（仅标准库，确定性构建）生成纯 Python 通用 wheel `qmt_gateway_sdk-<version>-py3-none-any.whl`（分发名 `qmt-gateway-sdk`，导入路径保持 `qmt_gateway.sdk`，版本与根 `pyproject.toml` 及 `qmt_gateway.__version__` 单源一致），内容严格锁定为 `qmt_gateway.sdk` 的 42 模块静态传递闭包（排除 `app`/`config`/`service`/`core`/`storage`/`northbound`/`web`/`__main__` 等 Gateway 服务端/服务层包；共享传输模块及按需懒加载的 `zmq_nb`/`zmq_pubsub` 随闭包一起打包）+ 顶层 PEP 561 标记 `qmt_gateway/py.typed` + `.dist-info/{METADATA,WHEEL,RECORD}`，唯一必选运行时依赖为根 `pyproject.toml` 中的 `msgspec` 约束（无 `pyyaml`、无 extras；若需 `zmq+tcp://` 或 `channel_mode="split"` 则在消费端额外安装 `pyzmq>=26`）。`qmt-gateway-sdk` 与全量 `qmt-gateway` 共享 `site-packages/qmt_gateway/`，**同一 Python 环境只能安装其中之一**（全量包已包含 SDK；若混装后卸载其一会破坏另一方，需重建干净 venv；同提交构建的共享文件由 `T-PKG-02` 保证与 `src/` 逐字节一致）。CI 由 `sdk-wheel` 与无签出 `sdk-wheel-consumer` 两个作业构建、核验、跨进程 E2E、校验 `msgspec` 下界与 `mypy --strict` 类型探针，并上传产物 `qmt-gateway-sdk-wheel`（含 `SHA256SUMS`，以工作流运行/提交与校验和标识）。
 
 **构造**（全部参数在构造时校验，错误一律 `ConfigError`，属永久错误、从不重试）：
 
@@ -4891,7 +4933,7 @@ class ClientHandlers:
 | `state`、`state_detail`、`failure`、`cursors`、`desired_symbols`、`client_instance_id`、`url`、`strategy_id`、`accounts` | 只读；`cursors` 为当前/最近会话已处理完成的游标（无游标的账户不出现） |
 | `stats`（`ClientStats`）、`queue_depth()` | 诊断：连接/握手尝试、会话数与每次结束原因、退避时长、读暂停次数、发出的 `hb`、应答的服务端 `sys.ping`、迟到响应、未知帧、已交付事件、重订阅批次；`queue_depth() = (条数, 帧字节, 是否暂停读)` |
 | `new_client_order_id()`、`new_client_cancel_id()` | `uuid4().hex` |
-| 26 个类型化 RPC | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`sys_ping()`（即 `sys.ping`）（15 s） |
+| `27 个类型化 RPC` | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`get_quote_channel`、`sys_ping()`（即 `sys.ping`）（15 s） |
 
 `wait_ready()`、`close()`、`wait_closed()` 在处理器中调用 → 立即 `SdkUsageError`（它们需要当前回调先返回）。错误类型：`GatewayError`（服务端 `rpc_resp.e` 与本地生成的 RPC 结果）、`ConfigError`、`SdkUsageError`、`SeqStoreError`、`ClientFailedError`、`SeqStoreFailedError`（`ClientFailedError` 与 `SeqStoreError` 的共同子类），全部从 `qmt_gateway.sdk` 导出。
 
@@ -4984,3 +5026,20 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 4. **用户订阅的确定性错误从期望集合移除**：`E_INVALID_PARAM`/`E_FORBIDDEN`/`E_UNSUPPORTED_QUOTE_LEVEL` 或响应中逐 symbol 的 `failed` 不进入后台重试（仍抛给调用方），且只回退到各 symbol 最近一次**已结束**调用的状态（此前已订阅成功或因瞬时错误保留的 symbol 仍保留；仍在途的其他调用的条目从不作为回退依据）；瞬时错误（如 `E_BUSY`、`E_TIMEOUT`、`E_QUOTE_SOURCE_UNAVAILABLE`）保留并重试。理由：永远不会成功的 symbol 不应无限重试。
 5. **账户状态去重细化**：同一会话内相等的 `state_ver` 也不重复交付，去重状态每会话重置（理由见上段）。
 6. **退避归零时机**：`maybe_reset` 只在一个已认证会话结束时评估（未通过 `server_proof` 的连接从不使退避归零），防止握手即被拒的循环以最短间隔重连。
+
+### 20.12 北向 ZMQ 传输与 split 行情通道
+
+#### 20.12.1 ZMQ 会话通道（`zmq+tcp://`）
+
+- **按需加载与边界**：`pyzmq>=26` 仅通过可选 extra `nb-zmq` 引入；`transport/registry.py` 在 `NB_SCHEMES` 白名单检查通过且目标为 `zmq+tcp` 时才由 `importlib` 延迟导入 `transport/zmq_nb.py`（`T-NB-ZMQ-02` AST 门禁限定全仓仅 `transport/zmq_nb.py` 与 `transport/zmq_pubsub.py` 可导入 `zmq`）。未配置 ZMQ 端点时进程从不加载 `zmq`（`T-NB-ZMQ-21`）。CURVE 私钥文件在 POSIX 上强制要求普通文件、属当前有效 UID 且权限 `≤ 0600`（否则以不回显内容的 `ConfigError` 失败）。
+- **共享 Context 与 ZAP 分派**：同一事件循环内的所有北向 ZMQ socket 共用一个 `zmq.asyncio.Context` 与 `inproc://zeromq.zap.01` ZAP 协程，按 `ZMQ_ZAP_DOMAIN` 分派（ZAP 协程捕获单次请求的非 ZMQ 异常并回复 `500`，防止异常中止整个准入循环）。ZAP 依次执行来源封禁与池上限检查（回环入 `local` 池，非回环入 `remote` 池并与 `tls`/`wss` 共享上限）、CURVE 公钥白名单校验（将所属 `strategy_id` 写入 `User-Id`，未知公钥记 `nb_zmq_zap_denied_total{reason=unknown_key}` 并释放票据）、以及回环明文 `NULL` 来源校验，准入后在元数据 `X-Qgw-Ticket` 下发待绑定票据。
+- **开场前导帧（`\x00qgw-zmq-open/1`）**：因 ZeroMQ `ROUTER` 在对端发出首帧前不向应用层通知连接建立，官方 SDK（及任何第三方 ZMQ `DEALER` 客户端）在 `EVENT_HANDSHAKE_SUCCEEDED` 后发送单帧 15 字节前导帧 `\x00qgw-zmq-open/1`（以 NUL 字节开头，永不与合法 JSON `{` 或 MessagePack map 帧冲突）以触发服务端绑定票据并立即下发 `challenge`；服务端收到该前导帧作为首帧时消费之而不送入协议层。若对端直接以普通协议帧作为首帧，服务端同样绑定票据并按常规预鉴权帧校验。
+- **单帧映射与票据生命周期**：每个北向帧映射为单帧 ZMQ 消息（`[routing_id, frame]`），多帧、空帧或超过 `sess.max_frame_bytes`（预鉴权期软件检查 `preauth_max_frame_bytes`）视作坏帧：预鉴权期回 `auth_fail{E_BAD_FRAME}` 并记失败，会话期以 `bad_frame` 逻辑关闭。首帧到达时通过 `X-Qgw-Ticket` 与 `frame.get(zmq.SRCFD)` 将票据绑定到 `routing_id` 与底层 OS 套接字 fd，同时读取 `Peer-Address`/`User-Id`；此后每条入站帧均核验 `X-Qgw-Ticket` 与 `SRCFD` 一致，防止复用 `routing_id` 劫持已有会话。socket monitor 订阅 `EVENT_ACCEPTED | EVENT_HANDSHAKE_SUCCEEDED | EVENT_HANDSHAKE_FAILED_* | EVENT_DISCONNECTED`：未完成握手或 ZAP 拒绝的探测断连不会污染后续复用的 fd；静默待绑定票据超 `auth_timeout_ms` 由 `tick()` 记一次 `nb_preauth_timeout_total{transport=zmq+tcp}` 并转入过期表拒绝后续入站帧，同时继续保持准入票据直到 TCP 物理断开（`EVENT_DISCONNECTED`）才恰好释放一次。
+- **staged HI/LO、墓碑、停机冲刷与 ZMTP 心跳**：ROUTER 写出直接调用底层同步非阻塞 `zmq.Socket.send(..., NOBLOCK)`，遇到 `EAGAIN` 时将当前 HI 帧暂存至 `sess.staged` 并在 `_writer_loop`/`tick()` 按序重试（LO 写出前先 peek 队首，成功才弹出，遇到 `EAGAIN` 保留在队首继续合并）；`hi_queue_max_bytes` 超限触发 `slow_consumer`。逻辑关闭按序冲刷 `bye` 终止帧后把 `routing_id` 记入有界墓碑表（容量等于所属池 `max_total_connections`），丢弃后续入站帧并计 `nb_zmq_tombstone_dropped_total`；`stop(grace_s)` 在 `grace_s` 窗口内先冲刷待发 `bye{server_stop}` 再关闭套接字与释放上下文。两端启用 ZMTP 心跳（`HEARTBEAT_IVL`/`TIMEOUT`/`TTL` 控制在 `≤ 2 × hb_timeout_ms` 内断连）。DEALER 客户端使用 `RECONNECT_IVL=-1` 并在 `connect()` 中等待 `EVENT_HANDSHAKE_SUCCEEDED`，CURVE 公钥不符时在握手期即失败且不发送任何北向帧；Windows `ProactorEventLoop` 下 ZMQ 传输直接以永久 `ConfigError` 失败并安全销毁上下文。
+
+#### 20.12.2 split 行情通道（`zmqpub+tcp://`）
+
+- **模块分工**：`northbound/quote_channel.py`（不导入 `zmq`）维护 `session -> SessionQuoteChannel` 与每会话 128-bit CSPRNG 令牌（无填充 base64url）；`transport/zmq_pubsub.py` 提供 `ZmqQuotePublisher`（XPUB）与 `ZmqQuoteSubscriber`（SUB），与 `zmq_nb` 共用同一循环的 `zmq.asyncio.Context` 与 ZAP 处理器。
+- **按会话主题、XPUB_MANUAL 隔离与停止语义**：`topic_prefix = q.<token>.`，`hb_topic = h.<token>|`。发布端启用 `XPUB_MANUAL=1`：`_drain_loop` 仅接受当前活动完整会话令牌前缀（`q.<token>.`、`q.<token>.<symbol>|`、`h.<token>|`），启用 CURVE 时额外校验 `User-Id` 与令牌所属 `strategy_id` 一致，且每个活动会话令牌最多绑定 1 个活跃订阅 fd（`nb_qch_rejected_total{reason=duplicate_token_sub}`），拒绝一切宽泛前缀（`""`、`q.`、`h.` 等）与未知令牌。`NbQuoteFanout.on_quote` 对每个 symbol 的 `msgpack` 信封仅编码一次；`multiplexed` 会话照常走主通道 LO，`split` 会话经 `NbQuoteChannelManager.publish_quote` 向已匹配该主题的订阅者发布 `[q.<token>.<symbol>|, payload]`，主通道从不发 `quote`。`nb_qch_published_total` 仅对已匹配且成功发送的帧计数。`unsubscribe_quotes` 在返回 `rpc_resp` 前已从 `SessionQuoteChannel.symbols` 移除；会话关闭或吊销立即注销令牌，之后不再发布任何行情或心跳；令牌永不写入日志、指标或错误消息。
+- **参数下发、心跳与慢订阅者隔离**：`split` 会话通过只读会话方法 `get_quote_channel{}`（类别 `quote`，不触达 Agent，非 split 会话回 `E_FORBIDDEN`）获取 `{url, server_curve_public_key?, topic_prefix, hb_topic, codec:"msgpack", hb_interval_ms}`（`T_s` 与转录版本保持 1）；若发布端绑定通配地址 `0.0.0.0`/`::`，服务端严格按绑定地址族与会话本地接口/路由推导具体可达主机，永不对外通告通配地址、跨族地址或对远程会话回落客户端回环地址，若无法推导绑定地址族的具体主机则以 `E_QUOTE_SOURCE_UNAVAILABLE` 拒绝（`exposure: lan` 绑定通配/公网地址同样纳入启动 WARNING 与 `nb_lan_*_listener` 指标）；客户端可通过 `zmq.quote_server_public_key` 独立钉扎行情通道公钥（`zmq+tcp://` 主通道下 `zmq.server_public_key` 仅钉扎 RPC ROUTER 公钥，未配置 `quote_server_public_key` 时采信经鉴权且通道绑定的 `get_quote_channel` 下发公钥；非 ZMQ 主通道下行情通道钉扎取 `quote_server_public_key` 或 `server_public_key`），钉扎不符时报 `ConfigError`。发布端在 `tick()` 中按 `hb_interval_ms` 向每个活动令牌发布 `{v:1, t:"hb", ts_us, p:{server_us}}`；因每个 split 会话拥有独立令牌主题且每令牌最多 1 个活跃订阅管道，发布端启用 `XPUB_NODROP=1` 使慢订阅者触达 `SNDHWM` 时精确触发 `EAGAIN` 并计入 `nb_qch_dropped_total`，同时绝不影响其他健康订阅者与主通道 HI 延迟。订阅连接准入以单读者 `add_reader` monitor 事件、按源 IP 槽池与 HMAC 签名的 `X-Qgw-Ticket`+`SRCFD` 绑定配对，半开 TCP、被拒、连续未绑定断连或缺少 fd 对端 IP 时均不会积累元数据或窃取其他活跃源的槽位。SDK 行情通道任务对瞬态建连与快照补齐批次失败均自动重试，并以每 symbol 单调 `(exch_ts_ms, recv_us)` 保证陈旧实时行情与陈旧快照均不覆盖更新值。
+- **启停原子性**：`NorthboundHandle._start()` 在全部主通道监听 `start()` 之后、开放准入之前启动 `quote_channel`（任一步失败逆序回滚所有已启动监听）；停机时在会话关闭之后停止 `quote_channel`。

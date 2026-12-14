@@ -91,7 +91,7 @@ ClientMaxFrameBytes = Annotated[int, Meta(ge=MIN_CLIENT_MAX_FRAME_BYTES, le=MAX_
 MaxAgeMs = Annotated[int, Meta(ge=0, le=86400000)]
 
 Codec = Literal["json", "msgpack"]
-CbType = Literal["none", "qgw-cert-sha256"]
+CbType = Literal["none", "qgw-cert-sha256", "qgw-curve-server-key"]
 EventType = Literal["ack", "order_update", "trade"]
 Period = Literal["tick", "1m", "5m", "15m", "30m", "60m", "1d", "1w", "1mon", "1q", "1hy", "1y"]
 DividendType = Literal["none", "front", "back", "front_ratio", "back_ratio"]
@@ -102,7 +102,7 @@ ConflictReason = Literal["conflict", "conflict_out_of_scope"]
 
 PERIODS: tuple[str, ...] = get_args(Period)
 DIVIDEND_TYPES: tuple[str, ...] = get_args(DividendType)
-SUPPORTED_CHANNEL_MODES: tuple[str, ...] = ("multiplexed",)
+SUPPORTED_CHANNEL_MODES: tuple[str, ...] = ("multiplexed", "split")
 
 # Allowed (bye.code, bye.reason) combinations (D18); only event_too_large carries data={acc, seq}.
 BYE_COMBINATIONS: frozenset[tuple[str, str]] = frozenset(
@@ -651,9 +651,22 @@ class GetTradingDatesResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True)
     dates: list[str]
 
 
+class GetQuoteChannelParams(msgspec.Struct, kw_only=True, omit_defaults=True):
+    pass
+
+
+class GetQuoteChannelResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    url: str
+    server_curve_public_key: str | None = None
+    topic_prefix: str
+    hb_topic: str
+    codec: Codec
+    hb_interval_ms: Annotated[int, Meta(ge=200, le=10000)]
+
+
 # ---------------------------------------------------------------------------------------------- catalogs
 
-# Method -> (params, result) in D17 order (26 methods). northbound/rpc.py carries the dispatch metadata.
+# Method -> (params, result) in D17 order (27 methods). northbound/rpc.py carries the dispatch metadata.
 RPC_TYPES: Mapping[str, tuple[type[msgspec.Struct], type[msgspec.Struct]]] = MappingProxyType(
     {
         "place_order": (PlaceOrderParams, PlaceOrderResultDTO),
@@ -681,6 +694,7 @@ RPC_TYPES: Mapping[str, tuple[type[msgspec.Struct], type[msgspec.Struct]]] = Map
         "get_sector_stocks": (GetSectorStocksParams, GetSectorStocksResultDTO),
         "get_divid_factors": (GetDividFactorsParams, GetDividFactorsResultDTO),
         "get_trading_dates": (GetTradingDatesParams, GetTradingDatesResultDTO),
+        "get_quote_channel": (GetQuoteChannelParams, GetQuoteChannelResultDTO),
         "sys.ping": (SysPingParams, SysPingResultDTO),
     }
 )

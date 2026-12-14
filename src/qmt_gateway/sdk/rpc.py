@@ -381,6 +381,12 @@ class RpcMethods:
         res: w.GetTradingDatesResultDTO = await self._call("get_trading_dates", params, timeout=timeout)
         return res
 
+    async def get_quote_channel(self, *, timeout: float | None = None) -> w.GetQuoteChannelResultDTO:
+        res: w.GetQuoteChannelResultDTO = await self._call(
+            "get_quote_channel", w.GetQuoteChannelParams(), timeout=timeout
+        )
+        return res
+
 
 __all__ = [
     "DEFAULT_TIMEOUTS",

@@ -36,6 +36,18 @@ UNIX: dict[str, Any] = {"url": "unix:///run/qgw/nb.sock"}
 NPIPE: dict[str, Any] = {"url": "npipe://./pipe/qgw-nb"}
 
 
+ZMQ_CURVE_FILES: dict[str, Any] = {
+    "public_key_file": "/etc/qgw/curve/server.pub",
+    "secret_key_file": "/etc/qgw/curve/server.key",
+}
+ZMQ_LOOPBACK: dict[str, Any] = {"url": "zmq+tcp://127.0.0.1:7211"}
+ZMQ_LAN: dict[str, Any] = {"url": "zmq+tcp://0.0.0.0:7211", "exposure": "lan", "zmq": {"curve": dict(ZMQ_CURVE_FILES)}}
+ZMQ_PUB_LOOPBACK: dict[str, Any] = {"url": "zmqpub+tcp://127.0.0.1:7311"}
+ZMQ_PUB_LAN: dict[str, Any] = {"url": "zmqpub+tcp://0.0.0.0:7311", "exposure": "lan", "curve": dict(ZMQ_CURVE_FILES)}
+Z85_PUB_A = "rq:rM>}U?@Lns47E1%kR.o@n%FcmmsL/@{H8]yf7"
+Z85_PUB_B = "Yne@$w-vo<fVvi]a<NY6T1ed:M$fCG*[IaLV{hID"
+
+
 def _strategy(**kw: Any) -> dict[str, Any]:
     return {"secret": STRAT_SECRET, "allowed_accounts": ["htsc_stock_01"], "can_trade": True, **kw}
 
@@ -85,20 +97,34 @@ def _bad(tree: dict[str, Any], match: str | None = None, *, platform: str = "lin
 
 
 def test_nb_cfg_01_scheme_whitelist_and_zmq_rejected() -> None:
-    """T-NB-CFG-01: only unix/npipe/tcp/ws/tls/wss are accepted; zmq+* is rejected with a dedicated message."""
-    matrix = _tree(UNIX, TCP, WS, TLS_LAN, WSS_WAN, NPIPE)
+    """T-NB-CFG-01: unix/npipe/tcp/ws/tls/wss/zmq+tcp are accepted; other zmq+* variants are rejected."""
+    matrix = _tree(UNIX, TCP, WS, TLS_LAN, WSS_WAN, NPIPE, ZMQ_LOOPBACK)
     cfg = _ok(matrix)
     assert cfg.northbound is not None
-    assert [lc.endpoint().scheme for lc in cfg.northbound.listeners] == ["unix", "tcp", "ws", "tls", "wss", "npipe"]
-    for url in ("zmq+tcp://127.0.0.1:7211", "zmq+ipc:///run/qgw/x", "ZMQ+TCP://127.0.0.1:7211"):
-        _bad(_tree({"url": url}), r"northbound does not support zmq")
+    assert [lc.endpoint().scheme for lc in cfg.northbound.listeners] == [
+        "unix",
+        "tcp",
+        "ws",
+        "tls",
+        "wss",
+        "npipe",
+        "zmq+tcp",
+    ]
+    for url in ("zmq+ipc:///run/qgw/x", "ZMQ+IPC:///run/qgw/x", "zmqpub+tcp://127.0.0.1:7311"):
+        _bad(_tree({"url": url}), r"unsupported zmq scheme")
     for url in ("http://127.0.0.1:7201", "udp://127.0.0.1:7201", "inproc://x", "127.0.0.1:7201", "tcp6://[::1]:1"):
         _bad(_tree({"url": url}), r"unsupported northbound scheme")
 
 
 def test_nb_cfg_02_agent_link_rejects_northbound_schemes() -> None:
-    """T-NB-CFG-02: agent_listen.endpoints keeps tcp/npipe only."""
-    for ep in ("tls://0.0.0.0:7101", "unix:///run/qgw/a.sock", "ws://127.0.0.1:7101/a", "wss://0.0.0.0:7101/a"):
+    """T-NB-CFG-02: agent_listen.endpoints keeps tcp/npipe only (rejects northbound schemes incl. zmq+tcp)."""
+    for ep in (
+        "tls://0.0.0.0:7101",
+        "unix:///run/qgw/a.sock",
+        "ws://127.0.0.1:7101/a",
+        "wss://0.0.0.0:7101/a",
+        "zmq+tcp://0.0.0.0:7111",
+    ):
         _bad(_with(_tree(), agent_listen__endpoints=[ep]), r"only accepts tcp/npipe")
     ok = _ok(_with(_tree(), agent_listen__endpoints=["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]))
     assert ok.agent_listen.endpoints == ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]
@@ -499,6 +525,155 @@ def test_nb_cfg_24_numeric_ranges_and_dependencies() -> None:
         1500,
     )
     assert (nb.limits.local.max_total_connections, nb.limits.remote.max_preauth_per_listener) == (64, 16)
+    assert (nb.session.max_inflight_rpcs, nb.session.hi_queue_max_bytes, nb.agent_bound.heavy_concurrency) == (
+        64,
+        16777216,
+        2,
+    )
+
+
+# -------------------------------------------------------------------------------------- ZMQ config (T-NB-ZMQ-10..19)
+
+
+def test_nb_zmq_10_scheme_matrix() -> None:
+    """T-NB-ZMQ-10: only zmq+tcp (listeners) and zmqpub+tcp (quote_channel) are accepted; other zmq+* rejected."""
+    cfg = _ok(_tree(ZMQ_LOOPBACK, quote_channel=ZMQ_PUB_LOOPBACK))
+    assert cfg.northbound is not None
+    assert cfg.northbound.listeners[0].endpoint().scheme == "zmq+tcp"
+    assert cfg.northbound.quote_channel is not None
+    assert cfg.northbound.quote_channel.endpoint().scheme == "zmqpub+tcp"
+    for bad_url in ("zmq+ipc:///run/qgw/x", "zmq+inproc://x", "zmqpub+ipc:///run/qgw/q"):
+        _bad(_tree({"url": bad_url}), r"unsupported zmq scheme")
+        _bad(_tree(TCP, quote_channel={"url": bad_url}), r"only zmqpub\+tcp is allowed")
+    _bad(_tree(TCP, quote_channel={"url": "zmq+tcp://127.0.0.1:7311"}), r"only zmqpub\+tcp is allowed")
+
+
+def test_nb_zmq_11_plaintext_loopback_and_no_path() -> None:
+    """T-NB-ZMQ-11: plaintext ZMQ endpoints allow canonical loopback only and never carry a path."""
+    for bad_url in (
+        "zmq+tcp://127.0.0.1:7211/x",
+        "zmq+tcp://localhost:7211",
+        "zmq+tcp://127.1:7211",
+        "zmq+tcp://[::ffff:127.0.0.1]:7211",
+    ):
+        _bad(_tree({"url": bad_url}))
+    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311/q"}))
+    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://localhost:7311"}))
+    _ok(_tree({"url": "zmq+tcp://[::1]:7211"}, quote_channel={"url": "zmqpub+tcp://[::1]:7312"}))
+
+
+def test_nb_zmq_12_exposure_rules() -> None:
+    """T-NB-ZMQ-12: non-loopback ZMQ requires lan|wan; loopback ZMQ rejects lan|wan."""
+    _bad(_tree({"url": "zmq+tcp://0.0.0.0:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}), r"exposure is required")
+    _bad(_tree({"url": "zmq+tcp://127.0.0.1:7211", "exposure": "lan"}), r"always local")
+    _bad(
+        _tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "curve": ZMQ_CURVE_FILES}),
+        r"exposure is required",
+    )
+    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311", "exposure": "wan"}), r"always local")
+    cfg = _ok(_tree(ZMQ_LAN, quote_channel=ZMQ_PUB_LAN))
+    assert cfg.northbound is not None
+    assert cfg.northbound.listeners[0].pool() == "remote"
+    assert cfg.northbound.listeners[0].effective_exposure() == "lan"
+    assert cfg.northbound.quote_channel is not None
+    assert cfg.northbound.quote_channel.pool() == "remote"
+
+
+def test_nb_zmq_13_non_loopback_requires_curve() -> None:
+    """T-NB-ZMQ-13: non-loopback zmq+tcp and quote_channel require CURVE keypair."""
+    _bad(_tree({"url": "zmq+tcp://0.0.0.0:7211", "exposure": "lan"}), r"curve is required")
+    _bad(_tree({"url": "zmq+tcp://10.8.0.5:7211", "exposure": "wan", "zmq": {}}), r"curve is required")
+    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "exposure": "lan"}), r"curve is required")
+    _ok(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}))
+
+
+def test_nb_zmq_14_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> None:
+    """T-NB-ZMQ-14: Z85 format, per-strategy dedup, cross-strategy uniqueness, error never echoes key."""
+    bad_key = "not-a-valid-z85-key"
+    msg = _bad(_with(_tree(), strategies={"alpha1": _strategy(zmq_curve_public_keys=[bad_key])}), r"40-character Z85")
+    assert bad_key not in msg
+    msg = _bad(
+        _with(_tree(), strategies={"alpha1": _strategy(zmq_curve_public_keys=[Z85_PUB_A, Z85_PUB_A])}),
+        r"duplicate entry",
+    )
+    assert Z85_PUB_A not in msg
+    msg = _bad(
+        _with(
+            _tree(),
+            strategies={
+                "alpha1": _strategy(zmq_curve_public_keys=[Z85_PUB_A]),
+                "beta2": _strategy(secret=STRAT_SECRET_B, zmq_curve_public_keys=[Z85_PUB_A]),
+            },
+        ),
+        r"strategies\.alpha1",
+    )
+    assert "beta2" in msg and Z85_PUB_A not in msg
+    cfg = _ok(
+        _with(
+            _tree(),
+            strategies={
+                "alpha1": _strategy(zmq_curve_public_keys=[Z85_PUB_A]),
+                "beta2": _strategy(secret=STRAT_SECRET_B, zmq_curve_public_keys=[Z85_PUB_B]),
+            },
+        )
+    )
+    assert cfg.strategies["alpha1"].zmq_curve_public_keys == [Z85_PUB_A]
+
+
+def test_nb_zmq_15_zmq_section_only_on_zmq_tcp() -> None:
+    """T-NB-ZMQ-15: zmq section is allowed exclusively on zmq+tcp listeners."""
+    for listener in (TCP, WS, UNIX, TLS_LAN):
+        _bad(_tree(_with(listener, zmq={})), r"zmq: section not allowed")
+    _bad(_tree(_with(ZMQ_LOOPBACK, tuning={})), r"tuning: section not allowed")
+
+
+def test_nb_zmq_16_endpoint_conflicts_include_zmq_and_quote_channel() -> None:
+    """T-NB-ZMQ-16: port/host conflict detection covers zmq+tcp and zmqpub+tcp."""
+    _bad(_tree(TCP, {"url": "zmq+tcp://127.0.0.1:7201"}), r"conflicts with")
+    _bad(_tree(ZMQ_LOOPBACK, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7211"}), r"conflicts with")
+    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7101"}), r"conflicts with")
+
+
+def test_nb_zmq_17_quote_channel_numeric_bounds() -> None:
+    """T-NB-ZMQ-17: quote_channel validates hb_interval_ms, sndhwm, and max_subscribers ranges."""
+    for bad_qc, match in (
+        ({"hb_interval_ms": 199}, r"hb_interval_ms"),
+        ({"hb_interval_ms": 10001}, r"hb_interval_ms"),
+        ({"sndhwm": 999}, r"sndhwm"),
+        ({"sndhwm": 1000001}, r"sndhwm"),
+        ({"max_subscribers": 0}, r"max_subscribers"),
+        ({"max_subscribers": 2049}, r"max_subscribers"),
+    ):
+        _bad(_tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, **bad_qc}), match)
+
+
+def test_nb_zmq_18_zmq_listener_numeric_and_curve_paths() -> None:
+    """T-NB-ZMQ-18: zmq listener validates sndhwm, rcvhwm, heartbeat_ivl_ms, and CURVE file paths."""
+    for bad_zmq, match in (
+        ({"sndhwm": 0}, r"sndhwm"),
+        ({"rcvhwm": 0}, r"rcvhwm"),
+        ({"heartbeat_ivl_ms": 99}, r"heartbeat_ivl_ms"),
+        ({"curve": {"public_key_file": "", "secret_key_file": "/etc/qgw/k"}}, r"required"),
+        ({"curve": {"public_key_file": "/etc/qgw/..", "secret_key_file": "/etc/qgw/k"}}, r"public_key_file"),
+    ):
+        _bad(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": bad_zmq}), match)
+
+
+def test_nb_zmq_19_missing_pyzmq_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T-NB-ZMQ-19: missing pyzmq fails ZMQ config loading with ConfigError mentioning nb-zmq."""
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "zmq":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    _bad(_tree(ZMQ_LOOPBACK), r"nb-zmq")
+    _bad(_tree(TCP, quote_channel=ZMQ_PUB_LOOPBACK), r"nb-zmq")
+    assert _ok(_tree(TCP)).northbound is not None
 
 
 def test_nb_cfg_26_unix_accepted_on_linux_rejected_on_win32() -> None:

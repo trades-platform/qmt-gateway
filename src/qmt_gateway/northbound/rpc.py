@@ -249,6 +249,14 @@ _SPECS: tuple[NbMethodSpec, ...] = (
         agent="always",
         southbound="light",
     ),
+    NbMethodSpec(
+        "get_quote_channel",
+        w.GetQuoteChannelParams,
+        w.GetQuoteChannelResultDTO,
+        "",
+        "quote",
+        agent="never",
+    ),
     NbMethodSpec("sys.ping", w.SysPingParams, w.SysPingResultDTO, "", "any", priority=True),
 )
 
@@ -417,6 +425,7 @@ class NbRpcDispatcher:
                 "get_sector_stocks": self._get_sector_stocks,
                 "get_divid_factors": self._get_divid_factors,
                 "get_trading_dates": self._get_trading_dates,
+                "get_quote_channel": self._get_quote_channel,
                 "sys.ping": self._sys_ping,
             }
         )
@@ -982,6 +991,12 @@ class NbRpcDispatcher:
             s, NB_METHODS["get_trading_dates"], lambda: svc.get_trading_dates(ctx, p.market, p.start_date, p.end_date)
         )
         return w.GetTradingDatesResultDTO(dates=list(rows))
+
+    async def _get_quote_channel(self, s: NbSession, p: w.GetQuoteChannelParams) -> w.GetQuoteChannelResultDTO:
+        if s.channel_mode != "split" or self.hub.quote_channel is None:
+            raise GatewayError(E_FORBIDDEN, "forbidden")
+        res: w.GetQuoteChannelResultDTO = self.hub.quote_channel.describe_for(s)
+        return res
 
     async def _sys_ping(self, s: NbSession, p: w.SysPingParams) -> w.SysPingResultDTO:
         return w.SysPingResultDTO(server_us=self.hub.clock.now_us())

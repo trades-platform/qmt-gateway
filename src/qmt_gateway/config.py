@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import importlib.util
 import ipaddress
 import os
 import re
@@ -20,7 +21,12 @@ from qmt_gateway.domain.enums import AccountType, InstrumentClass
 from qmt_gateway.domain.money import ratio_str_to_bp, to_e4
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.transport.proxy import ProxySettings, parse_cidrs
-from qmt_gateway.transport.spi import Endpoint, is_canonical_loopback_literal
+from qmt_gateway.transport.spi import (
+    Endpoint,
+    ZmqQuotePublisherSettings,
+    ZmqServerSettings,
+    is_canonical_loopback_literal,
+)
 from qmt_gateway.transport.tls import TlsServerSettings, material_path_error
 from qmt_gateway.transport.unix import UNIX_URL_MAX_BYTES, UnixSettings, validate_unix_endpoint
 from qmt_gateway.transport.ws import WsSettings
@@ -37,8 +43,9 @@ SECRET_MIN_DISTINCT_CHARS = 16
 GATEWAY_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 WORKBENCH_STRATEGY_PREFIX = "wb_"
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+_Z85_KEY_RE = re.compile(r"^[0-9A-Za-z.\-:+=^!/*?&<>()\[\]{}@%$#]{40}$")
 _UNIX_MODE_RE = re.compile(r"0?[0-7]{3}")
-_NB_TCP_LIKE = frozenset({"tcp", "tls", "ws", "wss"})
+_NB_TCP_LIKE = frozenset({"tcp", "tls", "ws", "wss", "zmq+tcp", "zmqpub+tcp"})
 _NB_PLAINTEXT = frozenset({"tcp", "ws"})
 _NB_TLS = frozenset({"tls", "wss"})
 _NB_SECTION_SCHEMES: dict[str, frozenset[str]] = {
@@ -47,6 +54,7 @@ _NB_SECTION_SCHEMES: dict[str, frozenset[str]] = {
     "proxy": frozenset({"ws"}),
     "unix": frozenset({"unix"}),
     "npipe": frozenset({"npipe"}),
+    "zmq": frozenset({"zmq+tcp"}),
     "tuning": frozenset({"tcp", "tls", "ws", "wss"}),
 }
 _TLS_CLIENT_AUTH = ("none", "optional", "required")
@@ -287,6 +295,68 @@ class NbUnixListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True
         return UnixSettings(mode=int(self.mode, 8), allowed_uids=tuple(self.allowed_uids))
 
 
+class NbZmqCurveConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    public_key_file: str
+    secret_key_file: str
+
+
+class NbZmqListenConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    curve: NbZmqCurveConfig | None = None
+    sndhwm: int = 1000
+    rcvhwm: int = 1000
+    heartbeat_ivl_ms: int = 1000
+
+    def to_settings(
+        self,
+        *,
+        hb_timeout_ms: int = 10000,
+        client_curve_keys: tuple[tuple[str, str], ...] = (),
+        listener_id: str = "zmq-nb",
+        pool: str = "local",
+    ) -> ZmqServerSettings:
+        return ZmqServerSettings(
+            public_key_file=self.curve.public_key_file if self.curve is not None else None,
+            secret_key_file=self.curve.secret_key_file if self.curve is not None else None,
+            sndhwm=self.sndhwm,
+            rcvhwm=self.rcvhwm,
+            heartbeat_ivl_ms=self.heartbeat_ivl_ms,
+            hb_timeout_ms=hb_timeout_ms,
+            client_curve_keys=client_curve_keys,
+            listener_id=listener_id,
+            pool=pool,
+        )
+
+
+class NbQuoteChannelConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    url: str
+    exposure: str | None = None
+    curve: NbZmqCurveConfig | None = None
+    sndhwm: int = 10000
+    hb_interval_ms: int = 1000
+    max_subscribers: int = 256
+
+    def endpoint(self) -> Endpoint:
+        return Endpoint.parse(self.url)
+
+    def pool(self) -> str:
+        ep = self.endpoint()
+        return "local" if is_canonical_loopback_literal(ep.host) else "remote"
+
+    def effective_exposure(self) -> str:
+        return self.exposure if self.exposure is not None and self.pool() == "remote" else "local"
+
+    def to_settings(self, *, client_curve_keys: tuple[tuple[str, str], ...] = ()) -> ZmqQuotePublisherSettings:
+        return ZmqQuotePublisherSettings(
+            public_key_file=self.curve.public_key_file if self.curve is not None else None,
+            secret_key_file=self.curve.secret_key_file if self.curve is not None else None,
+            sndhwm=self.sndhwm,
+            hb_interval_ms=self.hb_interval_ms,
+            max_subscribers=self.max_subscribers,
+            client_curve_keys=client_curve_keys,
+            pool=self.pool(),
+        )
+
+
 class NbListenerTuning(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     sndbuf: int = 262144  # [16384, 8388608]
     lo_write_watermark: int = 65536
@@ -295,21 +365,27 @@ class NbListenerTuning(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 class NbListenerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     url: str
-    exposure: str | None = None  # required lan|wan on tls/wss and proxied ws; others are always local
+    exposure: str | None = None  # required lan|wan on tls/wss, proxied ws, non-loopback zmq+tcp; others are local
     tls: NbTlsListenConfig | None = None
     ws: NbWsListenConfig | None = None
     proxy: NbProxyConfig | None = None
     unix: NbUnixListenConfig | None = None
     npipe: NpipeListenConfig | None = None
+    zmq: NbZmqListenConfig | None = None
     tuning: NbListenerTuning | None = None
 
     def endpoint(self) -> Endpoint:
         return Endpoint.parse(self.url)
 
     def pool(self) -> str:
-        """Admission pool (D8): ``remote`` for tls/wss and proxied ws listeners, ``local`` otherwise."""
-        scheme = self.endpoint().scheme
-        return "remote" if scheme in _NB_TLS or (scheme == "ws" and self.proxy is not None) else "local"
+        """Admission pool (D8/Z12): ``remote`` for tls/wss, proxied ws, and non-loopback zmq+tcp."""
+        ep = self.endpoint()
+        scheme = ep.scheme
+        if scheme in _NB_TLS or (scheme == "ws" and self.proxy is not None):
+            return "remote"
+        if scheme == "zmq+tcp" and not is_canonical_loopback_literal(ep.host):
+            return "remote"
+        return "local"
 
     def effective_exposure(self) -> str:
         return self.exposure if self.exposure is not None and self.pool() == "remote" else "local"
@@ -385,6 +461,7 @@ class NorthboundConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     startup_disconnect_grace_s: int = 30
     tls_reload_check_s: int = 60  # 0 = polling off (SIGHUP / API still work)
     tls_reload_timeout_s: int = 10
+    quote_channel: NbQuoteChannelConfig | None = None
 
 
 class StrategyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -394,6 +471,7 @@ class StrategyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     observe_all: bool = False
     allowed_ips: list[str] | None = None  # None = unrestricted; CIDRs or "local"
     tls_client_cert_sha256: list[str] = msgspec.field(default_factory=list)
+    zmq_curve_public_keys: list[str] = msgspec.field(default_factory=list)
     cancel_on_disconnect: bool = False  # requires can_trade
     disconnect_grace_ms: int = 3000  # [500, 600000]
     duplicate_session: str = "reject"  # reject | replace
@@ -422,6 +500,13 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         if self.northbound is not None and self.northbound.gateway_id is not None:
             return self.northbound.gateway_id
         return f"qgw-{self.node_id}"
+
+    def has_zmq_endpoints(self) -> bool:
+        if self.northbound is None:
+            return False
+        if self.northbound.quote_channel is not None:
+            return True
+        return any(lc.url.partition(":")[0].lower() == "zmq+tcp" for lc in self.northbound.listeners)
 
     def secret_values(self) -> tuple[str, ...]:
         """Every configured credential (Agent tokens, strategy secrets, proxy secrets) for redaction (D22)."""
@@ -616,10 +701,47 @@ def _tcp_conflict(a: Endpoint, b: Endpoint) -> bool:
 # ------------------------------------------------------------------------------------- northbound (D6/D19)
 
 
+def _validate_zmq_curve(curve: NbZmqCurveConfig, where: str) -> None:
+    if not curve.public_key_file or not curve.secret_key_file:
+        raise ConfigError(f"{where}: public_key_file and secret_key_file are required")
+    for field_name in ("public_key_file", "secret_key_file"):
+        value = getattr(curve, field_name)
+        if (why := material_path_error(value)) is not None:
+            raise ConfigError(f"{where}.{field_name}: {why}")
+
+
+def _validate_quote_channel(qc: NbQuoteChannelConfig) -> Endpoint:
+    where = "northbound.quote_channel"
+    scheme = qc.url.partition(":")[0].lower()
+    if scheme != "zmqpub+tcp":
+        raise ConfigError(f"{where}.url: unsupported scheme (only zmqpub+tcp is allowed)")
+    ep = _parse_endpoint(qc.url, f"{where}.url")
+    if not _is_canonical_ip_literal(ep.host):
+        raise ConfigError(
+            f"{where}.url: listener host must be a canonical IP literal "
+            "(no host names, non-canonical spellings, IPv4-mapped or zoned IPv6)"
+        )
+    remote = not is_canonical_loopback_literal(ep.host)
+    if qc.exposure is not None and qc.exposure not in _EXPOSURES:
+        raise ConfigError(f"{where}.exposure must be one of local, lan, wan")
+    if remote and qc.exposure not in ("lan", "wan"):
+        raise ConfigError(f"{where}.exposure is required (lan or wan) on non-loopback quote_channel")
+    if not remote and qc.exposure in ("lan", "wan"):
+        raise ConfigError(f"{where}.exposure: loopback quote_channel is always local (lan/wan not allowed)")
+    if remote and qc.curve is None:
+        raise ConfigError(f"{where}.curve is required on non-loopback quote_channel")
+    if qc.curve is not None:
+        _validate_zmq_curve(qc.curve, f"{where}.curve")
+    _check_int_range(f"{where}.hb_interval_ms", qc.hb_interval_ms, 200, 10000)
+    _check_int_range(f"{where}.sndhwm", qc.sndhwm, 1000, 1_000_000)
+    _check_int_range(f"{where}.max_subscribers", qc.max_subscribers, 1, 2048)
+    return ep
+
+
 def _validate_nb_listener(lc: NbListenerConfig, where: str, platform: str) -> Endpoint:
     scheme = lc.url.partition(":")[0].lower()
-    if scheme.startswith("zmq"):
-        raise ConfigError(f"{where}.url: northbound does not support zmq")
+    if scheme.startswith("zmq") and scheme != "zmq+tcp":
+        raise ConfigError(f"{where}.url: unsupported zmq scheme (northbound only supports zmq+tcp)")
     if scheme not in NB_SCHEMES:
         raise ConfigError(f"{where}.url: unsupported northbound scheme (allowed: {', '.join(sorted(NB_SCHEMES))})")
     ep = _parse_endpoint(lc.url, f"{where}.url")
@@ -630,6 +752,7 @@ def _validate_nb_listener(lc: NbListenerConfig, where: str, platform: str) -> En
         "proxy": lc.proxy,
         "unix": lc.unix,
         "npipe": lc.npipe,
+        "zmq": lc.zmq,
         "tuning": lc.tuning,
     }
     for name, section in sections.items():
@@ -645,11 +768,15 @@ def _validate_nb_listener(lc: NbListenerConfig, where: str, platform: str) -> En
         if s in _NB_PLAINTEXT and not is_canonical_loopback_literal(ep.host):
             raise ConfigError(f"{where}.url: plaintext {s}:// listeners must bind 127.0.0.0/8 or ::1")
 
-    remote = s in _NB_TLS or (s == "ws" and lc.proxy is not None)
+    is_loopback = s in _NB_TCP_LIKE and is_canonical_loopback_literal(ep.host)
+    if s == "zmq+tcp" and not is_loopback and (lc.zmq is None or lc.zmq.curve is None):
+        raise ConfigError(f"{where}.zmq.curve is required on non-loopback zmq+tcp:// listeners")
+
+    remote = s in _NB_TLS or (s == "ws" and lc.proxy is not None) or (s == "zmq+tcp" and not is_loopback)
     if lc.exposure is not None and lc.exposure not in _EXPOSURES:
         raise ConfigError(f"{where}.exposure must be one of local, lan, wan")
     if remote and lc.exposure not in ("lan", "wan"):
-        raise ConfigError(f"{where}.exposure is required (lan or wan) on tls/wss and proxied ws listeners")
+        raise ConfigError(f"{where}.exposure is required (lan or wan) on remote listeners")
     if not remote and lc.exposure in ("lan", "wan"):
         raise ConfigError(f"{where}.exposure: this {s}:// listener is always local (lan/wan not allowed)")
 
@@ -713,6 +840,14 @@ def _validate_nb_listener(lc: NbListenerConfig, where: str, platform: str) -> En
 
     if lc.npipe is not None:
         _validate_npipe(lc.npipe, f"{where}.npipe")
+
+    if lc.zmq is not None:
+        zm = lc.zmq
+        if zm.curve is not None:
+            _validate_zmq_curve(zm.curve, f"{where}.zmq.curve")
+        _check_int_range(f"{where}.zmq.sndhwm", zm.sndhwm, 1, 1_000_000)
+        _check_int_range(f"{where}.zmq.rcvhwm", zm.rcvhwm, 1, 1_000_000)
+        _check_int_range(f"{where}.zmq.heartbeat_ivl_ms", zm.heartbeat_ivl_ms, 100, 30000)
 
     if lc.tuning is not None:
         tn = lc.tuning
@@ -843,12 +978,18 @@ def _validate_northbound(cfg: GatewayConfig, agent_eps: list[tuple[str, Endpoint
     for i, lc in enumerate(nb.listeners):
         where = f"northbound.listeners[{i}]"
         nb_eps.append((where, _validate_nb_listener(lc, where, platform)))
+    if nb.quote_channel is not None:
+        nb_eps.append(("northbound.quote_channel", _validate_quote_channel(nb.quote_channel)))
     _check_nb_conflicts(nb_eps, agent_eps)
+    if any(ep.scheme in {"zmq+tcp", "zmqpub+tcp"} for _w, ep in nb_eps):
+        if importlib.util.find_spec("zmq") is None:
+            raise ConfigError("northbound ZMQ endpoints require optional dependency 'pyzmq' (install extra nb-zmq)")
     if nb.listeners and not cfg.strategies:
         raise ConfigError("strategies must be non-empty when northbound.listeners is non-empty")
 
 
 def _validate_strategies(cfg: GatewayConfig) -> None:
+    curve_owners: dict[str, str] = {}
     for n, (sid, st) in enumerate(cfg.strategies.items(), start=1):
         if not STRATEGY_ID_RE.fullmatch(sid):
             raise ConfigError(
@@ -874,6 +1015,20 @@ def _validate_strategies(cfg: GatewayConfig) -> None:
         for j, fp in enumerate(st.tls_client_cert_sha256):
             if not _SHA256_HEX_RE.fullmatch(fp):
                 raise ConfigError(f"{where}.tls_client_cert_sha256[{j}] must be 64 lowercase hex characters")
+        seen_curve: set[str] = set()
+        for j, ckey in enumerate(st.zmq_curve_public_keys):
+            if not _Z85_KEY_RE.fullmatch(ckey):
+                raise ConfigError(f"{where}.zmq_curve_public_keys[{j}] must be a 40-character Z85 public key")
+            if ckey in seen_curve:
+                raise ConfigError(f"{where}.zmq_curve_public_keys[{j}] is a duplicate entry")
+            seen_curve.add(ckey)
+            other_owner = curve_owners.get(ckey)
+            if other_owner is not None:
+                raise ConfigError(
+                    f"{where}.zmq_curve_public_keys[{j}] conflicts with {other_owner} "
+                    "(CURVE public keys must be unique across strategies)"
+                )
+            curve_owners[ckey] = where
         if st.cancel_on_disconnect and not st.can_trade:
             raise ConfigError(f"{where}.cancel_on_disconnect requires can_trade: true")
         _check_int_range(f"{where}.disconnect_grace_ms", st.disconnect_grace_ms, 500, 600000)
@@ -930,6 +1085,8 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
     for i, ep_url in enumerate(cfg.agent_listen.endpoints):
         where = f"agent_listen.endpoints[{i}]"
         ep = _parse_endpoint(ep_url, where)
+        if ep.scheme == "zmq+tcp":
+            raise ConfigError(f"{where}: southbound zmq+tcp was removed; agent_listen.endpoints only accepts tcp/npipe")
         if ep.scheme not in ("tcp", "npipe"):
             # Northbound-only schemes (tls/ws/wss/unix) are never accepted on the Agent link.
             raise ConfigError(f"{where}: agent_listen.endpoints only accepts tcp/npipe")

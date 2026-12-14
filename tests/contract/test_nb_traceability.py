@@ -259,6 +259,40 @@ def _check_dispatch(tmp_path: Path) -> None:
     assert full.kinds("b") == {"missing row": ["T-NB-DDD-02"]} and full.kinds("c") == {"no test": ["T-NB-DDD-02"]}
     tracked = check_repo(tracked_root, _COLLECT)
     assert tracked.mode == TRACKED and tracked.ok and len(tracked.universe) == 20, format_report(tracked)
+    # Archived northbound-protocol-transport + northbound-zmq-transport with T-NB-ZMQ/T-NB-QCH families.
+    arch_root = tmp_path / "archived"
+    arch_tasks = arch_root / "openspec/changes/archive/2026-12-13-northbound-protocol-transport/tasks.md"
+    zmq_tasks = arch_root / "openspec/changes/northbound-zmq-transport/tasks.md"
+    arch_tasks.parent.mkdir(parents=True, exist_ok=True)
+    zmq_tasks.parent.mkdir(parents=True, exist_ok=True)
+    arch_tasks.write_text(_TASKS, encoding="utf-8")
+    zmq_tasks.write_text(
+        "# ZMQ\n- **测试 ID**：`T-NB-ZMQ-<nn>` 与 `T-NB-QCH-<nn>`\n"
+        "- [ ] 1.1 新增 `T-NB-ZMQ-01`（探针）与 `T-NB-QCH-01..02`：\n"
+        "  - `T-NB-QCH-01`：发布端；\n"
+        "  - `T-NB-QCH-02`：心跳；\n"
+        "  验证：`pytest -k \"nb_zmq_01 or nb_qch_01 or nb_qch_02\"` 通过。\n",
+        encoding="utf-8",
+    )
+    (arch_root / DESIGN_MD).parent.mkdir(parents=True, exist_ok=True)
+    (arch_root / DESIGN_MD).write_text(
+        _DOC.replace(
+            "| T-NB-EEE-01、02 | E | 端到端 | 通过 |",
+            "| T-NB-EEE-01、02 | E | 端到端 | 通过 |\n| T-NB-ZMQ-01、QCH-01..02 | C | ZMQ | 通过 |",
+        ),
+        encoding="utf-8",
+    )
+    arch_collect = (
+        _COLLECT
+        + "\ntests/component/test_z.py::test_nb_zmq_01_caps\n"
+        + "tests/component/test_z.py::test_nb_qch_01_pub\n"
+        + "tests/component/test_z.py::test_nb_qch_02_hb\n"
+    )
+    assert check_mode(arch_root) == FULL
+    arch_rep = check_repo(arch_root, arch_collect)
+    assert arch_rep.ok, format_report(arch_rep)
+    assert "T-NB-ZMQ-01" in arch_rep.universe and "T-NB-QCH-02" in arch_rep.universe
+
     assert not check_repo(tracked_root, _BAD_COLLECT).ok
 
 

@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-extras --dev
 
+      - name: Verify --all-extras installs pyzmq
+        run: uv run python -c "import zmq; print(zmq.pyzmq_version(), zmq.zmq_version())"
+
       - name: Ruff lint
         run: uv run ruff check src qmt_agent tests tools
 
@@ -54,10 +57,10 @@ jobs:
           uv build
           uv run python tools/package_agent.py -o dist/qmt_agent.zip
 
-      - name: Verify minimal wheel import (without web extra)
+      - name: Verify minimal wheel import (without web or nb-zmq extras)
         run: |
           WHEEL_PATH=$(ls dist/qmt_gateway-*.whl)
-          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import importlib.util as u, qmt_gateway.web, qmt_gateway.web.__main__ as m; assert u.find_spec('fastapi') is None; assert m.main(['-c', 'unused.yaml']) == 2; from qmt_gateway.service import GatewayService"
+          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import importlib.util as u, sys, qmt_gateway.web, qmt_gateway.web.__main__ as m; assert u.find_spec('fastapi') is None; assert u.find_spec('zmq') is None; assert m.main(['-c', 'unused.yaml']) == 2; from qmt_gateway.service import GatewayService; from qmt_gateway.sdk import GatewayClient; assert 'zmq' not in sys.modules"
 
   web-frontend:
     name: Web Frontend (Node 20)
@@ -332,3 +335,26 @@ jobs:
           uv pip install --python "$PY" "$WHL" "msgspec==0.18.6"
           "$PY" -I -c "import importlib.metadata as m; assert m.version('msgspec') == '0.18.6'"
           (cd "$RUNNER_TEMP" && env -u PYTHONPATH "$PY" -I "$GITHUB_WORKSPACE/smoke/sdk_consumer_smoke.py")
+
+  test-windows-selector:
+    name: Test (windows-latest, py3.12, Selector)
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONFAULTHANDLER: "1"
+      QGW_WIN_LOOP: "selector"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras --dev
+
+      - name: Run Selector loop transport subset (Windows)
+        run: uv run pytest -v -m "not perf" -k "nb_zmq or nb_qch or nb_sdk_zmq or nb_trn or nb_tls or nb_ws or npipe" --durations=20

@@ -122,6 +122,7 @@ class NbSession:
         self.allow_download: bool = False
         self.ctx: CallerContext | None = None
         self.client_max_frame_bytes: int = 33554432
+        self.channel_mode: str = "multiplexed"
         self.last_seq_map: dict[str, int] = {}
         self.seq_epoch: str = ""
         self.activated: bool = False

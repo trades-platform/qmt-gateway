@@ -12,6 +12,7 @@ dependencies = [
 [project.optional-dependencies]
 uvloop = ["uvloop>=0.19; sys_platform != 'win32'"]
 web = ["fastapi>=0.115", "uvicorn>=0.30"]
+nb-zmq = ["pyzmq>=26"]
 
 [project.scripts]
 qmt-gateway = "qmt_gateway.__main__:main"
@@ -64,7 +65,7 @@ packages = ["qmt_gateway"]
 mypy_path = "src:typings"
 
 [[tool.mypy.overrides]]
-module = ["uvloop", "uvloop.*"]
+module = ["zmq", "zmq.*", "uvloop", "uvloop.*"]
 ignore_missing_imports = true
 
 [tool.importlinter]

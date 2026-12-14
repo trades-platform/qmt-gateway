@@ -454,6 +454,20 @@
       "p": "GetTradingDatesResultDTO"
     },
     {
+      "name": "rpc_req_get_quote_channel",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_quote_channel",
+      "p": "GetQuoteChannelParams"
+    },
+    {
+      "name": "rpc_resp_get_quote_channel",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_quote_channel",
+      "p": "GetQuoteChannelResultDTO"
+    },
+    {
       "name": "rpc_req_sys_ping",
       "dir": "c2s",
       "t": "rpc_req",

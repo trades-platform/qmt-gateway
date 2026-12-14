@@ -1,1 +1,1 @@
-{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_INVALID_PARAM","msg":"invalid parameter","data":{"supported":["multiplexed"]}}}
+{"v":1,"t":"auth_fail","ts_us":1765000000000001,"e":{"code":"E_INVALID_PARAM","msg":"invalid parameter","data":{"supported":["multiplexed","split"]}}}

@@ -11,6 +11,7 @@ from typing import Literal
 from qmt_gateway.domain.models import AckPayload, OrderSnapshot, QuoteSnapshot, TradeReport
 from qmt_gateway.domain.nb_wire import AccountStatusDTO
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.transport.spi import ZmqClientSettings
 
 MaybeAwaitable = Awaitable[None] | None
 ResyncReason = Literal["server_resync", "visibility_changed"]
@@ -116,4 +117,5 @@ __all__ = [
     "ResyncReason",
     "TERMINAL_STATES",
     "TlsClientSettings",
+    "ZmqClientSettings",
 ]

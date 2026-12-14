@@ -158,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_entry_config(args.config, extra_secrets=(token,))
     if cfg is None:
         return 2
-    configure_event_loop_policy()
+    configure_event_loop_policy(cfg)
     static_dir = Path(args.static_dir) if args.static_dir else None
     guard = StartupGuard(_PROG)
     try:

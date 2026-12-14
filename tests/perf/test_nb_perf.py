@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import platform
+import struct
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -23,9 +26,12 @@ import pytest
 
 from qmt_gateway.core.event_bus import StoredEvent
 from qmt_gateway.northbound import fanout as fanout_mod
-from qmt_gateway.northbound.session import NbSession
+from qmt_gateway.northbound.limits import SessionLimits
+from qmt_gateway.northbound.session import NbListenerInfo, NbSession, NbState
 from qmt_gateway.protocol.codec import CODEC_JSON, CODEC_MSGPACK
 from qmt_gateway.storage.db import UnitOfWork
+from qmt_gateway.transport.sched import DualPriorityScheduler
+from qmt_gateway.transport.spi import PeerSession, Prio, SessionSecurity, SessionStats
 from qmt_gateway.transport.tls import TlsClientSettings
 from tests.helpers.nb_client import Frame, NbTestClient
 from tests.helpers.nb_harness import STOCK, NbHarness
@@ -400,3 +406,353 @@ async def test_nb_perf_03_replay_throughput_and_quote_fanout_encode_count(
         assert eps > REPLAY_MIN_EPS, f"replay {codec}: {eps:,.0f} events/s"
     # The median of the per-round means: one GC pause inside a single round must not fail the smoke test.
     assert _pct(per_update, 0.5) < FANOUT_PER_UPDATE_LIMIT_S, f"fan-out per update {_ms(_pct(per_update, 0.5))}"
+
+
+# ============================================================================================ T-NB-QCH-30
+
+
+QCH_PERF_SESSIONS = 1000
+QCH_PERF_SYMBOLS = 300
+QCH_PERF_WARMUP = 2
+QCH_PERF_ROUNDS = 5
+
+
+class _PerfPeerSession(PeerSession):
+    """Lightweight in-loop PeerSession exercising real DualPriorityScheduler LO coalescing & wakeups."""
+
+    def __init__(self, idx: int, loop: asyncio.AbstractEventLoop) -> None:
+        self._id = f"perf-{idx}"
+        self._closed = False
+        self._wake = asyncio.Event()
+        self._sched = DualPriorityScheduler(1024 * 1024, 4096, self._wake.set)
+        self._loop = loop
+        self._sec = SessionSecurity(
+            transport="tcp",
+            effective_ip="127.0.0.1",
+            encrypted=False,
+        )
+
+    @property
+    def peer_id(self) -> str:
+        return self._id
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def accepted_mono(self) -> float:
+        return 0.0
+
+    def hi_backlog_bytes(self) -> int:
+        return self._sched.hi_bytes
+
+    def set_max_frame_bytes(self, n: int) -> None:
+        return None
+
+    async def wait_hi_below(self, limit_bytes: int) -> None:
+        return None
+
+    def security(self) -> SessionSecurity:
+        return self._sec
+
+    def stats(self) -> SessionStats:
+        return SessionStats(
+            peer_id=self._id,
+            remote_ip="127.0.0.1",
+            transport_name="tcp",
+            hi_backlog_bytes=self._sched.hi_bytes,
+            lo_keys=len(self._sched.lo),
+            coalesced_total=self._sched.coalesced,
+            lo_evicted_total=self._sched.lo_evicted,
+            frames_in=0,
+            frames_out=0,
+            bytes_in=0,
+            bytes_out=0,
+        )
+
+    def send(self, frame: bytes, prio: Prio = Prio.HI, coalesce_key: str | None = None) -> bool:
+        if self._closed:
+            return False
+        if prio is Prio.HI:
+            return self._sched.push_hi(frame)
+        assert coalesce_key is not None
+        self._sched.push_lo(coalesce_key, frame)
+        return True
+
+    def drop_lo(self, keys: Any) -> int:
+        return self._sched.drop_lo(keys)
+
+    def pause_reading(self) -> None:
+        return None
+
+    def resume_reading(self) -> None:
+        return None
+
+    def close(self, reason: str, terminal: bytes | None = None) -> None:
+        self._closed = True
+
+
+def _attach_perf_sessions(
+    h: NbHarness,
+    *,
+    count: int,
+    syms: list[str],
+    channel_mode: str,
+) -> list[NbSession]:
+    loop = asyncio.get_running_loop()
+    listener = NbListenerInfo(url="tcp://127.0.0.1:0", pool="local")
+    limits = SessionLimits(h.cfg.northbound.session, h.clock)
+    sessions: list[NbSession] = []
+    now = h.clock.mono()
+    for i in range(count):
+        peer = _PerfPeerSession(i, loop)
+        sess = NbSession(peer, listener=listener, clock=h.clock, auth_timeout_s=5.0, limits=limits)
+        sess.strategy_id = f"p{i:04d}"
+        sess.codec = CODEC_MSGPACK
+        sess.channel_mode = channel_mode
+        sess.state = NbState.ACTIVE
+        h.hub.active[sess.strategy_id] = sess
+        h.hub.fanout._index_add(sess, syms)
+        if channel_mode == "split" and h.hub.quote_channel is not None:
+            h.hub.quote_channel.register_session(sess, now)
+        sessions.append(sess)
+    return sessions
+
+
+_TCP_DRAIN_SCRIPT = r"""
+import json, os, selectors, socket, sys
+cfg = json.loads(open(sys.argv[1], encoding="utf-8").read())
+sel = selectors.DefaultSelector()
+socks = []
+for port in cfg["ports"]:
+    s = socket.create_connection(("127.0.0.1", port))
+    s.setblocking(False)
+    sel.register(s, selectors.EVENT_READ)
+    socks.append(s)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+nbytes = 0
+stop_file = cfg["stop_file"]
+try:
+    while not os.path.exists(stop_file):
+        for key, _ in sel.select(0.01):
+            try:
+                while True:
+                    d = key.fileobj.recv(65536)
+                    if not d:
+                        sel.unregister(key.fileobj)
+                        break
+                    nbytes += len(d)
+            except BlockingIOError:
+                pass
+finally:
+    for s in socks:
+        s.close()
+    sel.close()
+sys.stdout.write(f"BYTES={nbytes}\n")
+sys.stdout.flush()
+"""
+
+_ZMQ_SUB_DRAIN_SCRIPT = r"""
+import json, os, sys, zmq
+cfg = json.loads(open(sys.argv[1], encoding="utf-8").read())
+ctx = zmq.Context()
+poller = zmq.Poller()
+socks = []
+for topics in cfg["groups"]:
+    s = ctx.socket(zmq.SUB)
+    s.setsockopt(zmq.LINGER, 0)
+    s.setsockopt(zmq.RCVHWM, 200000)
+    s.connect(cfg["url"])
+    for t in topics:
+        s.setsockopt(zmq.SUBSCRIBE, t.encode("ascii"))
+    poller.register(s, zmq.POLLIN)
+    socks.append(s)
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+received = 0
+stop_file = cfg["stop_file"]
+try:
+    while not os.path.exists(stop_file):
+        evts = dict(poller.poll(10))
+        for s in evts:
+            while True:
+                try:
+                    s.recv(flags=zmq.NOBLOCK)
+                    s.recv(flags=zmq.NOBLOCK)
+                    received += 1
+                except zmq.Again:
+                    break
+finally:
+    for s in socks:
+        s.close(linger=0)
+    ctx.destroy(linger=0)
+sys.stdout.write(f"RECEIVED={received}\n")
+sys.stdout.flush()
+"""
+
+
+@pytest.mark.perf
+async def test_nb_qch_30_split_1000_sessions_cpu_lte_multiplexed(tmp_path: Path) -> None:
+    """T-NB-QCH-30: 1000 split sessions x 300 symbols fan-out with 10 real SUB sockets x 100 tokens
+    achieves publisher CPU <= apples-to-apples real-TCP multiplexed fan-out."""
+    pytest.importorskip("zmq")
+    from tests.helpers.transport_kit import wait_until
+
+    syms = [f"{600000 + k:06d}.SH" for k in range(QCH_PERF_SYMBOLS)]
+    quotes = {"source_agents": ["htsc-01"], "prefill_on_subscribe": False}
+    n_conns = 10
+    per_conn = QCH_PERF_SESSIONS // n_conns
+    len_pack = struct.Struct("!I").pack
+
+    # ---- 1. Multiplexed baseline (1000 sessions x 300 symbols over 10 real TCP sockets drained by subprocess)
+    loop = asyncio.get_running_loop()
+    mux_transports: list[asyncio.Transport] = []
+    mux_servers: list[asyncio.AbstractServer] = []
+    mux_ports: list[int] = []
+
+    class _SinkProto(asyncio.Protocol):
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            mux_transports.append(transport)  # type: ignore[arg-type]
+
+    for _ in range(n_conns):
+        srv = await loop.create_server(_SinkProto, "127.0.0.1", 0)
+        mux_ports.append(srv.sockets[0].getsockname()[1])
+        mux_servers.append(srv)
+
+    tcp_cfg = tmp_path / "tcp_drain.json"
+    tcp_stop = tmp_path / "tcp_drain.stop"
+    tcp_cfg.write_text(json.dumps({"ports": mux_ports, "stop_file": str(tcp_stop)}), encoding="utf-8")
+    tcp_proc = subprocess.Popen(
+        [sys.executable, "-c", _TCP_DRAIN_SCRIPT, str(tcp_cfg)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert tcp_proc.stdout is not None
+        ready = await asyncio.to_thread(tcp_proc.stdout.readline)
+        assert ready.strip() == "READY", f"tcp drain helper failed: {ready!r}"
+        await wait_until(lambda: len(mux_transports) == n_conns, timeout=5.0)
+
+        async with NbHarness(
+            tmp_path / "mux",
+            northbound=UNTHROTTLED,
+            extra={"quotes": quotes},
+        ) as h_mux:
+            mux_sessions = _attach_perf_sessions(h_mux, count=QCH_PERF_SESSIONS, syms=syms, channel_mode="multiplexed")
+
+            def _flush_mux() -> None:
+                for idx, s in enumerate(mux_sessions):
+                    tr = mux_transports[idx // per_conn]
+                    lo = s.peer._sched.lo  # type: ignore[attr-defined]
+                    if lo:
+                        for f in lo.values():
+                            tr.write(len_pack(len(f)) + f)
+                        lo.clear()
+
+            for _ in range(QCH_PERF_WARMUP):
+                _push_round(h_mux, syms)
+                _flush_mux()
+                await asyncio.sleep(0.01)
+            cpu0 = time.process_time()
+            wall0 = time.perf_counter()
+            for _ in range(QCH_PERF_ROUNDS):
+                _push_round(h_mux, syms)
+                _flush_mux()
+                await asyncio.sleep(0)
+            mux_cpu = time.process_time() - cpu0
+            mux_wall = time.perf_counter() - wall0
+            await asyncio.sleep(0.05)
+            h_mux.hub.active.clear()
+            h_mux.hub.fanout._index.clear()
+            h_mux.hub.fanout._mux_index.clear()
+    finally:
+        for tr in mux_transports:
+            tr.close()
+        for srv in mux_servers:
+            srv.close()
+            await srv.wait_closed()
+        tcp_stop.write_text("1", encoding="utf-8")
+        tcp_out, _ = await asyncio.to_thread(tcp_proc.communicate, 10)
+    assert "BYTES=" in tcp_out and int(tcp_out.strip().split("BYTES=", 1)[1]) > 0
+
+    # ---- 2. Split quote channel (1000 sessions x 300 symbols -> 10 real SUB sockets x 100 tokens in subprocess)
+    async with NbHarness(
+        tmp_path / "split",
+        northbound={
+            **UNTHROTTLED,
+            "quote_channel": {
+                "url": "zmqpub+tcp://127.0.0.1:0",
+                "max_subscribers": 64,
+                "sndhwm": 200_000,
+            },
+        },
+        extra={"quotes": quotes},
+    ) as h_split:
+        split_sessions = _attach_perf_sessions(h_split, count=QCH_PERF_SESSIONS, syms=syms, channel_mode="split")
+        assert h_split.hub.quote_channel is not None
+        qc = h_split.hub.quote_channel
+        pub = qc.publisher
+        prefixes = [qc._sessions[s].topic_prefix for s in split_sessions]
+        groups = [prefixes[i * per_conn : (i + 1) * per_conn] for i in range(n_conns)]
+        tcp_url = "tcp://" + pub.bound_address.split("://", 1)[1]
+
+        sub_cfg = tmp_path / "sub_drain.json"
+        sub_stop = tmp_path / "sub_drain.stop"
+        sub_cfg.write_text(
+            json.dumps({"url": tcp_url, "groups": groups, "stop_file": str(sub_stop)}), encoding="utf-8"
+        )
+        sub_proc = subprocess.Popen(
+            [sys.executable, "-c", _ZMQ_SUB_DRAIN_SCRIPT, str(sub_cfg)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert sub_proc.stdout is not None
+            ready = await asyncio.to_thread(sub_proc.stdout.readline)
+            assert ready.strip() == "READY", f"sub drain helper failed: {ready!r}"
+            await wait_until(
+                lambda: pub.active_subscribers == n_conns and len(pub._sub_counts) == QCH_PERF_SESSIONS,  # type: ignore[attr-defined]
+                timeout=10.0,
+            )
+
+            for _ in range(QCH_PERF_WARMUP):
+                _push_round(h_split, syms)
+                await asyncio.sleep(0.01)
+            cpu0 = time.process_time()
+            wall0 = time.perf_counter()
+            for _ in range(QCH_PERF_ROUNDS):
+                _push_round(h_split, syms)
+                await asyncio.sleep(0)
+            split_cpu = time.process_time() - cpu0
+            split_wall = time.perf_counter() - wall0
+            await asyncio.sleep(0.1)
+            snap = pub.metrics_snapshot()
+        finally:
+            sub_stop.write_text("1", encoding="utf-8")
+            sub_out, _ = await asyncio.to_thread(sub_proc.communicate, 10)
+            h_split.hub.active.clear()
+            h_split.hub.fanout._index.clear()
+            h_split.hub.fanout._split_index.clear()
+
+        pub_total = int(snap.get("nb_qch_published_total", 0))
+        drop_total = int(snap.get("nb_qch_dropped_total", 0))
+        expected = (QCH_PERF_WARMUP + QCH_PERF_ROUNDS) * QCH_PERF_SESSIONS * QCH_PERF_SYMBOLS
+        assert pub_total + drop_total == expected
+        assert pub_total >= int(expected * 0.9), f"expected real published frames, got {snap}"
+        assert "RECEIVED=" in sub_out
+        sub_received = int(sub_out.strip().split("RECEIVED=", 1)[1])
+        assert sub_received >= int(pub_total * 0.5), f"expected real SUB reception, got {sub_received}/{pub_total}"
+
+    print(f"\nT-NB-QCH-30 platform: {_platform()}")
+    print(
+        f"T-NB-QCH-30 ({QCH_PERF_SESSIONS} sessions x {QCH_PERF_SYMBOLS} symbols x {QCH_PERF_ROUNDS} rounds, "
+        f"{n_conns} real TCP/SUB sockets): "
+        f"multiplexed cpu={mux_cpu:.3f}s wall={mux_wall:.3f}s; "
+        f"split cpu={split_cpu:.3f}s wall={split_wall:.3f}s (ratio={split_cpu / mux_cpu:.2f}x, "
+        f"sub_received={sub_received})"
+    )
+    assert split_cpu <= mux_cpu, f"split CPU {split_cpu:.3f}s exceeded multiplexed CPU {mux_cpu:.3f}s"
