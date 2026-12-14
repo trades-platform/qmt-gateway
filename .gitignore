@@ -25,6 +25,9 @@ htmlcov/
 *.log
 /data/
 
+# Local runtime state: gateway config with secrets (agent token, workbench token), state DB, logs
+/local/
+
 # Future Rust Cargo build artifacts
 /target/
 
