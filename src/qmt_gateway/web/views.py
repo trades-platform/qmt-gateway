@@ -7,7 +7,7 @@ from typing import Any, Literal
 import msgspec
 
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.domain.models import OrderSnapshot
+from qmt_gateway.domain.models import CreditDebt, OrderSnapshot
 
 WORKBENCH_STRATEGY_ID: str = "wb_probe"
 
@@ -120,6 +120,62 @@ class AccountView(msgspec.Struct, kw_only=True):
 
 class AccountsResp(msgspec.Struct, kw_only=True):
     accounts: list[AccountView]
+
+
+class DebtView(msgspec.Struct, kw_only=True):
+    """Web JSON view mirroring CreditDebt's 17 fields with explicit nulls and zeros (no omit_defaults)."""
+
+    compact_id: str | None = None
+    kind: str
+    symbol: str | None = None
+    name: str | None = None
+    open_date: str | None = None
+    due_date: str | None = None
+    orig_qty: int | None = None
+    remaining_qty: int | None = None
+    orig_amount_e4: int | None = None
+    remaining_amount_e4: int | None = None
+    interest_e4: int | None = None
+    repaid_amount_e4: int | None = None
+    total_interest_e4: int | None = None
+    repaid_interest_e4: int | None = None
+    rate_bp: int | None = None
+    renewal_status: int | None = None
+    defer_times: int | None = None
+
+
+def debt_to_view(d: CreditDebt) -> DebtView:
+    return DebtView(
+        compact_id=d.compact_id,
+        kind=d.kind,
+        symbol=d.symbol,
+        name=d.name,
+        open_date=d.open_date,
+        due_date=d.due_date,
+        orig_qty=d.orig_qty,
+        remaining_qty=d.remaining_qty,
+        orig_amount_e4=d.orig_amount_e4,
+        remaining_amount_e4=d.remaining_amount_e4,
+        interest_e4=d.interest_e4,
+        repaid_amount_e4=d.repaid_amount_e4,
+        total_interest_e4=d.total_interest_e4,
+        repaid_interest_e4=d.repaid_interest_e4,
+        rate_bp=d.rate_bp,
+        renewal_status=d.renewal_status,
+        defer_times=d.defer_times,
+    )
+
+
+class DebtsResp(msgspec.Struct, kw_only=True):
+    account_id: str
+    account_type: Literal["STOCK", "CREDIT"]
+    broker_account_mask: str
+    status: Literal["OK", "STALE", "NOT_CREDIT"]
+    obs_us: int | None
+    age_ms: int | None
+    server_us: int
+    stale_reason: ApiError | None
+    debts: list[DebtView]
 
 
 class CleanupReq(msgspec.Struct, kw_only=True):

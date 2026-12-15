@@ -50,6 +50,7 @@ def _download(p: dict[str, Any]) -> dict[str, Any]:
 DEFAULT_REPLIES: Mapping[str, Payload] = {
     "query_account": lambda p: {
         "account": {"broker_account_id": p["broker_account_id"], "account_type": p["account_type"]},
+        **({"debts": []} if p.get("include_debts") else {}),
         "aseq_at": 0,
     },
     "query_positions": lambda p: {"positions": [], "aseq_at": 0},

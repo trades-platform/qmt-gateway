@@ -94,17 +94,16 @@ class ScriptedAgent:
             elif env.m == "query_positions":
                 self.send(t=MSG_RPC_RESP, id=env.id, p={"positions": [], "aseq_at": 0})
             elif env.m == "query_account":
-                self.send(
-                    t=MSG_RPC_RESP,
-                    id=env.id,
-                    p={
-                        "account": {
-                            "broker_account_id": p["broker_account_id"],
-                            "account_type": p["account_type"],
-                        },
-                        "aseq_at": 0,
+                resp_p: dict[str, Any] = {
+                    "account": {
+                        "broker_account_id": p["broker_account_id"],
+                        "account_type": p["account_type"],
                     },
-                )
+                    "aseq_at": 0,
+                }
+                if p.get("include_debts"):
+                    resp_p["debts"] = []
+                self.send(t=MSG_RPC_RESP, id=env.id, p=resp_p)
             elif env.m == "place_order":
                 self.send(
                     t=MSG_RPC_RESP,

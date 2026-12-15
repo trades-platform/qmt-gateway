@@ -58,7 +58,7 @@ function toColumns(cols: readonly ColSpec[]): Column<RowVM>[] {
 }
 
 /** 工具栏（行数 / 汇总 / 芯片 / 排序 / 检索，flex:none 永不随表格滚动）+ 唯一滚动视口 .table-scroll。 */
-function TableView({
+export function TableView({
   vm,
   leading,
   above,

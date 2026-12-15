@@ -689,7 +689,7 @@ export { virtualWindow, VT_OVERSCAN, VT_ROW_H, VT_THRESHOLD } from "./virtual";
 
 /* ---------- 探针构造器 ---------- */
 
-type Parts = { kpis: StatItem[]; tabs: SubTabVM[] };
+export type Parts = { kpis: StatItem[]; tabs: SubTabVM[] };
 type Builder = (r: unknown, ctx: BuildCtx, resp: ProbeResp) => Parts;
 
 function single(body: BodyVM, kpis: StatItem[] = [], label = "结果"): Parts {
@@ -1268,7 +1268,16 @@ function repaidCell(x: Rec, key: string, gap: number | null, what: string): Cell
 const balGap = (x: Rec) => debtIdentityGap(x, "orig_amount_e4", "repaid_amount_e4", "remaining_amount_e4");
 const feeGap = (x: Rec) => debtIdentityGap(x, "total_interest_e4", "repaid_interest_e4", "interest_e4");
 
-function buildDebts(r: unknown): Parts {
+export const MISSING_RATE_HINT = "柜台未提供（单位保护/旧 Agent），不推测";
+
+function debtRateCell(v: unknown): Cell {
+  if (v === null || v === undefined) {
+    return { text: "--", title: MISSING_RATE_HINT };
+  }
+  return bpCell(v);
+}
+
+export function buildDebts(r: unknown): Parts {
   if (!isRecord(r)) return unrecognized();
   const rows = asRows(r["debts"]);
   let fin = 0;
@@ -1282,11 +1291,14 @@ function buildDebts(r: unknown): Parts {
   const interest = sumInt(rows, "interest_e4");
   let rateLo = Infinity;
   let rateHi = -Infinity;
+  let missingRate = 0;
   for (const x of rows) {
     const rate = num(x["rate_bp"]);
     if (rate !== null && Number.isSafeInteger(rate)) {
       if (rate < rateLo) rateLo = rate;
       if (rate > rateHi) rateHi = rate;
+    } else if (rate === null) {
+      missingRate += 1;
     }
   }
   const hasRate = rateLo <= rateHi;
@@ -1308,7 +1320,7 @@ function buildDebts(r: unknown): Parts {
       { id: "total_interest_e4", title: "合约息费(元)", numeric: true, width: 112, cell: (x) => amt(x["total_interest_e4"]) },
       { id: "repaid_interest_e4", title: "已还息费(元)", numeric: true, width: 112, cell: (x) => repaidCell(x, "repaid_interest_e4", feeGap(x), "息费") },
       { id: "interest_e4", title: "未还息费(元)", numeric: true, width: 112, cell: (x) => amt(x["interest_e4"]) },
-      { id: "rate_bp", title: "年利率", hint: "合约年化利率（bp 整数，329 = 3.29%）", numeric: true, width: 80, cell: (x) => bpCell(x["rate_bp"]) },
+      { id: "rate_bp", title: "年利率", hint: "合约年化利率（bp 整数，329 = 3.29%）", numeric: true, width: 80, cell: (x) => debtRateCell(x["rate_bp"]) },
       { id: "defer_times", title: "展期次数", numeric: true, width: 80, cell: (x) => intCell(x["defer_times"]) },
       { id: "renewal_status", title: "展期状态", width: 96, cell: (x) => enumCell(QMT_COMPACT_RENEWAL_STATUS, x["renewal_status"], { as: "tag" }) },
     ],
@@ -1328,6 +1340,7 @@ function buildDebts(r: unknown): Parts {
         ...(hasRate
           ? [stat("年利率", "rate_bp", { text: rateLo === rateHi ? fmtBp(rateLo) : `${fmtBp(rateLo)} ~ ${fmtBp(rateHi)}` })]
           : []),
+        ...(missingRate > 0 ? [stat("缺利率", "rate_bp=null", { text: `${missingRate} 条`, title: MISSING_RATE_HINT })] : []),
         ...(anomalies > 0 ? [stat("对账异常", "合约 = 已还 + 未还", { text: `${anomalies} 条`, tone: "warn" })] : []),
       ],
       empty: "无两融负债",

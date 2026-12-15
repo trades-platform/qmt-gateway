@@ -16,6 +16,7 @@ from qmt_agent.constants import (
     PROTOCOL_VERSION,
 )
 from qmt_agent.methods import (
+    DEBTS_SRC_LEGACY,
     DEBTS_SRC_UNCLOSED,
     RpcError,
     _etf_missing_name_symbols,
@@ -123,12 +124,13 @@ class _FakeLog(object):
 
 
 class _FakeBackend(object):
-    def __init__(self, account_rows=(), debt_rows=()):
+    def __init__(self, account_rows=(), debt_rows=(), debt_source=DEBTS_SRC_UNCLOSED):
         self.account_rows = list(account_rows)
         self.debt_rows = list(debt_rows)
+        self._debt_source = debt_source
 
     def credit_debts_source(self):
-        return DEBTS_SRC_UNCLOSED
+        return self._debt_source
 
     def get_trade_detail_data(self, broker_account_id, account_type, kind):
         return list(self.account_rows) if kind == "ACCOUNT" else []
@@ -706,6 +708,43 @@ class TestAgentCore(unittest.TestCase):
             },
         )
         self.assertEqual(rt.alerts, [])
+
+    def test_i34_m_query_account_debts_degraded_per_call_and_non_degraded_modes(self):
+        params = {"broker_account_id": "8880002", "account_type": "CREDIT", "include_debts": True}
+
+        # 1. legacy_compact with empty rows -> debts_degraded=True on EVERY call (not limited by one-shot notes)
+        acct_row = {"broker_account_id": "8880002", "account_type": "CREDIT"}
+        rt_leg = _FakeRt(_FakeBackend([acct_row], [], DEBTS_SRC_LEGACY))
+        out1 = m_query_account(rt_leg, params)
+        out2 = m_query_account(rt_leg, params)
+        self.assertTrue(out1.get("debts_degraded"))
+        self.assertTrue(out2.get("debts_degraded"))
+        self.assertEqual(len(rt_leg.alerts), 1)  # alert stays one-shot while flag is emitted every call
+
+        # 2. empty_with_debt -> debts_degraded=True on EVERY call (even on modern source)
+        acct_with_debt = {"broker_account_id": "8880002", "account_type": "CREDIT", "fin_debt": 100.0}
+        rt_emp = _FakeRt(_FakeBackend([acct_with_debt], [], DEBTS_SRC_UNCLOSED))
+        self.assertTrue(m_query_account(rt_emp, params).get("debts_degraded"))
+        self.assertTrue(m_query_account(rt_emp, params).get("debts_degraded"))
+
+        # 3. shape_drift -> debts_degraded=True on EVERY call
+        rt_drift = _FakeRt(_FakeBackend([], [_HostObj(unknown_field=123)], DEBTS_SRC_UNCLOSED))
+        self.assertTrue(m_query_account(rt_drift, params).get("debts_degraded"))
+        self.assertTrue(m_query_account(rt_drift, params).get("debts_degraded"))
+
+        # 4. rate_out_of_range & identity_mismatch -> MUST NOT set debts_degraded (preserve rows for display)
+        bad_rate_and_id = _UnclosedCompact(m_dYearRate=3.29, m_dRealCompactBalance=7999.98)
+        rt_ok = _FakeRt(_FakeBackend([], [bad_rate_and_id], DEBTS_SRC_UNCLOSED))
+        out_ok = m_query_account(rt_ok, params)
+        self.assertNotIn("debts_degraded", out_ok)
+        self.assertEqual(len(out_ok["debts"]), 1)
+
+        # 5. Confirmed empty on modern source with zero debt -> NOT degraded
+        acct_zero = {"broker_account_id": "8880002", "account_type": "CREDIT", "total_debt": 0.0}
+        rt_zero = _FakeRt(_FakeBackend([acct_zero], [], DEBTS_SRC_UNCLOSED))
+        out_zero = m_query_account(rt_zero, params)
+        self.assertNotIn("debts_degraded", out_zero)
+        self.assertEqual(out_zero["debts"], [])
 
 
 class TestRealBackendCancelArgOrder(unittest.TestCase):

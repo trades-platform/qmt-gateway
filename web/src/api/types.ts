@@ -83,6 +83,40 @@ export interface AccountView {
   readiness: Readiness;
 }
 
+export interface DebtView {
+  compact_id: string | null;
+  kind: "FIN" | "SLO" | string;
+  symbol: string | null;
+  name: string | null;
+  open_date: string | null;
+  due_date: string | null;
+  orig_qty: number | null;
+  remaining_qty: number | null;
+  orig_amount_e4: E4 | null;
+  remaining_amount_e4: E4 | null;
+  interest_e4: E4 | null;
+  repaid_amount_e4: E4 | null;
+  total_interest_e4: E4 | null;
+  repaid_interest_e4: E4 | null;
+  rate_bp: Bp | null;
+  renewal_status: number | null;
+  defer_times: number | null;
+}
+
+export type DebtsStatus = "OK" | "STALE" | "NOT_CREDIT";
+
+export interface DebtsResp {
+  account_id: string;
+  account_type: "STOCK" | "CREDIT";
+  broker_account_mask: string;
+  status: DebtsStatus;
+  obs_us: Us | null;
+  age_ms: number | null;
+  server_us: Us;
+  stale_reason: ApiError | null;
+  debts: DebtView[];
+}
+
 export interface CleanupResp {
   strategy_id: "wb_probe";
   cancelled: { order_uid: number; account_id: string; cancel_state: string }[];
