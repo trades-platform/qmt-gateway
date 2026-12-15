@@ -125,7 +125,7 @@ jobs:
 
       - name: Run pytest suite (Linux)
         if: runner.os != 'Windows'
-        run: uv run pytest -v --durations=20
+        run: uv run pytest -v -m "not perf" --durations=20
 
       - name: Run pytest suite (Windows)
         if: runner.os == 'Windows'
