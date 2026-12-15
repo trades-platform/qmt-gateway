@@ -299,8 +299,12 @@ class _Gateway:
             await self.service.stop(grace_s=0.2)
             self.service = None
 
-    async def restart(self) -> None:
+    async def restart(self, *wait_backoff: GatewayClient) -> None:
         await self.stop()
+        if wait_backoff:
+            # Wait for connected SDK clients to finish receiving bye:server_stop and tearing down
+            # (including SeqStore's worker-thread fsync/os.replace) before starting the new Gateway.
+            await wait_until(lambda: all(c.state is ClientState.BACKOFF for c in wait_backoff))
         await self.start()
 
     @property
@@ -802,7 +806,7 @@ async def _story(tmp_path: Path, leg: _Leg, *, strategies: Mapping[str, Mapping[
 
         # ---- Gateway restart (same DB file, same listener address); C is filled while the SDK is reconnecting
         head2 = rec2.last()
-        await gw.restart()
+        await gw.restart(c2)
         assert gw.svc.seq_epoch == epoch and gw.svc.event_cursor(STOCK)[0] == head2
         assert c2.state is ClientState.BACKOFF and rec2.states[-1] == (ClientState.BACKOFF, "bye:server_stop")
         gw.broker.fill(gw.sysid(uid_c), 400)
@@ -1052,7 +1056,7 @@ async def test_nb_e2e_08_gateway_restart_startup_grace_cancel(tmp_path: Path) ->
         sysid = gw.sysid(uid)
         seen = rec.last()
 
-        await gw.restart()  # server_stop never arms the disconnect grace; the new process arms the startup grace
+        await gw.restart(cli)  # server_stop never arms the disconnect grace; the new process arms the startup grace
         assert cli.state is ClientState.BACKOFF and broker.cancels == []
         timer = gw.nb.hub.policy.timer(COD)
         assert timer is not None and timer.kind == "startup" and timer.deadline - timer.armed_mono == startup_grace_s
@@ -1102,9 +1106,10 @@ async def test_nb_e2e_09_full_prune_restart_sdk_continues_seq(tmp_path: Path) ->
         gw.clock.advance(86_400)
         deleted = await gw.svc._app.bus.prune_before_trading_day(gw.clock.trading_day())
         assert deleted == head - 1 and gw.own_seqs() == [head]
-        await gw.restart()
+        await gw.restart(cli)
         # The head survived in the watermark row; the restart's reconciliation expires yesterday's open order B as
         # the next event — produced while the SDK is still reconnecting.
+        assert cli.state is ClientState.BACKOFF
         assert gw.svc.event_cursor(STOCK) == (head + 1, head) and gw.own_seqs() == [head, head + 1]
         assert gw.order(uid_b).state.value == "EXPIRED"
 
@@ -1155,6 +1160,7 @@ async def test_nb_e2e_10_cancel_all_response_lost_unknown_not_resent(tmp_path: P
         # Executed by the Gateway: A was cancelled at the counter.
         await wait_until(lambda: gw.order(uid_a).state.value == "CANCELLED")
         assert len(broker.cancels_of(gw.sysid(uid_a))) == 1
+        await wait_until(lambda: cli.state is ClientState.BACKOFF)
 
         await _live(cli, clock)
         await wait_until(lambda: rec.state_of(uid_a) == "CANCELLED")  # the caller learns it from the replay
@@ -1204,6 +1210,7 @@ async def test_nb_e2e_11_cancel_order_retry_same_key_returns_first_cancel_uid(tm
         await wait_until(lambda: len(broker.cancels_of(sysid)) == 1)
         ((first_uid, stored_ccid, source),) = _cancel_rows(gw, uid)
         assert stored_ccid == ccid and source == "STRATEGY" and gw.order(uid).state.value != "CANCELLED"
+        await wait_until(lambda: cli.state is ClientState.BACKOFF)
 
         await _live(cli, clock)
         res = await cli.cancel_order(account_id=STOCK, order_uid=uid, client_cancel_id=ccid)  # retry, same key
