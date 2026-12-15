@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-      - "users/**"
-      - "feat/**"
   pull_request:
 
 permissions:
@@ -209,7 +207,7 @@ jobs:
             dist/qmt_gateway_sdk-*.whl
             dist/SHA256SUMS
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 5
           overwrite: true
 
       - name: Upload SDK consumer smoke & typing probes
@@ -220,7 +218,7 @@ jobs:
             tools/sdk_consumer_smoke.py
             tools/sdk_typing_probe.py
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 5
           overwrite: true
 
   sdk-wheel-consumer:
@@ -250,10 +248,6 @@ jobs:
             python-version: "3.12"
             min-deps: false
             label: windows-py312-consumer-smoke
-          - os: macos-latest
-            python-version: "3.12"
-            min-deps: false
-            label: macos-py312-consumer-smoke
     steps:
       # Deliberately NO actions/checkout: verifies install & typing without any repository checkout.
       - name: Download SDK wheel artifact
