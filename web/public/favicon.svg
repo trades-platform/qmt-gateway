@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="QMT Gateway">
+  <!-- Full-bleed dark squircle for sharp contrast on light and dark browser tabs -->
+  <rect x="0" y="0" width="32" height="32" rx="7" fill="#0d1117"/>
+  <rect x="1" y="1" width="30" height="30" rx="6" fill="none" stroke="#2b3138" stroke-width="2"/>
+
+  <!-- Bold split gateway arches aligned to odd 32px coordinates (exact 1px pixels at 16x16) -->
+  <g fill="none" stroke="#58a6ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 7 11 V 7 Q 7 5 9 5 H 23 Q 25 5 25 7 V 11"/>
+    <path d="M 7 21 V 25 Q 7 27 9 27 H 23 Q 25 27 25 25 V 21"/>
+  </g>
+
+  <!-- High-contrast quantitative pulse aligned to y=17 baseline for sharp 16px horizontal trace -->
+  <path d="M 4 17 H 9.5 L 12 21 L 16 10 L 20 20 L 22 17 H 26"
+        fill="none" stroke="#e6edf3" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Restrained semantic accents: red breakout peak (up) and green healthy egress (ok) -->
+  <circle cx="16" cy="10" r="2.3" fill="#f0334b"/>
+  <circle cx="27" cy="17" r="2.5" fill="#3fb950"/>
+</svg>

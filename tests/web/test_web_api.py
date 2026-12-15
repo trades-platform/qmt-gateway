@@ -113,6 +113,25 @@ async def test_web_09_static_spa_fallback_traversal_and_unbuilt_hint(
         assert "frontend not built: npm --prefix web ci && npm --prefix web run build" in r_root.text
 
 
+async def test_web_09_static_svg_icons_served_without_auth(wb_env: WorkbenchEnv, tmp_path: Path) -> None:
+    """GET /favicon.svg and /icon.svg serve SVG files from static_dir with 200 and without Bearer auth."""
+    public_dir = Path(__file__).resolve().parents[2] / "web" / "public"
+    icon_dist = tmp_path / "icon_dist"
+    icon_dist.mkdir()
+    (icon_dist / "index.html").write_text("<!doctype html><html><body>WORKBENCH_SPA</body></html>", encoding="utf-8")
+    for name in ("favicon.svg", "icon.svg"):
+        (icon_dist / name).write_bytes((public_dir / name).read_bytes())
+
+    app = create_app(wb_env.svc, token=WEB_TOKEN, static_dir=icon_dist)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        for path in ("/favicon.svg", "/icon.svg"):
+            r = await c.get(path)
+            assert r.status_code == 200
+            assert r.headers["content-type"].startswith("image/svg+xml")
+            assert "<svg" in r.text and "</svg>" in r.text
+            assert "WORKBENCH_SPA" not in r.text
+
+
 # ---- Opus Phase 2A Review Regressions (P2-2, P2-8, P2-9) ----
 
 
