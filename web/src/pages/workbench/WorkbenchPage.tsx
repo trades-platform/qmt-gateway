@@ -15,6 +15,7 @@ import { HistChart } from "./bench/HistChart";
 import { L1Metrics } from "./bench/L1Metrics";
 import { SeqChart } from "./bench/SeqChart";
 import { StatsGrid } from "./bench/StatsGrid";
+import { CreditDebtsSection } from "./credit/CreditDebtsSection";
 import { OrderLoopCard } from "./inspector/OrderLoopCard";
 import { ProbeList, type ProbeSelection } from "./inspector/ProbeList";
 import { ResultPane, type RightLayout } from "./inspector/ResultPane";
@@ -201,12 +202,18 @@ function BenchSection({ visible }: { visible: boolean }): ReactNode {
   );
 }
 
-type Mode = "inspector" | "bench";
+type Mode = "inspector" | "bench" | "credit";
 
-/** §7.1：?mode=inspector|bench（默认 inspector）；两模式同时挂载、CSS 隐藏，切换不丢结果。 */
+function parseMode(raw: string | null): Mode {
+  if (raw === "bench") return "bench";
+  if (raw === "credit") return "credit";
+  return "inspector";
+}
+
+/** §7.1：?mode=inspector|bench|credit（默认 inspector）；三模式同时挂载、CSS 隐藏，切换不丢结果。 */
 export function WorkbenchPage(): ReactNode {
   const [searchParams, setSearchParams] = useSearchParams();
-  const mode: Mode = searchParams.get("mode") === "bench" ? "bench" : "inspector";
+  const mode: Mode = parseMode(searchParams.get("mode"));
 
   return (
     <div className="wb">
@@ -215,6 +222,7 @@ export function WorkbenchPage(): ReactNode {
           options={[
             { value: "inspector", label: "模式 1 · 点测与闭环" },
             { value: "bench", label: "模式 2 · 延时基准" },
+            { value: "credit", label: "模式 3 · 信用负债" },
           ]}
           value={mode}
           onChange={(m) => setSearchParams({ mode: m }, { replace: true })}
@@ -223,6 +231,7 @@ export function WorkbenchPage(): ReactNode {
       </div>
       <InspectorSection visible={mode === "inspector"} />
       <BenchSection visible={mode === "bench"} />
+      <CreditDebtsSection visible={mode === "credit"} />
     </div>
   );
 }

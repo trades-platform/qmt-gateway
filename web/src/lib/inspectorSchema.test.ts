@@ -676,7 +676,8 @@ describe("持仓 / 负债 / 资金", () => {
     expect(cell(t, 0, "open_date")).toEqual({ text: "2026-11-01", title: "20261101" });
     expect(cell(t, 1, "open_date").text).toBe("--");
     expect(filterRows(t.rows, "", t.chips!.find((c) => c.id === "SLO"))).toHaveLength(1);
-    expect(t.stats.map((s) => s.value.text)).toEqual(["1 / 1", "10,000.00", "150.00"]);
+    expect(t.stats.map((s) => s.value.text)).toEqual(["1 / 1", "10,000.00", "150.00", "2 条"]);
+    expect(t.stats[3]!.label).toBe("缺利率");
   });
 
   it("query_account STOCK：仅基础资产，未知键进入「其他字段」", () => {

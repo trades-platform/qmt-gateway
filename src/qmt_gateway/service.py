@@ -443,6 +443,11 @@ class GatewayService:
         ctx.check_account(account_id)
         return self._app.cache.peek_debts(self._app.router.get(account_id), max_age_ms)
 
+    def debts_snapshot(self, ctx: CallerContext, account_id: str) -> tuple[list[CreditDebt], int] | None:
+        """Last cached ``(debts, obs_us)`` regardless of TTL (``None`` = never fetched; STOCK = ``([], 0)``)."""
+        ctx.check_account(account_id)
+        return self._app.cache.debts_snapshot(self._app.router.get(account_id))
+
     async def reconcile(self, ctx: CallerContext, account_id: str) -> ReconResult:
         ctx.check_account(account_id)
         acct = self._app.router.get(account_id)

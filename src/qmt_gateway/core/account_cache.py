@@ -11,11 +11,13 @@ from typing import Any, TypeVar
 import msgspec
 
 from qmt_gateway.clock import Clock, SystemClock
+from qmt_gateway.constants import E_AGENT_DEGRADED
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
 from qmt_gateway.domain.money import float_ratio_to_bp, float_to_e4
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerAccountDTO, BrokerDebtDTO, BrokerPositionDTO
 
 AgentRpcCaller = Callable[[AccountRef, str, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -301,6 +303,31 @@ class AccountCache:
             return e.asset.maintenance_ratio_bp
         return None
 
+    def _convert_debts(self, acct: AccountRef, res: dict[str, Any]) -> list[BrokerDebtDTO]:
+        if not isinstance(res, dict):
+            raise GatewayError(
+                E_AGENT_DEGRADED,
+                f"agent query_account returned invalid payload for {acct.account_id}",
+            )
+        if res.get("debts_degraded"):
+            raise GatewayError(
+                E_AGENT_DEGRADED,
+                f"agent reported degraded credit debts for {acct.account_id}",
+            )
+        raw_debts = res.get("debts")
+        if not isinstance(raw_debts, list):
+            raise GatewayError(
+                E_AGENT_DEGRADED,
+                f"agent query_account response missing debts list for {acct.account_id}",
+            )
+        try:
+            return [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in raw_debts]
+        except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError) as exc:
+            raise GatewayError(
+                E_AGENT_DEGRADED,
+                f"agent returned malformed debt row for {acct.account_id}: {exc}",
+            ) from None
+
     async def refresh(self, acct: AccountRef) -> None:
         if self._rpc_caller is None:
             return
@@ -309,7 +336,7 @@ class AccountCache:
         if "account" in res_acc:
             dto_acc = msgspec.convert(res_acc["account"], BrokerAccountDTO, strict=False)
             self.update_asset(acct, dto_acc)
-        if include_debts and "debts" in res_acc:
+        if include_debts and isinstance(res_acc.get("debts"), list) and not res_acc.get("debts_degraded"):
             debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res_acc["debts"]]
             self.replace_debts(acct, debt_dtos)
 
@@ -326,7 +353,11 @@ class AccountCache:
         )
         dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
         self.update_asset(acct, dto)
-        if "debts" in res:
+        if (
+            acct.account_type is AccountType.CREDIT
+            and isinstance(res.get("debts"), list)
+            and not res.get("debts_degraded")
+        ):
             self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
 
     async def _fetch_positions(self, acct: AccountRef) -> list[Position]:
@@ -338,10 +369,10 @@ class AccountCache:
     async def _fetch_debts(self, acct: AccountRef) -> list[CreditDebt]:
         assert self._rpc_caller is not None
         res = await self._rpc_caller(acct, "query_account", {"include_debts": True})
-        if "account" in res:
+        if isinstance(res, dict) and isinstance(res.get("account"), dict):
             dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
             self.update_asset(acct, dto)
-        debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res.get("debts", [])]
+        debt_dtos = self._convert_debts(acct, res)
         return self.replace_debts(acct, debt_dtos)
 
     def _age_ms(self, obs_us: int) -> int:
@@ -369,6 +400,18 @@ class AccountCache:
         if e is None or e.debts_obs_us == 0 or self._age_ms(e.debts_obs_us) > max_age_ms:
             return None
         return list(e.debts)
+
+    def debts_snapshot(self, acct: AccountRef) -> tuple[list[CreditDebt], int] | None:
+        """Return the last cached ``(debts_copy, obs_us)`` regardless of TTL.
+
+        ``STOCK`` accounts return ``([], 0)``; ``CREDIT`` accounts that have never been fetched return ``None``.
+        """
+        if acct.account_type is not AccountType.CREDIT:
+            return ([], 0)
+        e = self._entries.get(acct.account_id)
+        if e is None or e.debts_obs_us == 0:
+            return None
+        return (list(e.debts), e.debts_obs_us)
 
     async def get_asset(self, acct: AccountRef, max_age_ms: int = 1000) -> StockAsset | CreditAsset:
         e = self._entry(acct.account_id)

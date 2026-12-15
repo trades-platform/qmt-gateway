@@ -599,9 +599,37 @@ def m_query_account(rt, p):
             out["debts"] = kept
             if dropped > 0:
                 out["debts_closed_dropped"] = dropped
+            if _is_credit_debts_degraded(rt.backend, raw_debts, debts, account):
+                out["debts_degraded"] = True
         else:
             out["debts"] = []
     return out
+
+
+def _is_credit_debts_degraded(backend, raw_rows, rows, account):
+    """Per-call check (independent of one-shot alert notes) for unreliable credit-debt payloads (#34 D1-2).
+
+    Only structural / empty-fallback modes set ``debts_degraded``:
+    - legacy COMPACT fallback returning no rows
+    - empty rows while the account reports outstanding debt (total_debt / fin_debt / slo_debt > 0)
+    - non-empty rows mapping neither remaining balance nor remaining volume (shape_drift)
+    ``rate_out_of_range`` and ``identity_mismatch`` intentionally stay False so contract rows remain visible.
+    """
+    src = getattr(backend, "credit_debts_source", None)
+    src_val = src() if callable(src) else None
+    if src_val == DEBTS_SRC_LEGACY and not raw_rows:
+        return True
+    if (
+        not raw_rows
+        and isinstance(account, dict)
+        and any((account.get(k) or 0) > 0 for k in ("total_debt", "fin_debt", "slo_debt"))
+    ):
+        return True
+    if raw_rows and not any(
+        r.get("real_compact_balance") is not None or r.get("real_compact_vol") is not None for r in rows
+    ):
+        return True
+    return False
 
 
 def _note_credit_debts(rt, raw_rows, rows, account=None, kept=None):

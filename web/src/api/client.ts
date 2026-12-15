@@ -6,6 +6,7 @@ import type {
   BenchStartReq,
   BenchView,
   CleanupResp,
+  DebtsResp,
   HealthView,
   LoopStartReq,
   LoopView,
@@ -84,13 +85,19 @@ export interface ApiResult<T> {
   raw: string;
 }
 
-export async function request<T>(method: string, path: string, body?: unknown): Promise<ApiResult<T>> {
+export async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<ApiResult<T>> {
   const headers: Record<string, string> = { ...authHeaders() };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   const raw = await res.text();
   if (!res.ok) {
@@ -113,8 +120,8 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   return { data: JSON.parse(raw) as T, raw };
 }
 
-async function getJson<T>(path: string): Promise<T> {
-  return (await request<T>("GET", path)).data;
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return (await request<T>("GET", path, undefined, signal)).data;
 }
 
 async function postJson<T>(path: string, body: unknown): Promise<T> {
@@ -125,6 +132,11 @@ export const api = {
   health: () => getJson<HealthView>("/health"),
   agents: () => getJson<{ agents: AgentView[] }>("/agents"),
   accounts: () => getJson<{ accounts: AccountView[] }>("/accounts"),
+  debts: (accountId: string, opts?: { refresh?: boolean; signal?: AbortSignal }) =>
+    getJson<DebtsResp>(
+      `/debts?account_id=${encodeURIComponent(accountId)}&refresh=${opts?.refresh ? 1 : 0}`,
+      opts?.signal,
+    ),
   cleanup: (accountId: string | null) => postJson<CleanupResp>("/workbench/cleanup", { account_id: accountId }),
   probes: () => getJson<{ probes: ProbeDef[] }>("/workbench/probes"),
   /** 保留 raw 供「原始 JSON」查看器展示收到的原文。 */

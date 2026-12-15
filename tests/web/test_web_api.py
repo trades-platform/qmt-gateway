@@ -617,3 +617,400 @@ async def test_probe_symbol_name_enrichment_and_skip_when_present() -> None:
     )
     assert r_dl.result["names"] == {"000001.SZ": "平安银行"}
 
+
+# ---- Issue #34: GET /api/v1/debts ----
+
+
+async def test_web_debts_endpoint_cache_refresh_stale_errors_and_masking(
+    wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /api/v1/debts covers 422/404/STOCK/cache hit/refresh=1/offline STALE/503/504/403 and masks account."""
+    from qmt_gateway.constants import (
+        E_ACCOUNT_NOT_READY,
+        E_AGENT_OFFLINE,
+        E_FORBIDDEN,
+        E_TIMEOUT,
+    )
+    from qmt_gateway.domain.enums import AccountReadiness, AccountType
+    from qmt_gateway.domain.models import CreditDebt
+    from qmt_gateway.errors import GatewayError
+    from qmt_gateway.service import AccountInfo
+
+    c = wb_env.client
+    hdrs = wb_env.auth_headers
+
+    now_us = 1_796_390_010_000_000
+    obs_us = 1_796_390_002_000_000  # 8000 ms old
+    raw_stock_id = "8880001"
+    raw_credit_id = "8880002"
+
+    debts_rows = [
+        CreditDebt(
+            compact_id="C1",
+            kind="FIN",
+            symbol="600000.SH",
+            name="浦发银行",
+            open_date="20261101",
+            due_date="20270501",
+            orig_qty=1000,
+            remaining_qty=500,
+            orig_amount_e4=100_000_000,
+            remaining_amount_e4=50_000_000,
+            interest_e4=12_345,
+            repaid_amount_e4=50_000_000,
+            total_interest_e4=24_690,
+            repaid_interest_e4=12_345,
+            rate_bp=329,
+            renewal_status=50,
+            defer_times=0,
+        ),
+        CreditDebt(
+            compact_id=None,
+            kind="SLO",
+            symbol="600000.SH",
+            orig_qty=0,
+            remaining_qty=0,
+            rate_bp=None,
+        ),
+        CreditDebt(
+            compact_id="C3",
+            kind="FIN",
+            symbol="000001.SZ",
+            rate_bp=0,
+        ),
+    ]
+
+    state: dict[str, Any] = {
+        "readiness": AccountReadiness.READY,
+        "connected": True,
+        "degraded": False,
+        "peek": debts_rows,
+        "snapshot": (debts_rows, obs_us),
+        "get_result": debts_rows,
+        "get_error": None,
+        "peek_calls": [],
+        "get_calls": [],
+    }
+
+    monkeypatch.setattr(wb_env.svc, "now_us", lambda: now_us)
+    monkeypatch.setattr(
+        wb_env.svc,
+        "accounts_overview",
+        lambda _ctx: [
+            AccountInfo(
+                account_id="htsc_stock_01",
+                agent_id="htsc-01",
+                provider="htsc",
+                account_type=AccountType.STOCK,
+                broker_account_id=raw_stock_id,
+                readiness=AccountReadiness.READY,
+            ),
+            AccountInfo(
+                account_id="htsc_credit_01",
+                agent_id="htsc-01",
+                provider="htsc",
+                account_type=AccountType.CREDIT,
+                broker_account_id=raw_credit_id,
+                readiness=state["readiness"],
+            ),
+        ],
+    )
+    monkeypatch.setattr(
+        wb_env.svc,
+        "agents_status",
+        lambda: [
+            SimpleNamespace(
+                agent_id="htsc-01",
+                connected=state["connected"],
+                degraded=state["degraded"],
+            )
+        ],
+    )
+
+    def _fake_peek(_ctx: Any, account_id: str, max_age_ms: int) -> list[CreditDebt] | None:
+        state["peek_calls"].append((account_id, max_age_ms))
+        return state["peek"]
+
+    def _fake_snapshot(_ctx: Any, _account_id: str) -> tuple[list[CreditDebt], int] | None:
+        return state["snapshot"]
+
+    async def _fake_get_debts(_ctx: Any, account_id: str, max_age_ms: int = 1000) -> list[CreditDebt]:
+        state["get_calls"].append((account_id, max_age_ms))
+        if state["get_error"] is not None:
+            raise state["get_error"]
+        return state["get_result"]
+
+    monkeypatch.setattr(wb_env.svc, "peek_debts", _fake_peek)
+    monkeypatch.setattr(wb_env.svc, "debts_snapshot", _fake_snapshot)
+    monkeypatch.setattr(wb_env.svc, "get_debts", _fake_get_debts)
+
+    # 1. Missing account_id -> 422; bad refresh flag -> 422; unknown account -> 404
+    r_missing = await c.get("/api/v1/debts", headers=hdrs)
+    assert r_missing.status_code == 422
+    assert r_missing.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    r_bad_ref = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=2", headers=hdrs)
+    assert r_bad_ref.status_code == 422
+    assert r_bad_ref.json()["error"]["code"] == "E_INVALID_PARAM"
+
+    r_unknown = await c.get("/api/v1/debts?account_id=no_such_acct", headers=hdrs)
+    assert r_unknown.status_code == 404
+    assert r_unknown.json()["error"]["code"] == "E_UNKNOWN_ACCOUNT"
+
+    # 2. STOCK -> 200 NOT_CREDIT without hitting peek_debts or get_debts, no raw account leak
+    r_stock = await c.get("/api/v1/debts?account_id=htsc_stock_01", headers=hdrs)
+    assert r_stock.status_code == 200
+    assert raw_stock_id not in r_stock.text
+    b_stock = r_stock.json()
+    assert b_stock["status"] == "NOT_CREDIT"
+    assert b_stock["account_type"] == "STOCK"
+    assert b_stock["broker_account_mask"] == "****0001"
+    assert b_stock["debts"] == []
+    assert b_stock["obs_us"] is None and b_stock["age_ms"] is None and b_stock["stale_reason"] is None
+    assert state["peek_calls"] == [] and state["get_calls"] == []
+
+    # 3. CREDIT cache hit (online + READY) -> 200 OK, no get_debts RPC, all 17 fields with explicit null & 0
+    r_hit = await c.get("/api/v1/debts?account_id=htsc_credit_01", headers=hdrs)
+    assert r_hit.status_code == 200
+    assert raw_credit_id not in r_hit.text
+    b_hit = r_hit.json()
+    assert b_hit["status"] == "OK"
+    assert b_hit["broker_account_mask"] == "****0002"
+    assert b_hit["obs_us"] == obs_us
+    assert b_hit["age_ms"] == 8000
+    assert b_hit["server_us"] == now_us
+    assert b_hit["stale_reason"] is None
+    assert state["peek_calls"] == [("htsc_credit_01", 5000)]
+    assert state["get_calls"] == []
+    assert len(b_hit["debts"]) == 3  # no merging on symbol, no filtering 0-qty SLO row
+    assert len(b_hit["debts"][1].keys()) == 17
+    assert "rate_bp" in b_hit["debts"][1] and b_hit["debts"][1]["rate_bp"] is None
+    assert b_hit["debts"][1]["orig_qty"] == 0 and b_hit["debts"][1]["remaining_qty"] == 0
+    assert b_hit["debts"][0]["defer_times"] == 0
+    assert b_hit["debts"][2]["rate_bp"] == 0
+
+    # 4. CREDIT cache hit within TTL while Agent is offline -> 200 STALE with E_AGENT_OFFLINE
+    state["connected"] = False
+    state["readiness"] = AccountReadiness.OFFLINE
+    r_hit_off = await c.get("/api/v1/debts?account_id=htsc_credit_01", headers=hdrs)
+    assert r_hit_off.status_code == 200
+    b_hit_off = r_hit_off.json()
+    assert b_hit_off["status"] == "STALE"
+    assert b_hit_off["stale_reason"]["code"] == E_AGENT_OFFLINE
+    assert b_hit_off["obs_us"] == obs_us and b_hit_off["age_ms"] == 8000
+    assert len(b_hit_off["debts"]) == 3
+
+    # Also when account is RECONCILING -> 200 STALE with E_ACCOUNT_NOT_READY on peek, cache miss, AND refresh=1!
+    state["connected"] = True
+    state["readiness"] = AccountReadiness.RECONCILING
+    state["get_calls"].clear()
+    r_hit_rec = await c.get("/api/v1/debts?account_id=htsc_credit_01", headers=hdrs)
+    assert r_hit_rec.status_code == 200
+    assert r_hit_rec.json()["status"] == "STALE"
+    assert r_hit_rec.json()["stale_reason"]["code"] == E_ACCOUNT_NOT_READY
+    assert len(r_hit_rec.json()["debts"]) == 3
+
+    # D1-1: RECONCILING + refresh=1 and RECONCILING + expired cache MUST NOT call get_debts or return OK/[]
+    r_rec_force = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_rec_force.status_code == 200
+    assert r_rec_force.json()["status"] == "STALE"
+    assert r_rec_force.json()["stale_reason"]["code"] == E_ACCOUNT_NOT_READY
+    assert len(r_rec_force.json()["debts"]) == 3
+    assert state["get_calls"] == []
+
+    state["peek"] = None
+    r_rec_expired = await c.get("/api/v1/debts?account_id=htsc_credit_01", headers=hdrs)
+    assert r_rec_expired.status_code == 200
+    assert r_rec_expired.json()["status"] == "STALE"
+    assert r_rec_expired.json()["stale_reason"]["code"] == E_ACCOUNT_NOT_READY
+    assert state["get_calls"] == []
+
+    # D1-1: RECONCILING without snapshot -> 503 E_ACCOUNT_NOT_READY without calling get_debts
+    state["snapshot"] = None
+    r_rec_503 = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_rec_503.status_code == 503
+    assert r_rec_503.json()["error"]["code"] == E_ACCOUNT_NOT_READY
+    assert state["get_calls"] == []
+    state["snapshot"] = (debts_rows, obs_us)
+
+    # 5. Cache miss (refresh=0) calls get_debts(max_age_ms=5000); refresh=1 calls get_debts(max_age_ms=-1)
+    state["readiness"] = AccountReadiness.READY
+    state["peek"] = None
+    state["get_calls"].clear()
+    r_miss = await c.get("/api/v1/debts?account_id=htsc_credit_01", headers=hdrs)
+    assert r_miss.status_code == 200 and r_miss.json()["status"] == "OK"
+    assert state["get_calls"] == [("htsc_credit_01", 5000)]
+
+    state["peek"] = debts_rows
+    state["get_calls"].clear()
+    r_force = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_force.status_code == 200 and r_force.json()["status"] == "OK"
+    assert state["get_calls"] == [("htsc_credit_01", -1)]
+
+    # D1-1 post-check: if account drops to RECONCILING while get_debts is in flight -> 200 STALE
+    async def _degrading_get_debts(_ctx: Any, account_id: str, max_age_ms: int = 1000) -> list[CreditDebt]:
+        state["get_calls"].append((account_id, max_age_ms))
+        state["readiness"] = AccountReadiness.RECONCILING
+        return state["get_result"]
+
+    monkeypatch.setattr(wb_env.svc, "get_debts", _degrading_get_debts)
+    r_mid = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_mid.status_code == 200
+    assert r_mid.json()["status"] == "STALE"
+    assert r_mid.json()["stale_reason"]["code"] == E_ACCOUNT_NOT_READY
+    state["readiness"] = AccountReadiness.READY
+    monkeypatch.setattr(wb_env.svc, "get_debts", _fake_get_debts)
+
+    # 6. Refresh fails with E_AGENT_OFFLINE: with snapshot -> 200 STALE; without snapshot -> 503
+    state["get_error"] = GatewayError(E_AGENT_OFFLINE, "agent offline")
+    r_stale = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_stale.status_code == 200
+    b_stale = r_stale.json()
+    assert b_stale["status"] == "STALE"
+    assert b_stale["stale_reason"]["code"] == E_AGENT_OFFLINE
+    assert b_stale["obs_us"] == obs_us and b_stale["age_ms"] == 8000
+    assert raw_credit_id not in r_stale.text
+
+    state["snapshot"] = None
+    r_503 = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_503.status_code == 503
+    assert r_503.json()["error"]["code"] == E_AGENT_OFFLINE
+
+    state["get_error"] = GatewayError(E_TIMEOUT, "rpc timeout")
+    r_504 = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_504.status_code == 504
+    assert r_504.json()["error"]["code"] == E_TIMEOUT
+
+    # 7. Non-fallback error (E_FORBIDDEN) is NEVER degraded even when snapshot exists -> 403
+    state["snapshot"] = (debts_rows, obs_us)
+    state["get_error"] = GatewayError(E_FORBIDDEN, "account denied")
+    r_403 = await c.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=hdrs)
+    assert r_403.status_code == 403
+    assert r_403.json()["error"]["code"] == E_FORBIDDEN
+
+
+async def test_service_debts_snapshot_facade_checks_auth_and_account(wb_env: WorkbenchEnv) -> None:
+    """GatewayService.debts_snapshot checks caller account authorization before reading AccountCache."""
+    from qmt_gateway.constants import E_FORBIDDEN, E_UNKNOWN_ACCOUNT
+    from qmt_gateway.core.caller import CallerContext
+    from qmt_gateway.domain.models import CreditDebt
+    from qmt_gateway.errors import GatewayError
+    from qmt_gateway.web.views import WORKBENCH_CALLER
+
+    svc = wb_env.svc
+    restricted = CallerContext(
+        caller_id="strat:only_stock",
+        caller_kind="strategy",
+        allowed_accounts=frozenset({"htsc_stock_01"}),
+        allowed_owners=frozenset({"s1"}),
+        can_trade=False,
+        observe_all=False,
+    )
+
+    # Unauthorized account fails with E_FORBIDDEN (even before existence check)
+    with pytest.raises(GatewayError) as e_forb:
+        svc.debts_snapshot(restricted, "htsc_credit_01")
+    assert e_forb.value.code == E_FORBIDDEN
+
+    # Unknown account fails with E_UNKNOWN_ACCOUNT
+    with pytest.raises(GatewayError) as e_unk:
+        svc.debts_snapshot(WORKBENCH_CALLER, "no_such_acct")
+    assert e_unk.value.code == E_UNKNOWN_ACCOUNT
+
+    # STOCK -> ([], 0); unfetched CREDIT -> None; populated CREDIT -> (copy, obs_us)
+    assert svc.debts_snapshot(WORKBENCH_CALLER, "htsc_stock_01") == ([], 0)
+    assert svc.debts_snapshot(WORKBENCH_CALLER, "htsc_credit_01") is None
+
+    row = CreditDebt(compact_id="C9", kind="FIN", symbol="600000.SH", rate_bp=329)
+    svc._app.cache.set_snapshot_direct("htsc_credit_01", debts=[row])
+    snap = svc.debts_snapshot(WORKBENCH_CALLER, "htsc_credit_01")
+    assert snap is not None
+    assert snap[0] == [row] and snap[1] > 0
+
+
+async def test_web_debts_d1_2_agent_legacy_empty_with_debt_preserves_cache_and_returns_stale(
+    wb_env: WorkbenchEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D1-2 end-to-end: real Agent m_query_account sets debts_degraded=True on legacy_compact/empty_with_debt;
+    AccountCache preserves prior snapshot and GET /api/v1/debts?refresh=1 returns 200 STALE + original obs_us."""
+    import logging
+
+    from qmt_agent.methods import DEBTS_SRC_LEGACY, m_query_account
+    from qmt_gateway.constants import E_AGENT_DEGRADED
+    from qmt_gateway.domain.enums import AccountReadiness, AccountType
+    from qmt_gateway.domain.models import CreditDebt
+    from qmt_gateway.service import AccountInfo
+
+    svc = wb_env.svc
+    good = CreditDebt(compact_id="C_GOOD", kind="FIN", symbol="600000.SH", remaining_amount_e4=1_000_000, rate_bp=329)
+    svc._app.cache.set_snapshot_direct("htsc_credit_01", debts=[good])
+    snap0 = svc._app.cache.debts_snapshot(svc._app.router.get("htsc_credit_01"))
+    assert snap0 is not None
+    good_obs_us = snap0[1]
+
+    class _LegacyBackend:
+        def credit_debts_source(self) -> str:
+            return DEBTS_SRC_LEGACY
+
+        def get_trade_detail_data(self, _aid: str, _atype: str, kind: str) -> list[dict[str, Any]]:
+            if kind != "ACCOUNT":
+                return []
+            return [{"broker_account_id": "8880002", "account_type": "CREDIT", "fin_debt": 100.0}]
+
+        def get_credit_debts(self, _aid: str) -> list[Any]:
+            return []
+
+        def has_api(self, _name: str) -> bool:
+            return False
+
+    fake_rt = SimpleNamespace(
+        backend=_LegacyBackend(),
+        config=SimpleNamespace(),
+        link=SimpleNamespace(aseq_head=lambda: 7),
+        log=logging.getLogger("test.d1_2"),
+        _credit_debt_notes=set(),
+        queue_alert=lambda *_a, **_kw: None,
+    )
+
+    async def _agent_rpc(acct: Any, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert method == "query_account"
+        res: dict[str, Any] = m_query_account(
+            fake_rt,
+            {
+                "broker_account_id": acct.broker_account_id,
+                "account_type": acct.account_type.value,
+                **params,
+            },
+        )
+        return res
+
+    svc._app.cache.set_rpc_caller(_agent_rpc)
+    monkeypatch.setattr(
+        svc,
+        "accounts_overview",
+        lambda _ctx: [
+            AccountInfo(
+                account_id="htsc_credit_01",
+                agent_id="htsc-01",
+                provider="htsc",
+                account_type=AccountType.CREDIT,
+                broker_account_id="8880002",
+                readiness=AccountReadiness.READY,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        svc,
+        "agents_status",
+        lambda: [SimpleNamespace(agent_id="htsc-01", connected=True, degraded=False)],
+    )
+
+    # First AND second forced refresh both return STALE + original good row + unchanged obs_us
+    for _ in range(2):
+        r = await wb_env.client.get("/api/v1/debts?account_id=htsc_credit_01&refresh=1", headers=wb_env.auth_headers)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "STALE"
+        assert body["stale_reason"]["code"] == E_AGENT_DEGRADED
+        assert body["obs_us"] == good_obs_us
+        assert [d["compact_id"] for d in body["debts"]] == ["C_GOOD"]
