@@ -129,8 +129,9 @@ def test_verify_default_paths_point_to_local_dir(
     out = capsys.readouterr().out
 
     assert rc == 0, out
-    assert "local/agent.json" in out
-    assert "local/gateway.yaml" in out
+    assert str(Path("dist/qmt_agent_singlefile.py")) in out
+    assert str(Path("local/agent.json")) in out
+    assert str(Path("local/gateway.yaml")) in out
     assert "RESULT      : OK" in out
     assert TOKEN not in out
 
