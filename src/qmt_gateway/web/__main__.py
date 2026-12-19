@@ -23,7 +23,7 @@ from qmt_gateway.__main__ import (
     install_shutdown_signals,
     load_entry_config,
 )
-from qmt_gateway.config import GatewayConfig
+from qmt_gateway.config import AccountProvenance, GatewayConfig
 from qmt_gateway.errors import ConfigError
 
 log = logging.getLogger("qmt_gateway.web")
@@ -58,6 +58,7 @@ async def _run(
     token: str,
     static_dir: Path | None,
     guard: StartupGuard | None = None,
+    account_provenance: AccountProvenance | None = None,
 ) -> None:
     """Service → northbound → Workbench (D20). A startup failure runs the reverse cleanup and re-raises the original
     exception; ``guard.serving`` is set once everything started."""
@@ -82,7 +83,7 @@ async def _run(
     remove_sighup: Callable[[], None] | None = None
     try:
         try:
-            svc = await GatewayService.start(cfg)
+            svc = await GatewayService.start(cfg, account_provenance=account_provenance)
             nb = await start_northbound(svc, cfg)
             if nb is not None:
                 # The stop-signal callback fences the northbound layer before `web.stop()` starts draining (D20).
@@ -155,21 +156,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"拒绝绑定非回环地址 {args.host!r}；如需远程访问请显式传入 --allow-remote\n")
         return 2
 
-    cfg = load_entry_config(args.config, extra_secrets=(token,))
-    if cfg is None:
+    loaded = load_entry_config(args.config, extra_secrets=(token,))
+    if loaded is None:
         return 2
-    configure_event_loop_policy(cfg)
+    configure_event_loop_policy(loaded.config)
     static_dir = Path(args.static_dir) if args.static_dir else None
     guard = StartupGuard(_PROG)
     try:
         asyncio.run(
             _run(
-                cfg,
+                loaded.config,
                 host=args.host,
                 port=args.port,
                 token=token,
                 static_dir=static_dir,
                 guard=guard,
+                account_provenance=loaded.provenance,
             )
         )
     except Exception as exc:  # token conflict and any other startup failure: one sanitized line (D22)

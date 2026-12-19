@@ -19,6 +19,7 @@ from qmt_gateway.constants import (
     E_AGENT_OFFLINE,
     E_AUTH_FAILED,
     E_BUSY,
+    E_CONFLICT,
     E_FORBIDDEN,
     E_IDEMPOTENCY_CONFLICT,
     E_INTERNAL,
@@ -51,6 +52,7 @@ log = logging.getLogger("qmt_gateway.web.errors")
 HTTP_STATUS: dict[str, int] = {
     E_UNAUTHENTICATED: 401,
     E_AUTH_FAILED: 401,
+    E_CONFLICT: 409,
     E_FORBIDDEN: 403,
     E_INVALID_PARAM: 422,
     E_METHOD_NOT_FOUND: 404,

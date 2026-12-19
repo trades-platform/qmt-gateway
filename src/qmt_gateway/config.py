@@ -8,8 +8,10 @@ import ipaddress
 import os
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import msgspec
@@ -1258,6 +1260,127 @@ def _convert_tree(tree: dict[str, Any]) -> GatewayConfig:
     raise ConfigError(_schema_error_message(raw, tree)) from None
 
 
+@dataclass(frozen=True, slots=True)
+class OverlayAccount:
+    """Pure-data representation of an ACTIVE gateway.db account_mappings row (config stays independent of storage)."""
+
+    mapping_id: int
+    version: int
+    account_id: str
+    agent_id: str
+    broker_account_id: str
+    account_type: str
+    direct_repay_symbol: str
+
+
+@dataclass(frozen=True, slots=True)
+class AccountProvenance:
+    """Immutable boot-time account origin snapshot captured once during overlay merge (Issue #40 D11)."""
+
+    yaml_accounts: Mapping[str, AccountEntryConfig]
+    overlay_merged_ids: frozenset[str]
+    overlay_redundant_ids: frozenset[str]
+    overlay_rows: tuple[OverlayAccount, ...]
+
+    @classmethod
+    def yaml_only(cls, cfg: GatewayConfig) -> AccountProvenance:
+        return cls(
+            yaml_accounts=MappingProxyType(dict(cfg.accounts)),
+            overlay_merged_ids=frozenset(),
+            overlay_redundant_ids=frozenset(),
+            overlay_rows=(),
+        )
+
+
+def parse_config_text(text: str, *, env: Mapping[str, str] | None = None) -> GatewayConfig:
+    """safe_load -> env expansion -> strict msgspec convert without cross-validation."""
+    env_map = os.environ if env is None else env
+    raw_tree = _parse_yaml(text)
+    if not isinstance(raw_tree, dict):
+        raise ConfigError("YAML root must be a mapping")
+    expanded = expand_env_in_tree(raw_tree, env_map)
+    return _convert_tree(expanded)
+
+
+def merge_account_overlay(
+    cfg: GatewayConfig,
+    overlay: Sequence[OverlayAccount],
+) -> tuple[GatewayConfig, AccountProvenance]:
+    """Merge ACTIVE DB account_mappings overlay into parsed YAML accounts before cross-validation.
+
+    Error messages name logical account_id only (never broker_account_id or secrets).
+    """
+    yaml_snapshot = MappingProxyType(dict(cfg.accounts))
+    rows = tuple(overlay)
+    if not rows:
+        return cfg, AccountProvenance(
+            yaml_accounts=yaml_snapshot,
+            overlay_merged_ids=frozenset(),
+            overlay_redundant_ids=frozenset(),
+            overlay_rows=(),
+        )
+
+    yaml_by_agent_num: dict[tuple[str, str], str] = {
+        (entry.agent_id, entry.broker_account_id): aid for aid, entry in yaml_snapshot.items()
+    }
+    merged: dict[str, AccountEntryConfig] = dict(yaml_snapshot)
+    merged_ids: set[str] = set()
+    redundant_ids: set[str] = set()
+
+    for row in sorted(rows, key=lambda r: r.account_id):
+        if row.agent_id not in cfg.agents:
+            raise ConfigError(
+                f"account mapping overlay conflicts with gateway.yaml: {row.account_id}; "
+                "resolve with tools/account_mappings.py"
+            )
+        cand = AccountEntryConfig(
+            agent_id=row.agent_id,
+            broker_account_id=row.broker_account_id,
+            account_type=row.account_type,
+            direct_repay_symbol=row.direct_repay_symbol,
+        )
+        existing_yaml = yaml_snapshot.get(row.account_id)
+        if existing_yaml is not None:
+            same = (
+                existing_yaml.agent_id == cand.agent_id
+                and existing_yaml.broker_account_id == cand.broker_account_id
+                and existing_yaml.account_type == cand.account_type
+                and existing_yaml.direct_repay_symbol == cand.direct_repay_symbol
+            )
+            if not same:
+                raise ConfigError(
+                    f"account mapping overlay conflicts with gateway.yaml: {row.account_id}; "
+                    "resolve with tools/account_mappings.py"
+                )
+            redundant_ids.add(row.account_id)
+            continue
+
+        yaml_owner = yaml_by_agent_num.get((row.agent_id, row.broker_account_id))
+        if yaml_owner is not None:
+            raise ConfigError(
+                f"account mapping overlay conflicts with gateway.yaml: {row.account_id}; "
+                "resolve with tools/account_mappings.py"
+            )
+
+        if row.account_id in merged:
+            raise ConfigError(
+                f"account mapping overlay conflicts with gateway.yaml: {row.account_id}; "
+                "resolve with tools/account_mappings.py"
+            )
+        merged[row.account_id] = cand
+        merged_ids.add(row.account_id)
+
+    ordered = {k: merged[k] for k in sorted(merged.keys())} if merged_ids else dict(yaml_snapshot)
+    new_cfg = msgspec.structs.replace(cfg, accounts=ordered)
+    prov = AccountProvenance(
+        yaml_accounts=yaml_snapshot,
+        overlay_merged_ids=frozenset(merged_ids),
+        overlay_redundant_ids=frozenset(redundant_ids),
+        overlay_rows=rows,
+    )
+    return new_cfg, prov
+
+
 def load_config_text(
     text: str, *, env: Mapping[str, str] | None = None, platform: str | None = None
 ) -> GatewayConfig:
@@ -1265,12 +1388,7 @@ def load_config_text(
 
     YAML errors carry only line/column and schema errors only the field path and expected type; both are raised
     outside the handler with ``from None`` so ``__cause__`` and ``__context__`` stay ``None`` (no source text)."""
-    env_map = os.environ if env is None else env
-    raw_tree = _parse_yaml(text)
-    if not isinstance(raw_tree, dict):
-        raise ConfigError("YAML root must be a mapping")
-    expanded = expand_env_in_tree(raw_tree, env_map)
-    return validate_config(_convert_tree(expanded), platform=platform)
+    return validate_config(parse_config_text(text, env=env), platform=platform)
 
 
 def read_config_file(path: str | Path) -> str:
@@ -1287,7 +1405,23 @@ def read_config_file(path: str | Path) -> str:
     raise ConfigError(message) from None
 
 
+def load_config_with_provenance(
+    path: str | Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+    overlay_loader: Callable[[GatewayConfig], Sequence[OverlayAccount]] | None = None,
+) -> tuple[GatewayConfig, AccountProvenance]:
+    parsed = parse_config_text(read_config_file(path), env=env)
+    if overlay_loader is not None:
+        overlay = overlay_loader(parsed)
+        merged, prov = merge_account_overlay(parsed, overlay)
+    else:
+        merged, prov = parsed, AccountProvenance.yaml_only(parsed)
+    return validate_config(merged, platform=platform), prov
+
+
 def load_config(
     path: str | Path, *, env: Mapping[str, str] | None = None, platform: str | None = None
 ) -> GatewayConfig:
-    return load_config_text(read_config_file(path), env=env, platform=platform)
+    return load_config_with_provenance(path, env=env, platform=platform)[0]

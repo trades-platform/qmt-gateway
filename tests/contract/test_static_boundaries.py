@@ -1111,3 +1111,28 @@ def test_nb_zmq_03_no_curve_secret_key_in_tracked_files() -> None:
         if CURVE_SECRET_KEY_RE.search(path.read_bytes()):
             offenders.append(rel)
     assert offenders == [], f"tracked files contain ZMQ CURVE secret-key section: {offenders}"
+
+
+@pytest.mark.contract
+def test_acd_static_isolation_core_northbound_and_web() -> None:
+    """Issue #40: trading core, northbound, domain/accounts, and web must never import core.account_discovery."""
+    forbidden_mod = "qmt_gateway.core.account_discovery"
+    checked_paths: list[Path] = [
+        SRC_DIR / "core" / "oms.py",
+        SRC_DIR / "core" / "risk.py",
+        SRC_DIR / "core" / "reconciler.py",
+        SRC_DIR / "core" / "account_cache.py",
+        SRC_DIR / "domain" / "accounts.py",
+        *_py_files(SRC_DIR / "northbound"),
+        *_py_files(WEB_DIR),
+    ]
+    for path in checked_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for mod in _import_modules(tree):
+            assert mod != forbidden_mod and not mod.startswith(forbidden_mod + "."), (
+                f"{path} must not import {forbidden_mod}"
+            )
+    from qmt_gateway.northbound.rpc import NB_METHODS
+
+    for name in NB_METHODS:
+        assert "discover" not in name and "mapping" not in name, f"unexpected discovery RPC in northbound: {name}"

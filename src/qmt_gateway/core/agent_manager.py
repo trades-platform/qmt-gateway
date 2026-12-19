@@ -86,6 +86,10 @@ _ALT_TRANSPORT = "npipe://"
 ReliableEventHandler = Callable[["AgentLink", Envelope, str], None]
 RegisteredCallback = Callable[["AgentLink"], Coroutine[Any, Any, None]]
 DisconnectedCallback = Callable[[str], Coroutine[Any, Any, None]]
+DeclaredAccountsHandler = Callable[
+    [str, str, str, list[tuple[str, str]], list[tuple[str, str]], bool],
+    None,
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +235,7 @@ class AgentManager(ServerHandler):
         self._on_late_rpc: Callable[[AgentLink, int, str, dict[str, Any] | None, ErrorBody | None], None] | None = None
         self._on_account_ready: Callable[[AccountRef], None] | None = None
         self._on_need_recon: Callable[[str, str], None] | None = None
+        self._on_declared_accounts: DeclaredAccountsHandler | None = None
 
         self._ingest_fail_state: dict[str, tuple[int, int]] = {}  # agent_id -> (aseq, consecutive_fails)
         self.business_frames_total: int = 0
@@ -244,6 +249,7 @@ class AgentManager(ServerHandler):
         on_late_rpc: Callable[[AgentLink, int, str, dict[str, Any] | None, ErrorBody | None], None] | None = None,
         on_account_ready: Callable[[AccountRef], None] | None = None,
         on_need_recon: Callable[[str, str], None] | None = None,
+        on_declared_accounts: DeclaredAccountsHandler | None = None,
     ) -> None:
         self._on_reliable_event = on_reliable_event
         self._on_registered = on_registered
@@ -251,6 +257,7 @@ class AgentManager(ServerHandler):
         self._on_late_rpc = on_late_rpc
         self._on_account_ready = on_account_ready
         self._on_need_recon = on_need_recon
+        self._on_declared_accounts = on_declared_accounts
 
     def _spawn(self, coro: Coroutine[Any, Any, Any], name: str) -> asyncio.Task[Any] | None:
         try:
@@ -562,6 +569,18 @@ class AgentManager(ServerHandler):
         reported = {(a.broker_account_id, a.account_type) for a in reg.accounts}
         expected = self.router.expected_physical_set(reg.agent_id)
         if reported != expected:
+            if self._on_declared_accounts is not None:
+                try:
+                    self._on_declared_accounts(
+                        reg.agent_id,
+                        reg.provider,
+                        reg.instance_id,
+                        sorted(reported),
+                        sorted(reported - expected),
+                        False,
+                    )
+                except Exception:
+                    log.exception("on_declared_accounts hook failed for agent %s", reg.agent_id)
             missing = [{"broker_account_id": b, "account_type": t} for b, t in sorted(expected - reported)]
             unexpected = [{"broker_account_id": b, "account_type": t} for b, t in sorted(reported - expected)]
             self._preauth.pop(s.peer_id, None)
@@ -724,6 +743,19 @@ class AgentManager(ServerHandler):
 
             for acct in self.router.accounts_for_agent(reg.agent_id):
                 self.set_account_state(acct.account_id, AccountReadiness.RECONCILING, reason="register")
+
+            if self._on_declared_accounts is not None:
+                try:
+                    self._on_declared_accounts(
+                        reg.agent_id,
+                        reg.provider,
+                        reg.instance_id,
+                        sorted(reported),
+                        [],
+                        True,
+                    )
+                except Exception:
+                    log.exception("on_declared_accounts hook failed for agent %s", reg.agent_id)
 
             if self._on_registered is not None:
                 self._spawn(self._on_registered(link), name=f"recon-reg-{reg.agent_id}")

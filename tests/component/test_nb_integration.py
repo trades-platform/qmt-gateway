@@ -176,14 +176,15 @@ async def test_nb_pro_35_no_northbound_section_binds_nothing_new_and_keeps_task_
     listener is released again."""
     # The process-wide log redaction filter would outlive this test (it opens no socket and starts no task).
     monkeypatch.setattr(gw_main, "install_process_log_redaction", lambda *_a, **_kw: None)
-    cfg = gw_main.load_entry_config(str(_config_file(tmp_path)))
-    assert cfg is not None and cfg.northbound is None
+    loaded = gw_main.load_entry_config(str(_config_file(tmp_path)))
+    assert loaded is not None and loaded.config.northbound is None
+    cfg = loaded.config
 
     sock_before = _listening_sockets()
     tasks_before = set(asyncio.all_tasks())
 
     # HEAD-equivalent entry body: the service alone.
-    bare = await GatewayService.start(cfg)
+    bare = await GatewayService.start(cfg, account_provenance=loaded.provenance)
     try:
         await _settle()
         _assert_single_loopback_tcp(bare.bound_addresses)
@@ -234,7 +235,10 @@ async def test_nb_pro_35_no_northbound_section_binds_nothing_new_and_keeps_task_
     loop = asyncio.get_running_loop()
     saved_signals = {sig: signal.getsignal(sig) for sig in _ENTRY_SIGNALS}
     guard = gw_main.StartupGuard("qmt-gateway")
-    entry = asyncio.create_task(gw_main.run_gateway(cfg, guard=guard), name="test-entry")
+    entry = asyncio.create_task(
+        gw_main.run_gateway(cfg, account_provenance=loaded.provenance, guard=guard),
+        name="test-entry",
+    )
     try:
         for _ in range(1000):
             if guard.serving or entry.done():

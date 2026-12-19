@@ -292,3 +292,6 @@ JOURNAL_DONE_ERR: str = "DONE_ERR"
 
 # E_IDEMPOTENCY_CONFLICT data when the earlier order/cancel is outside the caller's scope (D11): {"reason": ...} only
 IDEM_CONFLICT_OUT_OF_SCOPE: str = "conflict_out_of_scope"
+
+# Gateway admin / Workbench conflict code (not in ERROR_CODE_NUMBERS or NB_ERROR_CODE_NUMBERS, Issue #40)
+E_CONFLICT: str = "E_CONFLICT"
