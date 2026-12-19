@@ -8,7 +8,7 @@
 
 - `frames/<name>.json` + `frames/<name>.msgpack`（**结构比对**）：会话期消息成对样本——事件帧
   （`ack`/`order_update`/`trade`，含 `own`/`pseq`）、`quote`、`account_status`、`replay_done`、`resync`、
-  双向 `hb`、全部 `bye` 组合、26 个 RPC 方法各一对 `rpc_req`/`rpc_resp`、截断的 `cancel_all`、
+  双向 `hb`、全部 `bye` 组合、29 个 RPC 方法各一对 `rpc_req`/`rpc_resp`、截断的 `cancel_all`、
   服务端发起的 `sys.ping` 与典型错误应答。
 - `handshake/<name>.json`（严格解码 + 结构比对）：握手帧 JSON 正向样本（`challenge`/`hello`/`hello_ack`/
   `auth_fail` 及其错误 `data` 形状）；`hello.proof` 与 `hello_ack.server_proof` 是 `nb_auth_vectors.json`
@@ -46,7 +46,7 @@
 - `$defs`：每个北向 DTO 及其嵌套复用的领域类型；`properties` 给出键与类型，`required` 为必填键，
   `default` 为省略时的取值，可空键为 `anyOf [..., {"type": "null"}]`，整数上下界为 `minimum`/`maximum`，
   值域为 `enum`。
-- `x-qgw-methods`：方法名 → `params`/`result` 的 `$ref`（26 个方法，与 `northbound/rpc.py` 方法表一致）。
+- `x-qgw-methods`：方法名 → `params`/`result` 的 `$ref`（29 个方法，与 `northbound/rpc.py` 方法表一致）。
 - `x-qgw-messages`：消息类型 → `p` 的 `$ref`（`hb.server`/`hb.client` 区分方向；`null` 表示无 `p`；
   `rpc_req`/`rpc_resp` 的 `p` 见 `x-qgw-methods`）。
 - `x-qgw-envelope`：信封级约束（`rpc_req` 的 `id ∈ [1, 2^53-1]` 与 `m`）。

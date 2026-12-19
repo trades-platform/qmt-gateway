@@ -3050,6 +3050,7 @@ strategies:                                # 北向调用方；northbound.listen
     duplicate_session: reject              # reject | replace
     max_quote_symbols: 2000                # [0, 20000]
     allow_download: false
+    allow_account_catalog: false           # 只读账户目录（get_account_mappings / get_discovered_accounts），建议仅授予 can_trade: false 的独立主体
 ```
 
 示例只启用本机 `tcp://127.0.0.1:7201`（无机器相关文件路径，Linux 与 Windows 均可加载并启动）；`tls`/`unix`/`npipe`/`wss`/受信代理 `ws` 以注释给出，启用时按部署替换证书路径与口令环境变量（`unix` 仅 POSIX，`npipe` 仅 Windows）。加载示例需注入 `QGW_AGENT_HTSC01_TOKEN`、`QGW_AGENT_GJ01_TOKEN` 与 `QGW_STRAT_ALPHA1_SECRET`。北向各段语义见 §20.2–§20.7。
@@ -3073,7 +3074,7 @@ strategies:                                # 北向调用方；northbound.listen
 
 **资源区间与依赖**（保证 D13/D16 的上界）：每个池 `max_preauth_connections ≤ max_total_connections`、`max_connections_per_source ≤ max_total_connections`；`remote.max_preauth_per_listener ≤ remote.max_preauth_connections`；`local.max_total_connections + remote.max_total_connections ≤ 2048`；`max_frame_bytes ≤ session.hi_queue_max_bytes`；`replay_hi_watermark_bytes + replay_batch_max_bytes ≤ hi_queue_max_bytes / 2`（二者各 ≥ 65536）；`frame_cache_max_bytes ∈ [replay_batch_max_bytes, 1 GiB]`；`lo_max_keys ∈ [100, 16384]`；`inbound_bytes_per_turn ∈ [65536, max(max_frame_bytes, 1048576)]`、`inbound_frames_per_turn ∈ [16, 4096]`；`hi_queue_max_bytes ∈ [1 MiB, 256 MiB]`。
 
-**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`zmq_curve_public_keys` 各项为 40 位 Z85 公钥、列表内无重复且跨策略唯一（错误消息不回显公钥）；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`zmq_curve_public_keys: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
+**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`zmq_curve_public_keys` 各项为 40 位 Z85 公钥、列表内无重复且跨策略唯一（错误消息不回显公钥）；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`zmq_curve_public_keys: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`、`allow_account_catalog: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
 
 Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
 
@@ -3260,7 +3261,7 @@ Gateway 入口统一执行：合同编号清洗、日期 8 位字符串校验、
 | `broker_tag.csv` | (prefix, node, day, counter) → tag，及非法 tag 样本 |
 | `sample.db` | 执行 §7.2 DDL 并写入覆盖全部表的样本行的 SQLite 库 |
 | `config/*.yaml` | 合法配置与各类非法配置（含特殊字符口令） |
-| `northbound/frames/*.json`、`*.msgpack` | 北向会话期成对样本：事件帧（含 `own`/`pseq`）、`quote`、`account_status`、`replay_done`、`resync`、双向 `hb`、全部 `bye` 组合、26 个 RPC 方法各一对请求/成功响应、截断的 `cancel_all`、服务端发起的 `sys.ping`、典型错误应答（`data` 形状） |
+| `northbound/frames/*.json`、`*.msgpack` | 北向会话期成对样本：事件帧（含 `own`/`pseq`）、`quote`、`account_status`、`replay_done`、`resync`、双向 `hb`、全部 `bye` 组合、29 个 RPC 方法各一对请求/成功响应、截断的 `cancel_all`、服务端发起的 `sys.ping`、典型错误应答（`data` 形状） |
 | `northbound/handshake/*` | 握手帧 JSON 正向样本（含真实 `proof`/`server_proof`）与必须得到 `E_BAD_FRAME` 的负向样本（MessagePack 握手帧、任意深度重复键、33 层嵌套） |
 | `northbound/manifest.json` | 每个北向帧样本的方向、`t`/`m`、`p` 与 `e.data` 的 schema 类型名、期望结果 |
 | `northbound/nb_auth_vectors.json` | 握手转录与证明（`K`、`params`、`T_c`、`proof`、`T_s`、`server_proof`）：全部转录字段单点变异、`null`≡省略、空纪元、`-1`/`-2` 游标、两个合成通道绑定候选、base64url 正负例（含非零尾比特） |
@@ -3895,6 +3896,7 @@ systemctl start qmt-gateway
 | T-NB-QCH-20..23 | C | SDK split 行情通道：`20` 会话重连后行情自愈、`21` 仅行情通道中断时主通道不断连并补齐快照、`22` 退订返回后处理器不再收到在途行情、`23` 行情处理器阻塞不延迟事件投递 | 通过 |
 | T-NB-ZMQ-70 | E2E | CURVE `zmq+tcp` 下单/撤单/断线补发/全量重放 + `tls://` 主通道加 CURVE `split` 行情通道端到端 | 通过 |
 | T-NB-QCH-30 | Perf | 1000 个 `split` 会话 × 300 symbol 扇出发布端 CPU ≤ 同规模 `multiplexed` | 通过 |
+| T-NB-CAT-01..06 | C | 北向只读账户目录：`01` 缺 `allow_account_catalog` 解码前 `E_FORBIDDEN`、`02` 全部 7 个管理/写门面方法不在北向表（`E_METHOD_NOT_FOUND`）、`03` 授权会话查映射与发现（掩码/无 PII/`in_scope`/排序/过滤）、`04` `in_scope=false` 账户仍禁交易与查询且只读零变更、`05` `SAFE_MODE` 照常读与非法 `status`/`agent_id` 回 `E_INVALID_PARAM`、`06` SDK 端到端往返与旧服务端 `E_METHOD_NOT_FOUND` | 通过 |
 
 ---
 
@@ -4729,8 +4731,10 @@ stateDiagram-v2
 | `get_trading_dates` | `market(^[A-Z]{2,4}$), start_date(YYYYMMDD), end_date(YYYYMMDD)` | quote | ✔ / light | — | `{dates}` |
 | `get_quote_channel` | `{}` | quote | — | — | `{url, server_curve_public_key?, topic_prefix, hb_topic, codec, hb_interval_ms}` |
 | `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
+| `get_account_mappings` | `include_revoked=false, agent_id?(1..64)` | catalog | — | — | `{mappings, server_us}` |
+| `get_discovered_accounts` | `status∈{pending,ignored,approved,all}="pending", agent_id?(1..64)` | catalog | — | — | `{agents, items, server_us}` |
 
-- **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`——二者在参数解码与任何查找之前判定（只读策略的 `place_order`/`cancel_order`/`cancel_all` 即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
+- **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`，`catalog` 需 `allow_account_catalog`——三者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。`catalog` 类严格只读，且仅作用于两个目录方法（`AccountMappingDTO`/`DiscoveredAccountDTO`/`DiscoveryAgentDTO` 允许 `agent_id` 作为目录控制面关联键的唯一窄豁免，资金号一律掩码，不含操作者/IP/UA/备注/他策略 id）；`catalog` 能力不扩大 `allowed_accounts`，对 `in_scope=false` 账户的交易或资金/持仓/事件查询仍返回 `E_FORBIDDEN`。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
 - **字符串参数**：`account_id` 匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`，`strategy_id`/`owner` 匹配策略正则，`symbol` 1–32 字符；越界一律 `E_INVALID_PARAM{field}`。
 - **数值契约与例外**：请求中的价格、金额、数量为 int64（`*_e4`），浮点、十进制字符串、布尔或超出 int64 → `E_INVALID_PARAM{field}`，不落库。例外仅限：`get_market_data` 返回的 QMT **原始行情表**（`columns/index/rows`，单元为有限 float64，NaN/Inf 一律输出 `null`，与 `Broker*` DTO 同属原始表例外，整数化 K 线由 `bar` 引入）；查询用日期时间字符串 `trading_day/start_time/end_time/start_date/end_date`；嵌套复用领域类型按原定义输出的字段；QMT 原拼写的 `period`、`dividend_type`。
 - **查询值域（冻结）**：`PERIODS = {tick, 1m, 5m, 15m, 30m, 60m, 1d, 1w, 1mon, 1q, 1hy, 1y}`、`DIVIDEND_TYPES = {none, front, back, front_ratio, back_ratio}`（`Literal` 值域，QMT 原拼写），值域外 → `E_INVALID_PARAM{field, supported}`。`get_market_data` 的 `count=0` → `{field:"count"}`；`count=-1` 时 `start_time` 必填（缺失 → `{field:"start_time"}`），且区间按**自然日闭区间计数** `(end_date − start_date).days + 1`（取两端的日期部分；`end_time=""` 以 Gateway 时区的当日计）不超过 `tick` 1 日、`1m/5m/15m/30m/60m` 31 日、其余周期 3660 日，越界 → `E_INVALID_PARAM{field:"start_time"}`；`count=-1` 时日期/时间不成立（如 `20261340`、`25` 时）→ 对应 `{field}`；起止颠倒不视为越界（不报错，结果为空由 Agent 决定）。以上全部在 Hub 内判定，零 Agent 调用；`count ≥ 1` 不受区间上限约束（行数天然 ≤ `count × len(symbols)`）。
@@ -4948,7 +4952,7 @@ class ClientHandlers:
 | `state`、`state_detail`、`failure`、`cursors`、`desired_symbols`、`client_instance_id`、`url`、`strategy_id`、`accounts` | 只读；`cursors` 为当前/最近会话已处理完成的游标（无游标的账户不出现） |
 | `stats`（`ClientStats`）、`queue_depth()` | 诊断：连接/握手尝试、会话数与每次结束原因、退避时长、读暂停次数、发出的 `hb`、应答的服务端 `sys.ping`、迟到响应、未知帧、已交付事件、重订阅批次；`queue_depth() = (条数, 帧字节, 是否暂停读)` |
 | `new_client_order_id()`、`new_client_cancel_id()` | `uuid4().hex` |
-| `27 个类型化 RPC` | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`get_quote_channel`、`sys_ping()`（即 `sys.ping`）（15 s） |
+| `29 个类型化 RPC` | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`get_quote_channel`、`sys_ping()`（即 `sys.ping`）、`get_account_mappings`、`get_discovered_accounts`（15 s） |
 
 `wait_ready()`、`close()`、`wait_closed()` 在处理器中调用 → 立即 `SdkUsageError`（它们需要当前回调先返回）。错误类型：`GatewayError`（服务端 `rpc_resp.e` 与本地生成的 RPC 结果）、`ConfigError`、`SdkUsageError`、`SeqStoreError`、`ClientFailedError`、`SeqStoreFailedError`（`ClientFailedError` 与 `SeqStoreError` 的共同子类），全部从 `qmt_gateway.sdk` 导出。
 
@@ -5087,3 +5091,9 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 
 - 标准流程：① 在 `agent.json` 新增账户并重建/重跑策略（此时该 Agent 会因集合不匹配被网关拒绝并离线，**建议盘后操作**）→ ② Workbench「账户发现与映射」人工核对并双重确认类型后批准 → ③ 重启 Gateway，Agent 自动重连成功；如需回退可随时从 `agent.json` 移除该账户。
 - 单文件预检：`tools/verify_singlefile.py` 支持可选 `--gateway-db <gateway.db>` 只读并入 `ACTIVE` 覆盖层映射校验。
+
+### 21.5 北向只读账户目录（`allow_account_catalog` + SDK v0.2.0）
+
+- 为配合跨仓平台侧（`trades-platform/quant-platform#12`）展示「网关已映射但平台未托管」与待映射声明账户，北向协议新增两个严格只读方法 `get_account_mappings` 与 `get_discovered_accounts`（类别 `catalog`，挂在 `sys.ping` 之后，方法总数 27 → 29，不改 `hello`/`hello_ack`/`T_s`）。
+- **双层门控**：策略配置须显式开启 `strategies.<id>.allow_account_catalog: true`（默认 `false`；建议仅授予 `can_trade: false` 的独立只读主体），由 `NbRpcDispatcher.permit()`（解码前）与 `GatewayService._require_catalog_reader()` 双重拦截。5 个变更方法、明文详情与审计接口绝不暴露到北向。
+- **数据最小化**：仅返回掩码资金号（`****1234`）、`in_scope`（仅反映本会话协商账户）、`source`/`effective`/`pending_restart`/`readiness`/`risk_configured` 与 `trust="UNVERIFIED"` 声明事实；不泄露完整资金号、操作者名、IP、UA、备注或他策略 id；`SAFE_MODE` 下保持可读；新 SDK 对旧服务端调用返回 `GatewayError("E_METHOD_NOT_FOUND")` 不断链。

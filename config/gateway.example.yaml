@@ -163,3 +163,4 @@ strategies:                                # 北向调用方；northbound.listen
     duplicate_session: reject              # reject | replace
     max_quote_symbols: 2000                # [0, 20000]
     allow_download: false
+    allow_account_catalog: false           # 只读账户目录（get_account_mappings / get_discovered_accounts），建议仅授予 can_trade: false 的独立主体

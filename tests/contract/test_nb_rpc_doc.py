@@ -140,7 +140,7 @@ def test_nb_pro_27_doc_method_table_matches_rpc_table() -> None:
     text = DESIGN_DOC.read_text(encoding="utf-8")
     assert _violations(text) == []
     rows = _table(text)
-    assert len(rows) == len(NB_METHODS) == 27
+    assert len(rows) == len(NB_METHODS) == 29
     mutations = [
         ("| `get_debts` |", "| `get_debtz` |"),
         (

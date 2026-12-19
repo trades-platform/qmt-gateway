@@ -909,6 +909,11 @@ class GatewayService:
         if ctx.caller_kind == "strategy":
             raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} is not allowed to access account discovery")
 
+    @staticmethod
+    def _require_catalog_reader(ctx: CallerContext) -> None:
+        if ctx.caller_kind == "strategy" and not ctx.can_read_account_catalog:
+            raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} is not allowed to read account catalog")
+
     def account_discovery_overview(
         self,
         ctx: CallerContext,
@@ -916,7 +921,7 @@ class GatewayService:
         status: str = "pending",
         agent_id: str | None = None,
     ) -> DiscoveryOverview:
-        self._require_admin_caller(ctx)
+        self._require_catalog_reader(ctx)
         return self._app.account_discovery.overview(status=status, agent_id=agent_id)
 
     def get_discovered_account(self, ctx: CallerContext, discovery_id: int) -> DiscoveredAccountDetail:
@@ -938,7 +943,7 @@ class GatewayService:
         return await self._app.account_discovery.unignore(ctx, cmd)
 
     def list_account_mappings(self, ctx: CallerContext) -> list[AccountMappingInfo]:
-        self._require_admin_caller(ctx)
+        self._require_catalog_reader(ctx)
         return self._app.account_discovery.mappings()
 
     async def modify_account_mapping(self, ctx: CallerContext, cmd: ModifyMappingCmd) -> AccountMappingInfo:

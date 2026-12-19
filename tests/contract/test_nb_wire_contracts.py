@@ -78,6 +78,8 @@ D17_PARAMS: dict[str, set[str]] = {
     "get_trading_dates": {"market", "start_date", "end_date"},
     "get_quote_channel": set(),
     "sys.ping": set(),
+    "get_account_mappings": {"include_revoked", "agent_id"},
+    "get_discovered_accounts": {"status", "agent_id"},
 }
 D17_RESULT: dict[str, set[str]] = {
     "place_order": {"order", "ack_seq", "duplicate"},
@@ -107,6 +109,8 @@ D17_RESULT: dict[str, set[str]] = {
     "get_trading_dates": {"dates"},
     "get_quote_channel": {"url", "server_curve_public_key", "topic_prefix", "hb_topic", "codec", "hb_interval_ms"},
     "sys.ping": {"server_us"},
+    "get_account_mappings": {"mappings", "server_us"},
+    "get_discovered_accounts": {"agents", "items", "server_us"},
 }
 # D17 "类别" and "Agent" columns; D16 light/heavy southbound classes.
 D17_CATEGORY: dict[str, str] = {
@@ -125,6 +129,7 @@ D17_CATEGORY: dict[str, str] = {
         "read",
     ),
     **dict.fromkeys(("download_history_data", "download_status"), "download"),
+    **dict.fromkeys(("get_account_mappings", "get_discovered_accounts"), "catalog"),
     "sys.ping": "any",
 }
 D17_AGENT: dict[str, str] = {
@@ -311,9 +316,30 @@ def test_nb_con_02_result_dtos_exclude_internal_fields() -> None:
         w.NbMarketData,
         domain_models.OrderSnapshot,
     } <= reachable
+    # T-125R/B1: narrow carve-out allowing `agent_id` ONLY on the three read-only catalog DTOs.
+    catalog_agent_id_allowed: set[type[msgspec.Struct]] = {
+        w.AccountMappingDTO,
+        w.DiscoveredAccountDTO,
+        w.DiscoveryAgentDTO,
+    }
+    always_forbidden = FORBIDDEN_RESULT_FIELDS - {"agent_id"}
     for cls in reachable:
         names = {f.encode_name for f in msgspec.structs.fields(cls)}
-        assert not names & FORBIDDEN_RESULT_FIELDS, f"{cls.__name__} exposes {names & FORBIDDEN_RESULT_FIELDS}"
+        banned = always_forbidden if cls in catalog_agent_id_allowed else FORBIDDEN_RESULT_FIELDS
+        assert not names & banned, f"{cls.__name__} exposes {names & banned}"
+
+    # Anti-spread #1: the 3 exempt DTOs must NEVER be reachable outside the two catalog RPCs.
+    non_catalog_roots: list[Any] = [
+        r for m, (_, r) in w.RPC_TYPES.items() if m not in ("get_account_mappings", "get_discovered_accounts")
+    ]
+    non_catalog_roots += [t for t in w.MESSAGE_TYPES.values() if t is not None]
+    non_catalog_roots += list(w.ENVELOPE_TYPES.values())
+    non_catalog_roots += list(w.ERROR_DATA_TYPES.values())
+    assert not (_reachable_structs(non_catalog_roots) & catalog_agent_id_allowed)
+
+    # Anti-spread #2: the structs carrying `agent_id` in reachable results are EXACTLY those three.
+    with_agent_id = {cls for cls in reachable if "agent_id" in {f.encode_name for f in msgspec.structs.fields(cls)}}
+    assert with_agent_id == catalog_agent_id_allowed
     for internal in (
         domain_models.InstrumentDetail,
         domain_models.EtfInfo,
@@ -567,7 +593,7 @@ def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None
     """T-NB-CON-05: every method of the D17 catalog has a request and success-response vector; params/result field
     sets agree between the vectors, `northbound/rpc.py`, `nb_wire.RPC_TYPES`, the schema index and design D17."""
     assert list(NB_METHODS) == list(D17_PARAMS) == list(w.RPC_TYPES)
-    assert len(NB_METHODS) == 27
+    assert len(NB_METHODS) == 29
     schema = _load_json("nb_wire.schema.json")
     assert list(schema["x-qgw-methods"]) == sorted(NB_METHODS)
     for m, spec in NB_METHODS.items():
@@ -583,7 +609,7 @@ def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None
         assert spec.southbound == ("light" if m in D16_LIGHT else "heavy" if m in D16_HEAVY else None), m
     assert NB_PRIORITY_METHODS == {"sys.ping", "cancel_order", "cancel_all"}
     assert {m for m, s in NB_METHODS.items() if s.side_effect} >= {"place_order", "cancel_order", "cancel_all"}
-    assert not any(NB_METHODS[m].side_effect for m in NB_METHODS if D17_CATEGORY.get(m) == "read")
+    assert not any(NB_METHODS[m].side_effect for m in NB_METHODS if D17_CATEGORY.get(m) in ("read", "catalog"))
 
     frames = NB_DIR / "frames"
     for rid, m in enumerate(NB_METHODS, start=1):

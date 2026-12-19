@@ -1135,4 +1135,23 @@ def test_acd_static_isolation_core_northbound_and_web() -> None:
     from qmt_gateway.northbound.rpc import NB_METHODS
 
     for name in NB_METHODS:
-        assert "discover" not in name and "mapping" not in name, f"unexpected discovery RPC in northbound: {name}"
+        assert "approve" not in name and "revoke" not in name and "modify" not in name and "ignore" not in name
+
+    # T-125R: northbound/rpc.py must not reference any of the 7 admin-only discovery/mapping facade methods,
+    # and domain/nb_wire.py must never import domain.discovery (preserves 42-module SDK wheel closure).
+    rpc_text = (SRC_DIR / "northbound" / "rpc.py").read_text(encoding="utf-8")
+    for forbidden_facade in (
+        "approve_discovered_account",
+        "ignore_discovered_account",
+        "unignore_discovered_account",
+        "modify_account_mapping",
+        "revoke_account_mapping",
+        "get_discovered_account",
+        "account_mapping_audit",
+    ):
+        assert not re.search(rf"\b{re.escape(forbidden_facade)}\b", rpc_text), (
+            f"northbound/rpc.py must not reference {forbidden_facade}"
+        )
+    nb_wire_tree = ast.parse((SRC_DIR / "domain" / "nb_wire.py").read_text(encoding="utf-8"))
+    for mod in _import_modules(nb_wire_tree):
+        assert mod != "qmt_gateway.domain.discovery" and not mod.startswith("qmt_gateway.domain.discovery.")

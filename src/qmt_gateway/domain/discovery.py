@@ -20,6 +20,11 @@ MappingSource = Literal["CONFIG", "APPROVED"]
 MappingState = Literal["ACTIVE", "REVOKED"]
 
 
+def mask_broker_account(broker_account_id: str) -> str:
+    tail = broker_account_id[-4:] if len(broker_account_id) >= 4 else broker_account_id
+    return f"****{tail}"
+
+
 @dataclass(frozen=True, slots=True)
 class DiscoveryDecisionCmd:
     discovery_id: int

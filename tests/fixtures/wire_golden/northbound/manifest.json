@@ -482,6 +482,34 @@
       "p": "SysPingResultDTO"
     },
     {
+      "name": "rpc_req_get_account_mappings",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_account_mappings",
+      "p": "GetAccountMappingsParams"
+    },
+    {
+      "name": "rpc_resp_get_account_mappings",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_account_mappings",
+      "p": "GetAccountMappingsResultDTO"
+    },
+    {
+      "name": "rpc_req_get_discovered_accounts",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_discovered_accounts",
+      "p": "GetDiscoveredAccountsParams"
+    },
+    {
+      "name": "rpc_resp_get_discovered_accounts",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_discovered_accounts",
+      "p": "GetDiscoveredAccountsResultDTO"
+    },
+    {
       "name": "rpc_resp_cancel_all_truncated",
       "dir": "s2c",
       "t": "rpc_resp",

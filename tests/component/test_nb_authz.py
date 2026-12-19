@@ -57,6 +57,13 @@ OPS_METHODS = (
     "metrics_snapshot",
     "fetch_ticks",
     "agent_caps",
+    "approve_discovered_account",
+    "ignore_discovered_account",
+    "unignore_discovered_account",
+    "modify_account_mapping",
+    "revoke_account_mapping",
+    "get_discovered_account",
+    "account_mapping_audit",
 )
 
 
@@ -518,7 +525,7 @@ def _check_error(doc: dict[str, Any], e: dict[str, Any], where: str) -> None:
     if code == E_FORBIDDEN and "reason" in data:
         assert data["reason"] in FORBIDDEN_REASONS, (where, data)
     if code == E_INVALID_PARAM and "supported" in data:
-        assert data.get("field") in ("period", "dividend_type", None), (where, data)
+        assert data.get("field") in ("period", "dividend_type", "status", None), (where, data)
 
 
 async def test_nb_auz_16_every_error_exit_uses_fixed_text_and_schema_shaped_data(tmp_path: Path) -> None:
@@ -703,3 +710,89 @@ async def test_nb_auz_17_foreign_strategy_or_owner_queries_are_empty(tmp_path: P
         assert own and own == unfiltered and {e["own"] for e in own} == {SID}
         orders = (await cli.rpc("query_orders", {})).p["orders"]
         assert [o["order_uid"] for o in orders] == [own_uid]
+
+
+async def test_nb_cat_01_catalog_capability_required_before_decode(tmp_path: Path) -> None:
+    """T-NB-CAT-01: strategies without ``allow_account_catalog: true`` (even with ``can_trade`` and ``observe_all``)
+    get ``E_FORBIDDEN`` before param decoding on both catalog RPCs (byte-identical to trade unauthorized replies),
+    and calling the facade directly with a strategy CallerContext lacking ``can_read_account_catalog`` also raises
+    ``E_FORBIDDEN``."""
+    async with NbHarness(
+        tmp_path,
+        strategies={
+            SID: {"can_trade": False, "observe_all": True, "allow_account_catalog": False},
+        },
+    ) as h:
+        AgentScript(h.agent)  # type: ignore[arg-type]
+        cli = await h.connect(SID)
+        f_trade = await cli.rpc("place_order", {"bad": 1}, id=910)
+        f_map = await cli.rpc("get_account_mappings", {"include_revoked": "not_a_bool"}, id=910)
+        f_disc = await cli.rpc("get_discovered_accounts", {"status": "invalid_status"}, id=910)
+        assert_error(f_trade, E_FORBIDDEN)
+        assert f_map.raw == f_trade.raw and f_disc.raw == f_trade.raw
+        # Session stays alive after forbidden catalog queries
+        assert (await cli.rpc("sys.ping", {})).e is None
+
+        # Direct facade guard check
+        strat_ctx = CallerContext(
+            caller_id="strategy:alpha1:s-1",
+            caller_kind="strategy",
+            allowed_accounts=frozenset({STOCK}),
+            allowed_owners=frozenset({SID}),
+            can_trade=False,
+            observe_all=True,
+            can_read_account_catalog=False,
+        )
+        for call in (
+            lambda: h.svc.list_account_mappings(strat_ctx),
+            lambda: h.svc.account_discovery_overview(strat_ctx),
+        ):
+            try:
+                call()
+            except GatewayError as exc:
+                assert exc.code == E_FORBIDDEN
+            else:
+                raise AssertionError("expected E_FORBIDDEN")
+
+
+async def test_nb_cat_02_admin_discovery_methods_absent_from_northbound(tmp_path: Path) -> None:
+    """T-NB-CAT-02: all 7 admin/mutating discovery & mapping facade methods are absent from NB_METHODS and answer
+    ``E_METHOD_NOT_FOUND`` even when ``allow_account_catalog: true``, and direct strategy facade calls raise
+    ``E_FORBIDDEN``."""
+    admin_only = (
+        "approve_discovered_account",
+        "ignore_discovered_account",
+        "unignore_discovered_account",
+        "modify_account_mapping",
+        "revoke_account_mapping",
+        "get_discovered_account",
+        "account_mapping_audit",
+    )
+    async with NbHarness(
+        tmp_path,
+        strategies={SID: {"can_trade": False, "allow_account_catalog": True}},
+    ) as h:
+        AgentScript(h.agent)  # type: ignore[arg-type]
+        cli = await h.connect(SID)
+        for name in admin_only:
+            assert name not in NB_METHODS
+            assert_error(await cli.rpc(name, {}), E_METHOD_NOT_FOUND)
+        cat_ctx = CallerContext(
+            caller_id="strategy:alpha1:s-1",
+            caller_kind="strategy",
+            allowed_accounts=frozenset({STOCK}),
+            allowed_owners=frozenset({SID}),
+            can_trade=False,
+            observe_all=False,
+            can_read_account_catalog=True,
+        )
+        for call in (
+            lambda: h.svc.get_discovered_account(cat_ctx, 1),
+            lambda: h.svc.account_mapping_audit(cat_ctx),
+        ):
+            try:
+                call()
+            except GatewayError as exc:
+                assert exc.code == E_FORBIDDEN
+            else:
+                raise AssertionError("expected E_FORBIDDEN")
