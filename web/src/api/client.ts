@@ -1,19 +1,30 @@
 /* API 客户端：Bearer 鉴权、错误包络解析、rawText 保留（§7.2）。 */
 
 import type {
+  AccountMappingsResp,
+  AccountMappingView,
   AccountView,
   AgentView,
+  ApproveDiscoveredReq,
+  ApproveResp,
+  AuditListResp,
   BenchStartReq,
   BenchView,
   CleanupResp,
   DebtsResp,
+  DecisionReq,
+  DiscoveredAccountDetailResp,
+  DiscoveredAccountView,
+  DiscoveryListResp,
   HealthView,
   LoopStartReq,
   LoopView,
+  ModifyMappingReq,
   PrefillResp,
   ProbeDef,
   ProbeReq,
   ProbeResp,
+  RevokeMappingReq,
 } from "./types";
 
 const TOKEN_KEY = "qgw.token";
@@ -153,4 +164,31 @@ export const api = {
   getBench: (benchId: string) => getJson<BenchView>(`/workbench/bench/${encodeURIComponent(benchId)}`),
   abortBench: (benchId: string) =>
     request<BenchView>("POST", `/workbench/bench/${encodeURIComponent(benchId)}/abort`, {}),
+  accountDiscovery: (opts?: { status?: string; agentId?: string; signal?: AbortSignal }) => {
+    const qs = new URLSearchParams();
+    if (opts?.status) qs.set("status", opts.status);
+    if (opts?.agentId) qs.set("agent_id", opts.agentId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return getJson<DiscoveryListResp>(`/account-discovery${suffix}`, opts?.signal);
+  },
+  accountDiscoveryDetail: (discoveryId: number, signal?: AbortSignal) =>
+    getJson<DiscoveredAccountDetailResp>(`/account-discovery/${discoveryId}`, signal),
+  approveDiscoveredAccount: (discoveryId: number, req: ApproveDiscoveredReq) =>
+    postJson<ApproveResp>(`/account-discovery/${discoveryId}/approve`, req),
+  ignoreDiscoveredAccount: (discoveryId: number, req: DecisionReq) =>
+    postJson<DiscoveredAccountView>(`/account-discovery/${discoveryId}/ignore`, req),
+  unignoreDiscoveredAccount: (discoveryId: number, req: DecisionReq) =>
+    postJson<DiscoveredAccountView>(`/account-discovery/${discoveryId}/unignore`, req),
+  accountMappings: (signal?: AbortSignal) => getJson<AccountMappingsResp>("/account-mappings", signal),
+  modifyAccountMapping: (accountId: string, req: ModifyMappingReq) =>
+    postJson<AccountMappingView>(`/account-mappings/${encodeURIComponent(accountId)}/modify`, req),
+  revokeAccountMapping: (accountId: string, req: RevokeMappingReq) =>
+    postJson<AccountMappingView>(`/account-mappings/${encodeURIComponent(accountId)}/revoke`, req),
+  accountMappingAudit: (opts?: { target?: string; limit?: number; signal?: AbortSignal }) => {
+    const qs = new URLSearchParams();
+    if (opts?.target) qs.set("target", opts.target);
+    if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return getJson<AuditListResp>(`/account-mappings/audit${suffix}`, opts?.signal);
+  },
 };

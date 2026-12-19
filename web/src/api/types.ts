@@ -380,6 +380,158 @@ export interface BenchView {
   l1?: L1SubMetrics | null;
 }
 
+/* ---- Issue #40 账户声明发现与映射审批（≡ web/views.py，Revision T-121S） ---- */
+
+export type AccountType = "STOCK" | "CREDIT";
+export type DiscoveryStatus = "PENDING" | "IGNORED" | "APPROVED";
+export type EffectiveDiscoveryStatus =
+  | "PENDING"
+  | "IGNORED"
+  | "CONFIGURED"
+  | "APPROVED_PENDING_RESTART"
+  | "APPROVED_ACTIVE";
+export type LastRegisterState = "ACCEPTED" | "REJECTED_ACCOUNT_MISMATCH" | "NONE";
+export type MappingSource = "CONFIG" | "APPROVED";
+export type MappingState = "ACTIVE" | "REVOKED";
+
+export interface MappingRefView {
+  account_id: string;
+  account_type: AccountType;
+  source: MappingSource;
+}
+
+export interface DiscoveredAccountView {
+  discovery_id: number;
+  agent_id: string;
+  provider: string;
+  broker_account_mask: string;
+  trust: "UNVERIFIED";
+  reported_account_types: string[];
+  present: boolean;
+  stale: boolean;
+  first_seen_us: Us;
+  last_reported_us: Us;
+  status: DiscoveryStatus;
+  effective_status: EffectiveDiscoveryStatus;
+  mapping: MappingRefView | null;
+  type_report_mismatch: boolean;
+  version: number;
+  decided_by: string | null;
+  decided_us: Us | null;
+  decision_note: string | null;
+}
+
+export interface DiscoveryAgentView {
+  agent_id: string;
+  provider: string;
+  connected: boolean;
+  last_register: LastRegisterState;
+  last_register_us: Us | null;
+  missing: number;
+  unexpected: number;
+}
+
+export interface DiscoveryListResp {
+  agents: DiscoveryAgentView[];
+  items: DiscoveredAccountView[];
+  server_us: Us;
+}
+
+export interface AccountHistoryView {
+  account_id: string;
+  agent_id: string;
+  account_type: AccountType;
+  enabled: boolean;
+}
+
+export interface AuditView {
+  id: number;
+  ts_us: Us;
+  actor: string;
+  action: string;
+  target: string | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface DiscoveredAccountDetailResp {
+  item: DiscoveredAccountView;
+  broker_account_id: string;
+  audit: AuditView[];
+  history: AccountHistoryView[];
+}
+
+export interface ApproveDiscoveredReq {
+  operator: string;
+  expected_version: number;
+  account_id: string;
+  account_type: AccountType;
+  confirm_account_type: AccountType;
+  ack_type_mismatch?: boolean;
+  direct_repay_symbol?: string;
+  note?: string;
+}
+
+export interface DecisionReq {
+  operator: string;
+  expected_version: number;
+  note?: string;
+}
+
+export interface ModifyMappingReq {
+  operator: string;
+  expected_version: number;
+  account_type?: AccountType | null;
+  confirm_account_type?: AccountType | null;
+  ack_type_change?: boolean;
+  direct_repay_symbol?: string | null;
+  note?: string;
+}
+
+export interface RevokeMappingReq {
+  operator: string;
+  expected_version: number;
+  reason: string;
+}
+
+export interface AccountMappingView {
+  account_id: string;
+  agent_id: string;
+  provider: string;
+  broker_account_mask: string;
+  account_type: AccountType;
+  direct_repay_symbol: string;
+  source: MappingSource;
+  overlay_redundant: boolean;
+  state: MappingState | null;
+  effective: boolean;
+  pending_restart: boolean;
+  readiness: Readiness | null;
+  risk_configured: boolean;
+  referenced_by_strategies: string[];
+  version: number | null;
+  discovery_id: number | null;
+  created_by: string | null;
+  created_us: Us | null;
+  updated_by: string | null;
+  updated_us: Us | null;
+}
+
+export interface AccountMappingsResp {
+  items: AccountMappingView[];
+}
+
+export interface ApproveResp {
+  mapping: AccountMappingView;
+  item: DiscoveredAccountView;
+  restart_required: true;
+  agent_json_entry: Record<string, string>;
+  next_steps: string[];
+}
+
+export interface AuditListResp {
+  items: AuditView[];
+}
+
 export type BenchPhase = "SETUP" | "WARMUP" | "MEASURE" | "TEARDOWN";
 
 export interface BenchProgress {
