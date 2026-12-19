@@ -46,8 +46,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TOK = "nb_events_core_token_must_be_at_least_32_chars_01"
 ACC = "htsc_stock_01"
 ACC2 = "htsc_credit_01"
-# sha256 of the frozen schema.sql (LF line endings); the event retention/guard work must not change any DDL.
-SCHEMA_SQL_SHA256 = "a24e1de148d3833d30e677e9625ef2619a835d5637a729c39385454507fadd3b"
+# sha256 of the frozen schema.sql (LF line endings); updated for Issue #40 v2 DDL.
+SCHEMA_SQL_SHA256 = "a26544c17f931c5160cdc59cadb73f804269fb645ea442e69838caf3bf572c86"
 CTX_ALL = CallerContext.internal("all")
 DAY_US = 86_400 * 1_000_000
 
@@ -493,11 +493,10 @@ async def test_nb_evt_04_read_events_hides_sparse_watermark_rows(tmp_path: Path)
 
 
 async def test_nb_evt_05_schema_and_user_version_unchanged(tmp_path: Path) -> None:
-    """T-NB-EVT-05: retention watermarks and the epoch guard need no DDL: schema.sql, PRAGMA user_version and the
-    resulting sqlite_master are unchanged; only `meta` keys are added."""
+    """T-NB-EVT-05: retention watermarks and the epoch guard need no DDL; schema only bumped to v2 for Issue #40."""
     text = read_schema_sql().replace("\r\n", "\n")
     assert hashlib.sha256(text.encode("utf-8")).hexdigest() == SCHEMA_SQL_SHA256
-    assert SCHEMA_VERSION == 1
+    assert SCHEMA_VERSION == 2
 
     ref = sqlite3.connect(":memory:")
     ref.executescript(read_schema_sql())

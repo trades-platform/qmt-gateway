@@ -967,6 +967,15 @@ def generate_sample_db(snap: OrderSnapshot, trade: TradeReport, ack: AckPayload)
             target="sample.db",
             detail={"version": PROTOCOL_VERSION},
         )
+        repo.upsert_discovered_account(
+            uow,
+            agent_id="htsc-01",
+            provider="htsc",
+            broker_account_id="8880003",
+            reported_types="CREDIT",
+            instance_id="5f0c1e8a9b0123456789abcdef012345",
+            now_us=TS_US + 4000,
+        )
 
     db.checkpoint("TRUNCATE")
     db.close()

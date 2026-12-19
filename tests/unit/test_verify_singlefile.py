@@ -303,6 +303,88 @@ def test_verify_checks_gateway_auth_token_without_leaking_secrets(
     assert TOKEN not in out
 
 
+def test_verify_gateway_db_overlay_and_hint(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import shutil
+    from qmt_gateway.storage.db import Database, UnitOfWork
+    from qmt_gateway.storage.migrate import migrate
+    from qmt_gateway.storage.repos import GatewayRepo
+
+    extra_accounts = ACCOUNTS + [{"broker_account_id": "8880009", "account_type": "STOCK"}]
+    cfg = _agent_config(accounts=extra_accounts)
+    bundle_path = tmp_path / "bundle.py"
+    build_singlefile(REPO_ROOT, bundle_path, inline_config=cfg)
+    (tmp_path / "agent.json").write_text(json.dumps(cfg), encoding="utf-8")
+    _gateway_yaml(tmp_path / "gateway.yaml", ACCOUNTS)
+
+    # Without --gateway-db -> FAIL with explicit --gateway-db hint
+    rc = main(
+        [
+            str(bundle_path),
+            "--agent-config",
+            str(tmp_path / "agent.json"),
+            "--gateway-config",
+            str(tmp_path / "gateway.yaml"),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "--gateway-db" in out
+
+    # With v1 DB (user_version < 2) -> treated as empty overlay -> still FAIL
+    v1_db = tmp_path / "v1.db"
+    shutil.copy2(REPO_ROOT / "tests" / "fixtures" / "db" / "gateway_v1.db", v1_db)
+    rc_v1 = main(
+        [
+            str(bundle_path),
+            "--agent-config",
+            str(tmp_path / "agent.json"),
+            "--gateway-config",
+            str(tmp_path / "gateway.yaml"),
+            "--gateway-db",
+            str(v1_db),
+        ]
+    )
+    out_v1 = capsys.readouterr().out
+    assert rc_v1 == 1
+    assert "user_version < 2" in out_v1
+
+    # With v2 DB containing ACTIVE overlay row for 8880009 -> PASS
+    v2_db = tmp_path / "v2.db"
+    db = Database(v2_db)
+    try:
+        migrate(db, node_id="1")
+        repo = GatewayRepo(db)
+        with UnitOfWork(db) as uow:
+            repo.insert_account_mapping(
+                uow,
+                account_id="htsc_stock_09",
+                agent_id="htsc-01",
+                broker_account_id="8880009",
+                account_type="STOCK",
+                direct_repay_symbol="",
+                discovery_id=None,
+                actor="web:workbench:ops",
+                now_us=1_000_000,
+            )
+    finally:
+        db.close()
+
+    rc_v2 = main(
+        [
+            str(bundle_path),
+            "--agent-config",
+            str(tmp_path / "agent.json"),
+            "--gateway-config",
+            str(tmp_path / "gateway.yaml"),
+            "--gateway-db",
+            str(v2_db),
+        ]
+    )
+    out_v2 = capsys.readouterr().out
+    assert rc_v2 == 0, out_v2
+    assert "overlay accounts.htsc_stock_09" in out_v2
+
+
 def test_verify_handles_utf8_bom_and_malformed_configs_safely(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

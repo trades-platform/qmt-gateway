@@ -7,6 +7,17 @@ from typing import Any, Literal
 import msgspec
 
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.domain.discovery import (
+    AccountHistoryInfo,
+    AccountMappingInfo,
+    ApproveResult,
+    AuditEntry,
+    DiscoveredAccountDetail,
+    DiscoveredAccountInfo,
+    DiscoveryAgentInfo,
+    DiscoveryOverview,
+    MappingRefInfo,
+)
 from qmt_gateway.domain.models import CreditDebt, OrderSnapshot
 
 WORKBENCH_STRATEGY_ID: str = "wb_probe"
@@ -460,4 +471,270 @@ def hb_to_view(hb: Any, received_us: int | None) -> HbView | None:
         mode=str(hb.mode),
         degraded=bool(hb.degraded),
         received_us=received_us,
+    )
+
+
+# ---- Issue #40 Account Discovery & Mapping Views (§5.3) ----
+
+
+class MappingRefView(msgspec.Struct, kw_only=True):
+    account_id: str
+    account_type: Literal["STOCK", "CREDIT"]
+    source: Literal["CONFIG", "APPROVED"]
+
+
+class DiscoveredAccountView(msgspec.Struct, kw_only=True):
+    discovery_id: int
+    agent_id: str
+    provider: str
+    broker_account_mask: str
+    trust: Literal["UNVERIFIED"]
+    reported_account_types: list[str]
+    present: bool
+    stale: bool
+    first_seen_us: int
+    last_reported_us: int
+    status: Literal["PENDING", "IGNORED", "APPROVED"]
+    effective_status: Literal[
+        "PENDING",
+        "IGNORED",
+        "CONFIGURED",
+        "APPROVED_PENDING_RESTART",
+        "APPROVED_ACTIVE",
+    ]
+    mapping: MappingRefView | None
+    type_report_mismatch: bool
+    version: int
+    decided_by: str | None
+    decided_us: int | None
+    decision_note: str | None
+
+
+class DiscoveryAgentView(msgspec.Struct, kw_only=True):
+    agent_id: str
+    provider: str
+    connected: bool
+    last_register: Literal["ACCEPTED", "REJECTED_ACCOUNT_MISMATCH", "NONE"]
+    last_register_us: int | None
+    missing: int
+    unexpected: int
+
+
+class DiscoveryListResp(msgspec.Struct, kw_only=True):
+    agents: list[DiscoveryAgentView]
+    items: list[DiscoveredAccountView]
+    server_us: int
+
+
+class AccountHistoryView(msgspec.Struct, kw_only=True):
+    account_id: str
+    agent_id: str
+    account_type: Literal["STOCK", "CREDIT"]
+    enabled: bool
+
+
+class AuditView(msgspec.Struct, kw_only=True):
+    id: int
+    ts_us: int
+    actor: str
+    action: str
+    target: str | None
+    detail: dict[str, Any] | None
+
+
+class DiscoveredAccountDetailResp(msgspec.Struct, kw_only=True):
+    item: DiscoveredAccountView
+    broker_account_id: str
+    audit: list[AuditView]
+    history: list[AccountHistoryView]
+
+
+class ApproveDiscoveredReq(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    operator: str
+    expected_version: int
+    account_id: str
+    account_type: Literal["STOCK", "CREDIT"]
+    confirm_account_type: Literal["STOCK", "CREDIT"]
+    ack_type_mismatch: bool = False
+    direct_repay_symbol: str = ""
+    note: str = ""
+
+
+class DecisionReq(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    operator: str
+    expected_version: int
+    note: str = ""
+
+
+class ModifyMappingReq(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    operator: str
+    expected_version: int
+    account_type: Literal["STOCK", "CREDIT"] | None = None
+    confirm_account_type: Literal["STOCK", "CREDIT"] | None = None
+    ack_type_change: bool = False
+    direct_repay_symbol: str | None = None
+    note: str = ""
+
+
+class RevokeMappingReq(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    operator: str
+    expected_version: int
+    reason: str
+
+
+class AccountMappingView(msgspec.Struct, kw_only=True):
+    account_id: str
+    agent_id: str
+    provider: str
+    broker_account_mask: str
+    account_type: Literal["STOCK", "CREDIT"]
+    direct_repay_symbol: str
+    source: Literal["CONFIG", "APPROVED"]
+    overlay_redundant: bool
+    state: Literal["ACTIVE", "REVOKED"] | None
+    effective: bool
+    pending_restart: bool
+    readiness: str | None
+    risk_configured: bool
+    referenced_by_strategies: list[str]
+    version: int | None
+    discovery_id: int | None
+    created_by: str | None
+    created_us: int | None
+    updated_by: str | None
+    updated_us: int | None
+
+
+class AccountMappingsResp(msgspec.Struct, kw_only=True):
+    items: list[AccountMappingView]
+
+
+class ApproveResp(msgspec.Struct, kw_only=True):
+    mapping: AccountMappingView
+    item: DiscoveredAccountView
+    restart_required: Literal[True]
+    agent_json_entry: dict[str, str]
+    next_steps: list[str]
+
+
+class AuditListResp(msgspec.Struct, kw_only=True):
+    items: list[AuditView]
+
+
+def _lit_account_type(val: str) -> Literal["STOCK", "CREDIT"]:
+    return "CREDIT" if val == "CREDIT" else "STOCK"
+
+
+def mapping_ref_to_view(m: MappingRefInfo) -> MappingRefView:
+    return MappingRefView(
+        account_id=m.account_id,
+        account_type=_lit_account_type(m.account_type.value),
+        source=m.source,
+    )
+
+
+def discovered_to_view(item: DiscoveredAccountInfo) -> DiscoveredAccountView:
+    return DiscoveredAccountView(
+        discovery_id=item.discovery_id,
+        agent_id=item.agent_id,
+        provider=item.provider,
+        broker_account_mask=mask_broker_account(item.broker_account_id),
+        trust=item.trust,
+        reported_account_types=list(item.reported_account_types),
+        present=item.present,
+        stale=item.stale,
+        first_seen_us=item.first_seen_us,
+        last_reported_us=item.last_reported_us,
+        status=item.status,
+        effective_status=item.effective_status,
+        mapping=mapping_ref_to_view(item.mapping) if item.mapping is not None else None,
+        type_report_mismatch=item.type_report_mismatch,
+        version=item.version,
+        decided_by=item.decided_by,
+        decided_us=item.decided_us,
+        decision_note=item.decision_note,
+    )
+
+
+def discovery_agent_to_view(a: DiscoveryAgentInfo) -> DiscoveryAgentView:
+    return DiscoveryAgentView(
+        agent_id=a.agent_id,
+        provider=a.provider,
+        connected=a.connected,
+        last_register=a.last_register,
+        last_register_us=a.last_register_us,
+        missing=a.missing,
+        unexpected=a.unexpected,
+    )
+
+
+def discovery_overview_to_resp(ov: DiscoveryOverview) -> DiscoveryListResp:
+    return DiscoveryListResp(
+        agents=[discovery_agent_to_view(a) for a in ov.agents],
+        items=[discovered_to_view(i) for i in ov.items],
+        server_us=ov.server_us,
+    )
+
+
+def audit_to_view(a: AuditEntry) -> AuditView:
+    return AuditView(
+        id=a.id,
+        ts_us=a.ts_us,
+        actor=a.actor,
+        action=a.action,
+        target=a.target,
+        detail=a.detail,
+    )
+
+
+def history_to_view(h: AccountHistoryInfo) -> AccountHistoryView:
+    return AccountHistoryView(
+        account_id=h.account_id,
+        agent_id=h.agent_id,
+        account_type=_lit_account_type(h.account_type.value),
+        enabled=h.enabled,
+    )
+
+
+def discovered_detail_to_resp(d: DiscoveredAccountDetail) -> DiscoveredAccountDetailResp:
+    return DiscoveredAccountDetailResp(
+        item=discovered_to_view(d.item),
+        broker_account_id=d.broker_account_id,
+        audit=[audit_to_view(a) for a in d.audit],
+        history=[history_to_view(h) for h in d.history],
+    )
+
+
+def account_mapping_to_view(m: AccountMappingInfo) -> AccountMappingView:
+    return AccountMappingView(
+        account_id=m.account_id,
+        agent_id=m.agent_id,
+        provider=m.provider,
+        broker_account_mask=mask_broker_account(m.broker_account_id),
+        account_type=_lit_account_type(m.account_type.value),
+        direct_repay_symbol=m.direct_repay_symbol,
+        source=m.source,
+        overlay_redundant=m.overlay_redundant,
+        state=m.state,
+        effective=m.effective,
+        pending_restart=m.pending_restart,
+        readiness=m.readiness,
+        risk_configured=m.risk_configured,
+        referenced_by_strategies=list(m.referenced_by_strategies),
+        version=m.version,
+        discovery_id=m.discovery_id,
+        created_by=m.created_by,
+        created_us=m.created_us,
+        updated_by=m.updated_by,
+        updated_us=m.updated_us,
+    )
+
+
+def approve_result_to_resp(res: ApproveResult) -> ApproveResp:
+    return ApproveResp(
+        mapping=account_mapping_to_view(res.mapping),
+        item=discovered_to_view(res.item),
+        restart_required=res.restart_required,
+        agent_json_entry=dict(res.agent_json_entry),
+        next_steps=list(res.next_steps),
     )

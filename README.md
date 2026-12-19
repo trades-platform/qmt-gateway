@@ -234,6 +234,12 @@ QGW_WEB_TOKEN="replace_with_32_char_random_secret_token" \
 
 Open `http://127.0.0.1:8780/#token=<QGW_WEB_TOKEN>` (or run `npm --prefix web run dev` for Vite hot reload proxied to `127.0.0.1:8780`).
 
+### Account Discovery & Mapping Approval (Issue #40)
+
+- Gateway never probes big-QMT for account lists; unverified account facts come strictly from authenticated Agent `register.accounts` declarations that fail the exact-set check (`auth_fail E_FORBIDDEN`, unchanged fail-closed behavior).
+- Pending declarations appear under `/api/v1/account-discovery` (Workbench **账户发现与映射**). Approving requires manual double-confirmation of `account_type` (never defaulting to the declared value), writes an `ACTIVE` overlay row to `gateway.db` (`account_mappings`) + `audit_log` atomically, and takes effect after restarting the Gateway (Agent reconnects automatically).
+- `strategies.<id>.allowed_accounts` is never modified automatically. If an overlay row later conflicts with `gateway.yaml` at startup, resolve it offline with `uv run python tools/account_mappings.py <gateway.db> list|revoke|export`.
+
 ### Mode 2 · L1 batch-subscribe benchmark (`l1_subscribe_300`)
 
 Resolves a QMT sector (default `沪深300`) via `get_sector_stocks`, keeps the first `symbol_count` (default 300, max 500) unique SH/SZ A-shares, and batch-subscribes them through `QuoteHub`. Each measured round is a read-only `get_full_tick` for the whole batch under that subscription load, while Agent HB peaks are tracked. The selected Agent must be the active quote source (`quotes.source_agents`) and expose `get_full_tick`, otherwise the request is rejected before anything is subscribed. Setup never waits for a live tick: it prefills the LVC and reports coverage, so the benchmark also runs off-hours (then push updates are typically 0). Teardown runs on DONE, FAILED, and ABORTED, and the run only finishes (and frees the single-benchmark slot) after it completes, even when aborted or shut down mid-release. It immediately unsubscribes the symbols only this benchmark held and leaves symbols other callers still subscribe to untouched; if no quote source is ready at that moment, the release is reported as deferred and retried once a source is available.

@@ -9,11 +9,17 @@ import logging
 import signal
 import sys
 from collections.abc import Callable, Iterable, Sequence
+from typing import NamedTuple
 
-from qmt_gateway.config import GatewayConfig, load_config
+from qmt_gateway.config import AccountProvenance, GatewayConfig, load_config_with_provenance
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.redaction import install_process_log_redaction
 from qmt_gateway.service import GatewayService
+
+
+class LoadedEntryConfig(NamedTuple):
+    config: GatewayConfig
+    provenance: AccountProvenance
 
 log = logging.getLogger("qmt_gateway")
 
@@ -107,25 +113,34 @@ def configure_event_loop_policy(cfg: GatewayConfig | None = None) -> None:
             pass
 
 
-def load_entry_config(path: str, *, extra_secrets: Iterable[str] = ()) -> GatewayConfig | None:
-    """Load the config of a process entry (D20/D22).
+def load_entry_config(path: str, *, extra_secrets: Iterable[str] = ()) -> LoadedEntryConfig | None:
+    """Load the config of a process entry (D20/D22/Issue #40).
 
-    Reading, decoding, parsing and validation all happen here: any failure — including a missing/unreadable file or
-    non-UTF-8 content (``read_config_file``) — is reported as one sanitized ``ConfigError`` line (no traceback, no
-    exception chain, no path or file bytes) and yields `None` (exit code 2); on success a process-level log
-    redaction filter is installed and kept until the process exits.
+    Reading, decoding, parsing, overlay merging and validation all happen here: any failure — including a
+    missing/unreadable file or non-UTF-8 content (``read_config_file``) — is reported as one sanitized ``ConfigError``
+    line (no traceback, no exception chain, no path or file bytes) and yields `None` (exit code 2); on success a
+    process-level log redaction filter is installed and kept until the process exits.
     """
+    from qmt_gateway.storage.overlay import read_account_overlay
+
     try:
-        cfg = load_config(path)
+        cfg, prov = load_config_with_provenance(
+            path,
+            overlay_loader=lambda c: read_account_overlay(c.database.path),
+        )
     except ConfigError as exc:
         sys.stderr.write(f"{exc}\n")
         return None
     install_process_log_redaction(cfg, extra_secrets=extra_secrets)
-    return cfg
+    return LoadedEntryConfig(config=cfg, provenance=prov)
 
 
 async def run_gateway(
-    cfg: GatewayConfig, *, allow_account_remap: bool = False, guard: StartupGuard | None = None
+    cfg: GatewayConfig,
+    *,
+    allow_account_remap: bool = False,
+    guard: StartupGuard | None = None,
+    account_provenance: AccountProvenance | None = None,
 ) -> None:
     """Service → northbound (D20); SIGINT/SIGTERM fence the northbound layer synchronously, then stop in reverse:
     SIGHUP handler removed → ``nb.stop()`` → ``service.stop()`` (each step runs even if an earlier one fails). A
@@ -137,7 +152,11 @@ async def run_gateway(
     stop_event = ShutdownEvent()
     try:
         install_shutdown_signals(loop, stop_event)
-        service = await GatewayService.start(cfg, allow_account_remap=allow_account_remap)
+        service = await GatewayService.start(
+            cfg,
+            allow_account_remap=allow_account_remap,
+            account_provenance=account_provenance,
+        )
     except Exception as exc:
         guard.failed(exc)
         raise
@@ -183,13 +202,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    cfg = load_entry_config(args.config)
-    if cfg is None:
+    loaded = load_entry_config(args.config)
+    if loaded is None:
         return 2
-    configure_event_loop_policy(cfg)
+    configure_event_loop_policy(loaded.config)
     guard = StartupGuard("qmt-gateway")
     try:
-        asyncio.run(run_gateway(cfg, allow_account_remap=args.allow_account_remap, guard=guard))
+        asyncio.run(
+            run_gateway(
+                loaded.config,
+                allow_account_remap=args.allow_account_remap,
+                guard=guard,
+                account_provenance=loaded.provenance,
+            )
+        )
     except Exception as exc:
         if guard.serving:
             raise

@@ -978,7 +978,7 @@ PREAUTH ──合法 register 且校验全部通过──▶ ACTIVE ──close 
 PREAUTH ──重复实例探测中──▶ PREAUTH_PENDING（≤500ms）──▶ ACTIVE 或 CLOSED
 PREAUTH ──auth_timeout_ms 到期 / 非 register 帧 / 校验失败 / 第二次握手──▶ CLOSED
 ```
-PREAUTH 期间最大帧 64 KiB；只接受 `register`；其他 `t` → `E_UNAUTHENTICATED` 后断开；**业务处理器从未被调用**（INV-11）。每连接只允许一次握手。
+PREAUTH 期间最大帧 64 KiB；只接受 `register`；其他 `t` → `E_UNAUTHENTICATED` 后断开；**业务处理器从未被调用**（INV-11）。每连接只允许一次握手。（注：Issue #40 在通过口令 #1 与 agent/provider #2 认证后、校验 #3 拒绝前，对 `unexpected` 账户声明执行有界只读事实入库与节流记录，属于握手鉴权门内已认证主体的有界副作用，不触发任何业务处理器、不建立链路、不影响路由。）
 
 #### 4.4.2 口令（每主体独立，无共享口令）
 
@@ -2743,7 +2743,8 @@ class GatewayService:
     @classmethod
     async def start(cls, config: GatewayConfig, *, clock: Clock | None = None, allow_account_remap: bool = False,
                     auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
-                    run_ticker: bool = True) -> "GatewayService": ...
+                    run_ticker: bool = True,
+                    account_provenance: AccountProvenance | None = None) -> "GatewayService": ...
     async def stop(self, grace_s: float = 5.0) -> None: ...
     @property
     def bound_addresses(self) -> list[str]: ...            # Agent 链路实际监听地址
@@ -2833,6 +2834,19 @@ class GatewayService:
                        account_id: str | None = None, params: dict[str, Any] | None = None,
                        timeout_s: float | None = None) -> DiagRpcResult: ...
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]: ...
+    # 账户声明发现与映射审批（Issue #40，§21）
+    def account_discovery_overview(self, ctx: CallerContext, *, status: str = "pending",
+                                   agent_id: str | None = None) -> DiscoveryOverview: ...
+    def get_discovered_account(self, ctx: CallerContext, discovery_id: int) -> DiscoveredAccountDetail: ...
+    async def approve_discovered_account(self, ctx: CallerContext, cmd: ApproveDiscoveredCmd) -> ApproveResult: ...
+    async def ignore_discovered_account(self, ctx: CallerContext, cmd: DiscoveryDecisionCmd) -> DiscoveredAccountInfo: ...
+    async def unignore_discovered_account(self, ctx: CallerContext,
+                                          cmd: DiscoveryDecisionCmd) -> DiscoveredAccountInfo: ...
+    def list_account_mappings(self, ctx: CallerContext) -> list[AccountMappingInfo]: ...
+    async def modify_account_mapping(self, ctx: CallerContext, cmd: ModifyMappingCmd) -> AccountMappingInfo: ...
+    async def revoke_account_mapping(self, ctx: CallerContext, cmd: RevokeMappingCmd) -> AccountMappingInfo: ...
+    def account_mapping_audit(self, ctx: CallerContext, *, target: str | None = None,
+                              limit: int = 100) -> list[AuditEntry]: ...
     def emit_alert(self, code: str, *, level: str = "WARNING", msg: str = "",
                    data: dict[str, Any] | None = None) -> None: ...
     def health(self) -> Health: ...
@@ -2895,7 +2909,7 @@ agent_listen:
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
   gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}
-accounts:                                  # 逻辑 account_id → 四元组（provider 继承自 agent）
+accounts:                                  # 逻辑 account_id -> 四元组（provider 继承自 agent；亦可在 Workbench 审批写入 gateway.db 覆盖层，重启生效）
   htsc_stock_01:  {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
   htsc_credit_01: {agent_id: htsc-01, broker_account_id: "8880002", account_type: CREDIT, direct_repay_symbol: ""}
   gj_stock_01:    {agent_id: gj-01,   broker_account_id: "8880001", account_type: STOCK}   # 与 htsc 同号，合法
@@ -5044,3 +5058,32 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 - **按会话主题、XPUB_MANUAL 隔离与停止语义**：`topic_prefix = q.<token>.`，`hb_topic = h.<token>|`。发布端启用 `XPUB_MANUAL=1`：`_drain_loop` 仅接受当前活动完整会话令牌前缀（`q.<token>.`、`q.<token>.<symbol>|`、`h.<token>|`），启用 CURVE 时额外校验 `User-Id` 与令牌所属 `strategy_id` 一致，且每个活动会话令牌最多绑定 1 个活跃订阅 fd（`nb_qch_rejected_total{reason=duplicate_token_sub}`），拒绝一切宽泛前缀（`""`、`q.`、`h.` 等）与未知令牌。`NbQuoteFanout.on_quote` 对每个 symbol 的 `msgpack` 信封仅编码一次；`multiplexed` 会话照常走主通道 LO，`split` 会话经 `NbQuoteChannelManager.publish_quote` 向已匹配该主题的订阅者发布 `[q.<token>.<symbol>|, payload]`，主通道从不发 `quote`。`nb_qch_published_total` 仅对已匹配且成功发送的帧计数。`unsubscribe_quotes` 在返回 `rpc_resp` 前已从 `SessionQuoteChannel.symbols` 移除；会话关闭或吊销立即注销令牌，之后不再发布任何行情或心跳；令牌永不写入日志、指标或错误消息。
 - **参数下发、心跳与慢订阅者隔离**：`split` 会话通过只读会话方法 `get_quote_channel{}`（类别 `quote`，不触达 Agent，非 split 会话回 `E_FORBIDDEN`）获取 `{url, server_curve_public_key?, topic_prefix, hb_topic, codec:"msgpack", hb_interval_ms}`（`T_s` 与转录版本保持 1）；若发布端绑定通配地址 `0.0.0.0`/`::`，服务端严格按绑定地址族与会话本地接口/路由推导具体可达主机，永不对外通告通配地址、跨族地址或对远程会话回落客户端回环地址，若无法推导绑定地址族的具体主机则以 `E_QUOTE_SOURCE_UNAVAILABLE` 拒绝（`exposure: lan` 绑定通配/公网地址同样纳入启动 WARNING 与 `nb_lan_*_listener` 指标）；客户端可通过 `zmq.quote_server_public_key` 独立钉扎行情通道公钥（`zmq+tcp://` 主通道下 `zmq.server_public_key` 仅钉扎 RPC ROUTER 公钥，未配置 `quote_server_public_key` 时采信经鉴权且通道绑定的 `get_quote_channel` 下发公钥；非 ZMQ 主通道下行情通道钉扎取 `quote_server_public_key` 或 `server_public_key`），钉扎不符时报 `ConfigError`。发布端在 `tick()` 中按 `hb_interval_ms` 向每个活动令牌发布 `{v:1, t:"hb", ts_us, p:{server_us}}`；因每个 split 会话拥有独立令牌主题且每令牌最多 1 个活跃订阅管道，发布端启用 `XPUB_NODROP=1` 使慢订阅者触达 `SNDHWM` 时精确触发 `EAGAIN` 并计入 `nb_qch_dropped_total`，同时绝不影响其他健康订阅者与主通道 HI 延迟。订阅连接准入以单读者 `add_reader` monitor 事件、按源 IP 槽池与 HMAC 签名的 `X-Qgw-Ticket`+`SRCFD` 绑定配对，半开 TCP、被拒、连续未绑定断连或缺少 fd 对端 IP 时均不会积累元数据或窃取其他活跃源的槽位。SDK 行情通道任务对瞬态建连与快照补齐批次失败均自动重试，并以每 symbol 单调 `(exch_ts_ms, recv_us)` 保证陈旧实时行情与陈旧快照均不覆盖更新值。
 - **启停原子性**：`NorthboundHandle._start()` 在全部主通道监听 `start()` 之后、开放准入之前启动 `quote_channel`（任一步失败逆序回滚所有已启动监听）；停机时在会话关闭之后停止 `quote_channel`。
+
+---
+
+## 21. 账户声明发现与映射审批（Issue #40）
+
+### 21.1 零大 QMT 探测与事实来源
+
+- **不探测大 QMT，Agent 零改动，无新增线协议字段**：`qmt_agent/` 与 `protocol/dto.py` 保持 v1 冻结不变；不扫描大 QMT 面板全局、不旁路回调、不调用任何 QMT 查询接口。
+- **唯一事实来源**：Agent 在既有 `register.p.accounts` 中声明的 `agent.json`/`INLINE_CONFIG` 账户列表。
+- **鉴权门有界摄取**：仅当握手通过口令认证（#1）与 `agent_id`/`provider` 校验（#2）后、在 §4.4.3 精确集合校验（#3）发现 `unexpected` 账户时，于发送不变的 `auth_fail(E_FORBIDDEN, {missing, unexpected})` 之前通过 `on_declared_accounts` 同步记录为 `discovered_accounts`（标记 `trust = "UNVERIFIED"`）。#1/#2 失败绝不触发入库；同一 Agent 未变化的 `unexpected` 集合 60 秒内节流写库至多一次；单 Agent 上限 `MAX_DISCOVERED_PER_AGENT = 64`。成功注册时仅更新内存 `last_register = "ACCEPTED"`，不写库。
+
+### 21.2 持久化覆盖层、来源不可变性与历史身份（DDL v2）
+
+- **Schema v2（`PRAGMA user_version = 2`）**：新增 `discovered_accounts`、`account_mappings` 及 `ix_audit_target` / `ix_discovered_status` / `ux_mappings_active_id` / `ux_mappings_active_phys` 索引。`storage/migrate.py` 提供事务化幂等 `1 → 2` 增量迁移，不重置 `meta.db_uuid` 与 `seq_guard`。
+- **不回写 `gateway.yaml`**：人工审批通过后在同一 `UnitOfWork` 事务中写入 `account_mappings(state='ACTIVE')`、更新 `discovered_accounts.status='APPROVED'` 并写入 `audit_log`。
+- **配置合并与不可变 `AccountProvenance`（D11）**：CLI 入口（`qmt-gateway` / `qmt-gateway-web`）在 `validate_config` 之前通过 `storage/overlay.py` 只读加载 `ACTIVE` 覆盖层并与 YAML `accounts` 合并，一次性生成不可变 `AccountProvenance(yaml_accounts, overlay_merged_ids, overlay_redundant_ids, overlay_rows)` 并显式透传至 `GatewayService.start(..., account_provenance=)` → `GatewayApp` → `AccountDiscoveryService`。YAML 与覆盖层完全一致视为已固化（`overlay_redundant_ids`）；不一致或悬空则 `ConfigError` 拒启（fail-closed），可用离线工具 `tools/account_mappings.py` 解围。
+- **物理账户历史身份约束（D12）**：因 `accounts` 表含无条件 `UNIQUE(provider, broker_account_id, account_type)`（覆盖 `enabled=0` 行），审批/改类型前强校验：`account_id` 历史四元组不符返回 `409 account_id_history_conflict`；物理键已被另一历史 `account_id` 占用返回 `409 physical_history_conflict`（须复用原 `account_id`）；跨 Agent 占用同一物理键返回 `409 physical_taken`。
+
+### 21.3 四条安全不变量与重启生效流程
+
+1. **未映射账户 fail-closed 语义不变**：§4.4.3 校验与 `auth_fail` 原样不变；发现表不参与 `AccountRouter`、`AccountCache`、`OMS`、`Reconciler`、`GET /api/v1/accounts` 或北向路径；审批后**不热改**运行期拓扑，须重启 Gateway 后生效。
+2. **账户类型不得默认信任上报值**：`approve` 接口强制要求必填无默认的 `account_type` 与 `confirm_account_type` 且两者一致；与 `reported_types` 不同须显式传 `ack_type_mismatch=true`。
+3. **审批/忽略/修改/撤销全量落审计**：均在同一 `UnitOfWork` 中写入 `audit_log`（`actor = web:workbench:<operator>`，含 `client_ip`、`user_agent`、前后值与 `type_override`）；`db.safe_mode` 时一律返回 `503 E_SAFE_MODE` 拒绝变更。
+4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。
+
+### 21.4 运维窗口说明（R11）
+
+- 标准流程：① 在 `agent.json` 新增账户并重建/重跑策略（此时该 Agent 会因集合不匹配被网关拒绝并离线，**建议盘后操作**）→ ② Workbench「账户发现与映射」人工核对并双重确认类型后批准 → ③ 重启 Gateway，Agent 自动重连成功；如需回退可随时从 `agent.json` 移除该账户。
+- 单文件预检：`tools/verify_singlefile.py` 支持可选 `--gateway-db <gateway.db>` 只读并入 `ACTIVE` 覆盖层映射校验。

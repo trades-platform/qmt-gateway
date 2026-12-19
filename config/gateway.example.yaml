@@ -22,7 +22,7 @@ agent_listen:
 agents:
   htsc-01: {provider: htsc, auth_token: "${ENV:QGW_AGENT_HTSC01_TOKEN}"}
   gj-01:   {provider: gjzq, auth_token: "${ENV:QGW_AGENT_GJ01_TOKEN}"}
-accounts:                                  # 逻辑 account_id -> 四元组（provider 继承自 agent）
+accounts:                                  # 逻辑 account_id -> 四元组（provider 继承自 agent；亦可在 Workbench 审批写入 gateway.db 覆盖层，重启生效）
   htsc_stock_01:  {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}
   htsc_credit_01: {agent_id: htsc-01, broker_account_id: "8880002", account_type: CREDIT, direct_repay_symbol: ""}
   gj_stock_01:    {agent_id: gj-01,   broker_account_id: "8880001", account_type: STOCK}
