@@ -479,6 +479,7 @@ class StrategyConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     duplicate_session: str = "reject"  # reject | replace
     max_quote_symbols: int = 2000  # [0, 20000]
     allow_download: bool = False
+    allow_account_catalog: bool = False
 
 
 class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

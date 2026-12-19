@@ -19,6 +19,7 @@ class CallerContext:
     allowed_owners: frozenset[str] | None
     can_trade: bool
     observe_all: bool
+    can_read_account_catalog: bool = False
 
     @classmethod
     def internal(

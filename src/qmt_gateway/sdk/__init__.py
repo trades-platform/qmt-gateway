@@ -34,9 +34,14 @@ from qmt_gateway.domain.models import (
     TradeReport,
 )
 from qmt_gateway.domain.nb_wire import (
+    AccountMappingDTO,
     AccountStatusDTO,
     CancelAllResultDTO,
     CancelOrderResultDTO,
+    DiscoveredAccountDTO,
+    DiscoveryAgentDTO,
+    GetAccountMappingsResultDTO,
+    GetDiscoveredAccountsResultDTO,
     PlaceOrderResultDTO,
     SubscribeQuotesResultDTO,
 )
@@ -52,6 +57,7 @@ from qmt_gateway.sdk.errors import (
 from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings, ZmqClientSettings
 
 __all__ = [
+    "AccountMappingDTO",
     "AccountReadiness",
     "AccountStatusDTO",
     "AccountType",
@@ -67,8 +73,12 @@ __all__ = [
     "ConfigError",
     "CreditAsset",
     "CreditDebt",
+    "DiscoveredAccountDTO",
+    "DiscoveryAgentDTO",
     "GatewayClient",
     "GatewayError",
+    "GetAccountMappingsResultDTO",
+    "GetDiscoveredAccountsResultDTO",
     "NbEvent",
     "OrderBiz",
     "OrderSnapshot",

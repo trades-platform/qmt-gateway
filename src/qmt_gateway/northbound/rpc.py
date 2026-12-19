@@ -39,7 +39,8 @@ from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.oms import OrderQuery, TradeQuery
 from qmt_gateway.core.quotes import MarketDataQuery
 from qmt_gateway.domain import nb_wire as w
-from qmt_gateway.domain.enums import AccountType
+from qmt_gateway.domain.discovery import mask_broker_account
+from qmt_gateway.domain.enums import AccountReadiness, AccountType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import CreditAsset, DownloadJob
 from qmt_gateway.domain.symbols import normalize_symbol
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from qmt_gateway.northbound.hub import NorthboundHub
     from qmt_gateway.northbound.session import NbSession
 
-MethodCategory = Literal["trade", "read", "quote", "download", "any"]
+MethodCategory = Literal["trade", "read", "quote", "download", "catalog", "any"]
 AgentUse = Literal["never", "always", "fallback"]
 SouthboundClass = Literal["light", "heavy"]
 
@@ -258,6 +259,20 @@ _SPECS: tuple[NbMethodSpec, ...] = (
         agent="never",
     ),
     NbMethodSpec("sys.ping", w.SysPingParams, w.SysPingResultDTO, "", "any", priority=True),
+    NbMethodSpec(
+        "get_account_mappings",
+        w.GetAccountMappingsParams,
+        w.GetAccountMappingsResultDTO,
+        "list_account_mappings",
+        "catalog",
+    ),
+    NbMethodSpec(
+        "get_discovered_accounts",
+        w.GetDiscoveredAccountsParams,
+        w.GetDiscoveredAccountsResultDTO,
+        "account_discovery_overview",
+        "catalog",
+    ),
 )
 
 NB_METHODS: Mapping[str, NbMethodSpec] = MappingProxyType({s.name: s for s in _SPECS})
@@ -275,7 +290,7 @@ _FIELD_AT_RE = re.compile(r"at `\$\.([A-Za-z_][A-Za-z0-9_]*)")
 _FIELD_MISSING_RE = re.compile(r"missing required field `([A-Za-z_][A-Za-z0-9_]*)`")
 # Value-set fields answer E_INVALID_PARAM{field, supported} (D17).
 _SUPPORTED_VALUES: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {"period": w.PERIODS, "dividend_type": w.DIVIDEND_TYPES}
+    {"period": w.PERIODS, "dividend_type": w.DIVIDEND_TYPES, "status": w.DISCOVERY_STATUS_FILTERS}
 )
 MINUTE_PERIODS: frozenset[str] = frozenset({"1m", "5m", "15m", "30m", "60m"})
 
@@ -427,6 +442,8 @@ class NbRpcDispatcher:
                 "get_trading_dates": self._get_trading_dates,
                 "get_quote_channel": self._get_quote_channel,
                 "sys.ping": self._sys_ping,
+                "get_account_mappings": self._get_account_mappings,
+                "get_discovered_accounts": self._get_discovered_accounts,
             }
         )
         assert set(self._handlers) == set(NB_METHODS)
@@ -490,6 +507,8 @@ class NbRpcDispatcher:
         if spec.category == "trade" and not s.can_trade:
             raise GatewayError(E_FORBIDDEN, "forbidden")
         if spec.category == "download" and not s.allow_download:
+            raise GatewayError(E_FORBIDDEN, "forbidden")
+        if spec.category == "catalog" and not s.allow_account_catalog:
             raise GatewayError(E_FORBIDDEN, "forbidden")
 
     def validate(self, s: NbSession, spec: NbMethodSpec, params: Any) -> None:
@@ -1000,3 +1019,77 @@ class NbRpcDispatcher:
 
     async def _sys_ping(self, s: NbSession, p: w.SysPingParams) -> w.SysPingResultDTO:
         return w.SysPingResultDTO(server_us=self.hub.clock.now_us())
+
+    async def _get_account_mappings(
+        self, s: NbSession, p: w.GetAccountMappingsParams
+    ) -> w.GetAccountMappingsResultDTO:
+        if p.agent_id is not None and p.agent_id not in self.hub.cfg.agents:
+            raise invalid_param("agent_id")
+        rows = self.hub.service.list_account_mappings(self._ctx(s))
+        scope = set(s.accounts)
+        filtered = [
+            r
+            for r in rows
+            if (p.include_revoked or r.state != "REVOKED") and (p.agent_id is None or r.agent_id == p.agent_id)
+        ]
+        filtered.sort(key=lambda r: (r.account_id, r.source, r.state or ""))
+        mappings = [
+            w.AccountMappingDTO(
+                account_id=r.account_id,
+                account_type=r.account_type,
+                provider=r.provider,
+                agent_id=r.agent_id,
+                broker_account_mask=mask_broker_account(r.broker_account_id),
+                source=r.source,
+                state=r.state,
+                effective=r.effective,
+                pending_restart=r.pending_restart,
+                readiness=AccountReadiness(r.readiness) if r.readiness is not None else None,
+                risk_configured=r.risk_configured,
+                in_scope=r.account_id in scope,
+                updated_us=r.updated_us,
+            )
+            for r in filtered
+        ]
+        return w.GetAccountMappingsResultDTO(mappings=mappings, server_us=self.hub.clock.now_us())
+
+    async def _get_discovered_accounts(
+        self, s: NbSession, p: w.GetDiscoveredAccountsParams
+    ) -> w.GetDiscoveredAccountsResultDTO:
+        if p.agent_id is not None and p.agent_id not in self.hub.cfg.agents:
+            raise invalid_param("agent_id")
+        ov = self.hub.service.account_discovery_overview(self._ctx(s), status=p.status, agent_id=p.agent_id)
+        agents = [
+            w.DiscoveryAgentDTO(
+                agent_id=a.agent_id,
+                provider=a.provider,
+                connected=a.connected,
+                register_state=a.last_register,
+                last_register_us=a.last_register_us,
+                missing=a.missing,
+                unexpected=a.unexpected,
+            )
+            for a in sorted(ov.agents, key=lambda x: x.agent_id)
+        ]
+        items = [
+            w.DiscoveredAccountDTO(
+                discovery_id=i.discovery_id,
+                agent_id=i.agent_id,
+                provider=i.provider,
+                broker_account_mask=mask_broker_account(i.broker_account_id),
+                trust=i.trust,
+                declared_account_types=[AccountType(t) for t in i.reported_account_types if t in ("STOCK", "CREDIT")],
+                present=i.present,
+                stale=i.stale,
+                first_seen_us=i.first_seen_us,
+                last_reported_us=i.last_reported_us,
+                status=i.status,
+                effective_status=i.effective_status,
+                mapped_account_id=i.mapping.account_id if i.mapping is not None else None,
+                mapped_account_type=i.mapping.account_type if i.mapping is not None else None,
+                mapping_source=i.mapping.source if i.mapping is not None else None,
+                type_report_mismatch=i.type_report_mismatch,
+            )
+            for i in sorted(ov.items, key=lambda x: (x.agent_id, x.discovery_id))
+        ]
+        return w.GetDiscoveredAccountsResultDTO(agents=agents, items=items, server_us=ov.server_us)

@@ -201,22 +201,23 @@ External strategy repositories can install the slim pure-Python `qmt-gateway-sdk
 
 ```bash
 # Build from a qmt-gateway checkout (stdlib-only, deterministic; clean stale wheels in dist/ first) ...
-uv run python tools/package_sdk.py -o dist        # -> dist/qmt_gateway_sdk-0.1.0-py3-none-any.whl
-uv run python tools/package_sdk.py --verify dist/qmt_gateway_sdk-0.1.0-py3-none-any.whl
+uv run python tools/package_sdk.py -o dist        # -> dist/qmt_gateway_sdk-0.2.0-py3-none-any.whl
+uv run python tools/package_sdk.py --verify dist/qmt_gateway_sdk-0.2.0-py3-none-any.whl
 
 # ... or download the CI artifact (includes SHA256SUMS; verify the checksum before installing)
 gh run download <run-id> -R trades-platform/qmt-gateway -n qmt-gateway-sdk-wheel -D vendor/
 
 # Install into the strategy repository (record an immutable vendor path + SHA-256 for reproducible locks)
-uv add ./vendor/qmt_gateway_sdk-0.1.0-py3-none-any.whl    # writes [tool.uv.sources] path entry
-pip install ./vendor/qmt_gateway_sdk-0.1.0-py3-none-any.whl
+uv add ./vendor/qmt_gateway_sdk-0.2.0-py3-none-any.whl    # writes [tool.uv.sources] path entry
+pip install ./vendor/qmt_gateway_sdk-0.2.0-py3-none-any.whl
 ```
 
 - **Import path unchanged**: `from qmt_gateway.sdk import ClientHandlers, GatewayClient, TlsClientSettings` (same API as §5).
 - **Runtime & typing**: Python `>=3.11`, single runtime dependency (`msgspec>=0.18.6`; optional `pyzmq>=26` if connecting over `zmq+tcp://` or `channel_mode="split"`), PEP 561 typed (`qmt_gateway/py.typed`), universal `py3-none-any` wheel.
 - **Supported URLs by OS**: `tcp://` and `ws://` (canonical loopback IP literals only) plus `tls://` and `wss://` on all OSes; `unix://` on Linux/macOS (POSIX); `npipe://./pipe/<name>` on Windows; `zmq+tcp://` (and `channel_mode="split"`) when `pyzmq>=26` is installed.
 - **One distribution per environment**: do **not** install `qmt-gateway-sdk` alongside the full `qmt-gateway` package in the same virtualenv — both install under `site-packages/qmt_gateway/` (the full `qmt-gateway` wheel already includes the SDK), so uninstalling or upgrading either can break the other. If both were installed in one env, recreate a clean virtualenv and install only one.
-- **Snapshot updates**: pre-release CI artifacts share the release version (`0.1.0`) and are identified by workflow run / commit SHA plus `SHA256SUMS`. When replacing a local same-version wheel file, run `uv sync --reinstall-package qmt-gateway-sdk` or `pip install --force-reinstall ./vendor/...` (or vendor under an immutable digest-tagged directory).
+- **Snapshot updates**: pre-release CI artifacts share the release version (`0.2.0`) and are identified by workflow run / commit SHA plus `SHA256SUMS`. When replacing a local same-version wheel file, run `uv sync --reinstall-package qmt-gateway-sdk` or `pip install --force-reinstall ./vendor/...` (or vendor under an immutable digest-tagged directory).
+- **Read-only account catalog (`allow_account_catalog: true`)**: Strategies explicitly opted into `allow_account_catalog: true` (recommended on a dedicated `can_trade: false` principal) can call `await client.get_account_mappings(...)` and `await client.get_discovered_accounts(...)` for masked, read-only mapping and unverified declaration views without broadening `allowed_accounts`.
 ## Web Workbench (Phase 2A)
 
 The optional Web Workbench runs on the same process and asyncio loop as `GatewayService` (requires the `[web]` extra). It always talks to real big-QMT Agents; there is no mock/demo backend.

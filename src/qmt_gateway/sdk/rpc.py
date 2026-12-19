@@ -1,8 +1,9 @@
 """SDK-side RPC catalog and typed wrappers (design D17/D21).
 
-The table maps each of the 26 northbound methods to its params/result DTO (``domain.nb_wire.RPC_TYPES``) and a
-timeout class: ``trade`` (``place_order``/``cancel_order``/``cancel_all``, default 5 s), ``slow``
-(``get_market_data``/``download_history_data``/``download_status``, 35 s) and ``query`` (everything else, 15 s).
+The table maps each of the 28 northbound business/catalog methods (+ ``sys.ping``) to its params/result DTO
+(``domain.nb_wire.RPC_TYPES``) and a timeout class: ``trade`` (``place_order``/``cancel_order``/``cancel_all``,
+default 5 s), ``slow`` (``get_market_data``/``download_history_data``/``download_status``, 35 s) and ``query``
+(everything else, 15 s).
 
 Outcome semantics of the three trade commands (all have side effects and are **never** re-sent automatically):
 
@@ -385,6 +386,30 @@ class RpcMethods:
         res: w.GetQuoteChannelResultDTO = await self._call(
             "get_quote_channel", w.GetQuoteChannelParams(), timeout=timeout
         )
+        return res
+
+    # ------------------------------------------------------------------ account catalog (read-only)
+
+    async def get_account_mappings(
+        self,
+        *,
+        include_revoked: bool = False,
+        agent_id: str | None = None,
+        timeout: float | None = None,
+    ) -> w.GetAccountMappingsResultDTO:
+        params = w.GetAccountMappingsParams(include_revoked=include_revoked, agent_id=agent_id)
+        res: w.GetAccountMappingsResultDTO = await self._call("get_account_mappings", params, timeout=timeout)
+        return res
+
+    async def get_discovered_accounts(
+        self,
+        *,
+        status: Literal["pending", "ignored", "approved", "all"] = "pending",
+        agent_id: str | None = None,
+        timeout: float | None = None,
+    ) -> w.GetDiscoveredAccountsResultDTO:
+        params = w.GetDiscoveredAccountsParams(status=status, agent_id=agent_id)
+        res: w.GetDiscoveredAccountsResultDTO = await self._call("get_discovered_accounts", params, timeout=timeout)
         return res
 
 
