@@ -30,6 +30,10 @@
 
 图例：✔ 已实现；✘ 明确不做。北向（策略侧）不复用 §13 的草案，以 §20 为准。
 
+> **后续专题设计（R7.4，尚未编码，待按 B1–B12 分批实施）**。本文仍描述**现行实现（schema v2）**；策略配置改为数据库存储后受影响的章节已在 §11、§12、§20.10、§21.3 标注：
+> - 策略独立进程运行、Gateway 内置托管（SPM）与 Web 统管日志：[doc/strategy-runtime.md](strategy-runtime.md)
+> - 单账户多策略共享分账（`STOCK` 单事务）与统一实施路线图（B1–B12）：[doc/shared-account-allocation.md](shared-account-allocation.md)
+
 Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/npipe) → qmt_agent → 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。仓库不提供任何 Mock/Demo QMT 后端或模拟行情/持仓数据，涉及宿主的验收一律在真实大 QMT 上进行。
 
 ### 0.2 术语表（消歧约定）
@@ -2872,6 +2876,8 @@ class GatewayService:
 
 ## 11. 配置（YAML，语言中立）
 
+> **v3 变更（R7.4，未实施）**：`strategies` 段改为仅在升级时导入一次，之后策略只存数据库；加载时先分离该段，再对其余部分展开环境变量；`listeners` 非空时不再要求 `strategies` 非空。见 [doc/strategy-runtime.md](strategy-runtime.md) §9.10。
+
 ### 11.1 解析流程
 
 1. `yaml.safe_load(text)` 得到纯数据树（仅 map/list/str/int/float/bool/null）。语法错误 → `ConfigError("YAML parse error at line L, column C")`：只报行列号，不含 PyYAML 的问题描述与源行片段（该行可能是口令）。
@@ -3114,6 +3120,8 @@ timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mo
 ---
 
 ## 12. 语言中立契约（Gateway 可被 Rust 零侵入替换，RB §2.5）
+
+> **v3 变更（R7.4，未实施）**：「同一份 YAML 与同一个 `gateway.db`」仍然成立，策略与分账配置的契约由 YAML 移至 v3 表与版本 JSON（只用 `INTEGER`/`TEXT`）。
 
 ### 12.1 冻结范围
 
@@ -4799,6 +4807,8 @@ stateDiagram-v2
 
 ### 20.10 断线策略、配置与运行时
 
+> **v3 变更（R7.4，未实施）**：本节「当前配置」指数据库中已发布的 `effective_rev`；移除账户须先清空该账户的在途委托（[doc/strategy-runtime.md](strategy-runtime.md) §9.4）。
+
 **断线策略（`northbound/policy.py`，D15）**：`DisconnectPolicy` 为每个策略维护一个状态机（`policy.state(sid)` ∈ `idle`/`active`/`grace`/`startup_grace`/`offline`/`decided`），全部钩子同步执行，只经门面 `cancel_orders_on_disconnect`、`open_order_counts_by_strategy`、`emit_alert` 访问核心。Hub 的调用点：`commit_handoff` 首步 `settle_expired(sid, now)`（D12 提交点读取的同一 `now`，先于驱逐旧会话与激活新会话）；`activate` 末尾 `on_session_active(sid, now)`；`on_disconnect` 对最后一个 `ACTIVE` 会话调用 `on_session_closed(session, now)`（Hub 已保证 `terminal_kind ∈ {normal, revoked}`、未在停机、该策略已无 `ACTIVE` 会话，策略侧再复核一次）；`tick()` 第 4 步 `tick(now)`；`begin_shutdown()`；运行时在开放准入前一刻以同一 `now` 调用 `arm_startup_grace(now)` 与 `open_admission(now)`。
 
 ```mermaid
@@ -5078,7 +5088,7 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 1. **未映射账户 fail-closed 语义不变**：§4.4.3 校验与 `auth_fail` 原样不变；发现表不参与 `AccountRouter`、`AccountCache`、`OMS`、`Reconciler`、`GET /api/v1/accounts` 或北向路径；审批后**不热改**运行期拓扑，须重启 Gateway 后生效。
 2. **账户类型不得默认信任上报值**：`approve` 接口强制要求必填无默认的 `account_type` 与 `confirm_account_type` 且两者一致；与 `reported_types` 不同须显式传 `ack_type_mismatch=true`。
 3. **审批/忽略/修改/撤销全量落审计**：均在同一 `UnitOfWork` 中写入 `audit_log`（`actor = web:workbench:<operator>`，含 `client_ip`、`user_agent`、前后值与 `type_override`）；`db.safe_mode` 时一律返回 `503 E_SAFE_MODE` 拒绝变更。
-4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。
+4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。（v3 变更，R7.4 未实施：策略配置仅 Web 门面可修改，北向仍不可；账户审批仍不自动授权任何策略，第 1 条的账户映射重启约束不变。）
 
 ### 21.4 运维窗口说明（R11）
 
