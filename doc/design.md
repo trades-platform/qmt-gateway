@@ -130,7 +130,7 @@ flowchart LR
 
 * 图中两家券商使用了相同的柜台资金号 `8880001`：通过逻辑账户 `htsc_stock_01` 与 `gj_stock_01` 隔离（§6.3）。
 * 一个大 QMT 终端运行一个 Agent（一个 `agent_id`），可承载该终端已登录的多个资金账号（普通 + 信用）。
-* 纯单机部署：Gateway 以 NSSM 服务运行，Agent 连 `tcp://127.0.0.1:7101`（§15）。
+* 纯单机部署：Windows 下 Gateway 通过系统自带任务计划程序（`schtasks /SC ONLOGON /IT`）或「启动」文件夹（`shell:startup`）快捷方式随交互式桌面登录常驻运行，Agent 连 `tcp://127.0.0.1:7101` 或同机 `npipe://./pipe/qgw`（§15.2）。
 * 北向（Phase 2C，§20）：策略进程以 `qmt_gateway.sdk.GatewayClient` 接入 `NorthboundHub`；本机走 `unix://`/`npipe://`/回环 `tcp://`，跨机走 `tls://`/`wss://`（或同机反向代理后的回环 `ws://`），口令永不上线（HMAC 挑战应答）。北向与 Agent 链路使用独立的准入实例，Hub 只经 `GatewayService` 门面访问核心；省略 `northbound` 配置时没有任何北向监听。
 
 ### 1.2 五层解耦架构（图 2）
@@ -292,7 +292,6 @@ qmt-gateway/
 │   ├── qmt_probe/probe_coop_timer.py  # Phase 0 主探针：协作定时器与非阻塞 I/O
 │   └── qmt_probe/probe_coop_peer.py  # Phase 0 伴随探针：同进程策略隔离与共存
 └── deploy/
-    ├── windows/README_NSSM.md, install_gateway_service.ps1
     └── linux/qmt-gateway.service
 ```
 
@@ -3342,23 +3341,17 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 
 ### 15.2 拓扑 B：纯单机 Windows
 
-* Gateway 以 NSSM 服务运行，Agent 连 `tcp://127.0.0.1:7101`。
+* 不需要安装第三方服务包装器（无需 NSSM）。由于大 QMT 本身必须运行在已登录的交互式桌面会话中（§15.3），Gateway 推荐通过 Windows 自带的**任务计划程序**（`schtasks /SC ONLOGON /IT`）或「启动」文件夹（`shell:startup`）快捷方式随同一 QMT 用户登录启动，Agent 连 `tcp://127.0.0.1:7101` 或同机 `npipe://./pipe/qgw`（DACL 天然匹配同一登录用户）。
 * Gateway 使用默认 Proactor 事件循环；npipe 的反应器线程不依赖事件循环类型。
-* 信号：Windows 无 `loop.add_signal_handler`，以 `signal.signal(SIGINT/SIGBREAK, h)` + `loop.call_soon_threadsafe(stop_event.set)` 优雅停止。
+* 信号：Windows 无 `loop.add_signal_handler`，以 `signal.signal(SIGINT/SIGBREAK, h)` + `loop.call_soon_threadsafe(stop_event.set)` 优雅停止（交互式控制台按 `Ctrl+C` 触发 `SIGINT`）。
 
 ```powershell
-nssm install qmt-gateway "C:\qgw\gateway\.venv\Scripts\python.exe" "-m qmt_gateway -c C:\qgw\gateway\gateway.yaml"
-nssm set qmt-gateway AppDirectory C:\qgw\gateway
-nssm set qmt-gateway AppEnvironmentExtra QGW_AGENT_HTSC01_TOKEN=... QGW_AGENT_GJ01_TOKEN=...
-nssm set qmt-gateway AppStdout C:\qgw\gateway\logs\stdout.log
-nssm set qmt-gateway AppStderr C:\qgw\gateway\logs\stderr.log
-nssm set qmt-gateway AppRotateFiles 1
-nssm set qmt-gateway AppRotateBytes 52428800
-nssm set qmt-gateway AppStopMethodConsole 5000
-nssm set qmt-gateway AppExit Default Restart
-nssm set qmt-gateway AppRestartDelay 3000
-nssm set qmt-gateway Start SERVICE_AUTO_START
-nssm start qmt-gateway
+# 方式 A（推荐）：Windows 自带任务计划程序，随 QMT 交互式用户登录自动启动
+schtasks /Create /SC ONLOGON /RU <QMT_USER> /IT /TN qmt-gateway `
+  /TR "C:\qgw\gateway\.venv\Scripts\python.exe -m qmt_gateway -c C:\qgw\gateway\gateway.yaml"
+# 如需同时启用 Web Workbench，可将命令替换为：
+#   C:\qgw\gateway\.venv\Scripts\qmt-gateway-web.exe -c C:\qgw\gateway\gateway.yaml
+# 也可直接将同一命令做成快捷方式放入 shell:startup（「启动」文件夹）。
 ```
 
 ### 15.3 大 QMT Agent 部署
@@ -3443,7 +3436,7 @@ uv run --extra nb-zmq python tools/gen_curve_keypair.py --out-dir "$HOME/qgw-cur
 **从备份恢复（必须轮换纪元）**：旧快照与其事件序号守卫自洽，启动守卫无法识别；若不轮换，客户端持有的较新游标会在旧快照上静默跳过事件（这是"忘记轮换"的残余风险，只能由本流程消除）。步骤：
 
 ```bash
-systemctl stop qmt-gateway                                   # Windows：nssm stop qmt-gateway
+systemctl stop qmt-gateway                                   # Windows：在 Gateway 控制台按 Ctrl+C 优雅停止
 cp /backup/gateway-YYYYMMDD.db /var/lib/qgw/gateway.db       # 同时删除目标处遗留的 gateway.db-wal / -shm
 uv run python tools/rotate_seq_epoch.py /var/lib/qgw/gateway.db   # 退出码 0 才继续
 systemctl start qmt-gateway
