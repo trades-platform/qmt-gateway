@@ -28,7 +28,7 @@ from qmt_gateway.domain.enums import (
     Side,
     StateSource,
 )
-from qmt_gateway.domain.models import ObsKey, Order
+from qmt_gateway.domain.models import ObsKey, Order, order_rem_qty
 from qmt_gateway.errors import TagConflict
 
 _EOD_EXPIRED_CODES = frozenset({E_EOD_EXPIRED, E_RECON_NOT_FOUND_EOD})
@@ -197,12 +197,43 @@ def apply_order_obs_ex(
     elif o.is_terminal and o.state_source is StateSource.BROKER:
         if tgt.is_terminal and tgt is not o.state:
             n.alerts.append("STATE_CONFLICT")
+        elif tgt is o.state:
+            # Post-terminal evidence is monotonically non-increasing (§4.2): explicit traded_volume (incl. 0)
+            # releases unproven_qty; missing traded_volume never re-freezes an already-released order.
+            if o.state in (OrderState.CANCELLED, OrderState.REJECTED) and b.traded_volume is not None:
+                n.unproven_qty = 0
+                n.unproven_reason = None
+            elif o.state is OrderState.FILLED:
+                new_rem = order_rem_qty(n)
+                if new_rem < n.unproven_qty:
+                    n.unproven_qty = new_rem
+                if n.unproven_qty == 0:
+                    n.unproven_reason = None
     elif tgt.is_terminal:
         was_terminal = o.is_terminal
         n.set_state(tgt, StateSource.BROKER, now_us=now_us or None)
         if tgt is OrderState.REJECTED:
             n.reject_code = E_QMT_REJECTED
             n.reject_msg = b.cancel_info or ""
+        # Compute unproven_qty on transition into broker terminal state (§4.2)
+        rem_now = order_rem_qty(n)
+        if tgt is OrderState.FILLED:
+            if rem_now > 0:
+                n.unproven_qty = rem_now
+                n.unproven_reason = "FILL_QTY_MISSING"
+            else:
+                n.unproven_qty = 0
+                n.unproven_reason = None
+        elif tgt in (OrderState.CANCELLED, OrderState.REJECTED):
+            if b.traded_volume is not None:
+                n.unproven_qty = 0
+                n.unproven_reason = None
+            elif rem_now > 0:
+                n.unproven_qty = rem_now
+                n.unproven_reason = "FILL_QTY_MISSING"
+            else:
+                n.unproven_qty = 0
+                n.unproven_reason = None
         if was_terminal:
             n.mark_resurrected()
             if tgt is OrderState.REJECTED:
@@ -213,6 +244,8 @@ def apply_order_obs_ex(
     elif tgt is OrderState.CANCEL_PENDING:
         if o.is_terminal:
             n.set_state(OrderState.CANCEL_PENDING, StateSource.BROKER, now_us=now_us or None)
+            n.unproven_qty = 0
+            n.unproven_reason = None
             n.mark_resurrected()
         elif o.cancel_state is CancelState.FAILED and not newer:
             _clear_recon_flag(n)
@@ -226,6 +259,8 @@ def apply_order_obs_ex(
         t2 = OrderState.PARTIALLY_FILLED if n.filled_qty > 0 and tgt.rank < 4 else tgt
         if o.is_terminal:
             n.set_state(t2, StateSource.BROKER, now_us=now_us or None)
+            n.unproven_qty = 0
+            n.unproven_reason = None
             n.mark_resurrected()
         elif o.state is OrderState.CANCEL_PENDING:
             if newer:
@@ -242,6 +277,8 @@ def apply_order_obs_ex(
 
     if not n.is_terminal and n.qty > 0 and n.filled_qty >= n.qty:
         n.set_state(OrderState.FILLED, StateSource.BROKER, now_us=now_us or None)
+        n.unproven_qty = 0
+        n.unproven_reason = None
         _clear_recon_flag(n)
 
     if newer:
@@ -307,15 +344,23 @@ def apply_trade(
 
     n.trade_qty_sum += t.volume
     n.trade_amount_sum_e4 += amt
+    if t.price_e4 == 0 and amt == 0 and t.volume > 0:
+        n.unpriced_qty += t.volume
     n.recompute_fills()
     if n.qty > 0 and n.trade_qty_sum > n.qty:
         n.alerts.append("OVERFILL")
 
     resurrect = o.is_terminal and o.state_source is StateSource.GATEWAY
     if o.is_terminal and o.state_source is StateSource.BROKER:
-        pass
+        new_rem = order_rem_qty(n)
+        if new_rem < n.unproven_qty:
+            n.unproven_qty = new_rem
+        if n.unproven_qty == 0:
+            n.unproven_reason = None
     elif n.qty > 0 and n.filled_qty >= n.qty:
         n.set_state(OrderState.FILLED, StateSource.BROKER, now_us=now_us or None)
+        n.unproven_qty = 0
+        n.unproven_reason = None
         _clear_recon_flag(n)
     elif o.state is OrderState.CANCEL_PENDING:
         pass
@@ -324,6 +369,8 @@ def apply_trade(
         _clear_recon_flag(n)
 
     if resurrect:
+        n.unproven_qty = 0
+        n.unproven_reason = None
         n.mark_resurrected()
 
     if n.state is OrderState.FILLED and n.cancel_state in (
@@ -337,3 +384,25 @@ def apply_trade(
     if now_us > 0:
         n.updated_us = now_us
     return n
+
+
+def apply_trade_reprice(
+    o: Order,
+    *,
+    qty: int,
+    price_e4: int,
+    amount_e4: int,
+    now_us: int = 0,
+) -> Order:
+    """Pure state transition for a conditional ``unpriced -> priced`` trade update (invoked at most once per trade)."""
+    n = o.evolve()
+    eff_amt = amount_e4 if amount_e4 > 0 else (price_e4 * qty if price_e4 > 0 and qty > 0 else 0)
+    n.trade_amount_sum_e4 += eff_amt
+    if qty > 0 and n.unpriced_qty > 0:
+        n.unpriced_qty = max(0, n.unpriced_qty - qty)
+    n.recompute_fills()
+    n.version = o.version + 1
+    if now_us > 0:
+        n.updated_us = now_us
+    return n
+

@@ -745,6 +745,7 @@ class StrategyRegistry:
         self._extra_principal_secrets: tuple[str, ...] = tuple(s for s in extra_principal_secrets if s)
         self._on_secret_keys = on_secret_keys
         self._on_pinned_keys = on_pinned_keys
+        self._on_limits_updated_in_uow: Callable[[UnitOfWork, str, int | None], bool] | None = None
         self._gen: ConfigGeneration = ConfigGeneration.empty(0)
         self._next_gen_id: int = 1
         self._observers: list[GenerationObserver] = []
@@ -764,6 +765,10 @@ class StrategyRegistry:
     def unsubscribe(self, observer: GenerationObserver) -> None:
         if observer in self._observers:
             self._observers.remove(observer)
+
+    def bind_limits_hook(self, fn: Callable[[UnitOfWork, str, int | None], bool]) -> None:
+        """Bind an in-UoW callback invoked when ``strategy_limits`` changes (e.g. breaker recheck, §9.5)."""
+        self._on_limits_updated_in_uow = fn
 
     def register_extra_principal_secret(self, secret: str) -> None:
         """Register an additional host principal secret (e.g. QGW_WEB_TOKEN) for INV-15 K-uniqueness checks."""
@@ -1677,6 +1682,8 @@ class StrategyRegistry:
                     "stale strategy limits version",
                     data={"reason": "stale_rev", "resource": "strategy_limits"},
                 )
+            if self._on_limits_updated_in_uow is not None:
+                self._on_limits_updated_in_uow(uow, sid, max_consecutive_rejects)
             self.stage_publish(uow)
         return self._gen.strategies[sid].limits
 

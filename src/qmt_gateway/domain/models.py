@@ -403,6 +403,13 @@ class Order:
     updated_us: int
     terminal_us: int | None
     version: int
+    unpriced_qty: int = 0
+    unproven_qty: int = 0
+    unproven_reason: str | None = None
+    manual_qty: int = 0
+    manual_amount_e4: int = 0
+    fee_ver: int | None = None
+    breaker_mark: int = 0
     alerts: list[str] = field(default_factory=list)
 
     @property
@@ -432,12 +439,16 @@ class Order:
         return clone
 
     def recompute_fills(self) -> None:
-        if self.trade_qty_sum >= self.status_filled_qty:
-            self.filled_qty = self.trade_qty_sum
+        self.filled_qty = max(self.trade_qty_sum, self.status_filled_qty)
+        gap = order_price_gap(self)
+        if gap == 0 and self.trade_qty_sum >= self.status_filled_qty:
             self.filled_amount_e4 = self.trade_amount_sum_e4
-        else:
-            self.filled_qty = self.status_filled_qty
+        elif self.status_filled_amount_e4 > self.trade_amount_sum_e4:
+            # Keep broker status amount while a price gap exists (unpriced_qty > 0 or status > trades)
+            # so visible filled_amount_e4 never regresses to 0 before repricing.
             self.filled_amount_e4 = self.status_filled_amount_e4
+        else:
+            self.filled_amount_e4 = self.trade_amount_sum_e4
         self.avg_price_e4 = avg_price_e4(self.filled_amount_e4, self.filled_qty)
 
     def set_state(self, new_state: OrderState, source: StateSource, now_us: int | None = None) -> None:
@@ -468,6 +479,11 @@ class Order:
             or self.reject_code != other.reject_code
             or self.reject_msg != other.reject_msg
             or self.recon_flag != other.recon_flag
+            or self.unpriced_qty != other.unpriced_qty
+            or self.unproven_qty != other.unproven_qty
+            or self.unproven_reason != other.unproven_reason
+            or self.manual_qty != other.manual_qty
+            or self.manual_amount_e4 != other.manual_amount_e4
         )
 
     def snapshot(self) -> OrderSnapshot:
@@ -504,3 +520,82 @@ class Order:
             updated_us=self.updated_us,
             tags=dict(self.tags) if self.tags is not None else None,
         )
+
+
+# ---- Deterministic integer order & fee pure functions (shared-account-allocation §4.1) ----
+
+
+def ceil_div_ppm(amount_e4: int, ppm: int) -> int:
+    """Deterministic integer ceiling division: ``ceil(amount_e4 * ppm / 1_000_000)``."""
+    if amount_e4 <= 0 or ppm <= 0:
+        return 0
+    return (amount_e4 * ppm + 999_999) // 1_000_000
+
+
+def fee_est_e4(
+    side: Side,
+    amount_e4: int,
+    *,
+    commission_ppm: int = 250,
+    min_commission_e4: int = 50_000,
+    stamp_duty_ppm: int = 500,
+    transfer_fee_ppm: int = 10,
+) -> int:
+    """Deterministic fee formula (§4.1): zero fill => 0 fee; min commission applied once per order."""
+    if amount_e4 <= 0:
+        return 0
+    comm = max(min_commission_e4, ceil_div_ppm(amount_e4, commission_ppm))
+    xfer = ceil_div_ppm(amount_e4, transfer_fee_ppm)
+    stamp = ceil_div_ppm(amount_e4, stamp_duty_ppm) if side is Side.SELL else 0
+    return comm + xfer + stamp
+
+
+def order_filled_qty(o: Order) -> int:
+    return max(o.trade_qty_sum, o.status_filled_qty)
+
+
+def order_price_gap(o: Order) -> int:
+    """Filled quantity whose principal amount is currently unknown."""
+    return o.unpriced_qty + max(0, o.status_filled_qty - o.trade_qty_sum)
+
+
+def order_broker_amount_e4(o: Order) -> int:
+    """Conservative broker-reported principal: BUY holds ref_price for missing gap; SELL never over-credits."""
+    gap = order_price_gap(o)
+    if gap == 0:
+        return o.trade_amount_sum_e4
+    if o.status_filled_qty >= o.trade_qty_sum and o.status_filled_amount_e4 > o.trade_amount_sum_e4:
+        return o.status_filled_amount_e4
+    if o.side is Side.BUY:
+        return o.trade_amount_sum_e4 + gap * (o.ref_price_e4 or 0)
+    return o.trade_amount_sum_e4
+
+
+def order_eff_qty(o: Order) -> int:
+    return max(order_filled_qty(o), o.manual_qty)
+
+
+def order_eff_amount_e4(o: Order) -> int:
+    filled = order_filled_qty(o)
+    gap = order_price_gap(o)
+    bamt = order_broker_amount_e4(o)
+    if filled >= o.manual_qty and gap == 0:
+        return bamt
+    return max(o.manual_amount_e4, bamt)
+
+
+def order_rem_qty(o: Order) -> int:
+    return max(0, o.qty - order_eff_qty(o))
+
+
+def order_open_qty(o: Order) -> int:
+    rem = order_rem_qty(o)
+    if not o.is_terminal:
+        return rem
+    return min(o.unproven_qty, rem)
+
+
+def order_day_buy_e4(o: Order) -> int:
+    """Total daily buy notional for Rule 7 (both account & per-strategy limits, §4.1)."""
+    return (o.ref_price_e4 or 0) * order_open_qty(o) + order_eff_amount_e4(o)
+

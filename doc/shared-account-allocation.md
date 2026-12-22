@@ -472,7 +472,7 @@ flowchart TB
 - **每策略限额**：`max_daily_buy_notional_e4` 与 `max_open_orders` 按策略跨账户合计（复用 4008、4011）；修改限额、重启与回滚都不重置用量（`doc/strategy-runtime.md` §9.5）。共享账户只接受 `LIMIT` + `BUY`/`SELL`（否则 `E_INVALID_PARAM`）。
 
 ### 6.3 废单熔断、报撤计数与错误码对等
-- **废单熔断**：表 `strategy_breaker` 与 `orders.breaker_mark`（位 1 计废单、位 2 计清零）随订单变更**同事务持久化**，覆盖下单直接拒单与后续转 `REJECTED` 两条路径；订单首次被柜台受理或成交时清零。连续达 `max_consecutive_rejects`（新建 `managed` 策略默认 10，导入的 SDK 策略默认不限）在**当前 UoW 内**写 `STRATEGY` 暂停并建 `PAUSE` 清撤任务（不嵌套 UoW），发 CRITICAL `STRATEGY_REJECT_STORM`。跨日清零；`resume(STRATEGY)` 只清零该策略自己的计数，`resume` 其他范围不影响。
+- **废单熔断**：表 `strategy_breaker` 与 `orders.breaker_mark`（位 1 计废单、位 2 计清零）随订单变更**同事务持久化**，覆盖下单直接决策拒单与后续转 `REJECTED` 两条路径（排除链路/队列/超时等基础设施瞬态拒单如 `E_NOT_DELIVERED`、`E_BUSY`、`E_DEADLINE_EXCEEDED` 及运维人工 `E_MANUAL_RESOLVED`）；订单首次被柜台受理（含携带 `broker_order_id` 的非 `REJECTED` 回报）或成交时清零。连续达 `max_consecutive_rejects`（新建 `managed` 策略默认 10，导入的 SDK 策略默认不限）在**当前 UoW 内**写 `STRATEGY` 暂停并建 `PAUSE` 清撤任务（不嵌套 UoW），发 CRITICAL `STRATEGY_REJECT_STORM`。跨日清零；`resume(STRATEGY)` 只清零该策略自己的计数，`resume` 其他范围不影响。
 - **报撤计数**：表 `account_daily_actions` 在下单转 `SUBMITTING`、撤单转 `SENT` 时**同 UoW、下发前** +1（覆盖 KILL/DISCONNECT/清撤任务与重试，跨重启持久）。
 - **错误码对等**：4013–4019 同步写入 `src/qmt_gateway/constants.py` 与 `qmt_agent/constants.py`；其中 4013–4016 为持久化决策 `reject_code`，4017–4019 为抛出异常并在 `web/errors.py` 映射 `409`。
 

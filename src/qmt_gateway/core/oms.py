@@ -69,6 +69,7 @@ from qmt_gateway.domain.state_machine import (
     BrokerTradeObs,
     apply_order_obs_ex,
     apply_trade,
+    apply_trade_reprice,
     check_claim_consistency,
     check_trade_claim_consistency,
     clean_sysid,
@@ -386,8 +387,12 @@ class OMS:
     def clear_day_caches(self, new_today: str) -> None:
         self.seen_trades.clear()
         self.order_digests.clear()
-        # Keep only non-terminal and new_today orders in hot indices
-        keep_uids = {uid for uid, o in self.orders.items() if (not o.is_terminal) or o.trading_day == new_today}
+        # Keep non-terminal, new_today, and overnight shared-account orders with active unproven_qty > 0 (§4.2)
+        keep_uids = {
+            uid
+            for uid, o in self.orders.items()
+            if (not o.is_terminal) or o.trading_day == new_today or (o.unproven_qty > 0 and o.fee_ver is not None)
+        }
         self.orders = {uid: o for uid, o in self.orders.items() if uid in keep_uids}
         self.cid_index = {(o.strategy_id, o.client_order_id): o.order_uid for o in self.orders.values()}
         self.by_tag = {o.broker_tag: o.order_uid for o in self.orders.values()}
@@ -597,6 +602,7 @@ class OMS:
                     version=0,
                 )
                 self.repo.insert_order(uow, order)
+                self.risk.record_daily_action(uow, acct.account_id, "PLACE")
                 ev = self.bus.emit(
                     uow, acct.account_id, norm.strategy_id, "ack", order.order_uid, AckPayload.place(True, order)
                 )
@@ -668,6 +674,7 @@ class OMS:
                     version=0,
                 )
                 self.repo.insert_order(uow, order)
+                self.risk.on_order_committed_in_uow(uow, order)
                 ev = self.bus.emit(
                     uow, acct.account_id, norm.strategy_id, "ack", order.order_uid, AckPayload.place(False, order)
                 )
@@ -986,6 +993,7 @@ class OMS:
             )
             if can_send_now and link is not None:
                 assert order.broker_order_id is not None
+                self.risk.record_daily_action(uow, account_id, "CANCEL")
                 self.repo.set_cancel_target(uow, cancel_uid, _cancel_target(link))
                 uow.after_commit_io(
                     lambda: enqueued.append(
@@ -1212,6 +1220,7 @@ class OMS:
             for cr in deferred[:-1]:
                 self.repo.update_cancel_request(uow, cr.cancel_uid, state="ABANDONED", now_us=now_us)
             self.repo.update_cancel_request(uow, latest.cancel_uid, state="SENT", now_us=now_us)
+            self.risk.record_daily_action(uow, order.account_id, "CANCEL")
             self.repo.set_cancel_target(uow, latest.cancel_uid, _cancel_target(link))
             self._commit_order_change(uow, order, n, emit_update=False)
             uow.after_commit_io(
@@ -1543,6 +1552,8 @@ class OMS:
         n.reject_code = E_MANUAL_RESOLVED
         n.reject_msg = note
         n.recon_flag = "MANUAL"
+        n.unproven_qty = 0
+        n.unproven_reason = None
         n.version = old.version + 1
         n.updated_us = now_us
         with UnitOfWork(self.db) as uow:
@@ -1620,6 +1631,8 @@ class OMS:
             uid = uow.working_by_broker.get(bkey)
             if uid is None:
                 uid = self.by_broker.get(bkey)
+            if uid is None:
+                uid = self.repo.find_uid_by_broker(acct.account_id, trading_day, exch, sysid)
             if uid is not None:
                 return self.get_in_uow(uow, uid)
         parsed = parse_tag(b.remark, self.config.orders.broker_tag_prefix)
@@ -1627,6 +1640,8 @@ class OMS:
             uid = uow.working_by_tag.get(parsed.raw)
             if uid is None:
                 uid = self.by_tag.get(parsed.raw)
+            if uid is None:
+                uid = self.repo.find_uid_by_tag(parsed.raw)
             if uid is not None:
                 o = self.get_in_uow(uow, uid)
                 if o is not None and o.account_id == acct.account_id:
@@ -1874,7 +1889,7 @@ class OMS:
         sysid = clean_sysid(t_obs.order_sys_id) or ""
         now_us = self._clock.now_us()
 
-        # Match order by broker_order_id (overlay first) or broker_tag (overlay first)
+        # Match order by broker_order_id (overlay -> memory -> DB) or broker_tag (overlay -> memory -> DB)
         o: Order | None = None
         matched_by_tag = False
         if sysid:
@@ -1882,6 +1897,8 @@ class OMS:
             uid = uow.working_by_broker.get(bkey)
             if uid is None:
                 uid = self.by_broker.get(bkey)
+            if uid is None:
+                uid = self.repo.find_uid_by_broker(acct.account_id, tday, exch, sysid)
             if uid is not None:
                 o = self.get_in_uow(uow, uid)
         if o is None:
@@ -1890,6 +1907,8 @@ class OMS:
                 uid = uow.working_by_tag.get(parsed.raw)
                 if uid is None:
                     uid = self.by_tag.get(parsed.raw)
+                if uid is None:
+                    uid = self.repo.find_uid_by_tag(parsed.raw)
                 if uid is not None:
                     cand = self.get_in_uow(uow, uid)
                     if cand is not None and cand.account_id == acct.account_id:
@@ -1927,6 +1946,13 @@ class OMS:
         else:
             link_state = "ORPHAN"
 
+        eff_amt = (
+            t_obs.amount_e4
+            if t_obs.amount_e4 > 0
+            else (t_obs.price_e4 * t_obs.volume if t_obs.price_e4 > 0 and t_obs.volume > 0 else 0)
+        )
+        is_priced = t_obs.price_e4 > 0 or eff_amt > 0
+
         trade_uid = self.repo.insert_trade_or_ignore(
             uow,
             account_id=acct.account_id,
@@ -1941,7 +1967,7 @@ class OMS:
             biz=o.biz if o is not None else None,
             price_e4=t_obs.price_e4,
             qty=t_obs.volume,
-            amount_e4=t_obs.amount_e4,
+            amount_e4=eff_amt,
             commission_e4=t_obs.commission_e4,
             remark=t_obs.remark,
             trade_time=t_obs.trade_time,
@@ -1949,8 +1975,37 @@ class OMS:
             recv_us=now_us,
         )
         tkey = (acct.account_id, tday, exch, t_obs.trade_id, sysid)
-        uow.after_commit_state(lambda: self.seen_trades.add(tkey))
+        # Unpriced keys are NEVER added to seen_trades so RECON does not skip later repriced replays (§4.2)
+        if is_priced:
+            uow.after_commit_state(lambda: self.seen_trades.add(tkey))
         if trade_uid is None:
+            # Conditional repricing for an existing unpriced trade (at most once across restarts, §4.2)
+            if is_priced:
+                repriced = self.repo.reprice_trade_if_unpriced(
+                    uow,
+                    account_id=acct.account_id,
+                    trading_day=tday,
+                    exchange=exch,
+                    broker_trade_id=t_obs.trade_id,
+                    broker_order_id=sysid,
+                    price_e4=t_obs.price_e4,
+                    amount_e4=eff_amt,
+                )
+                if (
+                    repriced is not None
+                    and str(repriced["link_state"]) == "LINKED"
+                    and repriced["order_uid"] is not None
+                ):
+                    target_o = self.get_in_uow(uow, int(repriced["order_uid"]))
+                    if target_o is not None:
+                        updated_rp = apply_trade_reprice(
+                            target_o,
+                            qty=int(repriced["qty"]),
+                            price_e4=int(repriced["price_e4"]),
+                            amount_e4=int(repriced["amount_e4"]),
+                            now_us=now_us,
+                        )
+                        self._commit_order_change(uow, target_o, updated_rp, emit_update=True)
             return  # Duplicate trade
 
         if o is None:
@@ -2007,6 +2062,8 @@ class OMS:
         uid = uow.working_by_tag.get(parsed.raw)
         if uid is None:
             uid = self.by_tag.get(parsed.raw)
+        if uid is None:
+            uid = self.repo.find_uid_by_tag(parsed.raw)
         if uid is None:
             return
         old = self.get_in_uow(uow, uid)
@@ -2076,6 +2133,7 @@ class OMS:
         if first_for_uid:
             uow.working_first_old[uid] = old
         self.repo.update_order(uow, new, expected_version=old.version)
+        self.risk.on_order_committed_in_uow(uow, new)
         uow.working[uid] = new
         uow.working_by_tag[new.broker_tag] = uid
         if new.broker_order_id is not None:

@@ -23,6 +23,7 @@ from qmt_gateway.core.account_discovery import AccountDiscoveryService
 from qmt_gateway.core.agent_manager import AgentManager
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
+from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.quotes import QuoteHub
@@ -197,7 +198,18 @@ class GatewayApp:
             self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
             self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
             self.bus = EventBus(self.db, self.repo, clock=self.clock)
-            self.risk = RiskEngine(config.risk, self.db, self.repo, self.cache, clock=self.clock)
+            self.calendar = TradingCalendar(config.calendar, clock=self.clock, alerts=self.alerts)
+            self.risk = RiskEngine(
+                config.risk,
+                self.db,
+                self.repo,
+                self.cache,
+                clock=self.clock,
+                strategy_registry=self.strategy_registry,
+                calendar=self.calendar,
+                alerts=self.alerts,
+            )
+            self.strategy_registry.bind_limits_hook(self.risk.check_breaker_on_limit_change_in_uow)
 
             self.limiter = ConnectionLimiter(
                 max_total=config.agent_listen.limits.max_total_connections,
@@ -262,6 +274,12 @@ class GatewayApp:
                 clock=self.clock,
                 alerts=self.alerts,
             )
+            self.calendar.bind_agent_bridge(
+                rpc_caller=self.agents.call_agent,
+                source_selector=self._calendar_source_agent,
+                spawn=self.reconciler._spawn,
+                should_enforce=self._is_calendar_enforced,
+            )
             self.account_discovery = AccountDiscoveryService(
                 config,
                 self.account_provenance,
@@ -305,6 +323,23 @@ class GatewayApp:
         self._log_handler: logging.Handler | None = None
         self._log_file_handler: logging.Handler | None = None
         self._log_redaction: LogRedactionInstall | None = None
+
+    def _is_calendar_enforced(self) -> bool:
+        if self.config.risk.session_guard != "off":
+            return True
+        return any(
+            aa.state in ("ENABLING", "ACTIVE", "DISABLING")
+            for aa in self.strategy_registry.generation.alloc_accounts.values()
+        )
+
+    def _calendar_source_agent(self) -> str | None:
+        for aid in self.config.quotes.source_agents:
+            if self.agents.is_agent_ready(aid):
+                return aid
+        for aid in self.config.agents:
+            if self.agents.is_agent_ready(aid):
+                return aid
+        return None
 
     def _on_safe_mode(self, reason: str) -> None:
         self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
@@ -423,6 +458,7 @@ class GatewayApp:
                     ("agents.tick", self.agents.tick),
                     ("reconciler.tick", self.reconciler.tick),
                     ("quotes.tick", self.quotes.tick),
+                    ("calendar.tick", self.calendar.tick),
                 ):
                     try:
                         fn()

@@ -36,7 +36,7 @@ from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderState, StateSource
-from qmt_gateway.domain.models import ObsKey, Order
+from qmt_gateway.domain.models import ObsKey, Order, order_rem_qty
 from qmt_gateway.domain.state_machine import clean_sysid
 from qmt_gateway.domain.symbols import normalize_exchange
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO, DispatchStatusDTO, DispatchStatusEntryDTO
@@ -502,9 +502,9 @@ class Reconciler:
             if full:
                 self._flag_missing_known(uow, acct, raw_orders)
                 # Finalize prior-day non-terminal orders on any successful full recon (§7.11 N-N1)
-                self._finalize_prior_days(uow, acct, today)
+                self._finalize_prior_days(uow, acct, today, raw_orders=raw_orders)
             if trigger == "eod":
-                self._eod_finalize(uow, acct, today, cutoff_us=eod_cutoff_us)
+                self._eod_finalize(uow, acct, today, cutoff_us=eod_cutoff_us, raw_orders=raw_orders)
             self.repo.insert_recon_run(
                 uow,
                 account_id=acct.account_id,
@@ -646,6 +646,8 @@ class Reconciler:
         n.reject_code = code
         n.reject_msg = msg
         n.recon_flag = None
+        n.unproven_qty = 0
+        n.unproven_reason = None
         n.version = old.version + 1
         n.updated_us = now_us
         self.oms._commit_order_change(uow, old, n, emit_update=True)
@@ -760,12 +762,52 @@ class Reconciler:
                     )
                 )
 
-    def _finalize_prior_days(self, uow: UnitOfWork, acct: AccountRef, today: str) -> None:
+    def _raw_orders_seen_with_vol(
+        self,
+        raw_orders: list[BrokerOrderDTO] | None,
+        *,
+        default_day: str,
+    ) -> tuple[set[tuple[str, str, str]], set[str]]:
+        """Extract orders returned by this full query WITH an explicit ``traded_volume`` (incl. 0, §4.2).
+
+        Keys broker sysids by ``(order_day, exchange, sysid)`` because exchange order IDs repeat across days.
+        """
+        sysids: set[tuple[str, str, str]] = set()
+        tags: set[str] = set()
+        if not raw_orders:
+            return sysids, tags
+        prefix = self.config.orders.broker_tag_prefix
+        for b in raw_orders:
+            if b.traded_volume is None:
+                continue
+            sid = clean_sysid(b.order_sys_id)
+            exch = normalize_exchange(b.exchange) or "NA"
+            order_day = b.insert_date if (b.insert_date and len(b.insert_date) == 8) else default_day
+            if sid is not None:
+                sysids.add((order_day, exch, sid))
+            parsed = parse_tag(b.remark, prefix)
+            if parsed is not None:
+                tags.add(parsed.raw)
+        return sysids, tags
+
+    def _finalize_prior_days(
+        self,
+        uow: UnitOfWork,
+        acct: AccountRef,
+        today: str,
+        *,
+        raw_orders: list[BrokerOrderDTO] | None = None,
+    ) -> None:
         """Finalize any non-terminal orders from prior trading days on successful full recon (§7.11)."""
         now_us = self._clock.now_us()
+        seen_sysids, seen_tags = self._raw_orders_seen_with_vol(raw_orders, default_day=today)
         for o in list(self.oms.open_orders(acct.account_id, uow=uow)):
             if o.trading_day < today:
-                self._expire_order_eod(uow, o, now_us)
+                seen = (
+                    (o.broker_order_id is not None and (o.trading_day, o.exchange, o.broker_order_id) in seen_sysids)
+                    or (o.broker_tag in seen_tags)
+                )
+                self._expire_order_eod(uow, o, now_us, seen_with_vol=seen)
 
     def _eod_finalize(
         self,
@@ -774,14 +816,20 @@ class Reconciler:
         today: str,
         *,
         cutoff_us: int | None = None,
+        raw_orders: list[BrokerOrderDTO] | None = None,
     ) -> None:
         """T4 EOD finalization (executed ONLY when full query succeeded, §7.11)."""
         now_us = self._clock.now_us()
+        seen_sysids, seen_tags = self._raw_orders_seen_with_vol(raw_orders, default_day=today)
         for o in list(self.oms.open_orders(acct.account_id, uow=uow)):
             if o.trading_day < today or (
                 o.trading_day == today and (cutoff_us is None or o.created_us <= cutoff_us)
             ):
-                self._expire_order_eod(uow, o, now_us)
+                seen = (
+                    (o.broker_order_id is not None and (o.trading_day, o.exchange, o.broker_order_id) in seen_sysids)
+                    or (o.broker_tag in seen_tags)
+                )
+                self._expire_order_eod(uow, o, now_us, seen_with_vol=seen)
         orphans = self.repo.count_orphan_trades(acct.account_id, today)
         if orphans > 0:
             uow.after_commit_io(
@@ -794,12 +842,27 @@ class Reconciler:
                 )
             )
 
-    def _expire_order_eod(self, uow: UnitOfWork, old: Order, now_us: int) -> None:
+    def _expire_order_eod(
+        self,
+        uow: UnitOfWork,
+        old: Order,
+        now_us: int,
+        *,
+        seen_with_vol: bool = False,
+    ) -> None:
         n = old.evolve()
         code = E_RECON_NOT_FOUND_EOD if old.state is OrderState.UNKNOWN else E_EOD_EXPIRED
         n.set_state(OrderState.EXPIRED, StateSource.GATEWAY, now_us=now_us)
         n.reject_code = code
         n.reject_msg = "expired at end-of-day reconciliation"
+        # §4.2 rows 4-5: only cleared if this full raw query returned the order with explicit traded_volume
+        if old.state is not OrderState.UNKNOWN and seen_with_vol:
+            n.unproven_qty = 0
+            n.unproven_reason = None
+        else:
+            rem = order_rem_qty(n)
+            n.unproven_qty = rem
+            n.unproven_reason = "EXPIRED_UNSEEN" if rem > 0 else None
         n.version = old.version + 1
         n.updated_us = now_us
         self.oms._commit_order_change(uow, old, n, emit_update=True)

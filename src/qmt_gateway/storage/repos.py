@@ -321,6 +321,13 @@ def _row_to_order(row: sqlite3.Row) -> Order:
         updated_us=int(row["updated_us"]),
         terminal_us=int(row["terminal_us"]) if row["terminal_us"] is not None else None,
         version=int(row["version"]),
+        unpriced_qty=int(row["unpriced_qty"]),
+        unproven_qty=int(row["unproven_qty"]),
+        unproven_reason=str(row["unproven_reason"]) if row["unproven_reason"] is not None else None,
+        manual_qty=int(row["manual_qty"]),
+        manual_amount_e4=int(row["manual_amount_e4"]),
+        fee_ver=int(row["fee_ver"]) if row["fee_ver"] is not None else None,
+        breaker_mark=int(row["breaker_mark"]),
     )
 
 
@@ -620,7 +627,9 @@ class GatewayRepo:
                 req_fingerprint, agent_id, agent_instance_id, link_epoch, agent_req_id,
                 last_obs_gen, last_obs_aseq, last_obs_qseq,
                 ack_seq, tags_json, created_us, sent_us, dispatched_us,
-                broker_ack_us, updated_us, terminal_us, version
+                broker_ack_us, updated_us, terminal_us, version,
+                unpriced_qty, unproven_qty, unproven_reason,
+                manual_qty, manual_amount_e4, fee_ver, breaker_mark
             ) VALUES (
                 ?,?,?,?,?,
                 ?,?,?,?,?,?,
@@ -635,6 +644,8 @@ class GatewayRepo:
                 ?,?,?,?,?,
                 ?,?,?,
                 ?,?,?,?,?,
+                ?,?,?,?,
+                ?,?,?,
                 ?,?,?,?
             )
             """,
@@ -696,6 +707,13 @@ class GatewayRepo:
                 order.updated_us,
                 order.terminal_us,
                 order.version,
+                order.unpriced_qty,
+                order.unproven_qty,
+                order.unproven_reason,
+                order.manual_qty,
+                order.manual_amount_e4,
+                order.fee_ver,
+                order.breaker_mark,
             ),
         )
         uid = int(cur.lastrowid or 0)
@@ -715,7 +733,9 @@ class GatewayRepo:
                 grace_enter_gen=?, grace_enter_aseq=?, grace_deadline_us=?, grace_misses=?,
                 last_obs_gen=?, last_obs_aseq=?, last_obs_qseq=?,
                 ack_seq=?, sent_us=?, dispatched_us=?, broker_ack_us=?,
-                updated_us=?, terminal_us=?, version=?
+                updated_us=?, terminal_us=?, version=?,
+                unpriced_qty=?, unproven_qty=?, unproven_reason=?,
+                manual_qty=?, manual_amount_e4=?, breaker_mark=?
             WHERE order_uid=? AND version=?
             """,
             (
@@ -748,6 +768,12 @@ class GatewayRepo:
                 order.updated_us,
                 order.terminal_us,
                 order.version,
+                order.unpriced_qty,
+                order.unproven_qty,
+                order.unproven_reason,
+                order.manual_qty,
+                order.manual_amount_e4,
+                order.breaker_mark,
                 order.order_uid,
                 exp_v,
             ),
@@ -772,9 +798,33 @@ class GatewayRepo:
         ).fetchone()
         return int(row["order_uid"]) if row is not None else None
 
+    def find_uid_by_broker(
+        self,
+        account_id: str,
+        trading_day: str,
+        exchange: str,
+        broker_order_id: str,
+    ) -> int | None:
+        row = self.db.conn.execute(
+            "SELECT order_uid FROM orders "
+            "WHERE account_id = ? AND trading_day = ? AND exchange = ? AND broker_order_id = ?",
+            (account_id, trading_day, exchange, broker_order_id),
+        ).fetchone()
+        return int(row["order_uid"]) if row is not None else None
+
+    def find_uid_by_tag(self, broker_tag: str) -> int | None:
+        row = self.db.conn.execute(
+            "SELECT order_uid FROM orders WHERE broker_tag = ?",
+            (broker_tag,),
+        ).fetchone()
+        return int(row["order_uid"]) if row is not None else None
+
     def load_active_and_day_orders(self, trading_day: str) -> list[Order]:
         rows = self.db.conn.execute(
-            "SELECT * FROM orders WHERE trading_day = ? OR state NOT IN ('FILLED','CANCELLED','REJECTED','EXPIRED') "
+            "SELECT * FROM orders "
+            "WHERE trading_day = ? "
+            "   OR state NOT IN ('FILLED','CANCELLED','REJECTED','EXPIRED') "
+            "   OR (unproven_qty > 0 AND fee_ver IS NOT NULL) "
             "ORDER BY order_uid ASC",
             (trading_day,),
         ).fetchall()
@@ -890,6 +940,40 @@ class GatewayRepo:
         if cur.rowcount == 0:
             return None
         return int(cur.lastrowid or 0)
+
+    def reprice_trade_if_unpriced(
+        self,
+        uow: UnitOfWork,
+        *,
+        account_id: str,
+        trading_day: str,
+        exchange: str,
+        broker_trade_id: str,
+        broker_order_id: str,
+        price_e4: int,
+        amount_e4: int,
+    ) -> sqlite3.Row | None:
+        """Conditional ``unpriced -> priced`` update (at most once per trade key, §4.2).
+
+        Returns the updated trade row ONLY when ``rowcount == 1`` (prevents double-crediting across restarts).
+        """
+        if price_e4 <= 0 and amount_e4 <= 0:
+            return None
+        cur = uow.execute(
+            "UPDATE trades SET price_e4 = ?, amount_e4 = ? "
+            "WHERE account_id = ? AND trading_day = ? AND exchange = ? "
+            "  AND broker_trade_id = ? AND broker_order_id = ? "
+            "  AND price_e4 = 0 AND amount_e4 = 0",
+            (price_e4, amount_e4, account_id, trading_day, exchange, broker_trade_id, broker_order_id),
+        )
+        if cur.rowcount != 1:
+            return None
+        row: sqlite3.Row | None = uow.execute(
+            "SELECT * FROM trades WHERE account_id = ? AND trading_day = ? AND exchange = ? "
+            "AND broker_trade_id = ? AND broker_order_id = ?",
+            (account_id, trading_day, exchange, broker_trade_id, broker_order_id),
+        ).fetchone()
+        return row
 
     def find_orphan_trades(
         self,
@@ -1377,6 +1461,95 @@ class GatewayRepo:
                 ts_us=excluded.ts_us
             """,
             (scope, scope_id, 1 if paused else 0, reason, actor, now_us),
+        )
+
+    # ---- Daily Actions & Strategy Reject Breaker (§6.3, B2) ----
+
+    def increment_daily_action(
+        self,
+        uow: UnitOfWork,
+        account_id: str,
+        trading_day: str,
+        kind: str,
+    ) -> int:
+        uow.execute(
+            "INSERT INTO account_daily_actions(account_id, trading_day, kind, n) VALUES(?, ?, ?, 1) "
+            "ON CONFLICT(account_id, trading_day, kind) DO UPDATE SET n = n + 1",
+            (account_id, trading_day, kind),
+        )
+        row = uow.execute(
+            "SELECT n FROM account_daily_actions WHERE account_id = ? AND trading_day = ? AND kind = ?",
+            (account_id, trading_day, kind),
+        ).fetchone()
+        return int(row[0]) if row is not None else 1
+
+    def load_daily_actions(self, trading_day: str) -> dict[tuple[str, str], int]:
+        if (
+            self.db.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_daily_actions'"
+            ).fetchone()
+            is None
+        ):
+            return {}
+        rows = self.db.conn.execute(
+            "SELECT account_id, kind, n FROM account_daily_actions WHERE trading_day = ?",
+            (trading_day,),
+        ).fetchall()
+        return {(str(r["account_id"]), str(r["kind"])): int(r["n"]) for r in rows}
+
+    def load_strategy_breakers(self, trading_day: str) -> dict[str, int]:
+        if (
+            self.db.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='strategy_breaker'"
+            ).fetchone()
+            is None
+        ):
+            return {}
+        rows = self.db.conn.execute(
+            "SELECT strategy_id, consecutive FROM strategy_breaker WHERE trading_day = ?",
+            (trading_day,),
+        ).fetchall()
+        return {str(r["strategy_id"]): int(r["consecutive"]) for r in rows}
+
+    def read_strategy_breaker_in_uow(self, uow: UnitOfWork, strategy_id: str, trading_day: str) -> int:
+        row = uow.execute(
+            "SELECT trading_day, consecutive FROM strategy_breaker WHERE strategy_id = ?",
+            (strategy_id,),
+        ).fetchone()
+        if row is None or str(row["trading_day"]) != trading_day:
+            return 0
+        return int(row["consecutive"])
+
+    def upsert_strategy_breaker(
+        self,
+        uow: UnitOfWork,
+        strategy_id: str,
+        trading_day: str,
+        consecutive: int,
+        now_us: int,
+    ) -> None:
+        uow.execute(
+            "INSERT INTO strategy_breaker(strategy_id, trading_day, consecutive, updated_us) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(strategy_id) DO UPDATE SET "
+            "trading_day = excluded.trading_day, consecutive = excluded.consecutive, updated_us = excluded.updated_us",
+            (strategy_id, trading_day, consecutive, now_us),
+        )
+
+    def insert_alloc_request_or_ignore(
+        self,
+        uow: UnitOfWork,
+        *,
+        request_id: str,
+        op: str,
+        params_sha256: str,
+        result_json: str,
+        actor: str,
+        ts_us: int,
+    ) -> None:
+        uow.execute(
+            "INSERT OR IGNORE INTO alloc_requests(request_id, op, params_sha256, result_json, actor, ts_us) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (request_id, op, params_sha256, result_json, actor, ts_us),
         )
 
     # ---- Recon Runs & Audit Log ----
