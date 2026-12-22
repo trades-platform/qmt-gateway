@@ -137,11 +137,13 @@ class CursorBook:
         self.proto_accs = set()
         if omit_cursors:
             return {}, None
-        # B6-01 (§9.7): in negotiated mode after a process restart (self.accounts is empty before hello_ack),
-        # seed the initial last_seq_map from persisted cursor records so downtime events are replayed (or if an
-        # account was removed while down, the server's E_INVALID_PARAM{field:"last_seq_map"} triggers the single
-        # internal retry + on_resync instead of silently skipping missed events).
-        target_accs = self.accounts if self.accounts else tuple(_utf8_sorted(self.mem.keys()))
+        # B6-01 + B7-N1 (§9.7): in negotiated mode after a process restart (self.accounts is empty before hello_ack),
+        # seed the initial last_seq_map from ACTIVE persisted cursor records (skipping inactive/removed accounts!).
+        target_accs = (
+            self.accounts
+            if self.accounts
+            else tuple(_utf8_sorted(k for k, r in self.mem.items() if r.active))
+        )
         for acc in target_accs:
             rec = self.mem.get(acc)
             if rec is not None and rec.epoch == self.latest_epoch:
@@ -191,8 +193,9 @@ class CursorBook:
                     resync_list.append((acc, stored_rec.seq + 1))
                 elif prev_set and acc not in prev_set:
                     resync_list.append((acc, 1))
-        # Drop any stale per-session sent/cursor entries for accounts removed from this session
-        # (persisted self.records retains their old cursors locally per §9.7!).
+        # Keep removed account records locally marked active=False (§9.7, B7-N1):
+        # - subsequent restarts do NOT send inactive accounts in last_seq_map (preserving B6 N6);
+        # - if the account is later re-added, stored_rec still exists and triggers on_resync!
         active_set = set(new_accs)
         for k in list(self.sent):
             if k not in active_set:
@@ -202,6 +205,18 @@ class CursorBook:
                 self.expect_resync.discard(k)
                 self.persistable.discard(k)
                 self.acc_epoch.pop(k, None)
+        for k, rec in list(self.mem.items()):
+            if k not in active_set and rec.active:
+                self.mem[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=False)
+            elif k in active_set and not rec.active:
+                self.mem[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=True)
+        for k, rec in list(self.records.items()):
+            if k not in active_set and rec.active:
+                self.records[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=False)
+                self.dirty = True
+            elif k in active_set and not rec.active:
+                self.records[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=True)
+                self.dirty = True
         return resync_list
 
     def on_hello_ack(self, *, gateway_id: str, seq_epoch: str, observe_all: bool) -> VisibilityMarker | None:

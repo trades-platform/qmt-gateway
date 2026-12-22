@@ -1,0 +1,137 @@
+"""CLI entry point ``qgw-strategy`` (``run``, ``check``, ``describe``; R§4, B7)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from qgw_strategy.config import (
+    ConfigValidationError,
+    check_no_plaintext_secret_key,
+    describe_strategies,
+    expand_and_validate_params,
+    load_strategy_class,
+    validate_entry_spec,
+)
+from qgw_strategy.host import EXIT_CONFIG, EXIT_OK, run_host
+
+
+def _ensure_strategies_root_on_sys_path(strategies_dir: str | Path | None = None) -> None:
+    """Ensure the parent directory of ``strategies/`` (cwd or ``--strategies-dir``) is on ``sys.path`` (B7-05).
+
+    Installed console scripts (``qgw-strategy``) do not prepend cwd to ``sys.path`` the way ``python -m`` does.
+    """
+    candidates: list[Path] = []
+    if strategies_dir is not None:
+        sdir = Path(strategies_dir).resolve()
+        candidates.append(sdir.parent if sdir.name == "strategies" else sdir)
+    env_root = os.environ.get("QGW_STRATEGIES_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root).resolve())
+    candidates.append(Path.cwd().resolve())
+    for root in reversed(candidates):
+        s = str(root)
+        if s not in sys.path:
+            sys.path.insert(0, s)
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    _ensure_strategies_root_on_sys_path(args.strategies_dir)
+    state_root = Path(args.state_root or os.environ.get("QGW_STATE_ROOT", ".qgw_state"))
+    log_dir = Path(args.log_dir or os.environ.get("QGW_LOG_DIR") or str(state_root / "logs"))
+    cfg_file = Path(args.config_file) if args.config_file else None
+    return run_host(
+        sid=args.sid,
+        managed=bool(args.managed),
+        state_root=state_root,
+        log_dir=log_dir,
+        config_file=cfg_file,
+        connect_timeout_s=float(args.connect_timeout),
+    )
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Offline validation of strategy entry import + ref-only Params (NEVER expands env secrets!)."""
+    _ensure_strategies_root_on_sys_path(args.strategies_dir)
+    try:
+        if args.config_file:
+            raw_text = Path(args.config_file).read_text(encoding="utf-8")
+        else:
+            raw_text = sys.stdin.read()
+        obj: Any = json.loads(raw_text)
+        if not isinstance(obj, dict):
+            raise ConfigValidationError("config must be a JSON object")
+        check_no_plaintext_secret_key(obj)
+        raw_cfg_sub = obj.get("config")
+        cfg: dict[str, Any] = raw_cfg_sub if isinstance(raw_cfg_sub, dict) else obj
+        entry = cfg.get("entry")
+        if not isinstance(entry, str):
+            raise ConfigValidationError("missing field 'entry'")
+        validate_entry_spec(entry)
+        cls = load_strategy_class(entry)
+        allow = obj.get("env_allowlist") or cfg.get("env_allowlist") or []
+        raw_params = cfg.get("params") or {}
+        if not isinstance(raw_params, dict):
+            raise ConfigValidationError("invalid field 'params'")
+        expand_and_validate_params(
+            cls.Params,
+            raw_params,
+            env_allowlist=allow if isinstance(allow, list) else [],
+            expand_secrets=False,
+        )
+        print(json.dumps({"ok": True, "entry": entry}, ensure_ascii=False))
+        return EXIT_OK
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return EXIT_CONFIG
+
+
+def _cmd_describe(args: argparse.Namespace) -> int:
+    """Emit JSON Schema of all available ``strategies.<mod>:<Class>`` entries without expanding secrets."""
+    sdir = Path(args.strategies_dir)
+    _ensure_strategies_root_on_sys_path(sdir)
+    info = describe_strategies(sdir)
+    print(json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True))
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="qgw-strategy", description="QMT Gateway thin strategy runtime host")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Run a strategy process")
+    p_run.add_argument("sid", help="Strategy ID")
+    p_run.add_argument("--managed", action="store_true", help="Managed mode (config & stop commands on stdin)")
+    p_run.add_argument("--config-file", default=None, help="JSON config file (dev/paper/observe only)")
+    p_run.add_argument("--state-root", default=None, help="State root directory")
+    p_run.add_argument("--log-dir", default=None, help="Log root directory")
+    p_run.add_argument("--strategies-dir", default=None, help="Path to strategies/ directory")
+    p_run.add_argument("--connect-timeout", type=float, default=60.0, help="Initial connect timeout seconds")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_chk = sub.add_parser("check", help="Offline check strategy import and ref-only Params")
+    p_chk.add_argument("sid", nargs="?", default=None, help="Optional strategy ID")
+    p_chk.add_argument("--config-file", default=None, help="Optional JSON config file (defaults to stdin)")
+    p_chk.add_argument("--strategies-dir", default=None, help="Path to strategies/ directory")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_desc = sub.add_parser("describe", help="Describe available strategies and Params JSON schemas")
+    p_desc.add_argument("--strategies-dir", default="strategies", help="Path to strategies/ directory")
+    p_desc.set_defaults(func=_cmd_describe)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    code: int = args.func(args)
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
