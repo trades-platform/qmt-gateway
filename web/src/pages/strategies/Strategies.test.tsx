@@ -294,7 +294,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(htmlReplay).not.toContain("ONCE_SECRET_VALUE_999");
   });
 
-  it("B10-01: reconcileRestoreSelection 仅在可恢复列表变更时初始化一次，4s 轮询绝不重置用户取消勾选", () => {
+  it("B10-01 & N7: reconcileRestoreSelection 保留取消勾选，列表变化时只移除消失项且仅默认勾选新增项", () => {
     const restorable = [
       { sid: "s_keep", rev: 1 },
       { sid: "s_unchecked", rev: 1 },
@@ -304,12 +304,27 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(Array.from(init.selected).sort()).toEqual(["s_keep", "s_unchecked"]);
 
     // 用户取消勾选全部（空集合）后，4s 轮询收到相同列表 -> 必须保持空集合，绝不重新勾选！
-    const afterUncheckAll = reconcileRestoreSelection(new Set(), init.listKey, restorable);
+    const afterUncheckAll = reconcileRestoreSelection(new Set(), init.knownSids, restorable);
     expect(afterUncheckAll.selected.size).toBe(0);
 
-    // 用户仅勾选 s_keep，4s 轮询保持仅 s_keep
-    const afterPartial = reconcileRestoreSelection(new Set(["s_keep"]), init.listKey, restorable);
-    expect(Array.from(afterPartial.selected)).toEqual(["s_keep"]);
+    // 用户仅勾选 s_keep 并点击恢复后，s_keep 从 restorable 消失 -> s_unchecked 绝不可被重新勾选！
+    const afterKeepRestored = reconcileRestoreSelection(
+      new Set(["s_keep"]),
+      init.knownSids,
+      [{ sid: "s_unchecked", rev: 1 }],
+    );
+    expect(afterKeepRestored.selected.size).toBe(0);
+
+    // 新增 s_new 出现在列表时，仅默认勾选 s_new，s_unchecked 保持未勾选！
+    const afterNewAppears = reconcileRestoreSelection(
+      afterKeepRestored.selected,
+      afterKeepRestored.knownSids,
+      [
+        { sid: "s_unchecked", rev: 1 },
+        { sid: "s_new", rev: 2 },
+      ],
+    );
+    expect(Array.from(afterNewAppears.selected)).toEqual(["s_new"]);
 
     // 视图在 selectedRestoreSids 为空时禁用「一键恢复上次运行」按钮
     const htmlEmpty = renderToStaticMarkup(

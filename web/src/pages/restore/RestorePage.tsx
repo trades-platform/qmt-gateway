@@ -38,6 +38,7 @@ export interface RestoreViewProps {
   onRefresh: () => void;
   onResolveItem: (itemId: string, action: string) => void;
   onResolveIntent: (sid: string, cid: string, state: "NOT_SENT" | "ACCOUNTED") => void;
+  onAckOrphan?: (accountId: string, brokerTradeId: string, resolution: "EXTERNAL" | "ADJUSTED", note: string) => void;
   onUnlock: (confirmPhrase: string, operator: string) => void;
 }
 
@@ -52,10 +53,12 @@ export function RestoreView({
   onRefresh,
   onResolveItem,
   onResolveIntent,
+  onAckOrphan,
   onUnlock,
 }: RestoreViewProps): ReactNode {
   const [confirmPhrase, setConfirmPhrase] = useState("");
   const [operator, setOperator] = useState("web:operator");
+  const [orphanNote, setOrphanNote] = useState("verified_and_acknowledged");
   const blockers = computeRestoreBlockers(status);
   const unlockEnabled =
     Boolean(status?.can_unlock) &&
@@ -308,6 +311,67 @@ export function RestoreView({
             </div>
           )}
 
+          {/* B9 R2 N4: 未决 ORPHAN 成交清单（支持在线审计确认） */}
+          {(status.orphans?.length ?? 0) > 0 && (
+            <div className="panel">
+              <div className="panel-head">
+                <span className="title">未决 ORPHAN 成交 ({status.orphans!.length})</span>
+                <span className="spacer" />
+                <input
+                  type="text"
+                  aria-label="ORPHAN 确认备注"
+                  placeholder="确认依据/ADJUST 备注"
+                  value={orphanNote}
+                  onChange={(e) => setOrphanNote(e.target.value)}
+                />
+              </div>
+              <div className="panel-body">
+                <table className="b10-table">
+                  <thead>
+                    <tr>
+                      <th>交易日</th>
+                      <th>账户 / 成交号</th>
+                      <th>标的 / 方向 / 数量</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {status.orphans!.map((o) => (
+                      <tr key={`${o.account_id}:${o.broker_trade_id}`}>
+                        <td className="mono">{o.trading_day}</td>
+                        <td className="mono">
+                          {o.account_id} / {o.broker_trade_id}
+                        </td>
+                        <td className="mono">
+                          {o.symbol} · {o.side} · {o.qty}
+                        </td>
+                        <td>
+                          <div className="b10-actions">
+                            <Button
+                              size="sm"
+                              disabled={safeMode || busyId !== null || !orphanNote.trim()}
+                              onClick={() => onAckOrphan?.(o.account_id, o.broker_trade_id, "EXTERNAL", orphanNote.trim())}
+                            >
+                              标记 EXTERNAL
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={safeMode || busyId !== null || !orphanNote.trim()}
+                              onClick={() => onAckOrphan?.(o.account_id, o.broker_trade_id, "ADJUSTED", orphanNote.trim())}
+                            >
+                              已 ADJUST 确认
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* 解锁区 */}
           <form className="panel" onSubmit={handleUnlockSubmit}>
             <div className="panel-head">
@@ -424,6 +488,29 @@ export function RestorePage(): ReactNode {
     }
   }
 
+  async function handleAckOrphan(
+    accountId: string,
+    brokerTradeId: string,
+    resolution: "EXTERNAL" | "ADJUSTED",
+    note: string,
+  ): Promise<void> {
+    setBusyId(`${accountId}:${brokerTradeId}`);
+    setError(null);
+    try {
+      await restoreApi.acknowledgeOrphan(accountId, brokerTradeId, {
+        resolution,
+        note,
+        actor: "web:operator",
+      });
+      toast(`已确认 ORPHAN 成交 ${brokerTradeId} (${resolution})`, "ok");
+      await refresh();
+    } catch (err) {
+      setError(formatStrategyError(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   return (
     <RestoreView
       status={status}
@@ -436,6 +523,7 @@ export function RestorePage(): ReactNode {
       onRefresh={() => void refresh()}
       onResolveItem={(id, act) => void handleResolveItem(id, act)}
       onResolveIntent={(sid, cid, st) => void handleResolveIntent(sid, cid, st)}
+      onAckOrphan={(acc, tid, res, note) => void handleAckOrphan(acc, tid, res, note)}
       onUnlock={(cf, op) => void handleUnlock(cf, op)}
     />
   );

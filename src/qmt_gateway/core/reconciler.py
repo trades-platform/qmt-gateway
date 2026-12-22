@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -107,6 +108,7 @@ class Reconciler:
         self.allocation: AllocationEngine | None = None
         self.strategy_registry: StrategyRegistry | None = None
         self.calendar: TradingCalendar | None = None
+        self._on_eod_complete: Callable[[], Any] | None = None
         self._last_alloc_snap_mono: dict[str, float] = {}
         self._alloc_snap_inflight: set[str] = set()
         self.reconciled_accounts: set[str] = set()
@@ -120,6 +122,7 @@ class Reconciler:
         self._last_grace_miss_us: dict[int, int] = {}
         self._deferred_stuck_alerted: set[int] = set()
         self._last_eod_day: str | None = None
+        self._pending_eod_passed_alert_day: str | None = None
         self._last_rollover_day: str = self._clock.trading_day()
         self._last_checkpoint_mono: float = self._clock.mono()
 
@@ -167,6 +170,9 @@ class Reconciler:
                 for o in self.oms.open_orders(acct.account_id)
             )
             self._last_eod_day = None if has_pre_eod_open else today
+            # N3: defer post-EOD boot warning until first tick() so failed-bind CLI keeps clean stderr
+            if self._last_eod_day == today and self._is_eod_backup_day(dt, today):
+                self._pending_eod_passed_alert_day = today
 
     def next_query_seq(self) -> int:
         self._query_seq += 1
@@ -940,6 +946,18 @@ class Reconciler:
         mins = dt.hour * 60 + dt.minute
         return any(s <= mins <= e for s, e in self._trading_windows)
 
+    def bind_eod_backup_hook(self, fn: Callable[[], Any]) -> None:
+        """Bind a non-blocking callback invoked after EOD reconciliation completes (§5.3, B11a)."""
+        self._on_eod_complete = fn
+
+    def _is_eod_backup_day(self, dt: Any, today: str) -> bool:
+        """N3: Only run EOD auto-backup on trading days (skip weekends/confirmed holidays)."""
+        if self.calendar is not None:
+            is_td = self.calendar.is_trading_day(today)
+            if is_td is not None:
+                return is_td
+        return int(dt.weekday()) < 5
+
     async def run_eod(self, *, scheduled: bool = False) -> None:
         """Run T4 EOD reconciliation across all accounts with offline guard (N-N1)."""
         cutoff_us = self._eod_cutoff_us(self._clock.trading_date()) if scheduled else None
@@ -962,6 +980,14 @@ class Reconciler:
                     msg=f"EOD recon failed for {acct.account_id}: {exc}",
                     data={"account_id": acct.account_id},
                 )
+        if self._on_eod_complete is not None:
+            dt = self._clock.now_dt()
+            today = dt.strftime("%Y%m%d")
+            if self._is_eod_backup_day(dt, today):
+                try:
+                    self._on_eod_complete()
+                except Exception:
+                    log.exception("EOD post-hook (auto-backup) failed")
 
     async def run_day_rollover(self) -> None:
         """Day rollover: rotate risk day, shrink hot caches, prune retained events, TRUNCATE WAL (§7.11)."""
@@ -978,6 +1004,19 @@ class Reconciler:
         dt = self._clock.now_dt()
         today = dt.strftime("%Y%m%d")
         now_mins = dt.hour * 60 + dt.minute
+
+        if self._pending_eod_passed_alert_day is not None:
+            passed_day = self._pending_eod_passed_alert_day
+            self._pending_eod_passed_alert_day = None
+            self.alerts.emit(
+                "EOD_WINDOW_PASSED_ON_BOOT",
+                level="WARNING",
+                msg=(
+                    f"gateway started after EOD time ({self.config.recon.eod_time}) on {passed_day}; "
+                    "scheduled EOD reconciliation and auto-backup will not run automatically today"
+                ),
+                data={"trading_day": passed_day, "eod_time": self.config.recon.eod_time},
+            )
 
         # 1 s cancel maintenance: failed reverts, DEFERRED retry, SENT verification (D15)
         try:

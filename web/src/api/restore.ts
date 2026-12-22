@@ -38,6 +38,17 @@ export interface RestoreIntentView {
   resolved_us: number | null;
 }
 
+export interface RestoreOrphanView {
+  account_id: string;
+  broker_trade_id: string;
+  trading_day: string;
+  symbol: string;
+  side: "BUY" | "SELL";
+  qty: number;
+  price_e4: number;
+  amount_e4: number;
+}
+
 export interface RestoreStatusResp {
   restore_pending: boolean;
   batch_id: string | null;
@@ -51,6 +62,7 @@ export interface RestoreStatusResp {
   self_audit_errors: string[];
   unreconciled_accounts: string[];
   unresolved_orphans_count: number;
+  orphans?: RestoreOrphanView[];
   open_items_count: number;
   open_intents_count: number;
   can_unlock: boolean;
@@ -93,6 +105,17 @@ export const restoreApi = {
     request<Record<string, unknown>>(
       "POST",
       `/restore/intents/${encodeURIComponent(sid)}/${encodeURIComponent(cid)}`,
+      body,
+    ).then((r) => r.data),
+
+  acknowledgeOrphan: (
+    accountId: string,
+    brokerTradeId: string,
+    body: { resolution: "EXTERNAL" | "ADJUSTED"; note: string; actor: string },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/restore/orphans/${encodeURIComponent(accountId)}/${encodeURIComponent(brokerTradeId)}`,
       body,
     ).then((r) => r.data),
 

@@ -340,7 +340,7 @@ export function StrategiesPage(): ReactNode {
   // N2: separate pollError vs actionError so 4s background polls NEVER wipe an action failure banner!
   const [pollError, setPollError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const lastRestorableKeyRef = useRef<string | null>(null);
+  const knownRestorableSidsRef = useRef<Set<string> | null>(null);
 
   const [confirmModal, setConfirmModal] = useState<{ s: StrategySummaryView; action: ConfirmableAction } | null>(null);
   const [stopAllOpen, setStopAllOpen] = useState(false);
@@ -356,10 +356,10 @@ export function StrategiesPage(): ReactNode {
       const resp = await strategiesApi.list();
       setData(resp);
       setPollError(null);
-      // B10-01: initialise checkbox selection ONCE per distinct restorable list so 4s poll never undoes user unchecks!
+      // B10-01 + N7: preserve operator unchecks across polls & list changes; only pre-check newly added sids!
       setSelectedRestoreSids((prev) => {
-        const rec = reconcileRestoreSelection(prev, lastRestorableKeyRef.current, resp.last_run.restorable);
-        lastRestorableKeyRef.current = rec.listKey;
+        const rec = reconcileRestoreSelection(prev, knownRestorableSidsRef.current, resp.last_run.restorable);
+        knownRestorableSidsRef.current = rec.knownSids;
         return rec.selected;
       });
       setSelectedSid((cur) => cur ?? resp.items[0]?.sid ?? null);

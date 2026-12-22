@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter
 import msgspec
 from starlette.requests import Request
@@ -22,6 +24,12 @@ class _ResolveItemReq(msgspec.Struct, forbid_unknown_fields=True):
 class _ResolveIntentReq(msgspec.Struct, forbid_unknown_fields=True):
     state: str
     note: str | None = None
+    actor: str = "web:operator"
+
+
+class _AckOrphanReq(msgspec.Struct, forbid_unknown_fields=True):
+    resolution: Literal["EXTERNAL", "ADJUSTED"] = "EXTERNAL"
+    note: str = ""
     actor: str = "web:operator"
 
 
@@ -76,6 +84,19 @@ def build_restore_router(svc: GatewayService) -> APIRouter:
         )
         return json_response(body, status_code=200, headers=NO_STORE)
 
+    async def ack_orphan(request: Request, account_id: str, broker_trade_id: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _AckOrphanReq)
+        body = svc.acknowledge_restore_orphan(
+            account_id,
+            broker_trade_id,
+            resolution=req.resolution,
+            actor=req.actor,
+            note=req.note,
+        )
+        return json_response(body, status_code=200, headers=NO_STORE)
+
     async def unlock(request: Request) -> Response:
         if (bad := check_write_headers(request)) is not None:
             return bad
@@ -95,6 +116,9 @@ def build_restore_router(svc: GatewayService) -> APIRouter:
     )
     router.add_api_route("/api/v1/restore/ops/{op_id}", resolve_op_alias, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/restore/intents/{sid}/{cid}", resolve_intent, methods=["POST"], response_model=None)
+    router.add_api_route(
+        "/api/v1/restore/orphans/{account_id}/{broker_trade_id}", ack_orphan, methods=["POST"], response_model=None
+    )
     router.add_api_route("/api/v1/restore/unlock", unlock, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/restore/release", unlock, methods=["POST"], response_model=None)
     return router

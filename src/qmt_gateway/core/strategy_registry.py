@@ -2477,6 +2477,8 @@ class StrategyRegistry:
         min_commission_e4: int = 50_000,
         stamp_duty_ppm: int = 500,
         transfer_fee_ppm: int = 10,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> FeeSchedule:
         """Return existing or newly inserted immutable ``FeeSchedule`` (append-only, never replaces)."""
         self._require_writable()
@@ -2486,7 +2488,16 @@ class StrategyRegistry:
             stamp_duty_ppm=stamp_duty_ppm,
             transfer_fee_ppm=transfer_fee_ppm,
         )
-        pjson = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm).params_json()
+        fs_proto = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm)
+        pjson = fs_proto.params_json()
+        # N5: exclude 'schema' metadata from alloc_requests digest so create_fee_schedule_web retries replay cleanly!
+        req_params = {
+            "commission_ppm": commission_ppm,
+            "min_commission_e4": min_commission_e4,
+            "stamp_duty_ppm": stamp_duty_ppm,
+            "transfer_fee_ppm": transfer_fee_ppm,
+        }
+        pdict = fs_proto.params_dict()
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
             row = uow.execute(
@@ -2501,6 +2512,16 @@ class StrategyRegistry:
                 )
                 assert cur.lastrowid is not None
                 fv = int(cur.lastrowid)
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="create_fee_schedule",
+                    params=req_params,
+                    result={"fee_ver": fv, "params": pdict},
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return FeeSchedule(fv, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm)
 

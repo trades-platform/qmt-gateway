@@ -209,20 +209,23 @@ export function mergeEditedStrategyConfig(
   };
 }
 
-/** B10-01: 仅在可恢复列表键变化时初始化一次勾选集合，4s 后台轮询绝不覆写用户取消勾选。 */
+/** B10-01 + B10 R2 N7: 保留操作员取消勾选状态，仅移除已消失 sid 并只对新出现的 sid 默认勾选！ */
 export function reconcileRestoreSelection(
   prevSelected: ReadonlySet<string>,
-  prevListKey: string | null,
+  prevKnownSids: ReadonlySet<string> | null,
   restorable: readonly LastRunItemView[],
-): { selected: Set<string>; listKey: string } {
-  const listKey = restorable
-    .map((r) => `${r.sid}:${r.rev}`)
-    .sort()
-    .join(",");
-  if (prevListKey === listKey) {
-    return { selected: new Set(prevSelected), listKey };
+): { selected: Set<string>; knownSids: Set<string> } {
+  const currentSids = new Set(restorable.map((r) => r.sid));
+  if (prevKnownSids === null) {
+    return { selected: new Set(currentSids), knownSids: currentSids };
   }
-  return { selected: new Set(restorable.map((r) => r.sid)), listKey };
+  const nextSelected = new Set<string>();
+  for (const sid of currentSids) {
+    if (prevSelected.has(sid) || !prevKnownSids.has(sid)) {
+      nextSelected.add(sid);
+    }
+  }
+  return { selected: nextSelected, knownSids: currentSids };
 }
 
 /** N5: 启动时允许选择的合法版本候选（去重保留 current / effective / restorable）。 */

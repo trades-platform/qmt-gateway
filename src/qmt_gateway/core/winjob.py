@@ -87,6 +87,20 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
+    _ES_CONTINUOUS = 0x80000000
+    _ES_SYSTEM_REQUIRED = 0x00000001
+    _kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+    _kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+
+def set_windows_anti_sleep(enable: bool) -> bool:
+    """Prevent Windows idle sleep while Gateway is running via ``SetThreadExecutionState`` (§5.4, B11a)."""
+    if sys.platform == "win32":
+        flags = (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED) if enable else _ES_CONTINUOUS
+        res = _kernel32.SetThreadExecutionState(flags)
+        return bool(res)
+    return False
+
 
 class WindowsProcessJob:
     """Per-run Windows Job Object configured with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``.
@@ -159,4 +173,4 @@ class WindowsProcessJob:
             self._handle = None
 
 
-__all__ = ["WinJobError", "WindowsProcessJob"]
+__all__ = ["WinJobError", "WindowsProcessJob", "set_windows_anti_sleep"]

@@ -13,12 +13,12 @@ R3 Sign-Off Rule ①:
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 import hashlib
 import json
 import logging
 import sqlite3
-from typing import Any
+from typing import Any, Literal
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import E_CONFLICT, E_INVALID_PARAM, E_NOT_FOUND
@@ -78,6 +78,7 @@ class RestoreManager:
         reconciler: Reconciler | None = None,
         cache: AccountCache | None = None,
         configured_accounts: Collection[str] = (),
+        on_unlocked: Callable[[], None] | None = None,
         clock: Clock | None = None,
     ) -> None:
         self.db = db
@@ -90,6 +91,7 @@ class RestoreManager:
         self.reconciler = reconciler
         self.cache = cache
         self._configured_accounts: frozenset[str] = frozenset(configured_accounts)
+        self._on_unlocked = on_unlocked
         self._clock = clock or SystemClock()
         self.batch_mismatch: bool = False
         self.batch_mismatch_reason: str | None = None
@@ -398,9 +400,24 @@ class RestoreManager:
         open_intents = sum(1 for it in intents if it["state"] == "OPEN")
         reconciled = self.reconciler.reconciled_accounts if self.reconciler is not None else frozenset()
         unreconciled_accounts = sorted(self._configured_accounts - reconciled)
-        orphan_count = int(
-            conn.execute("SELECT COUNT(*) FROM trades WHERE link_state = 'ORPHAN'").fetchone()[0]
-        )
+        orphan_rows = conn.execute(
+            "SELECT account_id, broker_trade_id, trading_day, symbol, side, qty, price_e4, amount_e4 "
+            "FROM trades WHERE link_state = 'ORPHAN' ORDER BY trading_day, account_id, broker_trade_id"
+        ).fetchall()
+        orphans = [
+            {
+                "account_id": str(r[0]),
+                "broker_trade_id": str(r[1]),
+                "trading_day": str(r[2]),
+                "symbol": str(r[3]),
+                "side": str(r[4]),
+                "qty": int(r[5]),
+                "price_e4": int(r[6]),
+                "amount_e4": int(r[7]),
+            }
+            for r in orphan_rows
+        ]
+        orphan_count = len(orphans)
 
         return {
             "restore_pending": pending is not None,
@@ -415,6 +432,7 @@ class RestoreManager:
             "self_audit_errors": list(audit_rep.failures),
             "unreconciled_accounts": unreconciled_accounts,
             "unresolved_orphans_count": orphan_count,
+            "orphans": orphans,
             "open_items_count": open_items,
             "open_intents_count": open_intents,
             "can_unlock": (
@@ -684,9 +702,12 @@ class RestoreManager:
             "archive_strategy",
             "unarchive_strategy",
             "cancel_config_switch",
+            "create_fee_schedule",
         }
         if op in delegated_ops:
-            return self._redo_delegated_op(pending, req_id, op, params, actor=actor, note=note, now_us=now_us)
+            return self._redo_delegated_op(
+                pending, req_id, op, params, detail=detail, actor=actor, note=note, now_us=now_us
+            )
 
         with UnitOfWork(self.db) as uow:
             cur_target = self._reverify_batch_in_uow(uow, pending)
@@ -914,6 +935,7 @@ class RestoreManager:
         op: str,
         params: dict[str, Any],
         *,
+        detail: dict[str, Any] | None = None,
         actor: str,
         note: str | None,
         now_us: int,
@@ -1111,6 +1133,29 @@ class RestoreManager:
                         request_id=req_id,
                     )
                 redo_result = {"sid": sid, "action": "none"}
+            elif op == "create_fee_schedule":
+                fs = reg.get_or_create_fee_schedule(
+                    commission_ppm=int(params.get("commission_ppm", 250)),
+                    min_commission_e4=int(params.get("min_commission_e4", 50_000)),
+                    stamp_duty_ppm=int(params.get("stamp_duty_ppm", 500)),
+                    transfer_fee_ppm=int(params.get("transfer_fee_ppm", 10)),
+                    request_id=req_id,
+                    actor=actor,
+                )
+                # N1: verify REDO produced the exact journaled fee_ver (never silently run another rate!)
+                raw_res = (detail or {}).get("result")
+                expected_fv = raw_res.get("fee_ver") if isinstance(raw_res, dict) else None
+                if expected_fv is not None and fs.fee_ver != int(expected_fv):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"fee_schedule REDO produced fee_ver={fs.fee_ver}, expected journaled fee_ver={expected_fv}",
+                        data={
+                            "reason": "fee_ver_mismatch",
+                            "expected_fee_ver": int(expected_fv),
+                            "actual_fee_ver": fs.fee_ver,
+                        },
+                    )
+                redo_result = {"fee_ver": fs.fee_ver, "params": fs.params_dict()}
 
         with UnitOfWork(self.db) as uow:
             self._reverify_batch_in_uow(uow, pending)
@@ -1165,6 +1210,61 @@ class RestoreManager:
                 detail={"state": st, "note": note},
             )
         return {"strategy_id": sid, "client_order_id": client_order_id, "state": st}
+
+    # ------------------------------------------------------------------ Acknowledge historical ORPHAN (B9 R2 N4)
+
+    def acknowledge_orphan(
+        self,
+        account_id: str,
+        broker_trade_id: str,
+        *,
+        resolution: Literal["EXTERNAL", "ADJUSTED"] = "EXTERNAL",
+        actor: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """Explicitly acknowledge/resolve an ORPHAN trade with an audit record during an active restore batch (N2)."""
+        if self.db.safe_mode:
+            raise GatewayError(E_CONFLICT, "gateway is in SAFE_MODE", data={"reason": "safe_mode"})
+        # N2: require an active restore batch so live unlinked fills are never prematurely marked EXTERNAL!
+        self._require_batch_ready()
+        if resolution not in ("EXTERNAL", "ADJUSTED"):
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "resolution must be EXTERNAL or ADJUSTED",
+                data={"field": "resolution"},
+            )
+        if not note.strip():
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "note is required to acknowledge an ORPHAN trade",
+                data={"field": "note"},
+            )
+        now_us = self._clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            cur = uow.execute(
+                "UPDATE trades SET link_state = 'EXTERNAL' "
+                "WHERE account_id = ? AND broker_trade_id = ? AND link_state = 'ORPHAN'",
+                (account_id, broker_trade_id),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_NOT_FOUND,
+                    f"unresolved ORPHAN trade ({account_id}, {broker_trade_id}) not found",
+                )
+            self.repo.insert_audit(
+                uow,
+                now_us=now_us,
+                actor=actor,
+                action="RESTORE_ORPHAN_ACK",
+                target=f"{account_id}:{broker_trade_id}",
+                detail={"resolution": resolution, "note": note.strip()},
+            )
+        return {
+            "account_id": account_id,
+            "broker_trade_id": broker_trade_id,
+            "link_state": "EXTERNAL",
+            "resolution": resolution,
+        }
 
     # ------------------------------------------------------------------ Unlock (R3 rule ① atomic apply!)
 
@@ -1294,6 +1394,12 @@ class RestoreManager:
                 },
             )
             uow.after_commit_state(self.risk.load_switches_from_db)
+
+        if self._on_unlocked is not None:
+            try:
+                self._on_unlocked()
+            except Exception:
+                log.exception("post-unlock hook failed")
 
         return {
             "unlocked": True,

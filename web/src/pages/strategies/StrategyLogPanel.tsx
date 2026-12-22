@@ -124,15 +124,21 @@ export function StrategyLogPanel({
   const [state, setState] = useState<LogViewerState>(EMPTY_LOG_STATE);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [readyKey, setReadyKey] = useState<string>("");
   const abortRef = useRef<AbortController | null>(null);
   const cursorRef = useRef<string | null>(null);
   const fatalStoppedRef = useRef<boolean>(false);
 
-  // Effect 1: 仅在 sid/stream/level/手动刷新变化时拉取初始分页并重置错误
+  const scopeKey = `${sid}|${stream}|${level}|${reloadTick}`;
+
+  // Effect 1 (B10 R2 N6): reset cursorRef on sid/stream/level change; only mark readyKey AFTER first page returns!
   useEffect(() => {
     const ac = new AbortController();
     fatalStoppedRef.current = false;
+    cursorRef.current = null;
+    setReadyKey("");
     setError(null);
+    setState(EMPTY_LOG_STATE);
     void (async () => {
       try {
         const page = await strategiesApi.logs(sid, {
@@ -152,6 +158,7 @@ export function StrategyLogPanel({
           truncated: page.truncated,
           endedReason: null,
         });
+        setReadyKey(scopeKey);
       } catch (err) {
         if (!ac.signal.aborted) {
           setError(formatStrategyError(err));
@@ -159,12 +166,12 @@ export function StrategyLogPanel({
       }
     })();
     return () => ac.abort();
-  }, [sid, stream, level, reloadTick]);
+  }, [sid, stream, level, reloadTick, scopeKey]);
 
-  // Effect 2 (N3): 独立管理 SSE 跟随；遇到 429/401/403/404 终止时保留 error 绝不重跑初始拉取抹掉错误！
+  // Effect 2 (B10 N3 + N6): start SSE follow ONLY after first page for current scopeKey finished; keep terminal errors!
   useEffect(() => {
     abortRef.current?.abort();
-    if (!following) return;
+    if (!following || readyKey !== scopeKey) return;
     const ac = new AbortController();
     abortRef.current = ac;
 
@@ -193,7 +200,7 @@ export function StrategyLogPanel({
     return () => {
       ac.abort();
     };
-  }, [sid, stream, level, following, reloadTick]);
+  }, [sid, stream, level, following, readyKey, scopeKey]);
 
   return (
     <StrategyLogPanelView

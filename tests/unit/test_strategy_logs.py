@@ -404,3 +404,32 @@ async def test_b9_fix1_n1_forward_paging_advances_past_line_over_256kib(tmp_path
         assert any("final-ok" in m for m in seen)
     finally:
         await app.stop(0.2)
+
+
+async def test_b11_b9_r2_n5_cross_segment_15kb_line_stays_intact(tmp_path: Path) -> None:
+    """B9 R2 N5: seg 1 = ~260,882 bytes + 15 KB line in seg 2 MUST NOT split the 15 KB line into fragments!"""
+    app, log_root = _make_app(tmp_path)
+    try:
+        sdir = log_root / "s1"
+        sdir.mkdir()
+        # Seg 1 consumes ~260,882 bytes (< 256 KiB = 262,144), leaving only ~1,262 bytes in page 1 budget
+        seg1_line = ("a" * 999) + "\n"
+        (sdir / "stderr-00000001.log").write_text(seg1_line * 260 + ("b" * 881) + "\n", encoding="utf-8")
+        # Seg 2 has one intact 15 KB line (15,000 bytes + \n)
+        big_15k = "BEGIN_" + ("x" * 14_990) + "_END"
+        (sdir / "stderr-00000002.log").write_text(big_15k + "\n", encoding="utf-8")
+
+        p1 = await app.strategy_logs.read_logs("s1", stream="stderr", direction="forward", cursor="1:0", limit=500)
+        assert p1.has_more is True
+        assert p1.next_cursor == "2:0"
+        assert not any("BEGIN_" in it["msg"] for it in p1.items)
+
+        # Page 2 starts at 2:0 with a full 256 KiB budget -> receives the ENTIRE 15 KB line intact in 1 item!
+        p2 = await app.strategy_logs.read_logs(
+            "s1", stream="stderr", direction="forward", cursor=p1.next_cursor, limit=500
+        )
+        assert len(p2.items) == 1
+        assert p2.items[0]["msg"] == big_15k
+        assert p2.has_more is False
+    finally:
+        await app.stop(0.2)

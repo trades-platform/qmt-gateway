@@ -548,23 +548,30 @@ class StrategyLogReader:
                 lines = self._parse_complete_lines(data, actual_start, drop_leading_partial=False)
                 cur_seg = snum
                 cur_off = actual_start
-                # N1: single line exceeding 256 KiB scan window -> emit truncated chunk & advance cursor strictly!
-                if not lines and data and (len(data) >= MAX_SCAN_BYTES or actual_start + len(data) < fsize):
-                    lend = actual_start + len(data)
-                    entry = self._decode_and_redact(
-                        seg=snum,
-                        offset=actual_start,
-                        next_offset=lend,
-                        stream=stream,
-                        raw_line=data[:16384],
-                        min_level_rank=min_level_rank,
-                    )
-                    cur_off = lend
-                    truncated = True
-                    has_more = (lend < fsize) or (idx + 1 < len(segs))
-                    if entry is not None:
-                        collected.append(entry)
-                    break
+                # B9 R2 N5: ONLY split an oversized line when a FULL 256 KiB window had zero newlines!
+                # When earlier segments already consumed part of the 256 KiB budget, stop cleanly at actual_start
+                # so the next request gets a full 256 KiB budget and returns this line intact.
+                if not lines and data:
+                    if budget == MAX_SCAN_BYTES and len(data) >= MAX_SCAN_BYTES:
+                        lend = actual_start + len(data)
+                        entry = self._decode_and_redact(
+                            seg=snum,
+                            offset=actual_start,
+                            next_offset=lend,
+                            stream=stream,
+                            raw_line=data[:16384],
+                            min_level_rank=min_level_rank,
+                        )
+                        cur_off = lend
+                        truncated = True
+                        has_more = (lend < fsize) or (idx + 1 < len(segs))
+                        if entry is not None:
+                            collected.append(entry)
+                        break
+                    if actual_start + len(data) < fsize:
+                        has_more = True
+                        truncated = True
+                        break
                 for lstart, lend, raw_b in lines:
                     entry = self._decode_and_redact(
                         seg=snum,

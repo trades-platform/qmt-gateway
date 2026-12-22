@@ -176,7 +176,7 @@ NSSM 为第三方包装器，已从本仓库彻底移除（`773ed34`）。Window
 
 | 方式 | Windows 自带机制 | 适用场景 | 启停与退出语义 |
 |---|---|---|---|
-| **方式 A（推荐）交互登录启动** | 任务计划程序：`schtasks /Create /SC ONLOGON /RU <QMT 用户> /IT /TN qmt-gateway-web /TR "<venv>\Scripts\qmt-gateway-web.exe -c C:\qgw\gateway.yaml"`；或将同一命令建快捷方式放入 `shell:startup` | 大 QMT 本身必须运行在已登录交互桌面会话（`doc/design.md` §15.3），同用户启动使 `npipe://` DACL 天然匹配 | 带控制台窗口，按 `Ctrl+C` 触发 `SIGINT` 走完整 D20 优雅停机 |
+| **方式 A（推荐）交互登录启动** | 任务计划程序：`Register-ScheduledTask`（`-AtLogOn` + `LogonType Interactive` + `-WorkingDirectory C:\qgw` + `ExecutionTimeLimit = [TimeSpan]::Zero` 防默认 72 小时强停 + 禁用电池限制，见 `deploy/windows/install_gateway_task.ps1`） | 大 QMT 本身必须运行在已登录交互桌面会话（`doc/design.md` §15.3），同用户启动使 `npipe://` DACL 天然匹配，且工作目录指向仓库/部署根目录以正确发现 `strategies/` | 带控制台窗口，按 `Ctrl+C` 触发 `SIGINT` 走完整 D20 优雅停机 |
 | 方式 B：开机即启动 | `Register-ScheduledTask`（`-AtStartup` + 重启策略 + QMT 用户身份） | 需先于桌面登录启动 Gateway 时使用 | **注意**：`Stop-ScheduledTask` 等价强杀（不触发优雅停机），按崩溃语义恢复（WAL + Job 回收 + 接管期限清撤） |
 
 - **Linux Gateway**：继续使用 `deploy/linux/qmt-gateway.service`（启用 Web 控制时 `ExecStart` 运行 `qmt-gateway-web`，`TimeoutStopSec` 调整为 `45`）。

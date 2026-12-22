@@ -244,3 +244,44 @@ Open `http://127.0.0.1:8780/#token=<QGW_WEB_TOKEN>` (or run `npm --prefix web ru
 ### Mode 2 · L1 batch-subscribe benchmark (`l1_subscribe_300`)
 
 Resolves a QMT sector (default `沪深300`) via `get_sector_stocks`, keeps the first `symbol_count` (default 300, max 500) unique SH/SZ A-shares, and batch-subscribes them through `QuoteHub`. Each measured round is a read-only `get_full_tick` for the whole batch under that subscription load, while Agent HB peaks are tracked. The selected Agent must be the active quote source (`quotes.source_agents`) and expose `get_full_tick`, otherwise the request is rejected before anything is subscribed. Setup never waits for a live tick: it prefills the LVC and reports coverage, so the benchmark also runs off-hours (then push updates are typically 0). Teardown runs on DONE, FAILED, and ABORTED, and the run only finishes (and frees the single-benchmark slot) after it completes, even when aborted or shut down mid-release. It immediately unsubscribes the symbols only this benchmark held and leaves symbols other callers still subscribe to untouched; if no quote source is ready at that moment, the release is reported as deferred and retried once a source is available.
+
+## Strategies & Shared-Account Allocation
+
+Gateway includes a built-in process manager (`StrategyProcessManager`), DB-backed strategy & config revision registry (SQLite schema v3), thin strategy host (`qgw-strategy` / `src/qgw_strategy/`), deterministic integer shared-account sub-ledger (`AllocationEngine`), locked EOD backups + out-of-DB `ops-journal.jsonl` + restore checklist, and Web Workbench pages (`/strategies`, `/allocations`, `/restore`).
+
+- Full architecture & invariants: [doc/strategy-runtime.md](doc/strategy-runtime.md) and [doc/shared-account-allocation.md](doc/shared-account-allocation.md).
+- Thin strategy CLI: `uv run qgw-strategy describe`, `uv run qgw-strategy check`, `uv run qgw-strategy run <sid> --managed`.
+- Out-of-band alerting (`core/notify.py`): configure `alerts.webhooks` (`wecom`/`dingtalk`/`feishu`/`generic`) and `alerts.daily_selfcheck_time: "09:00"`. Every trading day at 09:00 Gateway pushes a dead-man's switch self-check summary; 60s disk-space checks emit `CRITICAL LOW_DISK_SPACE` below 1 GiB free.
+
+### Windows Zero-NSSM Resident Deployment & Host Baseline
+
+NSSM has been removed. On Windows, run `qmt-gateway-web` via built-in Task Scheduler (`deploy/windows/install_gateway_task.ps1`, Mode A `-AtLogOn` + `Interactive` with unlimited `ExecutionTimeLimit`, battery stops off, and explicit `-WorkingDirectory` so `npipe://` DACLs match the big-QMT user session, `strategies/` resolves cleanly, and `Ctrl+C` performs graceful D20 shutdown):
+
+```powershell
+.\deploy\windows\install_gateway_task.ps1 `
+  -ExePath "C:\qgw\.venv\Scripts\qmt-gateway-web.exe" `
+  -ConfigPath "C:\qgw\gateway.yaml" `
+  -WorkingDirectory "C:\qgw" `
+  -Port 8780
+```
+
+Host baseline before live trading:
+- **Disable sleep & automatic reboot**: set Windows Power Plan to High Performance (sleep = Never; Gateway also calls `SetThreadExecutionState` while running) and disable Windows Update active-hours automatic restarts.
+- **Exclude DB/WAL from antivirus real-time scanning**: add `gateway.db`, `-wal`, `-shm`, `backup_dir`, and `strategy_log_root` to Windows Defender exclusions to prevent `SQLITE_BUSY` / lock stalls.
+- **Clock sync (`w32time`)**: verify NTP sync (`w32tm /query /status`) so trading-session guards, EOD rollover, and log timestamps stay accurate.
+- **Planned shutdown**: in Web `/strategies`, click **STOP-ALL**, wait until `safe_to_shutdown` reports safe, then press `Ctrl+C` (Windows) or `systemctl stop` (Linux).
+
+### B12 Live Windows QMT Manual Verification Checklist (Requires Real Windows QMT Terminal)
+
+The following two gates cannot be simulated on headless Linux and must be executed manually on a live Windows host with big-QMT before enabling real-money shared-account trading (`doc/shared-account-allocation.md` §9.2):
+
+- **VERIFY-1 (Windows Host & Process Lifecycle)**:
+  1. Install `qmt-gateway-web` via `deploy/windows/install_gateway_task.ps1`, verify `npipe://` Agent registration and Web `/strategies` live status.
+  2. Start a managed `live` strategy, verify `WindowsProcessJob` (`job_protected=true`) kills the child process tree immediately when Gateway is forcefully terminated (`taskkill /F`).
+  3. Trigger a `stop:cancel` and a disconnect past `disconnect_grace_ms`, confirming cancel jobs drain open orders on big-QMT and `safe_to_shutdown` transitions to `true`.
+  4. Verify `SetThreadExecutionState` active (`powercfg /requests`), Defender WAL exclusion active, and 09:00 webhook self-check received.
+- **VERIFY-2 (Live Shared-Account Ledger & Broker Facts)**:
+  1. Enable shared mode on a real STOCK account with 2 strategies (1 lot / minimal notional); confirm `UNASSIGNED` funding transfer, BUY/SELL fills, fee deduction, T+1 rollover on next trading day, and zero drift freeze.
+  2. Place one manual external order directly in big-QMT client; verify `EXTERNAL` trade does NOT block `UNASSIGNED` transfers, while an unexpected `DRIFT` freezes the symbol and requires explicit per-reason unfreeze after `ADJUST`.
+  3. Trigger EOD locked backup, copy backup to a test path, boot with restore lock, verify `REDO` (including R3 rule ① `GLOBAL` pause/resume), acknowledge any historical `ORPHAN`, and unlock with `RESTORE-OK`.
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import logging
@@ -27,6 +28,7 @@ from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
+from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
 from qmt_gateway.core.quotes import QuoteHub
@@ -38,6 +40,7 @@ from qmt_gateway.core.strategy_logs import StrategyLogReader
 from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.core.takeover import TakeoverRegistry
+from qmt_gateway.core.winjob import set_windows_anti_sleep
 from qmt_gateway.domain.accounts import AccountRouter
 from qmt_gateway.redaction import (
     LogRedactionInstall,
@@ -385,6 +388,22 @@ class GatewayApp:
                 clock=self.clock,
             )
             self.strategy_logs.bind_session_probe(self.takeover.has_active_session)
+            self._backup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qgw-backup")
+            self._eod_backup_deferred: bool = False
+            self.last_backup_us: int | None = None
+            disk_paths: list[Path] = []
+            if str(self.db.path) != ":memory:":
+                disk_paths.append(self.db.path)
+            if config.logging.strategy_log_root.strip():
+                disk_paths.append(Path(config.logging.strategy_log_root))
+            elif config.logging.dir.strip():
+                disk_paths.append(Path(config.logging.dir))
+            self.notifier = OpsNotifier(
+                config.alerts,
+                self.alerts,
+                clock=self.clock,
+                disk_paths=tuple(disk_paths),
+            )
             self.restore = RestoreManager(
                 self.db,
                 self.repo,
@@ -396,8 +415,14 @@ class GatewayApp:
                 reconciler=self.reconciler,
                 cache=self.cache,
                 configured_accounts=config.accounts.keys(),
+                on_unlocked=self._on_restore_unlocked,
                 clock=self.clock,
             )
+            self.notifier.bind_selfcheck(
+                summary_builder=self._build_daily_selfcheck_summary,
+                is_trading_day=self.calendar.is_trading_day,
+            )
+            self.reconciler.bind_eod_backup_hook(self.trigger_eod_backup)
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
             self.oms.bind_calendar(self.calendar)
@@ -432,6 +457,8 @@ class GatewayApp:
     def _is_calendar_enforced(self) -> bool:
         if self.config.risk.session_guard != "off":
             return True
+        if self.config.alerts.webhooks:
+            return True
         return any(
             aa.state in ("ENABLING", "ACTIVE", "DISABLING")
             for aa in self.strategy_registry.generation.alloc_accounts.values()
@@ -448,6 +475,75 @@ class GatewayApp:
 
     def _tick_config_switches(self) -> None:
         self.strategy_registry.tick_switches(self.reconciler.reconciled_accounts)
+
+    def _build_daily_selfcheck_summary(self) -> dict[str, Any]:
+        agents_st = self.agents.agents_status()
+        connected = sum(1 for a in agents_st if a.connected)
+        ready_accs = sum(
+            1
+            for acct in self.router.all_accounts()
+            if self.agents.account_state(acct.account_id).value == "READY"
+        )
+        gen = self.strategy_registry.generation
+        active_freezes = sum(len(self.allocation.list_freezes(aid)) for aid in gen.alloc_accounts)
+        open_jobs = int(
+            self.db.conn.execute("SELECT COUNT(*) FROM cancel_jobs WHERE state != 'DONE'").fetchone()[0]
+        )
+        return {
+            "trading_day": self.clock.trading_day(),
+            "agents_connected": connected,
+            "agents_total": len(agents_st),
+            "accounts_ready": ready_accs,
+            "accounts_total": len(self.router.all_accounts()),
+            "strategies_total": len(gen.strategies),
+            "strategies_running": sum(1 for s in gen.strategies if self.spm.has_live_run(s)),
+            "active_freezes": active_freezes,
+            "open_cancel_jobs": open_jobs,
+            "restore_pending": self.restore.is_restore_pending(),
+            "last_backup_us": self.last_backup_us,
+        }
+
+    def trigger_eod_backup(self, *, tag: str = "eod") -> bool:
+        """Schedule an off-loop locked EOD backup; skips & alerts while restore lock is active (§5.3, B11a)."""
+        if str(self.db.path) == ":memory:":
+            return False
+        if self.restore.is_restore_pending():
+            self._eod_backup_deferred = True
+            self.alerts.emit(
+                "BACKUP_SKIPPED_RESTORE",
+                level="WARNING",
+                msg="EOD backup skipped while restore_pending lock is active; will catch up on unlock",
+                data={"batch_id": self.restore.current_batch_id()},
+            )
+            return False
+        db_path = self.db.path
+        bdir = default_backup_dir(db_path, self.config.database.backup_dir)
+        ts_us = self.clock.now_us()
+
+        def _do_backup() -> None:
+            try:
+                res = create_locked_backup(db_path, bdir, tag=tag, now_us=ts_us)
+                if not res.skipped:
+                    self.last_backup_us = ts_us
+                    self._eod_backup_deferred = False
+            except Exception as exc:
+                self.alerts.emit(
+                    "BACKUP_FAILED",
+                    level="CRITICAL",
+                    msg=f"automated {tag} backup failed: {exc}",
+                    data={"tag": tag, "error": type(exc).__name__},
+                )
+
+        try:
+            self._backup_executor.submit(_do_backup)
+            return True
+        except RuntimeError:
+            return False
+
+    def _on_restore_unlocked(self) -> None:
+        """Immediately catch up a deferred EOD backup once restore lock is released (§5.3)."""
+        if self._eod_backup_deferred or str(self.db.path) != ":memory:":
+            self.trigger_eod_backup(tag="post-restore")
 
     def _on_safe_mode(self, reason: str) -> None:
         self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
@@ -553,6 +649,7 @@ class GatewayApp:
             raise
 
         self._running = True
+        set_windows_anti_sleep(True)
         if run_ticker:
             self._ticker_task = asyncio.get_running_loop().create_task(self._ticker_loop(), name="qgw-ticker")
 
@@ -572,6 +669,7 @@ class GatewayApp:
                     ("cancel_jobs.tick", self.cancel_jobs.tick),
                     ("switches.tick", self._tick_config_switches),
                     ("spm.tick", self.spm.tick),
+                    ("notifier.tick", self.notifier.tick),
                 ):
                     try:
                         fn()
@@ -613,6 +711,9 @@ class GatewayApp:
             errors.append(f"spm_stop:{type(exc).__name__}")
         finally:
             self.strategy_logs.close()
+            self.notifier.close(wait=False)
+            self._backup_executor.shutdown(wait=False)
+            set_windows_anti_sleep(False)
 
         for comp_name, coro in (
             ("quotes", self.quotes.shutdown()),

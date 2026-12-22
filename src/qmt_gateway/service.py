@@ -1240,14 +1240,39 @@ class GatewayService:
         min_commission_e4: int = 50_000,
         stamp_duty_ppm: int = 500,
         transfer_fee_ppm: int = 10,
+        request_id: str | None = None,
+        actor: str = "web:operator",
     ) -> dict[str, Any]:
-        fs = self._app.strategy_registry.get_or_create_fee_schedule(
-            commission_ppm=commission_ppm,
-            min_commission_e4=min_commission_e4,
-            stamp_duty_ppm=stamp_duty_ppm,
-            transfer_fee_ppm=transfer_fee_ppm,
+        """Create/reuse fee schedule with ops-journal + alloc_requests so alloc_enable REDO never dangles (B9 R2 N6)."""
+        j_params = {
+            "commission_ppm": commission_ppm,
+            "min_commission_e4": min_commission_e4,
+            "stamp_duty_ppm": stamp_duty_ppm,
+            "transfer_fee_ppm": transfer_fee_ppm,
+        }
+        req_id = request_id or f"fee:{commission_ppm}:{min_commission_e4}:{uuid.uuid4().hex[:8]}"
+        if (replay := self._lookup_alloc_request_replay(req_id, "create_fee_schedule", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="create_fee_schedule", actor=actor, params=j_params)
+        try:
+            fs = self._app.strategy_registry.get_or_create_fee_schedule(
+                commission_ppm=commission_ppm,
+                min_commission_e4=min_commission_e4,
+                stamp_duty_ppm=stamp_duty_ppm,
+                transfer_fee_ppm=transfer_fee_ppm,
+                request_id=req_id,
+                actor=actor,
+            )
+            res = {"fee_ver": fs.fee_ver, "params": fs.params_dict()}
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="create_fee_schedule", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        self._journal_outcome(
+            request_id=req_id, op="create_fee_schedule", phase="committed", actor=actor, result=res
         )
-        return {"fee_ver": fs.fee_ver, "params": fs.params_dict()}
+        return res
 
     # ---- B9: Allocations Web 5-step flow & unrealized PnL view (§8.1) ----
 
@@ -1803,7 +1828,7 @@ class GatewayService:
             fee_ver = (
                 int(payload["fee_ver"])
                 if payload.get("fee_ver") is not None
-                else reg.get_or_create_fee_schedule().fee_ver
+                else int(self.create_fee_schedule_web(actor=actor)["fee_ver"])
             )
             owners = list(dict.fromkeys(str(s) for s in (payload.get("owners") or [])))
             account_day = str(payload.get("account_day") or self._app.clock.trading_day())
@@ -1947,6 +1972,20 @@ class GatewayService:
         note: str | None = None,
     ) -> dict[str, Any]:
         return self._app.restore.resolve_intent(sid, client_order_id, state=state, actor=actor, note=note)
+
+    def acknowledge_restore_orphan(
+        self,
+        account_id: str,
+        broker_trade_id: str,
+        *,
+        resolution: Literal["EXTERNAL", "ADJUSTED"] = "EXTERNAL",
+        actor: str,
+        note: str,
+    ) -> dict[str, Any]:
+        """Explicitly acknowledge/resolve an ORPHAN trade during restore with audit record (B9 R2 N4)."""
+        return self._app.restore.acknowledge_orphan(
+            account_id, broker_trade_id, resolution=resolution, actor=actor, note=note
+        )
 
     def unlock_restore(
         self,
