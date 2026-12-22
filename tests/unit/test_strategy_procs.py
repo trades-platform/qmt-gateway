@@ -698,17 +698,18 @@ async def test_b8_fix1_b801_real_child_auto_restorable_and_boot_restore(tmp_path
             return {}
 
     class _FakeLink:
-        agent_id = "htsc-01"
-        instance_id = "inst-1"
-        instance_gen = 1
-        link_epoch = 1
-        codec = "json"
-        degraded = False
-        caps: dict[str, Any] = {}
-        quote_subs: set[tuple[str, str]] = set()
-        active_quote_subs: set[str] = set()
-        session = _FakeSession()
-        rpc = _FakeRpc()
+        def __init__(self) -> None:
+            self.agent_id = "htsc-01"
+            self.instance_id = "inst-1"
+            self.instance_gen = 1
+            self.link_epoch = 1
+            self.codec = "json"
+            self.degraded = False
+            self.caps: dict[str, Any] = {}
+            self.quote_subs: set[tuple[str, str]] = set()
+            self.active_quote_subs: set[str] = set()
+            self.session = _FakeSession()
+            self.rpc = _FakeRpc()
 
     def _wire_ready_agent(svc_obj: GatewayService, clk: FakeClock) -> None:
         svc_obj._app.agents._links["htsc-01"] = _FakeLink()  # type: ignore[assignment]
@@ -842,9 +843,14 @@ async def test_b8_fix1_b801_real_child_auto_restorable_and_boot_restore(tmp_path
         assert set(started) == {"s_live_e2e", "s_paper_e2e"}
 
         await _wait_for(
-            lambda: svc2._app.takeover.is_confirmed("s_live_e2e"),
+            lambda: (
+                svc2._app.takeover.is_confirmed("s_live_e2e")
+                and svc2._app.takeover.has_active_session("s_paper_e2e")
+            ),
             timeout_s=15.0,
         )
+        assert svc2.spm.view("s_live_e2e").crash_count_5m == 0
+        assert svc2.spm.view("s_paper_e2e").crash_count_5m == 0
         rep2 = await svc2.stop_all_strategies(grace_s=10.0)
         assert rep2.ok
     finally:

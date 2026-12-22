@@ -6,10 +6,12 @@ import ast
 import asyncio
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import stat
 import sys
+import threading
 import time
 from typing import Any
 
@@ -329,49 +331,63 @@ async def test_hot_path_p99_with_8_sse_streams_and_5k_lines_per_sec_writer(tmp_p
             d.mkdir(exist_ok=True)
             (d / "app-00000001.jsonl").write_text('{"ts_us":1,"level":"INFO","msg":"init"}\n', encoding="utf-8")
 
-        stop_writer = False
+        stop_writer = threading.Event()
 
-        async def _writer() -> None:
-            # Write ~5,000 lines/s across strategies (100 lines every 20ms)
+        def _writer_thread() -> None:
+            # Write ~5,000 lines/s across strategies (100 lines every 20ms) off the asyncio loop,
+            # matching real child strategy processes writing to their own segment FDs.
             payload = ('{"ts_us":1,"level":"INFO","msg":"tick"}\n' * 100).encode("utf-8")
             paths = [log_root / f"s{i}" / "app-00000001.jsonl" for i in range(1, 5)]
+            handles = [open(p, "ab") for p in paths]
             idx = 0
-            while not stop_writer:
-                with open(paths[idx % 4], "ab") as f:
-                    f.write(payload)
-                idx += 1
-                await asyncio.sleep(0.02)
+            try:
+                while not stop_writer.is_set():
+                    fh = handles[idx % 4]
+                    fh.write(payload)
+                    fh.flush()
+                    idx += 1
+                    stop_writer.wait(0.02)
+            finally:
+                for fh in handles:
+                    fh.close()
 
         streams = [
             app.strategy_logs.open_log_stream(f"s{i}", poll_interval_s=0.1)
             for i in (1, 1, 2, 2, 3, 3, 4, 4)
         ]
 
+        drained_events = 0
+
         async def _drain(ait: Any) -> None:
+            nonlocal drained_events
             try:
                 async for _ in ait:
-                    pass
+                    drained_events += 1
             except asyncio.CancelledError:
                 pass
             finally:
                 await ait.aclose()
 
-        writer_task = asyncio.create_task(_writer())
+        writer_t = threading.Thread(target=_writer_thread, name="test-log-writer", daemon=True)
+        writer_t.start()
         drain_tasks = [asyncio.create_task(_drain(s)) for s in streams]
 
-        # Measure asyncio event-loop scheduling jitter (hot-path p99) over ~0.6s
-        lags_ms: list[float] = []
-        for _ in range(60):
-            t0 = time.perf_counter()
-            await asyncio.sleep(0.01)
-            lags_ms.append(max(0.0, (time.perf_counter() - t0 - 0.01) * 1000.0))
+        try:
+            # Measure asyncio event-loop scheduling jitter (true nearest-rank p99 over 100 samples)
+            lags_ms: list[float] = []
+            for _ in range(100):
+                t0 = time.perf_counter()
+                await asyncio.sleep(0.01)
+                lags_ms.append(max(0.0, (time.perf_counter() - t0 - 0.01) * 1000.0))
+        finally:
+            stop_writer.set()
+            writer_t.join(timeout=2.0)
+            app.strategy_logs.begin_shutdown()
+            await asyncio.gather(*drain_tasks, return_exceptions=True)
 
-        stop_writer = True
-        app.strategy_logs.begin_shutdown()
-        await asyncio.gather(writer_task, *drain_tasks, return_exceptions=True)
-
+        assert drained_events > 0
         lags_ms.sort()
-        p99_ms = lags_ms[int(len(lags_ms) * 0.99)]
+        p99_ms = lags_ms[math.ceil(len(lags_ms) * 0.99) - 1]
         assert p99_ms < 50.0, f"event loop p99 jitter too high under 8 SSE + 5k lines/s: {p99_ms:.2f}ms"
     finally:
         await app.stop(0.2)

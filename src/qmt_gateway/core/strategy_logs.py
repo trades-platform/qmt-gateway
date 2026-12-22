@@ -231,7 +231,10 @@ def _safe_list_segments(root: Path, sid: str, stream: LogStream) -> list[tuple[i
     if not root.exists():
         return []
     if sys.platform == "win32":
-        sid_dir = _check_win32_no_reparse(root, (sid,))
+        try:
+            sid_dir = _check_win32_no_reparse(root, (sid,))
+        except FileNotFoundError:
+            return []
         if not sid_dir.is_dir():
             return []
         try:
