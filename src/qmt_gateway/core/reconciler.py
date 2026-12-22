@@ -30,9 +30,12 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentLink, AgentManager
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.allocation import AllocationEngine
+from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS, broker_order_digest
 from qmt_gateway.core.quotes import QuoteHub
+from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderState, StateSource
@@ -101,6 +104,11 @@ class Reconciler:
         self.quotes = quotes
         self.alerts = alerts
         self._clock = clock or SystemClock()
+        self.allocation: AllocationEngine | None = None
+        self.strategy_registry: StrategyRegistry | None = None
+        self.calendar: TradingCalendar | None = None
+        self._last_alloc_snap_mono: dict[str, float] = {}
+        self._alloc_snap_inflight: set[str] = set()
 
         self._query_seq: int = 0
         self._account_locks: dict[str, asyncio.Lock] = {}
@@ -129,6 +137,16 @@ class Reconciler:
             self._last_eod_day = init_dt.strftime("%Y%m%d")
         # Lambda (not a bound method) so a patched ``request_order_probe`` is honoured.
         oms.bind_cancel_verifier(spawn=self._spawn, probe=lambda uid: self.request_order_probe(uid))
+
+    def bind_allocation(
+        self,
+        allocation: AllocationEngine,
+        strategy_registry: StrategyRegistry,
+        calendar: TradingCalendar,
+    ) -> None:
+        self.allocation = allocation
+        self.strategy_registry = strategy_registry
+        self.calendar = calendar
 
     def _eod_cutoff_us(self, day_dt: date) -> int:
         hh, mm = divmod(self._eod_minutes, 60)
@@ -523,7 +541,8 @@ class Reconciler:
 
         if full:
             try:
-                await self.cache.refresh(acct)
+                await self.cache.refresh(acct, link_epoch=link.link_epoch)
+                self._run_alloc_post_snapshot_checks(acct, today)
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
 
@@ -869,6 +888,49 @@ class Reconciler:
 
     # ---- Scheduled Ticker Checks (T2, T3, T4, Rollover, WAL Checkpoint) ----
 
+    def _run_alloc_post_snapshot_checks(self, acct: AccountRef, today: str) -> None:
+        """After a complete snapshot refresh on an ACTIVE shared account: rollover (if trading day) + drift check."""
+        if self.allocation is None or self.strategy_registry is None:
+            return
+        aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+        if aa is None or aa.state != "ACTIVE":
+            return
+        phys_snap = self.cache.build_physical_snapshot(acct.account_id)
+        if phys_snap is None:
+            return
+        self._last_alloc_snap_mono[acct.account_id] = self._clock.mono()
+        # §7.2: only advance account_day when today is a confirmed trading day AND fresh full snapshot obtained
+        if aa.account_day < today and self.calendar is not None and self.calendar.is_trading_day(today) is True:
+            try:
+                self.allocation.rollover_account_day(acct.account_id, new_day=today, snap=phys_snap)
+                self.strategy_registry.load_from_db(raise_on_shared_mismatch=False)
+            except Exception as exc:
+                log.warning("allocation rollover failed for %s: %s", acct.account_id, exc)
+        try:
+            self.allocation.evaluate_drift(acct.account_id, phys_snap)
+        except Exception as exc:
+            log.warning("allocation drift evaluation failed for %s: %s", acct.account_id, exc)
+
+    async def _refresh_alloc_snapshot(self, acct: AccountRef) -> None:
+        """Periodic snapshot refresh + post-snapshot drift/rollover for an ACTIVE shared account (§6.1)."""
+        aid = acct.account_id
+        if aid in self._alloc_snap_inflight:
+            return
+        self._alloc_snap_inflight.add(aid)
+        try:
+            async with self._account_locks.setdefault(aid, asyncio.Lock()):
+                if self.agents.account_state(aid) is not AccountReadiness.READY:
+                    return
+                link = self.agents.current_link(acct.agent_id)
+                if link is None or link.session.closed:
+                    return
+                await self.cache.refresh(acct, link_epoch=link.link_epoch)
+                self._run_alloc_post_snapshot_checks(acct, self._clock.trading_day())
+        except Exception as exc:
+            log.warning("shared-account snapshot refresh failed for %s: %s", aid, exc)
+        finally:
+            self._alloc_snap_inflight.discard(aid)
+
     def _in_trading_hours(self) -> bool:
         dt = self._clock.now_dt()
         mins = dt.hour * 60 + dt.minute
@@ -929,6 +991,23 @@ class Reconciler:
                 if (now_m - last_g) >= req_s:
                     self._last_grace_mono[acct.account_id] = now_m
                     self._spawn(self._safe_reconcile(acct, "grace"), name=f"t3-grace-{acct.account_id}")
+
+        # Shared-account snapshot refresh & drift confirmation every snapshot_refresh_s (§6.1, B4-01)
+        if self.allocation is not None and self.strategy_registry is not None:
+            alloc_accts = self.strategy_registry.generation.alloc_accounts
+            for acct in self.router.all_accounts():
+                aa = alloc_accts.get(acct.account_id)
+                if aa is None or aa.state != "ACTIVE":
+                    continue
+                if self.agents.account_state(acct.account_id) is not AccountReadiness.READY:
+                    continue
+                if acct.account_id in self._alloc_snap_inflight:
+                    continue
+                refresh_s = float(aa.config.snapshot_refresh_s)
+                last_s = self._last_alloc_snap_mono.get(acct.account_id, -1e9)
+                if (now_m - last_s) >= refresh_s:
+                    self._last_alloc_snap_mono[acct.account_id] = now_m
+                    self._spawn(self._refresh_alloc_snapshot(acct), name=f"alloc-snap-{acct.account_id}")
 
         # T2: Periodic reconciliation during trading hours
         if self._in_trading_hours() and (now_m - self._last_periodic_mono) >= self.config.recon.periodic_s:

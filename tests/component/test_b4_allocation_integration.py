@@ -1,0 +1,1022 @@
+"""Batch B4 component/integration tests: AllocationEngine wired into OMS, RiskEngine, Reconciler,
+AccountCache (pre-RPC req_start_us), AccountDiscovery (permanent physical binding), Web order_loop
+(preflight + race), full member lifecycle (add/retire/restart/archive/disable/late-fill),
+startup 5-check SAFE_MODE, OpsJournal (intent-before-commit + 0600), 3 carry-over regressions
+(add_alloc_owner weak-owner check, accepted_by_broker SUBMITTING/SUBMITTED/UNKNOWN exclusion,
+sellable-reduction U_locked cap), and place_order p99 sanity benchmark.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import os
+import stat
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from qmt_gateway.app import GatewayApp
+from qmt_gateway.clock import FakeClock
+from qmt_gateway.config import load_config_text
+from qmt_gateway.constants import (
+    E_ACCOUNT_NOT_READY,
+    E_ALLOC_CASH,
+    E_ALLOC_QTY,
+    E_CONFLICT,
+    E_FORBIDDEN,
+    E_INVALID_PARAM,
+    E_RISK_BLACKLIST,
+    E_RISK_SELF_TRADE,
+    STATUS_CANCELED,
+    STATUS_REPORTED,
+    STATUS_UNREPORTED,
+)
+from qmt_gateway.core.allocation import UNASSIGNED_OWNER
+from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.ops_journal import OpsJournal, OpsJournalError
+from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
+from qmt_gateway.domain.discovery import ApproveDiscoveredCmd
+from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderBiz, OrderState, PriceType, Side
+from qmt_gateway.domain.mapping import PlaceOrderCmd
+from qmt_gateway.domain.models import ObsKey, Position, StockAsset
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
+from qmt_gateway.service import GatewayService
+from qmt_gateway.storage.db import UnitOfWork
+from qmt_gateway.web.order_loop import OrderLoopManager
+from qmt_gateway.web.views import WORKBENCH_CALLER, WORKBENCH_STRATEGY_ID, LoopStartReq
+
+AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
+
+
+class _FakeSession:
+    closed: bool = False
+
+    def send(self, *_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    def close(self, *_args: Any, **_kwargs: Any) -> None:
+        self.closed = True
+
+
+class _FakeRpc:
+    def __init__(self) -> None:
+        self._next_id = 1
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+
+    def has_capacity(self) -> bool:
+        return True
+
+    def reserve_req_id(self) -> int:
+        rid = self._next_id
+        self._next_id += 1
+        return rid
+
+    def send_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float,
+        req_id: int | None = None,
+        deliver_late: bool = False,
+    ) -> tuple[int, Any]:
+        import asyncio
+
+        rid = req_id if req_id is not None else self.reserve_req_id()
+        self.sent.append((method, params))
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        return rid, fut
+
+    def fail_all(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+class _FakeLink:
+    def __init__(self, agent_id: str = "htsc-01", link_epoch: int = 1) -> None:
+        self.agent_id = agent_id
+        self.instance_id = "inst-1"
+        self.instance_gen = 1
+        self.link_epoch = link_epoch
+        self.codec = "json"
+        self.session = _FakeSession()
+        self.rpc = _FakeRpc()
+
+    def p_acc(self, acct: Any) -> dict[str, Any]:
+        return {"broker_account_id": acct.broker_account_id, "account_type": acct.account_type.value}
+
+
+def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    dt = datetime.datetime(2026, 12, 22, hour, minute, tzinfo=tz)
+    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+
+
+def _yaml(db_path: Path, backup_dir: Path | None = None, *, extra: str = "") -> str:
+    bline = f'  backup_dir: "{backup_dir}"\n' if backup_dir is not None else ""
+    return (
+        'node_id: "1"\n'
+        "database:\n"
+        f'  path: "{db_path}"\n'
+        f"{bline}"
+        'agent_listen:\n  endpoints: ["tcp://127.0.0.1:0"]\n'
+        f'agents:\n  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
+        "accounts:\n"
+        '  acc_shared: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
+        '  acc_excl:   {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
+        'calendar:\n  open_days: ["20261222", "20261223"]\n'
+        f"{extra}"
+    )
+
+
+def _attach_ready(
+    app: GatewayApp, *, cash_e4: int = 5_000_000_000, positions: list[Position] | None = None
+) -> _FakeLink:
+    link = _FakeLink("htsc-01", link_epoch=1)
+    app.agents._links["htsc-01"] = link  # type: ignore[assignment]
+    for acct in app.router.all_accounts():
+        app.agents.set_account_state(acct.account_id, AccountReadiness.READY, reason="test")
+        app.cache.set_snapshot_direct(
+            acct.account_id,
+            asset=StockAsset(
+                account_id=acct.account_id,
+                account_type="STOCK",
+                available_cash_e4=cash_e4,
+                frozen_cash_e4=0,
+                obs_us=app.clock.now_us(),
+            ),
+            positions=positions if (positions is not None and acct.account_id == "acc_shared") else [],
+            req_start_us=app.clock.now_us(),
+            link_epoch=link.link_epoch,
+        )
+    return link
+
+
+def _ctx(sid: str, *accs: str) -> CallerContext:
+    return CallerContext(
+        caller_id=f"strategy:{sid}",
+        caller_kind="strategy",
+        allowed_accounts=frozenset(accs),
+        allowed_owners=frozenset({sid}),
+        can_trade=True,
+        observe_all=False,
+    )
+
+
+def _cmd(sid: str, cid: str, acc: str, sym: str, biz: OrderBiz, px: int, qty: int) -> PlaceOrderCmd:
+    return PlaceOrderCmd(
+        strategy_id=sid,
+        client_order_id=cid,
+        account_id=acc,
+        biz=biz,
+        symbol=sym,
+        qty=qty,
+        price_type=PriceType.LIMIT,
+        price_e4=px,
+    )
+
+
+def _setup_shared_two_owners(app: GatewayApp) -> int:
+    reg = app.strategy_registry
+    fs = reg.get_or_create_fee_schedule()
+    for sid in ("s1", "s2"):
+        reg.create_strategy(
+            sid,
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+                duplicate_session="reject",
+            ),
+            request_id=f"cr-{sid}",
+            actor="op",
+            publish=True,
+        )
+    reg.enable_allocation(
+        "acc_shared",
+        owners=["s1", "s2"],
+        alloc_cfg=AllocConfig(),
+        fee_ver=fs.fee_ver,
+        account_day=app.clock.trading_day(),
+        request_id="en-shared",
+        actor="op",
+    )
+    return fs.fee_ver
+
+
+# ---- 1. Dual-owner same-symbol trading, self-trade, fills, orphan claim, synchronous=FULL, read-only paper ----
+
+
+async def test_b4_dual_owner_same_symbol_isolation_fills_and_paper_coexistence(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "dual.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        fv = _setup_shared_two_owners(app)
+        # Enabling shared account upgrades SQLite synchronous to FULL (=2)
+        assert app.db.pragma_snapshot()["synchronous"] == 2
+
+        # Read-only paper strategy on same shared account is allowed without being an owner (§2)!
+        app.strategy_registry.create_strategy(
+            "s_paper",
+            StrategyRevConfig(
+                kind="managed",
+                allowed_accounts=("acc_shared",),
+                can_trade=False,
+                entry="strategies.sma_cross:SmaCross",
+                mode="paper",
+            ),
+            request_id="cr-paper",
+            actor="op",
+            publish=True,
+        )
+        assert "s_paper" in app.strategy_registry.generation.published_strategies
+        assert "s_paper" not in app.strategy_registry.generation.tradable_by_account["acc_shared"]
+
+        _attach_ready(
+            app,
+            cash_e4=2_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_shared",
+                    symbol="600000.SH",
+                    total_qty=500,
+                    available_qty=500,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+        snap = app.cache.build_physical_snapshot("acc_shared")
+        assert snap is not None
+        # Fund s1 with ¥20,000 cash; fund s2 with 300 sellable shares of 600000.SH
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=200_000_000,
+            request_id="f-s1", actor="op", snap=snap, has_orphans=False, has_unproven_cash=False,
+        )
+        app.allocation.transfer_position(
+            "acc_shared", symbol="600000.SH", from_owner=UNASSIGNED_OWNER, to_owner="s2",
+            sellable_qty=300, request_id="p-s2", actor="op", snap=snap, has_open_orders=False,
+        )
+
+        # s1 tries BUY 3000 @ ¥10 (= ¥30,000 > ¥20,000) -> E_ALLOC_CASH (4013)!
+        r_cash = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-cash", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 3000)
+        )
+        assert r_cash.order.state is OrderState.REJECTED and r_cash.order.reject_code == E_ALLOC_CASH
+
+        # s1 places BUY 1000 @ ¥10 (= ¥10,000 + fee) -> SUBMITTING with immutable fee_ver!
+        r_buy = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-buy1", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 1000)
+        )
+        assert r_buy.order.state is OrderState.SUBMITTING
+        assert app.oms.orders[r_buy.order.order_uid].fee_ver == fv
+        assert app.allocation.reserved_cash_e4("acc_shared", "s1") == 100_051_000
+
+        # s2 tries SELL 100 @ ¥10 on same symbol while s1 has open BUY -> E_RISK_SELF_TRADE (4016)!
+        r_st = app.oms.place_order(
+            _ctx("s2", "acc_shared"), _cmd("s2", "c-st", "acc_shared", "600000.SH", OrderBiz.SELL, 100_000, 100)
+        )
+        assert r_st.order.state is OrderState.REJECTED and r_st.order.reject_code == E_RISK_SELF_TRADE
+
+        # s1 fills 1000 @ ¥10 via ORPHAN trade + sysid claim -> atomic single-UoW ledger posting!
+        acct = app.router.get("acc_shared")
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_trade(
+                uow, acct,
+                BrokerTradeDTO(
+                    broker_account_id="8880001", trade_id="TR-1", order_sys_id="brk-s1",
+                    exchange="SH", symbol="600000.SH", price=10.0, volume=1000, amount=10000.0,
+                    trade_date=clock.trading_day(),
+                ),
+                "CALLBACK",
+            )
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, acct,
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-s1", exchange="SH",
+                    symbol="600000.SH", status=STATUS_REPORTED, volume=1000, traded_volume=1000,
+                    remark=r_buy.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 2, 0),
+                "CALLBACK",
+            )
+        assert app.oms.orders[r_buy.order.order_uid].state is OrderState.FILLED
+        assert app.allocation.reserved_cash_e4("acc_shared", "s1") == 0
+        assert app.allocation.get_pos("acc_shared", "s1", "600000.SH").total_qty == 1000  # type: ignore[union-attr]
+        assert app.allocation.get_owner("acc_shared", "s1").cash_e4 == 200_000_000 - 100_051_000  # type: ignore[union-attr]
+
+        # Now s1's BUY is terminal -> s2 can SELL 300 (400 rejected with E_ALLOC_QTY 4014!)
+        r_qty = app.oms.place_order(
+            _ctx("s2", "acc_shared"), _cmd("s2", "c-qty", "acc_shared", "600000.SH", OrderBiz.SELL, 100_000, 400)
+        )
+        assert r_qty.order.state is OrderState.REJECTED and r_qty.order.reject_code == E_ALLOC_QTY
+        r_sell = app.oms.place_order(
+            _ctx("s2", "acc_shared"), _cmd("s2", "c-sell", "acc_shared", "600000.SH", OrderBiz.SELL, 100_000, 300)
+        )
+        assert r_sell.order.state is OrderState.SUBMITTING
+        assert app.allocation.reserved_sell_qty("acc_shared", "s2", "600000.SH") == 300
+
+        # Self-audit passes cleanly!
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+
+
+# ---- 2. Pre-RPC req_start_us gating drift check & frozen_cash_e4=None handling ----
+
+
+async def test_b4_pre_rpc_req_start_us_gates_drift_and_none_frozen_cash(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "drift.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _setup_shared_two_owners(app)
+        acct = app.router.get("acc_shared")
+
+        async def _slow_rpc(_acct: Any, method: str, _params: dict[str, Any]) -> dict[str, Any]:
+            # Advance clock DURING the RPC so req_start_us < obs_us!
+            clock.advance(5.0)
+            if method == "query_account":
+                return {
+                    "account": {
+                        "broker_account_id": "8880001",
+                        "account_type": "STOCK",
+                        "available": 10000.0,
+                        "frozen": None,
+                    }
+                }
+            return {"positions": []}
+
+        app.cache.set_rpc_caller(_slow_rpc)
+        t_before = clock.now_us()
+        await app.cache.refresh(acct, link_epoch=1)
+        assert app.cache.full_snapshot_req_start_us("acc_shared") == t_before
+        assert app.cache.asset_req_start_us("acc_shared") == t_before
+        assert app.cache.positions_req_start_us("acc_shared") > t_before
+
+        # frozen=None -> cash_unknown=True, temporary BUY restriction set, ZERO persistent DRIFT freeze!
+        phys = app.cache.build_physical_snapshot("acc_shared")
+        assert phys is not None and phys.frozen_cash_e4 is None
+        dr = app.allocation.evaluate_drift("acc_shared", phys)
+        assert dr.cash_unknown is True and dr.freezes_written == ()
+        assert Side.BUY in app.allocation.effective_frozen_sides("acc_shared", "600000.SH")
+        assert app.allocation.list_freezes("acc_shared") == []
+    finally:
+        app.db.close()
+
+
+# ---- 3. Workbench order_loop rejected on shared account (preflight AND mid-preflight race!) ----
+
+
+async def test_b4_workbench_order_loop_blocked_preflight_and_race(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "wb.db", tmp_path / "bkp"))
+    svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
+    try:
+        app = svc._app
+        _attach_ready(app)
+        mgr = OrderLoopManager(svc, is_agent_benching=lambda _aid: False)
+
+        # Case A: account is already shared -> prefill & start_loop immediately reject with E_FORBIDDEN!
+        _setup_shared_two_owners(app)
+        with pytest.raises(GatewayError) as e_pre:
+            await mgr.prefill("acc_shared", "600000.SH")
+        assert e_pre.value.code == E_FORBIDDEN
+        with pytest.raises(GatewayError) as e_st:
+            await mgr.start_loop(
+                LoopStartReq(
+                    account_id="acc_shared", symbol="600000.SH", biz="BUY",
+                    price_e4=100_000, qty=100, auto_cancel=True, cancel_delay_ms=500, confirm="acc_shared",
+                )
+            )
+        assert e_st.value.code == E_FORBIDDEN
+
+        # Case B: Race — acc_excl passes preflight, then becomes shared BEFORE place_order -> OMS rejects E_FORBIDDEN!
+        fs = app.strategy_registry.get_or_create_fee_schedule()
+        app.strategy_registry.enable_allocation(
+            "acc_excl", owners=[], alloc_cfg=AllocConfig(), fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(), request_id="race-en", actor="op",
+        )
+        with pytest.raises(GatewayError) as e_race:
+            await svc.place_order(
+                WORKBENCH_CALLER,
+                _cmd(WORKBENCH_STRATEGY_ID, "wb-race", "acc_excl", "600000.SH", OrderBiz.BUY, 100_000, 100),
+            )
+        assert e_race.value.code == E_FORBIDDEN
+    finally:
+        await svc.stop(0.2)
+
+
+# ---- 4. Member lifecycle (add_alloc_owner weak check, retire, restart, archive/disable, late fill, discovery) ----
+
+
+async def test_b4_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    db_path = tmp_path / "life.db"
+    cfg = load_config_text(_yaml(db_path, tmp_path / "bkp"))
+
+    app1 = GatewayApp(cfg, clock=clock)
+    try:
+        reg = app1.strategy_registry
+        # Pre-existing weak unmanaged_sdk strategy published BEFORE acc_shared became shared
+        reg.create_strategy(
+            "s_weak",
+            StrategyRevConfig(
+                kind="unmanaged_sdk", allowed_accounts=("acc_shared",),
+                can_trade=True, cancel_on_disconnect=False, takeover_required=False,
+            ),
+            request_id="cr-weak", actor="op", publish=True,
+        )
+        _setup_shared_two_owners(app1)
+        _attach_ready(app1)
+
+        # B1 R2 carry-over: add_alloc_owner MUST reject weak unmanaged_sdk (missing cancel_on_disconnect/takeover)!
+        with pytest.raises(GatewayError) as e_weak:
+            reg.add_alloc_owner("acc_shared", "s_weak", expected_members_version=1)
+        assert e_weak.value.code == E_INVALID_PARAM
+
+        # Place & cancel an order for s1 (keeping an order_uid with fee_ver for post-disable late fill test)
+        snap = app1.cache.build_physical_snapshot("acc_shared")
+        assert snap is not None
+        app1.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=200_000_000,
+            request_id="f-life", actor="op", snap=snap, has_orphans=False, has_unproven_cash=False,
+        )
+        r_ord = app1.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-late", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        with UnitOfWork(app1.db) as uow:
+            app1.oms.ingest_order(
+                uow, app1.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-late", exchange="SH",
+                    symbol="600000.SH", status=STATUS_CANCELED, volume=100, traded_volume=0,
+                    remark=r_ord.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 1, 0), "CALLBACK",
+            )
+        # Transfer s1's cash back to UNASSIGNED so s1 has 0 balance, then retire s1 & s2
+        app1.allocation.transfer_cash(
+            "acc_shared", from_owner="s1", to_owner=UNASSIGNED_OWNER, amount_e4=200_000_000,
+            request_id="f-back", actor="op",
+        )
+        v2 = reg.retire_alloc_owner("acc_shared", "s1", expected_members_version=1)
+        assert v2 == 2
+        # Retired owner's effective_rev stays intact, but new order is blocked with owner_retired!
+        assert reg.generation.strategies["s1"].effective_rev == 1
+        with pytest.raises(GatewayError) as e_ret:
+            app1.oms.place_order(
+                _ctx("s1", "acc_shared"), _cmd("s1", "c-ret", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+            )
+        assert e_ret.value.code == E_ACCOUNT_NOT_READY and e_ret.value.data == {"reason": "owner_retired"}
+
+        v3 = reg.retire_alloc_owner("acc_shared", "s2", expected_members_version=v2)
+        assert v3 == 3
+
+        # AccountDiscovery refuses approving a different physical account under acc_shared!
+        app1.account_discovery.on_declared_accounts(
+            "htsc-01", "htsc", "inst-1",
+            [("9999999", "STOCK")],
+            [("9999999", "STOCK")],
+            False,
+        )
+        disc_row = app1.repo.list_discovered(agent_id="htsc-01")[0]
+        with pytest.raises(GatewayError) as e_bind:
+            await app1.account_discovery.approve(
+                CallerContext.internal("admin"),
+                ApproveDiscoveredCmd(
+                    discovery_id=disc_row.discovery_id,
+                    account_id="acc_shared",
+                    account_type=AccountType.STOCK,
+                    confirm_account_type=AccountType.STOCK,
+                    expected_version=disc_row.version,
+                    operator="admin",
+                    note="rebind attempt",
+                ),
+            )
+        assert e_bind.value.code == E_CONFLICT
+    finally:
+        app1.db.close()
+
+    # Restart Gateway: retired owners boot cleanly, s1 can be archived, shared mode can be disabled!
+    app2 = GatewayApp(cfg, clock=clock)
+    try:
+        _attach_ready(app2)
+        reg2 = app2.strategy_registry
+        reg2.archive_strategy("s1", expected_rev=0, expected_run_id=None, actor="op")
+        # Disable shared mode: s_weak (pre-existing non-owner trading acc_shared) must be listed in confirm_traders
+        with pytest.raises(GatewayError) as e_ct:
+            reg2.disable_allocation("acc_shared", expected_members_version=3, confirm_traders=())
+        assert e_ct.value.code == E_CONFLICT
+        reg2.disable_allocation("acc_shared", expected_members_version=3, confirm_traders=("s_weak",))
+        assert reg2.generation.alloc_accounts["acc_shared"].state == "DISABLED"
+
+        # Former owner s2 STILL cannot auto-trade after disable (trade_suspended=1)!
+        with pytest.raises(GatewayError) as e_s2:
+            app2.oms.place_order(
+                _ctx("s2", "acc_shared"),
+                _cmd("s2", "c-s2-after", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100),
+            )
+        assert e_s2.value.code == E_ACCOUNT_NOT_READY and e_s2.value.data == {"reason": "owner_retired"}
+
+        # Post-disable late fill on old shared order (brk-late, fee_ver=fv) STILL posts safely & alerts!
+        with UnitOfWork(app2.db) as uow:
+            app2.oms.ingest_trade(
+                uow, app2.router.get("acc_shared"),
+                BrokerTradeDTO(
+                    broker_account_id="8880001", trade_id="TR-LATE-DIS", order_sys_id="brk-late",
+                    exchange="SH", symbol="600000.SH", price=10.0, volume=100, amount=1000.0,
+                    trade_date=clock.trading_day(),
+                ),
+                "CALLBACK",
+            )
+        assert app2.allocation.get_pos("acc_shared", "s1", "600000.SH").total_qty == 100  # type: ignore[union-attr]
+        assert any(a.code == "ALLOC_LATE_FILL_AFTER_DISABLE" for a in app2.alerts.recent(20))
+        assert app2.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app2.db.close()
+
+
+# ---- 5. Startup 5-check SAFE_MODE + OpsJournal intent/outcome/0600 + 2 remaining carry-overs + p99 sanity ----
+
+
+async def test_b4_startup_audit_safe_mode_ops_journal_carryovers_and_p99_sanity(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    db_path = tmp_path / "misc.db"
+    bkp_dir = tmp_path / "backups"
+    cfg = load_config_text(_yaml(db_path, bkp_dir, extra='risk:\n  global:\n    blacklist: ["600999.SH"]\n'))
+
+    # 5a. OpsJournal: write_intent -> write_outcome + POSIX 0600 + dangling intent reconciliation
+    jpath = bkp_dir / "ops-journal.jsonl"
+    oj = OpsJournal(jpath, clock=clock)
+    oj.write_intent(request_id="req-1", op="TRANSFER_CASH", actor="op", params={"amount_e4": 100})
+    oj.write_outcome(request_id="req-1", op="TRANSFER_CASH", phase="committed", actor="op", result={"ok": True})
+    oj.write_intent(request_id="req-aborted", op="ADJUST", actor="op", params={"cash_delta_e4": 50})
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(jpath).st_mode) == 0o600
+
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        # Normal boot reconciled req-aborted as phase='aborted'
+        entries = oj.read_entries()
+        assert any(e.get("request_id") == "req-aborted" and e.get("phase") == "aborted" for e in entries)
+
+        _setup_shared_two_owners(app)
+        _attach_ready(
+            app,
+            cash_e4=10_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_shared",
+                    symbol="600000.SH",
+                    total_qty=200,
+                    available_qty=200,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+        snap = app.cache.build_physical_snapshot("acc_shared")
+        assert snap is not None
+        app.allocation.transfer_position(
+            "acc_shared", symbol="600000.SH", from_owner=UNASSIGNED_OWNER, to_owner="s1",
+            sellable_qty=200, request_id="tp-r2", actor="op", snap=snap, has_open_orders=False,
+        )
+
+        # B3 R2 carry-over: lowering sellable (qty_delta=0, sellable_delta=-100) to repair ROLLOVER_UNCONFIRMED
+        # MUST NOT be blocked even when U_locked == 0!
+        app.allocation.adjust_ledger(
+            "acc_shared", owner="s1", symbol="600000.SH", qty_delta=0, sellable_delta=-100,
+            request_id="adj-lock-down", actor="op", note="repair rollover_unconfirmed",
+            snap=snap, has_open_orders=False,
+        )
+        p_adj = app.allocation.get_pos("acc_shared", "s1", "600000.SH")
+        assert p_adj is not None and p_adj.total_qty == 200 and p_adj.sellable_qty == 100
+
+        # B2 R2 carry-over: accepted_by_broker MUST ignore SUBMITTED with broker_order_id!
+        app.strategy_registry.update_limits(
+            "s1", max_daily_buy_notional_e4=None, max_open_orders=None,
+            max_consecutive_rejects=5, expected_limits_version=1, actor="op",
+        )
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=5_000_000_000,
+            request_id="f-s1-b", actor="op", snap=snap, has_orphans=False, has_unproven_cash=False,
+        )
+        # 2 blacklist rejects -> breaker = 2
+        for i in range(2):
+            rj = app.oms.place_order(
+                _ctx("s1", "acc_shared"), _cmd("s1", f"bl-{i}", "acc_shared", "600999.SH", OrderBiz.BUY, 100_000, 100)
+            )
+            assert rj.order.reject_code == E_RISK_BLACKLIST
+        assert app.risk.breaker_counts["s1"] == 2
+        # Place order -> receives STATUS_UNREPORTED (SUBMITTED) carrying a broker_order_id -> MUST NOT clear breaker!
+        r_sub = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "sub-1", "acc_shared", "600001.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-sub-1", exchange="SH",
+                    symbol="600001.SH", status=STATUS_UNREPORTED, volume=100,
+                    remark=r_sub.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 3, 0), "CALLBACK",
+            )
+        assert app.oms.orders[r_sub.order.order_uid].state is OrderState.SUBMITTED
+        assert app.risk.breaker_counts["s1"] == 2  # NOT cleared!
+
+        # Basic place_order p99 latency sanity check (30 orders on shared vs exclusive)
+        shared_times: list[float] = []
+        excl_times: list[float] = []
+        for i in range(30):
+            t0 = time.perf_counter()
+            app.oms.place_order(
+                _ctx("s1", "acc_shared"),
+                _cmd("s1", f"perf-s-{i}", "acc_shared", "600002.SH", OrderBiz.BUY, 100_000, 100),
+            )
+            shared_times.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
+            app.oms.place_order(
+                _ctx("s1", "acc_excl"),
+                _cmd("s1", f"perf-e-{i}", "acc_excl", "600002.SH", OrderBiz.BUY, 100_000, 100),
+            )
+            excl_times.append((time.perf_counter() - t1) * 1000.0)
+        shared_times.sort()
+        assert shared_times[int(0.99 * len(shared_times))] < 250.0
+
+        # Tamper alloc_owners directly -> next boot startup 5-check self-audit MUST enter SAFE_MODE!
+        app.db.conn.execute("UPDATE alloc_owners SET cash_e4 = cash_e4 + 1 WHERE owner = 's1'")
+    finally:
+        app.db.close()
+
+    app_tampered = GatewayApp(cfg, clock=clock)
+    try:
+        assert app_tampered.db.safe_mode is True
+        assert "alloc_ledger_mismatch" in (app_tampered.db.safe_mode_reason or "")
+    finally:
+        app_tampered.db.close()
+
+
+# ---- B4 R1 fix regression tests (B4-01 .. B4-04, #5, #6) ----
+
+
+async def test_b4_r1_01_tick_refreshes_shared_snapshot_20min_zero_stale_rejects(tmp_path: Path) -> None:
+    """B4-01: 20 minutes of reconciler.tick() refreshes ACTIVE shared snapshots every 60s -> 0 snapshot_stale."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "r1_01.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _setup_shared_two_owners(app)
+        _attach_ready(app)
+        acct = app.router.get("acc_shared")
+        snap0 = app.cache.build_physical_snapshot("acc_shared")
+        assert snap0 is not None
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=5_000_000_000,
+            request_id="f-20m", actor="op", snap=snap0, has_orphans=False, has_unproven_cash=False,
+        )
+
+        refresh_calls = 0
+
+        async def _fake_call_account(_acct: Any, method: str, _params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            nonlocal refresh_calls
+            if method == "query_account":
+                refresh_calls += 1
+                return {
+                    "account": {
+                        "broker_account_id": acct.broker_account_id,
+                        "account_type": "STOCK",
+                        "cash": 500000.0,
+                        "frozen_cash": 0.0,
+                        "market_value": 0.0,
+                        "total_asset": 500000.0,
+                    }
+                }
+            if method == "query_positions":
+                return {"positions": []}
+            return {}
+
+        app.cache.set_rpc_caller(_fake_call_account)
+
+        # Simulate 20 minutes (60 steps x 20s) with default snapshot_refresh_s=60, snapshot_max_age_s=180
+        accepted = 0
+        stale_rejects = 0
+        for step in range(60):
+            clock.advance(20.0)
+            app.reconciler.tick()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            try:
+                res = app.oms.place_order(
+                    _ctx("s1", "acc_shared"),
+                    _cmd("s1", f"c-20m-{step}", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100),
+                )
+                assert res.order.order_uid > 0
+                accepted += 1
+            except GatewayError as exc:
+                if exc.code == E_ACCOUNT_NOT_READY and (exc.data or {}).get("reason") == "snapshot_stale":
+                    stale_rejects += 1
+                else:
+                    raise
+
+        assert stale_rejects == 0
+        assert accepted == 60
+        assert refresh_calls >= 19
+    finally:
+        await app.reconciler.shutdown()
+        app.db.close()
+
+
+async def test_b4_r1_02_torn_ops_journal_tail_boots_alerts_and_appends_on_newline(tmp_path: Path) -> None:
+    """B4-02: Valid line + truncated tail without newline must NOT abort boot; alerts and appends on new line."""
+    clock = _clock_at(10, 0)
+    bkp_dir = tmp_path / "bkp"
+    bkp_dir.mkdir(parents=True, exist_ok=True)
+    jpath = bkp_dir / "ops-journal.jsonl"
+    valid_line = '{"actor":"op","op":"TRANSFER_CASH","phase":"committed","request_id":"req-ok","ts_us":1}\n'
+    torn_tail = '{"actor":"op","op":"AUTO_PAUSE_BREAKER","phase":"commi'  # truncated, no trailing newline
+    jpath.write_text(valid_line + torn_tail, encoding="utf-8")
+
+    cfg = load_config_text(_yaml(tmp_path / "r1_02.db", bkp_dir))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        assert app.ops_journal is not None
+        assert any(a.code == "OPS_JOURNAL_CORRUPT_LINE" for a in app.alerts.recent(20))
+
+        # Subsequent append must start on a fresh newline boundary (not glued onto torn_tail!)
+        app.ops_journal.write_outcome(
+            request_id="req-after", op="ADJUST", phase="committed", actor="op", result={"ok": True},
+        )
+        raw_lines = jpath.read_text(encoding="utf-8").splitlines()
+        assert len(raw_lines) == 3
+        assert raw_lines[1] == torn_tail
+        entries = app.ops_journal.read_entries()
+        rids = [e["request_id"] for e in entries]
+        assert rids == ["req-ok", "req-after"]
+    finally:
+        app.db.close()
+
+
+async def test_b4_r1_03_settle_order_syncs_oms_and_rebuild_reserves_zero(tmp_path: Path) -> None:
+    """B4-03: settle_order updates OMS.orders so subsequent broker events & reserve rebuilds stay consistent."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "r1_03.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _setup_shared_two_owners(app)
+        _attach_ready(app)
+        snap = app.cache.build_physical_snapshot("acc_shared")
+        assert snap is not None
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=200_000_000,
+            request_id="f-r03", actor="op", snap=snap, has_orphans=False, has_unproven_cash=False,
+        )
+        r = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-r03", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        uid = r.order.order_uid
+        # Broker reports CANCELLED without traded_volume -> unproven_qty=100, reserve stays non-zero
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-r03", exchange="SH",
+                    symbol="600000.SH", status=54, volume=100, traded_volume=None,
+                    remark=r.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 2, 0), "CALLBACK",
+            )
+        assert app.oms.orders[uid].unproven_qty == 100
+        ver_before = app.oms.orders[uid].version
+
+        # Operator settles order for 100 shares
+        res = app.allocation.settle_order(
+            uid, manual_qty=100, manual_amount_e4=10_000_000,
+            note="confirmed filled", request_id="settle-r03", actor="op",
+        )
+        assert res["version"] == ver_before + 1
+        # OMS.orders is immediately updated in-memory!
+        assert app.oms.orders[uid].version == ver_before + 1
+        assert app.oms.orders[uid].manual_qty == 100
+        assert app.oms.orders[uid].unproven_qty == 0
+
+        # Reserve rebuild from OMS.orders MUST yield 0 (not re-reserving stale unproven order)
+        app.allocation.rebuild_reserves_from_orders(app.oms.orders.values())
+        assert app.allocation.reserved_cash_e4("acc_shared", "s1") == 0
+
+        # Next broker event on this order succeeds with ZERO optimistic concurrency conflict!
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-r03", exchange="SH",
+                    symbol="600000.SH", status=54, volume=100, traded_volume=100, traded_amount=1000.0,
+                    remark=r.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 3, 0), "CALLBACK",
+            )
+        assert app.oms.orders[uid].filled_qty == 100
+        assert app.allocation.list_freezes("acc_shared") == []
+    finally:
+        app.db.close()
+
+
+async def test_b4_r1_04_explicit_zero_final_volume_after_writeoff_raises_settle_conflict(tmp_path: Path) -> None:
+    """B4-04: Explicit terminal volume=0 after manual write-off=100 raises SETTLE_CONFLICT even when updated is None."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "r1_04.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _setup_shared_two_owners(app)
+        _attach_ready(app)
+        snap = app.cache.build_physical_snapshot("acc_shared")
+        assert snap is not None
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=200_000_000,
+            request_id="f-r04", actor="op", snap=snap, has_orphans=False, has_unproven_cash=False,
+        )
+        r = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-r04", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        uid = r.order.order_uid
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-r04", exchange="SH",
+                    symbol="600000.SH", status=54, volume=100, traded_volume=None,
+                    remark=r.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 2, 0), "CALLBACK",
+            )
+        app.allocation.settle_order(
+            uid, manual_qty=100, manual_amount_e4=10_000_000,
+            note="assumed filled", request_id="settle-r04", actor="op",
+        )
+        assert app.allocation.list_freezes("acc_shared") == []
+
+        # Broker later confirms CANCELLED with explicit traded_volume=0 (changes no visible Order field -> updated=None)
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-r04", exchange="SH",
+                    symbol="600000.SH", status=54, volume=100, traded_volume=0,
+                    remark=r.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 3, 0), "CALLBACK",
+            )
+        freezes = app.allocation.list_freezes("acc_shared")
+        assert any(f.symbol == "600000.SH" and f.reason == "SETTLE_CONFLICT" and f.side == "BOTH" for f in freezes)
+    finally:
+        app.db.close()
+
+
+async def test_b4_r1_05_enable_allocation_enabling_on_open_order_and_reenable_disabled(tmp_path: Path) -> None:
+    """#5: Pre-share open order routes enable_allocation to ENABLING; DISABLED account can be re-enabled per §2."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "r1_05.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _attach_ready(app)
+        reg = app.strategy_registry
+        for sid in ("s1", "s2"):
+            reg.create_strategy(
+                sid,
+                StrategyRevConfig(
+                    kind="unmanaged_sdk", allowed_accounts=("acc_shared",),
+                    can_trade=True, cancel_on_disconnect=True, takeover_required=True,
+                ),
+                request_id=f"cr-{sid}", actor="op", publish=True,
+            )
+        # Place a pre-share open order on acc_shared before enabling allocation
+        pre = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "c-pre", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        assert not app.oms.orders[pre.order.order_uid].is_terminal
+
+        fs = reg.get_or_create_fee_schedule()
+        aa = reg.enable_allocation(
+            "acc_shared", owners=["s1", "s2"], alloc_cfg=AllocConfig(), fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(), request_id="en-1", actor="op",
+        )
+        assert aa.state == "ENABLING"
+
+        # New order while ENABLING returns E_ACCOUNT_NOT_READY{reason: "alloc_enable_pending"}
+        with pytest.raises(GatewayError) as e_pend:
+            app.oms.place_order(
+                _ctx("s1", "acc_shared"), _cmd("s1", "c-blk", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+            )
+        assert e_pend.value.code == E_ACCOUNT_NOT_READY and e_pend.value.data == {"reason": "alloc_enable_pending"}
+
+        # Cannot complete while pre-share order is still open
+        with pytest.raises(GatewayError) as e_open:
+            reg.complete_enable_allocation("acc_shared", expected_members_version=aa.members_version)
+        assert e_open.value.code == E_CONFLICT
+
+        # Drain pre-share order to terminal CANCELLED with explicit volume=0, then complete -> ACTIVE
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow, app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001", order_sys_id="brk-pre", exchange="SH",
+                    symbol="600000.SH", status=54, volume=100, traded_volume=0,
+                    remark=pre.order.broker_tag, insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 2, 0), "CALLBACK",
+            )
+        aa_act = reg.complete_enable_allocation("acc_shared", expected_members_version=aa.members_version)
+        assert aa_act.state == "ACTIVE"
+
+        # Retire both owners & disable shared mode
+        mv = reg.retire_alloc_owner("acc_shared", "s1", expected_members_version=aa_act.members_version)
+        mv = reg.retire_alloc_owner("acc_shared", "s2", expected_members_version=mv)
+        reg.disable_allocation("acc_shared", expected_members_version=mv, confirm_traders=())
+        assert reg.generation.alloc_accounts["acc_shared"].state == "DISABLED"
+
+        # Re-enable DISABLED account with only s1 listed: s1 -> ACTIVE (unsuspended), s2 stays RETIRED + suspended
+        aa_re = reg.enable_allocation(
+            "acc_shared", owners=["s1"], alloc_cfg=AllocConfig(), fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(), request_id="en-2", actor="op",
+        )
+        assert aa_re.state == "ACTIVE"
+        assert aa_re.config_rev == 2
+        assert aa_re.owners["s1"].state == "ACTIVE" and aa_re.owners["s1"].trade_suspended is False
+        assert aa_re.owners["s2"].state == "RETIRED" and aa_re.owners["s2"].trade_suspended is True
+    finally:
+        app.db.close()
+
+
+async def test_b4_r1_06_backfill_missing_auto_pause_journal_on_next_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6: Failed auto-pause ops-journal write is backfilled from DB on next normal boot (and idempotent)."""
+    clock = _clock_at(10, 0)
+    db_path = tmp_path / "r1_06.db"
+    bkp_dir = tmp_path / "bkp"
+    cfg = load_config_text(_yaml(db_path, bkp_dir, extra='risk:\n  global:\n    blacklist: ["600999.SH"]\n'))
+
+    app1 = GatewayApp(cfg, clock=clock)
+    try:
+        _setup_shared_two_owners(app1)
+        _attach_ready(app1)
+        assert app1.ops_journal is not None
+        app1.strategy_registry.update_limits(
+            "s1",
+            max_daily_buy_notional_e4=None,
+            max_open_orders=None,
+            max_consecutive_rejects=2,
+            expected_limits_version=1,
+            actor="op",
+        )
+        # Simulate transient I/O failure on ops-journal during reject-storm auto-pause
+        def _fail_append(_rec: Any) -> None:
+            raise OpsJournalError("simulated disk full")
+
+        monkeypatch.setattr(app1.ops_journal, "_append_line", _fail_append)
+        for i in range(2):
+            rj = app1.oms.place_order(
+                _ctx("s1", "acc_shared"),
+                _cmd("s1", f"storm-{i}", "acc_shared", "600999.SH", OrderBiz.BUY, 100_000, 100),
+            )
+            assert rj.order.reject_code == E_RISK_BLACKLIST
+
+        # DB persisted AUTO_PAUSE_BREAKER, while ops-journal.jsonl is still absent/empty
+        req_cnt = int(
+            app1.db.conn.execute("SELECT COUNT(*) FROM alloc_requests WHERE op = 'AUTO_PAUSE_BREAKER'").fetchone()[0]
+        )
+        assert req_cnt == 1
+        assert app1.ops_journal.read_entries() == []
+    finally:
+        app1.db.close()
+
+    # Next normal boot backfills the missing AUTO_PAUSE_BREAKER record into ops-journal.jsonl
+    monkeypatch.undo()
+    app2 = GatewayApp(cfg, clock=clock)
+    try:
+        assert app2.ops_journal is not None
+        entries = app2.ops_journal.read_entries()
+        auto_entries = [e for e in entries if e.get("op") == "AUTO_PAUSE_BREAKER" and e.get("phase") == "committed"]
+        assert len(auto_entries) == 1
+        assert auto_entries[0].get("auto") is True
+        assert auto_entries[0]["result"]["strategy_id"] == "s1"
+    finally:
+        app2.db.close()
+
+    # Third boot must be idempotent (no duplicate line)
+    app3 = GatewayApp(cfg, clock=clock)
+    try:
+        assert app3.ops_journal is not None
+        entries3 = [e for e in app3.ops_journal.read_entries() if e.get("op") == "AUTO_PAUSE_BREAKER"]
+        assert len(entries3) == 1
+    finally:
+        app3.db.close()
+

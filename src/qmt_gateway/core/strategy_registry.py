@@ -1904,6 +1904,62 @@ class StrategyRegistry:
 
     # Resource 7: Shared account members & enable/disable (CAS on alloc_accounts.members_version)
 
+    def _validate_owner_candidate_in_uow(self, uow: UnitOfWork, account_id: str, sid: str) -> None:
+        """Shared validation for enable_allocation / add_alloc_owner / reactivate_alloc_owner (B1 R2 carry-over).
+
+        Ensures the strategy exists, is ACTIVE, and if its published effective_rev authorizes trading
+        ``account_id``, it satisfies ``cancel_on_disconnect``, ``takeover_required``, and ``duplicate_session=reject``.
+        """
+        if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX) or sid == "UNASSIGNED":
+            raise GatewayError(E_INVALID_PARAM, f"owner {sid} cannot be added to shared account")
+        s_row = uow.execute(
+            "SELECT state, effective_rev FROM strategy_configs WHERE sid = ?", (sid,)
+        ).fetchone()
+        if s_row is None or str(s_row["state"]) != "ACTIVE":
+            raise GatewayError(E_CONFLICT, f"owner {sid} does not exist or is archived")
+        eff_rev = s_row["effective_rev"]
+        if eff_rev is not None:
+            r_row = uow.execute(
+                "SELECT kind, config_json FROM strategy_config_revs WHERE sid = ? AND rev = ?",
+                (sid, int(eff_rev)),
+            ).fetchone()
+            if r_row is not None:
+                eff_cfg = StrategyRevConfig.from_json(
+                    str(r_row["config_json"]), expected_kind=str(r_row["kind"])
+                )
+                if eff_cfg.can_trade and account_id in eff_cfg.allowed_accounts:
+                    if not (
+                        eff_cfg.cancel_on_disconnect
+                        and eff_cfg.takeover_required
+                        and eff_cfg.duplicate_session == "reject"
+                    ):
+                        raise GatewayError(
+                            E_INVALID_PARAM,
+                            f"tradable owner {sid} on shared account {account_id} requires "
+                            "cancel_on_disconnect=true, takeover_required=true, duplicate_session=reject",
+                        )
+
+    def _has_open_or_unproven_orders_in_uow(self, uow: UnitOfWork, account_id: str, account_day: str) -> bool:
+        """True if ``account_id`` has any non-terminal/unproven gateway order or non-terminal external order (§2)."""
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+        open_cnt = int(
+            uow.execute(
+                f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
+                f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
+                (account_id, *_TERMINAL_STATES),
+            ).fetchone()[0]
+        )
+        if open_cnt > 0:
+            return True
+        ext_cnt = int(
+            uow.execute(
+                "SELECT COUNT(*) FROM broker_orders_external WHERE account_id = ? AND trading_day >= ? "
+                "AND (status IS NULL OR status NOT IN (53, 54, 56, 57))",
+                (account_id, account_day),
+            ).fetchone()[0]
+        )
+        return ext_cnt > 0
+
     def enable_allocation(
         self,
         account_id: str,
@@ -1917,7 +1973,12 @@ class StrategyRegistry:
         note: str | None = None,
         state: AllocAccountState = "ACTIVE",
     ) -> AllocAccountSnapshot:
-        """Create initial shared-account binding, config rev 1, and ACTIVE owners in one transaction."""
+        """Enable (or re-enable a ``DISABLED``) shared account with config rev and ACTIVE owners (§2).
+
+        If pre-share open/unproven/external orders exist when requesting ``state='ACTIVE'``, transitions
+        into ``ENABLING`` (blocking new orders with ``alloc_enable_pending``) until orders drain and
+        ``complete_enable_allocation`` advances it to ``ACTIVE``.
+        """
         self._require_writable()
         validate_alloc_config(alloc_cfg)
         cfg_acc = self.config.accounts.get(account_id)
@@ -1930,65 +1991,195 @@ class StrategyRegistry:
         with UnitOfWork(self.db) as uow:
             if uow.execute("SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone() is None:
                 raise GatewayError(E_NOT_FOUND, f"dangling fee_ver={fee_ver}")
-            if uow.execute("SELECT 1 FROM alloc_accounts WHERE account_id = ?", (account_id,)).fetchone() is not None:
-                raise GatewayError(E_CONFLICT, f"account {account_id} already has an alloc_accounts record")
-            for sid in owner_list:
-                if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX) or sid == "UNASSIGNED":
-                    raise GatewayError(E_INVALID_PARAM, f"owner {sid} cannot be added to shared account")
-                s_row = uow.execute(
-                    "SELECT state, effective_rev FROM strategy_configs WHERE sid = ?", (sid,)
+            existing = uow.execute(
+                "SELECT state, config_rev, members_version, agent_id, broker_account_id, account_type "
+                "FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["state"]) != "DISABLED":
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"account {account_id} already has an alloc_accounts record (state={existing['state']})",
+                    )
+                if (
+                    str(existing["agent_id"]) != cfg_acc.agent_id
+                    or str(existing["broker_account_id"]) != cfg_acc.broker_account_id
+                    or str(existing["account_type"]) != cfg_acc.account_type
+                ):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"physical identity mismatch for shared account {account_id}",
+                    )
+                nz_cash = uow.execute(
+                    "SELECT owner FROM alloc_owners WHERE account_id = ? AND cash_e4 <> 0 LIMIT 1",
+                    (account_id,),
                 ).fetchone()
-                if s_row is None or str(s_row["state"]) != "ACTIVE":
-                    raise GatewayError(E_CONFLICT, f"owner {sid} does not exist or is archived")
-                eff_rev = s_row["effective_rev"]
-                if eff_rev is not None:
-                    r_row = uow.execute(
-                        "SELECT kind, config_json FROM strategy_config_revs WHERE sid = ? AND rev = ?",
-                        (sid, int(eff_rev)),
-                    ).fetchone()
-                    if r_row is not None:
-                        eff_cfg = StrategyRevConfig.from_json(
-                            str(r_row["config_json"]), expected_kind=str(r_row["kind"])
-                        )
-                        if eff_cfg.can_trade and account_id in eff_cfg.allowed_accounts:
-                            if not (
-                                eff_cfg.cancel_on_disconnect
-                                and eff_cfg.takeover_required
-                                and eff_cfg.duplicate_session == "reject"
-                            ):
-                                raise GatewayError(
-                                    E_INVALID_PARAM,
-                                    f"tradable owner {sid} on shared account {account_id} requires "
-                                    "cancel_on_disconnect=true, takeover_required=true, duplicate_session=reject",
-                                )
-            uow.execute(
-                "INSERT INTO alloc_accounts("
-                "account_id, agent_id, broker_account_id, account_type, state, config_rev, "
-                "members_version, account_day, last_post_us, enabled_us) "
-                "VALUES(?, ?, ?, ?, ?, 1, 1, ?, 0, ?)",
-                (
-                    account_id,
-                    cfg_acc.agent_id,
-                    cfg_acc.broker_account_id,
-                    cfg_acc.account_type,
-                    state,
-                    account_day,
-                    now_us,
-                ),
-            )
-            uow.execute(
-                "INSERT INTO alloc_config_revs("
-                "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
-                "VALUES(?, 1, ?, ?, ?, ?, ?, ?)",
-                (account_id, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
-            )
+                if nz_cash is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"cannot re-enable {account_id}: owner {nz_cash[0]} has non-zero cash_e4"
+                    )
+                nz_pos = uow.execute(
+                    "SELECT owner, symbol FROM alloc_pos WHERE account_id = ? "
+                    "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if nz_pos is not None:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot re-enable {account_id}: owner {nz_pos[0]} has non-zero position {nz_pos[1]}",
+                    )
+                frz = uow.execute(
+                    "SELECT symbol, reason FROM alloc_freeze WHERE account_id = ? LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if frz is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"cannot re-enable {account_id}: active freeze {frz[0]}:{frz[1]}"
+                    )
+
             for sid in owner_list:
+                self._validate_owner_candidate_in_uow(uow, account_id, sid)
+
+            has_blockers = self._has_open_or_unproven_orders_in_uow(uow, account_id, account_day)
+            target_state: AllocAccountState = "ENABLING" if (state == "ACTIVE" and has_blockers) else state
+
+            if existing is None:
                 uow.execute(
-                    "INSERT INTO alloc_owners("
-                    "account_id, owner, state, trade_suspended, cash_e4, version, updated_us) "
-                    "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
-                    (account_id, sid, now_us),
+                    "INSERT INTO alloc_accounts("
+                    "account_id, agent_id, broker_account_id, account_type, state, config_rev, "
+                    "members_version, account_day, last_post_us, enabled_us) "
+                    "VALUES(?, ?, ?, ?, ?, 1, 1, ?, 0, ?)",
+                    (
+                        account_id,
+                        cfg_acc.agent_id,
+                        cfg_acc.broker_account_id,
+                        cfg_acc.account_type,
+                        target_state,
+                        account_day,
+                        now_us,
+                    ),
                 )
+                uow.execute(
+                    "INSERT INTO alloc_config_revs("
+                    "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
+                    "VALUES(?, 1, ?, ?, ?, ?, ?, ?)",
+                    (account_id, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                )
+                for sid in owner_list:
+                    uow.execute(
+                        "INSERT INTO alloc_owners("
+                        "account_id, owner, state, trade_suspended, cash_e4, version, updated_us) "
+                        "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
+                        (account_id, sid, now_us),
+                    )
+            else:
+                new_cfg_rev = int(existing["config_rev"]) + 1
+                new_mv = int(existing["members_version"]) + 1
+                uow.execute(
+                    "INSERT INTO alloc_config_revs("
+                    "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (account_id, new_cfg_rev, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                )
+                uow.execute(
+                    "UPDATE alloc_accounts "
+                    "SET state = ?, config_rev = ?, members_version = ?, account_day = ?, enabled_us = ? "
+                    "WHERE account_id = ? AND state = 'DISABLED'",
+                    (target_state, new_cfg_rev, new_mv, account_day, now_us, account_id),
+                )
+                for sid in owner_list:
+                    existing_own = uow.execute(
+                        "SELECT 1 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                        (account_id, sid),
+                    ).fetchone()
+                    if existing_own is not None:
+                        uow.execute(
+                            "UPDATE alloc_owners SET state = 'ACTIVE', trade_suspended = 0, updated_us = ? "
+                            "WHERE account_id = ? AND owner = ?",
+                            (now_us, account_id, sid),
+                        )
+                    else:
+                        uow.execute(
+                            "INSERT INTO alloc_owners("
+                            "account_id, owner, state, trade_suspended, cash_e4, version, updated_us) "
+                            "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
+                            (account_id, sid, now_us),
+                        )
+            self.stage_publish(uow)
+        return self._gen.alloc_accounts[account_id]
+
+    def complete_enable_allocation(
+        self,
+        account_id: str,
+        *,
+        expected_members_version: int,
+    ) -> AllocAccountSnapshot:
+        """Advance an ``ENABLING`` shared account to ``ACTIVE`` once all pre-share open/unproven orders drain (§2)."""
+        self._require_writable()
+        with UnitOfWork(self.db) as uow:
+            row = uow.execute(
+                "SELECT state, account_day FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
+            if str(row["state"]) != "ENABLING":
+                raise GatewayError(E_CONFLICT, f"account {account_id} is not ENABLING (state={row['state']})")
+            if self._has_open_or_unproven_orders_in_uow(uow, account_id, str(row["account_day"])):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"account {account_id} still has open or unproven pre-share orders",
+                    data={"reason": "open_orders_exist"},
+                )
+            cur = uow.execute(
+                "UPDATE alloc_accounts SET state = 'ACTIVE', members_version = members_version + 1 "
+                "WHERE account_id = ? AND state = 'ENABLING' AND members_version = ?",
+                (account_id, expected_members_version),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale alloc members version",
+                    data={"reason": "stale_rev", "resource": "alloc_members"},
+                )
+            self.stage_publish(uow)
+        return self._gen.alloc_accounts[account_id]
+
+    def cancel_enable_allocation(
+        self,
+        account_id: str,
+        *,
+        expected_members_version: int,
+    ) -> AllocAccountSnapshot:
+        """Cancel an ``ENABLING`` shared account transition back to ``DISABLED`` (§2)."""
+        self._require_writable()
+        now_us = self.clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            row = uow.execute(
+                "SELECT state FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
+            if str(row["state"]) != "ENABLING":
+                raise GatewayError(E_CONFLICT, f"account {account_id} is not ENABLING (state={row['state']})")
+            cur = uow.execute(
+                "UPDATE alloc_accounts SET state = 'DISABLED', members_version = members_version + 1 "
+                "WHERE account_id = ? AND state = 'ENABLING' AND members_version = ?",
+                (account_id, expected_members_version),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale alloc members version",
+                    data={"reason": "stale_rev", "resource": "alloc_members"},
+                )
+            uow.execute(
+                "UPDATE alloc_owners SET state = 'RETIRED', trade_suspended = 1, updated_us = ? "
+                "WHERE account_id = ? AND state = 'ACTIVE'",
+                (now_us, account_id),
+            )
             self.stage_publish(uow)
         return self._gen.alloc_accounts[account_id]
 
@@ -2001,13 +2192,9 @@ class StrategyRegistry:
     ) -> int:
         """Add an ACTIVE owner to a shared account (CAS on ``alloc_accounts.members_version``)."""
         self._require_writable()
-        if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX) or sid == "UNASSIGNED":
-            raise GatewayError(E_INVALID_PARAM, f"owner {sid} is forbidden on shared accounts")
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
-            s_row = uow.execute("SELECT state FROM strategy_configs WHERE sid = ?", (sid,)).fetchone()
-            if s_row is None or str(s_row["state"]) != "ACTIVE":
-                raise GatewayError(E_CONFLICT, f"strategy {sid} not found or archived")
+            self._validate_owner_candidate_in_uow(uow, account_id, sid)
             cur = uow.execute(
                 "UPDATE alloc_accounts SET members_version = members_version + 1 "
                 "WHERE account_id = ? AND members_version = ?",
@@ -2042,10 +2229,35 @@ class StrategyRegistry:
         *,
         expected_members_version: int,
     ) -> int:
-        """Retire an owner (sets ``state='RETIRED', trade_suspended=1``; CAS on ``members_version``)."""
+        """Retire an owner (requires zero balance & no open/unproven orders; sets RETIRED + trade_suspended=1)."""
         self._require_writable()
         now_us = self.clock.now_us()
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         with UnitOfWork(self.db) as uow:
+            o_row = uow.execute(
+                "SELECT state, cash_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                (account_id, sid),
+            ).fetchone()
+            if o_row is None or str(o_row["state"]) != "ACTIVE":
+                raise GatewayError(E_CONFLICT, f"owner {sid} is not an ACTIVE owner of {account_id}")
+            if int(o_row["cash_e4"]) != 0:
+                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero cash_e4")
+            nz_pos = uow.execute(
+                "SELECT symbol FROM alloc_pos WHERE account_id = ? AND owner = ? "
+                "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                (account_id, sid),
+            ).fetchone()
+            if nz_pos is not None:
+                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero position in {nz_pos[0]}")
+            open_cnt = int(
+                uow.execute(
+                    f"SELECT COUNT(*) FROM orders WHERE account_id = ? AND strategy_id = ? "
+                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
+                    (account_id, sid, *_TERMINAL_STATES),
+                ).fetchone()[0]
+            )
+            if open_cnt > 0:
+                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with {open_cnt} open/unproven order(s)")
             cur = uow.execute(
                 "UPDATE alloc_accounts SET members_version = members_version + 1 "
                 "WHERE account_id = ? AND members_version = ?",
@@ -2057,13 +2269,162 @@ class StrategyRegistry:
                     "stale alloc members version",
                     data={"reason": "stale_rev", "resource": "alloc_members"},
                 )
-            oc = uow.execute(
+            uow.execute(
                 "UPDATE alloc_owners SET state = 'RETIRED', trade_suspended = 1, updated_us = ? "
                 "WHERE account_id = ? AND owner = ? AND state = 'ACTIVE'",
                 (now_us, account_id, sid),
             )
+            self.stage_publish(uow)
+        return expected_members_version + 1
+
+    def reactivate_alloc_owner(
+        self,
+        account_id: str,
+        sid: str,
+        *,
+        expected_members_version: int,
+    ) -> int:
+        """Explicitly reactivate a retired owner (or lift trade_suspended after account DISABLED, §2)."""
+        self._require_writable()
+        now_us = self.clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            a_row = uow.execute(
+                "SELECT state FROM alloc_accounts WHERE account_id = ?", (account_id,)
+            ).fetchone()
+            if a_row is None:
+                raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
+            a_state = str(a_row["state"])
+            if a_state == "ACTIVE":
+                self._validate_owner_candidate_in_uow(uow, account_id, sid)
+            else:
+                s_row = uow.execute("SELECT state FROM strategy_configs WHERE sid = ?", (sid,)).fetchone()
+                if s_row is None or str(s_row["state"]) != "ACTIVE":
+                    raise GatewayError(E_CONFLICT, f"strategy {sid} not found or archived")
+            cur = uow.execute(
+                "UPDATE alloc_accounts SET members_version = members_version + 1 "
+                "WHERE account_id = ? AND members_version = ?",
+                (account_id, expected_members_version),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale alloc members version",
+                    data={"reason": "stale_rev", "resource": "alloc_members"},
+                )
+            if a_state == "ACTIVE":
+                oc = uow.execute(
+                    "UPDATE alloc_owners SET state = 'ACTIVE', trade_suspended = 0, updated_us = ? "
+                    "WHERE account_id = ? AND owner = ? AND state = 'RETIRED'",
+                    (now_us, account_id, sid),
+                )
+            else:
+                oc = uow.execute(
+                    "UPDATE alloc_owners SET trade_suspended = 0, updated_us = ? "
+                    "WHERE account_id = ? AND owner = ?",
+                    (now_us, account_id, sid),
+                )
             if oc.rowcount != 1:
-                raise GatewayError(E_CONFLICT, f"owner {sid} is not an ACTIVE owner of {account_id}")
+                raise GatewayError(E_CONFLICT, f"owner {sid} cannot be reactivated on {account_id}")
+            self.stage_publish(uow)
+        return expected_members_version + 1
+
+    def disable_allocation(
+        self,
+        account_id: str,
+        *,
+        expected_members_version: int,
+        confirm_traders: Iterable[str] = (),
+    ) -> int:
+        """Disable shared mode (all owners RETIRED, zero balance/unproven/freeze, exact confirm_traders, §2)."""
+        self._require_writable()
+        confirm_set = frozenset(confirm_traders)
+        now_us = self.clock.now_us()
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+        with UnitOfWork(self.db) as uow:
+            a_row = uow.execute(
+                "SELECT state FROM alloc_accounts WHERE account_id = ?", (account_id,)
+            ).fetchone()
+            if a_row is None:
+                raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
+            if str(a_row["state"]) == "DISABLED":
+                raise GatewayError(E_CONFLICT, f"account {account_id} is already DISABLED")
+
+            active_own = uow.execute(
+                "SELECT owner FROM alloc_owners WHERE account_id = ? AND state = 'ACTIVE' LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            if active_own is not None:
+                raise GatewayError(E_CONFLICT, f"all owners must be RETIRED before disabling ({active_own[0]} active)")
+
+            nz_cash = uow.execute(
+                "SELECT owner FROM alloc_owners WHERE account_id = ? AND cash_e4 <> 0 LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            if nz_cash is not None:
+                raise GatewayError(E_CONFLICT, f"owner {nz_cash[0]} has non-zero cash_e4 on {account_id}")
+
+            nz_pos = uow.execute(
+                "SELECT owner, symbol FROM alloc_pos WHERE account_id = ? "
+                "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            if nz_pos is not None:
+                raise GatewayError(E_CONFLICT, f"owner {nz_pos[0]} has non-zero position in {nz_pos[1]}")
+
+            open_cnt = int(
+                uow.execute(
+                    f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
+                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
+                    (account_id, *_TERMINAL_STATES),
+                ).fetchone()[0]
+            )
+            if open_cnt > 0:
+                raise GatewayError(E_CONFLICT, f"account {account_id} has {open_cnt} open/unproven order(s)")
+
+            frz_cnt = int(
+                uow.execute("SELECT COUNT(*) FROM alloc_freeze WHERE account_id = ?", (account_id,)).fetchone()[0]
+            )
+            if frz_cnt > 0:
+                raise GatewayError(E_CONFLICT, f"account {account_id} still has {frz_cnt} active freeze(s)")
+
+            cur = uow.execute(
+                "UPDATE alloc_accounts SET state = 'DISABLED', members_version = members_version + 1 "
+                "WHERE account_id = ? AND members_version = ?",
+                (account_id, expected_members_version),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale alloc members version",
+                    data={"reason": "stale_rev", "resource": "alloc_members"},
+                )
+
+            # Lift trade_suspended ONLY for former owners explicitly listed in confirm_traders!
+            for sid in confirm_set:
+                uow.execute(
+                    "UPDATE alloc_owners SET trade_suspended = 0, updated_us = ? "
+                    "WHERE account_id = ? AND owner = ?",
+                    (now_us, account_id, sid),
+                )
+
+            # Compute post-disable T(account_id) and require exact match with confirm_traders (§2)!
+            post_gen = self._build_generation(
+                self.db.conn,
+                raise_on_shared_mismatch=False,
+                emit_invalid_alerts=False,
+                strict_graph_error=True,
+            )
+            post_traders = post_gen.tradable_by_account.get(account_id, frozenset())
+            if post_traders != confirm_set:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "post-disable tradable strategies differ from confirm_traders",
+                    data={
+                        "reason": "confirm_traders_mismatch",
+                        "expected": sorted(confirm_set),
+                        "actual": sorted(post_traders),
+                    },
+                )
             self.stage_publish(uow)
         return expected_members_version + 1
 

@@ -40,8 +40,10 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job
+from qmt_gateway.core.ops_journal import OpsJournal
 from qmt_gateway.core.strategy_registry import StrategyLimitsSnapshot, StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import OrderBiz, OrderState, PriceType, RiskClass, Side
@@ -70,6 +72,9 @@ BREAKER_MARK_CLEARED: int = 2
 _SELF_TRADE_RANK: dict[str, int] = {"off": 0, "reject_crossable": 1, "reject_any": 2}
 _SELF_TRADE_BY_RANK: tuple[str, str, str] = ("off", "reject_crossable", "reject_any")
 _ACCEPTED_OR_FILLED_STATES = frozenset({OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED, OrderState.FILLED})
+_NON_ACCEPTED_STATES = frozenset(
+    {OrderState.SUBMITTING, OrderState.SUBMITTED, OrderState.UNKNOWN, OrderState.REJECTED}
+)
 # Infrastructure/transient delivery/availability rejects and explicit operator manual resolves never trip the breaker.
 _BREAKER_EXCLUDED_REJECT_CODES: frozenset[str] = frozenset(
     {
@@ -241,6 +246,8 @@ class RiskEngine:
         strategy_registry: StrategyRegistry | None = None,
         calendar: TradingCalendar | None = None,
         alerts: AlertSink | None = None,
+        allocation: AllocationEngine | None = None,
+        ops_journal: OpsJournal | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -250,6 +257,8 @@ class RiskEngine:
         self._strategy_registry = strategy_registry
         self._calendar = calendar
         self._alerts = alerts
+        self._allocation = allocation
+        self._ops_journal = ops_journal
 
         self.today: str = self._clock.trading_day()
         self.count_buy_to_return_in_daily_buy: bool = config.count_buy_to_return_in_daily_buy
@@ -295,6 +304,8 @@ class RiskEngine:
         strategy_registry: StrategyRegistry | None = None,
         calendar: TradingCalendar | None = None,
         alerts: AlertSink | None = None,
+        allocation: AllocationEngine | None = None,
+        ops_journal: OpsJournal | None = None,
     ) -> None:
         if strategy_registry is not None:
             self._strategy_registry = strategy_registry
@@ -302,6 +313,10 @@ class RiskEngine:
             self._calendar = calendar
         if alerts is not None:
             self._alerts = alerts
+        if allocation is not None:
+            self._allocation = allocation
+        if ops_journal is not None:
+            self._ops_journal = ops_journal
 
     def load_switches_from_db(self) -> None:
         self.switches.clear()
@@ -551,6 +566,17 @@ class RiskEngine:
             target=f"STRATEGY:{strategy_id}",
             detail=detail,
         )
+        if self._ops_journal is not None:
+            oj = self._ops_journal
+            uow.after_commit_io(
+                lambda: oj.write_auto_committed(
+                    request_id=req_id,
+                    op="AUTO_PAUSE_BREAKER",
+                    actor="system:breaker",
+                    result=detail,
+                    ts_us=now_us,
+                )
+            )
         if self._alerts is not None:
             alerts = self._alerts
             uow.after_commit_io(
@@ -577,11 +603,12 @@ class RiskEngine:
         sid = order.strategy_id
         now_us = self._clock.now_us()
 
-        # Bit 2: order accepted by broker (incl. first seen as CANCELLED with broker_order_id) or filled -> reset once
+        # Bit 2: order accepted by broker (incl. first seen as CANCELLED with broker_order_id, excl.
+        # SUBMITTING/SUBMITTED/UNKNOWN/REJECTED) or filled -> reset once per uid (B2 R2 carry-over)
         accepted_by_broker = (
             order.state in _ACCEPTED_OR_FILLED_STATES
             or order.filled_qty > 0
-            or (order.state is not OrderState.REJECTED and order.broker_order_id is not None)
+            or (order.state not in _NON_ACCEPTED_STATES and order.broker_order_id is not None)
         )
         if accepted_by_broker and (order.breaker_mark & BREAKER_MARK_CLEARED) == 0:
             order.breaker_mark |= BREAKER_MARK_CLEARED
@@ -826,6 +853,30 @@ class RiskEngine:
                 code=E_RISK_SELF_TRADE,
                 msg=st_reason,
             )
+
+        # Rules 6b & 6c: Shared-account allocation freeze, cash/sellable balance, and odd-lot check (§6.2)
+        if self._allocation is not None and self._strategy_registry is not None:
+            aa = self._strategy_registry.generation.alloc_accounts.get(acct.account_id)
+            if aa is not None and aa.state == "ACTIVE":
+                phys_qty = self.cache.position_total_qty(acct.account_id, norm.symbol)
+                alloc_ok, alloc_code, alloc_msg = self._allocation.check_pretrade(
+                    account_id=acct.account_id,
+                    owner=norm.strategy_id,
+                    symbol=norm.symbol,
+                    side=norm.side,
+                    qty=norm.qty,
+                    ref_price_e4=ref_px,
+                    fee_ver=aa.fee_ver,
+                    phys_total_qty=phys_qty,
+                )
+                if not alloc_ok:
+                    return RiskDecision(
+                        ok=False,
+                        ref_price_e4=ref_px,
+                        notional_e4=ord_notional,
+                        code=alloc_code,
+                        msg=alloc_msg,
+                    )
 
         cur = self.state.get(acct.account_id, ZERO_CONTRIB)
         s_cur = self.strategy_state.get(norm.strategy_id, ZERO_CONTRIB)

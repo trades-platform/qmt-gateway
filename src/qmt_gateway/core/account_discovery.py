@@ -893,6 +893,21 @@ class AccountDiscoveryService:
             ]
             self._validate_candidate_overlay(candidate_overlay)
 
+            alloc_bind = self.db.conn.execute(
+                "SELECT agent_id, broker_account_id, account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if alloc_bind is not None and (
+                str(alloc_bind[0]) != row.agent_id
+                or str(alloc_bind[1]) != row.broker_account_id
+                or str(alloc_bind[2]) != cmd.account_type.value
+            ):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"account {account_id} physical identity is permanently bound in alloc_accounts",
+                    data={"reason": "alloc_identity_bound"},
+                )
+
             now_us = self._clock.now_us()
             with UnitOfWork(self.db) as uow:
                 mapping_id = self.repo.insert_account_mapping(
@@ -1091,6 +1106,17 @@ class AccountDiscoveryService:
             new_type = cmd.account_type.value if cmd.account_type is not None else row.account_type
             type_changed = new_type != row.account_type
             if type_changed:
+                if (
+                    self.db.conn.execute(
+                        "SELECT 1 FROM alloc_accounts WHERE account_id = ?", (row.account_id,)
+                    ).fetchone()
+                    is not None
+                ):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"account {row.account_id} physical identity is permanently bound in alloc_accounts",
+                        data={"reason": "alloc_identity_bound"},
+                    )
                 if not cmd.ack_type_change:
                     raise GatewayError(
                         E_INVALID_PARAM,
@@ -1242,6 +1268,15 @@ class AccountDiscoveryService:
                 or row.account_id in self.provenance.yaml_accounts
             )
             if not is_redundant:
+                aa_row = self.db.conn.execute(
+                    "SELECT state FROM alloc_accounts WHERE account_id = ?", (row.account_id,)
+                ).fetchone()
+                if aa_row is not None and str(aa_row[0]) in ("ENABLING", "ACTIVE", "DISABLING"):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot revoke {row.account_id} while shared allocation is {aa_row[0]}",
+                        data={"reason": "alloc_active"},
+                    )
                 if self.repo.count_open_orders_for_account(row.account_id) > 0:
                     raise GatewayError(
                         E_CONFLICT,

@@ -194,6 +194,15 @@ class Database:
         self.conn.execute("PRAGMA wal_autocheckpoint = 1000")
         self.conn.execute("PRAGMA journal_size_limit = 67108864")
 
+    def set_synchronous(self, mode: Literal["NORMAL", "FULL"]) -> None:
+        """Upgrade/set SQLite ``PRAGMA synchronous`` (``FULL`` required when shared accounts or runner active)."""
+        if mode not in ("NORMAL", "FULL"):
+            raise ValueError(f"invalid SQLite synchronous mode: {mode!r}")
+        if self._synchronous == mode:
+            return
+        self._synchronous = mode
+        self.conn.execute(f"PRAGMA synchronous = {mode}")
+
     def open_readonly(self) -> sqlite3.Connection:
         """Open a separate read-only connection suitable for asyncio.to_thread queries."""
         uri = f"{self.path.resolve().as_uri()}?mode=ro"

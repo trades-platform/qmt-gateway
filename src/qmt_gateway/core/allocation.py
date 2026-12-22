@@ -16,7 +16,7 @@ import hashlib
 import json
 import logging
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
@@ -328,6 +328,11 @@ class AllocationEngine:
         # Drift consecutive hit counters & temporary memory restrictions: (account_id, symbol) -> count
         self._drift_runs: dict[tuple[str, str], int] = {}
         self._temp_restricted: set[tuple[str, str, FreezeSide]] = set()
+        # Optional hook invoked in after_commit_state when settle_order commits (keeps OMS/Risk in sync)
+        self._on_order_settled: Callable[[Order, Order], None] | None = None
+
+    def bind_order_settled_hook(self, fn: Callable[[Order, Order], None]) -> None:
+        self._on_order_settled = fn
 
     # ------------------------------------------------------------------ fee schedule lookup
 
@@ -1010,7 +1015,12 @@ class AllocationEngine:
                 target=f"{new.account_id}:{order_uid}",
                 now_us=ts_us,
             )
-            uow.after_commit_state(lambda: self.apply_order_reserve_delta(old, new))
+            def _post_settle() -> None:
+                if self._on_order_settled is not None:
+                    self._on_order_settled(old, new)
+                self.apply_order_reserve_delta(old, new)
+
+            uow.after_commit_state(_post_settle)
         return result
 
     # ------------------------------------------------------------------ drift evaluation & explicit unfreeze (§7.1)
@@ -1644,8 +1654,11 @@ class AllocationEngine:
                     old_locked_claim = max(0, pos.total_qty) - max(0, pos.sellable_qty)
                     new_locked_claim = max(0, new_tot) - max(0, new_sell)
                     locked_claim_inc = new_locked_claim - old_locked_claim
+                    # B3 R2 carry-over: when ADJUST only lowers sellable (e.g. repairing ROLLOVER_UNCONFIRMED),
+                    # total claim does not grow; cap locked claim check by min(locked_claim_inc, max(0, qty_claim_inc)).
+                    eff_locked_claim_inc = min(locked_claim_inc, max(0, qty_claim_inc))
 
-                    if qty_claim_inc > 0 or sell_claim_inc > 0 or locked_claim_inc > 0:
+                    if qty_claim_inc > 0 or sell_claim_inc > 0 or eff_locked_claim_inc > 0:
                         if snap is None or snap.req_start_us <= last_post_us or uv is None:
                             raise GatewayError(E_CONFLICT, "fresh snapshot required for positive position ADJUST")
                         if qty_claim_inc > 0 and qty_claim_inc > uv.u_qty.get(eff_symbol, 0):
@@ -1654,9 +1667,9 @@ class AllocationEngine:
                             raise GatewayError(
                                 E_ALLOC_QTY, f"sellable ADJUST claim increase +{sell_claim_inc} exceeds U_sell"
                             )
-                        if locked_claim_inc > 0 and locked_claim_inc > uv.u_locked.get(eff_symbol, 0):
+                        if eff_locked_claim_inc > 0 and eff_locked_claim_inc > uv.u_locked.get(eff_symbol, 0):
                             raise GatewayError(
-                                E_ALLOC_QTY, f"locked ADJUST claim increase +{locked_claim_inc} exceeds U_locked"
+                                E_ALLOC_QTY, f"locked ADJUST claim increase +{eff_locked_claim_inc} exceeds U_locked"
                             )
                     if qty_delta < 0:
                         if pos.total_qty < 0:

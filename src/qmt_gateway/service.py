@@ -28,6 +28,7 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.agent_manager import AccountStatusEvent as AccountStatusEvent
 from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
+from qmt_gateway.core.allocation import AllocationEngine as AllocationEngine
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import (
     EventCursor,
@@ -40,6 +41,7 @@ from qmt_gateway.core.event_bus import (
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
+from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
     MarketDataResult,
@@ -216,8 +218,27 @@ class GatewayService:
     def strategy_registry(self) -> StrategyRegistry:
         return self._app.strategy_registry
 
+    @property
+    def allocation(self) -> AllocationEngine:
+        return self._app.allocation
+
+    @property
+    def ops_journal(self) -> OpsJournal | None:
+        return self._app.ops_journal
+
     def config_generation(self) -> ConfigGeneration:
         return self._app.strategy_registry.generation
+
+    def is_workbench_account_forbidden(self, account_id: str) -> bool:
+        """True if ``account_id`` is an active shared account or owned by an exclusive strategy (§6.1, §9.4)."""
+        gen = self._app.strategy_registry.generation
+        aa = gen.alloc_accounts.get(account_id)
+        if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
+            return True
+        return any(
+            pub.config.exclusive_accounts and account_id in pub.config.allowed_accounts
+            for pub in gen.published_strategies.values()
+        )
 
     @property
     def bound_addresses(self) -> list[str]:

@@ -2757,7 +2757,12 @@ class GatewayService:
     async def stop(self, grace_s: float = 5.0) -> None: ...
     @property
     def strategy_registry(self) -> StrategyRegistry: ...   # DB 策略与分账配置注册表（v3）
+    @property
+    def allocation(self) -> AllocationEngine: ...          # 单事务共享分账核心引擎（v3）
+    @property
+    def ops_journal(self) -> OpsJournal | None: ...        # 库外只追加操作日志（v3）
     def config_generation(self) -> ConfigGeneration: ...   # 当前已发布不可变配置代（v3）
+    def is_workbench_account_forbidden(self, account_id: str) -> bool: ...  # Workbench 下单禁入预检（v3）
     @property
     def bound_addresses(self) -> list[str]: ...            # Agent 链路实际监听地址
     @property

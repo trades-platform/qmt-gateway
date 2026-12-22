@@ -18,6 +18,7 @@ from qmt_gateway.constants import (
     E_AGENT_DEGRADED,
     E_AGENT_OFFLINE,
     E_BUSY,
+    E_FORBIDDEN,
     E_IDEMPOTENCY_CONFLICT,
     E_INVALID_PARAM,
     E_MANUAL_RESOLVED,
@@ -40,10 +41,12 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.agent_manager import AgentLink, AgentManager
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.risk import RiskEngine
+from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import make_tag, parse_tag
 from qmt_gateway.domain.enums import (
@@ -52,6 +55,7 @@ from qmt_gateway.domain.enums import (
     InstrumentClass,
     OrderBiz,
     OrderState,
+    PriceType,
     Side,
     StateSource,
 )
@@ -65,6 +69,7 @@ from qmt_gateway.domain.mapping import (
 from qmt_gateway.domain.models import AckPayload, ObsKey, Order, OrderSnapshot, TradeReport
 from qmt_gateway.domain.money import e4_to_float, float_to_e4
 from qmt_gateway.domain.state_machine import (
+    STATUS_MAP,
     BrokerOrderObs,
     BrokerTradeObs,
     apply_order_obs_ex,
@@ -277,6 +282,8 @@ class OMS:
         self.quotes = quotes
         self.alerts = alerts
         self._clock = clock or SystemClock()
+        self.allocation: AllocationEngine | None = None
+        self.strategy_registry: StrategyRegistry | None = None
 
         self.policy = OrderValidationPolicy(
             credit_alias_plain_buy_sell=config.orders.credit_alias_plain_buy_sell,
@@ -333,6 +340,20 @@ class OMS:
         self._on_place_timeout = on_place_timeout
         self._on_uncancellable = on_uncancellable
 
+    def bind_allocation(
+        self,
+        allocation: AllocationEngine,
+        strategy_registry: StrategyRegistry,
+    ) -> None:
+        self.allocation = allocation
+        self.strategy_registry = strategy_registry
+        allocation.bind_order_settled_hook(self._on_alloc_order_settled)
+
+    def _on_alloc_order_settled(self, old: Order, new: Order) -> None:
+        """Keep OMS in-memory indices and RiskEngine deltas in sync after AllocationEngine.settle_order."""
+        self._index_order(new)
+        self.risk.apply_delta(old, new)
+
     def bind_cancel_verifier(
         self,
         *,
@@ -354,6 +375,8 @@ class OMS:
         for o in loaded:
             self._index_order(o)
         self.risk.rebuild_from_orders(loaded, today=today)
+        if self.allocation is not None:
+            self.allocation.rebuild_reserves_from_orders(loaded)
         if not self._startup_cancels_loaded:
             self._startup_cancels_loaded = True
             self._load_sent_cancels()
@@ -402,6 +425,8 @@ class OMS:
             if o.broker_order_id is not None
         }
         self.risk.rebuild_from_orders(self.orders.values(), today=new_today)
+        if self.allocation is not None:
+            self.allocation.rebuild_reserves_from_orders(self.orders.values())
 
     def _index_order(self, o: Order) -> None:
         self.orders[o.order_uid] = o
@@ -528,12 +553,87 @@ class OMS:
         if not link.rpc.has_capacity():
             raise GatewayError(E_BUSY, f"agent {acct.agent_id} inflight RPC cap reached")
 
-        quote = self.quotes.get_cached_quote(norm.symbol) if norm.symbol else None
-        decision = self.risk.check(acct, norm, quote=quote, instrument=inst_detail)
-
         now_us = self._clock.now_us()
         tdate = self._clock.trading_date()
         tday = tdate.strftime("%Y%m%d")
+
+        # Re-verify account ownership, workbench prohibition, and shared-account readiness inside this
+        # synchronous segment (prevents preflight-to-place races, §6.1, §9.4).
+        order_fee_ver: int | None = None
+        if self.strategy_registry is not None:
+            gen = self.strategy_registry.generation
+            aa = gen.alloc_accounts.get(acct.account_id)
+            if norm.strategy_id.lower().startswith("wb_"):
+                if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
+                    raise GatewayError(
+                        E_FORBIDDEN,
+                        f"workbench orders are forbidden on shared account {acct.account_id}",
+                    )
+                for pub in gen.published_strategies.values():
+                    if pub.config.exclusive_accounts and acct.account_id in pub.config.allowed_accounts:
+                        raise GatewayError(
+                            E_FORBIDDEN,
+                            f"workbench orders are forbidden on exclusive strategy account {acct.account_id}",
+                        )
+            if aa is not None:
+                if aa.state == "ENABLING":
+                    raise GatewayError(
+                        E_ACCOUNT_NOT_READY,
+                        f"shared account {acct.account_id} is enabling",
+                        data={"reason": "alloc_enable_pending"},
+                    )
+                if aa.state == "DISABLING":
+                    raise GatewayError(
+                        E_ACCOUNT_NOT_READY,
+                        f"shared account {acct.account_id} is disabling",
+                        data={"reason": "alloc_disable_pending"},
+                    )
+                if aa.state == "ACTIVE":
+                    owner_snap = aa.owners.get(norm.strategy_id)
+                    if owner_snap is not None and (owner_snap.state == "RETIRED" or owner_snap.trade_suspended):
+                        raise GatewayError(
+                            E_ACCOUNT_NOT_READY,
+                            f"owner {norm.strategy_id} is retired on shared account {acct.account_id}",
+                            data={"reason": "owner_retired"},
+                        )
+                    tradable = gen.tradable_by_account.get(acct.account_id, frozenset())
+                    if norm.strategy_id not in tradable:
+                        raise GatewayError(
+                            E_FORBIDDEN,
+                            f"strategy {norm.strategy_id} is not authorized to trade shared account {acct.account_id}",
+                        )
+                    if norm.price_type is not PriceType.LIMIT or norm.biz not in (OrderBiz.BUY, OrderBiz.SELL):
+                        raise GatewayError(
+                            E_INVALID_PARAM,
+                            "shared accounts only support LIMIT BUY/SELL orders",
+                        )
+                    if aa.account_day != tday:
+                        raise GatewayError(
+                            E_ACCOUNT_NOT_READY,
+                            f"shared account {acct.account_id} account_day={aa.account_day} != today={tday}",
+                            data={"reason": "account_day_pending"},
+                        )
+                    max_age_us = aa.config.snapshot_max_age_s * 1_000_000
+                    if not self.risk.cache.has_complete_snapshot(
+                        acct.account_id, link_epoch=link.link_epoch, max_age_us=max_age_us
+                    ):
+                        raise GatewayError(
+                            E_ACCOUNT_NOT_READY,
+                            f"shared account {acct.account_id} physical snapshot is missing or stale",
+                            data={"reason": "snapshot_stale"},
+                        )
+                    order_fee_ver = aa.fee_ver
+                elif aa.state == "DISABLED":
+                    owner_snap = aa.owners.get(norm.strategy_id)
+                    if owner_snap is not None and owner_snap.trade_suspended:
+                        raise GatewayError(
+                            E_ACCOUNT_NOT_READY,
+                            f"former owner {norm.strategy_id} remains suspended after disable on {acct.account_id}",
+                            data={"reason": "owner_retired"},
+                        )
+
+        quote = self.quotes.get_cached_quote(norm.symbol) if norm.symbol else None
+        decision = self.risk.check(acct, norm, quote=quote, instrument=inst_detail)
 
         with UnitOfWork(self.db) as uow:
             counter = self.repo.allocate_tag_counter(uow, self.config.node_id, tday)
@@ -600,8 +700,11 @@ class OMS:
                     updated_us=now_us,
                     terminal_us=None,
                     version=0,
+                    fee_ver=order_fee_ver,
                 )
                 self.repo.insert_order(uow, order)
+                if self.allocation is not None and order.fee_ver is not None:
+                    self.allocation.init_order_posted_in_uow(uow, order.order_uid)
                 self.risk.record_daily_action(uow, acct.account_id, "PLACE")
                 ev = self.bus.emit(
                     uow, acct.account_id, norm.strategy_id, "ack", order.order_uid, AckPayload.place(True, order)
@@ -690,6 +793,8 @@ class OMS:
     def _on_place_committed_state(self, order: Order, link: AgentLink, req_id: int) -> None:
         self._index_order(order)
         self.risk.apply_delta(None, order)
+        if self.allocation is not None and order.fee_ver is not None:
+            self.allocation.apply_order_reserve_delta(None, order)
         self.pending_place[(link.agent_id, link.link_epoch, req_id)] = order.order_uid
 
     def _build_agent_place_params(self, acct: AccountRef, order: Order, *, agent_symbol: str) -> dict[str, Any]:
@@ -1870,11 +1975,39 @@ class OMS:
                 partial(self.alerts.emit, acode, msg=f"order {o.order_uid}: {acode}", data={"order_uid": o.order_uid})
             )
 
+        tgt = STATUS_MAP.get(b.status) if b.status is not None else None
+        is_explicit_terminal_report = b.traded_volume is not None and tgt is not None and tgt.is_terminal
+
         if updated is None:
+            # §4.2 (B4-04): even when an explicit terminal volume (e.g. 0 after write-off of 100) changes no
+            # visible Order field, run the SETTLE_CONFLICT check if manual write-off exists on a shared order.
+            if (
+                is_explicit_terminal_report
+                and self.allocation is not None
+                and o.fee_ver is not None
+                and o.manual_qty > 0
+                and o.is_terminal
+                and o.state_source is StateSource.BROKER
+                and o.unproven_qty == 0
+            ):
+                self.allocation.post_order_change_in_uow(
+                    uow,
+                    o,
+                    now_us=now_us,
+                    broker_final_complete=True,
+                )
             return
 
         updated = self._on_sysid_claimed(uow, o, updated, now_us=now_us)
-        self._commit_order_change(uow, o, updated, emit_update=True)
+        broker_final_complete = (
+            is_explicit_terminal_report
+            and updated.is_terminal
+            and updated.state_source is StateSource.BROKER
+            and updated.unproven_qty == 0
+        )
+        self._commit_order_change(
+            uow, o, updated, emit_update=True, broker_final_complete=broker_final_complete
+        )
 
     def ingest_trade(
         self,
@@ -2041,7 +2174,7 @@ class OMS:
         self.bus.emit(uow, acct.account_id, updated.strategy_id, "trade", updated.order_uid, tr)
         # Unified sysid-claim side effects: orphan trade linking & deferred cancel flush (Opus P0-4)
         updated = self._on_sysid_claimed(uow, o, updated, now_us=now_us)
-        self._commit_order_change(uow, o, updated, emit_update=True)
+        self._commit_order_change(uow, o, updated, emit_update=True, trade_date=dto.trade_date)
 
     def ingest_order_error(
         self,
@@ -2121,12 +2254,14 @@ class OMS:
         new: Order,
         *,
         emit_update: bool = True,
+        broker_final_complete: bool = False,
+        trade_date: str | None = None,
     ) -> None:
-        """Persist order mutation with optimistic locking and UoW overlay (Opus P0-1).
+        """Persist order mutation with optimistic locking and UoW overlay (Opus P0-1, alloc §5).
 
-        Guarantees subsequent reads in the same UoW see `new`, and `after_commit_state`
-        invokes `_index_order` and `risk.apply_delta` exactly ONCE per order_uid using
-        (first_old -> final_new).
+        Guarantees subsequent reads in the same UoW see `new`, posts shared-account fills atomically
+        in the same UoW, and `after_commit_state` invokes `_index_order`, `risk.apply_delta`, and
+        `allocation.apply_order_reserve_delta` exactly ONCE per order_uid using (first_old -> final_new).
         """
         uid = new.order_uid
         first_for_uid = uid not in uow.working_first_old
@@ -2134,6 +2269,26 @@ class OMS:
             uow.working_first_old[uid] = old
         self.repo.update_order(uow, new, expected_version=old.version)
         self.risk.on_order_committed_in_uow(uow, new)
+        if self.allocation is not None and new.fee_ver is not None:
+            post_res = self.allocation.post_order_change_in_uow(
+                uow,
+                new,
+                now_us=new.updated_us or self._clock.now_us(),
+                trade_date=trade_date,
+                broker_final_complete=broker_final_complete,
+            )
+            if post_res.posted and self.strategy_registry is not None:
+                aa = self.strategy_registry.generation.alloc_accounts.get(new.account_id)
+                if aa is not None and aa.state == "DISABLED":
+                    uow.after_commit_io(
+                        partial(
+                            self.alerts.emit,
+                            "ALLOC_LATE_FILL_AFTER_DISABLE",
+                            level="WARNING",
+                            msg=f"late fill posted on DISABLED shared account {new.account_id} for {new.strategy_id}",
+                            data={"account_id": new.account_id, "owner": new.strategy_id, "order_uid": uid},
+                        )
+                    )
         uow.working[uid] = new
         uow.working_by_tag[new.broker_tag] = uid
         if new.broker_order_id is not None:
@@ -2146,6 +2301,8 @@ class OMS:
                 final = u.working[order_uid]
                 self._index_order(final)
                 self.risk.apply_delta(orig, final)
+                if self.allocation is not None:
+                    self.allocation.apply_order_reserve_delta(orig, final)
 
             uow.after_commit_state(_commit_uid)
 

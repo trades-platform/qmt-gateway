@@ -22,10 +22,12 @@ from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.account_discovery import AccountDiscoveryService
 from qmt_gateway.core.agent_manager import AgentManager
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS
+from qmt_gateway.core.ops_journal import OpsJournal
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
@@ -179,6 +181,32 @@ class GatewayApp:
             elif config.strategies:
                 self.strategy_registry.seed_legacy_strategies_if_missing(config.strategies)
             self.strategy_registry.load_from_db()
+            # §5.3: upgrade SQLite to synchronous=FULL whenever strategy_runner or any shared account is enabled
+            if config.strategy_runner.enabled or any(
+                aa.state in ("ENABLING", "ACTIVE", "DISABLING")
+                for aa in self.strategy_registry.generation.alloc_accounts.values()
+            ):
+                self.db.set_synchronous("FULL")
+
+            def _sync_full_on_alloc(_old: Any, new_gen: Any) -> None:
+                if any(
+                    aa.state in ("ENABLING", "ACTIVE", "DISABLING")
+                    for aa in new_gen.alloc_accounts.values()
+                ):
+                    self.db.set_synchronous("FULL")
+
+            self.strategy_registry.subscribe(_sync_full_on_alloc)
+
+            self.ops_journal: OpsJournal | None = (
+                OpsJournal(
+                    default_backup_dir(self.db.path, config.database.backup_dir) / "ops-journal.jsonl",
+                    clock=self.clock,
+                    alerts=self.alerts,
+                )
+                if str(self.db.path) != ":memory:"
+                else None
+            )
+            self.allocation = AllocationEngine(self.db, self.repo, clock=self.clock, alerts=self.alerts)
 
             db_active_pairs = {
                 (r.mapping_id, r.version) for r in self.repo.list_account_mappings(state="ACTIVE")
@@ -208,6 +236,8 @@ class GatewayApp:
                 strategy_registry=self.strategy_registry,
                 calendar=self.calendar,
                 alerts=self.alerts,
+                allocation=self.allocation,
+                ops_journal=self.ops_journal,
             )
             self.strategy_registry.bind_limits_hook(self.risk.check_breaker_on_limit_change_in_uow)
 
@@ -306,11 +336,17 @@ class GatewayApp:
                 on_uncancellable=self.reconciler.request_order_probe,
             )
 
-            # Startup DB recovery (§7.10)
+            self.oms.bind_allocation(self.allocation, self.strategy_registry)
+            self.reconciler.bind_allocation(self.allocation, self.strategy_registry, self.calendar)
+
+            # Startup DB recovery (§7.10, alloc §8.2, §5.3)
             self.risk.load_switches_from_db()
             self.bus.load_from_db()
             self.oms.load_from_db()
             self.reconciler.load_from_db()
+            self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
+            if self.ops_journal is not None:
+                self.ops_journal.reconcile_unresolved_intents(self.db.conn)
         except BaseException:
             self.db.close()
             self._db_lock.release()
@@ -365,6 +401,7 @@ class GatewayApp:
             self.risk.load_switches_from_db()
             self.bus.load_from_db()
             self.oms.load_from_db()
+            self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
         except Exception:
             log.exception("index rebuild failed")
 
