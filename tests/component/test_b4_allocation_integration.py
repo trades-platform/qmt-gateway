@@ -117,11 +117,11 @@ def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
 
 
 def _yaml(db_path: Path, backup_dir: Path | None = None, *, extra: str = "") -> str:
-    bline = f'  backup_dir: "{backup_dir}"\n' if backup_dir is not None else ""
+    bline = f'  backup_dir: "{backup_dir.as_posix()}"\n' if backup_dir is not None else ""
     return (
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
         f"{bline}"
         'agent_listen:\n  endpoints: ["tcp://127.0.0.1:0"]\n'
         f'agents:\n  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'

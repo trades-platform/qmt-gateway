@@ -47,8 +47,8 @@ def _make_cfg(db_path: Path, backup_dir: Path, *, webhook_url: str = "") -> Any:
     return load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
-        f'  backup_dir: "{backup_dir}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
+        f'  backup_dir: "{backup_dir.as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -354,8 +354,8 @@ async def test_b11_fix1_b1101_default_session_guard_off_weekday_selfcheck_and_su
     cfg_tue = load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{tmp_path / "tue.db"}"\n'
-        f'  backup_dir: "{tmp_path / "bkp_tue"}"\n'
+        f'  path: "{(tmp_path / "tue.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp_tue").as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -388,8 +388,8 @@ async def test_b11_fix1_b1101_default_session_guard_off_weekday_selfcheck_and_su
     cfg_sun = load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{tmp_path / "sun.db"}"\n'
-        f'  backup_dir: "{tmp_path / "bkp_sun"}"\n'
+        f'  path: "{(tmp_path / "sun.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp_sun").as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"

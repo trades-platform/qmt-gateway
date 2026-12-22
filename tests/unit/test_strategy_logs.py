@@ -40,10 +40,10 @@ def _make_app(tmp_path: Path, *, clock: FakeClock | None = None) -> tuple[Gatewa
     cfg = load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{tmp_path / "logs.db"}"\n'
-        f'  backup_dir: "{tmp_path / "bkp"}"\n'
+        f'  path: "{(tmp_path / "logs.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp").as_posix()}"\n'
         "logging:\n"
-        f'  strategy_log_root: "{log_root}"\n'
+        f'  strategy_log_root: "{log_root.as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -57,7 +57,7 @@ def _make_app(tmp_path: Path, *, clock: FakeClock | None = None) -> tuple[Gatewa
         '    - url: "tcp://127.0.0.1:0"\n'
         "strategy_runner:\n"
         "  enabled: true\n"
-        f'  state_root: "{tmp_path / "state"}"\n'
+        f'  state_root: "{(tmp_path / "state").as_posix()}"\n'
     )
     app = GatewayApp(cfg, clock=clock or _clock_at())
     app.strategy_logs.configure_extra_secrets((WEB_SECRET,))

@@ -33,10 +33,10 @@ def _make_cfg(tmp_path: Path) -> Any:
     return load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{tmp_path / "strat_web.db"}"\n'
-        f'  backup_dir: "{tmp_path / "bkp"}"\n'
+        f'  path: "{(tmp_path / "strat_web.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp").as_posix()}"\n'
         "logging:\n"
-        f'  strategy_log_root: "{tmp_path / "logs"}"\n'
+        f'  strategy_log_root: "{(tmp_path / "logs").as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -51,7 +51,7 @@ def _make_cfg(tmp_path: Path) -> Any:
         '    - url: "tcp://127.0.0.1:0"\n'
         "strategy_runner:\n"
         "  enabled: true\n"
-        f'  state_root: "{tmp_path / "st"}"\n'
+        f'  state_root: "{(tmp_path / "st").as_posix()}"\n'
         '  env_allowlist: ["TICKFLOW_TOKEN"]\n'
     )
 

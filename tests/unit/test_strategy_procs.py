@@ -38,10 +38,10 @@ def _yaml(db_path: Path, state_root: Path, log_root: Path, *, extra: str = "") -
     return (
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
-        f'  backup_dir: "{db_path.parent / "bkp"}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
+        f'  backup_dir: "{(db_path.parent / "bkp").as_posix()}"\n'
         "logging:\n"
-        f'  strategy_log_root: "{log_root}"\n'
+        f'  strategy_log_root: "{log_root.as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -56,7 +56,7 @@ def _yaml(db_path: Path, state_root: Path, log_root: Path, *, extra: str = "") -
         '    - url: "tcp://127.0.0.1:0"\n'
         "strategy_runner:\n"
         "  enabled: true\n"
-        f'  state_root: "{state_root}"\n'
+        f'  state_root: "{state_root.as_posix()}"\n'
         "  restore_stagger_ms: 10\n"
         "  backoff_s: [1, 1, 1]\n"
         "  stop_grace_s: 15\n"
@@ -298,11 +298,11 @@ async def test_b8_config_timeout_and_spawn_shutdown_race_kills_orphan(
         # Spawn-vs-shutdown race: trigger begin_shutdown() WHILE Popen runs -> Phase 2 kills orphan, NOT registered!
         reg.create_strategy("s_race", _managed_rev(), request_id="cr-race", actor="op", publish=True)
         orig_popen = subprocess.Popen
-        spawned_pids: list[int] = []
+        spawned_procs: list[subprocess.Popen[Any]] = []
 
         def _slow_popen(*args: Any, **kwargs: Any) -> Any:
             p = orig_popen(*args, **kwargs)
-            spawned_pids.append(p.pid)
+            spawned_procs.append(p)
             time.sleep(0.15)
             return p
 
@@ -316,15 +316,9 @@ async def test_b8_config_timeout_and_spawn_shutdown_race_kills_orphan(
         app.spm.begin_shutdown()  # Shutdown hits mid-Popen!
         await spawn_task
         assert app.spm._rt("s_race").active_run is None  # Orphan NEVER registered!
-        assert spawned_pids
-        # Verify orphan process was terminated promptly
-        await asyncio.sleep(0.25)
-        try:
-            os.kill(spawned_pids[0], 0)
-            alive = True
-        except ProcessLookupError:
-            alive = False
-        assert alive is False
+        assert spawned_procs
+        # Verify orphan process was terminated promptly (portable across POSIX & Windows)
+        await _wait_for(lambda: spawned_procs[0].poll() is not None, timeout_s=3.0)
     finally:
         await app.stop(0.5)
 
@@ -512,10 +506,19 @@ async def test_b8_restore_rules_7check_gate_shutdown_fence_stop_report_and_symli
         log_root.mkdir(parents=True, exist_ok=True)
         outside = tmp_path / "outside_dir"
         outside.mkdir()
-        (log_root / "s_sym").symlink_to(outside)
-        app2.strategy_registry.create_strategy("s_sym", _managed_rev(), request_id="cr-sym", actor="op", publish=True)
-        vsym = await app2.spm.start_strategy("s_sym", expected_rev=0, expected_run_id=None, actor="op")
-        assert vsym.state == "FAILED" and "symlink" in (vsym.last_reason or "").lower()
+        sym_created = True
+        try:
+            (log_root / "s_sym").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            if sys.platform != "win32":
+                raise
+            sym_created = False
+        if sym_created:
+            app2.strategy_registry.create_strategy(
+                "s_sym", _managed_rev(), request_id="cr-sym", actor="op", publish=True
+            )
+            vsym = await app2.spm.start_strategy("s_sym", expected_rev=0, expected_run_id=None, actor="op")
+            assert vsym.state == "FAILED" and "symlink" in (vsym.last_reason or "").lower()
 
         # Synchronous begin_shutdown() fence rejects new control ops with 409 shutting_down!
         app2.spm.begin_shutdown()
@@ -879,14 +882,14 @@ def test_b8_fix1_b802_select_local_nb_url_skips_tls_and_non_loopback(tmp_path: P
         "  listeners:\n"
         '    - url: "tls://127.0.0.1:19443"\n'
         '      exposure: "lan"\n'
-        f'      tls: {{cert_file: "{cert_f}", key_file: "{key_f}"}}\n'
+        f'      tls: {{cert_file: "{cert_f.as_posix()}", key_file: "{key_f.as_posix()}"}}\n'
         '    - url: "tcp://127.0.0.1:19123"\n'
     )
     raw = _yaml(tmp_path / "b802.db", tmp_path / "st", tmp_path / "lg").split("northbound:\n")[0] + extra
     raw += (
         "strategy_runner:\n"
         "  enabled: true\n"
-        f'  state_root: "{tmp_path / "st"}"\n'
+        f'  state_root: "{(tmp_path / "st").as_posix()}"\n'
         "  stop_grace_s: 15\n"
     )
     cfg = load_config_text(raw)

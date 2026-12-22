@@ -35,8 +35,8 @@ def _make_cfg(tmp_path: Path) -> Any:
     return load_config_text(
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{tmp_path / "alloc_web.db"}"\n'
-        f'  backup_dir: "{tmp_path / "bkp"}"\n'
+        f'  path: "{(tmp_path / "alloc_web.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp").as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"

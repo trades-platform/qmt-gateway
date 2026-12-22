@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -1617,7 +1617,7 @@ class YamlStrategiesImportPlan:
 
     action: Literal["none", "mark_only", "import", "ignore_warn"]
     digest: str
-    strategies: Mapping[str, StrategyConfig] = MappingProxyType({})
+    strategies: Mapping[str, StrategyConfig] = field(default_factory=lambda: MappingProxyType({}))
     warning_code: str | None = None
 
 

@@ -60,10 +60,10 @@ def _yaml_text(db_path: Path, backup_dir: Path, *, with_legacy_strategies: bool)
     return (
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
-        f'  backup_dir: "{backup_dir}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
+        f'  backup_dir: "{backup_dir.as_posix()}"\n'
         "logging:\n"
-        f'  strategy_log_root: "{db_path.parent / "slogs"}"\n'
+        f'  strategy_log_root: "{(db_path.parent / "slogs").as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -77,7 +77,7 @@ def _yaml_text(db_path: Path, backup_dir: Path, *, with_legacy_strategies: bool)
         '    - url: "tcp://127.0.0.1:0"\n'
         "strategy_runner:\n"
         "  enabled: true\n"
-        f'  state_root: "{db_path.parent / "state"}"\n'
+        f'  state_root: "{(db_path.parent / "state").as_posix()}"\n'
         f"{legacy}"
     )
 

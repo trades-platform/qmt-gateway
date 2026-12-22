@@ -566,10 +566,10 @@ def test_b1_host_level_yaml_full_fixture_and_strict_checks(tmp_path: Path) -> No
     full_yaml = _minimal_yaml(
         f"""
 database:
-  path: "{tmp_path / 'gw.db'}"
-  backup_dir: "{tmp_path / 'backups'}"
+  path: "{(tmp_path / 'gw.db').as_posix()}"
+  backup_dir: "{(tmp_path / 'backups').as_posix()}"
 logging:
-  strategy_log_root: "{tmp_path / 'logs'}"
+  strategy_log_root: "{(tmp_path / 'logs').as_posix()}"
 risk:
   session_guard: "enforce"
   self_trade:
@@ -587,7 +587,7 @@ calendar:
   open_days: ["20261009"]
 strategy_runner:
   enabled: true
-  state_root: "{tmp_path / 'state'}"
+  state_root: "{(tmp_path / 'state').as_posix()}"
   env_allowlist: ["TICKFLOW_TOKEN"]
 alerts:
   daily_selfcheck_time: "09:00"
@@ -621,7 +621,7 @@ northbound:
         load_config_text(_minimal_yaml("strategy_runner:\n  env_allowlist: ['QGW_WEB_TOKEN']\n"))
 
     # Same path for strategy_log_root and state_root rejected
-    same = str(tmp_path / "same_dir")
+    same = (tmp_path / "same_dir").as_posix()
     with pytest.raises(ConfigError, match="state_root must differ"):
         load_config_text(
             _minimal_yaml(
@@ -704,7 +704,7 @@ def test_b1_02_backup_pruning_scope_and_same_dir_rejection(tmp_path: Path) -> No
     # Config rejects backup_dir == db_dir
     with pytest.raises(ConfigError, match="backup_dir must differ"):
         load_config_text(
-            _minimal_yaml(f'database:\n  path: "{db_path}"\n  backup_dir: "{db_dir}"\n')
+            _minimal_yaml(f'database:\n  path: "{db_path.as_posix()}"\n  backup_dir: "{db_dir.as_posix()}"\n')
         )
 
     # Defense-in-depth: create_locked_backup also refuses backup_dir == db_dir and keeps live DB intact
@@ -747,7 +747,7 @@ def test_b1_r1_04_main_reports_lock_permission_error_via_startup_guard(
     secret_dir = tmp_path / "secret_unwritable_dir_xyz"
     db_path = secret_dir / "gateway.db"
     yml = tmp_path / "gw.yaml"
-    yml.write_text(_minimal_yaml(f'database:\n  path: "{db_path}"\n'), encoding="utf-8")
+    yml.write_text(_minimal_yaml(f'database:\n  path: "{db_path.as_posix()}"\n'), encoding="utf-8")
 
     def _deny_lock(_path: object) -> object:
         raise PermissionError(errno.EACCES, "Permission denied", str(db_path))
@@ -765,7 +765,7 @@ def test_b1_r1_05_active_external_k_pinned_across_ephemeral_churn(tmp_path: Path
     from qmt_gateway.app import GatewayApp
 
     db_path = tmp_path / "redact_pin.db"
-    cfg = load_config_text(_minimal_yaml(f'database:\n  path: "{db_path}"\n'))
+    cfg = load_config_text(_minimal_yaml(f'database:\n  path: "{db_path.as_posix()}"\n'))
     app = GatewayApp(cfg, clock=FakeClock())
     try:
         reg = app.strategy_registry

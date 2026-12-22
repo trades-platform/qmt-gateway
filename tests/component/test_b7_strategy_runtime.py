@@ -136,8 +136,8 @@ def _yaml(db_path: Path, backup_dir: Path, *, session_guard: str = "enforce") ->
     return (
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
-        f'  backup_dir: "{backup_dir}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
+        f'  backup_dir: "{backup_dir.as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"
@@ -627,12 +627,16 @@ async def test_b7_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: 
     log_root = tmp_path / "logs_p"
     try:
         # 5a. Launch s_paper (can_trade=False) in external mode
+        paper_kw: dict[str, Any] = {}
+        if sys.platform == "win32":
+            paper_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         p_paper = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "qgw_strategy", "run", "s_paper",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             cwd=REPO_ROOT,
             env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_PAPER}),
+            **paper_kw,
         )
         st_p = log_root / "s_paper" / "status.json"
         for _ in range(150):
@@ -665,7 +669,10 @@ async def test_b7_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: 
         # Verify paper strategy logged simulated order placed while Gateway DB has ZERO real orders!
         log_files = sorted((log_root / "s_paper").glob("app-*.jsonl"))
         await asyncio.sleep(0.2)
-        p_paper.send_signal(signal.SIGTERM)
+        if sys.platform == "win32":
+            p_paper.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
+        else:
+            p_paper.send_signal(signal.SIGTERM)
         await asyncio.wait_for(p_paper.wait(), timeout=8.0)
         assert p_paper.returncode == 0
         all_log = "".join(lf.read_text(encoding="utf-8") for lf in log_files)

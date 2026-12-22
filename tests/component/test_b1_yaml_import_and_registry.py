@@ -38,7 +38,7 @@ def _write_yaml(path: Path, db_path: Path, *, strategies_block: str = "", risk_b
     text = (
         'node_id: "1"\n'
         "database:\n"
-        f'  path: "{db_path}"\n'
+        f'  path: "{db_path.as_posix()}"\n'
         "agent_listen:\n"
         '  endpoints: ["tcp://127.0.0.1:0"]\n'
         "agents:\n"

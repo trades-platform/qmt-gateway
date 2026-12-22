@@ -125,7 +125,7 @@ def _attach_fake_ready_agent(app: GatewayApp) -> _FakeLink:
 def _base_yaml(db_path: Path, *, risk_extra: str = "", calendar_extra: str = "") -> str:
     return (
         'node_id: "1"\n'
-        f'database:\n  path: "{db_path}"\n'
+        f'database:\n  path: "{db_path.as_posix()}"\n'
         'agent_listen:\n  endpoints: ["tcp://127.0.0.1:0"]\n'
         f'agents:\n  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"

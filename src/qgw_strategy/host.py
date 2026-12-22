@@ -438,7 +438,62 @@ class StrategyHost:
             sys.stderr = orig_stderr
             self._lock.release()
 
+    def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
+        """Install SIGINT/SIGTERM (POSIX) or SIGINT/SIGBREAK (Windows) stop handlers."""
+        if sys.platform == "win32":
+            saved: list[tuple[int, Any]] = []
+            sigs: list[signal.Signals] = [signal.SIGINT]
+            sigbreak = getattr(signal, "SIGBREAK", None)
+            if isinstance(sigbreak, signal.Signals):
+                sigs.append(sigbreak)
+            for sig in sigs:
+                sig_name = sig.name
+
+                def _win_cb(_signum: int, _frame: object, _name: str = sig_name) -> None:
+                    loop.call_soon_threadsafe(self._request_stop, EXIT_OK, f"signal:{_name}", None)
+
+                try:
+                    prev = signal.getsignal(sig)
+                    signal.signal(sig, _win_cb)
+                    saved.append((int(sig), prev))
+                except (OSError, ValueError):
+                    pass
+
+            def _restore_win() -> None:
+                for s_int, prev_h in saved:
+                    try:
+                        signal.signal(s_int, prev_h)
+                    except (OSError, ValueError):
+                        pass
+
+            return _restore_win
+
+        installed: list[signal.Signals] = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._request_stop, EXIT_OK, f"signal:{sig.name}", None)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        def _restore_posix() -> None:
+            for sig in installed:
+                try:
+                    loop.remove_signal_handler(sig)
+                except (NotImplementedError, RuntimeError):
+                    pass
+
+        return _restore_posix
+
     async def _run_async(self, secret: str | None) -> int:
+        loop = asyncio.get_running_loop()
+        restore_signals = self._install_signal_handlers(loop)
+        try:
+            return await self._run_async_inner(secret, loop)
+        finally:
+            restore_signals()
+
+    async def _run_async_inner(self, secret: str | None, loop: asyncio.AbstractEventLoop) -> int:
         assert self._sink is not None
         self._stop_evt = asyncio.Event()
         cmd_q: queue.Queue[str | None] | None = None
@@ -449,14 +504,6 @@ class StrategyHost:
         intent_log = IntentLog(self.state_dir / "intents.jsonl")
         host_json_path = self.state_dir / "host.json"
         seq_path = self.state_dir / "seq.json"
-
-        # Install POSIX SIGTERM / SIGINT handlers
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
-                loop.add_signal_handler(sig, self._request_stop, EXIT_OK, f"signal:{sig.name}", None)
-            except (NotImplementedError, RuntimeError):
-                pass
 
         # ---- STEP 1 & 2: Validate seq.json + parse config ----
         try:
