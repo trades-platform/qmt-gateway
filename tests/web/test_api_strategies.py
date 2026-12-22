@@ -206,7 +206,41 @@ async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
                 assert r_cj.status_code == 200
                 assert {j["scope_id"] for j in r_cj.json()["items"]} >= {"s_live", "s_stopped"}
 
-                # 7. Per-sid rate limit (6/min -> 7th returns 429 E_BUSY)
+                # 7. B10-01: restore-last-run with explicit sids filter starts ONLY checked strategies!
+                for _ in range(50):
+                    if not svc._app.spm.has_live_run("s_live"):
+                        break
+                    await asyncio.sleep(0.02)
+                for rsid in ("s_live", "s_stopped"):
+                    svc.strategy_registry.mark_restorable(rsid, rev=1)
+                    sp = svc.strategy_registry.generation.strategies[rsid]
+                    svc.strategy_registry.update_desired_action(
+                        rsid,
+                        desired="running",
+                        action="none",
+                        expected_rev=sp.desired.action_rev,
+                        expected_run_id=sp.desired.run_id,
+                        target_rev=1,
+                        actor="op",
+                    )
+                r_rlr = await client.post(
+                    "/api/v1/strategies/restore-last-run",
+                    headers=_headers(),
+                    json={"sids": ["s_live"], "request_id": "rlr-only-live"},
+                )
+                assert r_rlr.status_code == 200
+                assert r_rlr.json()["started"] == ["s_live"]
+                assert svc._app.spm.has_live_run("s_live") is True
+                assert svc._app.spm.has_live_run("s_stopped") is False
+                # Empty sids list starts nothing
+                r_rlr_empty = await client.post(
+                    "/api/v1/strategies/restore-last-run",
+                    headers=_headers(),
+                    json={"sids": [], "request_id": "rlr-empty"},
+                )
+                assert r_rlr_empty.status_code == 200 and r_rlr_empty.json()["started"] == []
+
+                # 8. Per-sid rate limit (6/min -> 7th returns 429 E_BUSY)
                 got_429 = False
                 for i in range(10):
                     r_rl = await client.post(

@@ -522,11 +522,19 @@ class StrategyProcessManager:
             reasons.append("web_not_ready")
         return (len(reasons) == 0), reasons
 
-    async def restore_last_run(self, *, actor: str) -> list[str]:
-        """One-click manual restore of all eligible ``restorable_rev`` strategies (staggered, §2.3)."""
+    async def restore_last_run(
+        self,
+        *,
+        actor: str,
+        sids: Sequence[str] | None = None,
+    ) -> list[str]:
+        """One-click manual restore of eligible ``restorable_rev`` strategies (optional ``sids`` filter, §2.3)."""
         self._require_not_stopping()
         self._require_runner_enabled()
         eligible = self.list_restorable_strategies()
+        if sids is not None:
+            wanted = set(sids)
+            eligible = [(sid, rev) for sid, rev in eligible if sid in wanted]
         if not eligible:
             return []
         return await self._launch_staggered(eligible, actor=actor)

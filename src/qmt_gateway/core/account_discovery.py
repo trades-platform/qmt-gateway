@@ -979,7 +979,7 @@ class AccountDiscoveryService:
                     "Restart qmt-gateway / qmt-gateway-web; the agent will automatically reconnect once restarted.",
                     (
                         f"If strategies should trade or view {account_id}, explicitly add '{account_id}' to "
-                        "strategies.<id>.allowed_accounts in gateway.yaml and restart."
+                        "the strategy's allowed_accounts in the Web Strategy Config UI (/strategies) and apply/restart."
                     ),
                     f"Configure risk.accounts.{account_id} in gateway.yaml before enabling live strategy trading.",
                 ],

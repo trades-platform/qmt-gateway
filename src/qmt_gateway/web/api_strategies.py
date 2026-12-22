@@ -65,6 +65,7 @@ class _ResumeReq(msgspec.Struct, forbid_unknown_fields=True):
 
 
 class _RestoreLastRunReq(msgspec.Struct, forbid_unknown_fields=True):
+    sids: list[str] | None = None
     request_id: str | None = None
     actor: str = "web:operator"
 
@@ -255,11 +256,11 @@ def build_strategies_router(
         if (bad := check_write_headers(request)) is not None:
             return bad
         req = await read_body(request, _RestoreLastRunReq, allow_empty=True)
-        dig = params_digest({"op": "restore_last_run"})
+        dig = params_digest({"op": "restore_last_run", "sids": sorted(req.sids) if req.sids is not None else None})
         if (hit := idem.lookup("*", "restore_last_run", req.request_id, digest=dig)) is not None:
             return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
         limiter.check_and_record(None)
-        started = await svc.restore_last_run(actor=req.actor)
+        started = await svc.restore_last_run(actor=req.actor, sids=req.sids)
         body = {"started": started}
         idem.store("*", "restore_last_run", req.request_id, digest=dig, status_code=200, body=body)
         return json_response(body, status_code=200, headers=NO_STORE)

@@ -138,8 +138,9 @@ export function ApproveDialog({
                   激活本次审批映射；该账户已由 Agent 声明，重启后 Agent 将自动重连通过。
                 </li>
                 <li>
-                  本审批<strong>不会</strong>自动修改 <code className="mono">strategies.&lt;id&gt;.allowed_accounts</code>
-                  ；如需对策略开放此账户，请手工编辑 <code className="mono">gateway.yaml</code> 并重启网关。
+                  本审批<strong>不会</strong>自动修改策略的 <code className="mono">allowed_accounts</code>
+                  ；如需对策略开放此账户，请前往 Web「策略控制与配置」（<code className="mono">/strategies</code>
+                  ）编辑策略配置并应用/重启。
                 </li>
                 <li>
                   建议在 <code className="mono">gateway.yaml</code> 的{" "}

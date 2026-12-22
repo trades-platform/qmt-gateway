@@ -2772,7 +2772,7 @@ class GatewayService:
     async def start_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str) -> StrategyProcView: ...  # 启动托管策略（v3）
     async def stop_strategy(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "manual_stop") -> StrategyProcView: ...  # 停止托管策略（v3）
     async def restart_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "restart") -> StrategyProcView: ...  # 重启托管策略（v3）
-    async def restore_last_run(self, *, actor: str) -> list[str]: ...  # 一键恢复上次运行（v3）
+    async def restore_last_run(self, *, actor: str, sids: Sequence[str] | None = None) -> list[str]: ...  # 一键恢复上次运行（v3）
     async def run_auto_restore(self, *, web_ready: bool) -> list[str]: ...  # 7 项门控启动自动恢复（v3）
     async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport: ...  # 全部停机（v3）
     def configure_strategy_logs(self, *, extra_secrets: Iterable[str] = ()) -> None: ...  # 策略日志附加脱敏秘钥（v3）

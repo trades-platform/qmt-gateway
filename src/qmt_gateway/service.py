@@ -332,8 +332,13 @@ class GatewayService:
             reason=reason,
         )
 
-    async def restore_last_run(self, *, actor: str) -> list[str]:
-        return await self._app.spm.restore_last_run(actor=actor)
+    async def restore_last_run(
+        self,
+        *,
+        actor: str,
+        sids: Sequence[str] | None = None,
+    ) -> list[str]:
+        return await self._app.spm.restore_last_run(actor=actor, sids=sids)
 
     async def run_auto_restore(self, *, web_ready: bool) -> list[str]:
         """Run automatic boot restore when all 7 gate checks pass and Web is listening (B8-01)."""
