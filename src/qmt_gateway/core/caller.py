@@ -20,6 +20,7 @@ class CallerContext:
     can_trade: bool
     observe_all: bool
     can_read_account_catalog: bool = False
+    takeover_id: str | None = None
 
     @classmethod
     def internal(

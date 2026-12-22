@@ -404,6 +404,9 @@ class NorthboundHub:
         )
         if self._registry is not None:
             self._registry.subscribe(self._on_generation_swap)
+        bind_probe = getattr(service, "bind_shutdown_grace_probe", None)
+        if callable(bind_probe):
+            bind_probe(self.policy.active_grace_sids)
 
     def strategy_generation(self) -> ConfigGeneration:
         if self._registry is not None:
@@ -572,6 +575,13 @@ class NorthboundHub:
             self.detach(s, s.terminal_kind)
         s.mark_closed(reason)
         self._retain_tasks(s)
+        if self.active.get(sid) is None:
+            on_closed = getattr(self.service, "on_strategy_session_closed", None)
+            if callable(on_closed):
+                try:
+                    on_closed(sid, s.session_id, stopping=self._stopping)
+                except Exception:
+                    log.exception("takeover session-closed hook failed")
         if self._stopping or s.terminal_kind not in POLICY_TERMINAL_KINDS or self.active.get(sid) is not None:
             return
         try:
@@ -857,6 +867,12 @@ class NorthboundHub:
             self.policy.on_session_active(sid, now)
         except Exception:
             log.exception("disconnect policy activation hook failed")
+        on_active = getattr(self.service, "on_strategy_session_active", None)
+        if callable(on_active):
+            try:
+                on_active(sid, s.session_id)
+            except Exception:
+                log.exception("takeover session-active hook failed")
 
     # ================================================================== detach / evict / close
 

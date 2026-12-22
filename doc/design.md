@@ -2761,6 +2761,15 @@ class GatewayService:
     def allocation(self) -> AllocationEngine: ...          # 单事务共享分账核心引擎（v3）
     @property
     def ops_journal(self) -> OpsJournal | None: ...        # 库外只追加操作日志（v3）
+    @property
+    def takeover(self) -> TakeoverRegistry: ...            # 接管确认注册表与下单门（v3）
+    @property
+    def cancel_jobs(self) -> CancelJobExecutor: ...        # 持久清撤执行器与停机检查（v3）
+    def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult: ...  # 接管确认（R3 规则②，v3）
+    def safe_to_shutdown(self) -> ShutdownReadiness: ...   # 四条件安全停机检查（v3）
+    def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None: ...   # 北向会话激活同步（v3）
+    def on_strategy_session_closed(self, strategy_id: str, session_id: str, *, stopping: bool = False) -> None: ...  # 北向会话断开同步（v3）
+    def bind_shutdown_grace_probe(self, probe: Callable[[], list[str]]) -> None: ...       # 绑定断线宽限期停机探针（v3）
     def config_generation(self) -> ConfigGeneration: ...   # 当前已发布不可变配置代（v3）
     def is_workbench_account_forbidden(self, account_id: str) -> bool: ...  # Workbench 下单禁入预检（v3）
     @property

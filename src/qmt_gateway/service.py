@@ -30,6 +30,12 @@ from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.allocation import AllocationEngine as AllocationEngine
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.cancel_jobs import (
+    CancelJobExecutor as CancelJobExecutor,
+    CancelJobRow as CancelJobRow,
+    ShutdownBlocker as ShutdownBlocker,
+    ShutdownReadiness as ShutdownReadiness,
+)
 from qmt_gateway.core.event_bus import (
     EventCursor,
     EventRecord,
@@ -42,6 +48,13 @@ from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, Plac
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
 from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal
+from qmt_gateway.core.takeover import (
+    TakeoverConfirmRequest as TakeoverConfirmRequest,
+    TakeoverConfirmResult as TakeoverConfirmResult,
+    TakeoverDeadlineView as TakeoverDeadlineView,
+    TakeoverRegistry as TakeoverRegistry,
+    UnresolvedIntentItem as UnresolvedIntentItem,
+)
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
     MarketDataResult,
@@ -225,6 +238,34 @@ class GatewayService:
     @property
     def ops_journal(self) -> OpsJournal | None:
         return self._app.ops_journal
+
+    @property
+    def takeover(self) -> TakeoverRegistry:
+        return self._app.takeover
+
+    @property
+    def cancel_jobs(self) -> CancelJobExecutor:
+        return self._app.cancel_jobs
+
+    def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult:
+        """Validate and commit strategy takeover confirmation (R§5.1, R3 sign-off rule ②)."""
+        return self._app.takeover.confirm_takeover(req)
+
+    def safe_to_shutdown(self) -> ShutdownReadiness:
+        """Evaluate all 4 sufficient conditions for safe Gateway shutdown (R§5.2)."""
+        return self._app.cancel_jobs.safe_to_shutdown()
+
+    def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None:
+        """Bind active northbound session to ``TakeoverRegistry`` without resetting ``t0``."""
+        self._app.takeover.on_session_active(strategy_id, session_id)
+
+    def on_strategy_session_closed(self, strategy_id: str, session_id: str, *, stopping: bool = False) -> None:
+        """Detach closed northbound session from ``TakeoverRegistry`` and arm ``t0`` if open orders exist."""
+        self._app.takeover.on_session_closed(strategy_id, session_id, stopping=stopping)
+
+    def bind_shutdown_grace_probe(self, probe: Callable[[], list[str]]) -> None:
+        """Expose northbound disconnect/startup grace timers to ``safe_to_shutdown``."""
+        self._app.cancel_jobs.bind_grace_probe(probe)
 
     def config_generation(self) -> ConfigGeneration:
         return self._app.strategy_registry.generation

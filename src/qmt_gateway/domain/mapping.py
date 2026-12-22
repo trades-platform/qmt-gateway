@@ -122,6 +122,7 @@ class PlaceOrderCmd:
     price_e4: int | None = None
     protect_price_e4: int | None = None
     tags: Mapping[str, str] | None = None
+    takeover_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

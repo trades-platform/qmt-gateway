@@ -118,6 +118,10 @@ class DisconnectPolicy:
     def state(self, sid: str) -> PolicyState:
         return self._states.get(sid, ST_IDLE)
 
+    def active_grace_sids(self) -> list[str]:
+        """Return strategy IDs currently inside a disconnect or startup grace window."""
+        return sorted(self._timers.keys())
+
     # ---- hooks called by the hub
 
     def settle_expired(self, sid: str, now: float) -> bool:

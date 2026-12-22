@@ -109,6 +109,7 @@ class Reconciler:
         self.calendar: TradingCalendar | None = None
         self._last_alloc_snap_mono: dict[str, float] = {}
         self._alloc_snap_inflight: set[str] = set()
+        self.reconciled_accounts: set[str] = set()
 
         self._query_seq: int = 0
         self._account_locks: dict[str, asyncio.Lock] = {}
@@ -559,6 +560,9 @@ class Reconciler:
                 len(new_trades),
                 "STALE",
             )
+
+        if full:
+            self.reconciled_accounts.add(acct.account_id)
 
         if trigger == "register":
             target_state = AccountReadiness.DEGRADED if link.degraded else AccountReadiness.READY

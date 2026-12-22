@@ -38,6 +38,7 @@ from qmt_gateway.core.allocation import UNASSIGNED_OWNER
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.ops_journal import OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
+from qmt_gateway.core.takeover import TakeoverConfirmRequest
 from qmt_gateway.domain.discovery import ApproveDiscoveredCmd
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderBiz, OrderState, PriceType, Side
 from qmt_gateway.domain.mapping import PlaceOrderCmd
@@ -163,6 +164,7 @@ def _ctx(sid: str, *accs: str) -> CallerContext:
         allowed_owners=frozenset({sid}),
         can_trade=True,
         observe_all=False,
+        takeover_id=f"tk-{sid}",
     )
 
 
@@ -206,6 +208,17 @@ def _setup_shared_two_owners(app: GatewayApp) -> int:
         request_id="en-shared",
         actor="op",
     )
+    for sid in ("s1", "s2"):
+        app.takeover.on_session_active(sid, f"sess-{sid}")
+        res = app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id=f"sess-{sid}",
+                strategy_id=sid,
+                session_id=f"sess-{sid}",
+                takeover_id=f"tk-{sid}",
+            )
+        )
+        assert res.accepted is True
     return fs.fee_ver
 
 
@@ -519,6 +532,15 @@ async def test_b4_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_p
         assert reg2.generation.alloc_accounts["acc_shared"].state == "DISABLED"
 
         # Former owner s2 STILL cannot auto-trade after disable (trade_suspended=1)!
+        app2.takeover.on_session_active("s2", "sess-s2")
+        assert app2.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id="sess-s2",
+                strategy_id="s2",
+                session_id="sess-s2",
+                takeover_id="tk-s2",
+            )
+        ).accepted is True
         with pytest.raises(GatewayError) as e_s2:
             app2.oms.place_order(
                 _ctx("s2", "acc_shared"),
@@ -898,6 +920,15 @@ async def test_b4_r1_05_enable_allocation_enabling_on_open_order_and_reenable_di
                 request_id=f"cr-{sid}", actor="op", publish=True,
             )
         # Place a pre-share open order on acc_shared before enabling allocation
+        app.takeover.on_session_active("s1", "sess-s1")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id="sess-s1",
+                strategy_id="s1",
+                session_id="sess-s1",
+                takeover_id="tk-s1",
+            )
+        ).accepted is True
         pre = app.oms.place_order(
             _ctx("s1", "acc_shared"), _cmd("s1", "c-pre", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
         )

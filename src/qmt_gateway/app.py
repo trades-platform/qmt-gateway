@@ -25,6 +25,7 @@ from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
+from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -33,6 +34,7 @@ from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.core.strategy_registry import StrategyRegistry
+from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.domain.accounts import AccountRouter
 from qmt_gateway.redaction import (
     LogRedactionInstall,
@@ -336,14 +338,39 @@ class GatewayApp:
                 on_uncancellable=self.reconciler.request_order_probe,
             )
 
-            self.oms.bind_allocation(self.allocation, self.strategy_registry)
-            self.reconciler.bind_allocation(self.allocation, self.strategy_registry, self.calendar)
+            self.takeover = TakeoverRegistry(
+                self.db,
+                self.strategy_registry,
+                self.oms,
+                self.bus,
+                config=config,
+                clock=self.clock,
+                alerts=self.alerts,
+            )
+            self.cancel_jobs = CancelJobExecutor(
+                self.db,
+                self.oms,
+                self.agents,
+                self.strategy_registry,
+                config=config,
+                clock=self.clock,
+                takeover=self.takeover,
+                on_probe_order=self.reconciler.request_order_probe,
+            )
 
-            # Startup DB recovery (§7.10, alloc §8.2, §5.3)
+            self.oms.bind_allocation(self.allocation, self.strategy_registry)
+            self.oms.bind_calendar(self.calendar)
+            self.oms.bind_takeover(self.takeover)
+            self.reconciler.bind_allocation(self.allocation, self.strategy_registry, self.calendar)
+            self.strategy_registry.subscribe(self.takeover.on_generation_published)
+
+            # Startup DB recovery (§7.10, alloc §8.2, §5.1, §5.3, §9.4)
             self.risk.load_switches_from_db()
             self.bus.load_from_db()
             self.oms.load_from_db()
             self.reconciler.load_from_db()
+            self.strategy_registry.normalize_startup_switches()
+            self.takeover.arm_startup_deadlines()
             self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
             if self.ops_journal is not None:
                 self.ops_journal.reconcile_unresolved_intents(self.db.conn)
@@ -376,6 +403,9 @@ class GatewayApp:
             if self.agents.is_agent_ready(aid):
                 return aid
         return None
+
+    def _tick_config_switches(self) -> None:
+        self.strategy_registry.tick_switches(self.reconciler.reconciled_accounts)
 
     def _on_safe_mode(self, reason: str) -> None:
         self.alerts.emit("SAFE_MODE", level="CRITICAL", msg=reason)
@@ -496,6 +526,9 @@ class GatewayApp:
                     ("reconciler.tick", self.reconciler.tick),
                     ("quotes.tick", self.quotes.tick),
                     ("calendar.tick", self.calendar.tick),
+                    ("takeover.tick", self.takeover.tick),
+                    ("cancel_jobs.tick", self.cancel_jobs.tick),
+                    ("switches.tick", self._tick_config_switches),
                 ):
                     try:
                         fn()

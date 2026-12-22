@@ -7,9 +7,13 @@ from collections.abc import Callable, Collection, Coroutine, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 import logging
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
+
+if TYPE_CHECKING:
+    from qmt_gateway.core.calendar import TradingCalendar
+    from qmt_gateway.core.takeover import TakeoverRegistry
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import GatewayConfig
@@ -284,6 +288,8 @@ class OMS:
         self._clock = clock or SystemClock()
         self.allocation: AllocationEngine | None = None
         self.strategy_registry: StrategyRegistry | None = None
+        self.calendar: TradingCalendar | None = None
+        self.takeover: TakeoverRegistry | None = None
 
         self.policy = OrderValidationPolicy(
             credit_alias_plain_buy_sell=config.orders.credit_alias_plain_buy_sell,
@@ -348,6 +354,25 @@ class OMS:
         self.allocation = allocation
         self.strategy_registry = strategy_registry
         allocation.bind_order_settled_hook(self._on_alloc_order_settled)
+
+    def bind_calendar(self, calendar: TradingCalendar) -> None:
+        self.calendar = calendar
+
+    def bind_takeover(self, takeover: TakeoverRegistry) -> None:
+        self.takeover = takeover
+
+    def is_in_no_cancel_window(self, account_id: str) -> bool:
+        """Unified no-cancel window guard (§5.2): applies when session_guard='enforce' or shared account active."""
+        if self.calendar is None:
+            return False
+        enforced = self.config.risk.session_guard == "enforce"
+        if not enforced and self.strategy_registry is not None:
+            aa = self.strategy_registry.generation.alloc_accounts.get(account_id)
+            if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
+                enforced = True
+        if not enforced:
+            return False
+        return self.calendar.is_in_no_cancel_window()
 
     def _on_alloc_order_settled(self, old: Order, new: Order) -> None:
         """Keep OMS in-memory indices and RiskEngine deltas in sync after AllocationEngine.settle_order."""
@@ -557,9 +582,23 @@ class OMS:
         tdate = self._clock.trading_date()
         tday = tdate.strftime("%Y%m%d")
 
-        # Re-verify account ownership, workbench prohibition, and shared-account readiness inside this
-        # synchronous segment (prevents preflight-to-place races, §6.1, §9.4).
+        # Re-verify ownership, switch barrier, takeover gate, workbench prohibition, and shared readiness
+        # inside this synchronous segment (prevents preflight-to-place races, §5.1, §6.1, §9.4).
         order_fee_ver: int | None = None
+        if self.strategy_registry is not None:
+            gen = self.strategy_registry.generation
+            st_snap = gen.strategies.get(norm.strategy_id)
+            if st_snap is not None and st_snap.desired.action == "switch_wait":
+                raise GatewayError(
+                    E_ACCOUNT_NOT_READY,
+                    f"strategy {norm.strategy_id} config switch is pending",
+                    data={"reason": "config_switching"},
+                )
+        if self.takeover is not None:
+            self.takeover.check_place_gate(
+                norm.strategy_id,
+                takeover_id=cmd.takeover_id or ctx.takeover_id,
+            )
         if self.strategy_registry is not None:
             gen = self.strategy_registry.generation
             aa = gen.alloc_accounts.get(acct.account_id)
@@ -1066,6 +1105,7 @@ class OMS:
             order.broker_order_id is not None
             and link is not None
             and readiness in (AccountReadiness.READY, AccountReadiness.DEGRADED)
+            and not self.is_in_no_cancel_window(account_id)
         )
         c_state = "SENT" if can_send_now else "DEFERRED"
         new_cancel_state = CancelState.SENT if can_send_now else CancelState.DEFERRED
@@ -1312,6 +1352,8 @@ class OMS:
         link = self.agents.current_link(acct.agent_id)
         readiness = self.agents.account_state(order.account_id)
         if link is None or readiness not in (AccountReadiness.READY, AccountReadiness.DEGRADED):
+            return
+        if self.is_in_no_cancel_window(order.account_id):
             return
         if not link.rpc.has_capacity():
             return  # stays DEFERRED; the 1 s periodic retry sends it once in-flight RPCs drain

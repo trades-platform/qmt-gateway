@@ -14,7 +14,7 @@ import logging
 import re
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
@@ -36,6 +36,7 @@ from qmt_gateway.constants import (
     E_SAFE_MODE,
 )
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barrier_reason
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database, UnitOfWork
@@ -724,6 +725,45 @@ def validate_strategy_rev_config(
 GenerationObserver = Callable[[ConfigGeneration, ConfigGeneration], None]
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigSwitchResult:
+    """Outcome of ``request_config_switch`` / ``try_complete_config_switch`` (R§9.4)."""
+
+    sid: str
+    switched: bool
+    target_rev: int
+    effective_rev: int | None
+    action: DesiredAction
+    cleanup_accounts: tuple[str, ...] = ()
+    blockers: tuple[str, ...] = ()
+    cancel_job_id: int | None = None
+
+
+def is_restricted_switch(old_cfg: StrategyRevConfig | None, new_cfg: StrategyRevConfig) -> bool:
+    """True when switching ``old_cfg -> new_cfg`` removes an account, revokes ``can_trade``, or changes ``kind``."""
+    if old_cfg is None:
+        return False
+    if set(old_cfg.allowed_accounts) - set(new_cfg.allowed_accounts):
+        return True
+    if old_cfg.can_trade and not new_cfg.can_trade:
+        return True
+    if old_cfg.kind != new_cfg.kind:
+        return True
+    return False
+
+
+def restricted_switch_cleanup_accounts(
+    old_cfg: StrategyRevConfig | None,
+    new_cfg: StrategyRevConfig,
+) -> frozenset[str]:
+    """Accounts whose open/unproven orders under the OLD scope must drain before completing the switch (§9.4)."""
+    if old_cfg is None:
+        return frozenset()
+    if old_cfg.kind != new_cfg.kind or (old_cfg.can_trade and not new_cfg.can_trade):
+        return frozenset(old_cfg.allowed_accounts)
+    return frozenset(old_cfg.allowed_accounts) - frozenset(new_cfg.allowed_accounts)
+
+
 class StrategyRegistry:
     """DB-backed strategy & allocation config registry with atomic ``ConfigGeneration`` publish-and-swap."""
 
@@ -753,6 +793,8 @@ class StrategyRegistry:
         # sid -> (key_bytes, ephemeral_version)
         self._ephemeral_keys: dict[str, tuple[bytes, int]] = {}
         self._ephemeral_seq: int = 0
+        # sids whose switch_wait survived a Gateway restart and require post-restart full recon on removed accounts
+        self._restart_switch_sids: set[str] = set()
 
     @property
     def generation(self) -> ConfigGeneration:
@@ -1529,8 +1571,11 @@ class StrategyRegistry:
         """Publish an existing revision as ``effective_rev`` (validating target exists before COMMIT)."""
         self._require_writable()
         now_us = self.clock.now_us()
+        today = self.clock.trading_day()
         with UnitOfWork(self.db) as uow:
-            s_row = uow.execute("SELECT state FROM strategy_configs WHERE sid = ?", (sid,)).fetchone()
+            s_row = uow.execute(
+                "SELECT state, effective_rev FROM strategy_configs WHERE sid = ?", (sid,)
+            ).fetchone()
             if s_row is None:
                 raise GatewayError(E_NOT_FOUND, f"strategy {sid} not found")
             if str(s_row["state"]) != "ACTIVE":
@@ -1542,6 +1587,25 @@ class StrategyRegistry:
             if r_row is None:
                 raise GatewayError(E_NOT_FOUND, f"dangling target_rev={target_rev} for strategy {sid}")
             rev_cfg = StrategyRevConfig.from_json(str(r_row["config_json"]), expected_kind=str(r_row["kind"]))
+            eff_rev = int(s_row["effective_rev"]) if s_row["effective_rev"] is not None else None
+            if eff_rev is not None:
+                old_cfg = self._load_rev_cfg_in_uow(uow, sid, eff_rev)
+                if is_restricted_switch(old_cfg, rev_cfg):
+                    cleanup_accounts = restricted_switch_cleanup_accounts(old_cfg, rev_cfg)
+                    blockers = self._switch_blockers_in_uow(
+                        uow, sid, cleanup_accounts, today=today, reconciled_accounts=None
+                    )
+                    if blockers:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"restricted config switch for {sid} blocked by open/unproven orders; "
+                            "use request_config_switch barrier",
+                            data={
+                                "reason": "switch_barrier_required",
+                                "cleanup_accounts": sorted(cleanup_accounts),
+                                "blockers": blockers,
+                            },
+                        )
             validate_strategy_rev_config(
                 rev_cfg,
                 sid=sid,
@@ -1615,6 +1679,19 @@ class StrategyRegistry:
                     f"strategy {sid} is archived; cannot set desired={desired} action={action}",
                     data={"reason": "archived"},
                 )
+            cur_des = uow.execute(
+                "SELECT action FROM strategy_desired WHERE sid = ?", (sid,)
+            ).fetchone()
+            if (
+                cur_des is not None
+                and str(cur_des["action"]) == "switch_wait"
+                and (desired == "running" or action in ("start", "restart", "restart_wait"))
+            ):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"strategy {sid} has a pending config switch; cancel switch_wait before starting",
+                    data={"reason": "switch_pending"},
+                )
             if target_rev is not None:
                 exists = uow.execute(
                     "SELECT 1 FROM strategy_config_revs WHERE sid = ? AND rev = ?",
@@ -1637,6 +1714,340 @@ class StrategyRegistry:
                 )
             self.stage_publish(uow)
         return self._gen.strategies[sid].desired
+
+    # ---- R§9.4 Config-Switch Barrier ----
+
+    def _load_rev_cfg_in_uow(self, uow: UnitOfWork, sid: str, rev: int) -> StrategyRevConfig:
+        r_row = uow.execute(
+            "SELECT kind, config_json FROM strategy_config_revs WHERE sid = ? AND rev = ?",
+            (sid, rev),
+        ).fetchone()
+        if r_row is None:
+            raise GatewayError(E_NOT_FOUND, f"dangling rev={rev} for strategy {sid}")
+        return StrategyRevConfig.from_json(str(r_row["config_json"]), expected_kind=str(r_row["kind"]))
+
+    def _switch_blockers_in_uow(
+        self,
+        uow: UnitOfWork,
+        sid: str,
+        cleanup_accounts: frozenset[str],
+        *,
+        today: str,
+        reconciled_accounts: Collection[str] | None,
+    ) -> list[str]:
+        blockers: list[str] = []
+        if not cleanup_accounts:
+            return blockers
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+        for acc_id in sorted(cleanup_accounts):
+            if reconciled_accounts is not None and acc_id not in reconciled_accounts:
+                blockers.append(f"recon_pending:{acc_id}")
+                continue
+            cnt = int(
+                uow.execute(
+                    f"SELECT COUNT(*) FROM orders WHERE account_id = ? AND strategy_id = ? "
+                    f"AND (state NOT IN ({placeholders}) "
+                    f"OR (unproven_qty > 0 AND (fee_ver IS NOT NULL OR trading_day >= ?)))",
+                    (acc_id, sid, *_TERMINAL_STATES, today),
+                ).fetchone()[0]
+            )
+            if cnt > 0:
+                blockers.append(f"open_or_unproven:{acc_id}:{cnt}")
+        return blockers
+
+    def request_config_switch(
+        self,
+        sid: str,
+        target_rev: int,
+        *,
+        expected_action_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        reason: str | None = None,
+        reconciled_accounts: Collection[str] | None = None,
+    ) -> ConfigSwitchResult:
+        """Apply ``target_rev`` enforcing R§9.4 switch barrier when restricted (remove account/can_trade/kind)."""
+        self._require_writable()
+        now_us = self.clock.now_us()
+        today = self.clock.trading_day()
+        cancel_job_id: int | None = None
+        blockers: list[str] = []
+        cleanup_accounts: frozenset[str] = frozenset()
+        switched = False
+
+        with UnitOfWork(self.db) as uow:
+            s_row = uow.execute(
+                "SELECT state, effective_rev FROM strategy_configs WHERE sid = ?", (sid,)
+            ).fetchone()
+            if s_row is None:
+                raise GatewayError(E_NOT_FOUND, f"strategy {sid} not found")
+            if str(s_row["state"]) != "ACTIVE":
+                raise GatewayError(E_CONFLICT, f"strategy {sid} is archived", data={"reason": "archived"})
+
+            eff_rev = int(s_row["effective_rev"]) if s_row["effective_rev"] is not None else None
+            old_cfg = self._load_rev_cfg_in_uow(uow, sid, eff_rev) if eff_rev is not None else None
+            new_cfg = self._load_rev_cfg_in_uow(uow, sid, target_rev)
+            validate_strategy_rev_config(
+                new_cfg,
+                sid=sid,
+                known_accounts=self.config.accounts,
+                env_allowlist=self.config.strategy_runner.env_allowlist,
+                is_publish=True,
+                alloc_accounts=self._gen.alloc_accounts,
+                other_curve_keys=self._other_curve_keys(sid),
+            )
+
+            restricted = is_restricted_switch(old_cfg, new_cfg)
+            cleanup_accounts = restricted_switch_cleanup_accounts(old_cfg, new_cfg) if restricted else frozenset()
+            if restricted:
+                blockers = self._switch_blockers_in_uow(
+                    uow, sid, cleanup_accounts, today=today, reconciled_accounts=reconciled_accounts
+                )
+
+            if not restricted or not blockers:
+                # Immediately complete switch in the same transaction
+                cur = uow.execute(
+                    "UPDATE strategy_desired "
+                    "SET action = 'none', action_rev = action_rev + 1, target_rev = NULL, "
+                    "reason = ?, actor = ?, updated_us = ? "
+                    "WHERE sid = ? AND action_rev = ? AND run_id IS ?",
+                    (reason, actor, now_us, sid, expected_action_rev, expected_run_id),
+                )
+                if cur.rowcount != 1:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        "stale strategy action revision or run_id",
+                        data={"reason": "stale_rev", "resource": "strategy_desired"},
+                    )
+                if new_cfg.kind == "unmanaged_sdk":
+                    uow.execute(
+                        "UPDATE strategy_configs SET effective_rev = ?, restorable_rev = ?, updated_us = ? "
+                        "WHERE sid = ?",
+                        (target_rev, target_rev, now_us, sid),
+                    )
+                else:
+                    uow.execute(
+                        "UPDATE strategy_configs SET effective_rev = ?, updated_us = ? WHERE sid = ?",
+                        (target_rev, now_us, sid),
+                    )
+                switched = True
+            else:
+                # Restricted switch with blockers: persist switch_wait barrier, keep OLD effective_rev,
+                # and enqueue a STOP cancel job under the OLD scope in the same UoW!
+                cur = uow.execute(
+                    "UPDATE strategy_desired "
+                    "SET action = 'switch_wait', action_rev = action_rev + 1, target_rev = ?, "
+                    "reason = ?, actor = ?, updated_us = ? "
+                    "WHERE sid = ? AND action_rev = ? AND run_id IS ?",
+                    (
+                        target_rev,
+                        reason or "config_switch_barrier",
+                        actor,
+                        now_us,
+                        sid,
+                        expected_action_rev,
+                        expected_run_id,
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        "stale strategy action revision or run_id",
+                        data={"reason": "stale_rev", "resource": "strategy_desired"},
+                    )
+                cancel_job_id = enqueue_cancel_job(
+                    uow,
+                    kind="STOP",
+                    scope="STRATEGY",
+                    scope_id=sid,
+                    actor=actor,
+                    now_us=now_us,
+                    reason=format_switch_barrier_reason(cleanup_accounts, reason),
+                )
+            self.stage_publish(uow)
+
+        snap = self._gen.strategies[sid]
+        if switched:
+            self._restart_switch_sids.discard(sid)
+        return ConfigSwitchResult(
+            sid=sid,
+            switched=switched,
+            target_rev=target_rev,
+            effective_rev=snap.effective_rev,
+            action=snap.desired.action,
+            cleanup_accounts=tuple(sorted(cleanup_accounts)),
+            blockers=tuple(blockers),
+            cancel_job_id=cancel_job_id,
+        )
+
+    def try_complete_config_switch(
+        self,
+        sid: str,
+        *,
+        reconciled_accounts: Collection[str] | None = None,
+        actor: str = "system:switch_barrier",
+    ) -> ConfigSwitchResult | None:
+        """Re-check a ``switch_wait`` strategy; complete switch once old scope drains and reconciles."""
+        if self.db.safe_mode:
+            return None
+        snap = self._gen.strategies.get(sid)
+        if snap is None or snap.desired.action != "switch_wait" or snap.desired.target_rev is None:
+            return None
+        target_rev = snap.desired.target_rev
+        now_us = self.clock.now_us()
+        today = self.clock.trading_day()
+        need_recon = reconciled_accounts if sid in self._restart_switch_sids else None
+
+        with UnitOfWork(self.db) as uow:
+            s_row = uow.execute(
+                "SELECT state, effective_rev FROM strategy_configs WHERE sid = ?", (sid,)
+            ).fetchone()
+            d_row = uow.execute(
+                "SELECT action, target_rev, action_rev FROM strategy_desired WHERE sid = ?", (sid,)
+            ).fetchone()
+            if s_row is None or d_row is None or str(d_row["action"]) != "switch_wait":
+                return None
+            if str(s_row["state"]) != "ACTIVE" or d_row["target_rev"] is None:
+                return None
+            target_rev = int(d_row["target_rev"])
+            eff_rev = int(s_row["effective_rev"]) if s_row["effective_rev"] is not None else None
+            old_cfg = self._load_rev_cfg_in_uow(uow, sid, eff_rev) if eff_rev is not None else None
+            new_cfg = self._load_rev_cfg_in_uow(uow, sid, target_rev)
+            cleanup_accounts = restricted_switch_cleanup_accounts(old_cfg, new_cfg)
+            blockers = self._switch_blockers_in_uow(
+                uow, sid, cleanup_accounts, today=today, reconciled_accounts=need_recon
+            )
+            if blockers:
+                return ConfigSwitchResult(
+                    sid=sid,
+                    switched=False,
+                    target_rev=target_rev,
+                    effective_rev=eff_rev,
+                    action="switch_wait",
+                    cleanup_accounts=tuple(sorted(cleanup_accounts)),
+                    blockers=tuple(blockers),
+                )
+            validate_strategy_rev_config(
+                new_cfg,
+                sid=sid,
+                known_accounts=self.config.accounts,
+                env_allowlist=self.config.strategy_runner.env_allowlist,
+                is_publish=True,
+                alloc_accounts=self._gen.alloc_accounts,
+                other_curve_keys=self._other_curve_keys(sid),
+            )
+            if new_cfg.kind == "unmanaged_sdk":
+                uow.execute(
+                    "UPDATE strategy_configs SET effective_rev = ?, restorable_rev = ?, updated_us = ? WHERE sid = ?",
+                    (target_rev, target_rev, now_us, sid),
+                )
+            else:
+                uow.execute(
+                    "UPDATE strategy_configs SET effective_rev = ?, updated_us = ? WHERE sid = ?",
+                    (target_rev, now_us, sid),
+                )
+            # §9.4: after switch_wait completes, set action='none' and desired='stopped' (no auto-launch).
+            uow.execute(
+                "UPDATE strategy_desired "
+                "SET desired = 'stopped', action = 'none', action_rev = action_rev + 1, "
+                "target_rev = NULL, reason = 'switch_completed', actor = ?, updated_us = ? "
+                "WHERE sid = ? AND action = 'switch_wait' AND action_rev = ?",
+                (actor, now_us, sid, int(d_row["action_rev"])),
+            )
+            self.stage_publish(uow)
+
+        self._restart_switch_sids.discard(sid)
+        new_snap = self._gen.strategies[sid]
+        return ConfigSwitchResult(
+            sid=sid,
+            switched=True,
+            target_rev=target_rev,
+            effective_rev=new_snap.effective_rev,
+            action=new_snap.desired.action,
+            cleanup_accounts=tuple(sorted(cleanup_accounts)),
+        )
+
+    def cancel_config_switch(
+        self,
+        sid: str,
+        *,
+        expected_action_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        reason: str = "switch_cancelled",
+    ) -> StrategyDesiredSnapshot:
+        """Cancel a pending ``switch_wait`` barrier, restoring ``action='none'`` without changing ``effective_rev``."""
+        self._require_writable()
+        now_us = self.clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            cur = uow.execute(
+                "UPDATE strategy_desired "
+                "SET desired = 'stopped', action = 'none', action_rev = action_rev + 1, "
+                "target_rev = NULL, reason = ?, actor = ?, updated_us = ? "
+                "WHERE sid = ? AND action = 'switch_wait' AND action_rev = ? AND run_id IS ?",
+                (reason, actor, now_us, sid, expected_action_rev, expected_run_id),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale strategy action revision or not in switch_wait",
+                    data={"reason": "stale_rev", "resource": "strategy_desired"},
+                )
+            self.stage_publish(uow)
+        self._restart_switch_sids.discard(sid)
+        return self._gen.strategies[sid].desired
+
+    def normalize_startup_switches(self) -> list[str]:
+        """On Gateway boot, normalize any interrupted restricted switch into ``switch_wait`` (§9.4)."""
+        if self.db.safe_mode:
+            return []
+        normalized: list[str] = []
+        now_us = self.clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            rows = uow.execute(
+                "SELECT d.sid, d.action, d.target_rev, c.effective_rev, c.state "
+                "FROM strategy_desired d JOIN strategy_configs c ON d.sid = c.sid "
+                "WHERE d.action IN ('start', 'restart', 'restart_wait', 'apply', 'switch_wait') "
+                "AND d.target_rev IS NOT NULL"
+            ).fetchall()
+            changed = False
+            for r in rows:
+                sid = str(r["sid"])
+                if str(r["state"]) != "ACTIVE":
+                    continue
+                eff_rev = int(r["effective_rev"]) if r["effective_rev"] is not None else None
+                tgt_rev = int(r["target_rev"])
+                old_cfg = self._load_rev_cfg_in_uow(uow, sid, eff_rev) if eff_rev is not None else None
+                new_cfg = self._load_rev_cfg_in_uow(uow, sid, tgt_rev)
+                if not is_restricted_switch(old_cfg, new_cfg):
+                    continue
+                if str(r["action"]) != "switch_wait":
+                    # Preserve target_rev and action_rev per §9.4
+                    uow.execute(
+                        "UPDATE strategy_desired SET action = 'switch_wait', updated_us = ? WHERE sid = ?",
+                        (now_us, sid),
+                    )
+                    changed = True
+                self._restart_switch_sids.add(sid)
+                normalized.append(sid)
+            if changed:
+                self.stage_publish(uow)
+        return normalized
+
+    def tick_switches(self, reconciled_accounts: Collection[str]) -> list[ConfigSwitchResult]:
+        """Check all ``switch_wait`` strategies and complete any whose old-scope cleanup has finished."""
+        if self.db.safe_mode:
+            return []
+        results: list[ConfigSwitchResult] = []
+        for sid, snap in list(self._gen.strategies.items()):
+            if snap.desired.action == "switch_wait":
+                try:
+                    res = self.try_complete_config_switch(sid, reconciled_accounts=reconciled_accounts)
+                    if res is not None:
+                        results.append(res)
+                except Exception:
+                    log.exception("config switch completion check failed for %s", sid)
+        return results
 
     # Resource 3: Strategy limits (CAS on strategy_limits.version)
 
@@ -1940,13 +2351,18 @@ class StrategyRegistry:
                         )
 
     def _has_open_or_unproven_orders_in_uow(self, uow: UnitOfWork, account_id: str, account_day: str) -> bool:
-        """True if ``account_id`` has any non-terminal/unproven gateway order or non-terminal external order (§2)."""
+        """True if ``account_id`` has any non-terminal/unproven gateway order or non-terminal external order (§2).
+
+        Prior-day exclusive orders (``fee_ver IS NULL AND trading_day < account_day``) are ignored for
+        ``unproven_qty`` since §4.2 does not carry them overnight (B4 R2 carry-over).
+        """
         placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         open_cnt = int(
             uow.execute(
                 f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
-                f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
-                (account_id, *_TERMINAL_STATES),
+                f"AND (state NOT IN ({placeholders}) "
+                f"OR (unproven_qty > 0 AND (fee_ver IS NOT NULL OR trading_day >= ?)))",
+                (account_id, *_TERMINAL_STATES, account_day),
             ).fetchone()[0]
         )
         if open_cnt > 0:
@@ -2043,6 +2459,24 @@ class StrategyRegistry:
 
             has_blockers = self._has_open_or_unproven_orders_in_uow(uow, account_id, account_day)
             target_state: AllocAccountState = "ENABLING" if (state == "ACTIVE" and has_blockers) else state
+
+            # Snapshot pre-enable owner state in meta so cancel_enable_allocation restores prior trading rights!
+            prev_meta_key = f"alloc_enable_prev:{account_id}"
+            if target_state == "ENABLING":
+                prev_owners = {
+                    str(r["owner"]): [str(r["state"]), int(r["trade_suspended"])]
+                    for r in uow.execute(
+                        "SELECT owner, state, trade_suspended FROM alloc_owners WHERE account_id = ?",
+                        (account_id,),
+                    ).fetchall()
+                }
+                uow.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (prev_meta_key, canonical_json(prev_owners)),
+                )
+            else:
+                uow.execute("DELETE FROM meta WHERE key = ?", (prev_meta_key,))
 
             if existing is None:
                 uow.execute(
@@ -2143,6 +2577,7 @@ class StrategyRegistry:
                     "stale alloc members version",
                     data={"reason": "stale_rev", "resource": "alloc_members"},
                 )
+            uow.execute("DELETE FROM meta WHERE key = ?", (f"alloc_enable_prev:{account_id}",))
             self.stage_publish(uow)
         return self._gen.alloc_accounts[account_id]
 
@@ -2152,9 +2587,10 @@ class StrategyRegistry:
         *,
         expected_members_version: int,
     ) -> AllocAccountSnapshot:
-        """Cancel an ``ENABLING`` shared account transition back to ``DISABLED`` (§2)."""
+        """Cancel an ``ENABLING`` shared account transition back to ``DISABLED`` restoring pre-enable trading state."""
         self._require_writable()
         now_us = self.clock.now_us()
+        prev_meta_key = f"alloc_enable_prev:{account_id}"
         with UnitOfWork(self.db) as uow:
             row = uow.execute(
                 "SELECT state FROM alloc_accounts WHERE account_id = ?",
@@ -2175,11 +2611,35 @@ class StrategyRegistry:
                     "stale alloc members version",
                     data={"reason": "stale_rev", "resource": "alloc_members"},
                 )
-            uow.execute(
-                "UPDATE alloc_owners SET state = 'RETIRED', trade_suspended = 1, updated_us = ? "
-                "WHERE account_id = ? AND state = 'ACTIVE'",
-                (now_us, account_id),
-            )
+            meta_row = uow.execute("SELECT value FROM meta WHERE key = ?", (prev_meta_key,)).fetchone()
+            prev_owners: dict[str, list[Any]] = {}
+            if meta_row is not None:
+                parsed = json.loads(str(meta_row[0]))
+                if isinstance(parsed, dict):
+                    prev_owners = parsed
+                uow.execute("DELETE FROM meta WHERE key = ?", (prev_meta_key,))
+            # Restore each owner's pre-enable trading state (never trap pre-enable traders as suspended!)
+            own_rows = uow.execute(
+                "SELECT owner FROM alloc_owners WHERE account_id = ?", (account_id,)
+            ).fetchall()
+            for orow in own_rows:
+                owner = str(orow["owner"])
+                if owner in prev_owners:
+                    prev_state = str(prev_owners[owner][0])
+                    prev_susp = int(prev_owners[owner][1])
+                    # When returning to DISABLED, owner row state stays RETIRED with restored trade_suspended flag
+                    uow.execute(
+                        "UPDATE alloc_owners SET state = ?, trade_suspended = ?, updated_us = ? "
+                        "WHERE account_id = ? AND owner = ?",
+                        ("RETIRED" if prev_state != "RETIRED" else prev_state, prev_susp, now_us, account_id, owner),
+                    )
+                else:
+                    # Newly added during cancelled ENABLING: keep non-shared pre-enable trading allowed (suspended=0)
+                    uow.execute(
+                        "UPDATE alloc_owners SET state = 'RETIRED', trade_suspended = 0, updated_us = ? "
+                        "WHERE account_id = ? AND owner = ?",
+                        (now_us, account_id, owner),
+                    )
             self.stage_publish(uow)
         return self._gen.alloc_accounts[account_id]
 
