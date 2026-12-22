@@ -131,6 +131,10 @@ def parse_managed_config_json(
     allowlist_raw = obj.get("env_allowlist") or cfg.get("env_allowlist") or []
     if not isinstance(allowlist_raw, list) or not all(isinstance(x, str) for x in allowlist_raw):
         raise ConfigValidationError("invalid field 'env_allowlist'")
+    passthrough_raw = cfg.get("env_passthrough") or []
+    if not isinstance(passthrough_raw, list) or not all(isinstance(x, str) for x in passthrough_raw):
+        raise ConfigValidationError("invalid field 'config.env_passthrough'")
+    merged_allow = list(dict.fromkeys([*allowlist_raw, *passthrough_raw]))
 
     return runtime_config_from_dict(
         sid=expected_sid,
@@ -139,7 +143,7 @@ def parse_managed_config_json(
         managed=True,
         config_rev=config_rev,
         cfg=cfg,
-        env_allowlist=allowlist_raw,
+        env_allowlist=merged_allow,
     )
 
 
@@ -187,6 +191,12 @@ def runtime_config_from_dict(
     if type(paper_cash) is not int or paper_cash <= 0:
         raise ConfigValidationError("invalid field 'config.paper_initial_cash_e4'")
 
+    # B7 R2 N6: accept config.env_passthrough as declared allowlist alongside env_allowlist
+    passthrough_raw = cfg.get("env_passthrough") or []
+    if not isinstance(passthrough_raw, list) or not all(isinstance(x, str) for x in passthrough_raw):
+        raise ConfigValidationError("invalid field 'config.env_passthrough'")
+    merged_allow = tuple(dict.fromkeys([*env_allowlist, *passthrough_raw]))
+
     return RuntimeConfig(
         sid=sid,
         gateway_url=gateway_url,
@@ -200,7 +210,7 @@ def runtime_config_from_dict(
         on_start_orders=on_start,
         stop_orders=stop_orders,
         max_disconnect_grace_ms=max_grace,
-        env_allowlist=tuple(env_allowlist),
+        env_allowlist=merged_allow,
         paper_initial_cash_e4=paper_cash,
     )
 

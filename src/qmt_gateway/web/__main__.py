@@ -105,10 +105,17 @@ async def _run(
                 yaml_import_plan=yaml_import_plan,
                 extra_principal_secrets=(token,),
             )
+            stop_event.add_fence(svc.begin_spm_shutdown)
             nb = await start_northbound(svc, cfg)
             if nb is not None:
                 # The stop-signal callback fences the northbound layer before `web.stop()` starts draining (D20).
                 stop_event.add_fence(nb.begin_shutdown)
+                if nb.bound_addresses:
+                    from qmt_gateway.core.strategy_procs import select_local_nb_url
+
+                    local_url = select_local_nb_url(nb.bound_addresses)
+                    if local_url is not None:
+                        svc.spm.bind_nb_url_provider(lambda: local_url)
                 if sys.platform != "win32":
                     remove_sighup = install_sighup_reload(loop, nb)
             web = await serve_web(svc, host=host, port=port, token=token, static_dir=static_dir)
@@ -127,14 +134,32 @@ async def _run(
             web.port,
         )
         guard.serving = True
+        try:
+            await svc.run_auto_restore(web_ready=True)
+        except Exception:
+            log.exception("auto-restore on startup failed")
         await stop_event.wait()
     finally:
         log.info("qmt-gateway-web shutting down...")
+        ext_errors: list[str] = []
+        if svc is not None:
+            svc.begin_spm_shutdown()
         if nb is not None:
             nb.begin_shutdown()  # also on error paths: fenced before any await below
+        if svc is not None:
+            try:
+                spm_rep = await svc.stop_all_strategies()
+                ext_errors.extend(spm_rep.errors)
+            except Exception as exc:
+                log.exception("error stopping strategies")
+                ext_errors.append(f"spm_stop:{type(exc).__name__}")
         try:
             if web is not None:
-                await web.stop()
+                try:
+                    await web.stop()
+                except Exception as exc:
+                    log.exception("error stopping web server")
+                    ext_errors.append(f"web_stop:{type(exc).__name__}")
         finally:
             try:
                 if remove_sighup is not None:
@@ -142,10 +167,14 @@ async def _run(
             finally:
                 try:
                     if nb is not None:
-                        await nb.stop()
+                        try:
+                            await nb.stop()
+                        except Exception as exc:
+                            log.exception("error stopping northbound")
+                            ext_errors.append(f"nb_stop:{type(exc).__name__}")
                 finally:
                     if svc is not None:
-                        await svc.stop()
+                        await svc.stop(external_errors=ext_errors)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

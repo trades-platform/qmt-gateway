@@ -547,6 +547,17 @@ class TakeoverRegistry:
         st.disconnect_job_fired = False
         st.takeover_job_fired = False
 
+        # B8-01 (§9.3): automatically advance restorable_rev on confirmed takeover (guarded by run_id for managed!)
+        if snap.effective_rev is not None and not self.db.safe_mode:
+            try:
+                self.strategy_registry.mark_restorable(
+                    sid,
+                    rev=snap.effective_rev,
+                    expected_run_id=req.run_id if eff_cfg.kind == "managed" else None,
+                )
+            except GatewayError:
+                pass
+
         res = TakeoverConfirmResult(
             accepted=True,
             reason=None,

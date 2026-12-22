@@ -2754,7 +2754,7 @@ class GatewayService:
                     lifecycle_lock: DbLifecycleLock | None = None,
                     yaml_import_plan: YamlStrategiesImportPlan | None = None,
                     extra_principal_secrets: Iterable[str] = ()) -> "GatewayService": ...
-    async def stop(self, grace_s: float = 5.0) -> None: ...
+    async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport: ...
     @property
     def strategy_registry(self) -> StrategyRegistry: ...   # DB 策略与分账配置注册表（v3）
     @property
@@ -2765,6 +2765,16 @@ class GatewayService:
     def takeover(self) -> TakeoverRegistry: ...            # 接管确认注册表与下单门（v3）
     @property
     def cancel_jobs(self) -> CancelJobExecutor: ...        # 持久清撤执行器与停机检查（v3）
+    @property
+    def spm(self) -> StrategyProcessManager: ...           # 内置策略进程托管器（v3）
+    def begin_spm_shutdown(self) -> None: ...              # 同步停机围栏（v3）
+    def strategy_procs_overview(self) -> list[StrategyProcView]: ...  # 托管策略运行概览（v3）
+    async def start_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str) -> StrategyProcView: ...  # 启动托管策略（v3）
+    async def stop_strategy(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "manual_stop") -> StrategyProcView: ...  # 停止托管策略（v3）
+    async def restart_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "restart") -> StrategyProcView: ...  # 重启托管策略（v3）
+    async def restore_last_run(self, *, actor: str) -> list[str]: ...  # 一键恢复上次运行（v3）
+    async def run_auto_restore(self, *, web_ready: bool) -> list[str]: ...  # 7 项门控启动自动恢复（v3）
+    async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport: ...  # 全部停机（v3）
     def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult: ...  # 接管确认（R3 规则②，v3）
     def safe_to_shutdown(self) -> ShutdownReadiness: ...   # 四条件安全停机检查（v3）
     def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None: ...   # 北向会话激活同步（v3）

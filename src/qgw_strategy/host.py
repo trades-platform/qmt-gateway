@@ -828,6 +828,13 @@ class StrategyHost:
                     if bridge.is_seq_store_failed:
                         self._request_stop(EXIT_REFUSED, "seq_store_failed", None)
                         return
+                    # B7 R2 N7: exit cleanly when SDK client enters a terminal state (FAILED / REPLACED / CLOSED)
+                    if bridge.state == "REPLACED":
+                        self._request_stop(EXIT_DUPLICATE, "session_replaced", None)
+                        return
+                    if bridge.state in ("FAILED", "CLOSED"):
+                        self._request_stop(EXIT_CRASH, f"client_fatal:{bridge.state}", None)
+                        return
 
                     cur_si = bridge.session_info
                     if cur_si is None or bridge.state != "LIVE":
@@ -987,10 +994,11 @@ class StrategyHost:
         if pre_secrets:
             self._redactor.add_many(pre_secrets)
         cls = load_strategy_class(cfg.entry)
+        merged_allow = tuple(dict.fromkeys([*env_allowlist, *cfg.env_allowlist]))
         params, expanded = expand_and_validate_params(
             cls.Params,
             cfg.params,
-            env_allowlist=env_allowlist,
+            env_allowlist=merged_allow,
             environ=os.environ,
             expand_secrets=True,
         )

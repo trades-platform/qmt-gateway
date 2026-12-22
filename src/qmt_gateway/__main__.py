@@ -200,11 +200,18 @@ async def run_gateway(
         raise
     nb: NorthboundHandle | None = None
     remove_sighup: Callable[[], None] | None = None
+    stop_event.add_fence(service.begin_spm_shutdown)
     try:
         try:
             nb = await start_northbound(service, cfg)
             if nb is not None:
                 stop_event.add_fence(nb.begin_shutdown)
+                if nb.bound_addresses:
+                    from qmt_gateway.core.strategy_procs import select_local_nb_url
+
+                    local_url = select_local_nb_url(nb.bound_addresses)
+                    if local_url is not None:
+                        service.spm.bind_nb_url_provider(lambda: local_url)
                 if sys.platform != "win32":
                     remove_sighup = install_sighup_reload(loop, nb)
         except Exception as exc:
@@ -216,18 +223,34 @@ async def run_gateway(
             nb.bound_addresses if nb is not None else [],
         )
         guard.serving = True
+        try:
+            await service.run_auto_restore(web_ready=False)
+        except Exception:
+            log.exception("auto-restore check on startup failed")
         await stop_event.wait()
     finally:
         log.info("qmt-gateway shutting down...")
+        ext_errors: list[str] = []
+        service.begin_spm_shutdown()
+        try:
+            spm_rep = await service.stop_all_strategies()
+            ext_errors.extend(spm_rep.errors)
+        except Exception as exc:
+            log.exception("error stopping strategies")
+            ext_errors.append(f"spm_stop:{type(exc).__name__}")
         try:
             try:
                 if remove_sighup is not None:
                     remove_sighup()
             finally:
                 if nb is not None:
-                    await nb.stop()
+                    try:
+                        await nb.stop()
+                    except Exception as exc:
+                        log.exception("error stopping northbound")
+                        ext_errors.append(f"nb_stop:{type(exc).__name__}")
         finally:
-            await service.stop()
+            await service.stop(external_errors=ext_errors)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -74,14 +74,23 @@ def _cmd_check(args: argparse.Namespace) -> int:
             raise ConfigValidationError("missing field 'entry'")
         validate_entry_spec(entry)
         cls = load_strategy_class(entry)
-        allow = obj.get("env_allowlist") or cfg.get("env_allowlist") or []
+        allow_a = obj.get("env_allowlist") or []
+        allow_b = cfg.get("env_allowlist") or []
+        pass_c = cfg.get("env_passthrough") or []
+        merged_allow = [
+            x
+            for seq in (allow_a, allow_b, pass_c)
+            if isinstance(seq, list)
+            for x in seq
+            if isinstance(x, str)
+        ]
         raw_params = cfg.get("params") or {}
         if not isinstance(raw_params, dict):
             raise ConfigValidationError("invalid field 'params'")
         expand_and_validate_params(
             cls.Params,
             raw_params,
-            env_allowlist=allow if isinstance(allow, list) else [],
+            env_allowlist=merged_allow,
             expand_secrets=False,
         )
         print(json.dumps({"ok": True, "entry": entry}, ensure_ascii=False))
@@ -108,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("sid", help="Strategy ID")
     p_run.add_argument("--managed", action="store_true", help="Managed mode (config & stop commands on stdin)")
     p_run.add_argument("--config-file", default=None, help="JSON config file (dev/paper/observe only)")
-    p_run.add_argument("--state-root", default=None, help="State root directory")
+    p_run.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
     p_run.add_argument("--log-dir", default=None, help="Log root directory")
     p_run.add_argument("--strategies-dir", default=None, help="Path to strategies/ directory")
     p_run.add_argument("--connect-timeout", type=float, default=60.0, help="Initial connect timeout seconds")

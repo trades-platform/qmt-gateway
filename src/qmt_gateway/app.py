@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 import copy
 import json
 import logging
@@ -33,6 +33,7 @@ from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.risk import RiskEngine
+from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.domain.accounts import AccountRouter
@@ -362,6 +363,17 @@ class GatewayApp:
                 takeover=self.takeover,
                 on_probe_order=self.reconciler.request_order_probe,
             )
+            self.spm = StrategyProcessManager(
+                config,
+                self.db,
+                self.repo,
+                self.strategy_registry,
+                self.takeover,
+                self.calendar,
+                self.alerts,
+                clock=self.clock,
+            )
+            self.cancel_jobs.bind_runtime_blocker_probe(self.spm.shutdown_blockers)
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
             self.oms.bind_calendar(self.calendar)
@@ -369,12 +381,12 @@ class GatewayApp:
             self.reconciler.bind_allocation(self.allocation, self.strategy_registry, self.calendar)
             self.strategy_registry.subscribe(self.takeover.on_generation_published)
 
-            # Startup DB recovery (§7.10, alloc §8.2, §5.1, §5.3, §9.4)
+            # Startup DB recovery (§7.10, alloc §8.2, §2.3, §5.1, §5.3, §9.4)
             self.risk.load_switches_from_db()
             self.bus.load_from_db()
             self.oms.load_from_db()
             self.reconciler.load_from_db()
-            self.strategy_registry.normalize_startup_switches()
+            self.spm.on_gateway_startup()
             self.takeover.arm_startup_deadlines()
             self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
             if self.ops_journal is not None:
@@ -534,6 +546,7 @@ class GatewayApp:
                     ("takeover.tick", self.takeover.tick),
                     ("cancel_jobs.tick", self.cancel_jobs.tick),
                     ("switches.tick", self._tick_config_switches),
+                    ("spm.tick", self.spm.tick),
                 ):
                     try:
                         fn()
@@ -552,32 +565,70 @@ class GatewayApp:
     def bound_addresses(self) -> list[str]:
         return [s.bound_address for s in self.servers]
 
-    async def stop(self, grace_s: float = 5.0) -> None:
-        """Stop in reverse order: Ticker -> Agent sessions (bye) -> Listeners -> DB (§7.10)."""
+    async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport:
+        """Stop in reverse order: SPM -> Ticker -> Agent sessions (bye) -> Listeners -> DB (§2.3, §7.10).
+
+        Collects all component shutdown errors into ``StopReport`` and writes ``meta.spm_clean_stop_us``
+        ONLY when every component (spm/web/nb/app) stopped with zero errors.
+        """
+        errors: list[str] = list(external_errors)
         self._running = False
+        self.spm.begin_shutdown()
         if self._ticker_task is not None:
             self._ticker_task.cancel()
             await asyncio.gather(self._ticker_task, return_exceptions=True)
             self._ticker_task = None
 
-        await self.quotes.shutdown()
-        await self.reconciler.shutdown()
-        await self.agents.shutdown()
+        try:
+            spm_rep = await self.spm.stop_all()
+            errors.extend(spm_rep.errors)
+        except Exception as exc:
+            log.exception("error stopping strategy process manager")
+            errors.append(f"spm_stop:{type(exc).__name__}")
+
+        for comp_name, coro in (
+            ("quotes", self.quotes.shutdown()),
+            ("reconciler", self.reconciler.shutdown()),
+            ("agents", self.agents.shutdown()),
+        ):
+            try:
+                await coro
+            except Exception as exc:
+                log.exception("error shutting down %s", comp_name)
+                errors.append(f"{comp_name}_shutdown:{type(exc).__name__}")
 
         for srv in self.servers:
             try:
                 await srv.stop(grace_s=min(1.0, grace_s))
-            except Exception:
+            except Exception as exc:
                 log.exception("error stopping transport server %s", srv.bound_address)
+                errors.append(f"server_stop:{srv.bound_address}:{type(exc).__name__}")
         self.servers.clear()
 
         try:
             self.db.checkpoint("PASSIVE")
-        except Exception:
-            pass
+        except Exception as exc:
+            log.exception("final WAL checkpoint failed")
+            errors.append(f"wal_checkpoint:{type(exc).__name__}")
+
+        if not errors and not self.db.safe_mode:
+            try:
+                from qmt_gateway.storage.db import UnitOfWork
+
+                with UnitOfWork(self.db) as uow:
+                    uow.execute(
+                        "INSERT INTO meta(key, value) VALUES('spm_clean_stop_us', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (str(self.clock.now_us()),),
+                    )
+            except Exception as exc:
+                log.exception("failed to persist meta.spm_clean_stop_us")
+                errors.append(f"clean_stop_marker:{type(exc).__name__}")
+
         self.db.close()
         self._db_lock.release()
         self._teardown_logging()
+        return StopReport(ok=(len(errors) == 0), errors=tuple(errors))
 
     def _teardown_logging(self) -> None:
         if self._log_listener is not None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -48,6 +48,11 @@ from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, Plac
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
 from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal
+from qmt_gateway.core.strategy_procs import (
+    StopReport as StopReport,
+    StrategyProcessManager as StrategyProcessManager,
+    StrategyProcView as StrategyProcView,
+)
 from qmt_gateway.core.takeover import (
     TakeoverConfirmRequest as TakeoverConfirmRequest,
     TakeoverConfirmResult as TakeoverConfirmResult,
@@ -225,8 +230,8 @@ class GatewayService:
             raise
         return cls(app)
 
-    async def stop(self, grace_s: float = 5.0) -> None:
-        await self._app.stop(grace_s=grace_s)
+    async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport:
+        return await self._app.stop(grace_s=grace_s, external_errors=external_errors)
 
     @property
     def strategy_registry(self) -> StrategyRegistry:
@@ -248,6 +253,81 @@ class GatewayService:
     def cancel_jobs(self) -> CancelJobExecutor:
         return self._app.cancel_jobs
 
+    @property
+    def spm(self) -> StrategyProcessManager:
+        return self._app.spm
+
+    def begin_spm_shutdown(self) -> None:
+        """Synchronous shutdown fence for ``StrategyProcessManager`` (§2.3)."""
+        self._app.spm.begin_shutdown()
+
+    def strategy_procs_overview(self) -> list[StrategyProcView]:
+        """Read-only overview of all managed strategy processes."""
+        return self._app.spm.overview()
+
+    async def start_strategy(
+        self,
+        sid: str,
+        *,
+        target_rev: int | None = None,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+    ) -> StrategyProcView:
+        return await self._app.spm.start_strategy(
+            sid,
+            target_rev=target_rev,
+            expected_rev=expected_rev,
+            expected_run_id=expected_run_id,
+            actor=actor,
+        )
+
+    async def stop_strategy(
+        self,
+        sid: str,
+        *,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        reason: str = "manual_stop",
+    ) -> StrategyProcView:
+        return await self._app.spm.stop_strategy(
+            sid,
+            expected_rev=expected_rev,
+            expected_run_id=expected_run_id,
+            actor=actor,
+            reason=reason,
+        )
+
+    async def restart_strategy(
+        self,
+        sid: str,
+        *,
+        target_rev: int | None = None,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        reason: str = "restart",
+    ) -> StrategyProcView:
+        return await self._app.spm.restart_strategy(
+            sid,
+            target_rev=target_rev,
+            expected_rev=expected_rev,
+            expected_run_id=expected_run_id,
+            actor=actor,
+            reason=reason,
+        )
+
+    async def restore_last_run(self, *, actor: str) -> list[str]:
+        return await self._app.spm.restore_last_run(actor=actor)
+
+    async def run_auto_restore(self, *, web_ready: bool) -> list[str]:
+        """Run automatic boot restore when all 7 gate checks pass and Web is listening (B8-01)."""
+        return await self._app.spm.run_auto_restore(web_ready=web_ready)
+
+    async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport:
+        return await self._app.spm.stop_all(grace_s=grace_s)
+
     def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult:
         """Validate and commit strategy takeover confirmation (R§5.1, R3 sign-off rule ②)."""
         return self._app.takeover.confirm_takeover(req)
@@ -257,8 +337,31 @@ class GatewayService:
         return self._app.cancel_jobs.safe_to_shutdown()
 
     def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None:
-        """Bind active northbound session to ``TakeoverRegistry`` without resetting ``t0``."""
+        """Bind active northbound session to ``TakeoverRegistry`` without resetting ``t0``.
+
+        Also advances ``restorable_rev`` automatically for ``paper``/``observe`` strategies on first active
+        session (guarded by ``run_id`` for managed strategies, §9.3, B8-01).
+        """
         self._app.takeover.on_session_active(strategy_id, session_id)
+        if self._app.db.safe_mode:
+            return
+        snap = self._app.strategy_registry.generation.strategies.get(strategy_id)
+        if (
+            snap is not None
+            and snap.state == "ACTIVE"
+            and snap.effective_rev is not None
+            and snap.effective_config is not None
+            and snap.effective_config.mode in ("paper", "observe")
+            and snap.restorable_rev != snap.effective_rev
+        ):
+            exp_run = snap.desired.run_id if snap.effective_config.kind == "managed" else None
+            if snap.effective_config.kind != "managed" or exp_run is not None:
+                try:
+                    self._app.strategy_registry.mark_restorable(
+                        strategy_id, rev=snap.effective_rev, expected_run_id=exp_run
+                    )
+                except GatewayError:
+                    pass
 
     def on_strategy_session_closed(self, strategy_id: str, session_id: str, *, stopping: bool = False) -> None:
         """Detach closed northbound session from ``TakeoverRegistry`` and arm ``t0`` if open orders exist."""

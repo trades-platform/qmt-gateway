@@ -831,11 +831,15 @@ class StrategyRegistry:
         self._refresh_in_memory_generation()
         return secret, ver
 
-    def revoke_ephemeral_secret(self, sid: str) -> None:
-        """Invalidate the current per-run secret of a managed strategy immediately."""
-        if sid in self._ephemeral_keys:
-            del self._ephemeral_keys[sid]
-            self._refresh_in_memory_generation()
+    def revoke_ephemeral_secret(self, sid: str, *, expected_version: int | None = None) -> None:
+        """Invalidate the current per-run secret of a managed strategy (optionally guarded by ``expected_version``)."""
+        cur = self._ephemeral_keys.get(sid)
+        if cur is None:
+            return
+        if expected_version is not None and cur[1] != expected_version:
+            return
+        del self._ephemeral_keys[sid]
+        self._refresh_in_memory_generation()
 
     def _refresh_in_memory_generation(self) -> None:
         """Rebuild generation from DB without opening a write transaction (used when ephemeral keys change)."""
@@ -1629,8 +1633,14 @@ class StrategyRegistry:
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 
-    def mark_restorable(self, sid: str, *, rev: int) -> None:
-        """Advance ``restorable_rev`` once ``rev`` becomes ready (only if ``effective_rev == rev``)."""
+    def mark_restorable(
+        self,
+        sid: str,
+        *,
+        rev: int,
+        expected_run_id: str | None = None,
+    ) -> None:
+        """Advance ``restorable_rev`` once ``rev`` is ready (guarded by ``effective_rev`` and optional ``run_id``)."""
         self._require_writable()
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
@@ -1641,6 +1651,10 @@ class StrategyRegistry:
                 raise GatewayError(E_NOT_FOUND, f"strategy {sid} not found")
             if row["effective_rev"] != rev:
                 raise GatewayError(E_CONFLICT, "cannot mark non-effective revision as restorable")
+            if expected_run_id is not None:
+                drow = uow.execute("SELECT run_id FROM strategy_desired WHERE sid = ?", (sid,)).fetchone()
+                if drow is None or drow["run_id"] != expected_run_id:
+                    raise GatewayError(E_CONFLICT, "stale run_id cannot advance restorable_rev")
             if row["restorable_rev"] == rev:
                 return
             uow.execute(
