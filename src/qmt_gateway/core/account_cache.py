@@ -30,9 +30,11 @@ class _AccountCacheEntry:
     asset: StockAsset | CreditAsset | None = None
     asset_obs_us: int = 0
     asset_req_start_us: int = 0
+    asset_link_epoch: int | None = None
     positions: dict[str, Position] = field(default_factory=dict)
     positions_obs_us: int = 0
     positions_req_start_us: int = 0
+    positions_link_epoch: int | None = None
     has_position_snapshot: bool = False
     full_snapshot_req_start_us: int = 0
     full_snapshot_link_epoch: int | None = None
@@ -181,11 +183,22 @@ class AccountCache:
         self._alerts = alerts
         self._entries: dict[str, _AccountCacheEntry] = {}
         self._rpc_caller: AgentRpcCaller | None = None
+        self._link_epoch_lookup: Callable[[str], int | None] | None = None
         # (account_id, kind) -> cache-owned refresh task shared by every concurrent caller (single-flight).
         self._inflight: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
-    def set_rpc_caller(self, caller: AgentRpcCaller) -> None:
+    def set_rpc_caller(
+        self,
+        caller: AgentRpcCaller,
+        *,
+        link_epoch_lookup: Callable[[str], int | None] | None = None,
+    ) -> None:
         self._rpc_caller = caller
+        if link_epoch_lookup is not None:
+            self._link_epoch_lookup = link_epoch_lookup
+
+    def _current_link_epoch(self, agent_id: str) -> int | None:
+        return self._link_epoch_lookup(agent_id) if self._link_epoch_lookup is not None else None
 
     async def _single_flight(self, account_id: str, kind: str, fetch: Callable[[], Awaitable[_T]]) -> _T:
         """Coalesce concurrent refreshes of one ``(account_id, kind)`` into one Agent request.
@@ -272,10 +285,12 @@ class AccountCache:
             e.asset = asset
             e.asset_obs_us = obs_us
             e.asset_req_start_us = start_us
+            e.asset_link_epoch = link_epoch
         if positions is not None:
             e.positions = {p.symbol: p for p in positions}
             e.positions_obs_us = obs_us
             e.positions_req_start_us = start_us
+            e.positions_link_epoch = link_epoch
             e.has_position_snapshot = True
         if asset is not None and positions is not None:
             e.full_snapshot_req_start_us = start_us
@@ -420,7 +435,9 @@ class AccountCache:
         if "account" in res_acc:
             dto_acc = msgspec.convert(res_acc["account"], BrokerAccountDTO, strict=False)
             self.update_asset(acct, dto_acc)
-            self._entry(acct.account_id).asset_req_start_us = asset_start
+            ea = self._entry(acct.account_id)
+            ea.asset_req_start_us = asset_start
+            ea.asset_link_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
             got_asset = True
         if include_debts and isinstance(res_acc.get("debts"), list) and not res_acc.get("debts_degraded"):
             debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res_acc["debts"]]
@@ -432,14 +449,17 @@ class AccountCache:
         self.replace_positions(acct, pos_dtos)
         e = self._entry(acct.account_id)
         e.positions_req_start_us = pos_start
+        eff_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
+        e.positions_link_epoch = eff_epoch
         if got_asset:
             e.full_snapshot_req_start_us = min(asset_start, pos_start)
-            e.full_snapshot_link_epoch = link_epoch
+            e.full_snapshot_link_epoch = eff_epoch
             e.full_snapshot_trading_day = self._clock.trading_day()
 
     async def _fetch_asset(self, acct: AccountRef) -> None:
         assert self._rpc_caller is not None
         req_start = self._clock.now_us()
+        link_ep = self._current_link_epoch(acct.agent_id)
         res = await self._rpc_caller(
             acct,
             "query_account",
@@ -447,7 +467,10 @@ class AccountCache:
         )
         dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
         self.update_asset(acct, dto)
-        self._entry(acct.account_id).asset_req_start_us = req_start
+        e = self._entry(acct.account_id)
+        e.asset_req_start_us = req_start
+        if link_ep is not None:
+            e.asset_link_epoch = link_ep
         if (
             acct.account_type is AccountType.CREDIT
             and isinstance(res.get("debts"), list)
@@ -458,10 +481,14 @@ class AccountCache:
     async def _fetch_positions(self, acct: AccountRef) -> list[Position]:
         assert self._rpc_caller is not None
         req_start = self._clock.now_us()
+        link_ep = self._current_link_epoch(acct.agent_id)
         res = await self._rpc_caller(acct, "query_positions", {})
         pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res.get("positions", [])]
         out = self.replace_positions(acct, pos_dtos)
-        self._entry(acct.account_id).positions_req_start_us = req_start
+        e = self._entry(acct.account_id)
+        e.positions_req_start_us = req_start
+        if link_ep is not None:
+            e.positions_link_epoch = link_ep
         return out
 
     async def _fetch_debts(self, acct: AccountRef) -> list[CreditDebt]:

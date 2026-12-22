@@ -41,6 +41,8 @@ FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "qmt_gateway.northbound",
     "qmt_gateway.web",
     "qmt_gateway.__main__",
+    "qgw_strategy",
+    "strategies",
 )
 ALLOWED_THIRD_PARTY: frozenset[str] = frozenset({"msgspec"})
 OPTIONAL_THIRD_PARTY_BY_MODULE: dict[str, frozenset[str]] = {

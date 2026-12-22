@@ -1,6 +1,6 @@
 """Northbound RPC method catalog (design D16/D17, doc §20.9).
 
-Static, canonical table of the 26 northbound methods: params/result DTOs, permission class, priority lane, whether
+Static, canonical table of the 32 northbound methods: params/result DTOs, permission class, priority lane, whether
 the call may reach an Agent, the southbound concurrency class and whether the method has side effects. Below the
 table, :class:`NbRpcDispatcher` (admission → permission → strict decode → cross-field checks → account scope →
 handler in a hub-owned task → encode) consults only this table and an explicit per-method handler map (no
@@ -38,6 +38,7 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.oms import OrderQuery, TradeQuery
 from qmt_gateway.core.quotes import MarketDataQuery
+from qmt_gateway.service import TakeoverConfirmRequest, UnresolvedIntentItem
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.domain.discovery import mask_broker_account
 from qmt_gateway.domain.enums import AccountReadiness, AccountType
@@ -273,6 +274,28 @@ _SPECS: tuple[NbMethodSpec, ...] = (
         "account_discovery_overview",
         "catalog",
     ),
+    NbMethodSpec(
+        "get_session_policy",
+        w.GetSessionPolicyParams,
+        w.GetSessionPolicyResultDTO,
+        "get_session_policy",
+        "any",
+    ),
+    NbMethodSpec(
+        "get_allocation",
+        w.GetAllocationParams,
+        w.GetAllocationResultDTO,
+        "get_allocation_view",
+        "read",
+    ),
+    NbMethodSpec(
+        "confirm_takeover",
+        w.ConfirmTakeoverParams,
+        w.ConfirmTakeoverResultDTO,
+        "confirm_takeover",
+        "trade",
+        side_effect=True,
+    ),
 )
 
 NB_METHODS: Mapping[str, NbMethodSpec] = MappingProxyType({s.name: s for s in _SPECS})
@@ -444,6 +467,9 @@ class NbRpcDispatcher:
                 "sys.ping": self._sys_ping,
                 "get_account_mappings": self._get_account_mappings,
                 "get_discovered_accounts": self._get_discovered_accounts,
+                "get_session_policy": self._get_session_policy,
+                "get_allocation": self._get_allocation,
+                "confirm_takeover": self._confirm_takeover,
             }
         )
         assert set(self._handlers) == set(NB_METHODS)
@@ -516,6 +542,11 @@ class NbRpcDispatcher:
         if isinstance(params, w.CancelOrderParams):
             if (params.order_uid is None) == (params.client_order_id is None):
                 raise invalid_param("order_uid")
+        elif isinstance(params, w.QueryOrdersParams):
+            if params.after_uid is not None and params.client_order_ids is not None:
+                raise invalid_param("after_uid")
+            if (params.after_uid is not None or params.client_order_ids is not None) and params.offset != 0:
+                raise invalid_param("offset")
         elif isinstance(params, w.GetMarketDataParams):
             if params.count == 0:
                 raise invalid_param("count")
@@ -535,6 +566,10 @@ class NbRpcDispatcher:
         acc = getattr(params, "account_id", None)
         if isinstance(acc, str) and acc not in s.accounts:
             raise GatewayError(E_FORBIDDEN, "forbidden")
+        if isinstance(params, w.ConfirmTakeoverParams):
+            for item in params.unresolved:
+                if item.account_id not in s.accounts:
+                    raise GatewayError(E_FORBIDDEN, "forbidden")
 
     def error_for(self, spec: NbMethodSpec, exc: GatewayError) -> ErrorBody:
         """Wire error of a method: fixed text + whitelisted data; ``E_INVALID_PARAM.field`` only names a parameter of
@@ -738,6 +773,8 @@ class NbRpcDispatcher:
             price_e4=p.price_e4,
             protect_price_e4=p.protect_price_e4,
             tags=p.tags,
+            takeover_id=p.takeover_id,
+            takeover_round=p.round,
         )
         res = await self.hub.service.place_order(self._ctx(s), cmd)
         return w.PlaceOrderResultDTO(order=res.order, ack_seq=res.ack_seq, duplicate=res.duplicate)
@@ -797,8 +834,17 @@ class NbRpcDispatcher:
             states=list(p.states) if p.states else None,
             limit=p.limit,
             offset=p.offset,
+            after_uid=p.after_uid,
+            client_order_ids=list(p.client_order_ids) if p.client_order_ids is not None else None,
+            include_unproven=p.include_unproven,
         )
-        return w.QueryOrdersResultDTO(orders=await self.hub.service.query_orders(self._ctx(s), q))
+        orders = await self.hub.service.query_orders(self._ctx(s), q)
+        as_of = None
+        if p.after_uid is not None or p.client_order_ids is not None:
+            assert s.strategy_id is not None
+            accs = [p.account_id] if p.account_id is not None else list(s.accounts)
+            as_of = self.hub.service.query_orders_as_of(accs, s.strategy_id)
+        return w.QueryOrdersResultDTO(orders=orders, as_of=as_of)
 
     async def _query_trades(self, s: NbSession, p: w.QueryTradesParams) -> w.QueryTradesResultDTO:
         q = TradeQuery(
@@ -820,9 +866,26 @@ class NbRpcDispatcher:
             asset = await self.call_southbound(
                 s, NB_METHODS["get_asset"], lambda: svc.get_asset(ctx, p.account_id, max_age)
             )
+        req_start_us: int | None = None
+        link_epoch: int | None = None
+        stale: bool | None = None
+        if p.with_req_start:
+            req_start_us, link_epoch, stale = svc.snapshot_meta(p.account_id, "asset", max_age)
         if isinstance(asset, CreditAsset):
-            return w.GetAssetResultDTO(account_type=AccountType.CREDIT, credit=asset)
-        return w.GetAssetResultDTO(account_type=AccountType(asset.account_type), stock=asset)
+            return w.GetAssetResultDTO(
+                account_type=AccountType.CREDIT,
+                credit=asset,
+                req_start_us=req_start_us,
+                link_epoch=link_epoch,
+                stale=stale,
+            )
+        return w.GetAssetResultDTO(
+            account_type=AccountType(asset.account_type),
+            stock=asset,
+            req_start_us=req_start_us,
+            link_epoch=link_epoch,
+            stale=stale,
+        )
 
     async def _get_positions(self, s: NbSession, p: w.GetPositionsParams) -> w.GetPositionsResultDTO:
         ctx, svc = self._ctx(s), self.hub.service
@@ -832,7 +895,17 @@ class NbRpcDispatcher:
             rows = await self.call_southbound(
                 s, NB_METHODS["get_positions"], lambda: svc.get_positions(ctx, p.account_id, max_age)
             )
-        return w.GetPositionsResultDTO(positions=list(rows))
+        req_start_us: int | None = None
+        link_epoch: int | None = None
+        stale: bool | None = None
+        if p.with_req_start:
+            req_start_us, link_epoch, stale = svc.snapshot_meta(p.account_id, "positions", max_age)
+        return w.GetPositionsResultDTO(
+            positions=list(rows),
+            req_start_us=req_start_us,
+            link_epoch=link_epoch,
+            stale=stale,
+        )
 
     async def _get_debts(self, s: NbSession, p: w.GetDebtsParams) -> w.GetDebtsResultDTO:
         ctx, svc = self._ctx(s), self.hub.service
@@ -1093,3 +1166,58 @@ class NbRpcDispatcher:
             for i in sorted(ov.items, key=lambda x: (x.agent_id, x.discovery_id))
         ]
         return w.GetDiscoveredAccountsResultDTO(agents=agents, items=items, server_us=ov.server_us)
+
+    async def _get_session_policy(
+        self, s: NbSession, p: w.GetSessionPolicyParams
+    ) -> w.GetSessionPolicyResultDTO:
+        assert s.strategy_id is not None
+        return self.hub.service.get_session_policy(s.strategy_id, s.accounts, with_config=p.with_config)
+
+    async def _get_allocation(self, s: NbSession, p: w.GetAllocationParams) -> w.GetAllocationResultDTO:
+        assert s.strategy_id is not None
+        return self.hub.service.get_allocation_view(
+            self._ctx(s), p.account_id, owner=p.owner if p.owner is not None else s.strategy_id
+        )
+
+    async def _confirm_takeover(
+        self, s: NbSession, p: w.ConfirmTakeoverParams
+    ) -> w.ConfirmTakeoverResultDTO:
+        assert s.strategy_id is not None
+        req = TakeoverConfirmRequest(
+            carrying_session_id=s.session_id,
+            strategy_id=s.strategy_id,
+            session_id=p.session_id,
+            takeover_id=p.takeover_id,
+            run_id=p.run_id,
+            basis=p.basis,
+            adopt_uids=p.adopt_uids,
+            unresolved=[
+                UnresolvedIntentItem(
+                    client_order_id=u.client_order_id,
+                    account_id=u.account_id,
+                    symbol=u.symbol,
+                    side=u.side,
+                    qty=u.qty,
+                    price_e4=u.price_e4,
+                )
+                for u in p.unresolved
+            ],
+            unresolved_total=p.unresolved_total,
+            batch_seq=p.batch_seq,
+        )
+        res = self.hub.service.confirm_takeover(req)
+        return w.ConfirmTakeoverResultDTO(
+            accepted=res.accepted,
+            reason=res.reason,
+            takeover_id=res.takeover_id,
+            round=res.round,
+            missing_uids=list(res.missing_order_uids[:100]),
+            missing_count=len(res.missing_order_uids),
+            intents=[
+                w.TakeoverIntentStatusDTO(client_order_id=cid, state="OPEN")
+                for cid in res.unresolved_cids[:100]
+            ],
+            collected_unresolved=res.collected_unresolved,
+            unresolved_total=res.unresolved_total,
+            replayed=res.replayed,
+        )

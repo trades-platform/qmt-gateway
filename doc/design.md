@@ -2770,6 +2770,10 @@ class GatewayService:
     def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None: ...   # 北向会话激活同步（v3）
     def on_strategy_session_closed(self, strategy_id: str, session_id: str, *, stopping: bool = False) -> None: ...  # 北向会话断开同步（v3）
     def bind_shutdown_grace_probe(self, probe: Callable[[], list[str]]) -> None: ...       # 绑定断线宽限期停机探针（v3）
+    def get_session_policy(self, strategy_id: str, accounts: Collection[str], *, with_config: bool = False) -> GetSessionPolicyResultDTO: ...  # 会话策略与有效日历（v3）
+    def get_allocation_view(self, ctx: CallerContext, account_id: str, *, owner: str | None = None) -> GetAllocationResultDTO: ...  # 共享分账只读视图（v3）
+    def query_orders_as_of(self, accounts: Collection[str], strategy_id: str) -> dict[str, QueryOrdersAsOfDTO]: ...  # 查单水位快照（v3）
+    def snapshot_meta(self, account_id: str, kind: Literal["asset", "positions"], max_age_ms: int) -> tuple[int | None, int | None, bool]: ...  # 快照前置采样元数据（v3）
     def config_generation(self) -> ConfigGeneration: ...   # 当前已发布不可变配置代（v3）
     def is_workbench_account_forbidden(self, account_id: str) -> bool: ...  # Workbench 下单禁入预检（v3）
     @property
@@ -3921,6 +3925,7 @@ systemctl start qmt-gateway
 | T-NB-ZMQ-70 | E2E | CURVE `zmq+tcp` 下单/撤单/断线补发/全量重放 + `tls://` 主通道加 CURVE `split` 行情通道端到端 | 通过 |
 | T-NB-QCH-30 | Perf | 1000 个 `split` 会话 × 300 symbol 扇出发布端 CPU ≤ 同规模 `multiplexed` | 通过 |
 | T-NB-CAT-01..06 | C | 北向只读账户目录：`01` 缺 `allow_account_catalog` 解码前 `E_FORBIDDEN`、`02` 全部 7 个管理/写门面方法不在北向表（`E_METHOD_NOT_FOUND`）、`03` 授权会话查映射与发现（掩码/无 PII/`in_scope`/排序/过滤）、`04` `in_scope=false` 账户仍禁交易与查询且只读零变更、`05` `SAFE_MODE` 照常读与非法 `status`/`agent_id` 回 `E_INVALID_PARAM`、`06` SDK 端到端往返与旧服务端 `E_METHOD_NOT_FOUND` | 通过 |
+| T-NB-STR-01..06 | C | 策略托管与分账北向增量（29→32）：`01` `get_session_policy`（含 `with_config` 脱敏投影与只读/paper 会话）、`02` `get_allocation`（自有/`observe_all`/`UNASSIGNED` 纯内存读）、`03` `confirm_takeover`（承载会话强绑定、分批 `unresolved_total`、R3 规则②与 `place_order(takeover_id)`）、`04` `query_orders`（`after_uid` 升序/`client_order_ids`/`include_unproven`/`as_of` 与旧请求逐字节一致）、`05` `get_asset`/`get_positions`（`with_req_start` 与旧请求逐字节一致）、`06` SDK 协商账户模式（`accounts=None`、`session_info`、`last_end` 与移除账户 `last_seq_map` 内部单次静默重试不改 `last_end`） | 通过 |
 
 ---
 
@@ -4728,14 +4733,14 @@ stateDiagram-v2
 
 | `m` | `p`（括号内为约束与默认值） | 类别 | Agent / 南向 | 副作用 | 结果 `p` |
 |---|---|---|---|---|---|
-| `place_order` | `account_id, client_order_id(^[A-Za-z0-9_.:-]{1,64}$), biz, symbol?, qty?(≥1), amount_e4?(≥1), price_type="LIMIT", price_e4?(≥1), protect_price_e4?(≥1), tags?(≤8 项，键值各 ≤32)` | trade | — | ✔ | `{order, ack_seq?, duplicate}` |
+| `place_order` | `account_id, client_order_id(^[A-Za-z0-9_.:-]{1,64}$), biz, symbol?, qty?(≥1), amount_e4?(≥1), price_type="LIMIT", price_e4?(≥1), protect_price_e4?(≥1), tags?(≤8 项，键值各 ≤32), takeover_id?, round?` | trade | — | ✔ | `{order, ack_seq?, duplicate}` |
 | `cancel_order` | `account_id, order_uid?(≥1), client_order_id?, client_cancel_id?`（`order_uid` 与 `client_order_id` 恰给其一） | trade·优先 | — | ✔ | `{cancel_uid, order, cancel_state, ack_seq?}` |
 | `cancel_all` | `account_id?, symbol?` | trade·优先 | — | ✔ | `{cancelled:[{order_uid, cancel_uid, cancel_state}], cancelled_count, skipped, truncated}` |
 | `get_order` | `order_uid(≥1)` | read | — | — | `{order}` |
-| `query_orders` | `account_id?, strategy_id?, symbol?, trading_day?(YYYYMMDD), states?(≤16), limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{orders}` |
+| `query_orders` | `account_id?, strategy_id?, symbol?, trading_day?(YYYYMMDD), states?(≤16), limit(1..1000)=100, offset(0..100000)=0, after_uid?(≥0), client_order_ids?(1..100 项), include_unproven=false` | read | — | — | `{orders, as_of?}` |
 | `query_trades` | `account_id?, order_uid?, strategy_id?, symbol?, trading_day?, limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{trades}` |
-| `get_asset` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{account_type, stock?, credit?}` |
-| `get_positions` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{positions}` |
+| `get_asset` | `account_id, max_age_ms(0..86400000)=1000, with_req_start=false` | read | ✔ / light | — | `{account_type, stock?, credit?, req_start_us?, link_epoch?, stale?}` |
+| `get_positions` | `account_id, max_age_ms(0..86400000)=1000, with_req_start=false` | read | ✔ / light | — | `{positions, req_start_us?, link_epoch?, stale?}` |
 | `get_debts` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{debts}` |
 | `get_account_status` | `{}` | read | — | — | `{accounts:[AccountStatusDTO]}` |
 | `read_events` | `account_id, after_seq(0..2^63-1), limit(1..500)=500, owner?` | read | — | — | `{events:[{account_id, seq, pseq, own?, type, order_uid?, ts_us, payload}]}` |
@@ -4757,6 +4762,9 @@ stateDiagram-v2
 | `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
 | `get_account_mappings` | `include_revoked=false, agent_id?(1..64)` | catalog | — | — | `{mappings, server_us}` |
 | `get_discovered_accounts` | `status∈{pending,ignored,approved,all}="pending", agent_id?(1..64)` | catalog | — | — | `{agents, items, server_us}` |
+| `get_session_policy` | `with_config=false` | any | — | — | `{cancel_on_disconnect, disconnect_grace_ms, duplicate_session, takeover_required, managed, session_guard, account_modes, daily_actions_limited, effective_calendar, config_rev?, config?}` |
+| `get_allocation` | `account_id, owner?` | read | — | — | `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason?, cash_e4, reserved_cash_e4, free_cash_e4, frozen, unproven, positions}` |
+| `confirm_takeover` | `session_id(1..64), takeover_id, run_id?(1..64), basis={}, adopt_uids(≤2000)=[], unresolved(≤100)=[], unresolved_total=0, batch_seq(≥1)=1` | trade | — | ✔ | `{accepted, reason?, takeover_id, round, missing_uids, missing_count, intents, collected_unresolved, unresolved_total, replayed}` |
 
 - **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`，`catalog` 需 `allow_account_catalog`——三者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。`catalog` 类严格只读，且仅作用于两个目录方法（`AccountMappingDTO`/`DiscoveredAccountDTO`/`DiscoveryAgentDTO` 允许 `agent_id` 作为目录控制面关联键的唯一窄豁免，资金号一律掩码，不含操作者/IP/UA/备注/他策略 id）；`catalog` 能力不扩大 `allowed_accounts`，对 `in_scope=false` 账户的交易或资金/持仓/事件查询仍返回 `E_FORBIDDEN`。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
 - **字符串参数**：`account_id` 匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`，`strategy_id`/`owner` 匹配策略正则，`symbol` 1–32 字符；越界一律 `E_INVALID_PARAM{field}`。

@@ -291,7 +291,12 @@ class GatewayApp:
             )
 
             # Cross-wire callbacks
-            self.cache.set_rpc_caller(self.agents.call_account)
+            self.cache.set_rpc_caller(
+                self.agents.call_account,
+                link_epoch_lookup=lambda aid: (
+                    lnk.link_epoch if (lnk := self.agents.current_link(aid)) is not None else None
+                ),
+            )
             self.quotes.bind_agent_bridge(
                 rpc_caller=self.agents.call_agent,
                 is_agent_ready=self.agents.is_agent_ready,

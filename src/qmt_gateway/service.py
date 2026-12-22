@@ -28,7 +28,7 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.agent_manager import AccountStatusEvent as AccountStatusEvent
 from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
-from qmt_gateway.core.allocation import AllocationEngine as AllocationEngine
+from qmt_gateway.core.allocation import UNASSIGNED_OWNER, AllocationEngine as AllocationEngine, derive_unassigned
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.cancel_jobs import (
     CancelJobExecutor as CancelJobExecutor,
@@ -65,6 +65,7 @@ from qmt_gateway.core.quotes import (
 )
 from qmt_gateway.core.reconciler import ReconResult as ReconResult
 from qmt_gateway.core.risk import RiskContrib
+from qmt_gateway.domain import nb_wire as nb_w
 from qmt_gateway.domain.discovery import (
     AccountMappingInfo,
     ApproveDiscoveredCmd,
@@ -267,6 +268,277 @@ class GatewayService:
         """Expose northbound disconnect/startup grace timers to ``safe_to_shutdown``."""
         self._app.cancel_jobs.bind_grace_probe(probe)
 
+    def get_session_policy(
+        self,
+        strategy_id: str,
+        accounts: Collection[str],
+        *,
+        with_config: bool = False,
+    ) -> nb_w.GetSessionPolicyResultDTO:
+        """Return session policy, per-account mode/limits, effective calendar, and optional redacted config (B6)."""
+        gen = self._app.strategy_registry.generation
+        snap = gen.strategies.get(strategy_id)
+        pub = gen.published_strategies.get(strategy_id)
+        cfg = pub.config if pub is not None else (snap.effective_config if snap is not None else None)
+        risk_cfg = self._app.config.risk
+
+        account_modes: dict[str, nb_w.AccountPolicyDTO] = {}
+        daily_limited: dict[str, bool] = {}
+        for acc_id in sorted(accounts):
+            aa = gen.alloc_accounts.get(acc_id)
+            mode: nb_w.AccountPolicyModeLit = "none"
+            if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
+                mode = "shared"
+            elif any(
+                p.config.exclusive_accounts and acc_id in p.config.allowed_accounts
+                for p in gen.published_strategies.values()
+            ):
+                mode = "exclusive"
+            acc_risk = risk_cfg.accounts.get(acc_id)
+            is_limited = acc_risk is not None and acc_risk.max_daily_actions is not None
+            self_trade_on = (
+                (aa is not None and aa.state == "ACTIVE" and aa.config.self_trade != "off")
+                or risk_cfg.self_trade.mode != "off"
+            )
+            account_modes[acc_id] = nb_w.AccountPolicyDTO(
+                mode=mode,
+                self_trade=self_trade_on,
+                daily_actions_limited=is_limited,
+            )
+            daily_limited[acc_id] = is_limited
+
+        ec = self._app.calendar.effective_calendar()
+        cal_dto = nb_w.EffectiveCalendarDTO(
+            trading_day=ec.trading_day,
+            is_trading_day=ec.is_trading_day,
+            order_windows=list(ec.order_windows),
+            no_cancel_windows=list(ec.no_cancel_windows),
+            ts_us=ec.ts_us,
+        )
+        config_rev = snap.effective_rev if snap is not None else None
+        config_dict = cfg.to_dict() if (with_config and cfg is not None) else None
+        return nb_w.GetSessionPolicyResultDTO(
+            cancel_on_disconnect=cfg.cancel_on_disconnect if cfg is not None else False,
+            disconnect_grace_ms=cfg.disconnect_grace_ms if cfg is not None else 0,
+            duplicate_session=cfg.duplicate_session if cfg is not None else "reject",
+            takeover_required=cfg.takeover_required if cfg is not None else False,
+            managed=(cfg.kind == "managed") if cfg is not None else False,
+            session_guard=risk_cfg.session_guard,
+            account_modes=account_modes,
+            daily_actions_limited=daily_limited,
+            effective_calendar=cal_dto,
+            config_rev=config_rev,
+            config=config_dict,
+        )
+
+    def get_allocation_view(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        *,
+        owner: str | None = None,
+    ) -> nb_w.GetAllocationResultDTO:
+        """Pure DB/memory read of a shared-account allocation view (never contacts an Agent, alloc §8.2)."""
+        ctx.check_account(account_id)
+        if ctx.allowed_owners is not None and len(ctx.allowed_owners) == 1:
+            caller_sid = next(iter(ctx.allowed_owners))
+        else:
+            caller_sid = ctx.caller_id.split(":", 1)[-1] if ":" in ctx.caller_id else ctx.caller_id
+        target_owner = owner if owner is not None else caller_sid
+        if target_owner != caller_sid and not ctx.observe_all:
+            raise GatewayError(E_FORBIDDEN, "forbidden")
+
+        gen = self._app.strategy_registry.generation
+        aa = gen.alloc_accounts.get(account_id)
+        if aa is None:
+            raise GatewayError(E_NOT_FOUND, f"account {account_id} does not have allocation enabled")
+
+        now_us = self._app.clock.now_us()
+        tday = self._app.clock.trading_day()
+        alloc = self._app.allocation
+        conn = self._app.db.conn
+
+        # Determine readiness & not_ready_reason (§6.1, N1/N2)
+        ready = True
+        not_ready_reason: str | None = None
+        if aa.state == "ENABLING":
+            ready = False
+            not_ready_reason = "alloc_enable_pending"
+        elif aa.state == "DISABLING":
+            ready = False
+            not_ready_reason = "alloc_disable_pending"
+        elif aa.state != "ACTIVE":
+            ready = False
+            not_ready_reason = f"alloc_{aa.state.lower()}"
+        elif target_owner != UNASSIGNED_OWNER and (
+            (own_snap := aa.owners.get(target_owner)) is not None
+            and (own_snap.state == "RETIRED" or own_snap.trade_suspended)
+        ):
+            ready = False
+            not_ready_reason = "owner_retired"
+        elif aa.account_day != tday:
+            ready = False
+            not_ready_reason = "account_day_pending"
+        else:
+            acct_ref = self._app.router.get(account_id)
+            link = self._app.agents.current_link(acct_ref.agent_id)
+            max_age_us = aa.config.snapshot_max_age_s * 1_000_000
+            if link is None or not self._app.cache.has_complete_snapshot(
+                account_id, link_epoch=link.link_epoch, max_age_us=max_age_us
+            ):
+                ready = False
+                not_ready_reason = "snapshot_stale"
+
+        # Owner event watermark
+        if target_owner == UNASSIGNED_OWNER:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM account_events WHERE account_id = ?", (account_id,)
+            ).fetchone()
+        else:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM account_events WHERE account_id = ? AND owner_strategy_id = ?",
+                (account_id, target_owner),
+            ).fetchone()
+        owner_seq = int(seq_row[0]) if seq_row is not None else 0
+
+        freezes = [
+            nb_w.AllocFreezeDTO(symbol=f.symbol, reason=f.reason, side=f.side, ts_us=f.ts_us)
+            for f in alloc.list_freezes(account_id)
+        ]
+
+        unproven: list[nb_w.AllocUnprovenDTO] = []
+        for o in self._app.oms.orders.values():
+            if o.account_id != account_id or o.unproven_qty <= 0:
+                continue
+            if target_owner != UNASSIGNED_OWNER and o.strategy_id != target_owner:
+                continue
+            unproven.append(
+                nb_w.AllocUnprovenDTO(
+                    order_uid=o.order_uid,
+                    symbol=o.symbol,
+                    side=o.side.value,
+                    unproven_qty=o.unproven_qty,
+                    reason=o.unproven_reason,
+                )
+            )
+        unproven.sort(key=lambda u: u.order_uid)
+
+        if target_owner == UNASSIGNED_OWNER:
+            phys_snap = self._app.cache.build_physical_snapshot(account_id)
+            if phys_snap is None:
+                return nb_w.GetAllocationResultDTO(
+                    account_id=account_id,
+                    owner=UNASSIGNED_OWNER,
+                    owner_version=0,
+                    owner_seq=owner_seq,
+                    ts_us=now_us,
+                    account_day=aa.account_day,
+                    ready=False,
+                    not_ready_reason=not_ready_reason or "snapshot_stale",
+                    cash_e4=0,
+                    reserved_cash_e4=0,
+                    free_cash_e4=0,
+                    frozen=freezes,
+                    unproven=unproven,
+                    positions=[],
+                )
+            uv = derive_unassigned(alloc.list_owners(account_id), alloc.list_positions(account_id), phys_snap)
+            cash_e4 = uv.u_cash_e4 if uv.u_cash_e4 is not None else 0
+            pos_dtos = [
+                nb_w.AllocPositionDTO(
+                    symbol=sym,
+                    total_qty=uv.u_qty.get(sym, 0),
+                    sellable_qty=uv.u_sell.get(sym, 0),
+                    reserved_sell_qty=0,
+                    free_sellable_qty=uv.u_sell.get(sym, 0),
+                    cost_e4=0,
+                )
+                for sym in sorted(set(uv.u_qty) | set(uv.u_sell))
+            ]
+            return nb_w.GetAllocationResultDTO(
+                account_id=account_id,
+                owner=UNASSIGNED_OWNER,
+                owner_version=0,
+                owner_seq=owner_seq,
+                ts_us=now_us,
+                account_day=aa.account_day,
+                ready=ready,
+                not_ready_reason=not_ready_reason,
+                cash_e4=cash_e4,
+                reserved_cash_e4=0,
+                free_cash_e4=cash_e4,
+                frozen=freezes,
+                unproven=unproven,
+                positions=pos_dtos,
+            )
+
+        ol = alloc.get_owner(account_id, target_owner)
+        if ol is None:
+            raise GatewayError(E_NOT_FOUND, f"owner {target_owner} not found on shared account {account_id}")
+        res_cash = alloc.reserved_cash_e4(account_id, target_owner)
+        pos_list = []
+        for p in alloc.list_positions(account_id, owner=target_owner):
+            res_sell = alloc.reserved_sell_qty(account_id, target_owner, p.symbol)
+            pos_list.append(
+                nb_w.AllocPositionDTO(
+                    symbol=p.symbol,
+                    total_qty=p.total_qty,
+                    sellable_qty=p.sellable_qty,
+                    reserved_sell_qty=res_sell,
+                    free_sellable_qty=p.sellable_qty - res_sell,
+                    cost_e4=p.cost_e4,
+                )
+            )
+        return nb_w.GetAllocationResultDTO(
+            account_id=account_id,
+            owner=target_owner,
+            owner_version=ol.version,
+            owner_seq=owner_seq,
+            ts_us=now_us,
+            account_day=aa.account_day,
+            ready=ready,
+            not_ready_reason=not_ready_reason,
+            cash_e4=ol.cash_e4,
+            reserved_cash_e4=res_cash,
+            free_cash_e4=ol.cash_e4 - res_cash,
+            frozen=freezes,
+            unproven=unproven,
+            positions=pos_list,
+        )
+
+    def query_orders_as_of(self, accounts: Collection[str], strategy_id: str) -> dict[str, nb_w.QueryOrdersAsOfDTO]:
+        """Return per-account ``{owner_seq, ts_us}`` watermarks for ``query_orders`` cursor queries (B6)."""
+        now_us = self._app.clock.now_us()
+        conn = self._app.db.conn
+        out: dict[str, nb_w.QueryOrdersAsOfDTO] = {}
+        for acc_id in sorted(accounts):
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM account_events WHERE account_id = ? AND owner_strategy_id = ?",
+                (acc_id, strategy_id),
+            ).fetchone()
+            out[acc_id] = nb_w.QueryOrdersAsOfDTO(owner_seq=int(row[0]) if row is not None else 0, ts_us=now_us)
+        return out
+
+    def snapshot_meta(
+        self,
+        account_id: str,
+        kind: Literal["asset", "positions"],
+        max_age_ms: int,
+    ) -> tuple[int | None, int | None, bool]:
+        """Return ``(req_start_us, link_epoch, stale)`` from ``AccountCache`` for ``with_req_start=true`` (B6)."""
+        cache = self._app.cache
+        e = cache._entries.get(account_id)
+        if e is None:
+            return None, None, True
+        req_start = e.asset_req_start_us if kind == "asset" else e.positions_req_start_us
+        ts_us = e.asset_obs_us if kind == "asset" else e.positions_obs_us
+        link_ep = e.asset_link_epoch if kind == "asset" else e.positions_link_epoch
+        if link_ep is None:
+            link_ep = e.full_snapshot_link_epoch
+        now_us = self._app.clock.now_us()
+        stale = ts_us <= 0 or (now_us - ts_us) > max_age_ms * 1000
+        return (req_start if req_start > 0 else None), link_ep, stale
+
     def config_generation(self) -> ConfigGeneration:
         return self._app.strategy_registry.generation
 
@@ -423,6 +695,9 @@ class GatewayService:
             offset=q.offset,
             account_ids=ctx.allowed_accounts if q.account_id is None else None,
             strategy_ids=owners,
+            after_uid=q.after_uid,
+            client_order_ids=q.client_order_ids,
+            include_unproven=q.include_unproven,
         )
         out: list[OrderSnapshot] = []
         for o in orders:

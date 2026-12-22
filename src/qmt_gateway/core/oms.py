@@ -181,6 +181,9 @@ class OrderQuery:
     states: list[OrderState] | None = None
     limit: int = 500
     offset: int = 0
+    after_uid: int | None = None
+    client_order_ids: list[str] | None = None
+    include_unproven: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -598,6 +601,7 @@ class OMS:
             self.takeover.check_place_gate(
                 norm.strategy_id,
                 takeover_id=cmd.takeover_id or ctx.takeover_id,
+                takeover_round=cmd.takeover_round,
             )
         if self.strategy_registry is not None:
             gen = self.strategy_registry.generation

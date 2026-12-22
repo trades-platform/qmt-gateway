@@ -846,9 +846,13 @@ class GatewayRepo:
         offset: int = 0,
         account_ids: Iterable[str] | None = None,
         strategy_ids: Iterable[str] | None = None,
+        after_uid: int | None = None,
+        client_order_ids: Iterable[str] | None = None,
+        include_unproven: bool = False,
     ) -> list[Order]:
         """``account_ids``/``strategy_ids`` push caller scope into SQL (``IN``) so it applies before LIMIT/OFFSET;
-        an empty collection matches nothing."""
+        an empty collection matches nothing. When ``after_uid`` or ``client_order_ids`` is provided, orders are
+        returned in ascending ``order_uid`` order; otherwise legacy descending order is preserved."""
         clauses: list[str] = []
         params: list[Any] = []
         if account_id is not None:
@@ -875,11 +879,27 @@ class GatewayRepo:
             st_list = list(states)
             if st_list:
                 placeholders = ",".join("?" for _ in st_list)
-                clauses.append(f"state IN ({placeholders})")
+                if include_unproven:
+                    clauses.append(f"(state IN ({placeholders}) OR unproven_qty > 0)")
+                else:
+                    clauses.append(f"state IN ({placeholders})")
                 params.extend(st_list)
+        if after_uid is not None:
+            clauses.append("order_uid > ?")
+            params.append(after_uid)
+        if client_order_ids is not None:
+            cids = list(dict.fromkeys(client_order_ids))
+            if not cids:
+                return []
+            clauses.append(f"client_order_id IN ({','.join('?' for _ in cids)})")
+            params.extend(cids)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM orders {where} ORDER BY order_uid DESC LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
+        if after_uid is not None or client_order_ids is not None:
+            sql = f"SELECT * FROM orders {where} ORDER BY order_uid ASC LIMIT ?"
+            params.append(limit)
+        else:
+            sql = f"SELECT * FROM orders {where} ORDER BY order_uid DESC LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
         rows = self.db.conn.execute(sql, params).fetchall()
         return [_row_to_order(r) for r in rows]
 

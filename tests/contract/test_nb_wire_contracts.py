@@ -42,14 +42,27 @@ D17_PARAMS: dict[str, set[str]] = {
         "price_e4",
         "protect_price_e4",
         "tags",
+        "takeover_id",
+        "round",
     },
     "cancel_order": {"account_id", "order_uid", "client_order_id", "client_cancel_id"},
     "cancel_all": {"account_id", "symbol"},
     "get_order": {"order_uid"},
-    "query_orders": {"account_id", "strategy_id", "symbol", "trading_day", "states", "limit", "offset"},
+    "query_orders": {
+        "account_id",
+        "strategy_id",
+        "symbol",
+        "trading_day",
+        "states",
+        "limit",
+        "offset",
+        "after_uid",
+        "client_order_ids",
+        "include_unproven",
+    },
     "query_trades": {"account_id", "order_uid", "strategy_id", "symbol", "trading_day", "limit", "offset"},
-    "get_asset": {"account_id", "max_age_ms"},
-    "get_positions": {"account_id", "max_age_ms"},
+    "get_asset": {"account_id", "max_age_ms", "with_req_start"},
+    "get_positions": {"account_id", "max_age_ms", "with_req_start"},
     "get_debts": {"account_id", "max_age_ms"},
     "get_account_status": set(),
     "read_events": {"account_id", "after_seq", "limit", "owner"},
@@ -80,16 +93,28 @@ D17_PARAMS: dict[str, set[str]] = {
     "sys.ping": set(),
     "get_account_mappings": {"include_revoked", "agent_id"},
     "get_discovered_accounts": {"status", "agent_id"},
+    "get_session_policy": {"with_config"},
+    "get_allocation": {"account_id", "owner"},
+    "confirm_takeover": {
+        "session_id",
+        "takeover_id",
+        "run_id",
+        "basis",
+        "adopt_uids",
+        "unresolved",
+        "unresolved_total",
+        "batch_seq",
+    },
 }
 D17_RESULT: dict[str, set[str]] = {
     "place_order": {"order", "ack_seq", "duplicate"},
     "cancel_order": {"cancel_uid", "order", "cancel_state", "ack_seq"},
     "cancel_all": {"cancelled", "cancelled_count", "skipped", "truncated"},
     "get_order": {"order"},
-    "query_orders": {"orders"},
+    "query_orders": {"orders", "as_of"},
     "query_trades": {"trades"},
-    "get_asset": {"account_type", "stock", "credit"},
-    "get_positions": {"positions"},
+    "get_asset": {"account_type", "stock", "credit", "req_start_us", "link_epoch", "stale"},
+    "get_positions": {"positions", "req_start_us", "link_epoch", "stale"},
     "get_debts": {"debts"},
     "get_account_status": {"accounts"},
     "read_events": {"events"},
@@ -111,10 +136,51 @@ D17_RESULT: dict[str, set[str]] = {
     "sys.ping": {"server_us"},
     "get_account_mappings": {"mappings", "server_us"},
     "get_discovered_accounts": {"agents", "items", "server_us"},
+    "get_session_policy": {
+        "cancel_on_disconnect",
+        "disconnect_grace_ms",
+        "duplicate_session",
+        "takeover_required",
+        "managed",
+        "session_guard",
+        "account_modes",
+        "daily_actions_limited",
+        "effective_calendar",
+        "config_rev",
+        "config",
+    },
+    "get_allocation": {
+        "account_id",
+        "owner",
+        "owner_version",
+        "owner_seq",
+        "ts_us",
+        "account_day",
+        "ready",
+        "not_ready_reason",
+        "cash_e4",
+        "reserved_cash_e4",
+        "free_cash_e4",
+        "frozen",
+        "unproven",
+        "positions",
+    },
+    "confirm_takeover": {
+        "accepted",
+        "reason",
+        "takeover_id",
+        "round",
+        "missing_uids",
+        "missing_count",
+        "intents",
+        "collected_unresolved",
+        "unresolved_total",
+        "replayed",
+    },
 }
 # D17 "类别" and "Agent" columns; D16 light/heavy southbound classes.
 D17_CATEGORY: dict[str, str] = {
-    **dict.fromkeys(("place_order", "cancel_order", "cancel_all"), "trade"),
+    **dict.fromkeys(("place_order", "cancel_order", "cancel_all", "confirm_takeover"), "trade"),
     **dict.fromkeys(
         (
             "get_order",
@@ -125,12 +191,13 @@ D17_CATEGORY: dict[str, str] = {
             "get_debts",
             "get_account_status",
             "read_events",
+            "get_allocation",
         ),
         "read",
     ),
     **dict.fromkeys(("download_history_data", "download_status"), "download"),
     **dict.fromkeys(("get_account_mappings", "get_discovered_accounts"), "catalog"),
-    "sys.ping": "any",
+    **dict.fromkeys(("sys.ping", "get_session_policy"), "any"),
 }
 D17_AGENT: dict[str, str] = {
     **dict.fromkeys(
@@ -593,7 +660,7 @@ def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None
     """T-NB-CON-05: every method of the D17 catalog has a request and success-response vector; params/result field
     sets agree between the vectors, `northbound/rpc.py`, `nb_wire.RPC_TYPES`, the schema index and design D17."""
     assert list(NB_METHODS) == list(D17_PARAMS) == list(w.RPC_TYPES)
-    assert len(NB_METHODS) == 29
+    assert len(NB_METHODS) == 32
     schema = _load_json("nb_wire.schema.json")
     assert list(schema["x-qgw-methods"]) == sorted(NB_METHODS)
     for m, spec in NB_METHODS.items():

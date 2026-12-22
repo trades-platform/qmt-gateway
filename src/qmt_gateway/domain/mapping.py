@@ -123,6 +123,7 @@ class PlaceOrderCmd:
     protect_price_e4: int | None = None
     tags: Mapping[str, str] | None = None
     takeover_id: str | None = None
+    takeover_round: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -40,7 +40,7 @@ from qmt_gateway.errors import GatewayError
 E = TypeVar("E", bound=Enum)
 
 RpcKind = Literal["trade", "query", "slow"]
-TRADE_METHODS: frozenset[str] = frozenset({"place_order", "cancel_order", "cancel_all"})
+TRADE_METHODS: frozenset[str] = frozenset({"place_order", "cancel_order", "cancel_all", "confirm_takeover"})
 SLOW_METHODS: frozenset[str] = frozenset({"get_market_data", "download_history_data", "download_status"})
 DEFAULT_TIMEOUTS: Mapping[RpcKind, float] = MappingProxyType({"trade": 5.0, "query": 15.0, "slow": 35.0})
 
@@ -115,6 +115,8 @@ class RpcMethods:
         price_e4: int | None = None,
         protect_price_e4: int | None = None,
         tags: Mapping[str, str] | None = None,
+        takeover_id: str | None = None,
+        round: int | None = None,
         timeout: float | None = None,
     ) -> w.PlaceOrderResultDTO:
         """Place an order. ``client_order_id`` is generated (``uuid4().hex``) before sending when omitted and is
@@ -132,6 +134,8 @@ class RpcMethods:
             price_e4=price_e4,
             protect_price_e4=protect_price_e4,
             tags=dict(tags) if tags is not None else None,
+            takeover_id=takeover_id,
+            round=round,
         )
         res: w.PlaceOrderResultDTO = await self._call(
             "place_order", params, timeout=timeout, extra={"client_order_id": cid}
@@ -184,6 +188,9 @@ class RpcMethods:
         states: Sequence[OrderState | str] | None = None,
         limit: int = 100,
         offset: int = 0,
+        after_uid: int | None = None,
+        client_order_ids: Sequence[str] | None = None,
+        include_unproven: bool = False,
         timeout: float | None = None,
     ) -> w.QueryOrdersResultDTO:
         params = w.QueryOrdersParams(
@@ -194,6 +201,9 @@ class RpcMethods:
             states=[enum_param(OrderState, s, "states") for s in states] if states is not None else None,
             limit=limit,
             offset=offset,
+            after_uid=after_uid,
+            client_order_ids=list(client_order_ids) if client_order_ids is not None else None,
+            include_unproven=include_unproven,
         )
         res: w.QueryOrdersResultDTO = await self._call("query_orders", params, timeout=timeout)
         return res
@@ -223,18 +233,32 @@ class RpcMethods:
         return res
 
     async def get_asset(
-        self, *, account_id: str, max_age_ms: int = 1000, timeout: float | None = None
+        self,
+        *,
+        account_id: str,
+        max_age_ms: int = 1000,
+        with_req_start: bool = False,
+        timeout: float | None = None,
     ) -> w.GetAssetResultDTO:
         res: w.GetAssetResultDTO = await self._call(
-            "get_asset", w.GetAssetParams(account_id=account_id, max_age_ms=max_age_ms), timeout=timeout
+            "get_asset",
+            w.GetAssetParams(account_id=account_id, max_age_ms=max_age_ms, with_req_start=with_req_start),
+            timeout=timeout,
         )
         return res
 
     async def get_positions(
-        self, *, account_id: str, max_age_ms: int = 1000, timeout: float | None = None
+        self,
+        *,
+        account_id: str,
+        max_age_ms: int = 1000,
+        with_req_start: bool = False,
+        timeout: float | None = None,
     ) -> w.GetPositionsResultDTO:
         res: w.GetPositionsResultDTO = await self._call(
-            "get_positions", w.GetPositionsParams(account_id=account_id, max_age_ms=max_age_ms), timeout=timeout
+            "get_positions",
+            w.GetPositionsParams(account_id=account_id, max_age_ms=max_age_ms, with_req_start=with_req_start),
+            timeout=timeout,
         )
         return res
 
@@ -410,6 +434,57 @@ class RpcMethods:
     ) -> w.GetDiscoveredAccountsResultDTO:
         params = w.GetDiscoveredAccountsParams(status=status, agent_id=agent_id)
         res: w.GetDiscoveredAccountsResultDTO = await self._call("get_discovered_accounts", params, timeout=timeout)
+        return res
+
+    # ------------------------------------------------------------------ strategy runtime & allocation (v3, B6)
+
+    async def get_session_policy(
+        self,
+        *,
+        with_config: bool = False,
+        timeout: float | None = None,
+    ) -> w.GetSessionPolicyResultDTO:
+        params = w.GetSessionPolicyParams(with_config=with_config)
+        res: w.GetSessionPolicyResultDTO = await self._call("get_session_policy", params, timeout=timeout)
+        return res
+
+    async def get_allocation(
+        self,
+        *,
+        account_id: str,
+        owner: str | None = None,
+        timeout: float | None = None,
+    ) -> w.GetAllocationResultDTO:
+        params = w.GetAllocationParams(account_id=account_id, owner=owner)
+        res: w.GetAllocationResultDTO = await self._call("get_allocation", params, timeout=timeout)
+        return res
+
+    async def confirm_takeover(
+        self,
+        *,
+        session_id: str,
+        takeover_id: str,
+        run_id: str | None = None,
+        basis: Mapping[str, Any] | None = None,
+        adopt_uids: Sequence[int] = (),
+        unresolved: Sequence[w.TakeoverUnresolvedItemDTO] = (),
+        unresolved_total: int = 0,
+        batch_seq: int = 1,
+        timeout: float | None = None,
+    ) -> w.ConfirmTakeoverResultDTO:
+        params = w.ConfirmTakeoverParams(
+            session_id=session_id,
+            takeover_id=takeover_id,
+            run_id=run_id,
+            basis=dict(basis) if basis is not None else {},
+            adopt_uids=list(adopt_uids),
+            unresolved=list(unresolved),
+            unresolved_total=unresolved_total,
+            batch_seq=batch_seq,
+        )
+        res: w.ConfirmTakeoverResultDTO = await self._call(
+            "confirm_takeover", params, timeout=timeout, extra={"takeover_id": takeover_id}
+        )
         return res
 
 

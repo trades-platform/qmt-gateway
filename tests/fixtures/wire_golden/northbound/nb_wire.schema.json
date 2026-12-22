@@ -91,6 +91,30 @@
       "title": "AccountMappingDTO",
       "type": "object"
     },
+    "AccountPolicyDTO": {
+      "properties": {
+        "daily_actions_limited": {
+          "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "exclusive",
+            "none",
+            "shared"
+          ]
+        },
+        "self_trade": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "mode",
+        "self_trade",
+        "daily_actions_limited"
+      ],
+      "title": "AccountPolicyDTO",
+      "type": "object"
+    },
     "AccountReadiness": {
       "enum": [
         "DEGRADED",
@@ -193,6 +217,113 @@
         "order"
       ],
       "title": "AckPayload",
+      "type": "object"
+    },
+    "AllocFreezeDTO": {
+      "properties": {
+        "reason": {
+          "type": "string"
+        },
+        "side": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "symbol",
+        "reason",
+        "side",
+        "ts_us"
+      ],
+      "title": "AllocFreezeDTO",
+      "type": "object"
+    },
+    "AllocPositionDTO": {
+      "properties": {
+        "cost_e4": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "free_sellable_qty": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "reserved_sell_qty": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sellable_qty": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "total_qty": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "symbol",
+        "total_qty",
+        "sellable_qty",
+        "reserved_sell_qty",
+        "free_sellable_qty",
+        "cost_e4"
+      ],
+      "title": "AllocPositionDTO",
+      "type": "object"
+    },
+    "AllocUnprovenDTO": {
+      "properties": {
+        "order_uid": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "side": {
+          "type": "string"
+        },
+        "symbol": {
+          "type": "string"
+        },
+        "unproven_qty": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order_uid",
+        "symbol",
+        "side",
+        "unproven_qty"
+      ],
+      "title": "AllocUnprovenDTO",
       "type": "object"
     },
     "BondDetail": {
@@ -725,6 +856,144 @@
         "auth"
       ],
       "title": "Challenge",
+      "type": "object"
+    },
+    "ConfirmTakeoverParams": {
+      "properties": {
+        "adopt_uids": {
+          "default": [],
+          "items": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 2000,
+          "type": "array"
+        },
+        "basis": {
+          "default": {},
+          "type": "object"
+        },
+        "batch_seq": {
+          "default": 1,
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "session_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "takeover_id": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "unresolved": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TakeoverUnresolvedItemDTO"
+          },
+          "maxItems": 100,
+          "type": "array"
+        },
+        "unresolved_total": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "session_id",
+        "takeover_id"
+      ],
+      "title": "ConfirmTakeoverParams",
+      "type": "object"
+    },
+    "ConfirmTakeoverResultDTO": {
+      "properties": {
+        "accepted": {
+          "type": "boolean"
+        },
+        "collected_unresolved": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "intents": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TakeoverIntentStatusDTO"
+          },
+          "type": "array"
+        },
+        "missing_count": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "missing_uids": {
+          "default": [],
+          "items": {
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "replayed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "round": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "takeover_id": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "unresolved_total": {
+          "default": 0,
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "accepted",
+        "takeover_id",
+        "round"
+      ],
+      "title": "ConfirmTakeoverResultDTO",
       "type": "object"
     },
     "CreditAsset": {
@@ -1513,6 +1782,50 @@
       "title": "DownloadStatusParams",
       "type": "object"
     },
+    "EffectiveCalendarDTO": {
+      "properties": {
+        "is_trading_day": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "no_cancel_windows": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "order_windows": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "trading_day": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "trading_day",
+        "order_windows",
+        "no_cancel_windows",
+        "ts_us"
+      ],
+      "title": "EffectiveCalendarDTO",
+      "type": "object"
+    },
     "EtfValuation": {
       "description": "ETF real-time IOPV and dual-basis premium valuation (§5.3.3).",
       "properties": {
@@ -1765,6 +2078,126 @@
       "title": "GetAccountStatusResultDTO",
       "type": "object"
     },
+    "GetAllocationParams": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "account_id"
+      ],
+      "title": "GetAllocationParams",
+      "type": "object"
+    },
+    "GetAllocationResultDTO": {
+      "properties": {
+        "account_day": {
+          "pattern": "^\\d{8}$(?!\\n)",
+          "type": "string"
+        },
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "cash_e4": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "free_cash_e4": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "frozen": {
+          "items": {
+            "$ref": "#/$defs/AllocFreezeDTO"
+          },
+          "type": "array"
+        },
+        "not_ready_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "owner": {
+          "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}$(?!\\n)",
+          "type": "string"
+        },
+        "owner_seq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "owner_version": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "positions": {
+          "items": {
+            "$ref": "#/$defs/AllocPositionDTO"
+          },
+          "type": "array"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "reserved_cash_e4": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        },
+        "unproven": {
+          "items": {
+            "$ref": "#/$defs/AllocUnprovenDTO"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "account_id",
+        "owner",
+        "owner_version",
+        "owner_seq",
+        "ts_us",
+        "account_day",
+        "ready",
+        "cash_e4",
+        "reserved_cash_e4",
+        "free_cash_e4",
+        "frozen",
+        "unproven",
+        "positions"
+      ],
+      "title": "GetAllocationResultDTO",
+      "type": "object"
+    },
     "GetAssetParams": {
       "properties": {
         "account_id": {
@@ -1776,6 +2209,10 @@
           "maximum": 86400000,
           "minimum": 0,
           "type": "integer"
+        },
+        "with_req_start": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [
@@ -1794,6 +2231,43 @@
           "anyOf": [
             {
               "$ref": "#/$defs/CreditAsset"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "link_epoch": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "req_start_us": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stale": {
+          "anyOf": [
+            {
+              "type": "boolean"
             },
             {
               "type": "null"
@@ -2189,6 +2663,10 @@
           "maximum": 86400000,
           "minimum": 0,
           "type": "integer"
+        },
+        "with_req_start": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "required": [
@@ -2199,11 +2677,48 @@
     },
     "GetPositionsResultDTO": {
       "properties": {
+        "link_epoch": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "positions": {
           "items": {
             "$ref": "#/$defs/Position"
           },
           "type": "array"
+        },
+        "req_start_us": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stale": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2316,6 +2831,99 @@
         "symbols"
       ],
       "title": "GetSectorStocksResultDTO",
+      "type": "object"
+    },
+    "GetSessionPolicyParams": {
+      "properties": {
+        "with_config": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "title": "GetSessionPolicyParams",
+      "type": "object"
+    },
+    "GetSessionPolicyResultDTO": {
+      "properties": {
+        "account_modes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/AccountPolicyDTO"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+          },
+          "type": "object"
+        },
+        "cancel_on_disconnect": {
+          "type": "boolean"
+        },
+        "config": {
+          "anyOf": [
+            {
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "config_rev": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "daily_actions_limited": {
+          "additionalProperties": {
+            "type": "boolean"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+          },
+          "type": "object"
+        },
+        "disconnect_grace_ms": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duplicate_session": {
+          "type": "string"
+        },
+        "effective_calendar": {
+          "$ref": "#/$defs/EffectiveCalendarDTO"
+        },
+        "managed": {
+          "type": "boolean"
+        },
+        "session_guard": {
+          "type": "string"
+        },
+        "takeover_required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cancel_on_disconnect",
+        "disconnect_grace_ms",
+        "duplicate_session",
+        "takeover_required",
+        "managed",
+        "session_guard",
+        "account_modes",
+        "daily_actions_limited",
+        "effective_calendar"
+      ],
+      "title": "GetSessionPolicyResultDTO",
       "type": "object"
     },
     "GetSnapshotParams": {
@@ -3450,6 +4058,19 @@
           ],
           "default": null
         },
+        "round": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "symbol": {
           "anyOf": [
             {
@@ -3475,6 +4096,18 @@
                 "maxLength": 32
               },
               "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "takeover_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+              "type": "string"
             },
             {
               "type": "null"
@@ -3659,6 +4292,27 @@
       ],
       "title": "PriceType"
     },
+    "QueryOrdersAsOfDTO": {
+      "description": "Per-account event-sequence watermark returned by ``query_orders`` when ``after_uid``/``client_order_ids`` set.",
+      "properties": {
+        "owner_seq": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts_us": {
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "owner_seq",
+        "ts_us"
+      ],
+      "title": "QueryOrdersAsOfDTO",
+      "type": "object"
+    },
     "QueryOrdersParams": {
       "properties": {
         "account_id": {
@@ -3672,6 +4326,40 @@
             }
           ],
           "default": null
+        },
+        "after_uid": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "client_order_ids": {
+          "anyOf": [
+            {
+              "items": {
+                "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "include_unproven": {
+          "default": false,
+          "type": "boolean"
         },
         "limit": {
           "default": 100,
@@ -3744,6 +4432,23 @@
     },
     "QueryOrdersResultDTO": {
       "properties": {
+        "as_of": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/QueryOrdersAsOfDTO"
+              },
+              "propertyNames": {
+                "pattern": "^[a-z0-9_]{1,32}$(?!\\n)"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "orders": {
           "items": {
             "$ref": "#/$defs/OrderSnapshot"
@@ -4337,6 +5042,66 @@
       "title": "SysPingResultDTO",
       "type": "object"
     },
+    "TakeoverIntentStatusDTO": {
+      "properties": {
+        "client_order_id": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "client_order_id",
+        "state"
+      ],
+      "title": "TakeoverIntentStatusDTO",
+      "type": "object"
+    },
+    "TakeoverUnresolvedItemDTO": {
+      "properties": {
+        "account_id": {
+          "pattern": "^[a-z0-9_]{1,32}$(?!\\n)",
+          "type": "string"
+        },
+        "client_order_id": {
+          "pattern": "^[A-Za-z0-9_.:-]{1,64}$(?!\\n)",
+          "type": "string"
+        },
+        "price_e4": {
+          "maximum": 9223372036854775807,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "qty": {
+          "maximum": 9223372036854775807,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "side": {
+          "enum": [
+            "BUY",
+            "SELL"
+          ]
+        },
+        "symbol": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "client_order_id",
+        "account_id",
+        "symbol",
+        "side",
+        "qty",
+        "price_e4"
+      ],
+      "title": "TakeoverUnresolvedItemDTO",
+      "type": "object"
+    },
     "TradeReport": {
       "description": "Language-neutral trade report (§12.3).",
       "properties": {
@@ -4547,6 +5312,10 @@
       "params": "#/$defs/CancelOrderParams",
       "result": "#/$defs/CancelOrderResultDTO"
     },
+    "confirm_takeover": {
+      "params": "#/$defs/ConfirmTakeoverParams",
+      "result": "#/$defs/ConfirmTakeoverResultDTO"
+    },
     "download_history_data": {
       "params": "#/$defs/DownloadHistoryDataParams",
       "result": "#/$defs/DownloadJobResultDTO"
@@ -4562,6 +5331,10 @@
     "get_account_status": {
       "params": "#/$defs/GetAccountStatusParams",
       "result": "#/$defs/GetAccountStatusResultDTO"
+    },
+    "get_allocation": {
+      "params": "#/$defs/GetAllocationParams",
+      "result": "#/$defs/GetAllocationResultDTO"
     },
     "get_asset": {
       "params": "#/$defs/GetAssetParams",
@@ -4618,6 +5391,10 @@
     "get_sector_stocks": {
       "params": "#/$defs/GetSectorStocksParams",
       "result": "#/$defs/GetSectorStocksResultDTO"
+    },
+    "get_session_policy": {
+      "params": "#/$defs/GetSessionPolicyParams",
+      "result": "#/$defs/GetSessionPolicyResultDTO"
     },
     "get_snapshot": {
       "params": "#/$defs/GetSnapshotParams",

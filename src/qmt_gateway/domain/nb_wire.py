@@ -375,6 +375,8 @@ class PlaceOrderParams(msgspec.Struct, kw_only=True, omit_defaults=True):
     price_e4: PosInt64 | None = None
     protect_price_e4: PosInt64 | None = None
     tags: Annotated[dict[ShortStr, ShortStr], Meta(max_length=8)] | None = None
+    takeover_id: ClientKey | None = None
+    round: NonNegInt64 | None = None
 
 
 class PlaceOrderResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -428,6 +430,13 @@ class GetOrderResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     order: OrderSnapshot
 
 
+class QueryOrdersAsOfDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    """Per-account event-sequence watermark returned by ``query_orders`` when ``after_uid``/``client_order_ids`` set."""
+
+    owner_seq: NonNegInt64
+    ts_us: Int64
+
+
 class QueryOrdersParams(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_id: AccountId | None = None
     strategy_id: StrategyId | None = None
@@ -436,10 +445,14 @@ class QueryOrdersParams(msgspec.Struct, kw_only=True, omit_defaults=True):
     states: Annotated[list[OrderState], Meta(max_length=16)] | None = None
     limit: Annotated[int, Meta(ge=1, le=1000)] = 100
     offset: Annotated[int, Meta(ge=0, le=100000)] = 0
+    after_uid: NonNegInt64 | None = None
+    client_order_ids: Annotated[list[ClientKey], Meta(min_length=1, max_length=100)] | None = None
+    include_unproven: bool = False
 
 
 class QueryOrdersResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     orders: list[OrderSnapshot]
+    as_of: dict[AccountId, QueryOrdersAsOfDTO] | None = None
 
 
 class QueryTradesParams(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -459,6 +472,7 @@ class QueryTradesResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
 class GetAssetParams(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_id: AccountId
     max_age_ms: MaxAgeMs = 1000
+    with_req_start: bool = False
 
 
 class GetAssetResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -467,15 +481,22 @@ class GetAssetResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_type: AccountType
     stock: StockAsset | None = None
     credit: CreditAsset | None = None
+    req_start_us: Int64 | None = None
+    link_epoch: NonNegInt64 | None = None
+    stale: bool | None = None
 
 
 class GetPositionsParams(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_id: AccountId
     max_age_ms: MaxAgeMs = 1000
+    with_req_start: bool = False
 
 
 class GetPositionsResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     positions: list[Position]
+    req_start_us: Int64 | None = None
+    link_epoch: NonNegInt64 | None = None
+    stale: bool | None = None
 
 
 class GetDebtsParams(msgspec.Struct, kw_only=True, omit_defaults=True):
@@ -749,9 +770,130 @@ class GetQuoteChannelResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True)
     hb_interval_ms: Annotated[int, Meta(ge=200, le=10000)]
 
 
+# ----------------------------------------------------------------- RPC: strategy runtime & allocation (v3, B6)
+
+AccountPolicyModeLit = Literal["exclusive", "shared", "none"]
+
+
+class AccountPolicyDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    mode: AccountPolicyModeLit
+    self_trade: bool
+    daily_actions_limited: bool
+
+
+class EffectiveCalendarDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    trading_day: TradingDay
+    is_trading_day: bool | None = None
+    order_windows: list[str]
+    no_cancel_windows: list[str]
+    ts_us: Int64
+
+
+class GetSessionPolicyParams(msgspec.Struct, kw_only=True, omit_defaults=True):
+    with_config: bool = False
+
+
+class GetSessionPolicyResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    cancel_on_disconnect: bool
+    disconnect_grace_ms: NonNegInt64
+    duplicate_session: str
+    takeover_required: bool
+    managed: bool
+    session_guard: str
+    account_modes: dict[AccountId, AccountPolicyDTO]
+    daily_actions_limited: dict[AccountId, bool]
+    effective_calendar: EffectiveCalendarDTO
+    config_rev: NonNegInt64 | None = None
+    config: dict[str, Any] | None = None
+
+
+class GetAllocationParams(msgspec.Struct, kw_only=True, omit_defaults=True):
+    account_id: AccountId
+    owner: StrategyId | None = None
+
+
+class AllocFreezeDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    symbol: str
+    reason: str
+    side: str
+    ts_us: Int64
+
+
+class AllocUnprovenDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    order_uid: PosInt64
+    symbol: str
+    side: str
+    unproven_qty: NonNegInt64
+    reason: str | None = None
+
+
+class AllocPositionDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    symbol: str
+    total_qty: Int64
+    sellable_qty: Int64
+    reserved_sell_qty: NonNegInt64
+    free_sellable_qty: Int64
+    cost_e4: Int64
+
+
+class GetAllocationResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    account_id: AccountId
+    owner: StrategyId
+    owner_version: NonNegInt64
+    owner_seq: NonNegInt64
+    ts_us: Int64
+    account_day: TradingDay
+    ready: bool
+    not_ready_reason: str | None = None
+    cash_e4: Int64
+    reserved_cash_e4: NonNegInt64
+    free_cash_e4: Int64
+    frozen: list[AllocFreezeDTO]
+    unproven: list[AllocUnprovenDTO]
+    positions: list[AllocPositionDTO]
+
+
+class TakeoverUnresolvedItemDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    client_order_id: ClientKey
+    account_id: AccountId
+    symbol: Symbol
+    side: Literal["BUY", "SELL"]
+    qty: PosInt64
+    price_e4: NonNegInt64
+
+
+class TakeoverIntentStatusDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    client_order_id: ClientKey
+    state: str
+
+
+class ConfirmTakeoverParams(msgspec.Struct, kw_only=True, omit_defaults=True):
+    session_id: Annotated[str, Meta(min_length=1, max_length=64)]
+    takeover_id: ClientKey
+    run_id: Annotated[str, Meta(min_length=1, max_length=64)] | None = None
+    basis: dict[str, Any] = msgspec.field(default_factory=dict)
+    adopt_uids: Annotated[list[PosInt64], Meta(max_length=2000)] = msgspec.field(default_factory=list)
+    unresolved: Annotated[list[TakeoverUnresolvedItemDTO], Meta(max_length=100)] = msgspec.field(default_factory=list)
+    unresolved_total: NonNegInt64 = 0
+    batch_seq: PosInt64 = 1
+
+
+class ConfirmTakeoverResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    accepted: bool
+    reason: str | None = None
+    takeover_id: ClientKey
+    round: NonNegInt64
+    missing_uids: list[PosInt64] = msgspec.field(default_factory=list)
+    missing_count: NonNegInt64 = 0
+    intents: list[TakeoverIntentStatusDTO] = msgspec.field(default_factory=list)
+    collected_unresolved: NonNegInt64 = 0
+    unresolved_total: NonNegInt64 = 0
+    replayed: bool = False
+
+
 # ---------------------------------------------------------------------------------------------- catalogs
 
-# Method -> (params, result) in D17 order (29 methods). northbound/rpc.py carries the dispatch metadata.
+# Method -> (params, result) in D17 order (32 methods). northbound/rpc.py carries the dispatch metadata.
 RPC_TYPES: Mapping[str, tuple[type[msgspec.Struct], type[msgspec.Struct]]] = MappingProxyType(
     {
         "place_order": (PlaceOrderParams, PlaceOrderResultDTO),
@@ -783,6 +925,9 @@ RPC_TYPES: Mapping[str, tuple[type[msgspec.Struct], type[msgspec.Struct]]] = Map
         "sys.ping": (SysPingParams, SysPingResultDTO),
         "get_account_mappings": (GetAccountMappingsParams, GetAccountMappingsResultDTO),
         "get_discovered_accounts": (GetDiscoveredAccountsParams, GetDiscoveredAccountsResultDTO),
+        "get_session_policy": (GetSessionPolicyParams, GetSessionPolicyResultDTO),
+        "get_allocation": (GetAllocationParams, GetAllocationResultDTO),
+        "confirm_takeover": (ConfirmTakeoverParams, ConfirmTakeoverResultDTO),
     }
 )
 

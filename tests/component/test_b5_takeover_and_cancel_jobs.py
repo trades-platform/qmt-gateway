@@ -1277,7 +1277,7 @@ async def test_b5_r1_03_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_p
         assert rej.accepted is False and rej.reason == "cancel_in_progress"
         assert app.takeover.is_confirmed("s_race") is False
 
-        # Verify WAITING_BROKER applies strictly to an order WITHOUT broker_order_id and ALSO blocks confirm!
+        # Verify WAITING_BROKER applies strictly to an order WITHOUT broker_order_id and does NOT block confirm (§5.2)!
         with UnitOfWork(app.db) as uow:
             app.oms.ingest_order(
                 uow, app.router.get("acc_a"),
@@ -1304,7 +1304,7 @@ async def test_b5_r1_03_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_p
             )
         app.cancel_jobs.tick(force=True)
         assert list_live_cancel_jobs(app.db.conn)[0].state == "WAITING_BROKER"
-        rej_wb = app.takeover.confirm_takeover(
+        ok_wb = app.takeover.confirm_takeover(
             TakeoverConfirmRequest(
                 carrying_session_id="sess-2",
                 strategy_id="s_race",
@@ -1313,7 +1313,7 @@ async def test_b5_r1_03_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_p
                 adopt_uids=[r_unk.order.order_uid],
             )
         )
-        assert rej_wb.accepted is False and rej_wb.reason == "cancel_in_progress"
+        assert ok_wb.accepted is True
     finally:
         app.db.close()
 

@@ -138,9 +138,11 @@ def transport_tls_settings(scheme: str, tls: TlsClientSettings | None) -> Transp
     return out
 
 
-def validate_identity(strategy_id: str, accounts: Sequence[str]) -> tuple[str, ...]:
+def validate_identity(strategy_id: str, accounts: Sequence[str] | None) -> tuple[str, ...] | None:
     if not isinstance(strategy_id, str) or _STRATEGY_RE.fullmatch(strategy_id) is None:
         raise ConfigError("invalid strategy_id")
+    if accounts is None:
+        return None
     if isinstance(accounts, str):
         raise ConfigError("accounts must be a sequence of account ids")
     accs = tuple(accounts)
@@ -222,8 +224,8 @@ def build_hello(
     cb_data: bytes,
     strategy_id: str,
     client_instance_id: str,
-    accounts: Sequence[str],
-    last_seq_map: Mapping[str, int],
+    accounts: Sequence[str] | None,
+    last_seq_map: Mapping[str, int] | None,
     seq_epoch: str | None,
     codecs: Sequence[str],
     channel_mode: str = "multiplexed",
@@ -233,9 +235,11 @@ def build_hello(
 ) -> HelloBuild:
     """``hello`` (JSON) with the proof over the canonical ``T_c``; returns the frame and ``T_c``."""
     nonce = nb_auth.new_nonce()
+    acc_list = list(accounts) if accounts is not None else None
+    lsm_dict = dict(last_seq_map) if last_seq_map else {}
     params = nb_auth.params_string(
-        accounts=list(accounts),
-        last_seq_map=dict(last_seq_map),
+        accounts=acc_list,
+        last_seq_map=lsm_dict,
         seq_epoch=seq_epoch,
         codecs=list(codecs),
         channel_mode=channel_mode,
@@ -258,16 +262,17 @@ def build_hello(
         "strategy_id": strategy_id,
         "client_instance_id": client_instance_id,
         "client_nonce": nb_auth.b64url_encode(nonce),
-        "accounts": list(accounts),
         "codecs": list(codecs),
         "max_frame_bytes": max_frame_bytes,
         "sdk": sdk,
         "proof": nb_auth.b64url_encode(nb_auth.client_proof(key, t_c)),
     }
+    if acc_list is not None:
+        p["accounts"] = acc_list
     if channel_mode != "multiplexed":
         p["channel_mode"] = channel_mode
-    if last_seq_map:
-        p["last_seq_map"] = dict(last_seq_map)
+    if lsm_dict:
+        p["last_seq_map"] = lsm_dict
     if seq_epoch:
         p["seq_epoch"] = seq_epoch
     frame = msgspec.json.encode({"v": 1, "t": MSG_HELLO, "ts_us": ts_us, "p": p})

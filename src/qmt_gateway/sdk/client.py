@@ -80,7 +80,15 @@ from qmt_gateway.sdk.cursor import CursorBook, VisibilityMarker
 from qmt_gateway.sdk.errors import ClientFailedError, SdkUsageError, SeqStoreError, SeqStoreFailedError
 from qmt_gateway.sdk.rpc import DEFAULT_TIMEOUTS, SDK_METHODS, RpcKind, RpcMethods, SdkMethod, enum_param
 from qmt_gateway.sdk.seqstore import SeqStore, WriteHook
-from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings, ZmqClientSettings
+from qmt_gateway.sdk.types import (
+    ClientHandlers,
+    ClientState,
+    EndInfo,
+    NbEvent,
+    SessionInfo,
+    TlsClientSettings,
+    ZmqClientSettings,
+)
 from qmt_gateway.transport import registry
 from qmt_gateway.transport.spi import ClientHandler, ClientTransport, Endpoint, Prio, QuoteSubscriber, TransportOptions
 from qmt_gateway.transport.ws import WsClientTransport, WsSettings, validate_client_headers
@@ -216,6 +224,11 @@ class _Gen:
         self.end_evt = asyncio.Event()
         self.end_reason = ""
         self.end_detail: str | None = None
+        self.end_code: str | None = None
+        self.end_field: str | None = None
+        self.sent_cursors = False
+        self.omitted_cursors = False
+        self.internal_retry = False
         self.backoff_kind = "normal"
         self.retry_after_ms = 0
         self.fatal: tuple[str, BaseException | None] | None = None
@@ -306,7 +319,7 @@ class GatewayClient(RpcMethods):
         strategy_id: str,
         secret: str,
         *,
-        accounts: Sequence[str],
+        accounts: Sequence[str] | None = None,
         tls: TlsClientSettings | None = None,
         zmq: ZmqClientSettings | None = None,
         channel_mode: str = "multiplexed",
@@ -339,7 +352,9 @@ class GatewayClient(RpcMethods):
             raise ConfigError("ws_headers are only valid for ws:// and wss:// URLs")
         self._ws_headers: tuple[tuple[str, str], ...] = headers
         self._strategy_id = strategy_id
-        self._accounts = _conn.validate_identity(strategy_id, accounts)
+        validated_accs = _conn.validate_identity(strategy_id, accounts)
+        self._negotiated_accounts: bool = validated_accs is None
+        self._accounts: tuple[str, ...] = validated_accs if validated_accs is not None else ()
         if not isinstance(secret, str) or not secret:
             raise ConfigError("secret must be a non-empty string")
         self._key = nb_auth.derive_key(secret)
@@ -400,6 +415,9 @@ class GatewayClient(RpcMethods):
         self._failure: BaseException | None = None
         self._gen: _Gen | None = None
         self._gen_n = 0
+        self._session_info: SessionInfo | None = None
+        self._last_end: EndInfo | None = None
+        self._retry_without_cursors = False
         self._next_rid = 1
         self._pending: dict[int, _Pending] = {}
         self._callback_tasks: set[asyncio.Task[Any]] = set()
@@ -452,6 +470,27 @@ class GatewayClient(RpcMethods):
     @property
     def desired_symbols(self) -> list[str]:
         return list(self._desired)
+
+    @property
+    def session_info(self) -> SessionInfo | None:
+        """Public metadata for the currently established northbound session (None when not established, §6.2 G1)."""
+        return self._session_info
+
+    @property
+    def last_end(self) -> EndInfo | None:
+        """Structured reason for the latest ended session/handshake (not modified by internal cursor retry, §6.2)."""
+        return self._last_end
+
+    async def get_session_policy(
+        self,
+        *,
+        with_config: bool = False,
+        timeout: float | None = None,
+    ) -> w.GetSessionPolicyResultDTO:
+        res = await super().get_session_policy(with_config=with_config, timeout=timeout)
+        if res.config_rev is not None and self._session_info is not None:
+            self._session_info = replace(self._session_info, config_rev=res.config_rev)
+        return res
 
     # ================================================================== lifecycle
 
@@ -590,6 +629,9 @@ class GatewayClient(RpcMethods):
                     await self._teardown(gen)
                 if self._closing:
                     return
+                if gen.internal_retry:
+                    # §9.7 / R7.4 B03: single silent internal retry without cursors — skip BACKOFF & last_end
+                    continue
                 delay = self._after_session(gen)
                 if delay is None or self._failure is not None:
                     return
@@ -681,14 +723,18 @@ class GatewayClient(RpcMethods):
         if not set(ch.codecs) & set(self._codecs):
             self._end(gen, "protocol", "no common codec", force=True)
             return
-        last_seq_map, seq_epoch = self._book.begin_session()
+        omit_cursors = self._retry_without_cursors
+        self._retry_without_cursors = False
+        gen.omitted_cursors = omit_cursors
+        last_seq_map, seq_epoch = self._book.begin_session(omit_cursors=omit_cursors)
+        gen.sent_cursors = bool(last_seq_map)
         hello = _conn.build_hello(
             key=self._key,
             challenge=ch,
             cb_data=cb_data,
             strategy_id=self._strategy_id,
             client_instance_id=self._instance_id,
-            accounts=self._accounts,
+            accounts=None if self._negotiated_accounts else self._accounts,
             last_seq_map=last_seq_map,
             seq_epoch=seq_epoch,
             codecs=self._codecs,
@@ -724,15 +770,20 @@ class GatewayClient(RpcMethods):
         except _conn.ServerAuthError:
             self._end(gen, "server_auth_failed", backoff="auth", force=True)
             return
-        if sorted(ack.accounts, key=lambda a: a.encode()) != list(self._book.accounts) or ack.codec not in (
-            self._codecs
-        ):
+        ack_sorted = sorted(ack.accounts, key=lambda a: a.encode())
+        if ack.codec not in self._codecs or (
+            not self._negotiated_accounts and ack_sorted != list(self._book.accounts)
+        ) or (self._negotiated_accounts and not ack_sorted):
             self._end(gen, "protocol", "hello_ack does not match the request", force=True)
             return
         if self._book.gateway_id is not None and ack.gateway_id != self._book.gateway_id:
             self._fail(gen, "seq_store", SeqStoreError("seq store belongs to another gateway_id"))
             return
-        self._establish(gen, ack)
+        neg_resync: list[tuple[str, int]] = []
+        if self._negotiated_accounts:
+            self._accounts = tuple(ack_sorted)
+            neg_resync = self._book.adopt_negotiated_accounts(ack_sorted, omitted_cursors=gen.omitted_cursors)
+        self._establish(gen, ack, neg_resync=neg_resync)
         await gen.end_evt.wait()
 
     async def _hs_read(self, gen: _Gen, deadline: float) -> bytes | None:
@@ -765,6 +816,21 @@ class GatewayClient(RpcMethods):
         except HandshakeProtocolError as exc:
             self._end(gen, "protocol", f"auth_fail: {exc}", force=True)
             return
+        gen.end_code = af.code
+        gen.end_field = af.field
+        # §9.7 / R7.4 B03: in negotiated mode, when a reconnect carrying last_seq_map fails specifically with
+        # E_INVALID_PARAM{field="last_seq_map"}, retry ONCE internally without cursors and WITHOUT updating last_end!
+        if (
+            self._negotiated_accounts
+            and gen.sent_cursors
+            and not gen.omitted_cursors
+            and af.code == E_INVALID_PARAM
+            and af.field == "last_seq_map"
+        ):
+            gen.internal_retry = True
+            self._retry_without_cursors = True
+            self._end(gen, "internal_cursor_retry", af.code, force=True)
+            return
         if af.code == E_SESSION_QUARANTINED:
             gen.retry_after_ms = af.retry_after_ms or 0
             self._end(gen, "auth_fail", af.code, backoff="quarantine", force=True)
@@ -792,7 +858,13 @@ class GatewayClient(RpcMethods):
             self._end(gen, "bye", bye.reason, force=True)
             return
 
-    def _establish(self, gen: _Gen, ack: w.HelloAck) -> None:
+    def _establish(
+        self,
+        gen: _Gen,
+        ack: w.HelloAck,
+        *,
+        neg_resync: list[tuple[str, int]] | None = None,
+    ) -> None:
         if gen.ended:
             self._ended_behind_hello_ack(gen)
             return
@@ -803,12 +875,24 @@ class GatewayClient(RpcMethods):
         gen.hb_timeout_s = ack.hb_timeout_ms / 1000.0
         gen.last_rx = now
         self.stats.sessions += 1
+        self._session_info = SessionInfo(
+            gateway_id=ack.gateway_id,
+            seq_epoch=ack.seq_epoch,
+            session_id=ack.session_id,
+            accounts=tuple(sorted(ack.accounts, key=lambda a: a.encode())),
+            can_trade=ack.can_trade,
+            observe_all=ack.observe_all,
+            gen=gen.n,
+        )
         marker = self._book.on_hello_ack(
             gateway_id=ack.gateway_id, seq_epoch=ack.seq_epoch, observe_all=ack.observe_all
         )
         self._backoff.on_handshake_ok(now)
         if marker is not None:
             gen.q.append(_QItem("marker", 0, data=marker))
+            gen.q_evt.set()
+        if neg_resync:
+            gen.q.append(_QItem("neg_resync", 0, data=list(neg_resync)))
             gen.q_evt.set()
         self._set_state(ClientState.REPLAYING, None)
         loop = asyncio.get_running_loop()
@@ -868,6 +952,8 @@ class GatewayClient(RpcMethods):
         if not gen.ended:
             self._end(gen, "closed" if self._closing else "internal")
         self._session_up.clear()
+        if gen is self._gen:
+            self._session_info = None
         tr = gen.transport
         if tr is not None and not tr.closed:
             tr.close(gen.end_reason or "closed")
@@ -905,7 +991,19 @@ class GatewayClient(RpcMethods):
         except SeqStoreError as exc:
             if gen.fatal is None:
                 gen.fatal = ("seq_store", exc)
-        _record(self.stats.session_ends, self._detail(gen))
+        if not gen.internal_retry:
+            _record(self.stats.session_ends, self._detail(gen))
+            if not self._closing:
+                end_code = gen.end_code or (gen.bye.code if gen.bye is not None else None)
+                self._last_end = EndInfo(
+                    reason=self._detail(gen),
+                    category=gen.end_reason,
+                    code=end_code,
+                    detail=gen.end_detail,
+                    field=gen.end_field,
+                    gen=gen.n,
+                    ts_us=self._clock.now_us(),
+                )
 
     def _after_session(self, gen: _Gen) -> float | None:
         """Terminal transition or the backoff delay before the next generation."""
@@ -1202,6 +1300,12 @@ class GatewayClient(RpcMethods):
                     return False
             book.visibility_done(marker)
             gen.flush_now.set()
+            return True
+        if kind == "neg_resync":
+            pairs: list[tuple[str, int]] = item.data
+            for macc, mseq in pairs:
+                if not await self._invoke(gen, h.on_resync, macc, mseq, "server_resync"):
+                    return False
             return True
         env = item.env
         assert env is not None

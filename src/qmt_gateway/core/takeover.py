@@ -560,7 +560,13 @@ class TakeoverRegistry:
 
     # ------------------------------------------------------------------ Order placement gate (§5.1)
 
-    def check_place_gate(self, sid: str, *, takeover_id: str | None) -> None:
+    def check_place_gate(
+        self,
+        sid: str,
+        *,
+        takeover_id: str | None,
+        takeover_round: int | None = None,
+    ) -> None:
         """Gate ``OMS.place_order`` for ``takeover_required=true`` strategies (raises ``E_TAKEOVER_PENDING``)."""
         pub = self.strategy_registry.generation.published_strategies.get(sid)
         if pub is None or not pub.config.takeover_required:
@@ -571,6 +577,7 @@ class TakeoverRegistry:
             or st.confirmed_takeover_id is None
             or not takeover_id
             or takeover_id != st.confirmed_takeover_id
+            or (takeover_round is not None and takeover_round != st.confirmed_round)
             or (st.active_session_id is not None and st.confirmed_session_id != st.active_session_id)
         ):
             raise GatewayError(
@@ -594,9 +601,13 @@ class TakeoverRegistry:
         sid: str,
         allowed_accounts: frozenset[str],
     ) -> bool:
-        """True if ANY non-DONE cancel job overlaps ``sid`` or its ``allowed_accounts`` (B5-03)."""
+        """True if an ``OPEN`` cancel job overlaps ``sid`` or its ``allowed_accounts`` (§5.1, §5.2).
+
+        ``WAITING_BROKER`` jobs (only orders without a broker_order_id) never block strategy restart/confirm,
+        while broker-id-bearing jobs (incl. FAILED backoff / no-cancel window DEFERRED) stay ``OPEN`` (B5-03).
+        """
         rows = conn.execute(
-            "SELECT scope, scope_id FROM cancel_jobs WHERE state <> 'DONE'"
+            "SELECT scope, scope_id FROM cancel_jobs WHERE state = 'OPEN'"
         ).fetchall()
         for r in rows:
             scope = str(r[0])
