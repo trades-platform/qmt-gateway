@@ -32,7 +32,9 @@ from qmt_gateway.core.ops_journal import OpsJournal
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
+from qmt_gateway.core.restore import RestoreManager
 from qmt_gateway.core.risk import RiskEngine
+from qmt_gateway.core.strategy_logs import StrategyLogReader
 from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.core.takeover import TakeoverRegistry
@@ -209,6 +211,8 @@ class GatewayApp:
                 if str(self.db.path) != ":memory:"
                 else None
             )
+            if self.ops_journal is not None:
+                self.strategy_registry.bind_ops_journal(self.ops_journal)
             self.allocation = AllocationEngine(self.db, self.repo, clock=self.clock, alerts=self.alerts)
 
             db_active_pairs = {
@@ -374,6 +378,26 @@ class GatewayApp:
                 clock=self.clock,
             )
             self.cancel_jobs.bind_runtime_blocker_probe(self.spm.shutdown_blockers)
+            self.strategy_logs = StrategyLogReader(
+                config,
+                self.strategy_registry,
+                self.redactor,
+                clock=self.clock,
+            )
+            self.strategy_logs.bind_session_probe(self.takeover.has_active_session)
+            self.restore = RestoreManager(
+                self.db,
+                self.repo,
+                self.risk,
+                self.strategy_registry,
+                self.allocation,
+                self.ops_journal,
+                self.alerts,
+                reconciler=self.reconciler,
+                cache=self.cache,
+                configured_accounts=config.accounts.keys(),
+                clock=self.clock,
+            )
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
             self.oms.bind_calendar(self.calendar)
@@ -389,6 +413,7 @@ class GatewayApp:
             self.spm.on_gateway_startup()
             self.takeover.arm_startup_deadlines()
             self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
+            self.restore.on_gateway_startup()
             if self.ops_journal is not None:
                 self.ops_journal.reconcile_unresolved_intents(self.db.conn)
         except BaseException:
@@ -574,6 +599,7 @@ class GatewayApp:
         errors: list[str] = list(external_errors)
         self._running = False
         self.spm.begin_shutdown()
+        self.strategy_logs.begin_shutdown()
         if self._ticker_task is not None:
             self._ticker_task.cancel()
             await asyncio.gather(self._ticker_task, return_exceptions=True)
@@ -585,6 +611,8 @@ class GatewayApp:
         except Exception as exc:
             log.exception("error stopping strategy process manager")
             errors.append(f"spm_stop:{type(exc).__name__}")
+        finally:
+            self.strategy_logs.close()
 
         for comp_name, coro in (
             ("quotes", self.quotes.shutdown()),

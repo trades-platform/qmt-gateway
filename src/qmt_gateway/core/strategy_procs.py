@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 import re
@@ -696,6 +697,14 @@ class StrategyProcessManager:
                 "UPDATE strategy_configs SET effective_rev = ?, updated_us = ? WHERE sid = ?",
                 (rev, now_us, sid),
             )
+            pub_id = f"spm-pub:{sid}:{rev}:{run_id[:8]}"
+            pub_p = {"sid": sid, "rev": rev}
+            self.registry.record_alloc_request_in_uow(
+                uow, request_id=pub_id, op="publish", params=pub_p, result=pub_p, actor=actor, now_us=now_us
+            )
+            self.registry._schedule_auto_journal(
+                uow, request_id=pub_id, op="publish", actor=actor, params=pub_p, result=pub_p
+            )
             self.registry.stage_publish(uow)
 
         new_action_rev = self.registry.generation.strategies[sid].desired.action_rev
@@ -798,6 +807,9 @@ class StrategyProcessManager:
 
         rt = self._rt(sid)
         self._cancel_backoff_timer(rt)
+        # B8 R2 N7: manual/operator restart clears prior crash history just like start_strategy
+        if actor != "system:backoff":
+            rt.crashes.clear()
         now_us = self._clock.now_us()
         has_live = rt.active_run is not None and not rt.active_run.exited
         next_action = "restart" if has_live else "restart_wait"
@@ -1383,6 +1395,25 @@ class StrategyProcessManager:
                     "UPDATE strategy_configs SET effective_rev = ?, updated_us = ? WHERE sid = ?",
                     (frozen_rev, now_us, sid),
                 )
+                pub_id = f"spm-rpub:{sid}:{frozen_rev}:{run_id[:8]}"
+                pub_p = {"sid": sid, "rev": frozen_rev}
+                self.registry.record_alloc_request_in_uow(
+                    uow,
+                    request_id=pub_id,
+                    op="publish",
+                    params=pub_p,
+                    result=pub_p,
+                    actor=snap.desired.actor or "system:restart",
+                    now_us=now_us,
+                )
+                self.registry._schedule_auto_journal(
+                    uow,
+                    request_id=pub_id,
+                    op="publish",
+                    actor=snap.desired.actor or "system:restart",
+                    params=pub_p,
+                    result=pub_p,
+                )
                 self.registry.stage_publish(uow)
         except GatewayError as exc:
             rt.state = "FAILED"
@@ -1516,6 +1547,121 @@ class StrategyProcessManager:
 
         self._executor.shutdown(wait=False)
         return StopReport(ok=(len(errors) == 0), errors=tuple(errors))
+
+    # ------------------------------------------------------------------ Offline describe / check (§9.8)
+
+    def _minimal_check_env(self) -> dict[str, str]:
+        """Minimal environment with ZERO secrets for ``qgw-strategy describe/check`` (§9.8)."""
+        base_keys = _WIN_BASE_ENV_KEYS if sys.platform == "win32" else _POSIX_BASE_ENV_KEYS
+        env: dict[str, str] = {}
+        for k in base_keys:
+            v = os.environ.get(k)
+            if v is not None:
+                env[k] = v
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+
+    async def describe_entries(self, *, strategies_dir: str = "strategies", timeout_s: float = 15.0) -> dict[str, Any]:
+        """Run ``qgw-strategy describe`` off-loop in SPM's executor with 15s timeout and no secrets (§9.8)."""
+        py = self.config.strategy_runner.python.strip() or sys.executable
+        argv = [py, "-m", "qgw_strategy", "describe", "--strategies-dir", strategies_dir]
+        env = self._minimal_check_env()
+
+        def _run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                argv,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                shell=False,
+                close_fds=True,
+                check=False,
+            )
+
+        loop = asyncio.get_running_loop()
+        try:
+            cp = await loop.run_in_executor(self._executor, _run)
+        except subprocess.TimeoutExpired as exc:
+            raise GatewayError(E_INVALID_PARAM, f"strategy describe timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise GatewayError(E_INVALID_PARAM, f"strategy describe failed to launch: {exc}") from exc
+        if cp.returncode != 0:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"strategy describe failed (exit={cp.returncode}): {(cp.stderr or cp.stdout).strip()[:300]}",
+            )
+        try:
+            data = json.loads(cp.stdout)
+        except ValueError as exc:
+            raise GatewayError(E_INVALID_PARAM, f"invalid describe output: {exc}") from exc
+        if isinstance(data, dict):
+            return data
+        return {"entries": data}
+
+    async def check_strategy_config(
+        self,
+        sid: str,
+        rev_cfg: StrategyRevConfig,
+        *,
+        strategies_dir: str | None = None,
+        timeout_s: float = 15.0,
+    ) -> None:
+        """Run ``qgw-strategy check`` off-loop with 15s timeout and ZERO secrets (ref-only check, §9.8)."""
+        if rev_cfg.kind not in ("managed", "external_host"):
+            return
+        py = self.config.strategy_runner.python.strip() or sys.executable
+        argv = [py, "-m", "qgw_strategy", "check", sid]
+        if strategies_dir:
+            argv.extend(["--strategies-dir", strategies_dir])
+        env = self._minimal_check_env()
+        payload = canonical_json(
+            {
+                "type": "config",
+                "env_allowlist": list(rev_cfg.env_passthrough),
+                "config": rev_cfg.to_dict(),
+            }
+        )
+
+        def _run() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                argv,
+                input=payload,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                shell=False,
+                close_fds=True,
+                check=False,
+            )
+
+        loop = asyncio.get_running_loop()
+        try:
+            cp = await loop.run_in_executor(self._executor, _run)
+        except subprocess.TimeoutExpired as exc:
+            raise GatewayError(E_INVALID_PARAM, f"strategy config check timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise GatewayError(E_INVALID_PARAM, f"strategy config check failed to launch: {exc}") from exc
+        if cp.returncode != 0:
+            err_msg = (cp.stderr or cp.stdout).strip()
+            detail: Any = err_msg[:400]
+            try:
+                parsed = json.loads(err_msg)
+                if isinstance(parsed, dict) and "error" in parsed:
+                    detail = parsed["error"]
+            except ValueError:
+                pass
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"strategy config check failed: {detail}",
+                data={"field": "params", "detail": detail},
+            )
+
+    def has_live_run(self, sid: str) -> bool:
+        rt = self._runtimes.get(sid)
+        return rt is not None and rt.active_run is not None and not rt.active_run.exited
 
     # ------------------------------------------------------------------ Overview & safe_to_shutdown probe
 

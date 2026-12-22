@@ -105,6 +105,7 @@ async def _run(
                 yaml_import_plan=yaml_import_plan,
                 extra_principal_secrets=(token,),
             )
+            svc.configure_strategy_logs(extra_secrets=(token,))
             stop_event.add_fence(svc.begin_spm_shutdown)
             nb = await start_northbound(svc, cfg)
             if nb is not None:

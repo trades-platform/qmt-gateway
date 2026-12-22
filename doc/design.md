@@ -2775,6 +2775,43 @@ class GatewayService:
     async def restore_last_run(self, *, actor: str) -> list[str]: ...  # 一键恢复上次运行（v3）
     async def run_auto_restore(self, *, web_ready: bool) -> list[str]: ...  # 7 项门控启动自动恢复（v3）
     async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport: ...  # 全部停机（v3）
+    def configure_strategy_logs(self, *, extra_secrets: Iterable[str] = ()) -> None: ...  # 策略日志附加脱敏秘钥（v3）
+    def strategy_logs_begin_shutdown(self) -> None: ...  # 策略日志 SSE 停机广播（v3）
+    async def read_strategy_logs(self, sid: str, *, stream: LogStream = "app", cursor: str | None = None, direction: LogDirection = "backward", limit: int = 200, level: str | None = None) -> dict[str, Any]: ...  # 有界分页读策略日志（v3）
+    def open_strategy_log_stream(self, sid: str, *, stream: LogStream = "app", cursor: str | None = None, level: str | None = None, poll_interval_s: float = 1.0) -> AsyncIterator[tuple[str, Any]]: ...  # 策略日志 SSE 跟随（v3）
+    def list_strategies_summary(self) -> dict[str, Any]: ...  # 策略列表与总览（v3）
+    async def strategy_full_status(self, sid: str) -> dict[str, Any]: ...  # 策略完整运行状态（v3）
+    def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]: ...  # 清撤任务列表（v3）
+    async def stop_all_managed_strategies(self, *, actor: str, reason: str = "stop_all") -> dict[str, Any]: ...  # 一键停止全部托管策略（v3）
+    async def describe_strategy_entries(self) -> dict[str, Any]: ...  # 描述可用策略入口与 Params Schema（v3）
+    async def create_strategy_web(self, *, sid: str, config: dict[str, Any], request_id: str, actor: str, publish: bool = False, note: str | None = None) -> dict[str, Any]: ...  # Web 新建策略（v3）
+    def get_strategy_config_web(self, sid: str) -> dict[str, Any]: ...  # 读取策略配置与版本指针（v3）
+    async def save_strategy_config_web(self, sid: str, *, config: dict[str, Any], expected_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 保存策略草稿版本（v3）
+    def list_strategy_revisions_web(self, sid: str) -> dict[str, Any]: ...  # 策略配置历史与差异（v3）
+    def rollback_strategy_config_web(self, sid: str, *, from_rev: int, expected_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 回滚创建新版本（v3）
+    def apply_strategy_config_web(self, sid: str, *, target_rev: int, expected_rev: int, expected_run_id: str | None, actor: str, reason: str | None = None, request_id: str | None = None) -> dict[str, Any]: ...  # 外部策略应用配置（v3）
+    def cancel_strategy_apply_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消切换屏障（v3）
+    def update_strategy_limits_web(self, sid: str, *, max_daily_buy_notional_e4: int | None, max_open_orders: int | None, max_consecutive_rejects: int | None, expected_limits_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 热更新策略限额（v3）
+    def update_strategy_auto_restore_web(self, sid: str, *, auto_restore: bool, expected_auto_restore_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 更新自动恢复开关（v3）
+    def issue_strategy_credential_web(self, sid: str, *, expected_credential_version: int | None, request_id: str, actor: str) -> dict[str, Any]: ...  # 签发/轮换外部口令（仅显一次，v3）
+    def revoke_strategy_credential_web(self, sid: str, *, expected_credential_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 吊销外部口令（v3）
+    def archive_strategy_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 归档策略（v3）
+    def unarchive_strategy_web(self, sid: str, *, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消归档策略（v3）
+    def list_fee_schedules_web(self) -> list[dict[str, Any]]: ...  # 费率模板列表（v3）
+    def create_fee_schedule_web(self, *, commission_ppm: int = 250, min_commission_e4: int = 50_000, stamp_duty_ppm: int = 500, transfer_fee_ppm: int = 10) -> dict[str, Any]: ...  # 创建费率模板（v3）
+    def get_account_allocations_web(self, account_id: str) -> dict[str, Any]: ...  # 账户分账与浮盈视图（v3）
+    def list_alloc_config_revisions_web(self, account_id: str) -> list[dict[str, Any]]: ...  # 分账配置历史（v3）
+    def update_alloc_config_web(self, account_id: str, *, alloc_cfg: dict[str, Any], fee_ver: int, expected_alloc_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 更新分账参数与费率（v3）
+    async def alloc_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账资金/持仓划拨（v3）
+    async def alloc_adjust_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账人工调整（v3）
+    async def alloc_corp_action_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账公司行为（v3）
+    async def alloc_unfreeze_web(self, account_id: str, *, symbol: str, reason: FreezeReason, request_id: str, actor: str, note: str = "") -> dict[str, Any]: ...  # 分账按原因解冻（v3）
+    async def alloc_settle_order_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账订单人工核销（v3）
+    def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
+    def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
+    def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）
+    def resolve_restore_intent(self, sid: str, client_order_id: str, *, state: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 处理未决下单意图（v3）
+    def unlock_restore(self, *, confirm: str, actor: str, batch_id: str | None = None) -> dict[str, Any]: ...  # 解锁恢复锁（应用目标 GLOBAL，v3）
     def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult: ...  # 接管确认（R3 规则②，v3）
     def safe_to_shutdown(self) -> ShutdownReadiness: ...   # 四条件安全停机检查（v3）
     def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None: ...   # 北向会话激活同步（v3）
@@ -2866,8 +2903,8 @@ class GatewayService:
                                     wait_s: float = 0.0) -> DownloadJob: ...
     async def download_status(self, ctx: CallerContext, agent_id: str, job_id: str) -> DownloadJob: ...
     # 风控与运维
-    async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False) -> None: ...
-    async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None: ...
+    async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False, *, request_id: str | None = None) -> None: ...
+    async def resume(self, ctx: CallerContext, scope: str, scope_id: str, *, request_id: str | None = None) -> None: ...
     def risk_status(self, ctx: CallerContext) -> RiskStatus: ...
     def agents_status(self) -> list[AgentStatus]: ...
     async def diag_rpc(self, ctx: CallerContext, method: str, *, agent_id: str | None = None,

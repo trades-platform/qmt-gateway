@@ -1081,3 +1081,21 @@ def test_b8_fix1_n6_clean_stop_day_uses_trading_clock_tz(tmp_path: Path) -> None
     finally:
         app.db.close()
 
+
+async def test_b8_r2_n7_manual_restart_clears_crash_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = load_config_text(_yaml(tmp_path / "n7_r2.db", tmp_path / "st", tmp_path / "lg"))
+    app = GatewayApp(cfg, clock=_clock_at(10, 0))
+    child_code = "import sys; sys.stdin.readline(); sys.exit(1)"
+    try:
+        app.strategy_registry.create_strategy("s_n7r2", _managed_rev(), request_id="cr-n7r2", actor="op", publish=True)
+        monkeypatch.setattr(app.spm, "_build_argv", lambda *a, **kw: [sys.executable, "-c", child_code])
+        rt = app.spm._rt("s_n7r2")
+        now_m = app.clock.mono()
+        rt.crashes.extend([now_m - 10, now_m - 8, now_m - 6, now_m - 4])
+
+        await app.spm.restart_strategy("s_n7r2", expected_rev=0, expected_run_id=None, actor="web:operator")
+        assert len(app.spm._rt("s_n7r2").crashes) == 0
+    finally:
+        await app.spm.stop_all(grace_s=2.0)
+        app.db.close()
+

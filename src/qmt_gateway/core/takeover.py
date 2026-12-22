@@ -604,6 +604,10 @@ class TakeoverRegistry:
     def is_confirmed(self, sid: str) -> bool:
         return self.confirmed_takeover_id(sid) is not None
 
+    def has_active_session(self, sid: str) -> bool:
+        st = self._states.get(sid)
+        return st is not None and st.active_session_id is not None
+
     # ------------------------------------------------------------------ Internal helpers
 
     @staticmethod

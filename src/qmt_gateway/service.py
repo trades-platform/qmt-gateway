@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
@@ -13,12 +15,17 @@ from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import AccountProvenance, GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.core.strategy_registry import (
+    AllocConfig,
     ConfigGeneration as ConfigGeneration,
     PublishedStrategy as PublishedStrategy,
     StrategyRegistry as StrategyRegistry,
+    StrategyRevConfig,
+    canonical_json,
 )
 from qmt_gateway.storage.db import DbLifecycleLock, UnitOfWork
 from qmt_gateway.constants import (
+    E_ACCOUNT_NOT_READY,
+    E_CONFLICT,
     E_FORBIDDEN,
     E_INVALID_PARAM,
     E_METHOD_NOT_FOUND,
@@ -28,7 +35,13 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.agent_manager import AccountStatusEvent as AccountStatusEvent
 from qmt_gateway.core.agent_manager import AgentStatus as AgentStatus
 from qmt_gateway.core.alerts import AlertRecord
-from qmt_gateway.core.allocation import UNASSIGNED_OWNER, AllocationEngine as AllocationEngine, derive_unassigned
+from qmt_gateway.core.allocation import (
+    UNASSIGNED_OWNER,
+    AllocationEngine as AllocationEngine,
+    FreezeReason,
+    PhysicalSnapshot,
+    derive_unassigned,
+)
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.cancel_jobs import (
     CancelJobExecutor as CancelJobExecutor,
@@ -47,7 +60,8 @@ from qmt_gateway.core.event_bus import (
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
-from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal
+from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal, OpsJournalError
+from qmt_gateway.core.strategy_logs import LogDirection, LogStream
 from qmt_gateway.core.strategy_procs import (
     StopReport as StopReport,
     StrategyProcessManager as StrategyProcessManager,
@@ -327,6 +341,1616 @@ class GatewayService:
 
     async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport:
         return await self._app.spm.stop_all(grace_s=grace_s)
+
+    # ---- B9: Strategy logs, status, config CRUD, allocations & restore-lock facades ----
+
+    def configure_strategy_logs(self, *, extra_secrets: Iterable[str] = ()) -> None:
+        """Register additional secrets (e.g. ``QGW_WEB_TOKEN``) for two-layer strategy log redaction (§7.1)."""
+        self._app.strategy_logs.configure_extra_secrets(extra_secrets)
+
+    def strategy_logs_begin_shutdown(self) -> None:
+        """Broadcast ``event: end {reason: 'server_stop'}`` to all active SSE log streams before uvicorn drains."""
+        self._app.strategy_logs.begin_shutdown()
+
+    async def read_strategy_logs(
+        self,
+        sid: str,
+        *,
+        stream: LogStream = "app",
+        cursor: str | None = None,
+        direction: LogDirection = "backward",
+        limit: int = 200,
+        level: str | None = None,
+    ) -> dict[str, Any]:
+        page = await self._app.strategy_logs.read_logs(
+            sid,
+            stream=stream,
+            cursor=cursor,
+            direction=direction,
+            limit=limit,
+            level=level,
+        )
+        return page.to_dict()
+
+    def open_strategy_log_stream(
+        self,
+        sid: str,
+        *,
+        stream: LogStream = "app",
+        cursor: str | None = None,
+        level: str | None = None,
+        poll_interval_s: float = 1.0,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        return self._app.strategy_logs.open_log_stream(
+            sid,
+            stream=stream,
+            cursor=cursor,
+            level=level,
+            poll_interval_s=poll_interval_s,
+        )
+
+    def _strategy_risk_paused(self, sid: str) -> bool:
+        g = self._app.risk.switches.get(("GLOBAL", "*"))
+        s = self._app.risk.switches.get(("STRATEGY", sid))
+        return bool((g is not None and g.paused) or (s is not None and s.paused))
+
+    def _safe_to_shutdown_dict(self) -> dict[str, Any]:
+        sr = self._app.cancel_jobs.safe_to_shutdown()
+        return {
+            "safe": sr.safe,
+            "blockers": [
+                {"code": b.code, "detail": b.detail, "data": dict(b.data)} for b in sr.blockers
+            ],
+        }
+
+    def _last_run_banner(self) -> dict[str, Any]:
+        restorable = self._app.spm.list_restorable_strategies()
+        gate_ok, gate_reasons = self._app.spm.check_auto_restore_gate(web_ready=True)
+        return {
+            "restorable": [{"sid": sid, "rev": rev} for sid, rev in restorable],
+            "count": len(restorable),
+            "auto_restore_gate_ok": gate_ok,
+            "auto_restore_gate_reasons": gate_reasons,
+        }
+
+    def _strategy_summary_row(self, sid: str) -> dict[str, Any]:
+        gen = self._app.strategy_registry.generation
+        snap = gen.strategies[sid]
+        pv = self._app.spm.view(sid)
+        cfg = snap.effective_config or snap.current_config
+        snap_kind = cfg.kind if cfg is not None else None
+        return {
+            "sid": sid,
+            "kind": snap_kind,
+            "mode": cfg.mode if cfg is not None else None,
+            "state": snap.state,
+            "proc_state": pv.state,
+            "connected": self._app.takeover.has_active_session(sid),
+            "takeover_confirmed": self._app.takeover.is_confirmed(sid),
+            "run_id": snap.desired.run_id,
+            "pid": pv.pid,
+            "action": snap.desired.action,
+            "action_rev": snap.desired.action_rev,
+            "desired": snap.desired.desired,
+            "config_rev": snap.effective_rev,
+            "current_rev": snap.current_rev,
+            "effective_rev": snap.effective_rev,
+            "restorable_rev": snap.restorable_rev,
+            "target_rev": snap.desired.target_rev,
+            "auto_restore": snap.auto_restore,
+            "auto_restore_version": snap.auto_restore_version,
+            "limits_version": snap.limits.version,
+            "credential_state": snap.credential.state if snap.credential is not None else None,
+            "credential_version": snap.credential.version if snap.credential is not None else None,
+            "risk_paused": self._strategy_risk_paused(sid),
+            "last_exit_code": pv.last_exit_code,
+            "last_reason": pv.last_reason,
+            "crash_count_5m": pv.crash_count_5m,
+            "allowed_accounts": list(cfg.allowed_accounts) if cfg is not None else [],
+            "can_trade": bool(cfg.can_trade) if cfg is not None else False,
+            "entry": cfg.entry if cfg is not None else None,
+        }
+
+    def list_strategies_summary(self) -> dict[str, Any]:
+        gen = self._app.strategy_registry.generation
+        items = [self._strategy_summary_row(sid) for sid in sorted(gen.strategies)]
+        return {
+            "gen_id": gen.gen_id,
+            "runner_enabled": self._app.config.strategy_runner.enabled,
+            "restore_pending": self._app.restore.is_restore_pending(),
+            "safe_to_shutdown": self._safe_to_shutdown_dict(),
+            "last_run": self._last_run_banner(),
+            "items": items,
+        }
+
+    async def strategy_full_status(self, sid: str) -> dict[str, Any]:
+        gen = self._app.strategy_registry.generation
+        if sid not in gen.strategies:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+        log_st = await self._app.strategy_logs.read_status(sid)
+        row = self._strategy_summary_row(sid)
+        row["status_file"] = log_st["status_file"]
+        row["derived_state"] = log_st["derived_state"]
+        row["logs_status"] = log_st["logs_status"]
+        row["remote_status"] = log_st["remote_status"]
+        row["safe_to_shutdown"] = self._safe_to_shutdown_dict()
+        row["last_run"] = self._last_run_banner()
+        return row
+
+    def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        eff_limit = max(1, min(limit, 500))
+        rows = self._app.db.conn.execute(
+            "SELECT job_id, kind, scope, scope_id, state, actor, reason, created_us, updated_us "
+            "FROM cancel_jobs ORDER BY job_id DESC LIMIT ?",
+            (eff_limit,),
+        ).fetchall()
+        return [
+            {
+                "job_id": int(r[0]),
+                "kind": str(r[1]),
+                "scope": str(r[2]),
+                "scope_id": str(r[3]),
+                "state": str(r[4]),
+                "actor": r[5],
+                "reason": r[6],
+                "created_us": int(r[7]),
+                "updated_us": int(r[8]),
+            }
+            for r in rows
+        ]
+
+    async def stop_all_managed_strategies(self, *, actor: str, reason: str = "stop_all") -> dict[str, Any]:
+        """Stop all active managed strategies AND transition/cancel-enqueue stopped managed sids (§7.2)."""
+        from qmt_gateway.core.cancel_jobs import enqueue_cancel_job
+
+        gen = self._app.strategy_registry.generation
+        stopped_sids: list[str] = []
+        errors: list[str] = []
+        now_us = self._app.clock.now_us()
+
+        for sid in sorted(gen.strategies):
+            snap = gen.strategies[sid]
+            if snap.state != "ACTIVE":
+                continue
+            cfg = snap.effective_config or snap.current_config
+            if cfg is None or cfg.kind != "managed":
+                continue
+            if self._app.spm.has_live_run(sid):
+                try:
+                    await self._app.spm.stop_strategy(
+                        sid,
+                        expected_rev=snap.desired.action_rev,
+                        expected_run_id=snap.desired.run_id,
+                        actor=actor,
+                        reason=reason,
+                    )
+                    stopped_sids.append(sid)
+                except GatewayError as exc:
+                    errors.append(f"{sid}:{exc.code}")
+            else:
+                # Cover already-stopped/backoff/failed sids: clear desired, cancel backoff, enqueue STOP job if cancel
+                rt = self._app.spm._rt(sid)
+                self._app.spm._cancel_backoff_timer(rt)
+                with UnitOfWork(self._app.db) as uow:
+                    uow.execute(
+                        "UPDATE strategy_desired "
+                        "SET desired = 'stopped', action = 'none', action_rev = action_rev + 1, "
+                        "target_rev = NULL, run_id = NULL, reason = ?, actor = ?, updated_us = ? "
+                        "WHERE sid = ?",
+                        (reason, actor, now_us, sid),
+                    )
+                    if cfg.stop_orders == "cancel":
+                        enqueue_cancel_job(
+                            uow,
+                            kind="STOP",
+                            scope="STRATEGY",
+                            scope_id=sid,
+                            actor=actor,
+                            now_us=now_us,
+                            reason=reason,
+                        )
+                    self._app.strategy_registry.stage_publish(uow)
+                self._app.takeover.invalidate(sid)
+                rt.state = "STOPPED"
+                rt.last_reason = reason
+                stopped_sids.append(sid)
+
+        with UnitOfWork(self._app.db) as uow:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=now_us,
+                actor=actor,
+                action="STRATEGY_STOP_ALL",
+                target="*",
+                detail={"stopped": stopped_sids, "errors": errors, "reason": reason},
+            )
+        return {"stopped": stopped_sids, "errors": errors}
+
+    # ---- B9: Ops-journal wrapper & Strategy Config CRUD (§9.6–§9.9) ----
+
+    def _journal_intent(self, *, request_id: str, op: str, actor: str, params: Mapping[str, Any]) -> None:
+        if self._app.ops_journal is None:
+            return
+        try:
+            self._app.ops_journal.write_intent(request_id=request_id, op=op, actor=actor, params=params)
+        except OpsJournalError as exc:
+            raise GatewayError(
+                E_CONFLICT,
+                f"ops-journal intent write failed: {exc}",
+                data={"reason": "ops_journal_write_failed"},
+            ) from exc
+
+    def _journal_outcome(
+        self,
+        *,
+        request_id: str,
+        op: str,
+        phase: Literal["committed", "aborted"],
+        actor: str,
+        result: Mapping[str, Any] | None = None,
+        error: str | None = None,
+    ) -> None:
+        if self._app.ops_journal is None:
+            return
+        try:
+            self._app.ops_journal.write_outcome(
+                request_id=request_id, op=op, phase=phase, actor=actor, result=result, error=error
+            )
+        except OpsJournalError:
+            log.critical("ops-journal %s outcome write failed for request_id=%s op=%s", phase, request_id, op)
+
+    def _parse_rev_cfg(self, raw_cfg: Mapping[str, Any]) -> StrategyRevConfig:
+        d = dict(raw_cfg)
+        d.setdefault("schema", 1)
+        try:
+            return StrategyRevConfig.from_json(canonical_json(d))
+        except Exception as exc:
+            raise GatewayError(E_INVALID_PARAM, f"invalid strategy config: {exc}") from exc
+
+    async def describe_strategy_entries(self) -> dict[str, Any]:
+        return await self._app.spm.describe_entries()
+
+    async def create_strategy_web(
+        self,
+        *,
+        sid: str,
+        config: dict[str, Any],
+        request_id: str,
+        actor: str,
+        publish: bool = False,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        rev_cfg = self._parse_rev_cfg(config)
+        j_params = {"sid": sid, "config": rev_cfg.to_dict(), "publish": publish}
+        # B9-03 (§8.1 step 1): check DB idempotency BEFORE writing ops-journal intent!
+        if (replay := self._lookup_alloc_request_replay(request_id, "create_strategy", j_params)) is not None:
+            return replay
+        # Validate entry & params off-loop before opening DB transaction (§9.8)
+        await self._app.spm.check_strategy_config(sid, rev_cfg)
+        self._journal_intent(request_id=request_id, op="create_strategy", actor=actor, params=j_params)
+        try:
+            snap = self._app.strategy_registry.create_strategy(
+                sid, rev_cfg, request_id=request_id, actor=actor, publish=publish, note=note
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CREATE",
+                    target=sid,
+                    detail={"kind": rev_cfg.kind, "current_rev": snap.current_rev, "effective_rev": snap.effective_rev},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="create_strategy", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {
+            "sid": snap.sid,
+            "kind": rev_cfg.kind,
+            "state": snap.state,
+            "current_rev": snap.current_rev,
+            "effective_rev": snap.effective_rev,
+            "restorable_rev": snap.restorable_rev,
+            "action_rev": snap.desired.action_rev,
+            "limits_version": snap.limits.version,
+            "auto_restore_version": snap.auto_restore_version,
+            "config": rev_cfg.to_dict(),
+        }
+        self._journal_outcome(
+            request_id=request_id, op="create_strategy", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def get_strategy_config_web(self, sid: str) -> dict[str, Any]:
+        snap = self._app.strategy_registry.generation.strategies.get(sid)
+        if snap is None:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+        cfg = snap.effective_config or snap.current_config
+        return {
+            "sid": snap.sid,
+            "kind": cfg.kind if cfg is not None else None,
+            "state": snap.state,
+            "current_rev": snap.current_rev,
+            "effective_rev": snap.effective_rev,
+            "restorable_rev": snap.restorable_rev,
+            "action_rev": snap.desired.action_rev,
+            "run_id": snap.desired.run_id,
+            "action": snap.desired.action,
+            "auto_restore": snap.auto_restore,
+            "auto_restore_version": snap.auto_restore_version,
+            "limits": {
+                "max_daily_buy_notional_e4": snap.limits.max_daily_buy_notional_e4,
+                "max_open_orders": snap.limits.max_open_orders,
+                "max_consecutive_rejects": snap.limits.max_consecutive_rejects,
+                "version": snap.limits.version,
+            },
+            "credential": {
+                "state": snap.credential.state if snap.credential is not None else None,
+                "version": snap.credential.version if snap.credential is not None else None,
+            },
+            "current_config": snap.current_config.to_dict() if snap.current_config is not None else None,
+            "effective_config": snap.effective_config.to_dict() if snap.effective_config is not None else None,
+        }
+
+    async def save_strategy_config_web(
+        self,
+        sid: str,
+        *,
+        config: dict[str, Any],
+        expected_config_rev: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        rev_cfg = self._parse_rev_cfg(config)
+        j_params = {"sid": sid, "rev": expected_config_rev + 1, "config": rev_cfg.to_dict()}
+        if (replay := self._lookup_alloc_request_replay(request_id, "save_config_revision", j_params)) is not None:
+            return replay
+        snap_before = self._app.strategy_registry.generation.strategies.get(sid)
+        if snap_before is None:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+        if snap_before.state != "ACTIVE":
+            raise GatewayError(E_CONFLICT, f"strategy {sid!r} is archived", data={"reason": "archived"})
+        # Async validation WITHOUT holding a DB transaction (§9.8); final UoW rechecks state & current_rev -> 409!
+        await self._app.spm.check_strategy_config(sid, rev_cfg)
+        self._journal_intent(request_id=request_id, op="save_config_revision", actor=actor, params=j_params)
+        try:
+            new_rev = self._app.strategy_registry.save_config_revision(
+                sid,
+                rev_cfg,
+                expected_config_rev=expected_config_rev,
+                request_id=request_id,
+                actor=actor,
+                note=note,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CONFIG_SAVE",
+                    target=sid,
+                    detail={"rev": new_rev, "expected_config_rev": expected_config_rev, "note": note},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="save_config_revision", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "current_rev": new_rev, "config": rev_cfg.to_dict()}
+        self._journal_outcome(
+            request_id=request_id, op="save_config_revision", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def list_strategy_revisions_web(self, sid: str) -> dict[str, Any]:
+        snap = self._app.strategy_registry.generation.strategies.get(sid)
+        if snap is None:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+        rows = self._app.db.conn.execute(
+            "SELECT rev, kind, config_json, actor, note, created_us "
+            "FROM strategy_config_revs WHERE sid = ? ORDER BY rev ASC",
+            (sid,),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        prev_dict: dict[str, Any] | None = None
+        for r in rows:
+            cfg = StrategyRevConfig.from_json(str(r[2]), expected_kind=str(r[1]))
+            d = cfg.to_dict()
+            diff: dict[str, dict[str, Any]] = {}
+            if prev_dict is not None:
+                for k in sorted(set(prev_dict) | set(d)):
+                    if prev_dict.get(k) != d.get(k):
+                        diff[k] = {"before": prev_dict.get(k), "after": d.get(k)}
+            items.append(
+                {
+                    "rev": int(r[0]),
+                    "kind": str(r[1]),
+                    "config": d,
+                    "diff": diff,
+                    "actor": r[3],
+                    "note": r[4],
+                    "created_us": int(r[5]),
+                }
+            )
+            prev_dict = d
+        return {
+            "sid": sid,
+            "current_rev": snap.current_rev,
+            "effective_rev": snap.effective_rev,
+            "restorable_rev": snap.restorable_rev,
+            "revisions": items,
+        }
+
+    def rollback_strategy_config_web(
+        self,
+        sid: str,
+        *,
+        from_rev: int,
+        expected_config_rev: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        j_params = {"sid": sid, "from_rev": from_rev, "expected_config_rev": expected_config_rev}
+        if (replay := self._lookup_alloc_request_replay(request_id, "rollback_revision", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=request_id, op="rollback_revision", actor=actor, params=j_params)
+        try:
+            new_rev = self._app.strategy_registry.rollback_revision(
+                sid,
+                from_rev=from_rev,
+                expected_config_rev=expected_config_rev,
+                request_id=request_id,
+                actor=actor,
+                note=note,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CONFIG_ROLLBACK",
+                    target=sid,
+                    detail={"from_rev": from_rev, "new_rev": new_rev},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="rollback_revision", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        snap = self._app.strategy_registry.generation.strategies[sid]
+        res = {
+            "sid": sid,
+            "from_rev": from_rev,
+            "current_rev": new_rev,
+            "config": snap.current_config.to_dict() if snap.current_config is not None else None,
+        }
+        self._journal_outcome(
+            request_id=request_id, op="rollback_revision", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def apply_strategy_config_web(
+        self,
+        sid: str,
+        *,
+        target_rev: int,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        reason: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"apply:{sid}:{target_rev}:{expected_rev}:{uuid.uuid4().hex[:8]}"
+        j_params = {"sid": sid, "rev": target_rev, "expected_rev": expected_rev}
+        if (replay := self._lookup_alloc_request_replay(req_id, "publish", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="publish", actor=actor, params=j_params)
+        try:
+            sw = self._app.strategy_registry.request_config_switch(
+                sid,
+                target_rev,
+                expected_action_rev=expected_rev,
+                expected_run_id=expected_run_id,
+                actor=actor,
+                reason=reason,
+                reconciled_accounts=self._app.reconciler.reconciled_accounts,
+                request_id=req_id,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CONFIG_APPLY",
+                    target=sid,
+                    detail={"target_rev": target_rev, "switched": sw.switched, "blockers": list(sw.blockers)},
+                )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op="publish", phase="aborted", actor=actor, error=str(exc))
+            raise
+        snap = self._app.strategy_registry.generation.strategies[sid]
+        res = {
+            "sid": sid,
+            "switched": sw.switched,
+            "target_rev": target_rev,
+            "effective_rev": snap.effective_rev,
+            "action": snap.desired.action,
+            "action_rev": snap.desired.action_rev,
+            "blockers": list(sw.blockers),
+        }
+        self._journal_outcome(request_id=req_id, op="publish", phase="committed", actor=actor, result=res)
+        return res
+
+    def cancel_strategy_apply_web(
+        self,
+        sid: str,
+        *,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"cancel-apply:{sid}:{expected_rev}:{uuid.uuid4().hex[:8]}"
+        j_params = {"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id}
+        if (replay := self._lookup_alloc_request_replay(req_id, "cancel_config_switch", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="cancel_config_switch", actor=actor, params=j_params)
+        try:
+            des = self._app.strategy_registry.cancel_config_switch(
+                sid,
+                expected_action_rev=expected_rev,
+                expected_run_id=expected_run_id,
+                actor=actor,
+                request_id=req_id,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CONFIG_APPLY_CANCEL",
+                    target=sid,
+                    detail={"action_rev": des.action_rev},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="cancel_config_switch", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "action": des.action, "action_rev": des.action_rev}
+        self._journal_outcome(
+            request_id=req_id, op="cancel_config_switch", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def update_strategy_limits_web(
+        self,
+        sid: str,
+        *,
+        max_daily_buy_notional_e4: int | None,
+        max_open_orders: int | None,
+        max_consecutive_rejects: int | None,
+        expected_limits_version: int,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"limits:{sid}:{expected_limits_version}:{uuid.uuid4().hex[:8]}"
+        params = {
+            "sid": sid,
+            "max_daily_buy_notional_e4": max_daily_buy_notional_e4,
+            "max_open_orders": max_open_orders,
+            "max_consecutive_rejects": max_consecutive_rejects,
+        }
+        if (replay := self._lookup_alloc_request_replay(req_id, "update_limits", params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="update_limits", actor=actor, params=params)
+        try:
+            lim = self._app.strategy_registry.update_limits(
+                sid,
+                max_daily_buy_notional_e4=max_daily_buy_notional_e4,
+                max_open_orders=max_open_orders,
+                max_consecutive_rejects=max_consecutive_rejects,
+                expected_limits_version=expected_limits_version,
+                actor=actor,
+                request_id=req_id,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_LIMITS_UPDATE",
+                    target=sid,
+                    detail={"version": lim.version, **params},
+                )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op="update_limits", phase="aborted", actor=actor, error=str(exc))
+            raise
+        res = {
+            "sid": sid,
+            "max_daily_buy_notional_e4": lim.max_daily_buy_notional_e4,
+            "max_open_orders": lim.max_open_orders,
+            "max_consecutive_rejects": lim.max_consecutive_rejects,
+            "version": lim.version,
+        }
+        self._journal_outcome(request_id=req_id, op="update_limits", phase="committed", actor=actor, result=res)
+        return res
+
+    def update_strategy_auto_restore_web(
+        self,
+        sid: str,
+        *,
+        auto_restore: bool,
+        expected_auto_restore_version: int,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"autorestore:{sid}:{expected_auto_restore_version}:{uuid.uuid4().hex[:8]}"
+        params = {"sid": sid, "auto_restore": auto_restore}
+        if (replay := self._lookup_alloc_request_replay(req_id, "update_auto_restore", params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="update_auto_restore", actor=actor, params=params)
+        try:
+            new_ver = self._app.strategy_registry.update_auto_restore(
+                sid,
+                auto_restore=auto_restore,
+                expected_auto_restore_version=expected_auto_restore_version,
+                request_id=req_id,
+                actor=actor,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_AUTO_RESTORE_UPDATE",
+                    target=sid,
+                    detail={"auto_restore": auto_restore, "version": new_ver},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="update_auto_restore", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "auto_restore": auto_restore, "auto_restore_version": new_ver}
+        self._journal_outcome(request_id=req_id, op="update_auto_restore", phase="committed", actor=actor, result=res)
+        return res
+
+    def issue_strategy_credential_web(
+        self,
+        sid: str,
+        *,
+        expected_credential_version: int | None,
+        request_id: str,
+        actor: str,
+    ) -> dict[str, Any]:
+        """Issue/rotate external credential ONCE; replay returns ``already_issued`` (no secret/re-rotate, §9.6)."""
+        params = {"sid": sid, "expected_credential_version": expected_credential_version}
+        p_sha = hashlib.sha256(canonical_json(params).encode("utf-8")).hexdigest()
+
+        # Check DB idempotency FIRST (survives restarts; never stores secret!)
+        existing = self._app.db.conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if existing is not None:
+            if str(existing[0]) != "issue_credential" or str(existing[1]) != p_sha:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"request_id {request_id!r} already used with different parameters",
+                    data={"reason": "request_id_reused", "request_id": request_id},
+                )
+            prev = json.loads(str(existing[2]))
+            return {
+                "sid": sid,
+                "credential_version": int(prev["credential_version"]),
+                "already_issued": True,
+            }
+
+        self._journal_intent(request_id=request_id, op="issue_credential", actor=actor, params={"sid": sid})
+        try:
+            secret, new_ver = self._app.strategy_registry.issue_credential(
+                sid, expected_credential_version=expected_credential_version, actor=actor
+            )
+            stored_meta = {"sid": sid, "credential_version": new_ver, "state": "ACTIVE"}
+            now_us = self._app.clock.now_us()
+            with UnitOfWork(self._app.db) as uow:
+                uow.execute(
+                    "INSERT INTO alloc_requests(request_id, op, params_sha256, result_json, actor, ts_us) "
+                    "VALUES(?, 'issue_credential', ?, ?, ?, ?)",
+                    (request_id, p_sha, canonical_json(stored_meta), actor, now_us),
+                )
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=now_us,
+                    actor=actor,
+                    action="STRATEGY_CREDENTIAL_ISSUE",
+                    target=sid,
+                    detail={"credential_version": new_ver},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="issue_credential", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        self._journal_outcome(
+            request_id=request_id,
+            op="issue_credential",
+            phase="committed",
+            actor=actor,
+            result={"sid": sid, "credential_version": new_ver},
+        )
+        return {
+            "sid": sid,
+            "credential_version": new_ver,
+            "already_issued": False,
+            "secret": secret,
+        }
+
+    def revoke_strategy_credential_web(
+        self,
+        sid: str,
+        *,
+        expected_credential_version: int,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"revoke-cred:{sid}:{expected_credential_version}:{uuid.uuid4().hex[:8]}"
+        j_params = {"sid": sid, "expected_credential_version": expected_credential_version}
+        if (replay := self._lookup_alloc_request_replay(req_id, "revoke_credential", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="revoke_credential", actor=actor, params=j_params)
+        try:
+            new_ver = self._app.strategy_registry.revoke_credential(
+                sid,
+                expected_credential_version=expected_credential_version,
+                actor=actor,
+                request_id=req_id,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_CREDENTIAL_REVOKE",
+                    target=sid,
+                    detail={"credential_version": new_ver},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="revoke_credential", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "state": "REVOKED", "credential_version": new_ver}
+        self._journal_outcome(
+            request_id=req_id, op="revoke_credential", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def archive_strategy_web(
+        self,
+        sid: str,
+        *,
+        expected_rev: int,
+        expected_run_id: str | None,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"archive:{sid}:{expected_rev}:{uuid.uuid4().hex[:8]}"
+        j_params = {"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id}
+        if (replay := self._lookup_alloc_request_replay(req_id, "archive_strategy", j_params)) is not None:
+            return replay
+        if self._app.takeover.has_active_session(sid):
+            raise GatewayError(
+                E_CONFLICT,
+                f"strategy {sid!r} has an active northbound session; disconnect before archiving",
+                data={"reason": "active_session"},
+            )
+        if self._app.spm.has_live_run(sid):
+            raise GatewayError(
+                E_CONFLICT,
+                f"strategy {sid!r} is still running; stop before archiving",
+                data={"reason": "strategy_running"},
+            )
+        self._journal_intent(request_id=req_id, op="archive_strategy", actor=actor, params=j_params)
+        try:
+            snap = self._app.strategy_registry.archive_strategy(
+                sid,
+                expected_rev=expected_rev,
+                expected_run_id=expected_run_id,
+                actor=actor,
+                request_id=req_id,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_ARCHIVE",
+                    target=sid,
+                    detail={"action_rev": snap.desired.action_rev},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="archive_strategy", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "state": snap.state, "action_rev": snap.desired.action_rev}
+        self._journal_outcome(
+            request_id=req_id, op="archive_strategy", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def unarchive_strategy_web(
+        self,
+        sid: str,
+        *,
+        actor: str,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"unarchive:{sid}:{uuid.uuid4().hex[:8]}"
+        j_params = {"sid": sid}
+        if (replay := self._lookup_alloc_request_replay(req_id, "unarchive_strategy", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op="unarchive_strategy", actor=actor, params=j_params)
+        try:
+            snap = self._app.strategy_registry.unarchive_strategy(sid, request_id=req_id, actor=actor)
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="STRATEGY_UNARCHIVE",
+                    target=sid,
+                    detail={"state": snap.state},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=req_id, op="unarchive_strategy", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"sid": sid, "state": snap.state, "action_rev": snap.desired.action_rev}
+        self._journal_outcome(
+            request_id=req_id, op="unarchive_strategy", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def list_fee_schedules_web(self) -> list[dict[str, Any]]:
+        rows = self._app.db.conn.execute(
+            "SELECT fee_ver, params_json, created_us FROM alloc_fee_schedules ORDER BY fee_ver ASC"
+        ).fetchall()
+        return [
+            {"fee_ver": int(r[0]), "params": json.loads(str(r[1])), "created_us": int(r[2])}
+            for r in rows
+        ]
+
+    def create_fee_schedule_web(
+        self,
+        *,
+        commission_ppm: int = 250,
+        min_commission_e4: int = 50_000,
+        stamp_duty_ppm: int = 500,
+        transfer_fee_ppm: int = 10,
+    ) -> dict[str, Any]:
+        fs = self._app.strategy_registry.get_or_create_fee_schedule(
+            commission_ppm=commission_ppm,
+            min_commission_e4=min_commission_e4,
+            stamp_duty_ppm=stamp_duty_ppm,
+            transfer_fee_ppm=transfer_fee_ppm,
+        )
+        return {"fee_ver": fs.fee_ver, "params": fs.params_dict()}
+
+    # ---- B9: Allocations Web 5-step flow & unrealized PnL view (§8.1) ----
+
+    def _quote_price_for_pnl(self, symbol: str) -> tuple[int | None, bool]:
+        """Return ``(last_px_e4, stale)`` from ``QuoteHub`` LVC without contacting an Agent."""
+        entry = self._app.quotes.lvc.get(symbol)
+        if entry is None or entry.quote is None or entry.quote.last_e4 is None or entry.quote.last_e4 <= 0:
+            return None, True
+        now_us = self._app.clock.now_us()
+        stale = bool(entry.stale or self._app.quotes._entry_is_stale(entry, now_us))
+        return int(entry.quote.last_e4), stale
+
+    def get_account_allocations_web(self, account_id: str) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        gen = self._app.strategy_registry.generation
+        aa = gen.alloc_accounts.get(account_id)
+        if aa is None:
+            return {
+                "account_id": account_id,
+                "enabled": False,
+                "state": "DISABLED",
+                "owners": [],
+                "unassigned": None,
+                "deficits": [],
+                "freezes": [],
+            }
+        alloc = self._app.allocation
+        owners_list = alloc.list_owners(account_id)
+        all_positions = alloc.list_positions(account_id)
+        phys_snap = self._app.cache.build_physical_snapshot(account_id)
+        freezes = [
+            {"symbol": f.symbol, "reason": f.reason, "side": f.side, "ts_us": f.ts_us}
+            for f in alloc.list_freezes(account_id)
+        ]
+
+        pos_by_owner: dict[str, list[Any]] = {}
+        for p in all_positions:
+            pos_by_owner.setdefault(p.owner, []).append(p)
+
+        deficits: list[dict[str, Any]] = []
+        owners_out: list[dict[str, Any]] = []
+        for ol in owners_list:
+            res_cash = alloc.reserved_cash_e4(account_id, ol.owner)
+            if ol.cash_e4 < 0:
+                deficits.append({"owner": ol.owner, "kind": "cash", "symbol": None, "value": ol.cash_e4})
+            pos_out: list[dict[str, Any]] = []
+            total_upnl: int | None = 0
+            any_stale = False
+            for p in pos_by_owner.get(ol.owner, []):
+                res_sell = alloc.reserved_sell_qty(account_id, ol.owner, p.symbol)
+                if p.total_qty < 0 or p.sellable_qty < 0:
+                    deficits.append(
+                        {
+                            "owner": ol.owner,
+                            "kind": "position",
+                            "symbol": p.symbol,
+                            "total_qty": p.total_qty,
+                            "sellable_qty": p.sellable_qty,
+                        }
+                    )
+                last_px, stale = self._quote_price_for_pnl(p.symbol)
+                upnl_e4: int | None = None
+                if last_px is not None:
+                    upnl_e4 = p.total_qty * last_px - p.cost_e4
+                    if total_upnl is not None:
+                        total_upnl += upnl_e4
+                else:
+                    total_upnl = None
+                if stale:
+                    any_stale = True
+                pos_out.append(
+                    {
+                        "symbol": p.symbol,
+                        "total_qty": p.total_qty,
+                        "sellable_qty": p.sellable_qty,
+                        "reserved_sell_qty": res_sell,
+                        "free_sellable_qty": p.sellable_qty - res_sell,
+                        "cost_e4": p.cost_e4,
+                        "last_px_e4": last_px,
+                        "unrealized_pnl_e4": upnl_e4,
+                        "pnl_stale": stale,
+                    }
+                )
+            owners_out.append(
+                {
+                    "owner": ol.owner,
+                    "state": ol.state,
+                    "trade_suspended": ol.trade_suspended,
+                    "version": ol.version,
+                    "cash_e4": ol.cash_e4,
+                    "reserved_cash_e4": res_cash,
+                    "free_cash_e4": ol.cash_e4 - res_cash,
+                    "unrealized_pnl_e4": total_upnl if pos_out else 0,
+                    "pnl_stale": any_stale,
+                    "positions": pos_out,
+                }
+            )
+
+        unassigned_out: dict[str, Any] | None = None
+        if phys_snap is not None:
+            uv = derive_unassigned(owners_list, all_positions, phys_snap)
+            u_pos = []
+            for sym in sorted(set(uv.u_qty) | set(uv.u_sell)):
+                last_px, stale = self._quote_price_for_pnl(sym)
+                u_pos.append(
+                    {
+                        "symbol": sym,
+                        "total_qty": uv.u_qty.get(sym, 0),
+                        "sellable_qty": uv.u_sell.get(sym, 0),
+                        "locked_qty": uv.u_locked.get(sym, 0),
+                        "last_px_e4": last_px,
+                        "pnl_stale": stale,
+                    }
+                )
+            unassigned_out = {
+                "owner": UNASSIGNED_OWNER,
+                "cash_e4": uv.u_cash_e4,
+                "positions": u_pos,
+            }
+
+        return {
+            "account_id": account_id,
+            "enabled": aa.state in ("ENABLING", "ACTIVE", "DISABLING"),
+            "state": aa.state,
+            "account_day": aa.account_day,
+            "config_rev": aa.config_rev,
+            "members_version": aa.members_version,
+            "fee_ver": aa.fee_ver,
+            "config": aa.config.to_dict(),
+            "owners": owners_out,
+            "unassigned": unassigned_out,
+            "deficits": deficits,
+            "freezes": freezes,
+        }
+
+    def list_alloc_config_revisions_web(self, account_id: str) -> list[dict[str, Any]]:
+        self._app.router.get(account_id)
+        rows = self._app.db.conn.execute(
+            "SELECT rev, fee_ver, config_json, actor, note, created_us "
+            "FROM alloc_config_revs WHERE account_id = ? ORDER BY rev ASC",
+            (account_id,),
+        ).fetchall()
+        return [
+            {
+                "rev": int(r[0]),
+                "fee_ver": int(r[1]),
+                "config": json.loads(str(r[2])),
+                "actor": r[3],
+                "note": r[4],
+                "created_us": int(r[5]),
+            }
+            for r in rows
+        ]
+
+    def _parse_alloc_cfg(self, raw_cfg: Mapping[str, Any]) -> AllocConfig:
+        merged = {**AllocConfig().to_dict(), **dict(raw_cfg)}
+        try:
+            return AllocConfig.from_json(canonical_json(merged))
+        except Exception as exc:
+            raise GatewayError(E_INVALID_PARAM, f"invalid alloc config: {exc}") from exc
+
+    def update_alloc_config_web(
+        self,
+        account_id: str,
+        *,
+        alloc_cfg: dict[str, Any],
+        fee_ver: int,
+        expected_alloc_config_rev: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        cfg_obj = self._parse_alloc_cfg(alloc_cfg)
+        j_params = {
+            "account_id": account_id,
+            "alloc_cfg": cfg_obj.to_dict(),
+            "fee_ver": fee_ver,
+            "expected_alloc_config_rev": expected_alloc_config_rev,
+        }
+        if (replay := self._lookup_alloc_request_replay(request_id, "update_alloc_config", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=request_id, op="update_alloc_config", actor=actor, params=j_params)
+        try:
+            new_rev = self._app.strategy_registry.update_alloc_config(
+                account_id,
+                cfg_obj,
+                fee_ver=fee_ver,
+                expected_alloc_config_rev=expected_alloc_config_rev,
+                request_id=request_id,
+                actor=actor,
+                note=note,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="ALLOC_CONFIG_UPDATE",
+                    target=account_id,
+                    detail={"config_rev": new_rev, "fee_ver": fee_ver},
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="update_alloc_config", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res = {"account_id": account_id, "config_rev": new_rev, "fee_ver": fee_ver, "config": cfg_obj.to_dict()}
+        self._journal_outcome(
+            request_id=request_id, op="update_alloc_config", phase="committed", actor=actor, result=res
+        )
+        return res
+
+    def _lookup_alloc_request_replay(
+        self, request_id: str, op: str, params_for_hash: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        p_sha = hashlib.sha256(canonical_json(dict(params_for_hash)).encode("utf-8")).hexdigest()
+        row = self._app.db.conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row[0]) != op or str(row[1]) != p_sha:
+            raise GatewayError(
+                E_CONFLICT,
+                f"request_id {request_id!r} already used with different parameters",
+                data={"reason": "request_id_reused", "request_id": request_id},
+            )
+        parsed: dict[str, Any] = json.loads(str(row[2]))
+        return parsed
+
+    async def _fresh_physical_snapshot(self, account_id: str) -> PhysicalSnapshot | None:
+        acct = self._app.router.get(account_id)
+        link = self._app.agents.current_link(acct.agent_id)
+        if link is not None:
+            # N3: never swallow a failed snapshot refresh; fail closed cleanly!
+            try:
+                await self._app.cache.refresh(acct, link_epoch=link.link_epoch)
+            except GatewayError:
+                raise
+            except Exception as exc:
+                raise GatewayError(
+                    E_ACCOUNT_NOT_READY,
+                    f"snapshot refresh failed for {account_id}: {exc}",
+                    data={"reason": "snapshot_refresh_failed", "account_id": account_id},
+                ) from exc
+        return self._app.cache.build_physical_snapshot(account_id)
+
+    def _alloc_order_flags(self, account_id: str, symbol: str | None = None) -> tuple[bool, bool, bool]:
+        """Return ``(has_open_orders, has_unproven, has_orphans)`` from live OMS orders & ORPHAN trades (B9-06)."""
+        has_open = False
+        has_unproven = False
+        for o in self._app.oms.orders.values():
+            if o.account_id != account_id:
+                continue
+            if o.unproven_qty > 0 and (symbol is None or o.symbol == symbol):
+                has_unproven = True
+            if not o.is_terminal:
+                if symbol is None or o.symbol == symbol:
+                    has_open = True
+        # B9-06: strictly filter link_state = 'ORPHAN' so manual EXTERNAL QMT trades never block transfers/unfreeze!
+        if symbol is None:
+            orph_row = self._app.db.conn.execute(
+                "SELECT 1 FROM trades WHERE account_id = ? AND link_state = 'ORPHAN' LIMIT 1",
+                (account_id,),
+            ).fetchone()
+        else:
+            orph_row = self._app.db.conn.execute(
+                "SELECT 1 FROM trades WHERE account_id = ? AND symbol = ? AND link_state = 'ORPHAN' LIMIT 1",
+                (account_id, symbol),
+            ).fetchone()
+        has_orphans = orph_row is not None
+        return has_open, has_unproven, has_orphans
+
+    async def alloc_transfer_web(
+        self, account_id: str, *, payload: dict[str, Any], actor: str
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        kind = str(payload.get("kind") or ("position" if payload.get("symbol") else "cash")).lower()
+        from_owner = str(payload.get("from_owner") or "")
+        to_owner = str(payload.get("to_owner") or "")
+        note = payload.get("note")
+
+        if kind == "cash":
+            amount_e4 = int(payload.get("amount_e4", 0))
+            op = "TRANSFER_CASH"
+            h_params = {
+                "account_id": account_id,
+                "from_owner": from_owner,
+                "to_owner": to_owner,
+                "amount_e4": amount_e4,
+                "note": note,
+            }
+            if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
+                return replay
+            snap = await self._fresh_physical_snapshot(account_id)
+            _open, has_unproven, has_orphans = self._alloc_order_flags(account_id)
+            self._journal_intent(request_id=req_id, op=op, actor=actor, params=h_params)
+            try:
+                res = self._app.allocation.transfer_cash(
+                    account_id,
+                    from_owner=from_owner,
+                    to_owner=to_owner,
+                    amount_e4=amount_e4,
+                    request_id=req_id,
+                    actor=actor,
+                    snap=snap,
+                    note=note,
+                    has_orphans=has_orphans,
+                    has_unproven_cash=has_unproven,
+                )
+            except Exception as exc:
+                self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+                raise
+            self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+            return res
+
+        if kind == "position":
+            symbol = str(payload.get("symbol") or "").strip().upper()
+            sellable_qty = int(payload.get("sellable_qty", 0))
+            locked_qty = int(payload.get("locked_qty", 0))
+            cost_e4 = int(payload["cost_e4"]) if payload.get("cost_e4") is not None else None
+            op = "TRANSFER_POS"
+            h_params = {
+                "account_id": account_id,
+                "symbol": symbol,
+                "from_owner": from_owner,
+                "to_owner": to_owner,
+                "sellable_qty": sellable_qty,
+                "locked_qty": locked_qty,
+                "cost_e4": cost_e4,
+                "note": note,
+            }
+            if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
+                return replay
+            snap = await self._fresh_physical_snapshot(account_id)
+            has_open, _unp, _orph = self._alloc_order_flags(account_id, symbol=symbol)
+            self._journal_intent(request_id=req_id, op=op, actor=actor, params=h_params)
+            try:
+                res = self._app.allocation.transfer_position(
+                    account_id,
+                    symbol=symbol,
+                    from_owner=from_owner,
+                    to_owner=to_owner,
+                    sellable_qty=sellable_qty,
+                    locked_qty=locked_qty,
+                    request_id=req_id,
+                    actor=actor,
+                    snap=snap,
+                    cost_e4=cost_e4,
+                    note=note,
+                    has_open_orders=has_open,
+                )
+            except Exception as exc:
+                self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+                raise
+            self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+            return res
+
+        raise GatewayError(E_INVALID_PARAM, f"invalid transfer kind: {kind!r}", data={"field": "kind"})
+
+    async def alloc_adjust_web(
+        self, account_id: str, *, payload: dict[str, Any], actor: str
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        owner = str(payload.get("owner") or "")
+        raw_sym = payload.get("symbol")
+        symbol = str(raw_sym).strip().upper() if isinstance(raw_sym, str) and raw_sym.strip() else None
+        cash_delta_e4 = int(payload.get("cash_delta_e4", 0))
+        qty_delta = int(payload.get("qty_delta", 0))
+        sellable_delta = int(payload.get("sellable_delta", 0))
+        cost_delta_e4 = int(payload.get("cost_delta_e4", 0))
+        note = str(payload.get("note") or "")
+        op = "ADJUST"
+        eff_symbol = None if (qty_delta == 0 and sellable_delta == 0 and cost_delta_e4 == 0) else symbol
+        h_params = {
+            "account_id": account_id,
+            "owner": owner,
+            "symbol": eff_symbol,
+            "cash_delta_e4": cash_delta_e4,
+            "qty_delta": qty_delta,
+            "sellable_delta": sellable_delta,
+            "cost_delta_e4": cost_delta_e4,
+            "note": note.strip(),
+        }
+        if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
+            return replay
+        snap = await self._fresh_physical_snapshot(account_id)
+        has_open, _unp, _orph = self._alloc_order_flags(account_id, symbol=symbol)
+        self._journal_intent(request_id=req_id, op=op, actor=actor, params={**h_params, "note": note})
+        try:
+            res = self._app.allocation.adjust_ledger(
+                account_id,
+                owner=owner,
+                symbol=symbol,
+                cash_delta_e4=cash_delta_e4,
+                qty_delta=qty_delta,
+                sellable_delta=sellable_delta,
+                cost_delta_e4=cost_delta_e4,
+                request_id=req_id,
+                actor=actor,
+                note=note,
+                snap=snap,
+                has_open_orders=has_open,
+            )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+        return res
+
+    async def alloc_corp_action_web(
+        self, account_id: str, *, payload: dict[str, Any], actor: str
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        symbol = str(payload.get("symbol") or "").strip().upper()
+        record_day = str(payload.get("record_day") or "")
+        bonus_num = int(payload.get("bonus_num", 0))
+        bonus_den = int(payload.get("bonus_den", 1))
+        dividend_e4_per_share = int(payload.get("dividend_e4_per_share", 0))
+        note = str(payload.get("note") or "")
+        op = "CORP_ACTION"
+        h_params = {
+            "account_id": account_id,
+            "symbol": symbol,
+            "record_day": record_day,
+            "bonus_num": bonus_num,
+            "bonus_den": bonus_den,
+            "dividend_e4_per_share": dividend_e4_per_share,
+            "note": note,
+        }
+        if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op=op, actor=actor, params={**h_params, "note": note})
+        try:
+            res = self._app.allocation.apply_corp_action(
+                account_id,
+                symbol=symbol,
+                record_day=record_day,
+                bonus_num=bonus_num,
+                bonus_den=bonus_den,
+                dividend_e4_per_share=dividend_e4_per_share,
+                request_id=req_id,
+                actor=actor,
+                note=note,
+            )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+        return res
+
+    async def alloc_unfreeze_web(
+        self,
+        account_id: str,
+        *,
+        symbol: str,
+        reason: FreezeReason,
+        request_id: str,
+        actor: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        sym = symbol.strip().upper() if symbol != "*" else "*"
+        op = "UNFREEZE"
+        h_params = {"account_id": account_id, "symbol": sym, "reason": reason, "note": note}
+        if (replay := self._lookup_alloc_request_replay(request_id, op, h_params)) is not None:
+            return replay
+        snap = await self._fresh_physical_snapshot(account_id)
+        has_open, has_unproven, has_orphans = self._alloc_order_flags(
+            account_id, symbol=None if sym == "*" else sym
+        )
+        self._journal_intent(request_id=request_id, op=op, actor=actor, params={**h_params, "note": note})
+        try:
+            res = self._app.allocation.unfreeze(
+                account_id,
+                symbol=sym,
+                reason=reason,
+                snap=snap,
+                request_id=request_id,
+                actor=actor,
+                note=note,
+                has_open_orders=has_open,
+                has_unproven=has_unproven,
+                has_orphans=has_orphans,
+            )
+        except Exception as exc:
+            self._journal_outcome(request_id=request_id, op=op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        self._journal_outcome(request_id=request_id, op=op, phase="committed", actor=actor, result=res)
+        return res
+
+    async def alloc_settle_order_web(
+        self, account_id: str, *, payload: dict[str, Any], actor: str
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        order_uid = int(payload["order_uid"])
+        order = self._app.oms.get_or_load(order_uid)
+        if order is None or order.account_id != account_id:
+            raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not found on account {account_id}")
+        manual_qty = int(payload.get("manual_qty", 0))
+        manual_amount_e4 = int(payload.get("manual_amount_e4", 0))
+        note = str(payload.get("note") or "")
+        op = "SETTLE_ORDER"
+        h_params = {
+            "order_uid": order_uid,
+            "manual_qty": manual_qty,
+            "manual_amount_e4": manual_amount_e4,
+            "note": note.strip(),
+        }
+        if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
+            return replay
+        self._journal_intent(request_id=req_id, op=op, actor=actor, params={**h_params, "note": note})
+        try:
+            res = self._app.allocation.settle_order(
+                order_uid,
+                manual_qty=manual_qty,
+                manual_amount_e4=manual_amount_e4,
+                request_id=req_id,
+                actor=actor,
+                note=note,
+            )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+        return res
+
+    def alloc_lifecycle_web(
+        self, account_id: str, *, op: str, payload: dict[str, Any], actor: str
+    ) -> dict[str, Any]:
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or f"alloc-lc:{op}:{account_id}:{uuid.uuid4().hex[:8]}")
+        reg = self._app.strategy_registry
+        full_op = f"alloc_{op}"
+
+        # Build canonical params matching StrategyRegistry's in-UoW alloc_requests digest (B9-03)!
+        if op == "enable":
+            raw_cfg = payload.get("config") or {}
+            alloc_cfg = self._parse_alloc_cfg(raw_cfg)
+            fee_ver = (
+                int(payload["fee_ver"])
+                if payload.get("fee_ver") is not None
+                else reg.get_or_create_fee_schedule().fee_ver
+            )
+            owners = list(dict.fromkeys(str(s) for s in (payload.get("owners") or [])))
+            account_day = str(payload.get("account_day") or self._app.clock.trading_day())
+            j_params: dict[str, Any] = {
+                "account_id": account_id,
+                "owners": owners,
+                "config": alloc_cfg.to_dict(),
+                "fee_ver": fee_ver,
+                "account_day": account_day,
+            }
+        elif op == "cancel_enable":
+            j_params = {
+                "account_id": account_id,
+                "expected_members_version": int(payload["expected_members_version"]),
+            }
+        elif op == "disable":
+            j_params = {
+                "account_id": account_id,
+                "expected_members_version": int(payload["expected_members_version"]),
+                "confirm_traders": sorted(str(s) for s in (payload.get("confirm_traders") or [])),
+            }
+        elif op in ("add_owner", "retire_owner", "reactivate_owner"):
+            j_params = {
+                "account_id": account_id,
+                "sid": str(payload["sid"]),
+                "expected_members_version": int(payload["expected_members_version"]),
+            }
+        else:
+            raise GatewayError(E_INVALID_PARAM, f"unknown allocation lifecycle op: {op!r}")
+
+        # B9-03 (§8.1 step 1): check DB replay BEFORE writing ops-journal intent!
+        if (replay := self._lookup_alloc_request_replay(req_id, full_op, j_params)) is not None:
+            return replay
+
+        self._journal_intent(request_id=req_id, op=full_op, actor=actor, params=j_params)
+        try:
+            if op == "enable":
+                aa = reg.enable_allocation(
+                    account_id,
+                    owners=j_params["owners"],
+                    alloc_cfg=self._parse_alloc_cfg(j_params["config"]),
+                    fee_ver=int(j_params["fee_ver"]),
+                    account_day=str(j_params["account_day"]),
+                    request_id=req_id,
+                    actor=actor,
+                    note=payload.get("note"),
+                )
+                res: dict[str, Any] = {
+                    "account_id": account_id,
+                    "state": aa.state,
+                    "config_rev": aa.config_rev,
+                    "members_version": aa.members_version,
+                    "fee_ver": aa.fee_ver,
+                }
+            elif op == "cancel_enable":
+                aa = reg.cancel_enable_allocation(
+                    account_id,
+                    expected_members_version=int(j_params["expected_members_version"]),
+                    request_id=req_id,
+                    actor=actor,
+                )
+                res = {"account_id": account_id, "state": aa.state, "members_version": aa.members_version}
+            elif op == "disable":
+                new_ver = reg.disable_allocation(
+                    account_id,
+                    expected_members_version=int(j_params["expected_members_version"]),
+                    confirm_traders=j_params["confirm_traders"],
+                    request_id=req_id,
+                    actor=actor,
+                )
+                res = {"account_id": account_id, "state": "DISABLED", "members_version": new_ver}
+            elif op == "add_owner":
+                sid = str(j_params["sid"])
+                new_ver = reg.add_alloc_owner(
+                    account_id,
+                    sid,
+                    expected_members_version=int(j_params["expected_members_version"]),
+                    request_id=req_id,
+                    actor=actor,
+                )
+                res = {"account_id": account_id, "sid": sid, "state": "ACTIVE", "members_version": new_ver}
+            elif op == "retire_owner":
+                sid = str(j_params["sid"])
+                new_ver = reg.retire_alloc_owner(
+                    account_id,
+                    sid,
+                    expected_members_version=int(j_params["expected_members_version"]),
+                    request_id=req_id,
+                    actor=actor,
+                )
+                res = {"account_id": account_id, "sid": sid, "state": "RETIRED", "members_version": new_ver}
+            else:
+                sid = str(j_params["sid"])
+                new_ver = reg.reactivate_alloc_owner(
+                    account_id,
+                    sid,
+                    expected_members_version=int(j_params["expected_members_version"]),
+                    request_id=req_id,
+                    actor=actor,
+                )
+                res = {"account_id": account_id, "sid": sid, "state": "ACTIVE", "members_version": new_ver}
+
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action=f"ALLOC_{op.upper()}",
+                    target=account_id,
+                    detail=res,
+                )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op=full_op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        self._journal_outcome(request_id=req_id, op=full_op, phase="committed", actor=actor, result=res)
+        return res
+
+    # ---- B9: Restore-lock workflow facade (R3 rule ①, §5.3) ----
+
+    def get_restore_status(self) -> dict[str, Any]:
+        return self._app.restore.get_status()
+
+    def resolve_restore_item(
+        self,
+        item_id: str,
+        *,
+        action: str,
+        actor: str,
+        batch_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        return self._app.restore.resolve_item(item_id, action=action, actor=actor, batch_id=batch_id, note=note)
+
+    def resolve_restore_intent(
+        self,
+        sid: str,
+        client_order_id: str,
+        *,
+        state: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        return self._app.restore.resolve_intent(sid, client_order_id, state=state, actor=actor, note=note)
+
+    def unlock_restore(
+        self,
+        *,
+        confirm: str,
+        actor: str,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._app.restore.unlock(confirm=confirm, actor=actor, batch_id=batch_id)
 
     def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult:
         """Validate and commit strategy takeover confirmation (R§5.1, R3 sign-off rule ②)."""
@@ -1235,46 +2859,116 @@ class GatewayService:
         scope_id: str,
         reason: str,
         cancel_open: bool = False,
+        *,
+        request_id: str | None = None,
     ) -> None:
-        with UnitOfWork(self._app.db) as uow:
-            row = self._app.risk.set_switch(
-                uow,
-                scope=scope,
-                scope_id=scope_id,
-                paused=True,
-                reason=reason,
-                actor=ctx.caller_id,
-            )
-            self._app.repo.insert_audit(
-                uow,
-                now_us=self._app.clock.now_us(),
-                actor=ctx.caller_id,
-                action="RISK_PAUSE",
-                target=f"{row.scope}:{row.scope_id}",
-                detail={"reason": reason, "cancel_open": cancel_open},
-            )
+        eff_id = "*" if scope == "GLOBAL" else scope_id
+        req_id = request_id or f"pause:{scope}:{eff_id}:{uuid.uuid4().hex[:10]}"
+        j_params = {"scope": scope, "scope_id": eff_id, "reason": reason, "cancel_open": cancel_open}
+        if (self._lookup_alloc_request_replay(req_id, "pause", j_params)) is not None:
+            return
+        self._journal_intent(request_id=req_id, op="pause", actor=ctx.caller_id, params=j_params)
+        now_us = self._app.clock.now_us()
+        try:
+            with UnitOfWork(self._app.db) as uow:
+                row = self._app.risk.set_switch(
+                    uow,
+                    scope=scope,
+                    scope_id=scope_id,
+                    paused=True,
+                    reason=reason,
+                    actor=ctx.caller_id,
+                )
+                self._app.strategy_registry.record_alloc_request_in_uow(
+                    uow,
+                    request_id=req_id,
+                    op="pause",
+                    params=j_params,
+                    result={"scope": row.scope, "scope_id": row.scope_id, "paused": True, "reason": reason},
+                    actor=ctx.caller_id,
+                    now_us=now_us,
+                )
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=now_us,
+                    actor=ctx.caller_id,
+                    action="RISK_PAUSE",
+                    target=f"{row.scope}:{row.scope_id}",
+                    detail={"reason": reason, "cancel_open": cancel_open, "request_id": req_id},
+                )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op="pause", phase="aborted", actor=ctx.caller_id, error=str(exc))
+            raise
+        self._journal_outcome(
+            request_id=req_id,
+            op="pause",
+            phase="committed",
+            actor=ctx.caller_id,
+            result={"scope": scope, "scope_id": eff_id, "paused": True, "reason": reason},
+        )
         if cancel_open:
             acc_filter = scope_id if scope == "ACCOUNT" else None
             strat_filter = scope_id if scope == "STRATEGY" else None
             self._app.oms.cancel_all(ctx, account_id=acc_filter, strategy_id=strat_filter, source="KILL")
 
-    async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None:
-        with UnitOfWork(self._app.db) as uow:
-            row = self._app.risk.set_switch(
-                uow,
-                scope=scope,
-                scope_id=scope_id,
-                paused=False,
-                reason=None,
-                actor=ctx.caller_id,
+    async def resume(
+        self,
+        ctx: CallerContext,
+        scope: str,
+        scope_id: str,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        if scope == "GLOBAL" and self._app.restore.is_restore_pending():
+            raise GatewayError(
+                E_CONFLICT,
+                "cannot resume GLOBAL while restore_pending lock is active",
+                data={"reason": "restore_pending"},
             )
-            self._app.repo.insert_audit(
-                uow,
-                now_us=self._app.clock.now_us(),
-                actor=ctx.caller_id,
-                action="RISK_RESUME",
-                target=f"{row.scope}:{row.scope_id}",
-            )
+        eff_id = "*" if scope == "GLOBAL" else scope_id
+        req_id = request_id or f"resume:{scope}:{eff_id}:{uuid.uuid4().hex[:10]}"
+        j_params = {"scope": scope, "scope_id": eff_id}
+        if (self._lookup_alloc_request_replay(req_id, "resume", j_params)) is not None:
+            return
+        self._journal_intent(request_id=req_id, op="resume", actor=ctx.caller_id, params=j_params)
+        now_us = self._app.clock.now_us()
+        try:
+            with UnitOfWork(self._app.db) as uow:
+                row = self._app.risk.set_switch(
+                    uow,
+                    scope=scope,
+                    scope_id=scope_id,
+                    paused=False,
+                    reason=None,
+                    actor=ctx.caller_id,
+                )
+                self._app.strategy_registry.record_alloc_request_in_uow(
+                    uow,
+                    request_id=req_id,
+                    op="resume",
+                    params=j_params,
+                    result={"scope": row.scope, "scope_id": row.scope_id, "paused": False},
+                    actor=ctx.caller_id,
+                    now_us=now_us,
+                )
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=now_us,
+                    actor=ctx.caller_id,
+                    action="RISK_RESUME",
+                    target=f"{row.scope}:{row.scope_id}",
+                    detail={"request_id": req_id},
+                )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op="resume", phase="aborted", actor=ctx.caller_id, error=str(exc))
+            raise
+        self._journal_outcome(
+            request_id=req_id,
+            op="resume",
+            phase="committed",
+            actor=ctx.caller_id,
+            result={"scope": scope, "scope_id": eff_id, "paused": False},
+        )
 
     def risk_status(self, ctx: CallerContext) -> RiskStatus:
         return RiskStatus(

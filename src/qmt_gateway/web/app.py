@@ -15,10 +15,15 @@ from starlette.types import Scope
 
 from qmt_gateway.service import GatewayService
 from qmt_gateway.web.api_accounts import build_accounts_router
+from qmt_gateway.web.api_allocations import build_allocations_router
 from qmt_gateway.web.api_bench import build_bench_router
 from qmt_gateway.web.api_order_loop import build_order_loop_router
 from qmt_gateway.web.api_probe import build_probe_router
+from qmt_gateway.web.api_restore import build_restore_router
 from qmt_gateway.web.api_shell import build_shell_router
+from qmt_gateway.web.api_strategies import build_strategies_router
+from qmt_gateway.web.api_strategy_config import build_strategy_config_router
+from qmt_gateway.web.api_strategy_logs import build_strategy_logs_router
 from qmt_gateway.web.auth import BearerAuthMiddleware
 from qmt_gateway.web.bench import BenchManager
 from qmt_gateway.web.errors import register_error_handlers
@@ -58,6 +63,8 @@ def create_app_runtime(
 ) -> WebRuntime:
     resolved_dir = (static_dir if static_dir is not None else default_static_dir()).resolve()
     static_root: Path | None = resolved_dir if (resolved_dir / "index.html").is_file() else None
+    # Two-layer strategy log redaction covers QGW_WEB_TOKEN in every app/test construction (§7.1)
+    svc.configure_strategy_logs(extra_secrets=(token,))
 
     bench_holder: list[BenchManager] = []
     loop_holder: list[OrderLoopManager] = []
@@ -104,6 +111,11 @@ def create_app_runtime(
     app.include_router(build_probe_router(svc, order_loops))
     app.include_router(build_order_loop_router(order_loops))
     app.include_router(build_bench_router(benches))
+    app.include_router(build_strategies_router(svc))
+    app.include_router(build_strategy_config_router(svc))
+    app.include_router(build_strategy_logs_router(svc))
+    app.include_router(build_allocations_router(svc))
+    app.include_router(build_restore_router(svc))
 
     if static_root is not None:
         app.mount("/assets", _ImmutableStaticFiles(directory=static_root / "assets", check_dir=False), name="assets")

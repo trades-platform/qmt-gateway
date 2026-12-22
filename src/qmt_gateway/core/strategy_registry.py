@@ -8,6 +8,7 @@ account discovery, and redaction.
 from __future__ import annotations
 
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -786,6 +787,7 @@ class StrategyRegistry:
         self._on_secret_keys = on_secret_keys
         self._on_pinned_keys = on_pinned_keys
         self._on_limits_updated_in_uow: Callable[[UnitOfWork, str, int | None], bool] | None = None
+        self._ops_journal: Any = None
         self._gen: ConfigGeneration = ConfigGeneration.empty(0)
         self._next_gen_id: int = 1
         self._observers: list[GenerationObserver] = []
@@ -811,6 +813,50 @@ class StrategyRegistry:
     def bind_limits_hook(self, fn: Callable[[UnitOfWork, str, int | None], bool]) -> None:
         """Bind an in-UoW callback invoked when ``strategy_limits`` changes (e.g. breaker recheck, §9.5)."""
         self._on_limits_updated_in_uow = fn
+
+    def bind_ops_journal(self, journal: Any) -> None:
+        """Bind ``OpsJournal`` for automatic system-event ``after_commit_io`` writes (ready/publish, §5.3)."""
+        self._ops_journal = journal
+
+    @staticmethod
+    def record_alloc_request_in_uow(
+        uow: UnitOfWork,
+        *,
+        request_id: str,
+        op: str,
+        params: Mapping[str, Any],
+        result: Mapping[str, Any],
+        actor: str,
+        now_us: int,
+    ) -> None:
+        """Atomically persist an ``alloc_requests`` header inside the SAME business UoW (B9-02/B9-03)."""
+        sha = hashlib.sha256(canonical_json(dict(params)).encode("utf-8")).hexdigest()
+        uow.execute(
+            "INSERT OR IGNORE INTO alloc_requests(request_id, op, params_sha256, result_json, actor, ts_us) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (request_id, op, sha, canonical_json(dict(result)), actor, now_us),
+        )
+
+    def _schedule_auto_journal(
+        self,
+        uow: UnitOfWork,
+        *,
+        request_id: str,
+        op: str,
+        actor: str,
+        params: Mapping[str, Any],
+        result: Mapping[str, Any],
+    ) -> None:
+        j = self._ops_journal
+        if j is None:
+            return
+        p_copy = dict(params)
+        r_copy = dict(result)
+        uow.after_commit_io(
+            lambda: j.write_auto_committed(
+                request_id=request_id, op=op, actor=actor, params=p_copy, result=r_copy
+            )
+        )
 
     def register_extra_principal_secret(self, secret: str) -> None:
         """Register an additional host principal secret (e.g. QGW_WEB_TOKEN) for INV-15 K-uniqueness checks."""
@@ -1483,6 +1529,26 @@ class StrategyRegistry:
                 "VALUES(?, 'stopped', 'none', 0, NULL, NULL, NULL, ?, ?)",
                 (sid, actor, now_us),
             )
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op="create_strategy",
+                params={"sid": sid, "config": rev_cfg.to_dict(), "publish": publish},
+                result={
+                    "sid": sid,
+                    "kind": rev_cfg.kind,
+                    "state": "ACTIVE",
+                    "current_rev": 1,
+                    "effective_rev": eff_rev,
+                    "restorable_rev": rest_rev,
+                    "action_rev": 0,
+                    "limits_version": 1,
+                    "auto_restore_version": 1,
+                    "config": rev_cfg.to_dict(),
+                },
+                actor=actor,
+                now_us=now_us,
+            )
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 
@@ -1495,6 +1561,9 @@ class StrategyRegistry:
         request_id: str,
         actor: str,
         note: str | None = None,
+        req_op: str = "save_config_revision",
+        req_params: Mapping[str, Any] | None = None,
+        req_result: Mapping[str, Any] | None = None,
     ) -> int:
         """Append a new draft revision (CAS on ``current_rev``); does not alter ``effective_rev``."""
         self._require_writable()
@@ -1534,6 +1603,23 @@ class StrategyRegistry:
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                 (sid, new_rev, rev_cfg.kind, rev_cfg.to_json(), request_id, actor, note, now_us),
             )
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op=req_op,
+                params=(
+                    req_params
+                    if req_params is not None
+                    else {"sid": sid, "rev": new_rev, "config": rev_cfg.to_dict()}
+                ),
+                result=(
+                    req_result
+                    if req_result is not None
+                    else {"sid": sid, "current_rev": new_rev, "config": rev_cfg.to_dict()}
+                ),
+                actor=actor,
+                now_us=now_us,
+            )
             self.stage_publish(uow)
         return new_rev
 
@@ -1556,6 +1642,7 @@ class StrategyRegistry:
         if row is None:
             raise GatewayError(E_NOT_FOUND, f"revision {from_rev} of strategy {sid} not found")
         rev_cfg = StrategyRevConfig.from_json(str(row["config_json"]), expected_kind=str(row["kind"]))
+        new_rev = expected_config_rev + 1
         return self.save_config_revision(
             sid,
             rev_cfg,
@@ -1563,6 +1650,9 @@ class StrategyRegistry:
             request_id=request_id,
             actor=actor,
             note=note or f"rollback to rev {from_rev}",
+            req_op="rollback_revision",
+            req_params={"sid": sid, "from_rev": from_rev, "expected_config_rev": expected_config_rev},
+            req_result={"sid": sid, "from_rev": from_rev, "current_rev": new_rev, "config": rev_cfg.to_dict()},
         )
 
     def publish_revision(
@@ -1571,6 +1661,7 @@ class StrategyRegistry:
         *,
         target_rev: int,
         actor: str,
+        request_id: str | None = None,
     ) -> StrategySnapshot:
         """Publish an existing revision as ``effective_rev`` (validating target exists before COMMIT)."""
         self._require_writable()
@@ -1630,6 +1721,25 @@ class StrategyRegistry:
                     "UPDATE strategy_configs SET effective_rev = ?, updated_us = ? WHERE sid = ?",
                     (target_rev, now_us, sid),
                 )
+            pub_req_id = request_id or f"pub:{sid}:{target_rev}:{now_us}:{secrets.token_hex(4)}"
+            pub_params = {"sid": sid, "rev": target_rev}
+            pub_res = {"sid": sid, "effective_rev": target_rev}
+            self.record_alloc_request_in_uow(
+                uow, request_id=pub_req_id, op="publish", params=pub_params, result=pub_res, actor=actor, now_us=now_us
+            )
+            if request_id is None:
+                self._schedule_auto_journal(
+                    uow, request_id=pub_req_id, op="publish", actor=actor, params=pub_params, result=pub_res
+                )
+            if rev_cfg.kind == "unmanaged_sdk":
+                rdy_id = f"ready:{sid}:{target_rev}:{now_us}:{secrets.token_hex(4)}"
+                rdy_p = {"sid": sid, "rev": target_rev}
+                self.record_alloc_request_in_uow(
+                    uow, request_id=rdy_id, op="ready", params=rdy_p, result=rdy_p, actor=actor, now_us=now_us
+                )
+                self._schedule_auto_journal(
+                    uow, request_id=rdy_id, op="ready", actor=actor, params=rdy_p, result=rdy_p
+                )
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 
@@ -1660,6 +1770,16 @@ class StrategyRegistry:
             uow.execute(
                 "UPDATE strategy_configs SET restorable_rev = ?, updated_us = ? WHERE sid = ?",
                 (rev, now_us, sid),
+            )
+            rdy_id = f"ready:{sid}:{rev}:{now_us}:{secrets.token_hex(4)}"
+            rdy_p: dict[str, Any] = {"sid": sid, "rev": rev}
+            if expected_run_id is not None:
+                rdy_p["run_id"] = expected_run_id
+            self.record_alloc_request_in_uow(
+                uow, request_id=rdy_id, op="ready", params=rdy_p, result=rdy_p, actor="system:ready", now_us=now_us
+            )
+            self._schedule_auto_journal(
+                uow, request_id=rdy_id, op="ready", actor="system:ready", params=rdy_p, result=rdy_p
             )
             self.stage_publish(uow)
 
@@ -1779,6 +1899,7 @@ class StrategyRegistry:
         actor: str,
         reason: str | None = None,
         reconciled_accounts: Collection[str] | None = None,
+        request_id: str | None = None,
     ) -> ConfigSwitchResult:
         """Apply ``target_rev`` enforcing R§9.4 switch barrier when restricted (remove account/can_trade/kind)."""
         self._require_writable()
@@ -1878,6 +1999,33 @@ class StrategyRegistry:
                     now_us=now_us,
                     reason=format_switch_barrier_reason(cleanup_accounts, reason),
                 )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="publish",
+                    params={"sid": sid, "rev": target_rev, "expected_rev": expected_action_rev},
+                    result={
+                        "sid": sid,
+                        "switched": switched,
+                        "target_rev": target_rev,
+                        "effective_rev": target_rev if switched else eff_rev,
+                        "action": "none" if switched else "switch_wait",
+                        "action_rev": expected_action_rev + 1,
+                        "blockers": list(blockers),
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
+            if switched and new_cfg.kind == "unmanaged_sdk":
+                rdy_id = f"ready:{sid}:{target_rev}:{now_us}:{secrets.token_hex(4)}"
+                rdy_p = {"sid": sid, "rev": target_rev}
+                self.record_alloc_request_in_uow(
+                    uow, request_id=rdy_id, op="ready", params=rdy_p, result=rdy_p, actor=actor, now_us=now_us
+                )
+                self._schedule_auto_journal(
+                    uow, request_id=rdy_id, op="ready", actor=actor, params=rdy_p, result=rdy_p
+                )
             self.stage_publish(uow)
 
         snap = self._gen.strategies[sid]
@@ -1968,6 +2116,22 @@ class StrategyRegistry:
                 "WHERE sid = ? AND action = 'switch_wait' AND action_rev = ?",
                 (actor, now_us, sid, int(d_row["action_rev"])),
             )
+            pub_id = f"swpub:{sid}:{target_rev}:{now_us}:{secrets.token_hex(4)}"
+            pub_p = {"sid": sid, "rev": target_rev}
+            self.record_alloc_request_in_uow(
+                uow, request_id=pub_id, op="publish", params=pub_p, result=pub_p, actor=actor, now_us=now_us
+            )
+            self._schedule_auto_journal(
+                uow, request_id=pub_id, op="publish", actor=actor, params=pub_p, result=pub_p
+            )
+            if new_cfg.kind == "unmanaged_sdk":
+                rdy_id = f"ready:{sid}:{target_rev}:{now_us}:{secrets.token_hex(4)}"
+                self.record_alloc_request_in_uow(
+                    uow, request_id=rdy_id, op="ready", params=pub_p, result=pub_p, actor=actor, now_us=now_us
+                )
+                self._schedule_auto_journal(
+                    uow, request_id=rdy_id, op="ready", actor=actor, params=pub_p, result=pub_p
+                )
             self.stage_publish(uow)
 
         self._restart_switch_sids.discard(sid)
@@ -1989,6 +2153,7 @@ class StrategyRegistry:
         expected_run_id: str | None,
         actor: str,
         reason: str = "switch_cancelled",
+        request_id: str | None = None,
     ) -> StrategyDesiredSnapshot:
         """Cancel a pending ``switch_wait`` barrier, restoring ``action='none'`` without changing ``effective_rev``."""
         self._require_writable()
@@ -2006,6 +2171,16 @@ class StrategyRegistry:
                     E_CONFLICT,
                     "stale strategy action revision or not in switch_wait",
                     data={"reason": "stale_rev", "resource": "strategy_desired"},
+                )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="cancel_config_switch",
+                    params={"sid": sid, "expected_rev": expected_action_rev, "expected_run_id": expected_run_id},
+                    result={"sid": sid, "action": "none", "action_rev": expected_action_rev + 1},
+                    actor=actor,
+                    now_us=now_us,
                 )
             self.stage_publish(uow)
         self._restart_switch_sids.discard(sid)
@@ -2074,6 +2249,7 @@ class StrategyRegistry:
         max_consecutive_rejects: int | None,
         expected_limits_version: int,
         actor: str,
+        request_id: str | None = None,
     ) -> StrategyLimitsSnapshot:
         """Update per-strategy limits immediately (CAS on ``strategy_limits.version``)."""
         self._require_writable()
@@ -2109,6 +2285,22 @@ class StrategyRegistry:
                 )
             if self._on_limits_updated_in_uow is not None:
                 self._on_limits_updated_in_uow(uow, sid, max_consecutive_rejects)
+            if request_id is not None:
+                lim_p = {
+                    "sid": sid,
+                    "max_daily_buy_notional_e4": max_daily_buy_notional_e4,
+                    "max_open_orders": max_open_orders,
+                    "max_consecutive_rejects": max_consecutive_rejects,
+                }
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="update_limits",
+                    params=lim_p,
+                    result={**lim_p, "version": expected_limits_version + 1},
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return self._gen.strategies[sid].limits
 
@@ -2120,6 +2312,8 @@ class StrategyRegistry:
         *,
         auto_restore: bool,
         expected_auto_restore_version: int,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> int:
         """Toggle ``auto_restore`` (CAS on ``auto_restore_version``); returns new version."""
         self._require_writable()
@@ -2136,6 +2330,20 @@ class StrategyRegistry:
                     E_CONFLICT,
                     "stale auto_restore version",
                     data={"reason": "stale_rev", "resource": "auto_restore"},
+                )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="update_auto_restore",
+                    params={"sid": sid, "auto_restore": auto_restore},
+                    result={
+                        "sid": sid,
+                        "auto_restore": auto_restore,
+                        "auto_restore_version": expected_auto_restore_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
                 )
             self.stage_publish(uow)
         return self._gen.strategies[sid].auto_restore_version
@@ -2229,6 +2437,7 @@ class StrategyRegistry:
         *,
         expected_credential_version: int,
         actor: str,
+        request_id: str | None = None,
     ) -> int:
         """Revoke external credential (keeps row to preserve monotonically increasing version, §3.3)."""
         self._require_writable()
@@ -2245,6 +2454,16 @@ class StrategyRegistry:
                     E_CONFLICT,
                     "stale credential version",
                     data={"reason": "stale_rev", "resource": "strategy_credentials"},
+                )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="revoke_credential",
+                    params={"sid": sid, "expected_credential_version": expected_credential_version},
+                    result={"sid": sid, "state": "REVOKED", "credential_version": expected_credential_version + 1},
+                    actor=actor,
+                    now_us=now_us,
                 )
             self.stage_publish(uow)
         return expected_credential_version + 1
@@ -2323,6 +2542,25 @@ class StrategyRegistry:
                 "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                 (account_id, new_rev, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+            )
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op="update_alloc_config",
+                params={
+                    "account_id": account_id,
+                    "alloc_cfg": alloc_cfg.to_dict(),
+                    "fee_ver": fee_ver,
+                    "expected_alloc_config_rev": expected_alloc_config_rev,
+                },
+                result={
+                    "account_id": account_id,
+                    "config_rev": new_rev,
+                    "fee_ver": fee_ver,
+                    "config": alloc_cfg.to_dict(),
+                },
+                actor=actor,
+                now_us=now_us,
             )
             self.stage_publish(uow)
         return new_rev
@@ -2554,6 +2792,29 @@ class StrategyRegistry:
                             "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
                             (account_id, sid, now_us),
                         )
+            final_cfg_rev = 1 if existing is None else int(existing["config_rev"]) + 1
+            final_mv = 1 if existing is None else int(existing["members_version"]) + 1
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op="alloc_enable",
+                params={
+                    "account_id": account_id,
+                    "owners": owner_list,
+                    "config": alloc_cfg.to_dict(),
+                    "fee_ver": fee_ver,
+                    "account_day": account_day,
+                },
+                result={
+                    "account_id": account_id,
+                    "state": target_state,
+                    "config_rev": final_cfg_rev,
+                    "members_version": final_mv,
+                    "fee_ver": fee_ver,
+                },
+                actor=actor,
+                now_us=now_us,
+            )
             self.stage_publish(uow)
         return self._gen.alloc_accounts[account_id]
 
@@ -2600,6 +2861,8 @@ class StrategyRegistry:
         account_id: str,
         *,
         expected_members_version: int,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> AllocAccountSnapshot:
         """Cancel an ``ENABLING`` shared account transition back to ``DISABLED`` restoring pre-enable trading state."""
         self._require_writable()
@@ -2654,6 +2917,20 @@ class StrategyRegistry:
                         "WHERE account_id = ? AND owner = ?",
                         (now_us, account_id, owner),
                     )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="alloc_cancel_enable",
+                    params={"account_id": account_id, "expected_members_version": expected_members_version},
+                    result={
+                        "account_id": account_id,
+                        "state": "DISABLED",
+                        "members_version": expected_members_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return self._gen.alloc_accounts[account_id]
 
@@ -2663,6 +2940,8 @@ class StrategyRegistry:
         sid: str,
         *,
         expected_members_version: int,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> int:
         """Add an ACTIVE owner to a shared account (CAS on ``alloc_accounts.members_version``)."""
         self._require_writable()
@@ -2693,6 +2972,21 @@ class StrategyRegistry:
                 "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
                 (account_id, sid, now_us),
             )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="alloc_add_owner",
+                    params={"account_id": account_id, "sid": sid, "expected_members_version": expected_members_version},
+                    result={
+                        "account_id": account_id,
+                        "sid": sid,
+                        "state": "ACTIVE",
+                        "members_version": expected_members_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return expected_members_version + 1
 
@@ -2702,6 +2996,8 @@ class StrategyRegistry:
         sid: str,
         *,
         expected_members_version: int,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> int:
         """Retire an owner (requires zero balance & no open/unproven orders; sets RETIRED + trade_suspended=1)."""
         self._require_writable()
@@ -2748,6 +3044,21 @@ class StrategyRegistry:
                 "WHERE account_id = ? AND owner = ? AND state = 'ACTIVE'",
                 (now_us, account_id, sid),
             )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="alloc_retire_owner",
+                    params={"account_id": account_id, "sid": sid, "expected_members_version": expected_members_version},
+                    result={
+                        "account_id": account_id,
+                        "sid": sid,
+                        "state": "RETIRED",
+                        "members_version": expected_members_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return expected_members_version + 1
 
@@ -2757,6 +3068,8 @@ class StrategyRegistry:
         sid: str,
         *,
         expected_members_version: int,
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> int:
         """Explicitly reactivate a retired owner (or lift trade_suspended after account DISABLED, §2)."""
         self._require_writable()
@@ -2799,6 +3112,21 @@ class StrategyRegistry:
                 )
             if oc.rowcount != 1:
                 raise GatewayError(E_CONFLICT, f"owner {sid} cannot be reactivated on {account_id}")
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="alloc_reactivate_owner",
+                    params={"account_id": account_id, "sid": sid, "expected_members_version": expected_members_version},
+                    result={
+                        "account_id": account_id,
+                        "sid": sid,
+                        "state": "ACTIVE",
+                        "members_version": expected_members_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return expected_members_version + 1
 
@@ -2808,6 +3136,8 @@ class StrategyRegistry:
         *,
         expected_members_version: int,
         confirm_traders: Iterable[str] = (),
+        request_id: str | None = None,
+        actor: str = "system",
     ) -> int:
         """Disable shared mode (all owners RETIRED, zero balance/unproven/freeze, exact confirm_traders, §2)."""
         self._require_writable()
@@ -2899,6 +3229,24 @@ class StrategyRegistry:
                         "actual": sorted(post_traders),
                     },
                 )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="alloc_disable",
+                    params={
+                        "account_id": account_id,
+                        "expected_members_version": expected_members_version,
+                        "confirm_traders": sorted(confirm_set),
+                    },
+                    result={
+                        "account_id": account_id,
+                        "state": "DISABLED",
+                        "members_version": expected_members_version + 1,
+                    },
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return expected_members_version + 1
 
@@ -2911,6 +3259,7 @@ class StrategyRegistry:
         expected_rev: int,
         expected_run_id: str | None,
         actor: str,
+        request_id: str | None = None,
     ) -> StrategySnapshot:
         """Archive a stopped strategy with no open orders, no active action, and no ACTIVE shared ownership."""
         self._require_writable()
@@ -2968,10 +3317,26 @@ class StrategyRegistry:
                 "version = version + 1, actor = ?, updated_us = ? WHERE sid = ?",
                 (actor, now_us, sid),
             )
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="archive_strategy",
+                    params={"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id},
+                    result={"sid": sid, "state": "ARCHIVED", "action_rev": expected_rev + 1},
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 
-    def unarchive_strategy(self, sid: str) -> StrategySnapshot:
+    def unarchive_strategy(
+        self,
+        sid: str,
+        *,
+        request_id: str | None = None,
+        actor: str = "system",
+    ) -> StrategySnapshot:
         """Restore editable ACTIVE state without re-enabling auto_restore, credentials, or desired running."""
         self._require_writable()
         now_us = self.clock.now_us()
@@ -2983,5 +3348,17 @@ class StrategyRegistry:
             )
             if cur.rowcount != 1:
                 raise GatewayError(E_CONFLICT, f"strategy {sid} is not archived")
+            drow = uow.execute("SELECT action_rev FROM strategy_desired WHERE sid = ?", (sid,)).fetchone()
+            act_rev = int(drow["action_rev"]) if drow is not None else 0
+            if request_id is not None:
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="unarchive_strategy",
+                    params={"sid": sid},
+                    result={"sid": sid, "state": "ACTIVE", "action_rev": act_rev},
+                    actor=actor,
+                    now_us=now_us,
+                )
             self.stage_publish(uow)
         return self._gen.strategies[sid]

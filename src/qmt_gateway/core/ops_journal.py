@@ -133,21 +133,23 @@ class OpsJournal:
         op: str,
         actor: str,
         result: Mapping[str, Any],
+        params: Mapping[str, Any] | None = None,
         ts_us: int | None = None,
     ) -> bool:
         """Automatic-path exception (§5.3): called in ``after_commit_io``; never raises into business UoW."""
+        rec: dict[str, Any] = {
+            "phase": "committed",
+            "auto": True,
+            "request_id": request_id,
+            "op": op,
+            "actor": actor,
+            "result": dict(result),
+            "ts_us": ts_us if ts_us is not None else self._clock.now_us(),
+        }
+        if params is not None:
+            rec["params"] = dict(params)
         try:
-            self._append_line(
-                {
-                    "phase": "committed",
-                    "auto": True,
-                    "request_id": request_id,
-                    "op": op,
-                    "actor": actor,
-                    "result": dict(result),
-                    "ts_us": ts_us if ts_us is not None else self._clock.now_us(),
-                }
-            )
+            self._append_line(rec)
             return True
         except OpsJournalError:
             log.critical("automatic ops-journal write failed for request_id=%s op=%s", request_id, op, exc_info=True)
