@@ -45,6 +45,7 @@ from qmt_gateway.constants import (
     NB_SCHEMES,
 )
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.service import ConfigGeneration, PublishedStrategy, StrategyRegistry
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.northbound.events import EventDelivery, EventFrameEncoder
 from qmt_gateway.northbound.fanout import AccountStatusProjector, NbQuoteFanout
@@ -242,7 +243,7 @@ def listener_options(
     nb: NorthboundConfig,
     lc: NbListenerConfig,
     *,
-    strategies: Mapping[str, StrategyConfig] | None = None,
+    strategies: Mapping[str, StrategyConfig | PublishedStrategy] | None = None,
     listener_index: int = 0,
 ) -> TransportOptions:
     """Per-listener ``TransportOptions`` (pool limits, unified deadline, budgets, TLS/WS/proxy/unix/ZMQ settings)."""
@@ -342,12 +343,20 @@ class NorthboundHub:
         self.nb_cfg: NorthboundConfig = nb
         self.clock: Clock = clock or service.clock
         self.metrics = NbMetrics()
+        self._registry: StrategyRegistry | None = getattr(service, "strategy_registry", None)
+        self._fallback_gen: ConfigGeneration | None = (
+            None if self._registry is not None else ConfigGeneration.from_legacy_config(cfg)
+        )
+        initial_pub = self.strategy_generation().published_strategies
+        loaded_curve_sids = frozenset(sid for sid, st in initial_pub.items() if st.zmq_curve_public_keys)
         qc = nb.quote_channel
         self.handshaker = Handshaker(
             cfg,
             server_codecs=nb.codec_preference,
             quote_channel_enabled=qc is not None,
             quote_channel_requires_curve=qc is not None and (qc.curve is not None or qc.pool() == "remote"),
+            get_generation=self.strategy_generation,
+            loaded_curve_sids=loaded_curve_sids,
         )
         self.pools: dict[str, ConnectionLimiter] = {p: build_limiter(nb, p, self.clock) for p in POOLS}
         self.revoked_fps = RevokedFingerprints()
@@ -374,13 +383,18 @@ class NorthboundHub:
         self.events = EventDelivery(self)
         self.fanout = NbQuoteFanout(self)
         self.status = AccountStatusProjector(self)
-        self.policy = DisconnectPolicy(service, cfg, is_active=self.has_active)
+        self.policy = DisconnectPolicy(
+            service,
+            cfg,
+            is_active=self.has_active,
+            get_generation=self.strategy_generation,
+        )
         self.rpc = NbRpcDispatcher(self)
         self.tls_ops = NbTlsOps(self)
         self.quote_channel: NbQuoteChannelManager | None = (
             NbQuoteChannelManager(
                 qc,
-                strategies=cfg.strategies,
+                strategies=initial_pub,
                 limiter=self.pools[qc.pool()],
                 clock=self.clock,
                 listener_urls=[lc.url for lc in nb.listeners],
@@ -388,6 +402,29 @@ class NorthboundHub:
             if qc is not None
             else None
         )
+        if self._registry is not None:
+            self._registry.subscribe(self._on_generation_swap)
+
+    def strategy_generation(self) -> ConfigGeneration:
+        if self._registry is not None:
+            return self._registry.generation
+        assert self._fallback_gen is not None
+        return self._fallback_gen
+
+    def _on_generation_swap(self, old: ConfigGeneration, new: ConfigGeneration) -> None:
+        """Synchronously close active sessions whose ``effective_rev`` or ``credential_version`` changed (§9.5)."""
+        if self._stopping:
+            return
+        for sid in list(self.active.keys()):
+            old_pub = old.published_strategies.get(sid)
+            new_pub = new.published_strategies.get(sid)
+            if (
+                new_pub is None
+                or old_pub is None
+                or new_pub.effective_rev != old_pub.effective_rev
+                or new_pub.credential_version != old_pub.credential_version
+            ):
+                self.close_sessions(strategy_id=sid, reason="revoked")
 
     # ================================================================== listeners & admission
 
@@ -403,13 +440,14 @@ class NorthboundHub:
                 raise ConfigError(
                     f"northbound.listeners[{i}].url: plaintext {ep.scheme}:// listeners must bind 127.0.0.0/8 or ::1"
                 )
+        pub_strategies = self.strategy_generation().published_strategies
         for i, lc in enumerate(self.nb_cfg.listeners):
             pool = lc.pool()
             info = NbListenerInfo(url=lc.url, pool=pool, index=i)
             limiter = self.pools[pool]
             srv = self.server_factory(
                 lc.url,
-                listener_options(self.nb_cfg, lc, strategies=self.cfg.strategies, listener_index=i),
+                listener_options(self.nb_cfg, lc, strategies=pub_strategies, listener_index=i),
                 _ListenerHandler(self, info),
                 limiter=limiter,
                 clock=self.clock,
@@ -688,6 +726,10 @@ class NorthboundHub:
         if why is not None:
             self._reject_candidate(s, why, count_timeout=False)
             return
+        if not self.handshaker.is_hello_current(ok):
+            # Config or credential rotated during probe await: close candidate without counting failure (§9.5).
+            self._reject_candidate(s, "revoked", count_timeout=False)
+            return
         cur = self.active.get(sid)
         if cur is old and alive:
             self._reject_now(s, AuthReject(E_DUPLICATE_SESSION, "alive", False))
@@ -738,8 +780,11 @@ class NorthboundHub:
         kind: str | None = None,
         terminal: bytes | None = None,
     ) -> None:
-        """Infallible commit with the commit-point ``now``: settle an expired grace decision → evict old + record
-        flap → activate new. No clock read and no deadline re-check in here."""
+        """Infallible commit with the commit-point ``now``: verify config currency -> settle expired grace decision ->
+        evict old + record flap -> activate new. No clock read and no deadline re-check in here."""
+        if not self.handshaker.is_hello_current(ok):
+            self._reject_candidate(new, "revoked", count_timeout=False)
+            return
         sid = ok.strategy.strategy_id
         try:
             self.policy.settle_expired(sid, now)
@@ -999,6 +1044,8 @@ class NorthboundHub:
 
     async def stop(self, grace_s: float = 2.0) -> None:
         self.begin_shutdown()
+        if self._registry is not None:
+            self._registry.unsubscribe(self._on_generation_swap)
         await self.tls_ops.stop()
         await self._cancel_owned_tasks()
         try:

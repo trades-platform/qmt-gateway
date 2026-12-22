@@ -5,13 +5,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import Clock
-from qmt_gateway.config import AccountProvenance, GatewayConfig
+from qmt_gateway.config import AccountProvenance, GatewayConfig, YamlStrategiesImportPlan
+from qmt_gateway.core.strategy_registry import (
+    ConfigGeneration as ConfigGeneration,
+    PublishedStrategy as PublishedStrategy,
+    StrategyRegistry as StrategyRegistry,
+)
+from qmt_gateway.storage.db import DbLifecycleLock, UnitOfWork
 from qmt_gateway.constants import (
     E_FORBIDDEN,
     E_INVALID_PARAM,
@@ -75,7 +81,6 @@ from qmt_gateway.domain.models import (
 )
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import DownloadJobDTO
-from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.storage.repos import RiskSwitchRow
 import msgspec
 
@@ -179,6 +184,9 @@ class GatewayService:
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
         run_ticker: bool = True,
         account_provenance: AccountProvenance | None = None,
+        lifecycle_lock: DbLifecycleLock | None = None,
+        yaml_import_plan: YamlStrategiesImportPlan | None = None,
+        extra_principal_secrets: Iterable[str] = (),
     ) -> GatewayService:
         app = GatewayApp(
             config,
@@ -186,6 +194,9 @@ class GatewayService:
             allow_account_remap=allow_account_remap,
             auth_fail_delay_range=auth_fail_delay_range,
             account_provenance=account_provenance,
+            lifecycle_lock=lifecycle_lock,
+            yaml_import_plan=yaml_import_plan,
+            extra_principal_secrets=extra_principal_secrets,
         )
         try:
             await app.start(run_ticker=run_ticker)
@@ -200,6 +211,13 @@ class GatewayService:
 
     async def stop(self, grace_s: float = 5.0) -> None:
         await self._app.stop(grace_s=grace_s)
+
+    @property
+    def strategy_registry(self) -> StrategyRegistry:
+        return self._app.strategy_registry
+
+    def config_generation(self) -> ConfigGeneration:
+        return self._app.strategy_registry.generation
 
     @property
     def bound_addresses(self) -> list[str]:

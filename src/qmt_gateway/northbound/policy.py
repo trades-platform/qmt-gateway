@@ -32,6 +32,7 @@ from qmt_gateway.config import GatewayConfig
 from qmt_gateway.constants import E_INTERNAL
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.northbound.session import POLICY_TERMINAL_KINDS
+from qmt_gateway.service import ConfigGeneration
 
 if TYPE_CHECKING:
     from qmt_gateway.northbound.session import NbSession
@@ -85,10 +86,14 @@ class DisconnectPolicy:
         cfg: GatewayConfig,
         *,
         is_active: Callable[[str], bool],
+        get_generation: Callable[[], ConfigGeneration] | None = None,
     ) -> None:
         self.service = service
         self.cfg = cfg
         self._is_active = is_active
+        self._get_generation: Callable[[], ConfigGeneration] = (
+            get_generation if get_generation is not None else (lambda: ConfigGeneration.from_legacy_config(cfg))
+        )
         self._timers: dict[str, GraceTimer] = {}
         self._states: dict[str, PolicyState] = {}
         self._stopping = False
@@ -142,7 +147,7 @@ class DisconnectPolicy:
             return
         if self._is_active(sid):
             return
-        st = self.cfg.strategies.get(sid)
+        st = self._get_generation().published_strategies.get(sid)
         if st is None:
             return
         if not st.cancel_on_disconnect:
@@ -187,7 +192,11 @@ class DisconnectPolicy:
         if self._stopping or self._startup_armed or self.cfg.northbound is None:
             return
         self._startup_armed = True
-        scopes = {sid: list(st.allowed_accounts) for sid, st in self.cfg.strategies.items() if st.cancel_on_disconnect}
+        scopes = {
+            sid: list(st.allowed_accounts)
+            for sid, st in self._get_generation().published_strategies.items()
+            if st.cancel_on_disconnect
+        }
         if not scopes:
             return
         grace = float(self.cfg.northbound.startup_disconnect_grace_s)
@@ -208,7 +217,7 @@ class DisconnectPolicy:
     def _decide(self, timer: GraceTimer, now: float, trigger: DecisionTrigger) -> bool:
         """Irrevocable decision; the facade call freezes and classifies the order set in this synchronous segment."""
         sid = timer.strategy_id
-        st = self.cfg.strategies.get(sid)
+        st = self._get_generation().published_strategies.get(sid)
         if st is None:
             return False
         self._states[sid] = ST_DECIDED

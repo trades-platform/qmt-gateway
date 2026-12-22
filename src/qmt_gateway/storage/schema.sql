@@ -1,4 +1,4 @@
--- storage/schema.sql   PRAGMA user_version = 2
+-- storage/schema.sql   PRAGMA user_version = 3
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -103,7 +103,14 @@ CREATE TABLE orders (
   broker_ack_us           INTEGER,
   updated_us              INTEGER NOT NULL,
   terminal_us             INTEGER,
-  version                 INTEGER NOT NULL DEFAULT 0
+  version                 INTEGER NOT NULL DEFAULT 0,
+  unpriced_qty            INTEGER NOT NULL DEFAULT 0,
+  unproven_qty            INTEGER NOT NULL DEFAULT 0,
+  unproven_reason         TEXT,
+  manual_qty              INTEGER NOT NULL DEFAULT 0,
+  manual_amount_e4        INTEGER NOT NULL DEFAULT 0,
+  fee_ver                 INTEGER REFERENCES alloc_fee_schedules(fee_ver),
+  breaker_mark            INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX ux_orders_idem   ON orders(strategy_id, client_order_id);
 CREATE UNIQUE INDEX ux_orders_tag    ON orders(broker_tag);
@@ -112,6 +119,9 @@ CREATE UNIQUE INDEX ux_orders_broker ON orders(account_id, trading_day, exchange
 CREATE INDEX ix_orders_open ON orders(account_id, state)
        WHERE state NOT IN ('FILLED','CANCELLED','REJECTED','EXPIRED');
 CREATE INDEX ix_orders_day  ON orders(trading_day, account_id, strategy_id);
+CREATE TRIGGER tr_orders_fee_ver_immutable BEFORE UPDATE OF fee_ver ON orders
+  WHEN OLD.fee_ver IS NOT NEW.fee_ver
+  BEGIN SELECT RAISE(ABORT, 'orders.fee_ver is immutable'); END;
 
 CREATE TABLE trades (
   trade_uid       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,4 +264,251 @@ CREATE TABLE account_mappings (
 CREATE UNIQUE INDEX ux_mappings_active_id   ON account_mappings(account_id) WHERE state = 'ACTIVE';
 CREATE UNIQUE INDEX ux_mappings_active_phys ON account_mappings(agent_id, broker_account_id) WHERE state = 'ACTIVE';
 
-PRAGMA user_version = 2;
+CREATE TABLE alloc_fee_schedules (
+  fee_ver    INTEGER PRIMARY KEY AUTOINCREMENT,
+  params_json TEXT NOT NULL UNIQUE,
+  created_us INTEGER NOT NULL
+);
+
+CREATE TABLE alloc_accounts (
+  account_id        TEXT PRIMARY KEY,
+  agent_id          TEXT NOT NULL,
+  broker_account_id TEXT NOT NULL,
+  account_type      TEXT NOT NULL,
+  state             TEXT NOT NULL CHECK (state IN ('ENABLING','ACTIVE','DISABLING','DISABLED')),
+  config_rev        INTEGER NOT NULL,
+  members_version   INTEGER NOT NULL DEFAULT 1,
+  account_day       TEXT NOT NULL,
+  last_post_us      INTEGER NOT NULL DEFAULT 0,
+  enabled_us        INTEGER NOT NULL,
+  FOREIGN KEY (account_id, config_rev) REFERENCES alloc_config_revs(account_id, rev)
+    DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_config_revs (
+  account_id  TEXT NOT NULL REFERENCES alloc_accounts(account_id) DEFERRABLE INITIALLY DEFERRED,
+  rev         INTEGER NOT NULL CHECK (rev >= 1),
+  fee_ver     INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  config_json TEXT NOT NULL,
+  request_id  TEXT NOT NULL,
+  actor       TEXT NOT NULL,
+  note        TEXT,
+  created_us  INTEGER NOT NULL,
+  PRIMARY KEY (account_id, rev)
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_owners (
+  account_id      TEXT NOT NULL REFERENCES alloc_accounts(account_id),
+  owner           TEXT NOT NULL REFERENCES strategy_configs(sid),
+  state           TEXT NOT NULL CHECK (state IN ('ACTIVE','RETIRED')),
+  trade_suspended INTEGER NOT NULL DEFAULT 0 CHECK (trade_suspended IN (0,1)),
+  cash_e4         INTEGER NOT NULL DEFAULT 0,
+  version         INTEGER NOT NULL DEFAULT 0,
+  updated_us      INTEGER NOT NULL,
+  PRIMARY KEY (account_id, owner),
+  CHECK (state = 'RETIRED' OR trade_suspended = 0)
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_pos (
+  account_id   TEXT NOT NULL,
+  owner        TEXT NOT NULL,
+  symbol       TEXT NOT NULL,
+  total_qty    INTEGER NOT NULL DEFAULT 0,
+  sellable_qty INTEGER NOT NULL DEFAULT 0,
+  cost_e4      INTEGER NOT NULL DEFAULT 0,
+  pos_epoch    INTEGER NOT NULL DEFAULT 0,
+  updated_us   INTEGER NOT NULL,
+  PRIMARY KEY (account_id, owner, symbol),
+  FOREIGN KEY (account_id, owner) REFERENCES alloc_owners(account_id, owner)
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_order_posted (
+  order_uid    INTEGER PRIMARY KEY REFERENCES orders(order_uid),
+  fill_qty     INTEGER NOT NULL DEFAULT 0,
+  principal_e4 INTEGER NOT NULL DEFAULT 0,
+  fee_e4       INTEGER NOT NULL DEFAULT 0,
+  pos_epoch    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE alloc_freeze (
+  account_id TEXT NOT NULL REFERENCES alloc_accounts(account_id),
+  symbol     TEXT NOT NULL,
+  reason     TEXT NOT NULL CHECK (reason IN ('DRIFT','NEGATIVE','OVERFILL','SETTLE_CONFLICT','ROLLOVER_UNCONFIRMED','MANUAL')),
+  side       TEXT NOT NULL CHECK (side IN ('BUY','SELL','BOTH')),
+  actor      TEXT NOT NULL,
+  ts_us      INTEGER NOT NULL,
+  PRIMARY KEY (account_id, symbol, reason)
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_requests (
+  request_id    TEXT PRIMARY KEY,
+  op            TEXT NOT NULL,
+  params_sha256 TEXT NOT NULL,
+  result_json   TEXT NOT NULL,
+  actor         TEXT NOT NULL,
+  ts_us         INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE alloc_journal (
+  jid                INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_id         TEXT NOT NULL,
+  owner              TEXT NOT NULL,
+  trading_day        TEXT NOT NULL,
+  kind               TEXT NOT NULL CHECK (kind IN ('FILL','TRANSFER','ADJUST','CORP_ACTION','ROLLOVER')),
+  symbol             TEXT,
+  qty_delta          INTEGER NOT NULL DEFAULT 0,
+  sellable_delta     INTEGER NOT NULL DEFAULT 0,
+  cash_delta_e4      INTEGER NOT NULL DEFAULT 0,
+  cost_delta_e4      INTEGER NOT NULL DEFAULT 0,
+  fill_qty_delta     INTEGER NOT NULL DEFAULT 0,
+  principal_delta_e4 INTEGER NOT NULL DEFAULT 0,
+  fee_delta_e4       INTEGER NOT NULL DEFAULT 0,
+  order_uid          INTEGER REFERENCES orders(order_uid),
+  request_id         TEXT,
+  actor              TEXT NOT NULL,
+  note               TEXT,
+  ts_us              INTEGER NOT NULL,
+  FOREIGN KEY (account_id, owner) REFERENCES alloc_owners(account_id, owner),
+  CHECK ((kind = 'FILL') = (order_uid IS NOT NULL)),
+  CHECK (kind = 'FILL' OR (fill_qty_delta = 0 AND principal_delta_e4 = 0 AND fee_delta_e4 = 0))
+);
+CREATE INDEX ix_alloc_journal ON alloc_journal(account_id, owner, jid);
+CREATE INDEX ix_alloc_journal_order ON alloc_journal(order_uid) WHERE order_uid IS NOT NULL;
+CREATE INDEX ix_alloc_journal_req ON alloc_journal(request_id) WHERE request_id IS NOT NULL;
+
+CREATE TRIGGER tr_fee_no_update BEFORE UPDATE ON alloc_fee_schedules
+  BEGIN SELECT RAISE(ABORT, 'alloc_fee_schedules is append-only'); END;
+CREATE TRIGGER tr_fee_no_delete BEFORE DELETE ON alloc_fee_schedules
+  BEGIN SELECT RAISE(ABORT, 'alloc_fee_schedules is append-only'); END;
+CREATE TRIGGER tr_alloc_revs_no_update BEFORE UPDATE ON alloc_config_revs
+  BEGIN SELECT RAISE(ABORT, 'alloc_config_revs is append-only'); END;
+CREATE TRIGGER tr_alloc_revs_no_delete BEFORE DELETE ON alloc_config_revs
+  BEGIN SELECT RAISE(ABORT, 'alloc_config_revs is append-only'); END;
+
+CREATE TABLE strategy_configs (
+  sid                  TEXT PRIMARY KEY,
+  sid_norm             TEXT NOT NULL UNIQUE,
+  state                TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (state IN ('ACTIVE','ARCHIVED')),
+  current_rev          INTEGER NOT NULL,
+  effective_rev        INTEGER,
+  restorable_rev       INTEGER,
+  auto_restore         INTEGER NOT NULL DEFAULT 0 CHECK (auto_restore IN (0,1)),
+  auto_restore_version INTEGER NOT NULL DEFAULT 1,
+  created_us           INTEGER NOT NULL,
+  updated_us           INTEGER NOT NULL,
+  FOREIGN KEY (sid, current_rev) REFERENCES strategy_config_revs(sid, rev) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (sid, effective_rev) REFERENCES strategy_config_revs(sid, rev) DEFERRABLE INITIALLY DEFERRED,
+  FOREIGN KEY (sid, restorable_rev) REFERENCES strategy_config_revs(sid, rev) DEFERRABLE INITIALLY DEFERRED
+) WITHOUT ROWID;
+
+CREATE TABLE strategy_config_revs (
+  sid         TEXT NOT NULL REFERENCES strategy_configs(sid) DEFERRABLE INITIALLY DEFERRED,
+  rev         INTEGER NOT NULL CHECK (rev >= 1),
+  kind        TEXT NOT NULL CHECK (kind IN ('managed','external_host','unmanaged_sdk')),
+  config_json TEXT NOT NULL,
+  request_id  TEXT NOT NULL,
+  actor       TEXT NOT NULL,
+  note        TEXT,
+  created_us  INTEGER NOT NULL,
+  PRIMARY KEY (sid, rev)
+) WITHOUT ROWID;
+
+CREATE TABLE strategy_limits (
+  sid                       TEXT PRIMARY KEY REFERENCES strategy_configs(sid),
+  max_daily_buy_notional_e4 INTEGER,
+  max_open_orders           INTEGER,
+  max_consecutive_rejects   INTEGER,
+  version                   INTEGER NOT NULL DEFAULT 1,
+  actor                     TEXT NOT NULL,
+  updated_us                INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE strategy_credentials (
+  sid        TEXT PRIMARY KEY REFERENCES strategy_configs(sid),
+  state      TEXT NOT NULL CHECK (state IN ('ACTIVE','REVOKED')),
+  key_hex    TEXT,
+  version    INTEGER NOT NULL DEFAULT 1,
+  actor      TEXT NOT NULL,
+  updated_us INTEGER NOT NULL,
+  CHECK ((state = 'ACTIVE') = (key_hex IS NOT NULL))
+) WITHOUT ROWID;
+
+CREATE TABLE strategy_desired (
+  sid        TEXT PRIMARY KEY REFERENCES strategy_configs(sid),
+  desired    TEXT NOT NULL CHECK (desired IN ('running','stopped')),
+  action     TEXT NOT NULL DEFAULT 'none' CHECK (action IN ('none','start','stop','restart','restart_wait','switch_wait','apply')),
+  action_rev INTEGER NOT NULL DEFAULT 0,
+  target_rev INTEGER,
+  run_id     TEXT,
+  reason     TEXT,
+  actor      TEXT NOT NULL,
+  updated_us INTEGER NOT NULL,
+  CHECK (action NOT IN ('start','restart','restart_wait','switch_wait','apply') OR target_rev IS NOT NULL),
+  FOREIGN KEY (sid, target_rev) REFERENCES strategy_config_revs(sid, rev)
+) WITHOUT ROWID;
+
+CREATE TABLE cancel_jobs (
+  job_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind          TEXT NOT NULL CHECK (kind IN ('STOP','PAUSE','TAKEOVER','DISCONNECT')),
+  scope         TEXT NOT NULL CHECK (scope IN ('GLOBAL','ACCOUNT','STRATEGY')),
+  scope_id      TEXT NOT NULL,
+  max_order_uid INTEGER NOT NULL,
+  state         TEXT NOT NULL CHECK (state IN ('OPEN','WAITING_BROKER','DONE')),
+  actor         TEXT NOT NULL,
+  reason        TEXT,
+  created_us    INTEGER NOT NULL,
+  updated_us    INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX ux_cancel_jobs_live ON cancel_jobs(kind, scope, scope_id) WHERE state <> 'DONE';
+
+CREATE TABLE account_daily_actions (
+  account_id  TEXT NOT NULL,
+  trading_day TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('PLACE','CANCEL')),
+  n           INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account_id, trading_day, kind)
+) WITHOUT ROWID;
+
+CREATE TABLE strategy_breaker (
+  strategy_id TEXT PRIMARY KEY,
+  trading_day TEXT NOT NULL,
+  consecutive INTEGER NOT NULL DEFAULT 0,
+  updated_us  INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE intent_checks (
+  strategy_id     TEXT NOT NULL REFERENCES strategy_configs(sid),
+  client_order_id TEXT NOT NULL,
+  seq_epoch       TEXT NOT NULL,
+  account_id      TEXT NOT NULL,
+  symbol          TEXT NOT NULL,
+  side            TEXT NOT NULL CHECK (side IN ('BUY','SELL')),
+  qty             INTEGER NOT NULL,
+  price_e4        INTEGER NOT NULL,
+  state           TEXT NOT NULL CHECK (state IN ('OPEN','NOT_SENT','ACCOUNTED')),
+  actor           TEXT,
+  note            TEXT,
+  created_us      INTEGER NOT NULL,
+  resolved_us     INTEGER,
+  PRIMARY KEY (strategy_id, client_order_id)
+) WITHOUT ROWID;
+
+CREATE TABLE restore_items (
+  batch_id    TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('OP','PARTICIPANT','CREDENTIAL')),
+  item_key    TEXT NOT NULL,
+  ord         INTEGER NOT NULL,
+  state       TEXT NOT NULL CHECK (state IN ('OPEN','REDONE','DISCARDED','CONFIRMED','NA','DEFERRED')),
+  detail_json TEXT NOT NULL,
+  actor       TEXT,
+  note        TEXT,
+  updated_us  INTEGER NOT NULL,
+  PRIMARY KEY (batch_id, kind, item_key)
+) WITHOUT ROWID;
+
+CREATE TRIGGER tr_strategy_revs_no_update BEFORE UPDATE ON strategy_config_revs
+  BEGIN SELECT RAISE(ABORT, 'strategy_config_revs is append-only'); END;
+CREATE TRIGGER tr_strategy_revs_no_delete BEFORE DELETE ON strategy_config_revs
+  BEGIN SELECT RAISE(ABORT, 'strategy_config_revs is append-only'); END;
+
+PRAGMA user_version = 3;

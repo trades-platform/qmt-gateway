@@ -151,20 +151,25 @@ def test_v1_to_v2_migration_preserves_db_uuid_seq_guard_and_matches_fresh_schema
     finally:
         pre.close()
 
+    def _norm_sql(sql: object) -> str:
+        collapsed = " ".join(str(sql).split())
+        return collapsed.replace(" ,", ",").replace(" )", ")").replace("( ", "(")
+
     db = Database(db_path)
     try:
         got_uuid = migrate(db, node_id="1")
         assert got_uuid == old_uuid
-        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 2
+        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
         assert check_seq_guard(db.conn) == []
         # Idempotent second migrate call
         assert migrate(db, node_id="1") == old_uuid
         mig_master = sorted(
-            (r[0], r[1], r[2], r[3])
+            (r[0], r[1], r[2], _norm_sql(r[3]))
             for r in db.conn.execute(
                 "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
             )
         )
+        mig_orders_cols = [tuple(r) for r in db.conn.execute("PRAGMA table_info(orders)").fetchall()]
     finally:
         db.close()
 
@@ -173,14 +178,16 @@ def test_v1_to_v2_migration_preserves_db_uuid_seq_guard_and_matches_fresh_schema
     try:
         migrate(fresh, node_id="1")
         fresh_master = sorted(
-            (r[0], r[1], r[2], r[3])
+            (r[0], r[1], r[2], _norm_sql(r[3]))
             for r in fresh.conn.execute(
                 "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
             )
         )
+        fresh_orders_cols = [tuple(r) for r in fresh.conn.execute("PRAGMA table_info(orders)").fetchall()]
     finally:
         fresh.close()
 
+    assert mig_orders_cols == fresh_orders_cols
     assert mig_master == fresh_master
     # Verify removed columns are NOT present in schema.sql
     ddl = read_schema_sql()

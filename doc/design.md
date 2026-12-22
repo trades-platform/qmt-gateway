@@ -1104,8 +1104,11 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 | `E_ORDER_TERMINAL` | 3003 | 409 | 否 | 对终态订单撤单 |
 | `E_RISK_PAUSED` | 4001 | 409 | 是（瞬时，不落库） | Kill Switch |
 | `E_RISK_RATE` / `E_RISK_CANCEL_RATE` | 4002 / 4012 | 429 | 是（瞬时，不落库） | 频率 |
+| `E_MARKET_CLOSED` | 4017 | 409 | 是（瞬时，不落库） | 非交易日、日历未知或不在申报时段 |
+| `E_TAKEOVER_PENDING` | 4018 | 409 | 是（瞬时，不落库） | 无有效接管确认或 `takeover_id` 不符 |
+| `E_RISK_DAILY_ACTIONS` | 4019 | 409 | 否（瞬时，不落库） | 当日报撤次数达上限 |
 
-**订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)。
+**订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控与分账码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)、`E_ALLOC_CASH`(4013)、`E_ALLOC_QTY`(4014)、`E_ALLOC_FROZEN`(4015)、`E_RISK_SELF_TRADE`(4016)。
 
 **北向专用错误码**（独立表 `constants.NB_ERROR_CODE_NUMBERS`；不并入 Gateway↔Agent 共享的 `ERROR_CODE_NUMBERS`，不进入 T-CON-08 常量一致性清单，`qmt_agent` 不感知；两表数值不相交，`T-NB-STA-01`）：
 
@@ -2747,8 +2750,14 @@ class GatewayService:
     async def start(cls, config: GatewayConfig, *, clock: Clock | None = None, allow_account_remap: bool = False,
                     auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
                     run_ticker: bool = True,
-                    account_provenance: AccountProvenance | None = None) -> "GatewayService": ...
+                    account_provenance: AccountProvenance | None = None,
+                    lifecycle_lock: DbLifecycleLock | None = None,
+                    yaml_import_plan: YamlStrategiesImportPlan | None = None,
+                    extra_principal_secrets: Iterable[str] = ()) -> "GatewayService": ...
     async def stop(self, grace_s: float = 5.0) -> None: ...
+    @property
+    def strategy_registry(self) -> StrategyRegistry: ...   # DB 策略与分账配置注册表（v3）
+    def config_generation(self) -> ConfigGeneration: ...   # 当前已发布不可变配置代（v3）
     @property
     def bound_addresses(self) -> list[str]: ...            # Agent 链路实际监听地址
     @property
@@ -2876,7 +2885,7 @@ class GatewayService:
 
 ## 11. 配置（YAML，语言中立）
 
-> **v3 变更（R7.4，未实施）**：`strategies` 段改为仅在升级时导入一次，之后策略只存数据库；加载时先分离该段，再对其余部分展开环境变量；`listeners` 非空时不再要求 `strategies` 非空。见 [doc/strategy-runtime.md](strategy-runtime.md) §9.10。
+> **v3 变更（R7.4，已实施 B1）**：`strategies` 段改为仅在升级时导入一次，之后策略只存数据库；加载时先分离该段，再对其余部分展开环境变量；`listeners` 非空时不再要求 `strategies` 非空。见 [doc/strategy-runtime.md](strategy-runtime.md) §9.10。
 
 ### 11.1 解析流程
 
@@ -3121,7 +3130,7 @@ timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mo
 
 ## 12. 语言中立契约（Gateway 可被 Rust 零侵入替换，RB §2.5）
 
-> **v3 变更（R7.4，未实施）**：「同一份 YAML 与同一个 `gateway.db`」仍然成立，策略与分账配置的契约由 YAML 移至 v3 表与版本 JSON（只用 `INTEGER`/`TEXT`）。
+> **v3 变更（R7.4，已实施 B1）**：「同一份 YAML 与同一个 `gateway.db`」仍然成立，策略与分账配置的契约由 YAML 移至 v3 表与版本 JSON（只用 `INTEGER`/`TEXT`）。
 
 ### 12.1 冻结范围
 
@@ -4807,7 +4816,7 @@ stateDiagram-v2
 
 ### 20.10 断线策略、配置与运行时
 
-> **v3 变更（R7.4，未实施）**：本节「当前配置」指数据库中已发布的 `effective_rev`；移除账户须先清空该账户的在途委托（[doc/strategy-runtime.md](strategy-runtime.md) §9.4）。
+> **v3 变更（R7.4，已实施 B1）**：本节「当前配置」指数据库中已发布的 `effective_rev`；移除账户须先清空该账户的在途委托（[doc/strategy-runtime.md](strategy-runtime.md) §9.4）。
 
 **断线策略（`northbound/policy.py`，D15）**：`DisconnectPolicy` 为每个策略维护一个状态机（`policy.state(sid)` ∈ `idle`/`active`/`grace`/`startup_grace`/`offline`/`decided`），全部钩子同步执行，只经门面 `cancel_orders_on_disconnect`、`open_order_counts_by_strategy`、`emit_alert` 访问核心。Hub 的调用点：`commit_handoff` 首步 `settle_expired(sid, now)`（D12 提交点读取的同一 `now`，先于驱逐旧会话与激活新会话）；`activate` 末尾 `on_session_active(sid, now)`；`on_disconnect` 对最后一个 `ACTIVE` 会话调用 `on_session_closed(session, now)`（Hub 已保证 `terminal_kind ∈ {normal, revoked}`、未在停机、该策略已无 `ACTIVE` 会话，策略侧再复核一次）；`tick()` 第 4 步 `tick(now)`；`begin_shutdown()`；运行时在开放准入前一刻以同一 `now` 调用 `arm_startup_grace(now)` 与 `open_admission(now)`。
 
@@ -5088,7 +5097,7 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 1. **未映射账户 fail-closed 语义不变**：§4.4.3 校验与 `auth_fail` 原样不变；发现表不参与 `AccountRouter`、`AccountCache`、`OMS`、`Reconciler`、`GET /api/v1/accounts` 或北向路径；审批后**不热改**运行期拓扑，须重启 Gateway 后生效。
 2. **账户类型不得默认信任上报值**：`approve` 接口强制要求必填无默认的 `account_type` 与 `confirm_account_type` 且两者一致；与 `reported_types` 不同须显式传 `ack_type_mismatch=true`。
 3. **审批/忽略/修改/撤销全量落审计**：均在同一 `UnitOfWork` 中写入 `audit_log`（`actor = web:workbench:<operator>`，含 `client_ip`、`user_agent`、前后值与 `type_override`）；`db.safe_mode` 时一律返回 `503 E_SAFE_MODE` 拒绝变更。
-4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。（v3 变更，R7.4 未实施：策略配置仅 Web 门面可修改，北向仍不可；账户审批仍不自动授权任何策略，第 1 条的账户映射重启约束不变。）
+4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。（v3 变更，R7.4 已实施 B1：策略配置仅 Web 门面可修改，北向仍不可；账户审批仍不自动授权任何策略，第 1 条的账户映射重启约束不变。）
 
 ### 21.4 运维窗口说明（R11）
 

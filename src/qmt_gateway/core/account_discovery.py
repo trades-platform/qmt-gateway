@@ -57,6 +57,7 @@ from qmt_gateway.storage.repos import AccountMappingRow, DiscoveredAccountRow, G
 
 if TYPE_CHECKING:
     from qmt_gateway.core.agent_manager import AgentLink
+    from qmt_gateway.core.strategy_registry import StrategyRegistry
 
 log = logging.getLogger("qmt_gateway.core.account_discovery")
 
@@ -153,6 +154,7 @@ class AccountDiscoveryService:
         clock: Clock | None = None,
         link_lookup: Callable[[str], AgentLink | None] | None = None,
         readiness_lookup: Callable[[str], AccountReadiness] | None = None,
+        strategy_registry: StrategyRegistry | None = None,
     ) -> None:
         self.config = config
         self.provenance = provenance
@@ -163,6 +165,7 @@ class AccountDiscoveryService:
         self._clock = clock or SystemClock(config.timezone)
         self._link_lookup = link_lookup or (lambda _aid: None)
         self._readiness_lookup = readiness_lookup or (lambda _acc: AccountReadiness.OFFLINE)
+        self._strategy_registry = strategy_registry
 
         self._lock = asyncio.Lock()
         self._agent_meta: dict[str, _AgentRegisterMeta] = {}
@@ -418,9 +421,9 @@ class AccountDiscoveryService:
         )
 
     def _strategies_referencing(self, account_id: str) -> tuple[str, ...]:
-        return tuple(
-            sorted(sid for sid, st in self.config.strategies.items() if account_id in st.allowed_accounts)
-        )
+        if self._strategy_registry is not None:
+            return self._strategy_registry.generation.strategies_referencing_account(account_id)
+        return ()
 
     def _to_mapping_info_from_yaml(
         self,
@@ -1246,9 +1249,7 @@ class AccountDiscoveryService:
                         data={"reason": "open_orders"},
                     )
                 refs: list[str] = [
-                    f"strategies.{sid}.allowed_accounts"
-                    for sid, st in sorted(self.config.strategies.items())
-                    if row.account_id in st.allowed_accounts
+                    f"strategies.{sid}.allowed_accounts" for sid in self._strategies_referencing(row.account_id)
                 ]
                 if row.account_id in self.config.risk.accounts:
                     refs.append(f"risk.accounts.{row.account_id}")

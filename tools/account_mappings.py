@@ -23,7 +23,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
-from qmt_gateway.storage.db import DatabaseInUseError, acquire_db_lifecycle_lock, canonical_db_path
+from qmt_gateway.storage.db import (
+    DatabaseInUseError,
+    acquire_db_lifecycle_lock,
+    canonical_db_path,
+    enable_and_verify_recursive_triggers,
+)
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -156,6 +161,7 @@ def cmd_revoke(
         conn = sqlite3.connect(str(resolved), isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        enable_and_verify_recursive_triggers(conn)
         conn.execute("PRAGMA busy_timeout = 5000")
         if not _has_mappings_table(conn):
             err.write("database has no account_mappings table (schema user_version < 2)\n")

@@ -13,21 +13,32 @@ from pathlib import Path
 from typing import Any
 
 from qmt_gateway.clock import Clock, SystemClock
-from qmt_gateway.config import AccountProvenance, GatewayConfig
+from qmt_gateway.config import (
+    AccountProvenance,
+    GatewayConfig,
+    YamlStrategiesImportPlan,
+)
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.account_discovery import AccountDiscoveryService
 from qmt_gateway.core.agent_manager import AgentManager
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.risk import RiskEngine
+from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRouter
-from qmt_gateway.redaction import LogRedactionInstall, SecretRedactor
-from qmt_gateway.storage.db import Database, acquire_db_lifecycle_lock, canonical_db_path
-from qmt_gateway.storage.migrate import migrate
+from qmt_gateway.redaction import (
+    LogRedactionInstall,
+    SecretRedactor,
+    register_process_redaction_secrets,
+    set_process_pinned_redaction_secrets,
+)
+from qmt_gateway.storage.db import Database, DbLifecycleLock, acquire_db_lifecycle_lock, canonical_db_path
+from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate
 from qmt_gateway.storage.repos import GatewayRepo
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.registry import create_server
@@ -89,6 +100,9 @@ class GatewayApp:
         allow_account_remap: bool = False,
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
         account_provenance: AccountProvenance | None = None,
+        lifecycle_lock: DbLifecycleLock | None = None,
+        yaml_import_plan: YamlStrategiesImportPlan | None = None,
+        extra_principal_secrets: Iterable[str] = (),
     ) -> None:
         self.config = config
         self.clock = clock or SystemClock(config.timezone)
@@ -97,24 +111,52 @@ class GatewayApp:
             account_provenance if account_provenance is not None else AccountProvenance.yaml_only(config)
         )
 
-        self.redactor = SecretRedactor.from_config(config)
+        extra_sec_tuple = tuple(s for s in extra_principal_secrets if s)
+        import_secrets = (
+            tuple(st.secret for st in yaml_import_plan.strategies.values() if st.secret)
+            if yaml_import_plan is not None and yaml_import_plan.action == "import"
+            else ()
+        )
+        self.redactor = SecretRedactor.from_config(
+            config,
+            extra_secrets=extra_sec_tuple,
+            extra_strategy_secrets=import_secrets,
+        )
         self.alerts = AlertSink(clock=self.clock, redactor=self.redactor)
         self.router = AccountRouter(config.build_account_refs())
-        # D13: lifecycle lock before opening the DB (migrate, db_uuid, seq guard); released after db.close().
-        self._db_lock = acquire_db_lifecycle_lock(config.database.path)
+        # D13 / R§9.10: lifecycle lock acquired by entry (or here) before opening DB; released after db.close().
+        self._db_lock = (
+            lifecycle_lock if lifecycle_lock is not None else acquire_db_lifecycle_lock(config.database.path)
+        )
         db_path = config.database.path
+        synchronous = "FULL" if config.strategy_runner.enabled else "NORMAL"
         try:
             self.db = Database(
                 db_path if str(db_path) == ":memory:" else canonical_db_path(db_path),
                 on_safe_mode=self._on_safe_mode,
                 on_index_rebuild=self._rebuild_indices_safe,
                 lifecycle_lock=self._db_lock,
+                synchronous=synchronous,
             )
         except BaseException:
             self._db_lock.release()
             raise
         try:
-            self.db_uuid = migrate(self.db, node_id=config.node_id)
+            cur_uv_row = self.db.conn.execute("PRAGMA user_version").fetchone()
+            cur_uv = int(cur_uv_row[0]) if cur_uv_row is not None else 0
+            if str(self.db.path) != ":memory:" and 1 <= cur_uv < SCHEMA_VERSION:
+                def _pre_migrate_backup(_from_ver: int, _to_ver: int) -> None:
+                    bdir = default_backup_dir(self.db.path, config.database.backup_dir)
+                    create_locked_backup(
+                        self.db.path,
+                        bdir,
+                        tag="pre-migrate",
+                        now_us=self.clock.now_us(),
+                    )
+
+                self.db_uuid = migrate(self.db, node_id=config.node_id, pre_migrate_hook=_pre_migrate_backup)
+            else:
+                self.db_uuid = migrate(self.db, node_id=config.node_id)
             self.repo = GatewayRepo(self.db)
             self.repo.sync_agents_and_accounts(
                 {aid: acfg.provider for aid, acfg in config.agents.items()},
@@ -122,6 +164,21 @@ class GatewayApp:
                 now_us=self.clock.now_us(),
                 allow_account_remap=allow_account_remap,
             )
+            self.strategy_registry = StrategyRegistry(
+                self.db,
+                config,
+                self.alerts,
+                clock=self.clock,
+                extra_principal_secrets=extra_sec_tuple,
+                on_secret_keys=self._register_dynamic_secrets,
+                on_pinned_keys=self._set_pinned_secrets,
+            )
+            if yaml_import_plan is not None:
+                self.strategy_registry.apply_yaml_import_plan(yaml_import_plan)
+            elif config.strategies:
+                self.strategy_registry.seed_legacy_strategies_if_missing(config.strategies)
+            self.strategy_registry.load_from_db()
+
             db_active_pairs = {
                 (r.mapping_id, r.version) for r in self.repo.list_account_mappings(state="ACTIVE")
             }
@@ -215,6 +272,7 @@ class GatewayApp:
                 clock=self.clock,
                 link_lookup=self.agents.current_link,
                 readiness_lookup=self.agents.account_state,
+                strategy_registry=self.strategy_registry,
             )
             self.agents.bind_handlers(
                 on_reliable_event=self.oms.on_agent_event,
@@ -254,8 +312,22 @@ class GatewayApp:
     def _on_transport_alert(self, code: str, level: str, msg: str, data: dict[str, Any]) -> None:
         self.alerts.emit(code, level=level, msg=msg, data=data)
 
+    def _register_dynamic_secrets(self, secrets_iter: Iterable[str]) -> None:
+        items = tuple(s for s in secrets_iter if s)
+        if not items:
+            return
+        self.redactor.add_secrets(items)
+        register_process_redaction_secrets(items)
+
+    def _set_pinned_secrets(self, secrets_iter: Iterable[str]) -> None:
+        items = tuple(s for s in secrets_iter if s)
+        self.redactor.set_pinned_secrets(items)
+        set_process_pinned_redaction_secrets(items)
+
     def _rebuild_indices_safe(self) -> None:
         try:
+            self.strategy_registry.load_from_db(raise_on_shared_mismatch=False)
+            self.risk.load_switches_from_db()
             self.bus.load_from_db()
             self.oms.load_from_db()
         except Exception:

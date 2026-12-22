@@ -17,13 +17,14 @@ from __future__ import annotations
 import ipaddress
 import logging
 import secrets
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import msgspec
 
-from qmt_gateway.config import GatewayConfig, StrategyConfig
+from qmt_gateway.config import GatewayConfig
+from qmt_gateway.service import ConfigGeneration, PublishedStrategy
 from qmt_gateway.constants import (
     E_AUTH_FAILED,
     E_BAD_FRAME,
@@ -54,17 +55,19 @@ _SID_LOG_MAX = 64
 
 @dataclass(frozen=True, slots=True)
 class StrategyAuth:
-    """Per-strategy material precomputed at hub start (the derived key never leaves this object)."""
+    """Per-strategy material derived from a ``PublishedStrategy`` (the derived key never leaves this object)."""
 
     strategy_id: str
-    cfg: StrategyConfig
+    cfg: PublishedStrategy
     key: bytes
+    effective_rev: int
+    credential_version: int
     networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None
     allow_local: bool
     pins: frozenset[str]
 
     def __repr__(self) -> str:
-        return f"StrategyAuth({self.strategy_id!r})"
+        return f"StrategyAuth({self.strategy_id!r}, rev={self.effective_rev}, cred={self.credential_version})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,28 +125,32 @@ def escape_sid(value: object) -> str:
     return text[:_SID_LOG_MAX].encode("ascii", "backslashreplace").decode("ascii")
 
 
-def _build_strategy(sid: str, cfg: StrategyConfig) -> StrategyAuth:
+def _build_strategy(sid: str, pub: PublishedStrategy) -> StrategyAuth | None:
+    if pub.key_bytes is None:
+        return None
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None = None
     allow_local = False
-    if cfg.allowed_ips is not None:
+    if pub.allowed_ips is not None:
         nets = []
-        for item in cfg.allowed_ips:
+        for item in pub.allowed_ips:
             if item == LOCAL_SOURCE:
                 allow_local = True
             else:
                 nets.append(ipaddress.ip_network(item, strict=True))
     return StrategyAuth(
         strategy_id=sid,
-        cfg=cfg,
-        key=nb_auth.derive_key(cfg.secret),
+        cfg=pub,
+        key=pub.key_bytes,
+        effective_rev=pub.effective_rev,
+        credential_version=pub.credential_version,
         networks=tuple(nets) if nets is not None else None,
         allow_local=allow_local,
-        pins=frozenset(fp.lower() for fp in cfg.tls_client_cert_sha256),
+        pins=frozenset(fp.lower() for fp in pub.tls_client_cert_sha256),
     )
 
 
 class Handshaker:
-    """Challenge / hello / hello_ack logic for one hub (keys precomputed at construction)."""
+    """Challenge / hello / hello_ack logic for one hub (reads current immutable ConfigGeneration)."""
 
     def __init__(
         self,
@@ -152,15 +159,45 @@ class Handshaker:
         server_codecs: Sequence[str],
         quote_channel_enabled: bool = False,
         quote_channel_requires_curve: bool = False,
+        get_generation: Callable[[], ConfigGeneration] | None = None,
+        loaded_curve_sids: frozenset[str] | None = None,
     ) -> None:
         self.gateway_id = cfg.northbound_gateway_id()
         self.server_codecs: tuple[str, ...] = tuple(server_codecs)
         self.auth: tuple[str, ...] = AUTH_SCHEMES
         self.quote_channel_enabled = quote_channel_enabled
         self.quote_channel_requires_curve = quote_channel_requires_curve
-        self.strategies: dict[str, StrategyAuth] = {sid: _build_strategy(sid, st) for sid, st in cfg.strategies.items()}
+        self._get_generation: Callable[[], ConfigGeneration] = (
+            get_generation if get_generation is not None else (lambda: ConfigGeneration.from_legacy_config(cfg))
+        )
+        self._loaded_curve_sids: frozenset[str] | None = loaded_curve_sids
+        self._cached_gen_id: int = -1
+        self._cached_auth: dict[str, StrategyAuth] = {}
         # Same length as a real K: unknown strategies cost exactly the same HMAC work.
         self._dummy_key: bytes = secrets.token_bytes(32)
+
+    @property
+    def strategies(self) -> dict[str, StrategyAuth]:
+        gen = self._get_generation()
+        if gen.gen_id != self._cached_gen_id:
+            built: dict[str, StrategyAuth] = {}
+            for sid, pub in gen.published_strategies.items():
+                sa = _build_strategy(sid, pub)
+                if sa is not None:
+                    built[sid] = sa
+            self._cached_auth = built
+            self._cached_gen_id = gen.gen_id
+        return self._cached_auth
+
+    def is_hello_current(self, ok: HelloOk) -> bool:
+        """Re-verify ``(effective_rev, credential_version)`` after any await / before activate (§9.5)."""
+        cur = self.strategies.get(ok.strategy.strategy_id)
+        if cur is None:
+            return False
+        return (
+            cur.effective_rev == ok.strategy.effective_rev
+            and cur.credential_version == ok.strategy.credential_version
+        )
 
     # ------------------------------------------------------------------ challenge
 
@@ -264,10 +301,14 @@ class Handshaker:
 
     def _supported_modes(self, strat: StrategyAuth) -> list[str]:
         modes = ["multiplexed"]
-        if self.quote_channel_enabled and (
-            not self.quote_channel_requires_curve or bool(strat.cfg.zmq_curve_public_keys)
-        ):
-            modes.append("split")
+        if self.quote_channel_enabled:
+            if not self.quote_channel_requires_curve:
+                modes.append("split")
+            elif self._loaded_curve_sids is not None:
+                if strat.strategy_id in self._loaded_curve_sids:
+                    modes.append("split")
+            elif strat.cfg.zmq_curve_public_keys:
+                modes.append("split")
         return modes
 
     def authorize(self, hello: w.Hello, strat: StrategyAuth, t_c: bytes) -> HelloOk | AuthReject:

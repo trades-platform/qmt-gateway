@@ -13,6 +13,7 @@ from types import TracebackType
 from typing import Any, Literal
 
 from qmt_gateway.errors import ConfigError
+from qmt_gateway.storage.fs_perms import check_dir_permissions, tighten_db_files
 
 if sys.platform == "win32":
     import msvcrt
@@ -118,6 +119,19 @@ def acquire_db_lifecycle_lock(path: str | Path) -> DbLifecycleLock:
     return DbLifecycleLock(lock_path, fd)
 
 
+def enable_and_verify_recursive_triggers(conn: sqlite3.Connection) -> None:
+    """Enable ``PRAGMA recursive_triggers = ON`` on a writable connection and read it back to verify (§3.3).
+
+    Without ``recursive_triggers = ON``, ``INSERT OR REPLACE`` silently deletes conflicting rows without firing
+    ``BEFORE DELETE`` append-only triggers.
+    """
+    conn.execute("PRAGMA recursive_triggers = ON")
+    row = conn.execute("PRAGMA recursive_triggers").fetchone()
+    enabled = int(row[0]) if row is not None else 0
+    if enabled != 1:
+        raise RuntimeError(f"SQLite recursive_triggers must be ON (1), got {enabled!r}")
+
+
 class Database:
     """Single-writer SQLite WAL database with safe-mode handling."""
 
@@ -128,8 +142,12 @@ class Database:
         on_safe_mode: Callable[[str], None] | None = None,
         on_index_rebuild: Callable[[], None] | None = None,
         lifecycle_lock: DbLifecycleLock | None = None,
+        synchronous: str = "NORMAL",
     ) -> None:
+        if synchronous not in ("NORMAL", "FULL"):
+            raise ValueError(f"invalid SQLite synchronous mode: {synchronous!r}")
         self.path = Path(path)
+        self._synchronous = synchronous
         # Acquired by the owner before constructing the Database; released by close() after the connection closes.
         self.lifecycle_lock = lifecycle_lock
         self.in_tx: bool = False
@@ -141,28 +159,35 @@ class Database:
         self.commit_durations_us: list[int] = []
         self._inject_commit_error: Exception | None = None
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if str(path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            dir_warn = check_dir_permissions(self.path.parent)
+            if dir_warn is not None:
+                self.log.warning("%s", dir_warn)
         self.conn = sqlite3.connect(
             str(self.path),
             isolation_level=None,
             check_same_thread=True,
         )
         self.conn.row_factory = sqlite3.Row
-        self._apply_pragmas()
-        if os.name == "posix" and self.path.exists():
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
+        try:
+            self._apply_pragmas()
+        except BaseException:
+            self.conn.close()
+            raise
+        if str(path) != ":memory:":
+            tighten_db_files(self.path, strict=False)
 
     def _apply_pragmas(self) -> None:
-        row = self.conn.execute("PRAGMA journal_mode = WAL").fetchone()
-        mode = str(row[0]).lower() if row is not None else ""
-        if mode != "wal":
-            raise RuntimeError(f"SQLite journal_mode must be 'wal', got {mode!r}")
-        self.conn.execute("PRAGMA synchronous = NORMAL")
+        if str(self.path) != ":memory:":
+            row = self.conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            mode = str(row[0]).lower() if row is not None else ""
+            if mode != "wal":
+                raise RuntimeError(f"SQLite journal_mode must be 'wal', got {mode!r}")
+        self.conn.execute(f"PRAGMA synchronous = {self._synchronous}")
         self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA foreign_keys = ON")
+        enable_and_verify_recursive_triggers(self.conn)
         self.conn.execute("PRAGMA temp_store = MEMORY")
         self.conn.execute("PRAGMA cache_size = -65536")
         self.conn.execute("PRAGMA mmap_size = 268435456")
@@ -212,6 +237,7 @@ class Database:
             "synchronous": int(self.conn.execute("PRAGMA synchronous").fetchone()[0]),
             "busy_timeout": int(self.conn.execute("PRAGMA busy_timeout").fetchone()[0]),
             "foreign_keys": int(self.conn.execute("PRAGMA foreign_keys").fetchone()[0]),
+            "recursive_triggers": int(self.conn.execute("PRAGMA recursive_triggers").fetchone()[0]),
             "user_version": int(self.conn.execute("PRAGMA user_version").fetchone()[0]),
         }
 

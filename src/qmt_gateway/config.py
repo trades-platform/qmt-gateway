@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import datetime
 import errno
+import hashlib
 import importlib.util
 import ipaddress
+import json
 import os
 import re
 import sys
@@ -12,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import msgspec
 import yaml
@@ -69,11 +72,57 @@ _MIB = 1 << 20
 # Names echoed in error messages: short enough that no valid credential (Agent token >= 32 chars,
 # strategy/proxy secret >= 43 chars) can ever be reproduced by an error message.
 _SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,31}")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_YYYYMMDD_RE = re.compile(r"^\d{8}$")
+
+WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "com2",
+        "com3",
+        "com4",
+        "com5",
+        "com6",
+        "com7",
+        "com8",
+        "com9",
+        "lpt1",
+        "lpt2",
+        "lpt3",
+        "lpt4",
+        "lpt5",
+        "lpt6",
+        "lpt7",
+        "lpt8",
+        "lpt9",
+    }
+)
+
+YAML_STRATEGIES_ABSENT: str = "absent"
+YAML_STRATEGIES_EMPTY_DIGEST: str = hashlib.sha256(b"{}").hexdigest()
+
+
+def normalize_strategy_id(sid: str) -> str:
+    """Windows-safe directory normalization: lowercase and strip trailing dots (R§2.1, §3.3)."""
+    return sid.lower().rstrip(".")
+
+
+def is_windows_reserved_sid(sid: str) -> bool:
+    norm = normalize_strategy_id(sid)
+    if not norm:
+        return True
+    base = norm.split(".", 1)[0]
+    return norm in WINDOWS_RESERVED_DEVICE_NAMES or base in WINDOWS_RESERVED_DEVICE_NAMES
 
 
 class DatabaseConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     path: str = "gateway.db"
     event_retention_days: int = 5
+    backup_dir: str = ""
 
 
 class ConnectionLimitsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -219,12 +268,61 @@ class AccountRiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     min_maintenance_ratio: str | None = None
     require_position_snapshot: bool = False
     blacklist: list[str] = msgspec.field(default_factory=list)
+    warn_daily_actions: int | None = None
+    max_daily_actions: int | None = None
+    warn_cancel_ratio_pct: int | None = None
+
+
+class SelfTradeConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    mode: str = "off"  # "off" | "reject_crossable" | "reject_any"
+    control_groups: list[list[str]] = msgspec.field(default_factory=list)
 
 
 class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     global_cfg: GlobalRiskConfig = msgspec.field(name="global", default_factory=GlobalRiskConfig)
     count_buy_to_return_in_daily_buy: bool = False
+    session_guard: str = "off"  # "off" | "enforce"
+    self_trade: SelfTradeConfig = msgspec.field(default_factory=SelfTradeConfig)
     accounts: dict[str, AccountRiskConfig] = msgspec.field(default_factory=dict)
+
+
+class CalendarConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    order_windows: list[str] = msgspec.field(default_factory=lambda: ["09:15-11:30", "13:00-15:00"])
+    no_cancel_windows: list[str] = msgspec.field(default_factory=lambda: ["09:20-09:25", "14:57-15:00"])
+    closed_days: list[str] = msgspec.field(default_factory=list)
+    open_days: list[str] = msgspec.field(default_factory=list)
+
+
+class CrashLoopConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    max_crashes: int = 5
+    window_s: int = 300
+
+
+class StrategyRunnerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    enabled: bool = False
+    state_root: str = ""
+    python: str = ""
+    restore_stagger_ms: int = 1000
+    crash_loop: CrashLoopConfig = msgspec.field(default_factory=CrashLoopConfig)
+    backoff_s: list[int] = msgspec.field(default_factory=lambda: [5, 10, 20, 40, 60])
+    stop_grace_s: int = 20
+    windows_job: str = "required"
+    stderr_run_max_mb: int = 200
+    takeover_timeout_s: int = 60
+    cancel_job_per_sec: int = 20
+    env_allowlist: list[str] = msgspec.field(default_factory=list)
+
+
+class AlertWebhookConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    type: str = "generic"  # wecom | dingtalk | feishu | generic
+    url: str = ""
+    min_level: str = "ERROR"  # INFO | WARNING | ERROR | CRITICAL
+    timeout_s: int = 5
+
+
+class AlertsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    webhooks: list[AlertWebhookConfig] = msgspec.field(default_factory=list)
+    daily_selfcheck_time: str = "09:00"
 
 
 class QuotesConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -240,6 +338,7 @@ class LoggingConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     dir: str = ""
     level: str = "INFO"
     json: bool = True
+    strategy_log_root: str = ""
 
 
 # ------------------------------------------------------------------------------------- northbound (D19)
@@ -496,6 +595,9 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     risk: RiskConfig = msgspec.field(default_factory=RiskConfig)
     quotes: QuotesConfig = msgspec.field(default_factory=QuotesConfig)
     logging: LoggingConfig = msgspec.field(default_factory=LoggingConfig)
+    calendar: CalendarConfig = msgspec.field(default_factory=CalendarConfig)
+    strategy_runner: StrategyRunnerConfig = msgspec.field(default_factory=StrategyRunnerConfig)
+    alerts: AlertsConfig = msgspec.field(default_factory=AlertsConfig)
     northbound: NorthboundConfig | None = None
     strategies: dict[str, StrategyConfig] = msgspec.field(default_factory=dict)
 
@@ -512,11 +614,12 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         return any(lc.url.partition(":")[0].lower() == "zmq+tcp" for lc in self.northbound.listeners)
 
     def secret_values(self) -> tuple[str, ...]:
-        """Every configured credential (Agent tokens, strategy secrets, proxy secrets) for redaction (D22)."""
+        """Every configured credential (Agent tokens, strategy secrets, proxy secrets, webhook URLs) for redaction."""
         out = [ag.auth_token for ag in self.agents.values()]
         out.extend(st.secret for st in self.strategies.values())
         if self.northbound is not None:
             out.extend(lc.proxy.secret for lc in self.northbound.listeners if lc.proxy is not None)
+        out.extend(wh.url for wh in self.alerts.webhooks if wh.url)
         return tuple(s for s in out if s)
 
     def build_account_refs(self) -> list[AccountRef]:
@@ -987,70 +1090,209 @@ def _validate_northbound(cfg: GatewayConfig, agent_eps: list[tuple[str, Endpoint
     if any(ep.scheme in {"zmq+tcp", "zmqpub+tcp"} for _w, ep in nb_eps):
         if importlib.util.find_spec("zmq") is None:
             raise ConfigError("northbound ZMQ endpoints require optional dependency 'pyzmq' (install extra nb-zmq)")
-    if nb.listeners and not cfg.strategies:
-        raise ConfigError("strategies must be non-empty when northbound.listeners is non-empty")
 
 
-def _validate_strategies(cfg: GatewayConfig) -> None:
-    curve_owners: dict[str, str] = {}
-    for n, (sid, st) in enumerate(cfg.strategies.items(), start=1):
-        if not STRATEGY_ID_RE.fullmatch(sid):
+def _validate_time_windows(ranges: list[str], field_name: str) -> None:
+    parsed: list[tuple[int, int]] = []
+    for i, item in enumerate(ranges):
+        m = _RANGE_RE.match(item)
+        if not m:
+            raise ConfigError(f"{field_name}[{i}] must be an HH:MM-HH:MM range")
+        start = int(m.group(1)) * 60 + int(m.group(2))
+        end = int(m.group(3)) * 60 + int(m.group(4))
+        if start >= end:
+            raise ConfigError(f"{field_name}[{i}]: start must be before end")
+        parsed.append((start, end))
+    parsed.sort()
+    for i in range(1, len(parsed)):
+        if parsed[i][0] < parsed[i - 1][1]:
+            raise ConfigError(f"{field_name} ranges must not overlap")
+
+
+def _validate_yyyymmdd_list(days: list[str], field_name: str) -> set[str]:
+    seen: set[str] = set()
+    for i, item in enumerate(days):
+        if not _YYYYMMDD_RE.fullmatch(item):
+            raise ConfigError(f"{field_name}[{i}] must be a YYYYMMDD date string")
+        try:
+            datetime.datetime.strptime(item, "%Y%m%d")
+        except ValueError:
+            raise ConfigError(f"{field_name}[{i}] is not a valid calendar date") from None
+        if item in seen:
+            raise ConfigError(f"{field_name}[{i}] is a duplicate date")
+        seen.add(item)
+    return seen
+
+
+def _validate_calendar(cfg: GatewayConfig) -> None:
+    _validate_time_windows(cfg.calendar.order_windows, "calendar.order_windows")
+    _validate_time_windows(cfg.calendar.no_cancel_windows, "calendar.no_cancel_windows")
+    closed = _validate_yyyymmdd_list(cfg.calendar.closed_days, "calendar.closed_days")
+    opened = _validate_yyyymmdd_list(cfg.calendar.open_days, "calendar.open_days")
+    if closed & opened:
+        raise ConfigError("calendar.closed_days and calendar.open_days must not overlap")
+
+
+def _validate_strategy_runner(cfg: GatewayConfig) -> None:
+    sr = cfg.strategy_runner
+    _check_int_range("strategy_runner.restore_stagger_ms", sr.restore_stagger_ms, 0, 60000)
+    _check_int_range("strategy_runner.crash_loop.max_crashes", sr.crash_loop.max_crashes, 1, 100)
+    _check_int_range("strategy_runner.crash_loop.window_s", sr.crash_loop.window_s, 10, 86400)
+    if not sr.backoff_s:
+        raise ConfigError("strategy_runner.backoff_s must not be empty")
+    for i, sec in enumerate(sr.backoff_s):
+        _check_int_range(f"strategy_runner.backoff_s[{i}]", sec, 1, 3600)
+    _check_int_range("strategy_runner.stop_grace_s", sr.stop_grace_s, 13, 300)
+    if sr.windows_job not in ("required", "best_effort"):
+        raise ConfigError("strategy_runner.windows_job must be required or best_effort")
+    _check_int_range("strategy_runner.stderr_run_max_mb", sr.stderr_run_max_mb, 1, 10240)
+    _check_int_range("strategy_runner.takeover_timeout_s", sr.takeover_timeout_s, 5, 3600)
+    _check_int_range("strategy_runner.cancel_job_per_sec", sr.cancel_job_per_sec, 1, 1000)
+    seen_env: set[str] = set()
+    for i, name in enumerate(sr.env_allowlist):
+        if not _ENV_NAME_RE.fullmatch(name):
+            raise ConfigError(f"strategy_runner.env_allowlist[{i}] must be a valid environment variable name")
+        if name.startswith("QGW_"):
+            raise ConfigError(f"strategy_runner.env_allowlist[{i}] must not start with QGW_")
+        if name in seen_env:
+            raise ConfigError(f"strategy_runner.env_allowlist[{i}] is a duplicate entry")
+        seen_env.add(name)
+    if sr.enabled:
+        if not cfg.logging.strategy_log_root.strip():
+            raise ConfigError("logging.strategy_log_root is required when strategy_runner.enabled is true")
+        if not sr.state_root.strip():
+            raise ConfigError("strategy_runner.state_root is required when strategy_runner.enabled is true")
+        if os.path.realpath(cfg.logging.strategy_log_root) == os.path.realpath(sr.state_root):
+            raise ConfigError("strategy_runner.state_root must differ from logging.strategy_log_root")
+        has_local_nb = False
+        if cfg.northbound is not None:
+            for lc in cfg.northbound.listeners:
+                ep = lc.endpoint()
+                if ep.scheme in ("unix", "npipe"):
+                    has_local_nb = True
+                    break
+                if ep.scheme == "tcp" and is_canonical_loopback_literal(ep.host):
+                    has_local_nb = True
+                    break
+        if not has_local_nb:
             raise ConfigError(
+                "strategy_runner.enabled requires at least one local northbound listener "
+                "(loopback tcp://, unix://, or npipe://)"
+            )
+
+
+def _validate_alerts(cfg: GatewayConfig) -> None:
+    _parse_hhmm(cfg.alerts.daily_selfcheck_time, "alerts.daily_selfcheck_time")
+    for i, wh in enumerate(cfg.alerts.webhooks):
+        where = f"alerts.webhooks[{i}]"
+        if wh.type not in ("wecom", "dingtalk", "feishu", "generic"):
+            raise ConfigError(f"{where}.type must be one of wecom, dingtalk, feishu, generic")
+        if not wh.url.startswith(("http://", "https://")) or len(wh.url) <= 8:
+            raise ConfigError(f"{where}.url must be an http:// or https:// URL")
+        if wh.min_level not in ("INFO", "WARNING", "ERROR", "CRITICAL"):
+            raise ConfigError(f"{where}.min_level must be one of INFO, WARNING, ERROR, CRITICAL")
+        _check_int_range(f"{where}.timeout_s", wh.timeout_s, 1, 60)
+
+
+def _collect_strategy_validation_errors(
+    strategies: Mapping[str, StrategyConfig],
+    *,
+    accounts: Mapping[str, AccountEntryConfig],
+    existing_secret_owners: Mapping[str, str],
+) -> list[str]:
+    """Validate a batch of StrategyConfig entries and return ALL error messages (no secret values echoed)."""
+    errors: list[str] = []
+    curve_owners: dict[str, str] = {}
+    norm_owners: dict[str, str] = {}
+    secret_owners: dict[str, str] = dict(existing_secret_owners)
+
+    for n, (sid, st) in enumerate(strategies.items(), start=1):
+        where = f"strategies.{sid}" if _SAFE_NAME_RE.fullmatch(sid) else f"strategies[#{n}]"
+        if not STRATEGY_ID_RE.fullmatch(sid):
+            errors.append(
                 f"strategies: entry #{n} has an invalid strategy_id (must match ^[A-Za-z][A-Za-z0-9_.-]{{0,63}}$)"
             )
+            continue
         if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX):
-            raise ConfigError(f"strategies.{sid}: the {WORKBENCH_STRATEGY_PREFIX} prefix is reserved for the Workbench")
-        where = f"strategies.{sid}"
-        _check_secret(st.secret, f"{where}.secret")
+            errors.append(f"{where}: the {WORKBENCH_STRATEGY_PREFIX} prefix is reserved for the Workbench")
+        if is_windows_reserved_sid(sid):
+            errors.append(f"{where}: strategy_id conflicts with a Windows reserved device name")
+        norm = normalize_strategy_id(sid)
+        prev_norm = norm_owners.get(norm)
+        if prev_norm is not None:
+            errors.append(
+                f"{where}: normalized strategy_id conflicts with strategies.{prev_norm} "
+                "(Windows case-insensitive / trailing-dot uniqueness)"
+            )
+        else:
+            norm_owners[norm] = sid
+
+        try:
+            _check_secret(st.secret, f"{where}.secret")
+        except ConfigError as exc:
+            errors.append(str(exc))
+        else:
+            other_sec = secret_owners.get(st.secret)
+            if other_sec is not None:
+                errors.append(
+                    f"{where}.secret must differ from {other_sec} "
+                    "(Agent tokens, strategy secrets and proxy secrets must be pairwise distinct)"
+                )
+            else:
+                secret_owners[st.secret] = f"{where}.secret"
+
         if not st.allowed_accounts:
-            raise ConfigError(f"{where}.allowed_accounts must be non-empty")
+            errors.append(f"{where}.allowed_accounts must be non-empty")
         seen: set[str] = set()
         for j, acc in enumerate(st.allowed_accounts):
-            if acc not in cfg.accounts:
-                raise ConfigError(f"{where}.allowed_accounts[{j}] references an unknown logical account")
-            if acc in seen:
-                raise ConfigError(f"{where}.allowed_accounts[{j}] is a duplicate entry")
+            if acc not in accounts:
+                errors.append(f"{where}.allowed_accounts[{j}] references an unknown logical account")
+            elif acc in seen:
+                errors.append(f"{where}.allowed_accounts[{j}] is a duplicate entry")
             seen.add(acc)
         if st.allowed_ips is not None:
             for j, item in enumerate(st.allowed_ips):
                 if item != "local" and not _is_cidr(item):
-                    raise ConfigError(f"{where}.allowed_ips[{j}] must be a CIDR or 'local'")
+                    errors.append(f"{where}.allowed_ips[{j}] must be a CIDR or 'local'")
         for j, fp in enumerate(st.tls_client_cert_sha256):
             if not _SHA256_HEX_RE.fullmatch(fp):
-                raise ConfigError(f"{where}.tls_client_cert_sha256[{j}] must be 64 lowercase hex characters")
+                errors.append(f"{where}.tls_client_cert_sha256[{j}] must be 64 lowercase hex characters")
         seen_curve: set[str] = set()
         for j, ckey in enumerate(st.zmq_curve_public_keys):
             if not _Z85_KEY_RE.fullmatch(ckey):
-                raise ConfigError(f"{where}.zmq_curve_public_keys[{j}] must be a 40-character Z85 public key")
-            if ckey in seen_curve:
-                raise ConfigError(f"{where}.zmq_curve_public_keys[{j}] is a duplicate entry")
-            seen_curve.add(ckey)
-            other_owner = curve_owners.get(ckey)
-            if other_owner is not None:
-                raise ConfigError(
-                    f"{where}.zmq_curve_public_keys[{j}] conflicts with {other_owner} "
-                    "(CURVE public keys must be unique across strategies)"
-                )
-            curve_owners[ckey] = where
+                errors.append(f"{where}.zmq_curve_public_keys[{j}] must be a 40-character Z85 public key")
+            elif ckey in seen_curve:
+                errors.append(f"{where}.zmq_curve_public_keys[{j}] is a duplicate entry")
+            else:
+                seen_curve.add(ckey)
+                other_owner = curve_owners.get(ckey)
+                if other_owner is not None:
+                    errors.append(
+                        f"{where}.zmq_curve_public_keys[{j}] conflicts with {other_owner} "
+                        "(CURVE public keys must be unique across strategies)"
+                    )
+                else:
+                    curve_owners[ckey] = where
         if st.cancel_on_disconnect and not st.can_trade:
-            raise ConfigError(f"{where}.cancel_on_disconnect requires can_trade: true")
-        _check_int_range(f"{where}.disconnect_grace_ms", st.disconnect_grace_ms, 500, 600000)
+            errors.append(f"{where}.cancel_on_disconnect requires can_trade: true")
+        if not 500 <= st.disconnect_grace_ms <= 600000:
+            errors.append(f"{where}.disconnect_grace_ms must be in [500, 600000]")
         if st.duplicate_session not in ("reject", "replace"):
-            raise ConfigError(f"{where}.duplicate_session must be reject or replace")
-        _check_int_range(f"{where}.max_quote_symbols", st.max_quote_symbols, 0, 20000)
+            errors.append(f"{where}.duplicate_session must be reject or replace")
+        if not 0 <= st.max_quote_symbols <= 20000:
+            errors.append(f"{where}.max_quote_symbols must be in [0, 20000]")
+    return errors
 
 
-def _validate_secret_uniqueness(cfg: GatewayConfig) -> None:
-    """Agent tokens, strategy secrets and proxy secrets are pairwise distinct; messages name owners only."""
+def _host_secret_owners(cfg: GatewayConfig) -> dict[str, str]:
+    owners: dict[str, str] = {}
     entries = [(f"agents.{aid}.auth_token", ag.auth_token) for aid, ag in cfg.agents.items()]
-    entries += [(f"strategies.{sid}.secret", st.secret) for sid, st in cfg.strategies.items()]
     if cfg.northbound is not None:
         entries += [
             (f"northbound.listeners[{i}].proxy.secret", lc.proxy.secret)
             for i, lc in enumerate(cfg.northbound.listeners)
             if lc.proxy is not None
         ]
-    owners: dict[str, str] = {}
     for label, value in entries:
         other = owners.get(value)
         if other is not None:
@@ -1059,6 +1301,23 @@ def _validate_secret_uniqueness(cfg: GatewayConfig) -> None:
                 "(Agent tokens, strategy secrets and proxy secrets must be pairwise distinct)"
             )
         owners[value] = label
+    return owners
+
+
+def _validate_strategies(cfg: GatewayConfig) -> None:
+    host_owners = _host_secret_owners(cfg)
+    errs = _collect_strategy_validation_errors(
+        cfg.strategies,
+        accounts=cfg.accounts,
+        existing_secret_owners=host_owners,
+    )
+    if errs:
+        raise ConfigError("; ".join(errs))
+
+
+def _validate_secret_uniqueness(cfg: GatewayConfig) -> None:
+    """Agent tokens, strategy secrets and proxy secrets are pairwise distinct; messages name owners only."""
+    _host_secret_owners(cfg)
 
 
 def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> GatewayConfig:
@@ -1068,6 +1327,10 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
     plat = sys.platform if platform is None else platform
     if not _B36_SINGLE_RE.match(cfg.node_id):
         raise ConfigError("node_id must match ^[0-9A-Z]$")
+    if cfg.database.backup_dir.strip() and cfg.database.path != ":memory:":
+        db_parent = os.path.realpath(os.path.dirname(os.path.abspath(cfg.database.path)) or ".")
+        if os.path.realpath(cfg.database.backup_dir) == db_parent:
+            raise ConfigError("database.backup_dir must differ from the database directory")
     if not _B36_SINGLE_RE.match(cfg.orders.broker_tag_prefix):
         raise ConfigError("orders.broker_tag_prefix must match ^[0-9A-Z]$")
     if cfg.orders.remark_max_len < 11:
@@ -1144,6 +1407,21 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
     if cfg.recon.grace_ms < 2 * cfg.recon.requery_ms:
         raise ConfigError("recon.grace_ms must be >= 2 * recon.requery_ms")
 
+    if cfg.risk.session_guard not in ("off", "enforce"):
+        raise ConfigError("risk.session_guard must be 'off' or 'enforce'")
+    if cfg.risk.self_trade.mode not in ("off", "reject_crossable", "reject_any"):
+        raise ConfigError("risk.self_trade.mode must be 'off', 'reject_crossable', or 'reject_any'")
+    seen_cg_accounts: set[str] = set()
+    for gi, grp in enumerate(cfg.risk.self_trade.control_groups):
+        if not grp:
+            raise ConfigError(f"risk.self_trade.control_groups[{gi}] must not be empty")
+        for ai, acc_id in enumerate(grp):
+            if acc_id not in cfg.accounts:
+                raise ConfigError(f"risk.self_trade.control_groups[{gi}][{ai}] references an unknown logical account")
+            if acc_id in seen_cg_accounts:
+                raise ConfigError(f"risk.self_trade.control_groups[{gi}][{ai}] duplicates an account")
+            seen_cg_accounts.add(acc_id)
+
     for acc_id, rcfg in cfg.risk.accounts.items():
         if acc_id not in cfg.accounts:
             raise ConfigError("risk.accounts references an unknown logical account_id")
@@ -1151,6 +1429,12 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
         _validate_nonneg_decimal_e4(rcfg.max_order_notional_yuan, f"{where}.max_order_notional_yuan")
         _validate_nonneg_decimal_e4(rcfg.max_daily_buy_notional_yuan, f"{where}.max_daily_buy_notional_yuan")
         _validate_nonneg_decimal_e4(rcfg.max_gross_exposure_yuan, f"{where}.max_gross_exposure_yuan")
+        if rcfg.warn_daily_actions is not None and rcfg.warn_daily_actions < 1:
+            raise ConfigError(f"{where}.warn_daily_actions must be >= 1")
+        if rcfg.max_daily_actions is not None and rcfg.max_daily_actions < 1:
+            raise ConfigError(f"{where}.max_daily_actions must be >= 1")
+        if rcfg.warn_cancel_ratio_pct is not None and not 0 <= rcfg.warn_cancel_ratio_pct <= 100:
+            raise ConfigError(f"{where}.warn_cancel_ratio_pct must be in [0, 100]")
         if rcfg.min_maintenance_ratio is not None:
             bp: int | None = None
             try:
@@ -1169,6 +1453,9 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
             raise ConfigError(f"quotes.source_agents[{i}] references an unknown agent")
 
     _validate_northbound(cfg, agent_eps, plat)
+    _validate_calendar(cfg)
+    _validate_strategy_runner(cfg)
+    _validate_alerts(cfg)
     _validate_strategies(cfg)
     _validate_secret_uniqueness(cfg)
     return cfg
@@ -1291,6 +1578,147 @@ class AccountProvenance:
             overlay_redundant_ids=frozenset(),
             overlay_rows=(),
         )
+
+
+def _ensure_json_compatible(node: Any, path: str) -> None:
+    """Verify every scalar in an unexpanded YAML subtree is JSON-compatible (R§9.10)."""
+    if node is None or isinstance(node, (str, bool, int, float)):
+        return
+    if isinstance(node, list):
+        for i, item in enumerate(node):
+            _ensure_json_compatible(item, f"{path}[{i}]")
+        return
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if not isinstance(k, str):
+                raise ConfigError(f"config schema error at {path}: mapping keys must be strings")
+            sub = f"{path}.{k}" if _SAFE_NAME_RE.fullmatch(k) else f"{path}[...]"
+            _ensure_json_compatible(v, sub)
+        return
+    raise ConfigError(f"config schema error at {path}: non-JSON scalar type {type(node).__name__} is not allowed")
+
+
+@dataclass(frozen=True, slots=True)
+class RawYamlStrategies:
+    """Unexpanded ``strategies:`` subtree extracted BEFORE env expansion (R§9.10)."""
+
+    has_key: bool
+    raw_tree: dict[str, Any] | None
+    digest: str
+
+    @property
+    def is_non_empty(self) -> bool:
+        return bool(self.raw_tree)
+
+
+@dataclass(frozen=True, slots=True)
+class YamlStrategiesImportPlan:
+    """Decision from the R§9.10 6-row YAML strategies import matrix."""
+
+    action: Literal["none", "mark_only", "import", "ignore_warn"]
+    digest: str
+    strategies: Mapping[str, StrategyConfig] = MappingProxyType({})
+    warning_code: str | None = None
+
+
+def compute_yaml_strategies_digest(has_key: bool, raw_strategies: Any) -> RawYamlStrategies:
+    """Compute canonical SHA-256 digest of the unexpanded YAML ``strategies`` subtree."""
+    if not has_key:
+        return RawYamlStrategies(has_key=False, raw_tree=None, digest=YAML_STRATEGIES_ABSENT)
+    if raw_strategies is None:
+        return RawYamlStrategies(has_key=True, raw_tree=None, digest=YAML_STRATEGIES_EMPTY_DIGEST)
+    if not isinstance(raw_strategies, dict):
+        raise ConfigError(f"config schema error at strategies: expected dict, got {type(raw_strategies).__name__}")
+    _ensure_json_compatible(raw_strategies, "strategies")
+    if not raw_strategies:
+        return RawYamlStrategies(has_key=True, raw_tree={}, digest=YAML_STRATEGIES_EMPTY_DIGEST)
+    canonical = json.dumps(raw_strategies, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return RawYamlStrategies(has_key=True, raw_tree=raw_strategies, digest=digest)
+
+
+def parse_host_config_text(
+    text: str, *, env: Mapping[str, str] | None = None
+) -> tuple[GatewayConfig, RawYamlStrategies]:
+    """R§9.10 step 1: separate raw ``strategies`` BEFORE env expansion; expand & structurally convert host only.
+
+    Does not run cross-validation so ``risk.accounts`` referencing overlay-only accounts still passes until
+    ``merge_account_overlay`` runs under the DB lifecycle lock.
+    """
+    env_map = os.environ if env is None else env
+    raw_tree = _parse_yaml(text)
+    if not isinstance(raw_tree, dict):
+        raise ConfigError("YAML root must be a mapping")
+    has_key = "strategies" in raw_tree
+    raw_strats = raw_tree.get("strategies")
+    raw_meta = compute_yaml_strategies_digest(has_key, raw_strats)
+    host_tree = {k: v for k, v in raw_tree.items() if k != "strategies"}
+    expanded_host = expand_env_in_tree(host_tree, env_map)
+    host_cfg = _convert_tree(expanded_host)
+    return host_cfg, raw_meta
+
+
+def plan_yaml_strategies_import(
+    host_cfg: GatewayConfig,
+    raw: RawYamlStrategies,
+    db_digest: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> YamlStrategiesImportPlan:
+    """R§9.10 step 3: evaluate all 6 state rows; expand & batch-validate ONLY when importing on fresh/unmarked DB."""
+    if db_digest is not None:
+        if not raw.is_non_empty:
+            return YamlStrategiesImportPlan(action="none", digest=db_digest)
+        if raw.digest == db_digest:
+            return YamlStrategiesImportPlan(
+                action="ignore_warn",
+                digest=db_digest,
+                warning_code="YAML_STRATEGIES_IGNORED",
+            )
+        raise ConfigError(
+            "YAML strategies section has changed after one-time import; "
+            "remove or revert strategies in gateway.yaml and manage strategies via Web UI"
+        )
+
+    # No import marker in DB yet.
+    if not raw.has_key:
+        return YamlStrategiesImportPlan(action="mark_only", digest=YAML_STRATEGIES_ABSENT)
+    if not raw.is_non_empty:
+        return YamlStrategiesImportPlan(action="mark_only", digest=YAML_STRATEGIES_EMPTY_DIGEST)
+
+    assert raw.raw_tree is not None
+    env_map = os.environ if env is None else env
+    converted: dict[str, StrategyConfig] = {}
+    errors: list[str] = []
+    for n, (sid, entry_raw) in enumerate(raw.raw_tree.items(), start=1):
+        label = f"strategies.{sid}" if isinstance(sid, str) and _SAFE_NAME_RE.fullmatch(sid) else f"strategies[#{n}]"
+        try:
+            expanded_entry = expand_env_in_tree(entry_raw, env_map)
+        except ConfigError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        try:
+            st = msgspec.convert(expanded_entry, StrategyConfig, strict=True)
+        except msgspec.ValidationError as exc:
+            errors.append(_schema_error_message(str(exc), {"strategies": {sid: expanded_entry}}))
+            continue
+        converted[sid] = st
+
+    host_owners = _host_secret_owners(host_cfg)
+    errors.extend(
+        _collect_strategy_validation_errors(
+            converted,
+            accounts=host_cfg.accounts,
+            existing_secret_owners=host_owners,
+        )
+    )
+    if errors:
+        raise ConfigError("; ".join(errors))
+    return YamlStrategiesImportPlan(
+        action="import",
+        digest=raw.digest,
+        strategies=MappingProxyType(converted),
+    )
 
 
 def parse_config_text(text: str, *, env: Mapping[str, str] | None = None) -> GatewayConfig:
