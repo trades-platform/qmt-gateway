@@ -724,4 +724,69 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
     expect(unblockHtml).toContain("解除两融阻断 (CAS)");
     expect(unblockHtml).toContain("当前 v7");
   });
+
+  it("Issue #46：DISABLED 的 CREDIT 账户（含 credit=null）隐藏「启用共享分账」并提示，DISABLED 的 STOCK 账户保持可启用", () => {
+    const disabledCredit: AccountAllocationsResp = {
+      account_id: "acc_c",
+      account_type: "CREDIT",
+      enabled: false,
+      state: "DISABLED",
+      owners: [],
+      unassigned: null,
+      deficits: [],
+      freezes: [],
+      credit: null,
+    };
+    const creditHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_c"]}
+        selectedAcc="acc_c"
+        onSelectAcc={NOOP}
+        data={disabledCredit}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(creditHtml).not.toContain(">启用共享分账<");
+    expect(creditHtml).toContain("当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账");
+
+    const disabledStock: AccountAllocationsResp = {
+      ...disabledCredit,
+      account_id: "acc_s",
+      account_type: "STOCK",
+    };
+    const stockHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={disabledStock}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(stockHtml).toContain(">启用共享分账<");
+    expect(stockHtml).not.toContain("当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账");
+
+    // 防御性校验：即使误打开 enable 弹窗，非 STOCK 账户也展示提示并禁用提交
+    const enableDialogHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_c"
+        kind="enable"
+        alloc={disabledCredit}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(enableDialogHtml).toContain("仅普通股票账户（STOCK）支持在页面启用共享分账");
+  });
 });

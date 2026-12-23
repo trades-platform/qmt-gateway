@@ -1322,12 +1322,13 @@ class GatewayService:
         return int(entry.quote.last_e4), stale
 
     def get_account_allocations_web(self, account_id: str) -> dict[str, Any]:
-        self._app.router.get(account_id)
+        acct = self._app.router.get(account_id)
         gen = self._app.strategy_registry.generation
         aa = gen.alloc_accounts.get(account_id)
         if aa is None:
             return {
                 "account_id": account_id,
+                "account_type": acct.account_type.value,
                 "enabled": False,
                 "state": "DISABLED",
                 "owners": [],
@@ -1438,6 +1439,7 @@ class GatewayService:
 
         return {
             "account_id": account_id,
+            "account_type": aa.account_type,
             "enabled": aa.state in ("ENABLING", "ACTIVE", "DISABLING"),
             "state": aa.state,
             "account_day": aa.account_day,

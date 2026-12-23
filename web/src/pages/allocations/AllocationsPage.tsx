@@ -60,6 +60,7 @@ export function AllocationsView({
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
   const ownerNameBySid = new Map((data?.owners ?? []).map((o) => [o.owner, o.display_name ?? null]));
   const credit = data?.credit ?? null;
+  const isNonStock = data !== null && data.account_type !== undefined && data.account_type !== "STOCK";
   const positiveClaimsCashE4 = data ? sumPositiveOwnerCashE4(data.owners) : 0;
   const unassignedPos = data?.unassigned?.positions ?? [];
   const unassignedPosSummary = summarizeUnassignedPositions(unassignedPos);
@@ -106,7 +107,7 @@ export function AllocationsView({
 
       {data && (
         <div className="b10-actions">
-          {data.state === "DISABLED" && (
+          {data.state === "DISABLED" && !isNonStock && (
             <Button size="sm" variant="primary" disabled={safeMode} onClick={() => onOpenAction("enable")}>
               启用共享分账
             </Button>
@@ -145,6 +146,12 @@ export function AllocationsView({
               </Button>
             </>
           )}
+        </div>
+      )}
+
+      {data && data.state === "DISABLED" && isNonStock && (
+        <div className="banner banner-warn">
+          当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账（仅普通股票账户 STOCK 可直接启用；两融共享分账默认关闭，须待 C5 实盘门禁核验后开放）。
         </div>
       )}
 

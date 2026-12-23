@@ -216,8 +216,11 @@ export function AllocActionDialog({
 
   const needsConfirmAcc = kind !== "fee_schedule";
   const needsNote = kind === "adjust" || kind === "settle_order" || kind === "unfreeze" || kind === "credit_unblock";
+  const enableBlockedByAccountType =
+    kind === "enable" && alloc?.account_type !== undefined && alloc.account_type !== "STOCK";
   const canSubmit =
     !submitting &&
+    !enableBlockedByAccountType &&
     (!needsConfirmAcc || confirmAcc === accountId) &&
     operator.trim().length > 0 &&
     (!needsNote || note.trim().length > 0) &&
@@ -444,6 +447,11 @@ export function AllocActionDialog({
 
           {kind === "enable" && (
             <>
+              {enableBlockedByAccountType && (
+                <div className="banner banner-warn">
+                  当前账户为两融账户（CREDIT），仅普通股票账户（STOCK）支持在页面启用共享分账。
+                </div>
+              )}
               <label className="b10-field">
                 <span>初始成员 sid 列表（逗号分隔）</span>
                 <input type="text" placeholder="s1,s2" value={ownersText} onChange={(e) => setOwnersText(e.target.value)} />

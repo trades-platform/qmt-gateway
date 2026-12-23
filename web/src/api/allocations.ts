@@ -142,6 +142,7 @@ export interface AllocCreditSummaryView {
 
 export interface AccountAllocationsResp {
   account_id: string;
+  account_type?: "STOCK" | "CREDIT";
   enabled: boolean;
   state: "ENABLING" | "ACTIVE" | "DISABLING" | "DISABLED";
   account_day?: string;

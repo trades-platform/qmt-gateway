@@ -370,3 +370,65 @@ async def test_allocations_5step_transfer_adjust_unfreeze_corp_action_lifecycle_
                     svc._app.agents._links.pop("htsc-01", None)
     finally:
         await svc.stop(0.2)
+
+
+async def test_issue46_get_allocations_returns_account_type_for_disabled_credit_and_stock(
+    tmp_path: Path,
+) -> None:
+    """Issue #46: GET /allocations returns account_type even when alloc_accounts row is absent (aa is None)."""
+    clock = _clock_at(10, 0, day=22)
+    cfg = load_config_text(
+        'node_id: "1"\n'
+        "database:\n"
+        f'  path: "{(tmp_path / "issue46.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp46").as_posix()}"\n'
+        "agent_listen:\n"
+        '  endpoints: ["tcp://127.0.0.1:0"]\n'
+        "agents:\n"
+        f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
+        "accounts:\n"
+        '  acc_s: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
+        '  acc_c: {agent_id: htsc-01, broker_account_id: "9990001", account_type: CREDIT}\n'
+        'calendar:\n  open_days: ["20261221", "20261222"]\n'
+        "northbound:\n"
+        '  gateway_id: "gw-issue46"\n'
+        "  listeners:\n"
+        '    - url: "tcp://127.0.0.1:0"\n'
+    )
+    svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
+    try:
+        app = create_app(svc, token=WEB_TOKEN)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # CREDIT account with no alloc_accounts row (aa is None) -> account_type="CREDIT", credit=None
+            rc = await client.get("/api/v1/accounts/acc_c/allocations", headers=_headers())
+            assert rc.status_code == 200
+            jc = rc.json()
+            assert jc["account_type"] == "CREDIT"
+            assert jc["enabled"] is False
+            assert jc["state"] == "DISABLED"
+            assert jc["credit"] is None
+
+            # STOCK account with no alloc_accounts row (aa is None) -> account_type="STOCK"
+            rs = await client.get("/api/v1/accounts/acc_s/allocations", headers=_headers())
+            assert rs.status_code == 200
+            js = rs.json()
+            assert js["account_type"] == "STOCK"
+            assert js["enabled"] is False
+            assert js["state"] == "DISABLED"
+
+            # Backend STOCK-only enable guard remains intact (422 E_INVALID_PARAM on CREDIT)
+            r_en_c = await client.post(
+                "/api/v1/accounts/acc_c/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_c",
+                    "request_id": "en-credit-46",
+                    "owners": [],
+                    "fee_ver": None,
+                },
+            )
+            assert r_en_c.status_code == 422
+            assert r_en_c.json()["error"]["code"] == "E_INVALID_PARAM"
+    finally:
+        await svc.stop(0.2)
