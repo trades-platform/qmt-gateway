@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Collection, Coroutine, Mapping
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 import logging
@@ -13,6 +13,7 @@ import msgspec
 
 if TYPE_CHECKING:
     from qmt_gateway.core.calendar import TradingCalendar
+    from qmt_gateway.core.credit_snapshot import CreditSnapshotResult
     from qmt_gateway.core.takeover import TakeoverRegistry
 
 from qmt_gateway.clock import Clock, SystemClock
@@ -22,6 +23,7 @@ from qmt_gateway.constants import (
     E_AGENT_DEGRADED,
     E_AGENT_OFFLINE,
     E_BUSY,
+    E_CONFLICT,
     E_FORBIDDEN,
     E_IDEMPOTENCY_CONFLICT,
     E_INVALID_PARAM,
@@ -47,6 +49,16 @@ from qmt_gateway.core.agent_manager import AgentLink, AgentManager
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.credit_allocation import (
+    CreditAdmissionDecision,
+    CreditFactResult,
+    CreditLedgerEngine,
+    CreditLegSpec,
+    check_credit_admission,
+    is_credit_order_settleable,
+    parse_credit_terms,
+    record_credit_block_in_uow,
+)
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.risk import RiskEngine
@@ -65,12 +77,14 @@ from qmt_gateway.domain.enums import (
 )
 from qmt_gateway.domain.fingerprint import fingerprint_v1
 from qmt_gateway.domain.mapping import (
+    SHARED_CREDIT_WHITELIST_BIZ,
+    NormalizedOrder,
     OrderValidationPolicy,
     PlaceOrderCmd,
     normalize_and_validate_order,
     resolve_direct_repay_params,
 )
-from qmt_gateway.domain.models import AckPayload, ObsKey, Order, OrderSnapshot, TradeReport
+from qmt_gateway.domain.models import AckPayload, ObsKey, Order, OrderSnapshot, QuoteSnapshot, TradeReport
 from qmt_gateway.domain.money import e4_to_float, float_to_e4
 from qmt_gateway.domain.state_machine import (
     STATUS_MAP,
@@ -340,6 +354,201 @@ class OMS:
         self._last_cancel_tick_mono: float | None = None
         self._startup_cancels_loaded: bool = False
 
+        # Shared CREDIT ledger engine, snapshot provider, and pre-trade admission hook (R7.5-C C3)
+        self.credit_ledger = CreditLedgerEngine(self.db)
+        self._credit_snapshot_provider: Callable[[str], CreditSnapshotResult | None] | None = None
+        self._credit_admission_overrides: dict[str, dict[str, Any]] = {}
+        self.risk.bind_credit_admission_checker(self._check_credit_admission_for_risk)
+
+    def bind_credit_snapshot_provider(
+        self,
+        provider: Callable[[str], CreditSnapshotResult | None],
+        *,
+        overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        self._credit_snapshot_provider = provider
+        if overrides is not None:
+            for k, v in overrides.items():
+                self._credit_admission_overrides[k] = dict(v)
+
+    def _check_credit_admission_for_risk(
+        self,
+        acct: AccountRef,
+        norm: NormalizedOrder,
+        quote: QuoteSnapshot | None,
+    ) -> CreditAdmissionDecision | None:
+        if self.strategy_registry is None:
+            return None
+        aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+        if aa is None or aa.account_type != "CREDIT" or aa.state != "ACTIVE":
+            return None
+
+        snap_res = (
+            self._credit_snapshot_provider(acct.account_id) if self._credit_snapshot_provider is not None else None
+        )
+        active = [
+            o
+            for o in self.orders.values()
+            if o.account_id == acct.account_id and o.credit_phase in ("WAIT", "PARTIAL")
+        ]
+        ov = self._credit_admission_overrides.get(acct.account_id, {})
+        px_marks: dict[str, int] = dict(ov.get("px_marks_e4", {}))
+        if norm.symbol and norm.symbol not in px_marks:
+            if quote is not None and quote.last_e4 is not None and quote.last_e4 > 0:
+                px_marks[norm.symbol] = quote.last_e4
+            elif norm.price_e4 > 0:
+                px_marks[norm.symbol] = norm.price_e4
+        phys_totals: dict[str, int] = dict(ov.get("phys_total_qty_by_symbol", {}))
+        if snap_res is not None and snap_res.snapshot is not None:
+            for sym, p in snap_res.snapshot.positions.items():
+                phys_totals.setdefault(sym, p.total_qty)
+
+        return check_credit_admission(
+            self.db.conn,
+            account_id=acct.account_id,
+            norm=norm,
+            snap_result=snap_res,
+            active_orders=active,
+            schedule=aa.fee_schedule,
+            now_us=self._clock.now_us(),
+            today=self._clock.trading_day(),
+            px_marks_e4=px_marks,
+            reflected_order_uids=ov.get("reflected_order_uids", ()),
+            debit_reflected_order_uids=ov.get("debit_reflected_order_uids", ()),
+            margin_bp_default=int(ov.get("margin_bp_default", 10_000)),
+            buffer_e4=int(ov.get("buffer_e4", 0)),
+            block_bp=int(ov.get("block_bp", 15_000)),
+            emergency_bp=int(ov.get("emergency_bp", 13_000)),
+            due_warn_days=int(ov.get("due_warn_days", 7)),
+            need_due_e4_override=ov.get("need_due_e4_override"),
+            phys_total_qty_by_symbol=phys_totals,
+        )
+
+    def apply_credit_fact(
+        self,
+        *,
+        account_id: str,
+        fact_key: str,
+        kind: str,
+        source: Mapping[str, Any],
+        legs: Sequence[CreditLegSpec] = (),
+        order_uid: int | None = None,
+        corrects_fact_id: int | None = None,
+        new_contract: Mapping[str, Any] | None = None,
+        close_contract_key: str | None = None,
+        actor: str = "system",
+        now_us: int | None = None,
+    ) -> CreditFactResult:
+        """Apply a non-settling CREDIT fact inside a single UoW and refresh affected in-memory order cache."""
+        ts_us = now_us if now_us is not None else self._clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            res = self.credit_ledger.apply_credit_fact_uow(
+                uow,
+                account_id=account_id,
+                fact_key=fact_key,
+                kind=kind,
+                source=source,
+                legs=legs,
+                order_uid=order_uid,
+                corrects_fact_id=corrects_fact_id,
+                new_contract=new_contract,
+                close_contract_key=close_contract_key,
+                settle_order=False,
+                actor=actor,
+                ts_us=ts_us,
+            )
+            reloaded: list[Order] = []
+            touched_uids = {uid for uid in [order_uid, *(lg.order_uid for lg in legs)] if uid is not None}
+            for uid in touched_uids:
+                fresh = self.repo.get_order(uid)
+                if fresh is not None:
+                    reloaded.append(fresh)
+            if reloaded:
+                def _reindex_orders() -> None:
+                    for ro in reloaded:
+                        self._index_order(ro)
+
+                uow.after_commit_state(_reindex_orders)
+        return res
+
+    def settle_credit_order(
+        self,
+        order_uid: int,
+        *,
+        fact_key: str,
+        source: Mapping[str, Any],
+        legs: Sequence[CreditLegSpec] = (),
+        close_contract_key: str | None = None,
+        actor: str = "system",
+        now_us: int | None = None,
+    ) -> CreditFactResult:
+        """Close a shared CREDIT order in a single UoW via a FINAL fact (only path that releases ORDER lock)."""
+        ts_us = now_us if now_us is not None else self._clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            order = self.repo.get_order(order_uid)
+            if order is None:
+                raise GatewayError(E_ORDER_NOT_FOUND, f"order {order_uid} not found")
+            if order.credit_phase not in ("WAIT", "PARTIAL"):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"order {order_uid} credit_phase={order.credit_phase!r} cannot be settled",
+                )
+            if order.fee_ver is None or self.allocation is None:
+                raise GatewayError(E_CONFLICT, f"order {order_uid} missing fee_ver or allocation engine")
+            sched = self.allocation.require_fee_schedule(order.fee_ver, conn=self.db.conn)
+            fm, _mb = parse_credit_terms(order.credit_terms_json)
+
+            add_debit = sum(lg.debit_delta_e4 for lg in legs if lg.order_uid == order_uid)
+            add_not_exec = sum(lg.not_exec_delta_e4 for lg in legs if lg.order_uid == order_uid)
+            add_fin = sum(lg.financed_delta_e4 for lg in legs if lg.order_uid == order_uid)
+            add_pend = sum(lg.pending_delta_e4 for lg in legs if lg.order_uid == order_uid)
+
+            p_row = uow.execute(
+                "SELECT COALESCE(net_generated_e4, 0) FROM alloc_order_posted WHERE order_uid = ?",
+                (order_uid,),
+            ).fetchone()
+            net_gen = int(p_row[0]) if p_row is not None else 0
+            l_row = uow.execute(
+                "SELECT COALESCE(SUM(pending_delta_e4), 0) FROM alloc_credit_leg WHERE order_uid = ?",
+                (order_uid,),
+            ).fetchone()
+            sum_pend = int(l_row[0]) if l_row is not None else 0
+            pending_net = net_gen + sum_pend + add_pend
+
+            ok_settle, reason = is_credit_order_settleable(
+                order,
+                sched,
+                fee_mode=fm,
+                proved_debit_e4=order.proved_debit_e4 + add_debit,
+                proved_not_exec_e4=order.proved_not_exec_e4 + add_not_exec,
+                proved_financed_e4=order.proved_financed_e4 + add_fin,
+                pending_net_e4=pending_net,
+            )
+            if not ok_settle:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"credit order {order_uid} is not settleable: {reason}",
+                    data={"order_uid": order_uid, "reason": reason},
+                )
+
+            res = self.credit_ledger.apply_credit_fact_uow(
+                uow,
+                account_id=order.account_id,
+                fact_key=fact_key,
+                kind="FINAL",
+                source=source,
+                legs=legs,
+                order_uid=order_uid,
+                close_contract_key=close_contract_key,
+                settle_order=True,
+                actor=actor,
+                ts_us=ts_us,
+            )
+            fresh = self.repo.get_order(order_uid)
+            if fresh is not None:
+                uow.after_commit_state(lambda: self._index_order(fresh))
+        return res
+
     def bind_reconciler_hooks(
         self,
         *,
@@ -440,11 +649,15 @@ class OMS:
     def clear_day_caches(self, new_today: str) -> None:
         self.seen_trades.clear()
         self.order_digests.clear()
-        # Keep non-terminal, new_today, and overnight shared-account orders with active unproven_qty > 0 (§4.2)
+        # Keep non-terminal, new_today, overnight shared orders with unproven_qty > 0,
+        # and unsettled shared CREDIT orders (WAIT/PARTIAL) across trading days (§6.5)
         keep_uids = {
             uid
             for uid, o in self.orders.items()
-            if (not o.is_terminal) or o.trading_day == new_today or (o.unproven_qty > 0 and o.fee_ver is not None)
+            if (not o.is_terminal)
+            or o.trading_day == new_today
+            or (o.unproven_qty > 0 and o.fee_ver is not None)
+            or o.credit_phase in ("WAIT", "PARTIAL")
         }
         self.orders = {uid: o for uid, o in self.orders.items() if uid in keep_uids}
         self.cid_index = {(o.strategy_id, o.client_order_id): o.order_uid for o in self.orders.values()}
@@ -550,9 +763,20 @@ class OMS:
         ctx.check_trade(cmd.account_id, cmd.strategy_id)
         acct = self.router.get(cmd.account_id)
 
+        is_shared_credit = False
+        if self.strategy_registry is not None:
+            _aa_pre = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+            is_shared_credit = (
+                _aa_pre is not None
+                and _aa_pre.account_type == "CREDIT"
+                and _aa_pre.state in ("ENABLING", "ACTIVE", "DISABLING")
+            )
+
         inst_detail = self.quotes.get_cached_instrument(cmd.symbol.strip().upper()) if cmd.symbol else None
         tick_e4 = inst_detail.price_tick_e4 if inst_detail is not None else None
-        norm = normalize_and_validate_order(acct, cmd, self.policy, tick_e4=tick_e4)
+        norm = normalize_and_validate_order(
+            acct, cmd, self.policy, tick_e4=tick_e4, shared_credit=is_shared_credit
+        )
         fp = fingerprint_v1(norm)
 
         uid = self.cid_index.get((norm.strategy_id, norm.client_order_id)) or self.repo.find_uid_by_cid(
@@ -647,27 +871,41 @@ class OMS:
                             E_FORBIDDEN,
                             f"strategy {norm.strategy_id} is not authorized to trade shared account {acct.account_id}",
                         )
-                    if norm.price_type is not PriceType.LIMIT or norm.biz not in (OrderBiz.BUY, OrderBiz.SELL):
-                        raise GatewayError(
-                            E_INVALID_PARAM,
-                            "shared accounts only support LIMIT BUY/SELL orders",
-                        )
-                    if aa.account_day != tday:
-                        raise GatewayError(
-                            E_ACCOUNT_NOT_READY,
-                            f"shared account {acct.account_id} account_day={aa.account_day} != today={tday}",
-                            data={"reason": "account_day_pending"},
-                        )
-                    max_age_us = aa.config.snapshot_max_age_s * 1_000_000
-                    if not self.risk.cache.has_complete_snapshot(
-                        acct.account_id, link_epoch=link.link_epoch, max_age_us=max_age_us
-                    ):
-                        raise GatewayError(
-                            E_ACCOUNT_NOT_READY,
-                            f"shared account {acct.account_id} physical snapshot is missing or stale",
-                            data={"reason": "snapshot_stale"},
-                        )
-                    order_fee_ver = aa.fee_ver
+                    if aa.account_type == "CREDIT":
+                        if norm.price_type is not PriceType.LIMIT or norm.biz not in SHARED_CREDIT_WHITELIST_BIZ:
+                            raise GatewayError(
+                                E_INVALID_PARAM,
+                                "shared CREDIT accounts only support whitelisted LIMIT credit orders",
+                            )
+                        if aa.account_day != tday:
+                            raise GatewayError(
+                                E_ACCOUNT_NOT_READY,
+                                f"shared account {acct.account_id} account_day={aa.account_day} != today={tday}",
+                                data={"reason": "account_day_pending"},
+                            )
+                        order_fee_ver = aa.fee_ver
+                    else:
+                        if norm.price_type is not PriceType.LIMIT or norm.biz not in (OrderBiz.BUY, OrderBiz.SELL):
+                            raise GatewayError(
+                                E_INVALID_PARAM,
+                                "shared accounts only support LIMIT BUY/SELL orders",
+                            )
+                        if aa.account_day != tday:
+                            raise GatewayError(
+                                E_ACCOUNT_NOT_READY,
+                                f"shared account {acct.account_id} account_day={aa.account_day} != today={tday}",
+                                data={"reason": "account_day_pending"},
+                            )
+                        max_age_us = aa.config.snapshot_max_age_s * 1_000_000
+                        if not self.risk.cache.has_complete_snapshot(
+                            acct.account_id, link_epoch=link.link_epoch, max_age_us=max_age_us
+                        ):
+                            raise GatewayError(
+                                E_ACCOUNT_NOT_READY,
+                                f"shared account {acct.account_id} physical snapshot is missing or stale",
+                                data={"reason": "snapshot_stale"},
+                            )
+                        order_fee_ver = aa.fee_ver
                 elif aa.state == "DISABLED":
                     owner_snap = aa.owners.get(norm.strategy_id)
                     if owner_snap is not None and owner_snap.trade_suspended:
@@ -685,6 +923,25 @@ class OMS:
             tag = make_tag(self.config.orders.broker_tag_prefix, self.config.node_id, tdate, counter)
 
             if decision.ok:
+                credit_terms_json: str | None = None
+                credit_phase: str | None = None
+                if is_shared_credit:
+                    cdec = decision.credit_decision
+                    if cdec is None or not cdec.ok:
+                        raise GatewayError(E_CONFLICT, "missing credit admission decision on shared CREDIT")
+                    g_row = uow.execute(
+                        "SELECT risk_rev, snapshot_key FROM alloc_credit_gate WHERE account_id = ?",
+                        (acct.account_id,),
+                    ).fetchone()
+                    if g_row is None or int(g_row[0]) != cdec.risk_rev or g_row[1] != cdec.snapshot_key:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"credit admission CAS mismatch on {acct.account_id}",
+                            data={"reason": "credit_cas_mismatch"},
+                        )
+                    credit_terms_json = cdec.credit_terms_json
+                    credit_phase = "WAIT"
+
                 req_id = link.rpc.reserve_req_id()
                 order = Order(
                     order_uid=0,
@@ -746,6 +1003,8 @@ class OMS:
                     terminal_us=None,
                     version=0,
                     fee_ver=order_fee_ver,
+                    credit_terms_json=credit_terms_json,
+                    credit_phase=credit_phase,
                 )
                 self.repo.insert_order(uow, order)
                 if self.allocation is not None and order.fee_ver is not None:
@@ -822,6 +1081,23 @@ class OMS:
                     version=0,
                 )
                 self.repo.insert_order(uow, order)
+                if (
+                    is_shared_credit
+                    and decision.credit_decision is not None
+                    and decision.credit_decision.write_block is not None
+                ):
+                    b_reason, b_scope, b_sev, b_ops = decision.credit_decision.write_block
+                    record_credit_block_in_uow(
+                        uow,
+                        account_id=acct.account_id,
+                        reason=b_reason,
+                        scope_key=b_scope,
+                        severity=b_sev,
+                        blocked_ops_json=b_ops,
+                        evidence_key=f"order_reject:{tag}",
+                        actor="system:credit_admission",
+                        ts_us=now_us,
+                    )
                 self.risk.on_order_committed_in_uow(uow, order)
                 ev = self.bus.emit(
                     uow, acct.account_id, norm.strategy_id, "ack", order.order_uid, AckPayload.place(False, order)

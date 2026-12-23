@@ -181,6 +181,9 @@ def apply_order_obs_ex(
         elif n.broker_order_id != sysid:
             raise TagConflict(o.order_uid, f"broker_order_id conflict: {n.broker_order_id} != {sysid}", b)
 
+    if o.credit_terms_json is not None and b.broker_op_type is not None and b.broker_op_type != o.op_type:
+        n.alerts.append("CREDIT_OP_TYPE_MISMATCH")
+
     if b.traded_volume is not None and b.traded_volume >= 0:
         amt = b.traded_amount_e4 if (b.traded_amount_e4 is not None and b.traded_amount_e4 > 0) else 0
         if amt == 0 and b.traded_price_e4 is not None and b.traded_price_e4 > 0 and b.traded_volume > 0:
@@ -339,6 +342,8 @@ def apply_trade(
         if now_us > 0:
             n.broker_ack_us = now_us
     _clear_recon_flag(n)
+    if o.credit_terms_json is not None and t.broker_op_type is not None and t.broker_op_type != o.op_type:
+        n.alerts.append("CREDIT_OP_TYPE_MISMATCH")
 
     amt = t.amount_e4
     if amt <= 0 and t.price_e4 > 0 and t.volume > 0:

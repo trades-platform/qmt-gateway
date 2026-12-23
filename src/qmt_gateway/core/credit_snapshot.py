@@ -150,6 +150,23 @@ class CreditCapabilities:
         v = self.cash_flow_atomic.active_value(now_us) if self.cash_flow_atomic is not None else None
         return v is True
 
+    def active_auto_repay_34(self, now_us: int) -> str | None:
+        v = self.auto_repay_34.active_value(now_us) if self.auto_repay_34 is not None else None
+        return v if isinstance(v, str) and v in ("NEVER", "ALWAYS", "CONDITIONAL") else None
+
+    def active_fee_mode(self, now_us: int) -> str | None:
+        v = self.fee_mode.active_value(now_us) if self.fee_mode is not None else None
+        return v if isinstance(v, str) and v in ("CASH", "FINANCED") else None
+
+    def active_vc3(self, now_us: int) -> bool:
+        return self.margin_ratio_source is not None and bool(self.margin_ratio_source.active_value(now_us))
+
+    def active_vc7(self, now_us: int) -> bool:
+        return self.repay_cash_encoding is not None and bool(self.repay_cash_encoding.active_value(now_us))
+
+    def active_vc9(self, now_us: int) -> bool:
+        return self.repay_sell_order is not None and bool(self.repay_sell_order.active_value(now_us))
+
     def s0_open(self, now_us: int) -> bool:
         """§13: ``S0_open = VC1 ∧ VC2 ∧ VC4 ∧ VC6a ∧ VC10 ∧ VC11.identify ∧ VC12`` (requires flag enabled)."""
         if not self.credit_enabled:

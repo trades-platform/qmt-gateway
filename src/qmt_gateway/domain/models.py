@@ -411,6 +411,13 @@ class Order:
     manual_amount_e4: int = 0
     fee_ver: int | None = None
     breaker_mark: int = 0
+    credit_terms_json: str | None = None
+    credit_phase: str | None = None
+    settle_fact_id: int | None = None
+    proved_debit_e4: int = 0
+    proved_not_exec_e4: int = 0
+    proved_financed_e4: int = 0
+    proved_financed_qty: int = 0
     alerts: list[str] = field(default_factory=list)
 
     @property

@@ -8,15 +8,27 @@ exclusive CREDIT behavior.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, timedelta
 import json
 import sqlite3
 from typing import Any, Literal
 
-from qmt_gateway.constants import E_CONFLICT, E_INVALID_PARAM
+from qmt_gateway.constants import (
+    E_ACCOUNT_NOT_READY,
+    E_ALLOC_CASH,
+    E_ALLOC_FROZEN,
+    E_ALLOC_QTY,
+    E_CONFLICT,
+    E_FORBIDDEN,
+    E_INVALID_PARAM,
+    E_RISK_MARGIN_RATIO,
+)
+from qmt_gateway.core.credit_snapshot import CreditCapabilities, CreditSnapshotResult, compute_own_cash_e4
 from qmt_gateway.core.strategy_registry import FeeSchedule, canonical_json
-from qmt_gateway.domain.enums import OrderBiz, Side
+from qmt_gateway.domain.enums import OrderBiz, PriceType, Side, StateSource
+from qmt_gateway.domain.mapping import CREDIT_SHORT_SELL_BIZ, SHARED_CREDIT_WHITELIST_BIZ, NormalizedOrder
 from qmt_gateway.domain.models import (
     Order,
     fee_est_e4,
@@ -685,6 +697,29 @@ class CreditLedgerEngine:
     ) -> CreditFactResult:
         """Insert fact idempotently (same key+payload -> replay; same key+diff payload -> EXTERNAL conflict + block),
         apply contract/owner/order projections, and append legs inside caller's ``UnitOfWork``."""
+        # C2 R1 advisory 1: REPAY facts must explicitly declare non-negative integer source.repaid_e4 matching legs
+        if kind == "REPAY":
+            raw_rep = source.get("repaid_e4")
+            if not isinstance(raw_rep, int) or isinstance(raw_rep, bool) or raw_rep < 0:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    "REPAY fact requires non-negative integer source.repaid_e4",
+                    data={"field": "source.repaid_e4"},
+                )
+            got_rep = sum(-(lg.principal_delta_e4 + lg.interest_delta_e4 + lg.fee_delta_e4) for lg in legs)
+            if got_rep != raw_rep:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"REPAY fact legs repaid={got_rep} != source.repaid_e4={raw_rep}",
+                    data={"leg_repaid_e4": got_rep, "repaid_e4": raw_rep},
+                )
+
+        if settle_order and kind != "FINAL":
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"settle_order=True requires kind='FINAL', got {kind!r}",
+            )
+
         src_json = canonical_json(dict(source))
         existing = uow.execute(
             "SELECT fact_id, kind, order_uid, corrects_fact_id, source_json "
@@ -713,6 +748,36 @@ class CreditLedgerEngine:
                 (account_id, f"fact:{ex_id}", actor, ts_us),
             )
             return CreditFactResult(fact_id=ex_id, replayed=False, conflict=True, legs_written=0)
+
+        # C2 R1 advisory 2: Python lock pre-check before LIMIT / CORRECTION / MANUAL_EVIDENCE writes
+        # (SQLite triggers remain the final line of defense)
+        has_limit_delta = any(lg.limit_delta_e4 != 0 for lg in legs)
+        if kind == "LIMIT" or has_limit_delta:
+            lk = uow.execute(
+                "SELECT kind FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if lk is None or str(lk[0]) != "ADMIN":
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"LIMIT write on {account_id} requires ADMIN credit lock",
+                    data={"reason": "admin_lock_required"},
+                )
+        elif kind in ("CORRECTION", "MANUAL_EVIDENCE") and legs:
+            lk = uow.execute(
+                "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            ok_lock = lk is not None and (
+                str(lk[0]) == "ADMIN"
+                or (str(lk[0]) == "ORDER" and order_uid is not None and lk[1] == order_uid)
+            )
+            if not ok_lock:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"{kind} write on {account_id} requires ADMIN lock or same-order ORDER lock",
+                    data={"reason": "credit_lock_required"},
+                )
 
         cur = uow.execute(
             "INSERT INTO alloc_credit_fact("
@@ -1017,7 +1082,843 @@ def run_credit_self_audit(conn: sqlite3.Connection) -> list[str]:
     return failures
 
 
+# ------------------------------------------------------------------ C3: Gate, Blocks, Admission & EOD Rollover
+
+CREDIT_BIZ_CODES: dict[OrderBiz, str] = {
+    OrderBiz.COLLATERAL_BUY: "33",
+    OrderBiz.COLLATERAL_SELL: "34",
+    OrderBiz.MARGIN_BUY: "27",
+    OrderBiz.SELL_TO_REPAY: "31",
+    OrderBiz.DIRECT_REPAY: "32",
+}
+
+
+def parse_credit_terms(credit_terms_json: str | None) -> tuple[FeeMode, int]:
+    """Parse sealed ``credit_terms_json`` -> ``(fee_mode, margin_bp)`` (defaults: ``("CASH", 10_000)``)."""
+    if not credit_terms_json:
+        return "CASH", 10_000
+    try:
+        obj = json.loads(credit_terms_json)
+    except Exception:
+        return "CASH", 10_000
+    if not isinstance(obj, Mapping):
+        return "CASH", 10_000
+    fm = obj.get("fee_mode")
+    fee_mode: FeeMode = "FINANCED" if fm == "FINANCED" else "CASH"
+    mb = obj.get("margin_bp")
+    margin_bp = int(mb) if isinstance(mb, int) and not isinstance(mb, bool) and mb > 0 else 10_000
+    return fee_mode, margin_bp
+
+
+@dataclass(frozen=True, slots=True)
+class CreditGateState:
+    account_id: str
+    stage: str
+    debt_owner: str | None
+    risk_rev: int
+    caps_version: int
+    caps: CreditCapabilities
+    snapshot_key: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CreditAdmissionDecision:
+    ok: bool
+    code: str | None = None
+    msg: str | None = None
+    credit_terms_json: str | None = None
+    risk_rev: int | None = None
+    snapshot_key: str | None = None
+    write_block: tuple[str, str, str, str] | None = None  # (reason, scope_key, severity, blocked_ops_json)
+
+
+def load_credit_gate(conn: sqlite3.Connection, account_id: str) -> CreditGateState | None:
+    row = conn.execute(
+        "SELECT stage, debt_owner, risk_rev, caps_version, caps_json, snapshot_key "
+        "FROM alloc_credit_gate WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return CreditGateState(
+        account_id=account_id,
+        stage=str(row[0]),
+        debt_owner=str(row[1]) if row[1] is not None else None,
+        risk_rev=int(row[2]),
+        caps_version=int(row[3]),
+        caps=CreditCapabilities.from_json(str(row[4])),
+        snapshot_key=str(row[5]) if row[5] is not None else None,
+    )
+
+
+def check_credit_blocks(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    biz_code: str,
+    owner: str,
+) -> tuple[bool, str | None]:
+    """Return ``(True, None)`` if no active ``alloc_credit_block`` blocks ``biz_code`` for ``owner``."""
+    owner_scope = f"owner:{owner}"
+    for r in conn.execute(
+        "SELECT reason, scope_key, blocked_ops FROM alloc_credit_block "
+        "WHERE account_id = ? AND (scope_key = '*' OR scope_key = ? OR scope_key GLOB 'order:*' "
+        "OR scope_key GLOB 'contract:*')",
+        (account_id, owner_scope),
+    ):
+        reason, scope_key, raw_ops = str(r[0]), str(r[1]), str(r[2])
+        try:
+            ops = json.loads(raw_ops)
+        except Exception:
+            ops = ["TRADE"]
+        if not isinstance(ops, list):
+            ops = ["TRADE"]
+        if "TRADE" in ops or biz_code in ops:
+            return False, f"credit blocked by {reason}({scope_key}): {ops}"
+    return True, None
+
+
+def record_credit_block_in_uow(
+    uow: UnitOfWork,
+    *,
+    account_id: str,
+    reason: str,
+    scope_key: str,
+    severity: str,
+    blocked_ops_json: str,
+    evidence_key: str,
+    actor: str,
+    ts_us: int,
+) -> None:
+    uow.execute(
+        "INSERT OR REPLACE INTO alloc_credit_block("
+        "account_id, reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        (account_id, reason, scope_key, severity, blocked_ops_json, evidence_key, actor, ts_us),
+    )
+
+
+def _candidate_order_from_norm(norm: NormalizedOrder, *, credit_terms_json: str) -> Order:
+    from qmt_gateway.domain.enums import CancelState, OrderState
+
+    return Order(
+        order_uid=0,
+        strategy_id=norm.strategy_id,
+        client_order_id=norm.client_order_id,
+        account_id=norm.account_id,
+        account_type=norm.account_type,
+        trading_day="",
+        exchange=norm.exchange,
+        symbol=norm.symbol,
+        biz=norm.biz,
+        risk_class=norm.risk_class,
+        side=norm.side,
+        price_type=norm.price_type,
+        price_e4=norm.price_e4,
+        protect_price_e4=norm.protect_price_e4,
+        qty=norm.qty,
+        amount_e4=norm.amount_e4,
+        op_type=norm.op_type,
+        order_type=norm.order_type,
+        pr_type=norm.pr_type,
+        ref_price_e4=norm.price_e4 if norm.price_e4 > 0 else 0,
+        notional_e4=norm.amount_e4 or (norm.price_e4 * norm.qty),
+        broker_tag="",
+        broker_order_id=None,
+        state=OrderState.SUBMITTING,
+        state_source=StateSource.GATEWAY,
+        broker_status=None,
+        filled_qty=0,
+        filled_amount_e4=0,
+        avg_price_e4=None,
+        status_filled_qty=0,
+        status_filled_amount_e4=0,
+        trade_qty_sum=0,
+        trade_amount_sum_e4=0,
+        cancel_state=CancelState.NONE,
+        reject_code=None,
+        reject_msg=None,
+        recon_flag=None,
+        grace_enter_gen=None,
+        grace_enter_aseq=None,
+        grace_deadline_us=None,
+        grace_misses=0,
+        req_fingerprint="",
+        agent_id="",
+        agent_instance_id=None,
+        link_epoch=None,
+        agent_req_id=None,
+        last_obs_gen=0,
+        last_obs_aseq=0,
+        last_obs_qseq=0,
+        ack_seq=None,
+        tags=None,
+        created_us=0,
+        sent_us=None,
+        dispatched_us=None,
+        broker_ack_us=None,
+        updated_us=0,
+        terminal_us=None,
+        version=0,
+        credit_terms_json=credit_terms_json,
+        credit_phase="WAIT",
+    )
+
+
+def _due_cutoff_day(today: str, due_warn_days: int) -> str:
+    if len(today) == 8 and today.isdigit():
+        d = date(int(today[0:4]), int(today[4:6]), int(today[6:8])) + timedelta(days=max(0, due_warn_days))
+        return d.strftime("%Y%m%d")
+    return today
+
+
+def check_credit_admission(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str,
+    norm: NormalizedOrder,
+    snap_result: CreditSnapshotResult | None,
+    active_orders: Sequence[Order],
+    schedule: FeeSchedule,
+    now_us: int,
+    today: str,
+    px_marks_e4: Mapping[str, int] | None = None,
+    reflected_order_uids: Collection[int] = (),
+    debit_reflected_order_uids: Collection[int] = (),
+    margin_bp_default: int = 10_000,
+    buffer_e4: int = 0,
+    block_bp: int = 15_000,
+    emergency_bp: int = 13_000,
+    due_warn_days: int = 7,
+    need_due_e4_override: int | None = None,
+    phys_total_qty_by_symbol: Mapping[str, int] | None = None,
+) -> CreditAdmissionDecision:
+    """Full rev5 §2/§5/§7/§13 pre-trade admission gate for shared CREDIT orders.
+
+    Runs BEFORE ``RiskEngine.check``'s ``NON_TRADE`` early return so ``DIRECT_REPAY(32)``
+    can NEVER bypass credit admission checks.
+    """
+    # 1. Whitelist & LIMIT check
+    if norm.biz in CREDIT_SHORT_SELL_BIZ:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_INVALID_PARAM,
+            msg=f"SLO_PRESENT: short-selling biz {norm.biz.value} forbidden on shared CREDIT",
+        )
+    if norm.biz not in SHARED_CREDIT_WHITELIST_BIZ:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_INVALID_PARAM,
+            msg=f"biz {norm.biz.value} is not whitelisted on shared CREDIT account",
+        )
+    if norm.price_type is not PriceType.LIMIT:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_INVALID_PARAM,
+            msg=f"shared CREDIT accounts require LIMIT price_type, got {norm.price_type.value}",
+        )
+
+    # 2. Gate & capability check (credit_enabled + S1_open)
+    gate = load_credit_gate(conn, account_id)
+    if gate is None or not gate.caps.credit_enabled:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_ACCOUNT_NOT_READY,
+            msg=f"shared CREDIT disabled on {account_id} (credit_enabled=false)",
+        )
+    if gate.stage != "S1" or not gate.caps.s1_open(now_us):
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_ACCOUNT_NOT_READY,
+            msg=f"shared CREDIT gate not open for S1 on {account_id} (stage={gate.stage})",
+        )
+
+    biz_code = CREDIT_BIZ_CODES[norm.biz]
+
+    # 3. Active alloc_credit_block check
+    blk_ok, blk_msg = check_credit_blocks(conn, account_id, biz_code=biz_code, owner=norm.strategy_id)
+    if not blk_ok:
+        return CreditAdmissionDecision(ok=False, code=E_ALLOC_FROZEN, msg=blk_msg)
+
+    # 3b. Active alloc_freeze check (preserves HEAD allocation.py:590 freeze enforcement for direct callers)
+    if norm.biz is OrderBiz.DIRECT_REPAY:
+        frz = conn.execute(
+            "SELECT reason, side FROM alloc_freeze WHERE account_id = ? AND symbol = '*' LIMIT 1",
+            (account_id,),
+        ).fetchone()
+        if frz is not None:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg=f"allocation frozen for {account_id}/* ({frz[0]}/{frz[1]})",
+            )
+    else:
+        for frz_row in conn.execute(
+            "SELECT symbol, reason, side FROM alloc_freeze WHERE account_id = ? AND (symbol = ? OR symbol = '*')",
+            (account_id, norm.symbol),
+        ):
+            fsym, freason, fside = str(frz_row[0]), str(frz_row[1]), str(frz_row[2])
+            if fsym == norm.symbol and (fside == "BOTH" or fside == norm.side.value):
+                return CreditAdmissionDecision(
+                    ok=False,
+                    code=E_ALLOC_FROZEN,
+                    msg=f"allocation frozen for {account_id}/{norm.symbol} ({freason}/{fside})",
+                )
+            if fsym == "*" and norm.side is Side.BUY and fside in ("BUY", "BOTH"):
+                return CreditAdmissionDecision(
+                    ok=False,
+                    code=E_ALLOC_FROZEN,
+                    msg=f"allocation frozen for {account_id}/* ({freason}/{fside})",
+                )
+
+    # 4. Per-biz capability, R15 (34), S1 debt_owner, and single-flight lock check
+    if norm.biz is OrderBiz.COLLATERAL_SELL:
+        if gate.caps.active_auto_repay_34(now_us) != "NEVER":
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg="COLLATERAL_SELL(34) requires caps.auto_repay_34=NEVER",
+            )
+    elif norm.biz is OrderBiz.DIRECT_REPAY:
+        if not gate.caps.active_vc7(now_us):
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg="DIRECT_REPAY(32) requires verified VC-7 repay_cash_encoding",
+            )
+    elif norm.biz is OrderBiz.SELL_TO_REPAY:
+        if not gate.caps.active_vc9(now_us):
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg="SELL_TO_REPAY(31) requires verified VC-9 repay_sell_order",
+            )
+    elif norm.biz is OrderBiz.MARGIN_BUY:
+        if not gate.caps.active_vc3(now_us) or gate.caps.active_fee_mode(now_us) is None:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg="MARGIN_BUY(27) requires verified VC-3 and VC-8 capabilities",
+            )
+
+    if norm.biz.value in CREDIT_LOCK_BIZ:
+        if gate.debt_owner is None or norm.strategy_id != gate.debt_owner:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_FORBIDDEN,
+                msg=f"{norm.biz.value} only allowed for S1 debt_owner={gate.debt_owner!r}",
+            )
+        lk = conn.execute(
+            "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if lk is not None:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg=f"credit single-flight lock held on {account_id} (kind={lk[0]}, order={lk[1]})",
+            )
+
+    # 5. Snapshot VALID check
+    if snap_result is None or not snap_result.ready or snap_result.snapshot is None:
+        reason = (
+            ",".join(snap_result.reasons)
+            if snap_result is not None and snap_result.reasons
+            else "snapshot_missing"
+        )
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_ACCOUNT_NOT_READY,
+            msg=f"valid CreditSnapshot required on {account_id} ({reason})",
+        )
+    snap = snap_result.snapshot
+    if snap.asset.total_asset_e4 is None or snap.asset.total_debt_e4 is None or snap.asset.available_cash_e4 is None:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_ACCOUNT_NOT_READY,
+            msg=f"CreditSnapshot asset fields incomplete on {account_id}",
+        )
+    px_marks = px_marks_e4 if px_marks_e4 is not None else {}
+    phys_totals = phys_total_qty_by_symbol if phys_total_qty_by_symbol is not None else {}
+
+    # 6. Load owner ledger, positions, open contracts, and unsettled 31 P_o check
+    own_row = conn.execute(
+        "SELECT state, trade_suspended, cash_e4, fin_limit_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+        (account_id, norm.strategy_id),
+    ).fetchone()
+    if own_row is None or str(own_row[0]) != "ACTIVE" or int(own_row[1]) != 0:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_FORBIDDEN,
+            msg=f"owner {norm.strategy_id} not active on shared CREDIT account {account_id}",
+        )
+    own_cash = int(own_row[2])
+    own_limit = int(own_row[3])
+
+    sellable_by_sym: dict[str, int] = {
+        str(r[0]): int(r[1])
+        for r in conn.execute(
+            "SELECT symbol, sellable_qty FROM alloc_pos WHERE account_id = ? AND owner = ?",
+            (account_id, norm.strategy_id),
+        )
+    }
+
+    open_contracts: list[tuple[int, int, int, int, str | None]] = []
+    for r in conn.execute(
+        "SELECT principal_e4, interest_e4, fee_e4, COALESCE(margin_bp, ?), due_day "
+        "FROM alloc_fin_contract WHERE account_id = ? AND owner = ? AND state <> 'CLOSED'",
+        (margin_bp_default, account_id, norm.strategy_id),
+    ):
+        open_contracts.append((int(r[0]), int(r[1]), int(r[2]), int(r[3]), str(r[4]) if r[4] is not None else None))
+
+    # Reject if any unsettled 31 for this owner has P_o < 0
+    for r in conn.execute(
+        "SELECT o.order_uid, COALESCE(p.net_generated_e4, 0), "
+        "COALESCE((SELECT SUM(l.pending_delta_e4) FROM alloc_credit_leg l WHERE l.order_uid = o.order_uid), 0) "
+        "FROM orders o LEFT JOIN alloc_order_posted p ON p.order_uid = o.order_uid "
+        "WHERE o.account_id = ? AND o.strategy_id = ? AND o.biz = 'SELL_TO_REPAY' "
+        "AND o.credit_phase IN ('WAIT','PARTIAL')",
+        (account_id, norm.strategy_id),
+    ):
+        if int(r[1]) + int(r[2]) < 0:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg=f"unsettled SELL_TO_REPAY order {r[0]} has negative P_o",
+            )
+
+    # 7. Aggregate existing active orders (owner 5D reserves & account 5 consumptions)
+    owner_res_cash = 0
+    owner_res_limit = 0
+    owner_res_sell: dict[str, int] = {}
+    owner_order_27_needs: list[int] = []
+    owner_sum_h = 0
+
+    acct_used_buy_power = 0
+    acct_used_repay_cash = 0
+    acct_used_margin = 0
+    acct_used_fin_quota = 0
+    acct_used_sell: dict[str, int] = {}
+
+    a_before: int = snap.asset.total_asset_e4
+    l_before: int = snap.asset.total_debt_e4
+    zero_debt_verified = l_before == 0 and len(snap.debts) == 0
+
+    cash_flow_atomic = gate.caps.active_cash_flow_atomic(now_us)
+
+    for o in active_orders:
+        if o.account_id != account_id or o.credit_phase not in ("WAIT", "PARTIAL"):
+            continue
+        o_fm, o_mb = parse_credit_terms(o.credit_terms_json)
+        o_px = px_marks.get(o.symbol, o.price_e4) if o.symbol else 0
+        o_reflected = o.order_uid in reflected_order_uids
+        o_debit_reflected = cash_flow_atomic and (o.order_uid in debit_reflected_order_uids)
+
+        if o.strategy_id == norm.strategy_id:
+            r5 = credit_order_reserve(
+                o,
+                schedule,
+                fee_mode=o_fm,
+                margin_bp=o_mb,
+                credit_phase=o.credit_phase,
+                proved_debit_e4=o.proved_debit_e4,
+                proved_not_exec_e4=o.proved_not_exec_e4,
+                proved_financed_e4=o.proved_financed_e4,
+            )
+            owner_res_cash = checked_add_i64(owner_res_cash, r5.cash_e4)
+            owner_res_limit = checked_add_i64(owner_res_limit, r5.limit_e4)
+            if r5.sell_qty > 0 and o.symbol:
+                owner_res_sell[o.symbol] = owner_res_sell.get(o.symbol, 0) + r5.sell_qty
+            if o.biz is OrderBiz.MARGIN_BUY:
+                m_o = compute_credit_order_metrics(o, schedule, fee_mode=o_fm, proved_financed_e4=o.proved_financed_e4)
+                owner_sum_h = checked_add_i64(owner_sum_h, m_o.h_e4)
+                if r5.margin_e4 > 0:
+                    owner_order_27_needs.append(r5.margin_e4)
+
+        cons = credit_order_consumption(
+            o,
+            schedule,
+            fee_mode=o_fm,
+            margin_bp=o_mb,
+            px_mark_e4=o_px,
+            reflected=o_reflected,
+            debit_reflected=o_debit_reflected,
+            proved_debit_e4=o.proved_debit_e4,
+            proved_not_exec_e4=o.proved_not_exec_e4,
+            proved_financed_e4=o.proved_financed_e4,
+        )
+        acct_used_buy_power = checked_add_i64(acct_used_buy_power, cons.buy_power_e4)
+        acct_used_repay_cash = checked_add_i64(acct_used_repay_cash, cons.repay_cash_e4)
+        acct_used_margin = checked_add_i64(acct_used_margin, cons.margin_e4)
+        acct_used_fin_quota = checked_add_i64(acct_used_fin_quota, cons.fin_quota_e4)
+        if cons.sell_qty > 0 and o.symbol:
+            acct_used_sell[o.symbol] = acct_used_sell.get(o.symbol, 0) + cons.sell_qty
+
+        a_before, l_before = apply_adverse_projection(
+            a_before,
+            l_before,
+            o,
+            schedule,
+            fee_mode=o_fm,
+            margin_bp=o_mb,
+            px_mark_e4=o_px,
+            reflected=o_reflected,
+            proved_financed_e4=o.proved_financed_e4,
+        )
+
+    # 8. live_exit pre-check BEFORE every MARGIN_BUY(27) (§13 R3.7 + R4.2)
+    free_cash = own_cash - owner_res_cash
+    broker_own_cash = compute_own_cash_e4(snap.asset, gate.caps, now_us=now_us)
+    broker_repay_cash: int = snap.asset.available_cash_e4
+    headroom_repay_cash = max(0, broker_repay_cash - acct_used_repay_cash)
+
+    if norm.biz is OrderBiz.MARGIN_BUY:
+        if need_due_e4_override is not None:
+            need_due = max(0, need_due_e4_override)
+        else:
+            cutoff = _due_cutoff_day(today, due_warn_days)
+            need_due = sum(
+                pc + iv + fv
+                for pc, iv, fv, _mb, dd in open_contracts
+                if dd is not None and dd <= cutoff
+            )
+        vc9_holdings: list[SellableExitHolding] = []
+        for sym, s_qty in sellable_by_sym.items():
+            if s_qty <= 0:
+                continue
+            p_pos = snap.positions.get(sym)
+            p_avail = p_pos.available_qty if p_pos is not None else 0
+            p_tot = phys_totals.get(sym, p_pos.total_qty if p_pos is not None else 0)
+            p_floor = px_marks.get(sym, norm.price_e4 if sym == norm.symbol else 0)
+            if p_floor <= 0:
+                continue
+            vc9_holdings.append(
+                SellableExitHolding(
+                    symbol=sym,
+                    sellable_qty=s_qty,
+                    reserved_sell_qty=owner_res_sell.get(sym, 0),
+                    headroom_sell_qty=max(0, p_avail - acct_used_sell.get(sym, 0)),
+                    phys_total_qty=p_tot,
+                    p_floor_e4=p_floor,
+                )
+            )
+        if not evaluate_live_exit(
+            need_due_e4=need_due,
+            vc7_enabled=gate.caps.active_vc7(now_us),
+            free_cash_e4=free_cash,
+            headroom_repay_cash_e4=headroom_repay_cash,
+            vc9_enabled=gate.caps.active_vc9(now_us),
+            sellable_holdings=vc9_holdings,
+            schedule=schedule,
+        ):
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_FROZEN,
+                msg=f"NO_REPAY_EXIT: no viable VC-7/VC-9 exit for need_due_e4={need_due}",
+                write_block=("NO_REPAY_EXIT", "*", "TRANSIENT", '["27"]'),
+            )
+
+    # 9. Candidate order reserve, owner 4D checks (§5.3)
+    raw_fm = gate.caps.active_fee_mode(now_us)
+    eff_fee_mode: FeeMode = "FINANCED" if raw_fm == "FINANCED" else "CASH"
+    eff_margin_bp = margin_bp_default
+    terms_json = canonical_json({"fee_mode": eff_fee_mode, "margin_bp": eff_margin_bp})
+    cand = _candidate_order_from_norm(norm, credit_terms_json=terms_json)
+    cand_px = px_marks.get(norm.symbol, norm.price_e4) if norm.symbol else 0
+
+    new_res = credit_order_reserve(
+        cand,
+        schedule,
+        fee_mode=eff_fee_mode,
+        margin_bp=eff_margin_bp,
+        credit_phase="WAIT",
+    )
+
+    contract_needs = [contract_need_e4(pc, iv, fv, mb) for pc, iv, fv, mb, _dd in open_contracts]
+    sum_pc = sum(pc for pc, _iv, _fv, _mb, _dd in open_contracts)
+    total_owner_debt = sum(pc + iv + fv for pc, iv, fv, _mb, _dd in open_contracts)
+
+    cover_before = owner_cover_e4(
+        cash_e4=own_cash,
+        reserved_cash_e4=owner_res_cash,
+        contract_needs_e4=contract_needs,
+        order_needs_e4=owner_order_27_needs,
+        buffer_e4=buffer_e4,
+    )
+    free_limit = own_limit - sum_pc - owner_sum_h - owner_res_limit
+    free_sell = sellable_by_sym.get(norm.symbol, 0) - owner_res_sell.get(norm.symbol, 0)
+
+    if norm.biz is OrderBiz.COLLATERAL_BUY:
+        cover_after = cover_before - new_res.cash_e4
+        if cover_after < 0:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner cover insufficient for COLLATERAL_BUY: cover_after={cover_after} < 0",
+            )
+    elif norm.biz is OrderBiz.MARGIN_BUY:
+        if new_res.limit_e4 > free_limit:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner free_limit insufficient for MARGIN_BUY: need={new_res.limit_e4} > free={free_limit}",
+            )
+        cover_after = cover_before - new_res.cash_e4 - new_res.margin_e4
+        if cover_after < 0:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner cover insufficient for MARGIN_BUY: cover_after={cover_after} < 0",
+            )
+    elif norm.biz is OrderBiz.COLLATERAL_SELL:
+        if norm.qty > free_sell:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_QTY,
+                msg=f"owner free_sell insufficient for COLLATERAL_SELL: qty={norm.qty} > free={free_sell}",
+            )
+        if new_res.cash_e4 > free_cash:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner free_cash insufficient for COLLATERAL_SELL fee_gap={new_res.cash_e4} > {free_cash}",
+            )
+    elif norm.biz is OrderBiz.SELL_TO_REPAY:
+        if total_owner_debt <= 0:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_INVALID_PARAM,
+                msg="SELL_TO_REPAY requires positive owner debt (Pc+I+F > 0)",
+            )
+        if norm.qty > free_sell:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_QTY,
+                msg=f"owner free_sell insufficient for SELL_TO_REPAY: qty={norm.qty} > free={free_sell}",
+            )
+        if new_res.cash_e4 > free_cash:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner free_cash insufficient for SELL_TO_REPAY fee_gap={new_res.cash_e4} > {free_cash}",
+            )
+    elif norm.biz is OrderBiz.DIRECT_REPAY:
+        amt = norm.amount_e4 or 0
+        if amt <= 0 or amt > total_owner_debt:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_INVALID_PARAM,
+                msg=f"DIRECT_REPAY amount_e4={amt} must be in (0, owner_debt={total_owner_debt}]",
+            )
+        if amt > free_cash:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"owner free_cash insufficient for DIRECT_REPAY: amount={amt} > free={free_cash}",
+            )
+        contract_pairs = [(pc + iv + fv, mb) for pc, iv, fv, mb, _dd in open_contracts if pc + iv + fv > 0]
+        relief = relief_lb_e4(amt, contract_pairs)
+        cover_after = cover_before - amt + relief
+        if cover_after < 0 and cover_after < cover_before:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=f"DIRECT_REPAY worsens negative cover: before={cover_before}, after={cover_after}",
+            )
+
+    # 10. Account 5 headroom checks (§5.4)
+    new_cons = credit_order_consumption(
+        cand,
+        schedule,
+        fee_mode=eff_fee_mode,
+        margin_bp=eff_margin_bp,
+        px_mark_e4=cand_px,
+        reflected=False,
+        debit_reflected=False,
+    )
+    if new_cons.buy_power_e4 > 0:
+        if broker_own_cash is None or acct_used_buy_power + new_cons.buy_power_e4 > broker_own_cash:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=(
+                    f"account buy_power headroom exceeded: "
+                    f"used={acct_used_buy_power}+need={new_cons.buy_power_e4} > broker={broker_own_cash}"
+                ),
+            )
+    if new_cons.repay_cash_e4 > 0:
+        if acct_used_repay_cash + new_cons.repay_cash_e4 > broker_repay_cash:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=(
+                    f"account repay_cash headroom exceeded: "
+                    f"used={acct_used_repay_cash}+need={new_cons.repay_cash_e4} > broker={broker_repay_cash}"
+                ),
+            )
+    if new_cons.margin_e4 > 0:
+        broker_margin = snap.asset.available_margin_e4
+        if broker_margin is None or acct_used_margin + new_cons.margin_e4 > broker_margin:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=(
+                    f"account margin headroom exceeded: "
+                    f"used={acct_used_margin}+need={new_cons.margin_e4} > broker={broker_margin}"
+                ),
+            )
+    if new_cons.fin_quota_e4 > 0:
+        broker_quota = snap.asset.fin_quota_available_e4
+        if broker_quota is None or acct_used_fin_quota + new_cons.fin_quota_e4 > broker_quota:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=(
+                    f"account fin_quota headroom exceeded: "
+                    f"used={acct_used_fin_quota}+need={new_cons.fin_quota_e4} > broker={broker_quota}"
+                ),
+            )
+    if new_cons.sell_qty > 0 and norm.symbol:
+        p_pos = snap.positions.get(norm.symbol)
+        p_avail = p_pos.available_qty if p_pos is not None else 0
+        used_s = acct_used_sell.get(norm.symbol, 0)
+        if used_s + new_cons.sell_qty > p_avail:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_QTY,
+                msg=(
+                    f"account sell headroom exceeded for {norm.symbol}: "
+                    f"used={used_s}+need={new_cons.sell_qty} > broker_avail={p_avail}"
+                ),
+            )
+
+    # 11. 4-line maintenance ratio gate (§5.5)
+    if norm.biz is OrderBiz.SELL_TO_REPAY:
+        a_after, l_after = apply_own_effect_31(
+            a_before, l_before, cand, schedule, px_mark_e4=cand_px, reflected=False
+        )
+    elif norm.biz is OrderBiz.DIRECT_REPAY:
+        a_after, l_after = apply_own_effect_32(a_before, l_before, norm.amount_e4 or 0)
+    else:
+        a_after, l_after = apply_adverse_projection(
+            a_before,
+            l_before,
+            cand,
+            schedule,
+            fee_mode=eff_fee_mode,
+            margin_bp=eff_margin_bp,
+            px_mark_e4=cand_px,
+            reflected=False,
+        )
+
+    maint_ok, maint_reason, _bp_before, _bp_after = evaluate_maint_gate(
+        biz=norm.biz.value,
+        before_asset_e4=a_before,
+        before_debt_e4=l_before,
+        after_asset_e4=a_after,
+        after_debt_e4=l_after,
+        emergency_bp=emergency_bp,
+        block_bp=block_bp,
+        zero_debt_verified=zero_debt_verified,
+    )
+    if not maint_ok:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_RISK_MARGIN_RATIO,
+            msg=f"credit maintenance ratio gate rejected {norm.biz.value}: {maint_reason}",
+        )
+
+    return CreditAdmissionDecision(
+        ok=True,
+        credit_terms_json=terms_json,
+        risk_rev=gate.risk_rev,
+        snapshot_key=gate.snapshot_key,
+    )
+
+
+def rollover_credit_account_day_in_uow(
+    uow: UnitOfWork,
+    *,
+    account_id: str,
+    cur_day: str,
+    new_day: str,
+    snap: Any,
+    actor: str,
+    ts_us: int,
+) -> int:
+    """Credit EOD rollover (§6.5 B8.3): verify broker sellable per symbol FIRST, all-or-nothing per symbol.
+
+    For each symbol with locked positions (``total_qty > sellable_qty``):
+      ``surplus = broker_available_qty - SUM(max(0, already_sellable_qty))``
+      ``to_unlock = SUM(max(0, total_qty - sellable_qty))``
+      - If ``to_unlock <= surplus``: unlock ALL owners on that symbol.
+      - Else: unlock ZERO owners on that symbol and write ``ROLLOVER_UNCONFIRMED(SELL)`` freeze.
+    """
+    rows = uow.execute(
+        "SELECT owner, symbol, total_qty, sellable_qty FROM alloc_pos "
+        "WHERE account_id = ? ORDER BY symbol ASC, owner ASC",
+        (account_id,),
+    ).fetchall()
+
+    by_symbol: dict[str, list[tuple[str, int, int]]] = {}
+    for r in rows:
+        by_symbol.setdefault(str(r[1]), []).append((str(r[0]), int(r[2]), int(r[3])))
+
+    rolled_rows = 0
+    for sym, entries in by_symbol.items():
+        claims_sell_before = sum(max(0, s_qty) for _own, _t_qty, s_qty in entries)
+        to_unlock = sum(max(0, t_qty - s_qty) for _own, t_qty, s_qty in entries)
+        p_phys = snap.positions.get(sym)
+        pavail = p_phys.available_qty if p_phys is not None else 0
+        surplus = pavail - claims_sell_before
+
+        if to_unlock > 0:
+            if to_unlock <= surplus:
+                for own, t_qty, s_qty in entries:
+                    if s_qty != t_qty:
+                        s_delta = t_qty - s_qty
+                        uow.execute(
+                            "INSERT INTO alloc_journal("
+                            "account_id, owner, trading_day, kind, symbol, sellable_delta, actor, note, ts_us) "
+                            "VALUES(?, ?, ?, 'ROLLOVER', ?, ?, ?, ?, ?)",
+                            (account_id, own, new_day, sym, s_delta, actor, f"{cur_day}->{new_day}", ts_us),
+                        )
+                        uow.execute(
+                            "UPDATE alloc_pos SET sellable_qty = total_qty, updated_us = ? "
+                            "WHERE account_id = ? AND owner = ? AND symbol = ?",
+                            (ts_us, account_id, own, sym),
+                        )
+                        uow.execute(
+                            "UPDATE alloc_owners SET version = version + 1, updated_us = ? "
+                            "WHERE account_id = ? AND owner = ?",
+                            (ts_us, account_id, own),
+                        )
+                        rolled_rows += 1
+            else:
+                # All-or-nothing per symbol: unlock ZERO owners on this symbol, freeze SELL
+                uow.execute(
+                    "INSERT OR IGNORE INTO alloc_freeze("
+                    "account_id, symbol, reason, side, actor, ts_us) "
+                    "VALUES(?, ?, 'ROLLOVER_UNCONFIRMED', 'SELL', ?, ?)",
+                    (account_id, sym, actor, ts_us),
+                )
+        elif claims_sell_before > pavail:
+            uow.execute(
+                "INSERT OR IGNORE INTO alloc_freeze("
+                "account_id, symbol, reason, side, actor, ts_us) "
+                "VALUES(?, ?, 'ROLLOVER_UNCONFIRMED', 'SELL', ?, ?)",
+                (account_id, sym, actor, ts_us),
+            )
+
+    uow.execute(
+        "UPDATE alloc_accounts SET account_day = ? WHERE account_id = ?",
+        (new_day, account_id),
+    )
+    return rolled_rows
+
+
 __all__ = [
+    "CREDIT_BIZ_CODES",
     "CREDIT_LOCK_BIZ",
     "CREDIT_SHARED_BIZ",
     "INT64_MAX",
@@ -1025,8 +1926,10 @@ __all__ = [
     "JS_SAFE_INT_MAX",
     "ZERO_CREDIT_RESERVE",
     "ZERO_DEBT_RATIO_BP",
+    "CreditAdmissionDecision",
     "CreditConsumption",
     "CreditFactResult",
+    "CreditGateState",
     "CreditLedgerEngine",
     "CreditLegSpec",
     "CreditOrderMetrics",
@@ -1040,6 +1943,8 @@ __all__ = [
     "calc_maint_ratio_bp",
     "ceil_bp",
     "ceil_div",
+    "check_credit_admission",
+    "check_credit_blocks",
     "check_i64",
     "checked_add_i64",
     "checked_mul_i64",
@@ -1055,8 +1960,12 @@ __all__ = [
     "floor_bp",
     "floor_div",
     "is_credit_order_settleable",
+    "load_credit_gate",
     "owner_cover_e4",
+    "parse_credit_terms",
+    "record_credit_block_in_uow",
     "relief_lb_e4",
+    "rollover_credit_account_day_in_uow",
     "run_credit_self_audit",
     "safe_js_int",
 ]

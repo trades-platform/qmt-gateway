@@ -33,7 +33,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.strategy_registry import AllocConfig, FeeSchedule, canonical_json
-from qmt_gateway.domain.enums import Side, StateSource
+from qmt_gateway.domain.enums import AccountType, OrderBiz, Side, StateSource
 from qmt_gateway.domain.models import (
     Order,
     fee_est_e4,
@@ -660,11 +660,14 @@ class AllocationEngine:
         """
         if order.fee_ver is None:
             return PostResult()
+        if order.biz is OrderBiz.DIRECT_REPAY:
+            return PostResult()
 
         sched = self.require_fee_schedule(order.fee_ver, conn=self.db.conn)
         self.init_order_posted_in_uow(uow, order.order_uid)
         p_row = uow.execute(
-            "SELECT fill_qty, principal_e4, fee_e4, pos_epoch FROM alloc_order_posted WHERE order_uid = ?",
+            "SELECT fill_qty, principal_e4, fee_e4, pos_epoch, net_generated_e4 "
+            "FROM alloc_order_posted WHERE order_uid = ?",
             (order.order_uid,),
         ).fetchone()
         assert p_row is not None
@@ -672,6 +675,7 @@ class AllocationEngine:
         posted_princ = int(p_row[1])
         posted_fee = int(p_row[2])
         posted_epoch = int(p_row[3])
+        posted_net_gen = int(p_row[4])
 
         q = order_eff_qty(order)
         a = order_eff_amount_e4(order)
@@ -683,6 +687,7 @@ class AllocationEngine:
         freezes_added: list[tuple[str, FreezeReason, FreezeSide]] = []
         overdraft = False
         posted_any = False
+        new_net_gen = posted_net_gen
 
         if dq != 0 or da != 0 or df != 0:
             posted_any = True
@@ -703,7 +708,13 @@ class AllocationEngine:
 
             if order.side is Side.BUY:
                 qty_delta = dq
-                cash_delta_e4 = -(da + df)
+                if order.biz is OrderBiz.MARGIN_BUY:
+                    from qmt_gateway.core.credit_allocation import parse_credit_terms
+
+                    fm, _mb = parse_credit_terms(order.credit_terms_json)
+                    cash_delta_e4 = 0 if fm == "FINANCED" else -df
+                else:
+                    cash_delta_e4 = -(da + df)
                 if trade_date and len(trade_date) == 8 and trade_date != order.trading_day:
                     # §5: mismatched trade_date -> do NOT credit sellable_qty; freeze SELL until rollover confirmed
                     sellable_delta = 0
@@ -730,7 +741,14 @@ class AllocationEngine:
             elif order.side is Side.SELL:
                 qty_delta = -dq
                 sellable_delta = -dq
-                cash_delta_e4 = da - df
+                if order.biz is OrderBiz.SELL_TO_REPAY:
+                    from qmt_gateway.core.credit_allocation import compute_sell_to_repay_fill_legs
+
+                    dc, dnet, _old_f, _new_f = compute_sell_to_repay_fill_legs(posted_princ, a, sched)
+                    cash_delta_e4 = dc
+                    new_net_gen = posted_net_gen + dnet
+                else:
+                    cash_delta_e4 = da - df
                 if dq != 0:
                     cost_delta_e4 = -cost_out_e4(pos.cost_e4, dq, orig_total)
                     new_posted_epoch = pos.pos_epoch
@@ -772,10 +790,30 @@ class AllocationEngine:
                 ),
             )
             uow.execute(
-                "UPDATE alloc_order_posted SET fill_qty = ?, principal_e4 = ?, fee_e4 = ?, pos_epoch = ? "
+                "UPDATE alloc_order_posted "
+                "SET fill_qty = ?, principal_e4 = ?, fee_e4 = ?, pos_epoch = ?, net_generated_e4 = ? "
                 "WHERE order_uid = ?",
-                (q, a, f, new_posted_epoch, order.order_uid),
+                (q, a, f, new_posted_epoch, new_net_gen, order.order_uid),
             )
+            if order.biz is OrderBiz.SELL_TO_REPAY:
+                pend_row = uow.execute(
+                    "SELECT COALESCE(SUM(pending_delta_e4), 0) FROM alloc_credit_leg WHERE order_uid = ?",
+                    (order.order_uid,),
+                ).fetchone()
+                sum_pend = int(pend_row[0]) if pend_row is not None else 0
+                if new_net_gen + sum_pend < 0:
+                    uow.execute(
+                        "INSERT OR IGNORE INTO alloc_credit_block("
+                        "account_id, reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us) "
+                        "VALUES(?, 'REPAY_CONFLICT', ?, 'MANUAL', '[\"TRADE\"]', ?, ?, ?)",
+                        (
+                            order.account_id,
+                            f"order:{order.order_uid}",
+                            f"p_o_negative:{order.order_uid}",
+                            actor,
+                            now_us,
+                        ),
+                    )
             uow.execute(
                 "UPDATE alloc_accounts SET last_post_us = ? WHERE account_id = ?",
                 (now_us, order.account_id),
@@ -981,6 +1019,13 @@ class AllocationEngine:
             old = self.repo.get_order(order_uid)
             if old is None:
                 raise GatewayError(E_NOT_FOUND, f"order {order_uid} not found")
+            if old.account_type is AccountType.CREDIT or old.credit_phase is not None:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"generic settle_order is forbidden on shared CREDIT order {order_uid}; "
+                    "append MANUAL_EVIDENCE fact instead",
+                    data={"order_uid": order_uid, "reason": "credit_settle_order_forbidden"},
+                )
             if old.fee_ver is None:
                 raise GatewayError(E_INVALID_PARAM, f"order {order_uid} is not a shared-account order")
             if manual_qty < old.manual_qty or manual_amount_e4 < old.manual_amount_e4:
@@ -1904,6 +1949,23 @@ class AllocationEngine:
                 return 0
             if snap.req_start_us <= last_post_us:
                 raise GatewayError(E_CONFLICT, "fresh physical snapshot required for account_day rollover")
+
+            acct_type_row = uow.execute(
+                "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if acct_type_row is not None and str(acct_type_row[0]) == "CREDIT":
+                from qmt_gateway.core.credit_allocation import rollover_credit_account_day_in_uow
+
+                return rollover_credit_account_day_in_uow(
+                    uow,
+                    account_id=account_id,
+                    cur_day=cur_day,
+                    new_day=new_day,
+                    snap=snap,
+                    actor=actor,
+                    ts_us=ts_us,
+                )
 
             positions = self.list_positions(account_id, conn=self.db.conn)
             claims_sell_after: dict[str, int] = {}

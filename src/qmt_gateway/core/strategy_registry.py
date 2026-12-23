@@ -1160,7 +1160,15 @@ class StrategyRegistry:
                     raise ConfigError(
                         f"shared account {acc_id} physical identity mismatch with permanent binding in alloc_accounts"
                     )
-                if cfg_acc.account_type != "STOCK":
+                if cfg_acc.account_type == "CREDIT":
+                    gate_row = conn.execute(
+                        "SELECT json_extract(caps_json, '$.credit_enabled') "
+                        "FROM alloc_credit_gate WHERE account_id = ?",
+                        (acc_id,),
+                    ).fetchone()
+                    if gate_row is None or gate_row[0] != 1:
+                        raise ConfigError(f"shared account {acc_id} must be STOCK")
+                elif cfg_acc.account_type != "STOCK":
                     raise ConfigError(f"shared account {acc_id} must be STOCK")
 
             alloc_accounts[acc_id] = AllocAccountSnapshot(

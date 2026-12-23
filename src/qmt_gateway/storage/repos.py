@@ -328,6 +328,13 @@ def _row_to_order(row: sqlite3.Row) -> Order:
         manual_amount_e4=int(row["manual_amount_e4"]),
         fee_ver=int(row["fee_ver"]) if row["fee_ver"] is not None else None,
         breaker_mark=int(row["breaker_mark"]),
+        credit_terms_json=str(row["credit_terms_json"]) if row["credit_terms_json"] is not None else None,
+        credit_phase=str(row["credit_phase"]) if row["credit_phase"] is not None else None,
+        settle_fact_id=int(row["settle_fact_id"]) if row["settle_fact_id"] is not None else None,
+        proved_debit_e4=int(row["proved_debit_e4"]),
+        proved_not_exec_e4=int(row["proved_not_exec_e4"]),
+        proved_financed_e4=int(row["proved_financed_e4"]),
+        proved_financed_qty=int(row["proved_financed_qty"]),
     )
 
 
@@ -629,7 +636,9 @@ class GatewayRepo:
                 ack_seq, tags_json, created_us, sent_us, dispatched_us,
                 broker_ack_us, updated_us, terminal_us, version,
                 unpriced_qty, unproven_qty, unproven_reason,
-                manual_qty, manual_amount_e4, fee_ver, breaker_mark
+                manual_qty, manual_amount_e4, fee_ver, breaker_mark,
+                credit_terms_json, credit_phase, settle_fact_id,
+                proved_debit_e4, proved_not_exec_e4, proved_financed_e4, proved_financed_qty
             ) VALUES (
                 ?,?,?,?,?,
                 ?,?,?,?,?,?,
@@ -644,6 +653,8 @@ class GatewayRepo:
                 ?,?,?,?,?,
                 ?,?,?,
                 ?,?,?,?,?,
+                ?,?,?,?,
+                ?,?,?,
                 ?,?,?,?,
                 ?,?,?,
                 ?,?,?,?
@@ -714,6 +725,13 @@ class GatewayRepo:
                 order.manual_amount_e4,
                 order.fee_ver,
                 order.breaker_mark,
+                order.credit_terms_json,
+                order.credit_phase,
+                order.settle_fact_id,
+                order.proved_debit_e4,
+                order.proved_not_exec_e4,
+                order.proved_financed_e4,
+                order.proved_financed_qty,
             ),
         )
         uid = int(cur.lastrowid or 0)
@@ -825,6 +843,7 @@ class GatewayRepo:
             "WHERE trading_day = ? "
             "   OR state NOT IN ('FILLED','CANCELLED','REJECTED','EXPIRED') "
             "   OR (unproven_qty > 0 AND fee_ver IS NOT NULL) "
+            "   OR credit_phase IN ('WAIT','PARTIAL') "
             "ORDER BY order_uid ASC",
             (trading_day,),
         ).fetchall()

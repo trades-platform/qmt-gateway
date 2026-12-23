@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Literal
+from typing import Any, Literal
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import AccountRiskConfig, RiskConfig
@@ -14,6 +14,8 @@ from qmt_gateway.constants import (
     E_ACCOUNT_NOT_READY,
     E_AGENT_DEGRADED,
     E_AGENT_OFFLINE,
+    E_ALLOC_FROZEN,
+    E_ALLOC_QTY,
     E_BUSY,
     E_DEADLINE_EXCEEDED,
     E_MANUAL_RESOLVED,
@@ -40,7 +42,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.alerts import AlertSink
-from qmt_gateway.core.allocation import AllocationEngine
+from qmt_gateway.core.allocation import CASH_SYMBOL, AllocationEngine
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -182,6 +184,7 @@ class RiskDecision:
     notional_e4: int = 0
     code: str | None = None
     msg: str = ""
+    credit_decision: Any | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +262,9 @@ class RiskEngine:
         self._alerts = alerts
         self._allocation = allocation
         self._ops_journal = ops_journal
+        self._credit_admission_checker: Callable[[AccountRef, NormalizedOrder, QuoteSnapshot | None], Any] | None = (
+            None
+        )
 
         self.today: str = self._clock.trading_day()
         self.count_buy_to_return_in_daily_buy: bool = config.count_buy_to_return_in_daily_buy
@@ -317,6 +323,12 @@ class RiskEngine:
             self._allocation = allocation
         if ops_journal is not None:
             self._ops_journal = ops_journal
+
+    def bind_credit_admission_checker(
+        self,
+        checker: Callable[[AccountRef, NormalizedOrder, QuoteSnapshot | None], Any],
+    ) -> None:
+        self._credit_admission_checker = checker
 
     def load_switches_from_db(self) -> None:
         self.switches.clear()
@@ -781,11 +793,64 @@ class RiskEngine:
         if not owner_b.allow(now_m):
             raise GatewayError(E_RISK_RATE, f"owner order rate limit exceeded: {norm.strategy_id}")
 
+        # Shared CREDIT admission gate MUST run BEFORE the NON_TRADE early return (§7) so
+        # DIRECT_REPAY(32) can NEVER bypass credit blocks, lock, owner 4D, headroom, or maint ratio checks.
+        credit_dec: Any | None = None
+        is_shared_credit_active = False
+        if self._strategy_registry is not None:
+            aa_pre = self._strategy_registry.generation.alloc_accounts.get(acct.account_id)
+            if aa_pre is not None and aa_pre.account_type == "CREDIT" and aa_pre.state == "ACTIVE":
+                is_shared_credit_active = True
+                # Preserve HEAD allocation.py:590 alloc_freeze check (incl. RESTORE_DEFERRED) before NON_TRADE & 6c
+                if self._allocation is not None:
+                    if norm.biz is OrderBiz.DIRECT_REPAY:
+                        frozen_cash = self._allocation.effective_frozen_sides(acct.account_id, CASH_SYMBOL)
+                        if frozen_cash:
+                            return RiskDecision(
+                                ok=False,
+                                ref_price_e4=0,
+                                notional_e4=norm.amount_e4 or 0,
+                                code=E_ALLOC_FROZEN,
+                                msg=f"allocation frozen for {acct.account_id}/{CASH_SYMBOL} (DIRECT_REPAY)",
+                            )
+                    elif norm.side in self._allocation.effective_frozen_sides(acct.account_id, norm.symbol):
+                        return RiskDecision(
+                            ok=False,
+                            ref_price_e4=0,
+                            notional_e4=norm.price_e4 * norm.qty,
+                            code=E_ALLOC_FROZEN,
+                            msg=f"allocation frozen for {acct.account_id}/{norm.symbol} ({norm.side.value})",
+                        )
+                if self._credit_admission_checker is None:
+                    return RiskDecision(
+                        ok=False,
+                        ref_price_e4=0,
+                        notional_e4=norm.amount_e4 or 0,
+                        code=E_ACCOUNT_NOT_READY,
+                        msg="shared CREDIT admission checker not bound",
+                    )
+                credit_dec = self._credit_admission_checker(acct, norm, quote)
+                if credit_dec is None or not credit_dec.ok:
+                    return RiskDecision(
+                        ok=False,
+                        ref_price_e4=0,
+                        notional_e4=norm.amount_e4 or (norm.price_e4 * norm.qty),
+                        code=credit_dec.code if credit_dec is not None else E_ACCOUNT_NOT_READY,
+                        msg=(credit_dec.msg or "credit admission rejected")
+                        if credit_dec is not None
+                        else "credit admission rejected",
+                        credit_decision=credit_dec,
+                    )
+
         # NON_TRADE (RETURN_STOCK, DIRECT_REPAY): governed only by pause switch (rule 1) and
-        # rate limit (rule 2), exempting rule 10 (max_open_orders) so repay/return stock is never
-        # blocked when open orders are at cap (PM ruling on Opus P2-11).
+        # rate limit (rule 2) on non-shared accounts, and additionally by credit admission above on shared CREDIT.
         if norm.risk_class is RiskClass.NON_TRADE:
-            return RiskDecision(ok=True, ref_price_e4=0, notional_e4=norm.amount_e4 or 0)
+            return RiskDecision(
+                ok=True,
+                ref_price_e4=0,
+                notional_e4=norm.amount_e4 or 0,
+                credit_decision=credit_dec,
+            )
 
         # Rule 3: Symbol blacklist (global U account)
         if norm.symbol in self.global_blacklist or norm.symbol in rc.blacklist:
@@ -859,24 +924,37 @@ class RiskEngine:
             aa = self._strategy_registry.generation.alloc_accounts.get(acct.account_id)
             if aa is not None and aa.state == "ACTIVE":
                 phys_qty = self.cache.position_total_qty(acct.account_id, norm.symbol)
-                alloc_ok, alloc_code, alloc_msg = self._allocation.check_pretrade(
-                    account_id=acct.account_id,
-                    owner=norm.strategy_id,
-                    symbol=norm.symbol,
-                    side=norm.side,
-                    qty=norm.qty,
-                    ref_price_e4=ref_px,
-                    fee_ver=aa.fee_ver,
-                    phys_total_qty=phys_qty,
-                )
-                if not alloc_ok:
-                    return RiskDecision(
-                        ok=False,
+                if is_shared_credit_active:
+                    # §7: 6b replaced by §5.3 credit admission above; keep 6c odd-lot check for 34/31 only
+                    if norm.biz in (OrderBiz.COLLATERAL_SELL, OrderBiz.SELL_TO_REPAY):
+                        rem = norm.qty % 100
+                        if rem != 0 and phys_qty is not None and rem != (phys_qty % 100):
+                            return RiskDecision(
+                                ok=False,
+                                ref_price_e4=ref_px,
+                                notional_e4=ord_notional,
+                                code=E_ALLOC_QTY,
+                                msg=f"odd-lot sell {rem} must match physical account odd-lot {phys_qty % 100}",
+                            )
+                else:
+                    alloc_ok, alloc_code, alloc_msg = self._allocation.check_pretrade(
+                        account_id=acct.account_id,
+                        owner=norm.strategy_id,
+                        symbol=norm.symbol,
+                        side=norm.side,
+                        qty=norm.qty,
                         ref_price_e4=ref_px,
-                        notional_e4=ord_notional,
-                        code=alloc_code,
-                        msg=alloc_msg,
+                        fee_ver=aa.fee_ver,
+                        phys_total_qty=phys_qty,
                     )
+                    if not alloc_ok:
+                        return RiskDecision(
+                            ok=False,
+                            ref_price_e4=ref_px,
+                            notional_e4=ord_notional,
+                            code=alloc_code,
+                            msg=alloc_msg,
+                        )
 
         cur = self.state.get(acct.account_id, ZERO_CONTRIB)
         s_cur = self.strategy_state.get(norm.strategy_id, ZERO_CONTRIB)
@@ -958,7 +1036,7 @@ class RiskEngine:
                 msg=f"strategy open_orders {s_cur.open_orders + 1} > max {s_lim.max_open_orders}",
             )
 
-        return RiskDecision(ok=True, ref_price_e4=ref_px, notional_e4=ord_notional)
+        return RiskDecision(ok=True, ref_price_e4=ref_px, notional_e4=ord_notional, credit_decision=credit_dec)
 
     @staticmethod
     def _resolve_ref_price_e4(
