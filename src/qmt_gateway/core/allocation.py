@@ -1958,7 +1958,7 @@ class AllocationEngine:
         c = self.db.conn
         failures: list[str] = []
 
-        # ---- Check 1: Ledger (alloc_owners / alloc_pos) == SUM(alloc_journal) ----
+        # ---- Check 1: Ledger (alloc_owners / alloc_pos) == SUM(alloc_journal) [+ SUM(alloc_credit_leg)] ----
         owner_cash: dict[tuple[str, str], int] = {
             (str(r[0]), str(r[1])): int(r[2])
             for r in c.execute("SELECT account_id, owner, cash_e4 FROM alloc_owners")
@@ -1969,12 +1969,20 @@ class AllocationEngine:
                 "SELECT account_id, owner, SUM(cash_delta_e4) FROM alloc_journal GROUP BY account_id, owner"
             )
         }
-        for key in sorted(set(owner_cash) | set(jrn_cash)):
+        credit_leg_cash: dict[tuple[str, str], int] = {
+            (str(r[0]), str(r[1])): int(r[2] or 0)
+            for r in c.execute(
+                "SELECT account_id, owner, SUM(cash_delta_e4) FROM alloc_credit_leg "
+                "WHERE owner IS NOT NULL GROUP BY account_id, owner"
+            )
+        }
+        for key in sorted(set(owner_cash) | set(jrn_cash) | set(credit_leg_cash)):
+            expected_cash = jrn_cash.get(key, 0) + credit_leg_cash.get(key, 0)
             if key not in owner_cash:
-                failures.append(f"check1: journal owner {key} missing from alloc_owners")
-            elif owner_cash[key] != jrn_cash.get(key, 0):
+                failures.append(f"check1: journal/credit owner {key} missing from alloc_owners")
+            elif owner_cash[key] != expected_cash:
                 failures.append(
-                    f"check1: alloc_owners{key}.cash_e4={owner_cash[key]} != journal_sum={jrn_cash.get(key, 0)}"
+                    f"check1: alloc_owners{key}.cash_e4={owner_cash[key]} != ledger_sum={expected_cash}"
                 )
 
         pos_map: dict[tuple[str, str, str], tuple[int, int, int]] = {
@@ -2048,10 +2056,16 @@ class AllocationEngine:
             if uid not in alloc_uids:
                 failures.append(f"check5: FILL journal row references non-alloc order_uid={uid}")
 
-        # ---- Check 4: FILL intra-row identity ----
-        order_sides: dict[int, str] = {
-            int(r[0]): str(r[1]) for r in c.execute("SELECT order_uid, side FROM orders WHERE fee_ver IS NOT NULL")
+        # ---- Check 4: FILL intra-row identity (STOCK BUY/SELL + CREDIT 33/27/34/31) ----
+        order_meta: dict[int, tuple[str, str, str | None]] = {
+            int(r[0]): (str(r[1]), str(r[2]), str(r[3]) if r[3] is not None else None)
+            for r in c.execute("SELECT order_uid, side, biz, credit_terms_json FROM orders WHERE fee_ver IS NOT NULL")
         }
+        posted_net_gen: dict[int, int] = {
+            int(r[0]): int(r[1])
+            for r in c.execute("SELECT order_uid, net_generated_e4 FROM alloc_order_posted")
+        }
+        sell_repay_jrn_totals: dict[int, tuple[int, int, int]] = {}
         for r in c.execute(
             "SELECT jid, order_uid, qty_delta, cash_delta_e4, fill_qty_delta, principal_delta_e4, fee_delta_e4 "
             "FROM alloc_journal WHERE kind = 'FILL'"
@@ -2059,8 +2073,29 @@ class AllocationEngine:
             jid = int(r[0])
             uid = int(r[1])
             q_d, c_d, fq_d, pr_d, f_d = int(r[2]), int(r[3]), int(r[4]), int(r[5]), int(r[6])
-            side_s = order_sides.get(uid)
-            if side_s == "BUY":
+            meta_row = order_meta.get(uid)
+            if meta_row is None:
+                failures.append(f"check4: FILL jid={jid} references unknown alloc order {uid}")
+                continue
+            side_s, biz_s, terms_s = meta_row
+            if biz_s == "MARGIN_BUY":
+                fee_mode = "CASH"
+                if terms_s:
+                    try:
+                        tm = json.loads(terms_s)
+                        if isinstance(tm, dict) and tm.get("fee_mode") == "FINANCED":
+                            fee_mode = "FINANCED"
+                    except ValueError:
+                        pass
+                exp_c = 0 if fee_mode == "FINANCED" else -f_d
+                if c_d != exp_c or q_d != fq_d:
+                    failures.append(f"check4: MARGIN_BUY FILL jid={jid} identity mismatch (cash={c_d} vs {exp_c})")
+            elif biz_s == "SELL_TO_REPAY":
+                if q_d != -fq_d:
+                    failures.append(f"check4: SELL_TO_REPAY FILL jid={jid} qty mismatch ({q_d} vs -{fq_d})")
+                prev_c, prev_pr, prev_f = sell_repay_jrn_totals.get(uid, (0, 0, 0))
+                sell_repay_jrn_totals[uid] = (prev_c + c_d, prev_pr + pr_d, prev_f + f_d)
+            elif side_s == "BUY":
                 if c_d != -(pr_d + f_d) or q_d != fq_d:
                     failures.append(
                         f"check4: BUY FILL jid={jid} identity mismatch "
@@ -2074,6 +2109,20 @@ class AllocationEngine:
                     )
             else:
                 failures.append(f"check4: FILL jid={jid} invalid order side {side_s!r}")
+
+        for uid, (sum_c, sum_pr, sum_f) in sorted(sell_repay_jrn_totals.items()):
+            net_total = sum_pr - sum_f
+            net_gen = posted_net_gen.get(uid, 0)
+            if sum_c + net_gen != net_total or sum_c != min(0, net_total) or net_gen != max(0, net_total):
+                failures.append(
+                    f"check4: SELL_TO_REPAY order {uid} two-leg mismatch "
+                    f"(cash={sum_c}, net_gen={net_gen}, net={net_total})"
+                )
+
+        # ---- CREDIT checks 1..8 (§6.4, no-op on STOCK-only DBs) ----
+        from qmt_gateway.core.credit_allocation import run_credit_self_audit
+
+        failures.extend(run_credit_self_audit(c))
 
         ok = not failures
         if not ok and enter_safe_mode_on_failure:
