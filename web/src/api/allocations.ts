@@ -67,6 +67,79 @@ export interface AllocFreezeView {
   ts_us: number;
 }
 
+export interface AllocCreditLockView {
+  kind: "ORDER" | "ADMIN";
+  holder_order_uid: number | null;
+  admin_request_id: string | null;
+  acquired_us: number;
+}
+
+export interface AllocCreditBlockView {
+  reason: string;
+  scope_key: string;
+  severity: "TRANSIENT" | "MANUAL";
+  blocked_ops: string[];
+  evidence_key: string;
+  actor: string;
+  ts_us: number;
+}
+
+export interface AllocCreditContractView {
+  contract_key: string;
+  owner: string | null;
+  symbol: string;
+  open_day: string | null;
+  due_day: string | null;
+  state: "OPEN" | "CLOSED" | "DISPUTED";
+  principal_e4: number;
+  interest_e4: number;
+  fee_e4: number;
+  margin_bp: number | null;
+  version: number;
+  last_fact_id: number;
+}
+
+export interface AllocCreditOwnerView {
+  fin_limit_e4: number | null;
+  principal_debt_e4: number | null;
+  interest_e4: number | null;
+  fee_e4: number | null;
+  pending_net_e4: number | null;
+  free_limit_e4: number | null;
+  cover_e4: number | null;
+}
+
+export interface AllocCreditAccountView {
+  fin_quota_available_e4: number | null;
+  available_margin_e4: number | null;
+  maintenance_ratio_bp: number | null;
+}
+
+export interface AllocCreditUnassignedView {
+  u_cash_e4: number | null;
+  u_limit_e4: number | null;
+  u_principal_e4: number | null;
+  u_interest_e4: number | null;
+  u_fee_e4: number | null;
+  missing_compact_ids: string[];
+}
+
+export interface AllocCreditSummaryView {
+  stage: "S0" | "S1" | null;
+  debt_owner: string | null;
+  risk_rev: number;
+  caps_version: number;
+  snapshot_key: string | null;
+  ready: boolean;
+  lock: AllocCreditLockView | null;
+  blocks: AllocCreditBlockView[];
+  block_reasons: string[];
+  contracts: AllocCreditContractView[];
+  owners: Record<string, AllocCreditOwnerView>;
+  account: AllocCreditAccountView;
+  unassigned: AllocCreditUnassignedView;
+}
+
 export interface AccountAllocationsResp {
   account_id: string;
   enabled: boolean;
@@ -80,6 +153,7 @@ export interface AccountAllocationsResp {
   unassigned: AllocUnassignedView | null;
   deficits: AllocDeficitView[];
   freezes: AllocFreezeView[];
+  credit?: AllocCreditSummaryView | null;
 }
 
 export const allocationsApi = {
@@ -283,6 +357,80 @@ export const allocationsApi = {
     request<Record<string, unknown>>(
       "PUT",
       `/accounts/${encodeURIComponent(acc)}/allocations/config`,
+      body,
+    ).then((r) => r.data),
+
+  creditContracts: (
+    acc: string,
+    params?: { owner?: string; include_closed?: boolean },
+    signal?: AbortSignal,
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.owner) qs.set("owner", params.owner);
+    if (params?.include_closed) qs.set("include_closed", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request<{ items: AllocCreditContractView[] }>(
+      "GET",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/contracts${suffix}`,
+      undefined,
+      signal,
+    ).then((r) => r.data);
+  },
+
+  creditLimitTransfer: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      from_owner: string;
+      to_owner: string;
+      amount_e4: number;
+      expected_risk_rev?: number | null;
+      expected_snapshot_key?: string | null;
+      actor: string;
+      note?: string | null;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/limit-transfer`,
+      body,
+    ).then((r) => r.data),
+
+  creditUnblock: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      reason: string;
+      scope_key: string;
+      expected_risk_rev?: number | null;
+      expected_snapshot_key?: string | null;
+      actor: string;
+      note?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/unblock`,
+      body,
+    ).then((r) => r.data),
+
+  creditSwitchDebtOwner: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      new_debt_owner: string | null;
+      expected_risk_rev?: number | null;
+      expected_snapshot_key?: string | null;
+      actor: string;
+      note?: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/debt-owner`,
       body,
     ).then((r) => r.data),
 };

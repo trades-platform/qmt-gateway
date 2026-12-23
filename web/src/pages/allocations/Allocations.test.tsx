@@ -5,6 +5,7 @@ import type { AccountAllocationsResp, AllocOwnerView } from "../../api/allocatio
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
 import {
+  bpToPctLabel,
   buildOwnerSelectOptions,
   computeBatchTargetPlan,
   computePositionMarketValueE4,
@@ -12,6 +13,7 @@ import {
   e4ToYuanInput,
   executeBatchTransfers,
   formatFeeScheduleOption,
+  maintRatioTone,
   ppmToWanLabel,
   signedYuanToE4,
   summarizeUnassignedPositions,
@@ -533,5 +535,193 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(batchHtml).toContain("红利低波（s1）");
+  });
+
+  it("C4b：bpToPctLabel 与四线维保色阶边界（null 显示待核实，严禁强转 0）", () => {
+    expect(bpToPctLabel(15000)).toBe("150.00%");
+    expect(bpToPctLabel(13050)).toBe("130.50%");
+    expect(bpToPctLabel(0)).toBe("0.00%");
+    expect(bpToPctLabel(null)).toBe("待核实");
+    expect(bpToPctLabel(undefined)).toBe("待核实");
+
+    expect(maintRatioTone(null)).toBe("unknown");
+    expect(maintRatioTone(14999)).toBe("danger");
+    expect(maintRatioTone(15000)).toBe("warn");
+    expect(maintRatioTone(15999)).toBe("warn");
+    expect(maintRatioTone(16000)).toBe("ok");
+  });
+
+  it("C4b：STOCK 账户不渲染任何两融面板、扩展列或融资额度选项（零回归）", () => {
+    const stockHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{ ...SAMPLE_ALLOC, credit: null }}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(stockHtml).not.toContain("两融融资共享概览");
+    expect(stockHtml).not.toContain("两融阻断清单");
+    expect(stockHtml).not.toContain("已分融资额度（元）");
+    expect(stockHtml).not.toContain("融资合约台账");
+
+    const stockXferHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="transfer"
+        alloc={{ ...SAMPLE_ALLOC, credit: null }}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(stockXferHtml).not.toContain('value="fin_limit"');
+  });
+
+  it("C4b：CREDIT 账户完整渲染概览卡片（空值待核实）、四线维保、阻断卡片、扩展成员列、合约表与融资额度划拨", () => {
+    const creditAlloc: AccountAllocationsResp = {
+      ...SAMPLE_ALLOC,
+      account_id: "acc_credit",
+      owners: [
+        { ...SAMPLE_ALLOC.owners[0]!, display_name: "核心融资策略" },
+        { ...SAMPLE_ALLOC.owners[1]!, display_name: "担保品策略" },
+      ],
+      credit: {
+        stage: "S1",
+        debt_owner: "s1",
+        risk_rev: 7,
+        caps_version: 2,
+        snapshot_key: "snap-c4b-1",
+        ready: true,
+        lock: { kind: "ORDER", holder_order_uid: 42, admin_request_id: null, acquired_us: 100 },
+        blocks: [
+          {
+            reason: "NO_REPAY_EXIT",
+            scope_key: "*",
+            severity: "TRANSIENT",
+            blocked_ops: ["27"],
+            evidence_key: "ev-1",
+            actor: "system",
+            ts_us: 101,
+          },
+        ],
+        block_reasons: ["NO_REPAY_EXIT"],
+        contracts: [
+          {
+            contract_key: "K-2026-01",
+            owner: "s1",
+            symbol: "600519.SH",
+            open_day: "20261221",
+            due_day: "20270621",
+            state: "OPEN",
+            principal_e4: 400_000_000,
+            interest_e4: 1_200_000,
+            fee_e4: 50_000,
+            margin_bp: 10000,
+            version: 1,
+            last_fact_id: 3,
+          },
+        ],
+        owners: {
+          s1: {
+            fin_limit_e4: 1_000_000_000,
+            principal_debt_e4: 400_000_000,
+            interest_e4: 1_200_000,
+            fee_e4: 50_000,
+            pending_net_e4: 0,
+            free_limit_e4: 600_000_000,
+            cover_e4: 598_750_000,
+          },
+          s2: {
+            fin_limit_e4: 0,
+            principal_debt_e4: null,
+            interest_e4: null,
+            fee_e4: null,
+            pending_net_e4: null,
+            free_limit_e4: 0,
+            cover_e4: null,
+          },
+        },
+        account: {
+          fin_quota_available_e4: 1_500_000_000,
+          available_margin_e4: null, // null -> 待核实
+          maintenance_ratio_bp: 14500, // < 15000 -> danger 低于阻断线
+        },
+        unassigned: {
+          u_cash_e4: 500_000_000,
+          u_limit_e4: 1_000_000_000,
+          u_principal_e4: 0,
+          u_interest_e4: 0,
+          u_fee_e4: 0,
+          missing_compact_ids: [],
+        },
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_credit"]}
+        selectedAcc="acc_credit"
+        onSelectAcc={NOOP}
+        data={creditAlloc}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(html).toContain("两融融资共享概览");
+    expect(html).toContain("S1 单主体 · 已就绪");
+    expect(html).toContain("券商当前可融（元）");
+    expect(html).toContain("150,000.00");
+    expect(html).toContain("可用保证金（元）");
+    expect(html).toContain("待核实");
+    expect(html).toContain("145.00%");
+    expect(html).toContain("低于阻断线");
+    expect(html).toContain("风险版本 v7");
+    expect(html).toContain("订单锁 #42");
+    expect(html).toContain("核心融资策略（s1）");
+    expect(html).toContain("两融阻断清单 (1)");
+    expect(html).toContain("缺少可用还款出口（禁止融资买入）（NO_REPAY_EXIT）");
+    expect(html).toContain("解除阻断");
+    expect(html).toContain("已分融资额度（元）");
+    expect(html).toContain("保证金覆盖（元）");
+    expect(html).toContain("融资合约台账 (1)");
+    expect(html).toContain("K-2026-01");
+    expect(html).toContain("未结清");
+
+    const xferHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_credit"
+        kind="transfer"
+        alloc={creditAlloc}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(xferHtml).toContain('<option value="fin_limit">融资额度（元）</option>');
+
+    const unblockHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_credit"
+        kind="credit_unblock"
+        alloc={creditAlloc}
+        feeSchedules={[]}
+        preset={{ creditReason: "NO_REPAY_EXIT", creditScopeKey: "*" }}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(unblockHtml).toContain("解除两融阻断 (CAS)");
+    expect(unblockHtml).toContain("当前 v7");
   });
 });

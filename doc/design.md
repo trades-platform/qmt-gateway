@@ -2808,10 +2808,10 @@ class GatewayService:
     async def alloc_corp_action_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账公司行为（v3）
     async def alloc_unfreeze_web(self, account_id: str, *, symbol: str, reason: FreezeReason, request_id: str, actor: str, note: str = "") -> dict[str, Any]: ...  # 分账按原因解冻（v3）
     async def alloc_settle_order_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账订单人工核销（v3）
-    def alloc_credit_contracts_web(self, account_id: str, *, owner: str | None = None, include_closed: bool = False) -> list[dict[str, Any]]: ...  # 信用合约列表（C4a）
-    def alloc_credit_limit_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用融资额度划拨（C4a）
-    def alloc_credit_unblock_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用阻断 CAS 解除（C4a）
-    def alloc_credit_switch_debt_owner_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用 S1 负债主切换（C4a）
+    def alloc_credit_contracts_web(self, account_id: str, *, owner: str | None = None, include_closed: bool = False) -> list[dict[str, Any]]: ...  # 信用合约列表（SCHEMA_VERSION=1，C4a）
+    def alloc_credit_limit_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用融资额度划拨（SCHEMA_VERSION=1，C4a）
+    def alloc_credit_unblock_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用阻断 CAS 解除（SCHEMA_VERSION=1，C4a）
+    def alloc_credit_switch_debt_owner_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用 S1 负债主切换（SCHEMA_VERSION=1，C4a）
     def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
     def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
     def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）

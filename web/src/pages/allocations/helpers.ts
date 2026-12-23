@@ -2,10 +2,92 @@
 
 import type { AllocOwnerView, AllocUnassignedPosView } from "../../api/allocations";
 import type { FeeScheduleView } from "../../api/strategies";
+import { fmtE4 } from "../../lib/format";
 import { formatStrategyLabel } from "../strategies/helpers";
 
 export const UNASSIGNED_OWNER = "UNASSIGNED";
 export const UNASSIGNED_OPTION_LABEL = "未归属余量（手工/新入金）";
+export const CREDIT_PENDING_LABEL = "待核实";
+
+/** 维保基点（bp，10000 = 100.00%）→ 中文百分比文案；未知或非安全整数返回「待核实」（纯整数运算，无浮点误差）。 */
+export function bpToPctLabel(bp: number | null | undefined): string {
+  if (bp === null || bp === undefined || !Number.isSafeInteger(bp)) {
+    return CREDIT_PENDING_LABEL;
+  }
+  const neg = bp < 0;
+  const a = Math.abs(bp);
+  const intPart = Math.trunc(a / 100);
+  const fracPart = String(a % 100).padStart(2, "0");
+  return `${neg ? "-" : ""}${intPart}.${fracPart}%`;
+}
+
+/** e4 金额格式化，null/undefined/非安全整数返回「待核实」（严禁强转 0）。 */
+export function fmtE4OrPending(v: number | null | undefined, dp = 2): string {
+  if (v === null || v === undefined || !Number.isSafeInteger(v)) {
+    return CREDIT_PENDING_LABEL;
+  }
+  return fmtE4(v, dp);
+}
+
+/** 四线维持担保比例色阶（< blockBp 危险红，< warnBp 预警黄，>= warnBp 正常绿，未知灰）。 */
+export function maintRatioTone(
+  bp: number | null | undefined,
+  blockBp = 15000,
+  warnBp = 16000,
+): "ok" | "warn" | "danger" | "unknown" {
+  if (bp === null || bp === undefined || !Number.isSafeInteger(bp)) {
+    return "unknown";
+  }
+  if (bp < blockBp) return "danger";
+  if (bp < warnBp) return "warn";
+  return "ok";
+}
+
+const CREDIT_BLOCK_REASON_ZH: Record<string, string> = {
+  CREDIT_STALE: "信用快照陈旧或字段溢出",
+  DEBT_DRIFT: "负债合约漂移",
+  QUOTA_DRIFT: "融资额度漂移",
+  MAINT_WARN: "维持担保比例预警",
+  MAINT_BLOCK: "维持担保比例低于阻断线",
+  MAINT_EMERGENCY: "维持担保比例跌破紧急线",
+  SLO_PRESENT: "检测到融券业务/负债",
+  EXTERNAL_ACTIVITY: "检测到外部信用活动",
+  FLOW_GAP: "资金流水水位缺口",
+  REPAY_CONFLICT: "还款待核冲突",
+  CONTRACT_DISPUTED: "融资合约结清争议",
+  DUE_SOON: "融资合约临近到期",
+  NO_REPAY_EXIT: "缺少可用还款出口（禁止融资买入）",
+  FORCED_LIQUIDATION: "疑似券商强制平仓",
+  RESTORE_PENDING: "备份恢复待核对",
+  MANUAL: "人工手动阻断",
+};
+
+export function creditBlockReasonLabel(reason: string): string {
+  return CREDIT_BLOCK_REASON_ZH[reason] ? `${CREDIT_BLOCK_REASON_ZH[reason]}（${reason}）` : reason;
+}
+
+export function creditStageLabel(stage: "S0" | "S1" | null, ready: boolean): {
+  label: string;
+  tone: "ok" | "warn" | "default";
+} {
+  if (stage === "S1") {
+    return ready ? { label: "S1 单主体 · 已就绪", tone: "ok" } : { label: "S1 单主体 · 待核实", tone: "warn" };
+  }
+  if (stage === "S0") {
+    return { label: "S0 影子观察", tone: "warn" };
+  }
+  return { label: "默认关闭", tone: "default" };
+}
+
+export function creditContractStateLabel(state: string): {
+  label: string;
+  tone: "ok" | "warn" | "danger" | "default";
+} {
+  if (state === "OPEN") return { label: "未结清", tone: "warn" };
+  if (state === "CLOSED") return { label: "已结清", tone: "ok" };
+  if (state === "DISPUTED") return { label: "争议待核", tone: "danger" };
+  return { label: state, tone: "default" };
+}
 
 const E4 = 10000;
 const E4_BIG = 10000n;

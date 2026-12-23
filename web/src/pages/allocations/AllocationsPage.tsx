@@ -13,10 +13,24 @@ import { Tag } from "../../ui/Tag";
 import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
 import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
 import {
+  bpToPctLabel,
   computePositionMarketValueE4,
+  creditBlockReasonLabel,
+  creditContractStateLabel,
+  creditStageLabel,
+  fmtE4OrPending,
+  maintRatioTone,
   summarizeUnassignedPositions,
   sumPositiveOwnerCashE4,
 } from "./helpers";
+
+export interface AllocActionPreset {
+  sid?: string;
+  symbol?: string;
+  reason?: AllocFreezeView["reason"];
+  creditReason?: string;
+  creditScopeKey?: string;
+}
 
 export interface AllocationsViewProps {
   accounts: string[];
@@ -28,7 +42,7 @@ export interface AllocationsViewProps {
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
-  onOpenAction: (kind: AllocDialogKind, preset?: { sid?: string; symbol?: string; reason?: AllocFreezeView["reason"] }) => void;
+  onOpenAction: (kind: AllocDialogKind, preset?: AllocActionPreset) => void;
 }
 
 export function AllocationsView({
@@ -45,6 +59,7 @@ export function AllocationsView({
 }: AllocationsViewProps): ReactNode {
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
   const ownerNameBySid = new Map((data?.owners ?? []).map((o) => [o.owner, o.display_name ?? null]));
+  const credit = data?.credit ?? null;
   const positiveClaimsCashE4 = data ? sumPositiveOwnerCashE4(data.owners) : 0;
   const unassignedPos = data?.unassigned?.positions ?? [];
   const unassignedPosSummary = summarizeUnassignedPositions(unassignedPos);
@@ -131,6 +146,121 @@ export function AllocationsView({
             </>
           )}
         </div>
+      )}
+
+      {/* 两融共享概览与阻断清单（仅 CREDIT 账户显示，STOCK 保持 100% 不变） */}
+      {data && credit && (
+        <>
+          <div className="panel">
+            <div className="panel-head">
+              <span className="title">两融融资共享概览</span>
+              <Tag tone={creditStageLabel(credit.stage, credit.ready).tone}>
+                {creditStageLabel(credit.stage, credit.ready).label}
+              </Tag>
+            </div>
+            <div className="panel-body">
+              <div className="b10-alloc-tiles">
+                <div className="b10-alloc-tile">
+                  <span className="b10-alloc-tile-label">券商当前可融（元）</span>
+                  <strong className="b10-alloc-tile-val mono">
+                    {fmtE4OrPending(credit.account.fin_quota_available_e4)}
+                  </strong>
+                  <span className="b10-alloc-tile-sub">未分配融资额度 {fmtE4OrPending(credit.unassigned.u_limit_e4)}</span>
+                </div>
+                <div className="b10-alloc-tile">
+                  <span className="b10-alloc-tile-label">可用保证金（元）</span>
+                  <strong className="b10-alloc-tile-val mono">
+                    {fmtE4OrPending(credit.account.available_margin_e4)}
+                  </strong>
+                  <span className="b10-alloc-tile-sub">能力版本 v{credit.caps_version}</span>
+                </div>
+                <div className="b10-alloc-tile">
+                  <span className="b10-alloc-tile-label">账户维持担保比例</span>
+                  <strong className="b10-alloc-tile-val mono">
+                    {bpToPctLabel(credit.account.maintenance_ratio_bp)}
+                  </strong>
+                  <span className="b10-alloc-tile-sub">
+                    <Tag tone={maintRatioTone(credit.account.maintenance_ratio_bp)}>
+                      {credit.account.maintenance_ratio_bp === null
+                        ? "待核实"
+                        : credit.account.maintenance_ratio_bp < 15000
+                          ? "低于阻断线"
+                          : credit.account.maintenance_ratio_bp < 16000
+                            ? "预警区间"
+                            : "正常"}
+                    </Tag>
+                  </span>
+                </div>
+                <div className="b10-alloc-tile">
+                  <span className="b10-alloc-tile-label">风险版本 / 单飞锁 / 融资债务主</span>
+                  <strong className="b10-alloc-tile-val mono">
+                    风险版本 v{credit.risk_rev} ·{" "}
+                    {credit.lock === null
+                      ? "锁空闲"
+                      : credit.lock.kind === "ORDER"
+                        ? `订单锁 #${credit.lock.holder_order_uid ?? "-"}`
+                        : "管理锁"}
+                  </strong>
+                  <span className="b10-alloc-tile-sub mono">
+                    融资债务主：
+                    {credit.debt_owner
+                      ? formatStrategyLabel(credit.debt_owner, ownerNameBySid.get(credit.debt_owner))
+                      : "未指定"}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {credit.blocks.length > 0 && (
+            <div className="panel">
+              <div className="panel-head">
+                <span className="title">两融阻断清单 ({credit.blocks.length}) — 按原因显式 CAS 解除</span>
+              </div>
+              <div className="panel-body">
+                <table className="b10-table">
+                  <thead>
+                    <tr>
+                      <th>阻断原因</th>
+                      <th>严重级</th>
+                      <th>作用范围</th>
+                      <th>受限业务</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {credit.blocks.map((b, i) => (
+                      <tr key={`${b.reason}-${b.scope_key}-${i}`}>
+                        <td>
+                          <Tag tone={b.severity === "MANUAL" ? "danger" : "warn"}>
+                            {creditBlockReasonLabel(b.reason)}
+                          </Tag>
+                        </td>
+                        <td>{b.severity === "MANUAL" ? "人工解除" : "暂态阻断"}</td>
+                        <td className="mono">{b.scope_key === "*" ? "全账户 (*)" : b.scope_key}</td>
+                        <td className="mono">{b.blocked_ops.join(", ")}</td>
+                        <td>
+                          <Button
+                            size="sm"
+                            disabled={safeMode}
+                            onClick={() =>
+                              onOpenAction("credit_unblock", {
+                                creditReason: b.reason,
+                                creditScopeKey: b.scope_key,
+                              })
+                            }
+                          >
+                            解除阻断
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* 隔离负账缺口区（严禁抵消正向认领！） */}
@@ -333,75 +463,150 @@ export function AllocationsView({
                   <th>状态</th>
                   <th>资金 (总额 / 占用 / 可用)</th>
                   <th>浮盈 (QuoteHub)</th>
+                  {credit && (
+                    <>
+                      <th className="b10-num">已分融资额度（元）</th>
+                      <th className="b10-num">融资本金（元）</th>
+                      <th className="b10-num">应付利息（元）</th>
+                      <th className="b10-num">其他费用（元）</th>
+                      <th className="b10-num">待核还款（元）</th>
+                      <th className="b10-num">保证金覆盖（元）</th>
+                    </>
+                  )}
                   <th>持仓明细 (total / sellable / today_buy / reserved / cost / 浮盈)</th>
                   <th>成员管理</th>
                 </tr>
               </thead>
               <tbody>
-                {data.owners.map((o) => (
-                  <tr key={o.owner}>
-                    <td className="mono">
-                      <strong>{formatStrategyLabel(o.owner, o.display_name)}</strong>
-                    </td>
-                    <td>
-                      <Tag tone={o.state === "ACTIVE" ? "ok" : "unknown"}>{o.state}</Tag>
-                      {o.trade_suspended && <Tag tone="warn">suspended</Tag>}
-                    </td>
-                    <td className="mono">
-                      {fmtE4(o.cash_e4)} / {fmtE4(o.reserved_cash_e4)} / <strong>{fmtE4(o.free_cash_e4)}</strong>
-                    </td>
-                    <td className="mono">
-                      {fmtE4(o.unrealized_pnl_e4)}{" "}
-                      {o.pnl_stale && <Tag tone="warn">stale</Tag>}
-                    </td>
-                    <td className="mono">
-                      {o.positions.length === 0 ? (
-                        <span className="muted">无持仓</span>
-                      ) : (
-                        o.positions.map((p) => {
-                          const todayBuy = Math.max(0, p.total_qty - p.sellable_qty);
-                          return (
-                            <div key={p.symbol}>
-                              {p.symbol}: {fmtInt(p.total_qty)} / {fmtInt(p.sellable_qty)} / +{fmtInt(todayBuy)} /{" "}
-                              {fmtInt(p.reserved_sell_qty)} / 成本 {fmtE4(p.cost_e4)} / 浮盈 {fmtE4(p.unrealized_pnl_e4)}{" "}
-                              {p.pnl_stale && <Tag tone="warn">stale</Tag>}
-                            </div>
-                          );
-                        })
+                {data.owners.map((o) => {
+                  const oc = credit ? credit.owners[o.owner] : undefined;
+                  return (
+                    <tr key={o.owner}>
+                      <td className="mono">
+                        <strong>{formatStrategyLabel(o.owner, o.display_name)}</strong>
+                      </td>
+                      <td>
+                        <Tag tone={o.state === "ACTIVE" ? "ok" : "unknown"}>{o.state}</Tag>
+                        {o.trade_suspended && <Tag tone="warn">suspended</Tag>}
+                      </td>
+                      <td className="mono">
+                        {fmtE4(o.cash_e4)} / {fmtE4(o.reserved_cash_e4)} / <strong>{fmtE4(o.free_cash_e4)}</strong>
+                      </td>
+                      <td className="mono">
+                        {fmtE4(o.unrealized_pnl_e4)}{" "}
+                        {o.pnl_stale && <Tag tone="warn">stale</Tag>}
+                      </td>
+                      {credit && (
+                        <>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.fin_limit_e4)}</td>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.principal_debt_e4)}</td>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.interest_e4)}</td>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.fee_e4)}</td>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.pending_net_e4)}</td>
+                          <td className="mono b10-num">{fmtE4OrPending(oc?.cover_e4)}</td>
+                        </>
                       )}
-                    </td>
-                    <td>
-                      <div className="b10-actions">
-                        {o.state === "ACTIVE" ? (
-                          <Button
-                            size="sm"
-                            disabled={safeMode}
-                            onClick={() => onOpenAction("retire_owner", { sid: o.owner })}
-                          >
-                            退役
-                          </Button>
+                      <td className="mono">
+                        {o.positions.length === 0 ? (
+                          <span className="muted">无持仓</span>
                         ) : (
-                          <Button
-                            size="sm"
-                            disabled={safeMode}
-                            onClick={() => onOpenAction("reactivate_owner", { sid: o.owner })}
-                          >
-                            激活
-                          </Button>
+                          o.positions.map((p) => {
+                            const todayBuy = Math.max(0, p.total_qty - p.sellable_qty);
+                            return (
+                              <div key={p.symbol}>
+                                {p.symbol}: {fmtInt(p.total_qty)} / {fmtInt(p.sellable_qty)} / +{fmtInt(todayBuy)} /{" "}
+                                {fmtInt(p.reserved_sell_qty)} / 成本 {fmtE4(p.cost_e4)} / 浮盈 {fmtE4(p.unrealized_pnl_e4)}{" "}
+                                {p.pnl_stale && <Tag tone="warn">stale</Tag>}
+                              </div>
+                            );
+                          })
                         )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td>
+                        <div className="b10-actions">
+                          {o.state === "ACTIVE" ? (
+                            <Button
+                              size="sm"
+                              disabled={safeMode}
+                              onClick={() => onOpenAction("retire_owner", { sid: o.owner })}
+                            >
+                              退役
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              disabled={safeMode}
+                              onClick={() => onOpenAction("reactivate_owner", { sid: o.owner })}
+                            >
+                              激活
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
                 {data.owners.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="muted">
+                    <td colSpan={credit ? 12 : 6} className="muted">
                       暂无共享成员
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* 两融合约台账（仅 CREDIT 账户显示） */}
+      {data && credit && (
+        <div className="panel">
+          <div className="panel-head">
+            <span className="title">融资合约台账 ({credit.contracts.length})</span>
+          </div>
+          <div className="panel-body">
+            {credit.contracts.length > 0 ? (
+              <div className="b10-table-scroll">
+                <table className="b10-table b10-table-sticky">
+                  <thead>
+                    <tr>
+                      <th>合约编号</th>
+                      <th>归属策略</th>
+                      <th>股票代码</th>
+                      <th className="b10-num">剩余本金（元）</th>
+                      <th className="b10-num">应付利息（元）</th>
+                      <th className="b10-num">其他费用（元）</th>
+                      <th>到期日</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {credit.contracts.map((c) => {
+                      const st = creditContractStateLabel(c.state);
+                      return (
+                        <tr key={c.contract_key}>
+                          <td className="mono">{c.contract_key}</td>
+                          <td className="mono">
+                            {c.owner ? formatStrategyLabel(c.owner, ownerNameBySid.get(c.owner)) : "未归属外部合约"}
+                          </td>
+                          <td className="mono">{c.symbol}</td>
+                          <td className="mono b10-num">{fmtE4(c.principal_e4)}</td>
+                          <td className="mono b10-num">{fmtE4(c.interest_e4)}</td>
+                          <td className="mono b10-num">{fmtE4(c.fee_e4)}</td>
+                          <td className="mono">{c.due_day ?? "待核实"}</td>
+                          <td>
+                            <Tag tone={st.tone}>{st.label}</Tag>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="b10-hint">暂无未结清融资合约</div>
+            )}
           </div>
         </div>
       )}
@@ -420,7 +625,7 @@ export function AllocationsPage(): ReactNode {
   const [error, setError] = useState<string | null>(null);
   const [dialog, setDialog] = useState<{
     kind: AllocDialogKind;
-    preset?: { sid?: string; symbol?: string; reason?: AllocFreezeView["reason"] };
+    preset?: AllocActionPreset;
   } | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);

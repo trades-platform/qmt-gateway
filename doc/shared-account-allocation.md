@@ -122,9 +122,9 @@ calendar:
 
 ---
 
-## 3. SQLite Schema v3（一次性 v2 → v3 迁移）
+## 3. SQLite Schema（`SCHEMA_VERSION = 1`，开发期原地维护）
 
-B1 批次通过单一 `BEGIN IMMEDIATE` 迁移事务将 `SCHEMA_VERSION` 从 `2` 升至 `3`（升级前强制自动备份，失败则整体回滚且原库不动）；B2–B12 不再变更 schema。空库使用的 `schema.sql` 与迁移结果必须完全一致。
+系统当前统一使用 `SCHEMA_VERSION = 1`（`PRAGMA user_version = 1`）：部署前在 `storage/schema.sql` 原地演进完整建表语句（含策略配置表 `display_name`、共享分账表与两融 CREDIT 分账表），待首次生产部署后再按版本递增迁移。`schema.sql` 与 `storage/migrate.py` 严格拒绝任何 `user_version != 1` 的不匹配库，并保持 `recursive_triggers = ON` 与 `synchronous = FULL`。
 
 ### 3.1 `orders` 扩展与历史回填
 
@@ -550,7 +550,7 @@ U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qt
 
 ```mermaid
 flowchart TB
-  B1["B1 基础<br/>配置入库 / v3 迁移 / 备份 / 码表"]
+  B1["B1 基础<br/>配置入库 / Schema v1 / 备份 / 码表"]
   B2["B2 柜台事实与风控<br/>纯函数 / 日历 / 熔断 / 建任务"]
   B3["B3 分账核心<br/>allocation.py / 黄金向量"]
   B4["B4 分账接入<br/>OMS / Risk / Cache / ops-journal"]
@@ -584,7 +584,7 @@ flowchart TB
 
 | 批次 | 主题 | 核心交付与验收要点 |
 |---|---|---|
-| **B1** | 基础：配置入库、schema v3、备份、错误码 | `core/strategy_registry.py` 取代全部 `cfg.strategies` 读取点；三种 `kind`、版本指针与各资源 CAS；`ConfigGeneration` 发布与失败重建；YAML 策略段一次性导入（先分离后展开；覆盖空库、无段、空段、删段后重现、内容变化、导入中断重试、缺少旧环境变量重启、映射覆盖层、归一化冲突整批失败；现有 SDK 策略用原口令与原行为仍可登录）；空策略库可启动；主机级 YAML 完整夹具校验；备份文件逐字节扫描不含任何 K；v2→v3 单事务迁移 + 升级前自动带锁备份（旧 v2 代码打开亦为暂停）；4013–4019 双仓常量对等；配置引用完整性、版本与费率不可改删；不依赖 B9 的最小恢复与回退路径（离线工具可查看恢复状态并回退 v2）；目录与文件权限检查；同步标注 `doc/design.md` §11、§12、§20.10、§21.3；全部可写连接 `recursive_triggers=ON` 并读回验证，三张只追加表的 `INSERT OR REPLACE` 被拒；仅存在于覆盖层的账户被 YAML 风控引用时可正常启动 |
+| **B1** | 基础：配置入库、Schema v1、备份、错误码 | `core/strategy_registry.py` 取代全部 `cfg.strategies` 读取点；三种 `kind`、版本指针与各资源 CAS；`ConfigGeneration` 发布与失败重建；YAML 策略段一次性导入（先分离后展开；覆盖空库、无段、空段、删段后重现、内容变化、导入中断重试、缺少旧环境变量重启、映射覆盖层、归一化冲突整批失败；现有 SDK 策略用原口令与原行为仍可登录）；空策略库可启动；主机级 YAML 完整夹具校验；备份文件逐字节扫描不含任何 K；`SCHEMA_VERSION = 1` 原地建表与带锁备份、版本不匹配拒开；4013–4019 双仓常量对等；配置引用完整性、版本与费率不可改删；离线工具可查看恢复状态；目录与文件权限检查；同步标注 `doc/design.md` §10–§12；全部可写连接 `recursive_triggers=ON` 并读回验证，三张只追加表的 `INSERT OR REPLACE` 被拒；仅存在于覆盖层的账户被 YAML 风控引用时可正常启动 |
 | **B2** | 柜台事实与风控 | `domain/{models,state_machine}` 纯函数与 `unproven_qty`/`unpriced_qty`；DB 回查、条件补价、隔夜保留加载；`core/calendar.py`；时段/自成交 `control_groups`/每策略限额/报撤计数/`strategy_breaker` 废单熔断；`cancel_jobs` 建任务接口；限额热改后立即生效且用量、熔断计数连续，阈值低于现值时结果确定；自动暂停的日志例外 |
 | **B3** | 分账核心 | `core/allocation.py` + 黄金向量：纯函数占用、同事务入账、`settle_order` 核销、`pos_epoch`、5 项自检、划拨守恒与随机序列测试；历史费率：F1 下单 → F2 生效 → 旧单部分成交、隔夜、核销仍用 F1 → 重启一致 → 新单用 F2 |
 | **B4** | 分账接入 | 接入 OMS/Risk/Reconciler/AccountCache（前置 `req_start_us`）/AccountDiscovery（禁换绑）；`core/ops_journal.py`；`synchronous=FULL`；双 owner 同标的集成测试与 `place_order` p99 性能基准；成员加入、退役、重新启用、启停共享与归档的完整顺序；停用后迟到入账；`place_order` 内复核账户归属，Workbench 预检后账户被启用共享时下单被拒；「只授权 X 的策略 → 退役 → 重启 Gateway → 归档或停用分账」全程可达，停用后不自动恢复交易权；同账户的只读 `paper` 可发布 |
@@ -603,4 +603,26 @@ flowchart TB
 - **【VERIFY-1】（`mode: paper` 只读阶段核实）**：`get_trading_dates` 盘前是否已含当日；券商回报 `frozen_cash` 是否总有值；大 QMT 每日登录与弹窗行为。
 - **【VERIFY-2】（独占账户小资金实盘核实）**：收市边界与盘后委托的真实成交日；禁撤窗口内撤单的柜台表现；逐笔 `commission` 是否含印花税/过户费；由运营向券商确认报撤阈值与程序化交易报备口径。
 - **三阶段上线**：① B1–B12 合入 → 用只读 `paper` sid 跑满 ≥1 个完整交易日 → ② 独占账户小资金 `live`（显式配置 `max_daily_actions`/`self_trade`/`control_groups`，核对 EOD/备份/告警/清撤/【VERIFY-2】）→ ③ 启用共享账户（核平挂单 → Web 分配 → 双策略小资金运行，每日核对 `UNASSIGNED`、冻结与未决占用）。任一步出现 `alloc_ledger_mismatch`、无法解释的漂移或未决占用即停步排查。
-- **后置清单**：首批实盘稳定后补齐「策略健康度（队列年龄/回调进度，无人值守前必填）」「代码版本指纹」「多令牌操作人身份」「Linux 外部模式模板」；更长期项（每策略净值曲线、交割单费用 true-up、公司行为数据源、T+0、CREDIT 共享、自检基线、跨主机托管）按退出条件演进。
+- **后置清单**：首批实盘稳定后补齐「策略健康度（队列年龄/回调进度，无人值守前必填）」「代码版本指纹」「多令牌操作人身份」「Linux 外部模式模板」；更长期项（每策略净值曲线、交割单费用 true-up、公司行为数据源、T+0、自检基线、跨主机托管）按退出条件演进。
+
+---
+
+## 10. 两融（`CREDIT`）融资共享分账（R7.5-C rev5，C1–C4 已实现，默认关闭）
+
+两融共享分账复用 `SCHEMA_VERSION = 1`（已内置全部 `alloc_credit_*` / `alloc_fin_contract` 表与 SQLite 触发器），功能开关 `CreditCapabilities.credit_enabled` **默认关闭（`false`）**；关闭期间普通 `STOCK` 共享分账与独占 `CREDIT` 账户行为 100% 不变。
+
+- **阶段推进（S0 → S1 → S2）**：
+  - `S0`（影子观察）：仅采集夹读快照（Q1–Q7）与合约投影，不改变独占交易路径。
+  - `S1`（单融资债务主）：唯一 `debt_owner` 可持有正融资额度 `fin_limit_e4` 并下达 `MARGIN_BUY(27)` / `SELL_TO_REPAY(31)` / `DIRECT_REPAY(32)`；其他策略仅可下达 `COLLATERAL_BUY(33)` 及（在 `auto_repay_34=NEVER` 证实前提下）`COLLATERAL_SELL(34)`。
+  - **融券 fail-closed**：全链路五层（配置、映射、风控、OMS、SQL 触发器）拒绝 `SHORT_SELL(28)` / `BUY_TO_RETURN(29)` / `RETURN_STOCK(30)`（`SLO_PRESENT`），检测到融券负债立即阻断。
+- **合约即事实与单飞锁**：
+  - 以 `alloc_credit_fact`（去重幂等）、`alloc_credit_leg`（只追加分录）与 `alloc_fin_contract`（合约投影）为唯一账本真源，纳入 8 项启动自检（内部不等进入 `SAFE_MODE`，外部不等仅阻断该户）。
+  - `27`/`31`/`32` 在下单事务内原子取得 `alloc_credit_lock(kind='ORDER')`；超时、撤单回报或日切均**不释放**锁，仅在终态闭合 `FINAL` 事实推进 `credit_phase='SETTLED'` 时释放；本地拒单落库为 `credit_phase=NULL`、`sent_us=None`，绝不持锁；严禁对共享 CREDIT 订单调用通用 `settle_order`。
+- **准入流水线与 EOD**：
+  - 信用准入位于 `risk.check` 的 `NON_TRADE` 早退之前（堵死 `DIRECT_REPAY(32)` 绕过），依次校验 `alloc_freeze`（`effective_frozen_sides`）、`alloc_credit_block`、owner 4 维（`free_limit`/`free_cash`/`free_sell`/`cover_i >= 0`）、账户 5 项资源、`live_exit`（失败写 `NO_REPAY_EXIT` 阻断 27）与 4 线维持担保比例门；提交前对 `risk_rev` 与 `snapshot_key` 执行 CAS。
+  - 信用日切按标的执行「全或无」解锁（核验 `surplus = 柜台可卖 - Σ已可卖认领 >= Σ待解锁` 才整标解锁，否则整标保持锁定并写 `ROLLOVER_UNCONFIRMED`）。
+- **管理门、撤单、接管、恢复与可观测**：
+  - 额度划拨（`UNASSIGNED ↔ debt_owner`，`LIMIT_IN` 强依赖 `VALID` 快照与非空券商授信）、按原因 CAS 解阻（永不被阻断自身拦截）、换主、退役均经 `ADMIN` 锁与 CAS；`cancel_jobs` 仅撤风险递增单（`27`/`33`），绝不撤单或重发 `31`/`32`；北向 `get_allocation` 扩展可空 `credit` 子对象（`STOCK` 省略，超 `±(2^53-1)` 置 `null` 并附 `CREDIT_STALE`）；Web `/allocations` 提供纯中文融资概览、四线维保徽标、阻断解阻、成员扩展列与合约台账。
+- **C5 实盘放行前置条件（VC-1…VC-12 & `flow_wm_json`）**：
+  - 开启实盘 `S1` 前须在真实 Windows 大 QMT 主机完成 `VC-1…VC-12` 券商口径取证（总门 `S1_open = S0_open ∧ VC11.exclusive ∧ (VC7 ∨ VC9)`），并接入真实资金流水拉取器持续回写 `alloc_credit_gate.flow_wm_json.cutoff_us`（在流水水位生产者接入前，实时快照按设计保持 fail-closed `FLOW_GAP` 阻断）。
+

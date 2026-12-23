@@ -247,7 +247,7 @@ Resolves a QMT sector (default `沪深300`) via `get_sector_stocks`, keeps the f
 
 ## Strategies & Shared-Account Allocation
 
-Gateway includes a built-in process manager (`StrategyProcessManager`), DB-backed strategy & config revision registry (SQLite schema v3), thin strategy host (`qgw-strategy` / `src/qgw_strategy/`), deterministic integer shared-account sub-ledger (`AllocationEngine`), locked EOD backups + out-of-DB `ops-journal.jsonl` + restore checklist, and Web Workbench pages (`/strategies`, `/allocations`, `/restore`).
+Gateway includes a built-in process manager (`StrategyProcessManager`), DB-backed strategy & config revision registry (`SCHEMA_VERSION = 1`, including optional human-readable `display_name`), thin strategy host (`qgw-strategy` / `src/qgw_strategy/`), deterministic integer shared-account sub-ledger (`AllocationEngine`, plus default-OFF CREDIT financing sub-ledger), locked EOD backups + out-of-DB `ops-journal.jsonl` + restore checklist, and Web Workbench pages (`/strategies`, `/allocations`, `/restore`).
 
 - Full architecture & invariants: [doc/strategy-runtime.md](doc/strategy-runtime.md) and [doc/shared-account-allocation.md](doc/shared-account-allocation.md).
 - Thin strategy CLI: `uv run qgw-strategy describe`, `uv run qgw-strategy check`, `uv run qgw-strategy run <sid> --managed`.
@@ -284,4 +284,22 @@ The following two gates cannot be simulated on headless Linux and must be execut
   1. Enable shared mode on a real STOCK account with 2 strategies (1 lot / minimal notional); confirm `UNASSIGNED` funding transfer, BUY/SELL fills, fee deduction, T+1 rollover on next trading day, and zero drift freeze.
   2. Place one manual external order directly in big-QMT client; verify `EXTERNAL` trade does NOT block `UNASSIGNED` transfers, while an unexpected `DRIFT` freezes the symbol and requires explicit per-reason unfreeze after `ADJUST`.
   3. Trigger EOD locked backup, copy backup to a test path, boot with restore lock, verify `REDO` (including R3 rule ① `GLOBAL` pause/resume), acknowledge any historical `ORPHAN`, and unlock with `RESTORE-OK`.
+
+### C5 / VC-1…VC-12 Live Big-QMT Credit Verification Checklist (`credit_enabled = false` Default OFF)
+
+Shared `CREDIT` financing allocation (R7.5-C rev5, Batches C1–C4) is compiled into `SCHEMA_VERSION = 1` and remains **disabled by default (`credit_enabled = false`)** until all required broker capability gates (`VC-1…VC-12`) are empirically verified on the real Windows big-QMT host and the live cash-flow watermark producer (`flow_wm_json.cutoff_us`) is connected:
+
+- **S0 Shadow Baseline (`S0_open = VC1 ∧ VC2 ∧ VC4 ∧ VC6a ∧ VC10 ∧ VC11.identify ∧ VC12`)**:
+  - `VC-1`: Verify own-cash formula (`available` vs `available + frozen`), repay-cash vs buy-cash fields, and `cash_flow_atomic`.
+  - `VC-2`: Verify `total_asset` / `fin_quota_*` / `available_margin` / `collateral_buy_available`, maintenance ratio scale (`maint_scale_verified`) & zero-debt sentinel, and `asset_trade_atomic`.
+  - `VC-4`: Verify whether `total_debt` includes accrued interest and confirm `SUM(contracts)` closes against `CreditAsset`.
+  - `VC-6a`: Verify `get_unclosed_compacts` contract ID uniqueness, order/trade-to-contract linkage key, and repayment flow breakdown.
+  - `VC-10` / `VC-12`: Verify cash-flow retention days (interest accrual/deduction/renewal/payoff/reversal) and recovery coverage window.
+  - `VC-11.identify`: Confirm reliable detection of external manual orders, net-zero debt swaps, forced liquidation, and auto-repay.
+- **S1 Single-Debt-Owner Gate (`S1_open = S0_open ∧ VC11.exclusive ∧ (VC7 ∨ VC9)`)**:
+  - `VC-3` & `VC-8` (for `MARGIN_BUY(27)`): Verify per-symbol margin ratio source, `fee_mode` (`CASH` vs `FINANCED`), and broker `op_type` echo.
+  - `VC-5` (for `COLLATERAL_SELL(34)`): Confirm `auto_repay_34 = NEVER` before enabling `34`.
+  - `VC-7` (for `DIRECT_REPAY(32)`) and/or `VC-9` (for `SELL_TO_REPAY(31)`): Verify unique `direct_repay_encoding`, partial-repay / cancel semantics, sell-repay deduction order, and tail-cash timing.
+  - `VC-11.exclusive`: Confirm exclusive broker entry (no unmanaged external credit trading) and zero open non-CLOSED contracts before transitioning `S0 → S1`.
+  - `VC-6b` (S2 only): Contract-specific repayment targeting (deferred beyond S1).
 

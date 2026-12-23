@@ -14,6 +14,7 @@ import {
   buildOwnerSelectOptions,
   computeBatchTargetPlan,
   computeTotalCostE4,
+  creditBlockReasonLabel,
   e4ToYuanInput,
   executeBatchTransfers,
   formatFeeScheduleOption,
@@ -36,6 +37,7 @@ export type AllocDialogKind =
   | "adjust"
   | "corp_action"
   | "unfreeze"
+  | "credit_unblock"
   | "settle_order"
   | "reconcile"
   | "fee_schedule";
@@ -49,6 +51,8 @@ export interface AllocActionDialogProps {
     sid?: string;
     symbol?: string;
     reason?: FreezeReason;
+    creditReason?: string;
+    creditScopeKey?: string;
   };
   initialError?: string | null;
   onClose: () => void;
@@ -67,6 +71,7 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   adjust: "人工账本调整 (ADJUST)",
   corp_action: "公司行为分配 (CORP_ACTION)",
   unfreeze: "按原因显式解冻 (UNFREEZE)",
+  credit_unblock: "解除两融阻断 (CAS)",
   settle_order: "未决订单人工核销 (SETTLE_ORDER)",
   reconcile: "触发账户全量对账",
   fee_schedule: "创建费率模板",
@@ -91,12 +96,14 @@ export function AllocActionDialog({
   const [feeVer, setFeeVer] = useState<string>(String(alloc?.fee_ver ?? feeSchedules[0]?.fee_ver ?? ""));
   const [confirmTraders, setConfirmTraders] = useState("");
   const [sid, setSid] = useState(preset?.sid ?? "");
-  const [transferKind, setTransferKind] = useState<"cash" | "position">("cash");
+  const [transferKind, setTransferKind] = useState<"cash" | "position" | "fin_limit">("cash");
   const [fromOwner, setFromOwner] = useState(UNASSIGNED_OWNER);
   const [toOwner, setToOwner] = useState(
     alloc?.owners.find((o) => o.state === "ACTIVE")?.owner ?? alloc?.owners[0]?.owner ?? "",
   );
   const [amountYuan, setAmountYuan] = useState("");
+  const [creditReason, setCreditReason] = useState(preset?.creditReason ?? "MANUAL");
+  const [creditScopeKey, setCreditScopeKey] = useState(preset?.creditScopeKey ?? "*");
   const [symbol, setSymbol] = useState(preset?.symbol ?? "");
   const [sellableQty, setSellableQty] = useState("0");
   const [lockedQty, setLockedQty] = useState("0");
@@ -125,12 +132,21 @@ export function AllocActionDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
 
+  const hasCredit = Boolean(alloc?.credit);
   const ownerOptions = buildOwnerSelectOptions(alloc?.owners ?? [], [fromOwner, toOwner]);
   const sameOwnerError = kind === "transfer" && fromOwner.trim() === toOwner.trim() ? "转出方与转入方不能相同" : null;
+  const finLimitEndpointError =
+    kind === "transfer" &&
+    transferKind === "fin_limit" &&
+    fromOwner.trim() !== UNASSIGNED_OWNER &&
+    toOwner.trim() !== UNASSIGNED_OWNER
+      ? "融资额度仅支持在未归属余量 (UNASSIGNED) 与成员之间双向划拨"
+      : null;
 
-  const parsedCashE4 = transferKind === "cash" ? yuanToE4(amountYuan) : null;
+  const isAmountTransfer = transferKind === "cash" || transferKind === "fin_limit";
+  const parsedCashE4 = isAmountTransfer ? yuanToE4(amountYuan) : null;
   const cashAmountError =
-    kind === "transfer" && transferKind === "cash"
+    kind === "transfer" && isAmountTransfer
       ? amountYuan.trim() === ""
         ? null
         : parsedCashE4 === null || parsedCashE4 <= 0
@@ -159,9 +175,10 @@ export function AllocActionDialog({
   const transferValid =
     kind !== "transfer" ||
     (!sameOwnerError &&
+      !finLimitEndpointError &&
       fromOwner.trim().length > 0 &&
       toOwner.trim().length > 0 &&
-      (transferKind === "cash"
+      (isAmountTransfer
         ? parsedCashE4 !== null && parsedCashE4 > 0
         : symbol.trim().length > 0 && totalPosQty > 0 && !posCostError));
 
@@ -198,7 +215,7 @@ export function AllocActionDialog({
   const settleOrderValid = kind !== "settle_order" || parsedManualAmtE4 !== null;
 
   const needsConfirmAcc = kind !== "fee_schedule";
-  const needsNote = kind === "adjust" || kind === "settle_order" || kind === "unfreeze";
+  const needsNote = kind === "adjust" || kind === "settle_order" || kind === "unfreeze" || kind === "credit_unblock";
   const canSubmit =
     !submitting &&
     (!needsConfirmAcc || confirmAcc === accountId) &&
@@ -283,20 +300,34 @@ export function AllocActionDialog({
           actor,
         });
       } else if (kind === "transfer") {
-        await allocationsApi.transfer(accountId, {
-          confirm_account_id: confirmAcc,
-          request_id: reqId,
-          kind: transferKind,
-          from_owner: fromOwner.trim(),
-          to_owner: toOwner.trim(),
-          amount_e4: transferKind === "cash" ? (parsedCashE4 ?? 0) : 0,
-          symbol: transferKind === "position" ? symbol.trim().toUpperCase() : null,
-          sellable_qty: transferKind === "position" ? sellQtyNum : 0,
-          locked_qty: transferKind === "position" ? lockQtyNum : 0,
-          cost_e4: transferKind === "position" && costYuan.trim() !== "" ? computedTotalCostE4 : null,
-          actor,
-          note: note.trim() || null,
-        });
+        if (transferKind === "fin_limit") {
+          await allocationsApi.creditLimitTransfer(accountId, {
+            confirm_account_id: confirmAcc,
+            request_id: reqId,
+            from_owner: fromOwner.trim(),
+            to_owner: toOwner.trim(),
+            amount_e4: parsedCashE4 ?? 0,
+            expected_risk_rev: alloc?.credit?.risk_rev ?? null,
+            expected_snapshot_key: alloc?.credit?.snapshot_key ?? null,
+            actor,
+            note: note.trim() || null,
+          });
+        } else {
+          await allocationsApi.transfer(accountId, {
+            confirm_account_id: confirmAcc,
+            request_id: reqId,
+            kind: transferKind,
+            from_owner: fromOwner.trim(),
+            to_owner: toOwner.trim(),
+            amount_e4: transferKind === "cash" ? (parsedCashE4 ?? 0) : 0,
+            symbol: transferKind === "position" ? symbol.trim().toUpperCase() : null,
+            sellable_qty: transferKind === "position" ? sellQtyNum : 0,
+            locked_qty: transferKind === "position" ? lockQtyNum : 0,
+            cost_e4: transferKind === "position" && costYuan.trim() !== "" ? computedTotalCostE4 : null,
+            actor,
+            note: note.trim() || null,
+          });
+        }
       } else if (kind === "batch_target" && batchPlan) {
         const exec = await executeBatchTransfers(batchPlan.orderedTransfers, batchResults, {
           makeRequestId: () => newRequestId("alloc-batch"),
@@ -357,6 +388,17 @@ export function AllocActionDialog({
           request_id: reqId,
           symbol: symbol.trim() || "*",
           reason: freezeReason,
+          note: note.trim(),
+          actor,
+        });
+      } else if (kind === "credit_unblock") {
+        await allocationsApi.creditUnblock(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          reason: creditReason.trim(),
+          scope_key: creditScopeKey.trim() || "*",
+          expected_risk_rev: alloc?.credit?.risk_rev ?? null,
+          expected_snapshot_key: alloc?.credit?.snapshot_key ?? null,
           note: note.trim(),
           actor,
         });
@@ -438,9 +480,13 @@ export function AllocActionDialog({
             <>
               <label className="b10-field">
                 <span>划拨维度</span>
-                <select value={transferKind} onChange={(e) => setTransferKind(e.target.value as "cash" | "position")}>
+                <select
+                  value={transferKind}
+                  onChange={(e) => setTransferKind(e.target.value as "cash" | "position" | "fin_limit")}
+                >
                   <option value="cash">资金 (cash)</option>
                   <option value="position">持仓 (position)</option>
+                  {hasCredit && <option value="fin_limit">融资额度（元）</option>}
                 </select>
               </label>
               <div className="b10-grid-2">
@@ -466,9 +512,10 @@ export function AllocActionDialog({
                 </label>
               </div>
               {sameOwnerError && <span className="b10-hint warn">{sameOwnerError}</span>}
-              {transferKind === "cash" ? (
+              {finLimitEndpointError && <span className="b10-hint warn">{finLimitEndpointError}</span>}
+              {isAmountTransfer ? (
                 <label className="b10-field">
-                  <span>金额（元）</span>
+                  <span>{transferKind === "fin_limit" ? "融资额度（元）" : "金额（元）"}</span>
                   <input
                     type="text"
                     inputMode="decimal"
@@ -479,6 +526,10 @@ export function AllocActionDialog({
                   />
                   {cashAmountError ? (
                     <span className="b10-hint warn">{cashAmountError}</span>
+                  ) : transferKind === "fin_limit" ? (
+                    <span className="b10-hint">
+                      S1 仅允许单一融资债务主（{alloc?.credit?.debt_owner ?? "未指定"}）持有正融资额度；划出至未归属余量不得超过该成员剩余可用融资额度（free_limit），划入需具备有效券商快照。
+                    </span>
                   ) : (
                     <span className="b10-hint">
                       按元输入（最多 4 位小数），提交时自动转换为定点整数 e4。
@@ -738,6 +789,36 @@ export function AllocActionDialog({
                 </select>
               </label>
             </div>
+          )}
+
+          {kind === "credit_unblock" && (
+            <>
+              <div className="b10-grid-2">
+                <label className="b10-field">
+                  <span>阻断原因</span>
+                  <input
+                    type="text"
+                    value={creditReason}
+                    onChange={(e) => setCreditReason(e.target.value)}
+                    required
+                  />
+                  <span className="b10-hint">{creditBlockReasonLabel(creditReason)}</span>
+                </label>
+                <label className="b10-field">
+                  <span>作用范围 (scope_key)</span>
+                  <input
+                    type="text"
+                    value={creditScopeKey}
+                    onChange={(e) => setCreditScopeKey(e.target.value)}
+                    required
+                  />
+                  <span className="b10-hint">整户填 *，单成员填 owner:&lt;sid&gt;，单合约填 contract:&lt;key&gt;。</span>
+                </label>
+              </div>
+              <div className="b10-hint">
+                解除阻断走管理锁 + 风险版本 CAS（当前 v{alloc?.credit?.risk_rev ?? 0}），不受现有阻断拦截；重启不会自动清除任何阻断。
+              </div>
+            </>
           )}
 
           {kind === "settle_order" && (
