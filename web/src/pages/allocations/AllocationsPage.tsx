@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import { allocationsApi, type AccountAllocationsResp, type AllocFreezeView } from "../../api/allocations";
 import { strategiesApi, type FeeScheduleView } from "../../api/strategies";
-import { fmtE4, fmtInt } from "../../lib/format";
+import { fmtE4, fmtInt, inferE4Dp } from "../../lib/format";
 import { useShell } from "../../shell/context";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
@@ -12,6 +12,11 @@ import { Tag } from "../../ui/Tag";
 
 import { formatStrategyError } from "../strategies/helpers";
 import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
+import {
+  computePositionMarketValueE4,
+  summarizeUnassignedPositions,
+  sumPositiveOwnerCashE4,
+} from "./helpers";
 
 export interface AllocationsViewProps {
   accounts: string[];
@@ -38,6 +43,15 @@ export function AllocationsView({
   onRefresh,
   onOpenAction,
 }: AllocationsViewProps): ReactNode {
+  const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
+  const positiveClaimsCashE4 = data ? sumPositiveOwnerCashE4(data.owners) : 0;
+  const unassignedPos = data?.unassigned?.positions ?? [];
+  const unassignedPosSummary = summarizeUnassignedPositions(unassignedPos);
+  const unassignedPxDp = inferE4Dp(
+    unassignedPos.map((p) => p.last_px_e4),
+    2,
+  );
+
   return (
     <div className="b10-page">
       <div className="b10-toolbar">
@@ -90,6 +104,13 @@ export function AllocationsView({
             <>
               <Button size="sm" variant="primary" disabled={safeMode} onClick={() => onOpenAction("transfer")}>
                 资金/持仓划拨
+              </Button>
+              <Button
+                size="sm"
+                disabled={safeMode || activeOwners.length === 0}
+                onClick={() => onOpenAction("batch_target")}
+              >
+                批量设置目标金额
               </Button>
               <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("adjust")}>
                 人工调整 (ADJUST)
@@ -162,6 +183,134 @@ export function AllocationsView({
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* 推导出的未归属余量（置顶展示，快照缺失时显式告警） */}
+      {data && data.unassigned && (
+        <div className="panel">
+          <div className="panel-head">
+            <span className="title">未归属余量（手工持仓 / 新入金，策略不可动用）</span>
+          </div>
+          <div className="panel-body">
+            <div className="b10-alloc-tiles">
+              <div className="b10-alloc-tile">
+                <span className="b10-alloc-tile-label">未归属空闲资金（元）</span>
+                <strong className="b10-alloc-tile-val mono">{fmtE4(data.unassigned.cash_e4)}</strong>
+                <span className="b10-alloc-tile-sub">可手工动用 / 银证转出上限</span>
+              </div>
+              <div className="b10-alloc-tile">
+                <span className="b10-alloc-tile-label">成员正权益现金合计（元）</span>
+                <strong className="b10-alloc-tile-val mono">{fmtE4(positiveClaimsCashE4)}</strong>
+                <span className="b10-alloc-tile-sub mono">
+                  {data.unassigned.cash_e4 !== null
+                    ? `账户现金守恒合计 ${fmtE4(positiveClaimsCashE4 + data.unassigned.cash_e4)} 元`
+                    : "仅计正向认领 Σ max(0, cash)"}
+                </span>
+              </div>
+              <div className="b10-alloc-tile">
+                <span className="b10-alloc-tile-label">未归属持仓</span>
+                <strong className="b10-alloc-tile-val mono">{unassignedPosSummary.count} 只</strong>
+                <span className="b10-alloc-tile-sub">策略不可动用</span>
+              </div>
+              <div className="b10-alloc-tile">
+                <span className="b10-alloc-tile-label">参考总市值（元）</span>
+                <strong className="b10-alloc-tile-val mono">
+                  {unassignedPosSummary.totalMarketValueE4 !== null
+                    ? fmtE4(unassignedPosSummary.totalMarketValueE4)
+                    : "—"}
+                </strong>
+                <span className="b10-alloc-tile-sub">
+                  {unassignedPosSummary.count === 0 ? (
+                    "无持仓"
+                  ) : unassignedPosSummary.pricedCount === 0 ? (
+                    <>
+                      <span>缺失行情不计入</span>
+                      <Tag tone="warn">stale</Tag>
+                    </>
+                  ) : unassignedPosSummary.missingPriceCount > 0 ? (
+                    <>
+                      <span>缺失行情 {unassignedPosSummary.missingPriceCount} 只不计入</span>
+                      {unassignedPosSummary.anyStale && <Tag tone="warn">stale</Tag>}
+                    </>
+                  ) : unassignedPosSummary.anyStale ? (
+                    <>
+                      <span>含滞后行情</span>
+                      <Tag tone="warn">stale</Tag>
+                    </>
+                  ) : (
+                    "按最新价估算"
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <div className="b10-hint warn">
+              手工买入或银证转出超过未归属空闲资金（{fmtE4(data.unassigned.cash_e4)} 元）会触发 DRIFT 冻结，拦截全部策略新买单。
+            </div>
+
+            {unassignedPos.length > 0 ? (
+              <div className="b10-table-scroll">
+                <table className="b10-table b10-table-sticky">
+                  <thead>
+                    <tr>
+                      <th>股票代码</th>
+                      <th className="b10-num">总持仓（股）</th>
+                      <th className="b10-num">可卖（股）</th>
+                      <th className="b10-num">今日锁定（股）</th>
+                      <th className="b10-num">最新价（元）</th>
+                      <th className="b10-num">参考市值（元）</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unassignedPos.map((p) => {
+                      const mvE4 = computePositionMarketValueE4(p.total_qty, p.last_px_e4);
+                      const isMissingOrStale = p.last_px_e4 === null || p.pnl_stale;
+                      return (
+                        <tr key={p.symbol}>
+                          <td className="mono">{p.symbol}</td>
+                          <td className="mono b10-num">{fmtInt(p.total_qty)}</td>
+                          <td className="mono b10-num">{fmtInt(p.sellable_qty)}</td>
+                          <td className="mono b10-num">{fmtInt(p.locked_qty)}</td>
+                          <td className="mono b10-num">
+                            {p.last_px_e4 !== null ? fmtE4(p.last_px_e4, unassignedPxDp) : "—"}
+                            {isMissingOrStale && (
+                              <>
+                                {" "}
+                                <Tag tone="warn">stale</Tag>
+                              </>
+                            )}
+                          </td>
+                          <td className="mono b10-num">{mvE4 !== null ? fmtE4(mvE4, 2) : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="b10-hint">无未归属持仓</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {data && data.enabled && data.unassigned === null && (
+        <div className="panel">
+          <div className="panel-head">
+            <span className="title">未归属余量（等待券商完整快照）</span>
+          </div>
+          <div className="panel-body">
+            <div className="b10-alloc-summary mono">
+              <span>
+                Σ 成员现金：<strong>{fmtE4(positiveClaimsCashE4)}</strong> 元
+              </span>
+              <span className="muted">未归属余量 (U_cash)：--</span>
+            </div>
+            <div className="banner banner-warn">
+              尚未获取到该账户的完整资产与持仓快照（需同时具备资产快照与持仓快照），暂无法计算账户剩余空闲金额与可划拨上限。请确认大 QMT Agent 已连接并点击「全量对账」或「刷新」。
+            </div>
           </div>
         </div>
       )}
@@ -249,29 +398,6 @@ export function AllocationsView({
                 )}
               </tbody>
             </table>
-          </div>
-        </div>
-      )}
-
-      {/* 推导出的 UNASSIGNED 公共池 */}
-      {data && data.unassigned && (
-        <div className="panel">
-          <div className="panel-head">
-            <span className="title">UNASSIGNED 未分配公共池（实时推导，不落库）</span>
-          </div>
-          <div className="panel-body mono">
-            <div>
-              可划拨未分配资金：<strong>{fmtE4(data.unassigned.cash_e4)}</strong>
-            </div>
-            {data.unassigned.positions.length > 0 && (
-              <div className="b10-unassigned-pos">
-                {data.unassigned.positions.map((p) => (
-                  <div key={p.symbol}>
-                    {p.symbol}: total={fmtInt(p.total_qty)} · sellable={fmtInt(p.sellable_qty)} · locked={fmtInt(p.locked_qty)}
-                  </div>
-                ))}
-              </div>
-            )}
           </div>
         </div>
       )}

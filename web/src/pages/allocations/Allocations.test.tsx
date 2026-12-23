@@ -1,9 +1,24 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { AccountAllocationsResp } from "../../api/allocations";
+import type { AccountAllocationsResp, AllocOwnerView } from "../../api/allocations";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
+import {
+  buildOwnerSelectOptions,
+  computeBatchTargetPlan,
+  computePositionMarketValueE4,
+  computeTotalCostE4,
+  e4ToYuanInput,
+  executeBatchTransfers,
+  formatFeeScheduleOption,
+  ppmToWanLabel,
+  signedYuanToE4,
+  summarizeUnassignedPositions,
+  sumPositiveOwnerCashE4,
+  wanToPpm,
+  yuanToE4,
+} from "./helpers";
 
 const NOOP = (): void => undefined;
 
@@ -93,7 +108,22 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
         onOpenAction={NOOP}
       />,
     );
-    expect(html).toContain("UNASSIGNED 未分配公共池");
+    expect(html).toContain("未归属余量（手工持仓 / 新入金，策略不可动用）");
+    expect(html).toContain("未归属空闲资金（元）");
+    expect(html).toContain("成员正权益现金合计（元）");
+    expect(html).toContain("可手工动用 / 银证转出上限");
+    expect(html).toContain("触发 DRIFT 冻结");
+    expect(html).toContain("批量设置目标金额");
+    // 正向认领 Σ max(0, owner.cash_e4) = 50,000.00（绝不扣除 s2 的 -5.00 负账缺口！）
+    expect(html).toContain("成员正权益现金合计（元）</span><strong class=\"b10-alloc-tile-val mono\">50,000.00</strong>");
+    expect(html).toContain("账户现金守恒合计 100,000.00 元");
+    expect(html).toContain("1 只");
+    expect(html).toContain("7,200.00"); // 600 * 120_000 e4 = 72_000_000 e4 = 7,200.00 元
+    expect(html).toContain("b10-table-scroll");
+    expect(html).toContain("总持仓（股）");
+    expect(html).toContain("今日锁定（股）");
+    expect(html).toContain("参考市值（元）");
+    expect(html).not.toContain("total=600 · sellable=600");
     expect(html).toContain("负账缺口（独立隔离");
     expect(html).toContain("-5.00");
     expect(html).toContain("解冻 (DRIFT)");
@@ -121,5 +151,329 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
     expect(html).toContain("acc_s");
     expect(html).toContain("cannot unfreeze while non-terminal orders exist");
     expect(html).toContain('disabled="">确认执行</button>');
+  });
+
+  it("yuanToE4 / e4ToYuanInput 纯字符串精确转换（无浮点误差，拒绝非法与溢出输入）", () => {
+    expect(yuanToE4("0")).toBe(0);
+    expect(yuanToE4("0.1")).toBe(1000);
+    expect(yuanToE4("19.99")).toBe(199_900);
+    expect(yuanToE4("100000.0001")).toBe(1_000_000_001);
+    expect(yuanToE4("  200000.5  ")).toBe(2_000_005_000);
+
+    expect(yuanToE4("1.23456")).toBeNull();
+    expect(yuanToE4("1e5")).toBeNull();
+    expect(yuanToE4("-1")).toBeNull();
+    expect(yuanToE4("NaN")).toBeNull();
+    expect(yuanToE4("")).toBeNull();
+    expect(yuanToE4("900719925475")).toBeNull(); // > MAX_SAFE_INTEGER after * 10000
+
+    expect(e4ToYuanInput(0)).toBe("0");
+    expect(e4ToYuanInput(1000)).toBe("0.1");
+    expect(e4ToYuanInput(199_900)).toBe("19.99");
+    expect(e4ToYuanInput(1_000_000_001)).toBe("100000.0001");
+    expect(e4ToYuanInput(-50_000)).toBe("-5");
+
+    expect(computeTotalCostE4(100_000, 400)).toBe(40_000_000);
+    expect(computeTotalCostE4(Number.MAX_SAFE_INTEGER, 2)).toBeNull();
+  });
+
+  it("computeBatchTargetPlan 正确计算划入/划回/跳过、阻断超上限与占用划回、忽略负账与 RETIRED 成员", () => {
+    const owners: AllocOwnerView[] = [
+      { ...SAMPLE_ALLOC.owners[0]!, owner: "s1", state: "ACTIVE", cash_e4: 500_000_000, reserved_cash_e4: 100_000_000, free_cash_e4: 400_000_000 },
+      { ...SAMPLE_ALLOC.owners[0]!, owner: "s3", state: "ACTIVE", cash_e4: 100_000_000, reserved_cash_e4: 0, free_cash_e4: 100_000_000 },
+      { ...SAMPLE_ALLOC.owners[1]!, owner: "s2", state: "RETIRED", cash_e4: -50_000, free_cash_e4: -50_000 },
+    ];
+    // 正向认领不扣除 s2 负账
+    expect(sumPositiveOwnerCashE4(owners)).toBe(600_000_000);
+
+    // 正常组合：s1 划回 30000 元 (300_000_000)，s3 划入 60000 元 (600_000_000)，净划出 30000 <= U_cash (40000)
+    // 顺序必须先划回 s1 再划入 s3！
+    const okPlan = computeBatchTargetPlan(owners, { s1: "20000", s3: "70000" }, 400_000_000);
+    expect(okPlan.canExecute).toBe(true);
+    expect(okPlan.exceedsUnassigned).toBe(false);
+    expect(okPlan.totalClawbackE4).toBe(300_000_000);
+    expect(okPlan.totalDrawE4).toBe(600_000_000);
+    expect(okPlan.netDrawE4).toBe(300_000_000);
+    expect(okPlan.orderedTransfers.map((t) => `${t.fromOwner}->${t.toOwner}:${t.amountE4}`)).toEqual([
+      "s1->UNASSIGNED:300000000",
+      "UNASSIGNED->s3:600000000",
+    ]);
+
+    // 留空与目标等于当前值均跳过
+    const skipPlan = computeBatchTargetPlan(owners, { s1: "", s3: "10000" }, 400_000_000);
+    expect(skipPlan.orderedTransfers).toEqual([]);
+    expect(skipPlan.canExecute).toBe(false);
+
+    // 净划出超 U_cash 阻断
+    const overCap = computeBatchTargetPlan(owners, { s3: "60000" }, 400_000_000);
+    expect(overCap.exceedsUnassigned).toBe(true);
+    expect(overCap.canExecute).toBe(false);
+
+    // 划回超过 free_cash_e4（s1 有 10000 元挂单占用，试图设为 0 需划回 50000 > free 40000）阻断
+    const overFree = computeBatchTargetPlan(owners, { s1: "0" }, 400_000_000);
+    expect(overFree.hasRowError).toBe(true);
+    expect(overFree.rows[0]!.error).toContain("挂单占用不可划回");
+    expect(overFree.canExecute).toBe(false);
+  });
+
+  it("executeBatchTransfers 顺序执行并在重试时绝不重复提交已成功行", async () => {
+    const transfers = [
+      { owner: "s1", fromOwner: "UNASSIGNED", toOwner: "s1", amountE4: 100_000_000, deltaE4: 100_000_000 },
+      { owner: "s3", fromOwner: "UNASSIGNED", toOwner: "s3", amountE4: 200_000_000, deltaE4: 200_000_000 },
+    ];
+    let seq = 0;
+    const calls: string[] = [];
+    const run1 = await executeBatchTransfers(transfers, {}, {
+      makeRequestId: (o) => `req-${o}-${++seq}`,
+      submitOne: async (item, reqId) => {
+        calls.push(`${item.owner}:${reqId}`);
+        if (item.owner === "s3") throw new Error("temporary conflict");
+      },
+      formatError: (e) => (e instanceof Error ? e.message : String(e)),
+    });
+    expect(run1.succeededNow).toBe(1);
+    expect(run1.failedOwners).toEqual(["s3"]);
+    expect(run1.results.s1?.status).toBe("succeeded");
+    expect(run1.results.s3?.status).toBe("failed");
+
+    // 重试：仅执行失败行 s3，生成新 request_id，绝不重发 s1
+    const run2 = await executeBatchTransfers(transfers, run1.results, {
+      makeRequestId: (o) => `req-${o}-${++seq}`,
+      submitOne: async (item, reqId) => {
+        calls.push(`${item.owner}:${reqId}`);
+      },
+      formatError: (e) => String(e),
+    });
+    expect(run2.attempted).toBe(1);
+    expect(run2.failedOwners).toEqual([]);
+    expect(run2.results.s3?.status).toBe("succeeded");
+    expect(calls).toEqual(["s1:req-s1-1", "s3:req-s3-2", "s3:req-s3-3"]);
+  });
+
+  it("单笔划拨与批量目标金额弹窗渲染成员下拉、元输入与非原子顺序提示", () => {
+    const opts = buildOwnerSelectOptions(SAMPLE_ALLOC.owners);
+    expect(opts.map((o) => o.value)).toEqual(["UNASSIGNED", "s1", "s2"]);
+
+    const transferHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="transfer"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(transferHtml).toContain('aria-label="转出方"');
+    expect(transferHtml).toContain('aria-label="转入方"');
+    expect(transferHtml).toContain('<option value="UNASSIGNED" selected="">未归属余量（手工/新入金）</option>');
+    expect(transferHtml).toContain('<option value="s1" selected="">s1</option>');
+    expect(transferHtml).toContain('<option value="s2">s2（已退役）</option>');
+    expect(transferHtml).toContain("<span>金额（元）</span>");
+
+    const batchHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="batch_target"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(batchHtml).toContain("批量设置目标金额");
+    expect(batchHtml).toContain("按行顺序提交（非原子，每行独立 request_id）");
+    expect(batchHtml).toContain("当前可划拨上限 U_cash");
+    expect(batchHtml).toContain('aria-label="s1 目标金额（元）"');
+    expect(batchHtml).not.toContain('aria-label="s2 目标金额（元）"'); // RETIRED 成员不出现在批量设置表
+  });
+
+  it("wanToPpm / ppmToWanLabel / signedYuanToE4 与费率模板文案精确转换", () => {
+    expect(wanToPpm("2.5")).toBe(250);
+    expect(wanToPpm("0.1")).toBe(10);
+    expect(wanToPpm("5")).toBe(500);
+    expect(wanToPpm("0")).toBe(0);
+    expect(wanToPpm("0.01")).toBe(1);
+    expect(wanToPpm("1.234")).toBeNull();
+    expect(wanToPpm("-1")).toBeNull();
+    expect(wanToPpm("1e2")).toBeNull();
+    expect(wanToPpm("NaN")).toBeNull();
+
+    expect(ppmToWanLabel(250)).toBe("万2.5");
+    expect(ppmToWanLabel(10)).toBe("万0.1");
+    expect(ppmToWanLabel(500)).toBe("万5");
+    expect(ppmToWanLabel(0)).toBe("0");
+
+    expect(signedYuanToE4("1000")).toBe(10_000_000);
+    expect(signedYuanToE4("-500.25")).toBe(-5_002_500);
+    expect(signedYuanToE4("+0.1")).toBe(1000);
+    expect(signedYuanToE4("-0")).toBe(0);
+    expect(signedYuanToE4("1.23456")).toBeNull();
+    expect(signedYuanToE4("1e4")).toBeNull();
+
+    const fs = {
+      fee_ver: 1,
+      params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
+    };
+    expect(formatFeeScheduleOption(fs)).toBe("v1（佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）");
+  });
+
+  it("启用分账且 unassigned === null 时显式展示等待完整快照告警卡（且置顶于成员表之前）", () => {
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{ ...SAMPLE_ALLOC, unassigned: null }}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(html).toContain("未归属余量（等待券商完整快照）");
+    expect(html).toContain("尚未获取到该账户的完整资产与持仓快照");
+    expect(html.indexOf("未归属余量（等待券商完整快照）")).toBeLessThan(html.indexOf("共享成员台账"));
+  });
+
+  it("费率模板、股票代码与 adjust/corp_action/unfreeze/settle_order 单位展示清晰", () => {
+    const fsList = [
+      {
+        fee_ver: 1,
+        params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
+      },
+    ];
+    const feeHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="fee_schedule"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={fsList}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(feeHtml).toContain("佣金（万分之几）");
+    expect(feeHtml).toContain("最低佣金（元）");
+    expect(feeHtml).toContain("印花税（万分之几）");
+    expect(feeHtml).toContain("过户费（万分之几）");
+    expect(feeHtml).toContain("免五填 0");
+
+    const enableHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="enable"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={fsList}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(enableHtml).toContain("v1（佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）");
+
+    const adjustHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="adjust"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(adjustHtml).toContain("股票代码（仅调现金请留空）");
+    expect(adjustHtml).toContain("如 600519.SH");
+    expect(adjustHtml).toContain("现金调整（元，正增负减）");
+    expect(adjustHtml).toContain("总持仓调整（股，正增负减）");
+
+    const corpHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="corp_action"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(corpHtml).toContain("<span>股票代码</span>");
+    expect(corpHtml).toContain("每股分红（元）");
+    expect(corpHtml).toContain("10 送转 3 股");
+
+    const unfreezeHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="unfreeze"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(unfreezeHtml).toContain("股票代码（整户填 *）");
+    expect(unfreezeHtml).toContain("填具体代码仅解冻该标的");
+
+    const settleHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="settle_order"
+        alloc={SAMPLE_ALLOC}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(settleHtml).toContain("人工核销数量（股）");
+    expect(settleHtml).toContain("人工核销金额（元）");
+  });
+
+  it("未归属持仓表格：BigInt 精确市值汇总、缺失/滞后行情展示 — + stale 标签与滚动容器", () => {
+    expect(computePositionMarketValueE4(600, 120_000)).toBe(72_000_000);
+    expect(computePositionMarketValueE4(100, null)).toBeNull();
+    expect(computePositionMarketValueE4(Number.MAX_SAFE_INTEGER, 2)).toBeNull();
+
+    const mixedPositions = [
+      { symbol: "159518.SZ", total_qty: 1000, sellable_qty: 800, locked_qty: 200, last_px_e4: 12_350, pnl_stale: false },
+      { symbol: "600519.SH", total_qty: 100, sellable_qty: 100, locked_qty: 0, last_px_e4: 15_000_000, pnl_stale: true },
+      { symbol: "000001.SZ", total_qty: 500, sellable_qty: 500, locked_qty: 0, last_px_e4: null, pnl_stale: true },
+    ];
+    const summary = summarizeUnassignedPositions(mixedPositions);
+    expect(summary).toEqual({
+      count: 3,
+      pricedCount: 2,
+      missingPriceCount: 1,
+      anyStale: true,
+      totalMarketValueE4: 1_512_350_000, // 1000*12350 + 100*15000000
+    });
+
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{
+          ...SAMPLE_ALLOC,
+          unassigned: { owner: "UNASSIGNED", cash_e4: 500_000_000, positions: mixedPositions },
+        }}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(html).toContain("3 只");
+    expect(html).toContain("151,235.00");
+    expect(html).toContain("缺失行情 1 只不计入");
+    expect(html).toContain("159518.SZ");
+    expect(html).toContain("1.235"); // ETF 3 位小数对齐
+    expect(html).toContain("1,235.00");
+    expect(html).toContain("000001.SZ");
+    expect(html).toContain(">— <span"); // 缺失行情显示 — + stale Tag
+    expect(html).toContain("b10-table-scroll");
+    expect(html).toContain("b10-table-sticky");
   });
 });
