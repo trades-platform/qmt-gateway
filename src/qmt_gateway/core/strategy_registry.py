@@ -55,6 +55,35 @@ DesiredAction = Literal["none", "start", "stop", "restart", "restart_wait", "swi
 STRATEGY_CONFIG_SCHEMA_VERSION = 1
 ALLOC_CONFIG_SCHEMA_VERSION = 1
 FEE_SCHEDULE_SCHEMA_VERSION = 1
+MAX_DISPLAY_NAME_LEN = 64
+
+
+def normalize_display_name(val: Any) -> str | None:
+    """Validate and normalize optional human-readable strategy ``display_name`` (<= 64 chars, no control chars)."""
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise GatewayError(
+            E_INVALID_PARAM,
+            "display_name must be a string or null",
+            data={"field": "display_name"},
+        )
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_DISPLAY_NAME_LEN:
+        raise GatewayError(
+            E_INVALID_PARAM,
+            f"display_name length must be <= {MAX_DISPLAY_NAME_LEN}",
+            data={"field": "display_name"},
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise GatewayError(
+            E_INVALID_PARAM,
+            "display_name must not contain control characters",
+            data={"field": "display_name"},
+        )
+    return cleaned
 
 ENTRY_RE = re.compile(r"^strategies\.[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -519,6 +548,7 @@ class StrategySnapshot:
     desired: StrategyDesiredSnapshot
     credential: StrategyCredentialSnapshot | None
     invalid_reason: str | None = None
+    display_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1006,7 +1036,7 @@ class StrategyRegistry:
 
         # 2. Load strategy tables
         cfg_rows = conn.execute(
-            "SELECT sid, sid_norm, state, current_rev, effective_rev, restorable_rev, "
+            "SELECT sid, sid_norm, display_name, state, current_rev, effective_rev, restorable_rev, "
             "auto_restore, auto_restore_version FROM strategy_configs ORDER BY sid ASC"
         ).fetchall()
         rev_rows = conn.execute(
@@ -1238,6 +1268,7 @@ class StrategyRegistry:
                 desired=des,
                 credential=cred,
                 invalid_reason=invalid_reason,
+                display_name=str(r["display_name"]) if r["display_name"] is not None else None,
             )
             strategies[sid] = snap
 
@@ -1474,10 +1505,12 @@ class StrategyRegistry:
         actor: str,
         note: str | None = None,
         publish: bool = False,
+        display_name: str | None = None,
     ) -> StrategySnapshot:
         """Create a new strategy with rev=1, limits row, and desired row in one transaction."""
         self._require_writable()
         sid_norm = validate_strategy_id(sid)
+        norm_name = normalize_display_name(display_name)
         validate_strategy_rev_config(
             rev_cfg,
             sid=sid,
@@ -1505,10 +1538,10 @@ class StrategyRegistry:
                 )
             uow.execute(
                 "INSERT INTO strategy_configs("
-                "sid, sid_norm, state, current_rev, effective_rev, restorable_rev, "
+                "sid, sid_norm, display_name, state, current_rev, effective_rev, restorable_rev, "
                 "auto_restore, auto_restore_version, created_us, updated_us) "
-                "VALUES(?, ?, 'ACTIVE', 1, ?, ?, 0, 1, ?, ?)",
-                (sid, sid_norm, eff_rev, rest_rev, now_us, now_us),
+                "VALUES(?, ?, ?, 'ACTIVE', 1, ?, ?, 0, 1, ?, ?)",
+                (sid, sid_norm, norm_name, eff_rev, rest_rev, now_us, now_us),
             )
             uow.execute(
                 "INSERT INTO strategy_config_revs("
@@ -1533,9 +1566,10 @@ class StrategyRegistry:
                 uow,
                 request_id=request_id,
                 op="create_strategy",
-                params={"sid": sid, "config": rev_cfg.to_dict(), "publish": publish},
+                params={"sid": sid, "display_name": norm_name, "config": rev_cfg.to_dict(), "publish": publish},
                 result={
                     "sid": sid,
+                    "display_name": norm_name,
                     "kind": rev_cfg.kind,
                     "state": "ACTIVE",
                     "current_rev": 1,
@@ -1549,6 +1583,28 @@ class StrategyRegistry:
                 actor=actor,
                 now_us=now_us,
             )
+            self.stage_publish(uow)
+        return self._gen.strategies[sid]
+
+    def set_display_name(
+        self,
+        sid: str,
+        display_name: str | None,
+        *,
+        actor: str = "system",
+    ) -> StrategySnapshot:
+        """Update human-readable ``display_name`` in place without creating a config rev or restarting."""
+        self._require_writable()
+        norm_name = normalize_display_name(display_name)
+        now_us = self.clock.now_us()
+        _ = actor
+        with UnitOfWork(self.db) as uow:
+            cur = uow.execute(
+                "UPDATE strategy_configs SET display_name = ?, updated_us = ? WHERE sid = ?",
+                (norm_name, now_us, sid),
+            )
+            if cur.rowcount != 1:
+                raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 

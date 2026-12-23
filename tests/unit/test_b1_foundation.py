@@ -1,4 +1,4 @@
-"""Batch B1 unit tests: error codes 4013-4019, schema v3 migration, recursive_triggers,
+"""Batch B1 unit tests: error codes 4013-4019, schema v1 baseline, recursive_triggers,
 append-only triggers, 7-resource CAS [1,0], dangling-ref rejection, locked backup zero-K scan,
 restore_admin offline tool, host-level YAML validation, and POSIX permissions.
 """
@@ -40,7 +40,7 @@ from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database
 from qmt_gateway.storage.fs_perms import check_dir_permissions, tighten_db_files
-from qmt_gateway.storage.migrate import MIGRATIONS, SCHEMA_VERSION, migrate
+from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate
 from qmt_gateway.storage.repos import GatewayRepo, check_seq_guard
 from qmt_gateway.web.errors import HTTP_STATUS
 from tools import restore_admin
@@ -62,69 +62,6 @@ def _minimal_yaml(extra: str = "") -> str:
         '  acc_credit: {agent_id: htsc-01, broker_account_id: "8880002", account_type: CREDIT}\n'
         f"{extra}"
     )
-
-
-def _create_v2_db(path: Path) -> str:
-    """Create a realistic legacy schema v2 database with orders, linked/unpriced/orphan trades, and risk switches."""
-    # Start from a v1 fixture and apply only MIGRATIONS[2] so it is an authentic v2 database.
-    from tests.component.test_account_discovery import V1_FIXTURE
-    import shutil
-
-    shutil.copy2(V1_FIXTURE, path)
-    conn = sqlite3.connect(str(path), isolation_level=None)
-    try:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("BEGIN IMMEDIATE")
-        for stmt in MIGRATIONS[2]:
-            conn.execute(stmt)
-        conn.execute("PRAGMA user_version = 2")
-        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2')")
-        # Ensure agent + account exist
-        now = 1_700_000_000_000_000
-        conn.execute(
-            "INSERT OR IGNORE INTO agents(agent_id, provider) VALUES('htsc-01', 'htsc')"
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO accounts(account_id, provider, agent_id, broker_account_id, "
-            "account_type, enabled, created_us, updated_us) "
-            "VALUES('acc_stock', 'htsc', 'htsc-01', '8880099', 'STOCK', 1, ?, ?)",
-            (now, now),
-        )
-        # Insert 1 order with:
-        # - LINKED unpriced trade (qty=200, price_e4=0, amount_e4=0) -> SHOULD backfill
-        # - LINKED unpriced trade (qty=100, price_e4=0, amount_e4=0) -> SHOULD backfill (total=300)
-        # - LINKED priced trade   (qty=400, price_e4=100000, amount_e4=40000000) -> NOT counted
-        # - ORPHAN unpriced trade (qty=500, price_e4=0, amount_e4=0) -> NOT counted (link_state != LINKED)
-        cur = conn.execute(
-            "INSERT INTO orders("
-            "strategy_id, client_order_id, account_id, account_type, trading_day, exchange, symbol, "
-            "biz, risk_class, side, price_type, price_e4, qty, op_type, order_type, pr_type, "
-            "notional_e4, broker_tag, state, req_fingerprint, agent_id, created_us, updated_us"
-            ") VALUES("
-            "'s1', 'cid-1', 'acc_stock', 'STOCK', '20261222', 'SH', '600000.SH', "
-            "'BUY', 'BUY', 'BUY', 'LIMIT', 100000, 1000, 23, 1101, 11, "
-            "100000000, 'Q1000000001', 'PARTIAL', 'fp1', 'htsc-01', ?, ?)",
-            (now, now),
-        )
-        oid = int(cur.lastrowid or 1)
-        for tid, lstate, price, qty, amt in (
-            ("t1", "LINKED", 0, 200, 0),
-            ("t2", "LINKED", 0, 100, 0),
-            ("t3", "LINKED", 100000, 400, 40000000),
-            ("t4", "ORPHAN", 0, 500, 0),
-        ):
-            conn.execute(
-                "INSERT INTO trades("
-                "account_id, trading_day, exchange, broker_trade_id, broker_order_id, order_uid, "
-                "link_state, symbol, price_e4, qty, amount_e4, source, recv_us"
-                ") VALUES('acc_stock', '20261222', 'SH', ?, 'brk-1', ?, ?, '600000.SH', ?, ?, ?, 'CALLBACK', ?)",
-                (tid, oid if lstate == "LINKED" else None, lstate, price, qty, amt, now),
-            )
-        conn.execute("COMMIT")
-        db_uuid = str(conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()[0])
-    finally:
-        conn.close()
-    return db_uuid
 
 
 # ---- 1. Error codes 4013-4019 parity ----
@@ -151,67 +88,51 @@ def test_b1_error_codes_4013_4019_parity_and_http_mapping() -> None:
         assert HTTP_STATUS[transient] == 409
 
 
-# ---- 2. v2 -> v3 migration: backfill, prefix rollback, backup failure refusal, FK/integrity ----
+# ---- 2. Schema v1 bootstrap, version mismatch rejection, FK/integrity & locked backup GLOBAL pause ----
 
 
-def test_b1_v2_to_v3_migration_backfill_prefix_rollback_and_backup_refusal(tmp_path: Path) -> None:
-    db_path = tmp_path / "legacy_v2.db"
-    old_uuid = _create_v2_db(db_path)
-
-    # 2a. Pre-migration backup failure MUST refuse migration and leave v2 untouched.
+def test_b1_schema_v1_bootstrap_version_mismatch_and_locked_backup_global_pause(tmp_path: Path) -> None:
+    db_path = tmp_path / "gateway.db"
     db = Database(db_path)
     try:
         assert db.pragma_snapshot()["recursive_triggers"] == 1
-
-        def _failing_backup(_from: int, _to: int) -> None:
-            raise BackupError("disk full")
-
-        with pytest.raises(BackupError, match="disk full"):
-            migrate(db, node_id="1", pre_migrate_hook=_failing_backup)
-        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == 2
-
-        # 2b. Prefix rollback: fail midway through MIGRATIONS[3] -> DB stays cleanly at v2.
-        def _fail_midway(_ver: int, idx: int, _sql: str) -> None:
-            if idx == 12:
-                raise RuntimeError("injected crash at stmt 12")
-
-        with pytest.raises(RuntimeError, match="injected crash"):
-            migrate(db, node_id="1", statement_hook=_fail_midway)
-        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == 2
-        assert (
-            db.conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'alloc_accounts'").fetchone()
-            is None
-        )
-
-        # 2c. Real pre-migration backup + full v2 -> v3 migration succeeds atomically.
-        backup_dir = tmp_path / "backups"
-        created_backups: list[Path] = []
-
-        def _real_backup(_from: int, _to: int) -> None:
-            res = create_locked_backup(db_path, backup_dir, tag="pre-migrate", now_us=1_700_000_100_000_000)
-            assert res.backup_path is not None
-            created_backups.append(res.backup_path)
-
-        got_uuid = migrate(db, node_id="1", pre_migrate_hook=_real_backup)
-        assert got_uuid == old_uuid
-        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
-        assert len(created_backups) == 1
+        got_uuid = migrate(db, node_id="1")
+        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 1
+        assert db.conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0] == "1"
+        strat_cols = {str(r[1]) for r in db.conn.execute("PRAGMA table_info(strategy_configs)").fetchall()}
+        assert "display_name" in strat_cols
         assert check_seq_guard(db.conn) == []
         assert db.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         assert db.conn.execute("PRAGMA foreign_key_check").fetchall() == []
-
-        # Verify LINKED unpriced trades backfill (200 + 100 = 300; priced 400 and ORPHAN 500 excluded)
-        unpriced = int(db.conn.execute("SELECT unpriced_qty FROM orders WHERE client_order_id = 'cid-1'").fetchone()[0])
-        assert unpriced == 300
+        # Idempotent re-run preserves db_uuid
+        assert migrate(db, node_id="1") == got_uuid
     finally:
         db.close()
 
-    # 2d. Old v2 code (RiskEngine.load_switches_from_db) opening the pre-migration backup sees GLOBAL paused!
-    v2_bkp = created_backups[0]
-    ver = verify_backup(v2_bkp)
-    assert ver.ok and ver.user_version == 2 and ver.global_locked and not ver.db_uuid_present
+    # Mismatched user_version (e.g. legacy dev v2/v3) MUST be rejected loudly
+    for bad_ver in (2, 3):
+        bad_path = tmp_path / f"bad_v{bad_ver}.db"
+        raw_conn = sqlite3.connect(str(bad_path))
+        try:
+            raw_conn.execute(f"PRAGMA user_version = {bad_ver}")
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        bad_db = Database(bad_path)
+        try:
+            with pytest.raises(RuntimeError, match="does not match supported schema v1"):
+                migrate(bad_db, node_id="1")
+        finally:
+            bad_db.close()
 
-    bkp_db = Database(v2_bkp)
+    # Locked backup verifies cleanly at user_version=1 and RiskEngine sees GLOBAL paused with RESTORE_PENDING
+    backup_dir = tmp_path / "backups"
+    res = create_locked_backup(db_path, backup_dir, tag="eod", now_us=1_700_000_100_000_000)
+    assert res.backup_path is not None
+    ver = verify_backup(res.backup_path)
+    assert ver.ok and ver.user_version == 1 and ver.global_locked and not ver.db_uuid_present
+
+    bkp_db = Database(res.backup_path)
     try:
         bkp_repo = GatewayRepo(bkp_db)
         cfg = load_config_text(_minimal_yaml())

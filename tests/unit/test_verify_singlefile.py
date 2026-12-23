@@ -346,7 +346,7 @@ def test_verify_gateway_db_overlay_and_hint(tmp_path: Path, capsys: pytest.Captu
     )
     out_v1 = capsys.readouterr().out
     assert rc_v1 == 1
-    assert "user_version < 2" in out_v1
+    assert "no account_mappings table" in out_v1
 
     # With v2 DB containing ACTIVE overlay row for 8880009 -> PASS
     v2_db = tmp_path / "v2.db"

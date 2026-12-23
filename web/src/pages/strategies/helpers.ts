@@ -292,6 +292,11 @@ export const ON_START_ORDERS_OPTIONS: readonly StrategySelectOption[] = [
 export const DISCONNECT_GRACE_HINT =
   "策略与网关断开（含心跳超时，默认10秒）后，再等此时长仍未重连才触发撤单。";
 
+export function formatStrategyLabel(sid: string, displayName?: string | null): string {
+  const trimmed = displayName?.trim();
+  return trimmed ? `${trimmed}（${sid}）` : sid;
+}
+
 export function findSelectOption(
   options: readonly StrategySelectOption[],
   value: string,

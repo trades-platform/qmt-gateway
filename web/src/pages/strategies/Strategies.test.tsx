@@ -15,6 +15,7 @@ import {
   DUPLICATE_SESSION_OPTIONS,
   EMPTY_LOG_STATE,
   formatStrategyError,
+  formatStrategyLabel,
   isPendingRestart,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
@@ -29,7 +30,7 @@ import {
   strategyStatusBadge,
 } from "./helpers";
 import { StrategiesView } from "./StrategiesPage";
-import { ConfirmActionDialog, CredentialOnceModal, StrategyConfigDialog } from "./StrategyDialogs";
+import { ConfirmActionDialog, CredentialOnceModal, RenameStrategyDialog, StrategyConfigDialog } from "./StrategyDialogs";
 import { StrategyLogPanelView } from "./StrategyLogPanel";
 
 const NOOP = (): void => undefined;
@@ -641,5 +642,69 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(editSdkHtml).toContain('<span class="b10-hint">任意使用北向 SDK 的程序自行连接网关，不受托管限制。</span>');
     expect(editSdkHtml).not.toContain('class="b10-hint warn"');
+  });
+
+  it("策略显示名称 display_name：formatStrategyLabel、创建弹窗输入、列表主副行与改名弹窗", () => {
+    expect(formatStrategyLabel("s1", "沪深300双均线")).toBe("沪深300双均线（s1）");
+    expect(formatStrategyLabel("s1", "  中证500  ")).toBe("中证500（s1）");
+    expect(formatStrategyLabel("s1", null)).toBe("s1");
+    expect(formatStrategyLabel("s1", "   ")).toBe("s1");
+
+    const namedLive: StrategySummaryView = { ...SAMPLE_LIVE, display_name: "沪深300双均线" };
+    const listHtml = renderToStaticMarkup(
+      <StrategiesView
+        data={{ ...LIST_DATA, items: [namedLive, SAMPLE_FAILED] }}
+        selectedSid="s_live"
+        selectedStatus={null}
+        selectedRestoreSids={new Set(["s_live"])}
+        busySid={null}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onSelectSid={NOOP}
+        onToggleRestoreSid={NOOP}
+        onRestoreSelected={NOOP}
+        onOpenStopAll={NOOP}
+        onOpenCreate={NOOP}
+        onStart={NOOP}
+        onResume={NOOP}
+        onOpenConfirm={NOOP}
+        onOpenRename={NOOP}
+        onOpenEdit={NOOP}
+        onOpenRevisions={NOOP}
+        onOpenLimits={NOOP}
+        onOpenCredential={NOOP}
+        onApplyExternal={NOOP}
+        onCancelApply={NOOP}
+        onArchiveToggle={NOOP}
+        logPanel={<div />}
+      />,
+    );
+    expect(listHtml).toContain("策略名称 / ID");
+    expect(listHtml).toContain("<strong>沪深300双均线</strong>");
+    expect(listHtml).toContain('<div class="muted mono">s_live</div>');
+    expect(listHtml).toContain("沪深300双均线（s_live） (rev 1)");
+    expect(listHtml).toContain(">改名</button>");
+
+    const createHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(createHtml).toContain("策略名称（展示用，可留空）");
+    expect(createHtml).toContain("随时可改且不重启策略");
+
+    const renameHtml = renderToStaticMarkup(
+      <RenameStrategyDialog strategy={namedLive} onClose={NOOP} onDone={NOOP} />,
+    );
+    expect(renameHtml).toContain("修改策略显示名称 · s_live");
+    expect(renameHtml).toContain('value="沪深300双均线"');
+    expect(renameHtml).toContain("不会重启策略");
   });
 });

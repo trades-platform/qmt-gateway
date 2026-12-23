@@ -24,6 +24,7 @@ export interface AllocPositionView {
 
 export interface AllocOwnerView {
   owner: string;
+  display_name?: string | null;
   state: "ACTIVE" | "RETIRED";
   trade_suspended: boolean;
   version: number;

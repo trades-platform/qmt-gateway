@@ -20,6 +20,7 @@ import { toast } from "../../ui/Toast";
 
 import {
   formatStrategyError,
+  formatStrategyLabel,
   isPendingRestart,
   normalizeDescribeEntries,
   reconcileRestoreSelection,
@@ -29,6 +30,7 @@ import {
   ConfirmActionDialog,
   CredentialOnceModal,
   LimitsAutoRestoreDialog,
+  RenameStrategyDialog,
   RevisionsDialog,
   StopAllDialog,
   StrategyConfigDialog,
@@ -54,6 +56,7 @@ export interface StrategiesViewProps {
   onStart: (s: StrategySummaryView) => void;
   onResume: (s: StrategySummaryView) => void;
   onOpenConfirm: (s: StrategySummaryView, action: ConfirmableAction) => void;
+  onOpenRename?: (s: StrategySummaryView) => void;
   onOpenEdit: (s: StrategySummaryView) => void;
   onOpenRevisions: (s: StrategySummaryView) => void;
   onOpenLimits: (s: StrategySummaryView) => void;
@@ -82,6 +85,7 @@ export function StrategiesView({
   onStart,
   onResume,
   onOpenConfirm,
+  onOpenRename,
   onOpenEdit,
   onOpenRevisions,
   onOpenLimits,
@@ -93,6 +97,7 @@ export function StrategiesView({
 }: StrategiesViewProps): ReactNode {
   const safe = data?.safe_to_shutdown ?? { safe: true, blockers: [] };
   const lastRun = data?.last_run ?? null;
+  const displayNameBySid = new Map((data?.items ?? []).map((s) => [s.sid, s.display_name ?? null]));
 
   return (
     <div className="b10-page">
@@ -143,7 +148,7 @@ export function StrategiesView({
                     onChange={() => onToggleRestoreSid(item.sid)}
                   />
                   <span>
-                    {item.sid} (rev {item.rev})
+                    {formatStrategyLabel(item.sid, displayNameBySid.get(item.sid))} (rev {item.rev})
                   </span>
                 </label>
               ))}
@@ -171,7 +176,7 @@ export function StrategiesView({
           <table className="b10-table">
             <thead>
               <tr>
-                <th>策略 ID</th>
+                <th>策略名称 / ID</th>
                 <th>类型 / 模式</th>
                 <th>状态</th>
                 <th>版本指针 (cur / eff / rest)</th>
@@ -193,8 +198,17 @@ export function StrategiesView({
                     className={isSelected ? "b10-row-selected" : ""}
                     onClick={() => onSelectSid(s.sid)}
                   >
-                    <td className="mono">
-                      <strong>{s.sid}</strong>
+                    <td>
+                      {s.display_name?.trim() ? (
+                        <>
+                          <div>
+                            <strong>{s.display_name.trim()}</strong>
+                          </div>
+                          <div className="muted mono">{s.sid}</div>
+                        </>
+                      ) : (
+                        <strong className="mono">{s.sid}</strong>
+                      )}
                       {s.risk_paused && (
                         <div>
                           <Tag tone="danger">风控已暂停</Tag>
@@ -277,6 +291,11 @@ export function StrategiesView({
                               暂停风控
                             </Button>
                           ))}
+                        {onOpenRename && (
+                          <Button size="sm" disabled={safeMode} onClick={() => onOpenRename(s)}>
+                            改名
+                          </Button>
+                        )}
                         {!isArchived && (
                           <Button size="sm" disabled={safeMode} onClick={() => onOpenEdit(s)}>
                             配置
@@ -343,6 +362,7 @@ export function StrategiesPage(): ReactNode {
   const knownRestorableSidsRef = useRef<Set<string> | null>(null);
 
   const [confirmModal, setConfirmModal] = useState<{ s: StrategySummaryView; action: ConfirmableAction } | null>(null);
+  const [renameTarget, setRenameTarget] = useState<StrategySummaryView | null>(null);
   const [stopAllOpen, setStopAllOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [editDetail, setEditDetail] = useState<StrategyConfigDetailResp | null>(null);
@@ -496,6 +516,7 @@ export function StrategiesPage(): ReactNode {
         onStart={(s) => setConfirmModal({ s, action: "start" })}
         onResume={(s) => void handleResume(s)}
         onOpenConfirm={(s, action) => setConfirmModal({ s, action })}
+        onOpenRename={setRenameTarget}
         onOpenEdit={(s) =>
           void strategiesApi
             .getConfig(s.sid)
@@ -531,6 +552,13 @@ export function StrategiesPage(): ReactNode {
           strategy={confirmModal.s}
           action={confirmModal.action}
           onClose={() => setConfirmModal(null)}
+          onDone={() => void refresh()}
+        />
+      )}
+      {renameTarget && (
+        <RenameStrategyDialog
+          strategy={renameTarget}
+          onClose={() => setRenameTarget(null)}
           onDone={() => void refresh()}
         />
       )}

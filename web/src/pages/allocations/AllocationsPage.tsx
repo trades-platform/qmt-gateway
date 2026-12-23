@@ -10,7 +10,7 @@ import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 
-import { formatStrategyError } from "../strategies/helpers";
+import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
 import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
 import {
   computePositionMarketValueE4,
@@ -44,6 +44,7 @@ export function AllocationsView({
   onOpenAction,
 }: AllocationsViewProps): ReactNode {
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
+  const ownerNameBySid = new Map((data?.owners ?? []).map((o) => [o.owner, o.display_name ?? null]));
   const positiveClaimsCashE4 = data ? sumPositiveOwnerCashE4(data.owners) : 0;
   const unassignedPos = data?.unassigned?.positions ?? [];
   const unassignedPosSummary = summarizeUnassignedPositions(unassignedPos);
@@ -139,7 +140,10 @@ export function AllocationsView({
           <ul className="b10-list">
             {data.deficits.map((d, i) => (
               <li key={i} className="mono">
-                {d.owner} · {d.kind === "cash" ? `现金缺口 ${fmtE4(d.value ?? 0)}` : `${d.symbol} total=${fmtInt(d.total_qty)} sellable=${fmtInt(d.sellable_qty)}`}
+                {formatStrategyLabel(d.owner, ownerNameBySid.get(d.owner))} ·{" "}
+                {d.kind === "cash"
+                  ? `现金缺口 ${fmtE4(d.value ?? 0)}`
+                  : `${d.symbol} total=${fmtInt(d.total_qty)} sellable=${fmtInt(d.sellable_qty)}`}
               </li>
             ))}
           </ul>
@@ -337,7 +341,7 @@ export function AllocationsView({
                 {data.owners.map((o) => (
                   <tr key={o.owner}>
                     <td className="mono">
-                      <strong>{o.owner}</strong>
+                      <strong>{formatStrategyLabel(o.owner, o.display_name)}</strong>
                     </td>
                     <td>
                       <Tag tone={o.state === "ACTIVE" ? "ok" : "unknown"}>{o.state}</Tag>

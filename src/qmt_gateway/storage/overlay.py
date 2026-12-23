@@ -13,7 +13,8 @@ from qmt_gateway.storage.db import canonical_db_path
 def read_account_overlay(db_path: str | Path) -> list[OverlayAccount]:
     """Read ACTIVE account_mappings rows from gateway.db without mutating the database.
 
-    Returns [] for ':memory:', non-existent DB files, or pre-v2 databases (user_version < 2).
+    Returns [] for ':memory:', non-existent DB files, uninitialized databases (user_version < 1),
+    or databases without an ``account_mappings`` table.
     """
     if str(db_path) == ":memory:":
         return []
@@ -29,7 +30,7 @@ def read_account_overlay(db_path: str | Path) -> list[OverlayAccount]:
         conn.execute("PRAGMA busy_timeout = 5000")
         ver_row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(ver_row[0]) if ver_row is not None else 0
-        if user_version < 2:
+        if user_version < 1:
             return []
         tbl = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_mappings'"

@@ -2784,7 +2784,8 @@ class GatewayService:
     def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]: ...  # 清撤任务列表（v3）
     async def stop_all_managed_strategies(self, *, actor: str, reason: str = "stop_all") -> dict[str, Any]: ...  # 一键停止全部托管策略（v3）
     async def describe_strategy_entries(self) -> dict[str, Any]: ...  # 描述可用策略入口与 Params Schema（v3）
-    async def create_strategy_web(self, *, sid: str, config: dict[str, Any], request_id: str, actor: str, publish: bool = False, note: str | None = None) -> dict[str, Any]: ...  # Web 新建策略（v3）
+    async def create_strategy_web(self, *, sid: str, config: dict[str, Any], request_id: str, actor: str, publish: bool = False, note: str | None = None, display_name: str | None = None) -> dict[str, Any]: ...  # Web 新建策略（v3）
+    def set_strategy_display_name_web(self, sid: str, display_name: str | None, *, actor: str = "web:operator") -> dict[str, Any]: ...  # 更新策略显示名称（原地更新不递增 rev）
     def get_strategy_config_web(self, sid: str) -> dict[str, Any]: ...  # 读取策略配置与版本指针（v3）
     async def save_strategy_config_web(self, sid: str, *, config: dict[str, Any], expected_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 保存策略草稿版本（v3）
     def list_strategy_revisions_web(self, sid: str) -> dict[str, Any]: ...  # 策略配置历史与差异（v3）

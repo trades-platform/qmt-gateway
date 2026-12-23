@@ -20,10 +20,16 @@ from qmt_gateway.web.jsonio import json_response, read_body
 class _CreateStrategyReq(msgspec.Struct, forbid_unknown_fields=True):
     sid: str
     config: dict[str, Any]
+    display_name: str | None = None
     request_id: str | None = None
     actor: str = "web:operator"
     publish: bool = False
     note: str | None = None
+
+
+class _UpdateDisplayNameReq(msgspec.Struct, forbid_unknown_fields=True):
+    display_name: str | None = None
+    actor: str = "web:operator"
 
 
 class _SaveConfigReq(msgspec.Struct, forbid_unknown_fields=True):
@@ -134,7 +140,12 @@ def build_strategy_config_router(
             return bad
         req = await read_body(request, _CreateStrategyReq)
         req_id = req.request_id or f"create:{req.sid}:{uuid.uuid4().hex[:12]}"
-        dig = params_digest({"sid": req.sid, "config": req.config, "publish": req.publish})
+        dig = params_digest({
+            "sid": req.sid,
+            "display_name": req.display_name,
+            "config": req.config,
+            "publish": req.publish,
+        })
         if (hit := idem.lookup(req.sid, "create", req.request_id, digest=dig)) is not None:
             return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
         body = await svc.create_strategy_web(
@@ -144,9 +155,17 @@ def build_strategy_config_router(
             actor=req.actor,
             publish=req.publish,
             note=req.note,
+            display_name=req.display_name,
         )
         idem.store(req.sid, "create", req.request_id, digest=dig, status_code=201, body=body)
         return json_response(body, status_code=201, headers=NO_STORE)
+
+    async def update_display_name(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _UpdateDisplayNameReq)
+        body = svc.set_strategy_display_name_web(sid, req.display_name, actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
 
     async def get_config(_request: Request, sid: str) -> Response:
         return json_response(svc.get_strategy_config_web(sid), status_code=200, headers=NO_STORE)
@@ -342,6 +361,9 @@ def build_strategy_config_router(
 
     router.add_api_route("/api/v1/strategy-entries", describe_entries, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies", create_strategy, methods=["POST"], response_model=None)
+    router.add_api_route(
+        "/api/v1/strategies/{sid}/display-name", update_display_name, methods=["PUT"], response_model=None
+    )
     router.add_api_route("/api/v1/strategies/{sid}/config", get_config, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/config", save_config, methods=["PUT"], response_model=None)
     router.add_api_route(

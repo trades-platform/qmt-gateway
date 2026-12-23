@@ -410,3 +410,131 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 assert r_fs_l.status_code == 200 and len(r_fs_l.json()["items"]) >= 1
     finally:
         await svc.stop(0.2)
+
+
+async def test_strategy_display_name_create_rename_clear_validation_and_allocations(tmp_path: Path) -> None:
+    """display_name: create, rename without rev bump/restart, clear to null, validation, /strategies & /allocations."""
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        # Verify fresh v1 schema includes nullable display_name column and stays at SCHEMA_VERSION=1
+        cols = {str(r[1]) for r in svc._app.db.conn.execute("PRAGMA table_info(strategy_configs)").fetchall()}
+        assert "display_name" in cols
+        assert int(svc._app.db.conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Create with display_name (trimmed)
+                r_cr = await client.post(
+                    "/api/v1/strategies",
+                    headers=_headers(),
+                    json={
+                        "sid": "s_named",
+                        "display_name": "  沪深300双均线  ",
+                        "request_id": "cr-named-1",
+                        "publish": True,
+                        "config": {
+                            "kind": "unmanaged_sdk",
+                            "allowed_accounts": ["acc_a"],
+                            "can_trade": False,
+                            "cancel_on_disconnect": False,
+                            "takeover_required": False,
+                        },
+                    },
+                )
+                assert r_cr.status_code == 201, r_cr.text
+                assert r_cr.json()["display_name"] == "沪深300双均线"
+
+                # 2. Verify /strategies list & /config return display_name
+                r_lst = await client.get("/api/v1/strategies", headers=_headers())
+                item = next(x for x in r_lst.json()["items"] if x["sid"] == "s_named")
+                assert item["display_name"] == "沪深300双均线"
+                rev_before = (item["current_rev"], item["effective_rev"], item["action_rev"])
+                revs_count_before = int(
+                    svc._app.db.conn.execute(
+                        "SELECT COUNT(*) FROM strategy_config_revs WHERE sid = 's_named'"
+                    ).fetchone()[0]
+                )
+
+                # Enable shared allocation on acc_a with s_named and verify /allocations returns display_name!
+                from qmt_gateway.core.strategy_registry import AllocConfig
+
+                fs = svc.strategy_registry.get_or_create_fee_schedule()
+                svc.strategy_registry.enable_allocation(
+                    "acc_a",
+                    owners=["s_named"],
+                    alloc_cfg=AllocConfig(),
+                    fee_ver=fs.fee_ver,
+                    account_day="20261222",
+                    request_id="en-named-1",
+                    actor="op",
+                )
+                r_al1 = await client.get("/api/v1/accounts/acc_a/allocations", headers=_headers())
+                assert r_al1.status_code == 200
+                own1 = next(o for o in r_al1.json()["owners"] if o["owner"] == "s_named")
+                assert own1["display_name"] == "沪深300双均线"
+
+                # 3. Rename via PUT /display-name -> NO rev bump, NO new strategy_config_revs row!
+                r_ren = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "中证500反转"},
+                )
+                assert r_ren.status_code == 200, r_ren.text
+                assert r_ren.json() == {"sid": "s_named", "display_name": "中证500反转"}
+
+                r_cfg = await client.get("/api/v1/strategies/s_named/config", headers=_headers())
+                assert r_cfg.json()["display_name"] == "中证500反转"
+                assert (
+                    r_cfg.json()["current_rev"],
+                    r_cfg.json()["effective_rev"],
+                    r_cfg.json()["action_rev"],
+                ) == rev_before
+                revs_count_after = int(
+                    svc._app.db.conn.execute(
+                        "SELECT COUNT(*) FROM strategy_config_revs WHERE sid = 's_named'"
+                    ).fetchone()[0]
+                )
+                assert revs_count_after == revs_count_before
+
+                r_al2 = await client.get("/api/v1/accounts/acc_a/allocations", headers=_headers())
+                own2 = next(o for o in r_al2.json()["owners"] if o["owner"] == "s_named")
+                assert own2["display_name"] == "中证500反转"
+
+                # 4. Clear to null (whitespace-only or explicit null)
+                r_clr = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "   "},
+                )
+                assert r_clr.status_code == 200 and r_clr.json()["display_name"] is None
+                r_clr2 = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": None},
+                )
+                assert r_clr2.status_code == 200 and r_clr2.json()["display_name"] is None
+
+                # 5. Validation rejections: >64 chars, control chars, unknown sid -> 404
+                r_long = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "名" * 65},
+                )
+                assert r_long.status_code == 422
+
+                r_ctrl = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "bad\nname"},
+                )
+                assert r_ctrl.status_code == 422
+
+                r_404 = await client.put(
+                    "/api/v1/strategies/no_such_sid/display-name",
+                    headers=_headers(),
+                    json={"display_name": "测试"},
+                )
+                assert r_404.status_code == 404
+    finally:
+        await svc.stop(0.2)

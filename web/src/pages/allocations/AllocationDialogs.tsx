@@ -9,7 +9,7 @@ import { Button } from "../../ui/Button";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
-import { formatStrategyError } from "../strategies/helpers";
+import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
 import {
   buildOwnerSelectOptions,
   computeBatchTargetPlan,
@@ -553,7 +553,7 @@ export function AllocActionDialog({
                     return (
                       <tr key={r.owner}>
                         <td className="mono">
-                          <strong>{r.owner}</strong>
+                          <strong>{formatStrategyLabel(r.owner, r.displayName)}</strong>
                         </td>
                         <td className="mono">
                           {fmtE4(r.currentCashE4)} / {fmtE4(r.freeCashE4)}

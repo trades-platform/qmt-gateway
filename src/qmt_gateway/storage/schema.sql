@@ -1,4 +1,4 @@
--- storage/schema.sql   PRAGMA user_version = 3
+-- storage/schema.sql   PRAGMA user_version = 1
 CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -388,6 +388,7 @@ CREATE TRIGGER tr_alloc_revs_no_delete BEFORE DELETE ON alloc_config_revs
 CREATE TABLE strategy_configs (
   sid                  TEXT PRIMARY KEY,
   sid_norm             TEXT NOT NULL UNIQUE,
+  display_name         TEXT,
   state                TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (state IN ('ACTIVE','ARCHIVED')),
   current_rev          INTEGER NOT NULL,
   effective_rev        INTEGER,
@@ -511,4 +512,4 @@ CREATE TRIGGER tr_strategy_revs_no_update BEFORE UPDATE ON strategy_config_revs
 CREATE TRIGGER tr_strategy_revs_no_delete BEFORE DELETE ON strategy_config_revs
   BEGIN SELECT RAISE(ABORT, 'strategy_config_revs is append-only'); END;
 
-PRAGMA user_version = 3;
+PRAGMA user_version = 1;

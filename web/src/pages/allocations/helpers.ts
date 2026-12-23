@@ -2,6 +2,7 @@
 
 import type { AllocOwnerView, AllocUnassignedPosView } from "../../api/allocations";
 import type { FeeScheduleView } from "../../api/strategies";
+import { formatStrategyLabel } from "../strategies/helpers";
 
 export const UNASSIGNED_OWNER = "UNASSIGNED";
 export const UNASSIGNED_OPTION_LABEL = "未归属余量（手工/新入金）";
@@ -162,9 +163,10 @@ export function buildOwnerSelectOptions(
   for (const o of owners) {
     if (seen.has(o.owner)) continue;
     seen.add(o.owner);
+    const base = formatStrategyLabel(o.owner, o.display_name);
     out.push({
       value: o.owner,
-      label: o.state === "RETIRED" ? `${o.owner}（已退役）` : o.owner,
+      label: o.state === "RETIRED" ? `${base}（已退役）` : base,
     });
   }
   for (const v of fallbackValues) {
@@ -180,6 +182,7 @@ export type BatchRowKind = "skip" | "draw" | "clawback" | "invalid";
 
 export interface BatchTargetRowPlan {
   owner: string;
+  displayName: string | null;
   currentCashE4: number;
   freeCashE4: number;
   targetE4: number | null;
@@ -231,10 +234,12 @@ export function computeBatchTargetPlan(
 
   for (const o of owners) {
     if (o.state !== "ACTIVE") continue;
+    const dn = o.display_name ?? null;
     const raw = (targets[o.owner] ?? "").trim();
     if (raw === "") {
       rows.push({
         owner: o.owner,
+        displayName: dn,
         currentCashE4: o.cash_e4,
         freeCashE4: o.free_cash_e4,
         targetE4: null,
@@ -253,6 +258,7 @@ export function computeBatchTargetPlan(
       hasRowError = true;
       rows.push({
         owner: o.owner,
+        displayName: dn,
         currentCashE4: o.cash_e4,
         freeCashE4: o.free_cash_e4,
         targetE4: null,
@@ -270,6 +276,7 @@ export function computeBatchTargetPlan(
     if (deltaE4 === 0) {
       rows.push({
         owner: o.owner,
+        displayName: dn,
         currentCashE4: o.cash_e4,
         freeCashE4: o.free_cash_e4,
         targetE4,
@@ -295,6 +302,7 @@ export function computeBatchTargetPlan(
       draws.push(item);
       rows.push({
         owner: o.owner,
+        displayName: dn,
         currentCashE4: o.cash_e4,
         freeCashE4: o.free_cash_e4,
         targetE4,
@@ -325,6 +333,7 @@ export function computeBatchTargetPlan(
       }
       rows.push({
         owner: o.owner,
+        displayName: dn,
         currentCashE4: o.cash_e4,
         freeCashE4: o.free_cash_e4,
         targetE4,

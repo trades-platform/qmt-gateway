@@ -786,16 +786,18 @@ class RestoreManager:
                 redo_result["restorable_rev"] = rev
             elif op == "create_strategy":
                 sid = str(params["sid"])
+                raw_dn = params.get("display_name")
+                dn = str(raw_dn).strip() or None if isinstance(raw_dn, str) else None
                 cfg_obj = params["config"]
                 rev_cfg = StrategyRevConfig.from_json(
                     canonical_json(cfg_obj) if isinstance(cfg_obj, dict) else str(cfg_obj)
                 )
                 uow.execute(
                     "INSERT INTO strategy_configs("
-                    "sid, sid_norm, state, current_rev, effective_rev, restorable_rev, "
+                    "sid, sid_norm, display_name, state, current_rev, effective_rev, restorable_rev, "
                     "auto_restore, auto_restore_version, created_us, updated_us) "
-                    "VALUES(?, ?, 'ACTIVE', 1, ?, NULL, 0, 1, ?, ?)",
-                    (sid, sid.lower(), 1 if params.get("publish") else None, now_us, now_us),
+                    "VALUES(?, ?, ?, 'ACTIVE', 1, ?, NULL, 0, 1, ?, ?)",
+                    (sid, sid.lower(), dn, 1 if params.get("publish") else None, now_us, now_us),
                 )
                 uow.execute(
                     "INSERT INTO strategy_config_revs("

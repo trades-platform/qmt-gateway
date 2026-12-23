@@ -476,4 +476,62 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
     expect(html).toContain("b10-table-scroll");
     expect(html).toContain("b10-table-sticky");
   });
+
+  it("分账页成员表、负账缺口、单笔划拨下拉与批量目标弹窗均展示 display_name（sid）", () => {
+    const namedAlloc: AccountAllocationsResp = {
+      ...SAMPLE_ALLOC,
+      owners: [
+        { ...SAMPLE_ALLOC.owners[0]!, display_name: "红利低波" },
+        { ...SAMPLE_ALLOC.owners[1]!, display_name: "旧动量" },
+      ],
+    };
+    const opts = buildOwnerSelectOptions(namedAlloc.owners);
+    expect(opts).toEqual([
+      { value: "UNASSIGNED", label: "未归属余量（手工/新入金）" },
+      { value: "s1", label: "红利低波（s1）" },
+      { value: "s2", label: "旧动量（s2）（已退役）" },
+    ]);
+
+    const pageHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={namedAlloc}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(pageHtml).toContain("红利低波（s1）");
+    expect(pageHtml).toContain("旧动量（s2）");
+
+    const xferHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="transfer"
+        alloc={namedAlloc}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(xferHtml).toContain('<option value="s1" selected="">红利低波（s1）</option>');
+    expect(xferHtml).toContain('<option value="s2">旧动量（s2）（已退役）</option>');
+
+    const batchHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_s"
+        kind="batch_target"
+        alloc={namedAlloc}
+        feeSchedules={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(batchHtml).toContain("红利低波（s1）");
+  });
 });

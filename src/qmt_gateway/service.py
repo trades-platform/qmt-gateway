@@ -21,6 +21,7 @@ from qmt_gateway.core.strategy_registry import (
     StrategyRegistry as StrategyRegistry,
     StrategyRevConfig,
     canonical_json,
+    normalize_display_name,
 )
 from qmt_gateway.storage.db import DbLifecycleLock, UnitOfWork
 from qmt_gateway.constants import (
@@ -426,6 +427,7 @@ class GatewayService:
         snap_kind = cfg.kind if cfg is not None else None
         return {
             "sid": sid,
+            "display_name": snap.display_name,
             "kind": snap_kind,
             "mode": cfg.mode if cfg is not None else None,
             "state": snap.state,
@@ -624,9 +626,11 @@ class GatewayService:
         actor: str,
         publish: bool = False,
         note: str | None = None,
+        display_name: str | None = None,
     ) -> dict[str, Any]:
         rev_cfg = self._parse_rev_cfg(config)
-        j_params = {"sid": sid, "config": rev_cfg.to_dict(), "publish": publish}
+        norm_name = normalize_display_name(display_name)
+        j_params = {"sid": sid, "display_name": norm_name, "config": rev_cfg.to_dict(), "publish": publish}
         # B9-03 (§8.1 step 1): check DB idempotency BEFORE writing ops-journal intent!
         if (replay := self._lookup_alloc_request_replay(request_id, "create_strategy", j_params)) is not None:
             return replay
@@ -635,7 +639,13 @@ class GatewayService:
         self._journal_intent(request_id=request_id, op="create_strategy", actor=actor, params=j_params)
         try:
             snap = self._app.strategy_registry.create_strategy(
-                sid, rev_cfg, request_id=request_id, actor=actor, publish=publish, note=note
+                sid,
+                rev_cfg,
+                request_id=request_id,
+                actor=actor,
+                publish=publish,
+                note=note,
+                display_name=norm_name,
             )
             with UnitOfWork(self._app.db) as uow:
                 self._app.repo.insert_audit(
@@ -644,7 +654,12 @@ class GatewayService:
                     actor=actor,
                     action="STRATEGY_CREATE",
                     target=sid,
-                    detail={"kind": rev_cfg.kind, "current_rev": snap.current_rev, "effective_rev": snap.effective_rev},
+                    detail={
+                        "kind": rev_cfg.kind,
+                        "display_name": snap.display_name,
+                        "current_rev": snap.current_rev,
+                        "effective_rev": snap.effective_rev,
+                    },
                 )
         except Exception as exc:
             self._journal_outcome(
@@ -653,6 +668,7 @@ class GatewayService:
             raise
         res = {
             "sid": snap.sid,
+            "display_name": snap.display_name,
             "kind": rev_cfg.kind,
             "state": snap.state,
             "current_rev": snap.current_rev,
@@ -668,6 +684,25 @@ class GatewayService:
         )
         return res
 
+    def set_strategy_display_name_web(
+        self,
+        sid: str,
+        display_name: str | None,
+        *,
+        actor: str = "web:operator",
+    ) -> dict[str, Any]:
+        snap = self._app.strategy_registry.set_display_name(sid, display_name, actor=actor)
+        with UnitOfWork(self._app.db) as uow:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=actor,
+                action="STRATEGY_RENAME",
+                target=sid,
+                detail={"display_name": snap.display_name},
+            )
+        return {"sid": snap.sid, "display_name": snap.display_name}
+
     def get_strategy_config_web(self, sid: str) -> dict[str, Any]:
         snap = self._app.strategy_registry.generation.strategies.get(sid)
         if snap is None:
@@ -675,6 +710,7 @@ class GatewayService:
         cfg = snap.effective_config or snap.current_config
         return {
             "sid": snap.sid,
+            "display_name": snap.display_name,
             "kind": cfg.kind if cfg is not None else None,
             "state": snap.state,
             "current_rev": snap.current_rev,
@@ -1356,9 +1392,11 @@ class GatewayService:
                         "pnl_stale": stale,
                     }
                 )
+            st_snap = gen.strategies.get(ol.owner)
             owners_out.append(
                 {
                     "owner": ol.owner,
+                    "display_name": st_snap.display_name if st_snap is not None else None,
                     "state": ol.state,
                     "trade_suspended": ol.trade_suspended,
                     "version": ol.version,

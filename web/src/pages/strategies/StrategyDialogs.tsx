@@ -324,6 +324,7 @@ export function StrategyConfigDialog({
 }): ReactNode {
   const cur = (existing?.current_config ?? {}) as Record<string, unknown>;
   const [sid, setSid] = useState(existing?.sid ?? "");
+  const [displayName, setDisplayName] = useState(existing?.display_name ?? "");
   const [kind, setKind] = useState<string>(String(cur.kind ?? "managed"));
   const [runMode, setRunMode] = useState<string>(String(cur.mode ?? "paper"));
   const [entry, setEntry] = useState<string>(String(cur.entry ?? entries[0]?.entry ?? "strategies.sma_cross:SmaCrossStrategy"));
@@ -412,6 +413,7 @@ export function StrategyConfigDialog({
       if (mode === "create") {
         await strategiesApi.create({
           sid: sid.trim(),
+          display_name: displayName.trim() || null,
           config: cfg,
           request_id: newRequestId("strat-create"),
           actor: operator.trim() || "web:operator",
@@ -463,6 +465,19 @@ export function StrategyConfigDialog({
                 required
               />
             </label>
+            {mode === "create" && (
+              <label className="b10-field">
+                <span>策略名称（展示用，可留空）</span>
+                <input
+                  type="text"
+                  maxLength={64}
+                  placeholder="如 沪深300双均线"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                />
+                <span className="b10-hint">仅用于界面显示，不影响策略 ID 与运行；随时可改且不重启策略。</span>
+              </label>
+            )}
             <label className="b10-field">
               <span>策略托管方式</span>
               <select value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -814,6 +829,89 @@ export function LimitsAutoRestoreDialog({
             </Button>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function RenameStrategyDialog({
+  strategy,
+  onClose,
+  onDone,
+}: {
+  strategy: StrategySummaryView;
+  onClose: () => void;
+  onDone: () => void;
+}): ReactNode {
+  const [name, setName] = useState(strategy.display_name ?? "");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const trimmed = name.trim();
+  const hasControl = Array.from(trimmed).some((ch) => {
+    const code = ch.charCodeAt(0);
+    return code < 32 || code === 127;
+  });
+  const validationError =
+    trimmed.length > 64
+      ? "策略名称不能超过 64 个字符"
+      : hasControl
+        ? "策略名称不能包含控制字符"
+        : null;
+
+  async function handleSubmit(e: FormEvent): Promise<void> {
+    e.preventDefault();
+    if (submitting || validationError) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const nextVal = trimmed.length > 0 ? trimmed : null;
+      await strategiesApi.setDisplayName(strategy.sid, nextVal);
+      toast(nextVal ? `策略 ${strategy.sid} 已更名为「${nextVal}」` : `已清除策略 ${strategy.sid} 显示名称`, "ok");
+      onDone();
+      onClose();
+    } catch (err) {
+      setError(formatStrategyError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-modal="true">
+      <div className="modal">
+        <div className="modal-head">
+          <span className="title">修改策略显示名称 · {strategy.sid}</span>
+          <Button size="sm" variant="ghost" onClick={onClose}>
+            ✕
+          </Button>
+        </div>
+        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+          {error && <div className="banner banner-danger">{error}</div>}
+          <label className="b10-field">
+            <span>策略名称（展示用，留空则清除）</span>
+            <input
+              type="text"
+              maxLength={64}
+              placeholder="如 沪深300双均线（留空清除）"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+            {validationError ? (
+              <span className="b10-hint warn">{validationError}</span>
+            ) : (
+              <span className="b10-hint">仅用于界面显示，不影响策略 ID、配置版本与运行状态；不会重启策略。</span>
+            )}
+          </label>
+          <div className="modal-foot">
+            <Button onClick={onClose} disabled={submitting}>
+              取消
+            </Button>
+            <Button type="submit" variant="primary" disabled={submitting || Boolean(validationError)}>
+              {submitting ? "保存中..." : "保存名称"}
+            </Button>
+          </div>
+        </form>
       </div>
     </div>
   );

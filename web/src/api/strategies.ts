@@ -28,6 +28,7 @@ export interface LastRunBannerView {
 
 export interface StrategySummaryView {
   sid: string;
+  display_name?: string | null;
   kind: "managed" | "external_host" | "unmanaged_sdk" | null;
   mode: "live" | "paper" | "observe" | null;
   state: "ACTIVE" | "ARCHIVED" | "INVALID";
@@ -78,6 +79,7 @@ export interface StrategyFullStatusResp extends StrategySummaryView {
 
 export interface StrategyConfigDetailResp {
   sid: string;
+  display_name?: string | null;
   kind: string | null;
   state: string;
   current_rev: number;
@@ -286,12 +288,20 @@ export const strategiesApi = {
 
   create: (body: {
     sid: string;
+    display_name?: string | null;
     config: Record<string, unknown>;
     request_id: string;
     actor: string;
     publish?: boolean;
     note?: string | null;
   }) => request<Record<string, unknown>>("POST", "/strategies", body).then((r) => r.data),
+
+  setDisplayName: (sid: string, displayName: string | null, actor = "web:operator") =>
+    request<{ sid: string; display_name: string | null }>(
+      "PUT",
+      `/strategies/${encodeURIComponent(sid)}/display-name`,
+      { display_name: displayName, actor },
+    ).then((r) => r.data),
 
   getConfig: (sid: string, signal?: AbortSignal) =>
     request<StrategyConfigDetailResp>("GET", `/strategies/${encodeURIComponent(sid)}/config`, undefined, signal).then(

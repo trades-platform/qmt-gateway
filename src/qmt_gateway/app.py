@@ -49,7 +49,7 @@ from qmt_gateway.redaction import (
     set_process_pinned_redaction_secrets,
 )
 from qmt_gateway.storage.db import Database, DbLifecycleLock, acquire_db_lifecycle_lock, canonical_db_path
-from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate
+from qmt_gateway.storage.migrate import migrate
 from qmt_gateway.storage.repos import GatewayRepo
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.registry import create_server
@@ -153,21 +153,7 @@ class GatewayApp:
             self._db_lock.release()
             raise
         try:
-            cur_uv_row = self.db.conn.execute("PRAGMA user_version").fetchone()
-            cur_uv = int(cur_uv_row[0]) if cur_uv_row is not None else 0
-            if str(self.db.path) != ":memory:" and 1 <= cur_uv < SCHEMA_VERSION:
-                def _pre_migrate_backup(_from_ver: int, _to_ver: int) -> None:
-                    bdir = default_backup_dir(self.db.path, config.database.backup_dir)
-                    create_locked_backup(
-                        self.db.path,
-                        bdir,
-                        tag="pre-migrate",
-                        now_us=self.clock.now_us(),
-                    )
-
-                self.db_uuid = migrate(self.db, node_id=config.node_id, pre_migrate_hook=_pre_migrate_backup)
-            else:
-                self.db_uuid = migrate(self.db, node_id=config.node_id)
+            self.db_uuid = migrate(self.db, node_id=config.node_id)
             self.repo = GatewayRepo(self.db)
             self.repo.sync_agents_and_accounts(
                 {aid: acfg.provider for aid, acfg in config.agents.items()},

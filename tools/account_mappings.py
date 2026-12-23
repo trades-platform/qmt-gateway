@@ -70,7 +70,7 @@ def cmd_list(db_path: Path, *, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     try:
         if not _has_mappings_table(conn):
-            out.write("(no account_mappings table; schema user_version < 2)\n")
+            out.write("(no account_mappings table)\n")
             return EXIT_OK
         rows = conn.execute(
             "SELECT mapping_id, account_id, agent_id, broker_account_id, account_type, "
@@ -164,7 +164,7 @@ def cmd_revoke(
         enable_and_verify_recursive_triggers(conn)
         conn.execute("PRAGMA busy_timeout = 5000")
         if not _has_mappings_table(conn):
-            err.write("database has no account_mappings table (schema user_version < 2)\n")
+            err.write("database has no account_mappings table\n")
             return EXIT_USAGE
 
         now_us = time.time_ns() // 1000

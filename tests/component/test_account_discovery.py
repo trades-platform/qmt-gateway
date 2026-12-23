@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import io
 from pathlib import Path
-import shutil
 import sqlite3
 from typing import Any
 
@@ -48,7 +47,6 @@ from tests.helpers.scripted_agent import ScriptedAgent, reg_payload
 from tools import account_mappings as cli_mappings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-V1_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "db" / "gateway_v1.db"
 
 TOK1 = "acd_agent_htsc01_token_at_least_32_characters_01"
 TOK2 = "acd_agent_htsc02_token_at_least_32_characters_02"
@@ -137,58 +135,43 @@ async def _register_once(
         ag.close()
 
 
-# ---- 1. Schema v1 -> v2 migration preserving db_uuid & seq_guard (M10 / E12) ----
+# ---- 1. Schema v1 baseline init, idempotency, and version mismatch rejection ----
 
 
-def test_v1_to_v2_migration_preserves_db_uuid_seq_guard_and_matches_fresh_schema(tmp_path: Path) -> None:
-    db_path = tmp_path / "migrated.db"
-    shutil.copy2(V1_FIXTURE, db_path)
-
-    pre = sqlite3.connect(str(db_path))
-    try:
-        assert int(pre.execute("PRAGMA user_version").fetchone()[0]) == 1
-        old_uuid = str(pre.execute("SELECT value FROM meta WHERE key='db_uuid'").fetchone()[0])
-    finally:
-        pre.close()
-
-    def _norm_sql(sql: object) -> str:
-        collapsed = " ".join(str(sql).split())
-        return collapsed.replace(" ,", ",").replace(" )", ")").replace("( ", "(")
-
+def test_schema_v1_baseline_preserves_db_uuid_seq_guard_and_rejects_mismatch(tmp_path: Path) -> None:
+    db_path = tmp_path / "fresh_v1.db"
     db = Database(db_path)
     try:
         got_uuid = migrate(db, node_id="1")
-        assert got_uuid == old_uuid
-        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 3
+        assert int(db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION == 1
         assert check_seq_guard(db.conn) == []
-        # Idempotent second migrate call
-        assert migrate(db, node_id="1") == old_uuid
-        mig_master = sorted(
-            (r[0], r[1], r[2], _norm_sql(r[3]))
-            for r in db.conn.execute(
-                "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-            )
-        )
-        mig_orders_cols = [tuple(r) for r in db.conn.execute("PRAGMA table_info(orders)").fetchall()]
+        # Idempotent second migrate call preserves db_uuid
+        assert migrate(db, node_id="1") == got_uuid
+        tables = {
+            str(r[0])
+            for r in db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert {"discovered_accounts", "account_mappings", "strategy_configs", "alloc_accounts"}.issubset(tables)
+        strat_cols = {str(r[1]) for r in db.conn.execute("PRAGMA table_info(strategy_configs)").fetchall()}
+        assert "display_name" in strat_cols
     finally:
         db.close()
 
-    fresh_path = tmp_path / "fresh.db"
-    fresh = Database(fresh_path)
+    # Existing DB with mismatched user_version (!= 1) MUST be rejected loudly
+    bad_path = tmp_path / "mismatch.db"
+    bad_conn = sqlite3.connect(str(bad_path))
     try:
-        migrate(fresh, node_id="1")
-        fresh_master = sorted(
-            (r[0], r[1], r[2], _norm_sql(r[3]))
-            for r in fresh.conn.execute(
-                "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
-            )
-        )
-        fresh_orders_cols = [tuple(r) for r in fresh.conn.execute("PRAGMA table_info(orders)").fetchall()]
+        bad_conn.execute("PRAGMA user_version = 3")
+        bad_conn.commit()
     finally:
-        fresh.close()
+        bad_conn.close()
+    bad_db = Database(bad_path)
+    try:
+        with pytest.raises(RuntimeError, match="does not match supported schema v1"):
+            migrate(bad_db, node_id="1")
+    finally:
+        bad_db.close()
 
-    assert mig_orders_cols == fresh_orders_cols
-    assert mig_master == fresh_master
     # Verify removed columns are NOT present in schema.sql
     ddl = read_schema_sql()
     for removed in ("reported_raw_json", "currency", "sources"):
