@@ -254,3 +254,47 @@ export function formatLogLineText(item: LogItemView): string {
   else parts.push(JSON.stringify(item));
   return parts.join(" ");
 }
+
+export interface StrategySelectOption {
+  value: string;
+  label: string;
+  hint: string;
+  warn?: boolean;
+}
+
+export const STRATEGY_KIND_OPTIONS: readonly StrategySelectOption[] = [
+  { value: "managed", label: "由网关托管运行", hint: "网关负责自动拉起、监控和重启这个策略进程。" },
+  { value: "external_host", label: "外部进程运行", hint: "策略进程在外部自行启动，通过北向接口接入网关。" },
+  { value: "unmanaged_sdk", label: "独立 SDK 接入", hint: "任意使用北向 SDK 的程序自行连接网关，不受托管限制。" },
+];
+
+export const STRATEGY_MODE_OPTIONS: readonly StrategySelectOption[] = [
+  { value: "live", label: "实盘", hint: "真实下单到券商；启动前会强制校验接管确认和断线撤单保护。", warn: true },
+  { value: "paper", label: "模拟盘", hint: "用真实行情在本地模拟成交，不会往券商发任何真实委托。" },
+  { value: "observe", label: "只读观察", hint: "只收真实行情跑策略日志，不下单、也不接管已有挂单。" },
+];
+
+export const DUPLICATE_SESSION_OPTIONS: readonly StrategySelectOption[] = [
+  { value: "reject", label: "拒绝新连接（防双开）", hint: "同一个策略如果已有在线连接，就拒绝新连入，避免误双开重复下单。" },
+  { value: "replace", label: "新连接踢掉旧连接", hint: "直接踢掉旧连接改用新连接；实盘和共享账户下禁止使用。", warn: true },
+];
+
+export const STOP_ORDERS_OPTIONS: readonly StrategySelectOption[] = [
+  { value: "cancel", label: "立即撤单", hint: "点停止/重启时先封禁新单，再由网关把在途挂单全部撤掉。" },
+  { value: "leave", label: "暂留挂单", hint: "停机时不马上撤单；但如果超过断线宽限还没重连，网关仍会撤。", warn: true },
+];
+
+export const ON_START_ORDERS_OPTIONS: readonly StrategySelectOption[] = [
+  { value: "cancel", label: "先全部撤掉", hint: "启动接管前先把这个策略之前留下的未成交挂单撤掉，更干净。" },
+  { value: "adopt", label: "接管继续跟踪", hint: "保留之前的挂单并纳入本轮跟踪，不自动撤掉。" },
+];
+
+export const DISCONNECT_GRACE_HINT =
+  "策略与网关断开（含心跳超时，默认10秒）后，再等此时长仍未重连才触发撤单。";
+
+export function findSelectOption(
+  options: readonly StrategySelectOption[],
+  value: string,
+): StrategySelectOption | undefined {
+  return options.find((opt) => opt.value === value);
+}

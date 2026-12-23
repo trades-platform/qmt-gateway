@@ -2063,6 +2063,15 @@ button:disabled {
   gap: 4px;
   font-size: 12px;
 }
+.b10-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--fg2);
+  min-height: 15px;
+}
+.b10-hint.warn {
+  color: var(--warn);
+}
 .b10-grid-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

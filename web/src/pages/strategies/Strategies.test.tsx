@@ -11,15 +11,21 @@ import {
 } from "../../api/strategies";
 import {
   buildDefaultParamsFromSchema,
+  DISCONNECT_GRACE_HINT,
+  DUPLICATE_SESSION_OPTIONS,
   EMPTY_LOG_STATE,
   formatStrategyError,
   isPendingRestart,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
   normalizeDescribeEntries,
+  ON_START_ORDERS_OPTIONS,
   reconcileRestoreSelection,
   reduceSseLogEvent,
   resolveParamsProperties,
+  STOP_ORDERS_OPTIONS,
+  STRATEGY_KIND_OPTIONS,
+  STRATEGY_MODE_OPTIONS,
   strategyStatusBadge,
 } from "./helpers";
 import { StrategiesView } from "./StrategiesPage";
@@ -487,5 +493,153 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(applyHtml).toContain("应用外部策略配置 s_live");
     expect(applyHtml).toContain('disabled="">确认执行</button>');
+  });
+
+  it("StrategyConfigDialog 展示纯中文标签、下拉项与动态说明（高风险项使用 .b10-hint.warn，保留底层 option value）", () => {
+    expect(STRATEGY_KIND_OPTIONS.map((o) => o.value)).toEqual(["managed", "external_host", "unmanaged_sdk"]);
+    expect(STRATEGY_MODE_OPTIONS.map((o) => o.value)).toEqual(["live", "paper", "observe"]);
+    expect(DUPLICATE_SESSION_OPTIONS.map((o) => o.value)).toEqual(["reject", "replace"]);
+    expect(STOP_ORDERS_OPTIONS.map((o) => o.value)).toEqual(["cancel", "leave"]);
+    expect(ON_START_ORDERS_OPTIONS.map((o) => o.value)).toEqual(["cancel", "adopt"]);
+
+    // 1. 新建弹窗默认状态（managed / paper / reject / cancel / cancel）
+    const createHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    for (const label of [
+      "策略托管方式",
+      "运行模式",
+      "重复连接处理",
+      "策略与网关断线宽限（毫秒）",
+      "停止时未成交挂单",
+      "启动时遗留挂单",
+    ]) {
+      expect(createHtml).toContain(`<span>${label}</span>`);
+    }
+    expect(createHtml).toContain('<option value="managed" selected="">由网关托管运行</option>');
+    expect(createHtml).toContain('<option value="external_host">外部进程运行</option>');
+    expect(createHtml).toContain('<option value="unmanaged_sdk">独立 SDK 接入</option>');
+    expect(createHtml).toContain('<option value="live">实盘</option>');
+    expect(createHtml).toContain('<option value="paper" selected="">模拟盘</option>');
+    expect(createHtml).toContain('<option value="observe">只读观察</option>');
+    expect(createHtml).toContain('<option value="reject" selected="">拒绝新连接（防双开）</option>');
+    expect(createHtml).toContain('<option value="replace">新连接踢掉旧连接</option>');
+    expect(createHtml).toContain('<option value="cancel" selected="">立即撤单</option>');
+    expect(createHtml).toContain('<option value="leave">暂留挂单</option>');
+    expect(createHtml).toContain('<option value="cancel" selected="">先全部撤掉</option>');
+    expect(createHtml).toContain('<option value="adopt">接管继续跟踪</option>');
+
+    expect(createHtml).toContain('<span class="b10-hint">网关负责自动拉起、监控和重启这个策略进程。</span>');
+    expect(createHtml).toContain('<span class="b10-hint">用真实行情在本地模拟成交，不会往券商发任何真实委托。</span>');
+    expect(createHtml).toContain(
+      '<span class="b10-hint">同一个策略如果已有在线连接，就拒绝新连入，避免误双开重复下单。</span>',
+    );
+    expect(createHtml).toContain(`<span class="b10-hint">${DISCONNECT_GRACE_HINT}</span>`);
+    expect(createHtml).toContain('<span class="b10-hint">点停止/重启时先封禁新单，再由网关把在途挂单全部撤掉。</span>');
+    expect(createHtml).toContain('<span class="b10-hint">启动接管前先把这个策略之前留下的未成交挂单撤掉，更干净。</span>');
+    expect(createHtml).not.toContain('class="b10-hint warn"');
+
+    // 2. 编辑弹窗高风险组合（external_host / live / replace / leave / adopt）
+    const editRiskyHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_ext",
+          kind: "external_host",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: 1,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "external_host",
+            mode: "live",
+            entry: "strategies.sma_cross:SmaCrossStrategy",
+            allowed_accounts: ["acc_a"],
+            duplicate_session: "replace",
+            stop_orders: "leave",
+            on_start_orders: "adopt",
+            disconnect_grace_ms: 5000,
+          },
+          effective_config: null,
+        }}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editRiskyHtml).toContain('<span class="b10-hint">策略进程在外部自行启动，通过北向接口接入网关。</span>');
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">真实下单到券商；启动前会强制校验接管确认和断线撤单保护。</span>',
+    );
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">直接踢掉旧连接改用新连接；实盘和共享账户下禁止使用。</span>',
+    );
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">停机时不马上撤单；但如果超过断线宽限还没重连，网关仍会撤。</span>',
+    );
+    expect(editRiskyHtml).toContain('<span class="b10-hint">保留之前的挂单并纳入本轮跟踪，不自动撤掉。</span>');
+
+    // 3. 独立 SDK 模式：显示对应托管说明，运行模式下拉禁用且不显示误导性 warn 提示
+    const editSdkHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_sdk",
+          kind: "unmanaged_sdk",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: null,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "unmanaged_sdk",
+            mode: null,
+            allowed_accounts: ["acc_a"],
+            duplicate_session: "reject",
+            stop_orders: "cancel",
+            on_start_orders: "cancel",
+            disconnect_grace_ms: 3000,
+          },
+          effective_config: null,
+        }}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editSdkHtml).toContain('<span class="b10-hint">任意使用北向 SDK 的程序自行连接网关，不受托管限制。</span>');
+    expect(editSdkHtml).not.toContain('class="b10-hint warn"');
   });
 });

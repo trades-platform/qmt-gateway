@@ -17,10 +17,17 @@ import { toast } from "../../ui/Toast";
 
 import {
   buildDefaultParamsFromSchema,
+  DISCONNECT_GRACE_HINT,
+  DUPLICATE_SESSION_OPTIONS,
+  findSelectOption,
   formatStrategyError,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
+  ON_START_ORDERS_OPTIONS,
   resolveParamsProperties,
+  STOP_ORDERS_OPTIONS,
+  STRATEGY_KIND_OPTIONS,
+  STRATEGY_MODE_OPTIONS,
 } from "./helpers";
 
 export type ConfirmableAction = "start" | "stop" | "restart" | "pause" | "archive" | "apply";
@@ -352,6 +359,11 @@ export function StrategyConfigDialog({
 
   const selectedSchema = entries.find((e) => e.entry === entry);
   const schemaProps = resolveParamsProperties(selectedSchema?.params_schema);
+  const kindOption = findSelectOption(STRATEGY_KIND_OPTIONS, kind);
+  const modeOption = kind === "unmanaged_sdk" ? undefined : findSelectOption(STRATEGY_MODE_OPTIONS, runMode);
+  const dupOption = findSelectOption(DUPLICATE_SESSION_OPTIONS, dupSession);
+  const stopOrdersOption = findSelectOption(STOP_ORDERS_OPTIONS, stopOrders);
+  const onStartOrdersOption = findSelectOption(ON_START_ORDERS_OPTIONS, onStartOrders);
 
   async function handleSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -452,20 +464,26 @@ export function StrategyConfigDialog({
               />
             </label>
             <label className="b10-field">
-              <span>运行类型 (kind)</span>
+              <span>策略托管方式</span>
               <select value={kind} onChange={(e) => setKind(e.target.value)}>
-                <option value="managed">managed（内置托管）</option>
-                <option value="external_host">external_host（外部托管）</option>
-                <option value="unmanaged_sdk">unmanaged_sdk（外部 SDK）</option>
+                {STRATEGY_KIND_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
+              <span className={kindOption?.warn ? "b10-hint warn" : "b10-hint"}>{kindOption?.hint ?? ""}</span>
             </label>
             <label className="b10-field">
-              <span>模式 (mode)</span>
+              <span>运行模式</span>
               <select value={runMode} onChange={(e) => setRunMode(e.target.value)} disabled={kind === "unmanaged_sdk"}>
-                <option value="live">live（实盘）</option>
-                <option value="paper">paper（模拟盘）</option>
-                <option value="observe">observe（只读观察）</option>
+                {STRATEGY_MODE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
+              <span className={modeOption?.warn ? "b10-hint warn" : "b10-hint"}>{modeOption?.hint ?? ""}</span>
             </label>
             <label className="b10-field">
               <span>策略入口 (strategies.&lt;mod&gt;:&lt;Class&gt;)</span>
@@ -520,29 +538,46 @@ export function StrategyConfigDialog({
           </div>
           <div className="b10-grid-2">
             <label className="b10-field">
-              <span>重复会话策略 (duplicate_session)</span>
+              <span>重复连接处理</span>
               <select value={dupSession} onChange={(e) => setDupSession(e.target.value)}>
-                <option value="reject">reject</option>
-                <option value="replace">replace</option>
+                {DUPLICATE_SESSION_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
+              <span className={dupOption?.warn ? "b10-hint warn" : "b10-hint"}>{dupOption?.hint ?? ""}</span>
             </label>
             <label className="b10-field">
-              <span>断线宽限 (disconnect_grace_ms)</span>
+              <span>策略与网关断线宽限（毫秒）</span>
               <input type="number" value={discGraceMs} onChange={(e) => setDiscGraceMs(e.target.value)} min={0} />
+              <span className="b10-hint">{DISCONNECT_GRACE_HINT}</span>
             </label>
             <label className="b10-field">
-              <span>停机委托策略 (stop_orders)</span>
+              <span>停止时未成交挂单</span>
               <select value={stopOrders} onChange={(e) => setStopOrders(e.target.value)}>
-                <option value="cancel">cancel</option>
-                <option value="leave">leave</option>
+                {STOP_ORDERS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
+              <span className={stopOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
+                {stopOrdersOption?.hint ?? ""}
+              </span>
             </label>
             <label className="b10-field">
-              <span>启动存量单策略 (on_start_orders)</span>
+              <span>启动时遗留挂单</span>
               <select value={onStartOrders} onChange={(e) => setOnStartOrders(e.target.value)}>
-                <option value="cancel">cancel</option>
-                <option value="adopt">adopt</option>
+                {ON_START_ORDERS_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
               </select>
+              <span className={onStartOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
+                {onStartOrdersOption?.hint ?? ""}
+              </span>
             </label>
           </div>
           <label className="b10-field">
