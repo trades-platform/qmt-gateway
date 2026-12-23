@@ -1334,6 +1334,7 @@ class GatewayService:
                 "unassigned": None,
                 "deficits": [],
                 "freezes": [],
+                "credit": None,
             }
         alloc = self._app.allocation
         owners_list = alloc.list_owners(account_id)
@@ -1431,6 +1432,10 @@ class GatewayService:
                 "positions": u_pos,
             }
 
+        credit_web: dict[str, Any] | None = None
+        if aa.account_type == "CREDIT":
+            credit_web = self._build_credit_web_summary(account_id, aa)
+
         return {
             "account_id": account_id,
             "enabled": aa.state in ("ENABLING", "ACTIVE", "DISABLING"),
@@ -1444,6 +1449,186 @@ class GatewayService:
             "unassigned": unassigned_out,
             "deficits": deficits,
             "freezes": freezes,
+            "credit": credit_web,
+        }
+
+    def _build_credit_web_summary(self, account_id: str, aa: Any) -> dict[str, Any]:
+        from qmt_gateway.core.credit_allocation import (
+            compute_credit_order_metrics,
+            contract_need_e4,
+            credit_order_reserve,
+            derive_credit_unassigned,
+            list_credit_blocks,
+            list_credit_contracts,
+            load_credit_gate,
+            owner_cover_e4,
+            parse_credit_terms,
+            safe_js_int,
+        )
+        from qmt_gateway.core.credit_snapshot import compute_own_cash_e4
+        from qmt_gateway.domain.enums import OrderBiz
+
+        conn = self._app.db.conn
+        now_us = self._app.clock.now_us()
+        gate = load_credit_gate(conn, account_id)
+        blocks = list_credit_blocks(conn, account_id)
+        contracts = list_credit_contracts(conn, account_id, include_closed=False)
+        lk_row = conn.execute(
+            "SELECT kind, holder_order_uid, admin_request_id, acquired_us "
+            "FROM alloc_credit_lock WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        lock_out = (
+            {
+                "kind": str(lk_row[0]),
+                "holder_order_uid": int(lk_row[1]) if lk_row[1] is not None else None,
+                "admin_request_id": str(lk_row[2]) if lk_row[2] is not None else None,
+                "acquired_us": int(lk_row[3]),
+            }
+            if lk_row is not None
+            else None
+        )
+        snap_res = self._app._build_live_credit_snapshot(account_id)
+        snap = snap_res.snapshot if (snap_res is not None and snap_res.ready) else None
+
+        active_orders = [
+            o
+            for o in self._app.oms.orders.values()
+            if o.account_id == account_id and o.credit_phase in ("WAIT", "PARTIAL")
+        ]
+        overflow = False
+
+        def _s(v: int | None) -> int | None:
+            nonlocal overflow
+            if v is None:
+                return None
+            out = safe_js_int(v)
+            if out is None:
+                overflow = True
+            return out
+
+        owners_credit: dict[str, dict[str, Any]] = {}
+        own_rows = conn.execute(
+            "SELECT owner, cash_e4, fin_limit_e4 FROM alloc_owners WHERE account_id = ? ORDER BY owner ASC",
+            (account_id,),
+        ).fetchall()
+        owner_cash_map = {str(r[0]): int(r[1]) for r in own_rows}
+        owner_limit_map = {str(r[0]): int(r[2]) for r in own_rows}
+        for own_sid, own_cash in owner_cash_map.items():
+            own_lim = owner_limit_map[own_sid]
+            o_contracts = [c for c in contracts if c["owner"] == own_sid]
+            pc = sum(int(c["principal_e4"]) for c in o_contracts)
+            iv = sum(int(c["interest_e4"]) for c in o_contracts)
+            fv = sum(int(c["fee_e4"]) for c in o_contracts)
+            c_needs = [
+                contract_need_e4(
+                    int(c["principal_e4"]),
+                    int(c["interest_e4"]),
+                    int(c["fee_e4"]),
+                    int(c["margin_bp"] or 10_000),
+                )
+                for c in o_contracts
+            ]
+            res_cash = 0
+            res_lim = 0
+            sum_h = 0
+            o27_needs: list[int] = []
+            for o in active_orders:
+                if o.strategy_id != own_sid:
+                    continue
+                fm, mb = parse_credit_terms(o.credit_terms_json)
+                r5 = credit_order_reserve(
+                    o,
+                    aa.fee_schedule,
+                    fee_mode=fm,
+                    margin_bp=mb,
+                    credit_phase=o.credit_phase,
+                    proved_debit_e4=o.proved_debit_e4,
+                    proved_not_exec_e4=o.proved_not_exec_e4,
+                    proved_financed_e4=o.proved_financed_e4,
+                )
+                res_cash += r5.cash_e4
+                res_lim += r5.limit_e4
+                if o.biz is OrderBiz.MARGIN_BUY:
+                    sum_h += compute_credit_order_metrics(
+                        o, aa.fee_schedule, fee_mode=fm, proved_financed_e4=o.proved_financed_e4
+                    ).h_e4
+                    if r5.margin_e4 > 0:
+                        o27_needs.append(r5.margin_e4)
+            p_row = conn.execute(
+                "SELECT COALESCE(SUM(COALESCE(p.net_generated_e4, 0) + "
+                "COALESCE((SELECT SUM(l.pending_delta_e4) FROM alloc_credit_leg l "
+                "WHERE l.order_uid = o.order_uid), 0)), 0) "
+                "FROM orders o LEFT JOIN alloc_order_posted p ON p.order_uid = o.order_uid "
+                "WHERE o.account_id = ? AND o.strategy_id = ? AND o.biz = 'SELL_TO_REPAY' "
+                "AND o.credit_phase IN ('WAIT','PARTIAL')",
+                (account_id, own_sid),
+            ).fetchone()
+            pend_net = int(p_row[0]) if p_row is not None else 0
+            free_lim = own_lim - pc - sum_h - res_lim
+            cov = owner_cover_e4(
+                cash_e4=own_cash,
+                reserved_cash_e4=res_cash,
+                contract_needs_e4=c_needs,
+                order_needs_e4=o27_needs,
+            )
+            owners_credit[own_sid] = {
+                "fin_limit_e4": _s(own_lim),
+                "principal_debt_e4": _s(pc),
+                "interest_e4": _s(iv),
+                "fee_e4": _s(fv),
+                "pending_net_e4": _s(pend_net),
+                "free_limit_e4": _s(free_lim),
+                "cover_e4": _s(cov),
+            }
+
+        own_cash_broker = (
+            compute_own_cash_e4(snap.asset, gate.caps, now_us=now_us)
+            if (snap is not None and gate is not None)
+            else None
+        )
+        u_view = derive_credit_unassigned(
+            own_cash_e4=own_cash_broker,
+            fin_quota_max_e4=snap.asset.fin_quota_max_e4 if snap is not None else None,
+            owner_cash_e4s=owner_cash_map.values(),
+            owner_limit_e4s=owner_limit_map.values(),
+            external_contracts=[
+                (int(c["principal_e4"]), int(c["interest_e4"]), int(c["fee_e4"]))
+                for c in contracts
+                if c["owner"] is None
+            ],
+            broker_open_compact_ids=snap.open_compact_ids if snap is not None else (),
+            projected_open_compact_ids={str(c["contract_key"]) for c in contracts},
+        )
+        block_names = [str(b["reason"]) for b in blocks]
+        if overflow and "CREDIT_STALE" not in block_names:
+            block_names.append("CREDIT_STALE")
+
+        return {
+            "stage": gate.stage if gate is not None else None,
+            "debt_owner": gate.debt_owner if gate is not None else None,
+            "risk_rev": gate.risk_rev if gate is not None else 0,
+            "caps_version": gate.caps_version if gate is not None else 0,
+            "snapshot_key": gate.snapshot_key if gate is not None else None,
+            "ready": bool(snap is not None and gate is not None and gate.caps.s1_open(now_us) and not overflow),
+            "lock": lock_out,
+            "blocks": blocks,
+            "block_reasons": block_names,
+            "contracts": contracts,
+            "owners": owners_credit,
+            "account": {
+                "fin_quota_available_e4": _s(snap.asset.fin_quota_available_e4) if snap is not None else None,
+                "available_margin_e4": _s(snap.asset.available_margin_e4) if snap is not None else None,
+                "maintenance_ratio_bp": _s(snap.asset.maintenance_ratio_bp) if snap is not None else None,
+            },
+            "unassigned": {
+                "u_cash_e4": _s(u_view.u_cash_e4),
+                "u_limit_e4": _s(u_view.u_limit_e4),
+                "u_principal_e4": _s(u_view.u_principal_e4),
+                "u_interest_e4": _s(u_view.u_interest_e4),
+                "u_fee_e4": _s(u_view.u_fee_e4),
+                "missing_compact_ids": list(u_view.missing_broker_contracts),
+            },
         }
 
     def list_alloc_config_revisions_web(self, account_id: str) -> list[dict[str, Any]]:
@@ -1548,7 +1733,7 @@ class GatewayService:
         if link is not None:
             # N3: never swallow a failed snapshot refresh; fail closed cleanly!
             try:
-                await self._app.cache.refresh(acct, link_epoch=link.link_epoch)
+                await self._app.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
             except GatewayError:
                 raise
             except Exception as exc:
@@ -1850,6 +2035,134 @@ class GatewayService:
             raise
         self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
         return res
+
+    def alloc_credit_contracts_web(
+        self,
+        account_id: str,
+        *,
+        owner: str | None = None,
+        include_closed: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List projected financing contracts on a shared CREDIT account (C4a)."""
+        self._app.router.get(account_id)
+        from qmt_gateway.core.credit_allocation import list_credit_contracts
+
+        return list_credit_contracts(
+            self._app.db.conn, account_id, owner=owner, include_closed=include_closed
+        )
+
+    def alloc_credit_limit_transfer_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """ADMIN-locked ``fin_limit_e4`` transfer between UNASSIGNED and S1 debt_owner (C4a)."""
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        from_owner = str(payload.get("from_owner") or "")
+        to_owner = str(payload.get("to_owner") or "")
+        amount_e4 = int(payload.get("amount_e4", 0))
+        expected_risk_rev = payload.get("expected_risk_rev")
+        expected_snapshot_key = payload.get("expected_snapshot_key")
+        note = payload.get("note")
+        aa = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+        if aa is None or aa.account_type != "CREDIT":
+            raise GatewayError(E_INVALID_PARAM, f"account {account_id} is not a shared CREDIT account")
+        snap_res = self._app._build_live_credit_snapshot(account_id)
+        snap = snap_res.snapshot if (snap_res is not None and snap_res.ready) else None
+        if from_owner == UNASSIGNED_OWNER:
+            # H2 fail-closed: LIMIT_IN requires a VALID CreditSnapshot with non-null broker quota fields
+            if snap is None or snap.asset.fin_quota_max_e4 is None or snap.asset.fin_quota_available_e4 is None:
+                reasons = list(snap_res.reasons) if snap_res is not None else ["snapshot_missing"]
+                raise GatewayError(
+                    E_ACCOUNT_NOT_READY,
+                    f"VALID CreditSnapshot with broker quota is required for LIMIT_IN on {account_id}",
+                    data={"reason": "credit_snapshot_not_valid", "reasons": reasons},
+                )
+        active_orders = [
+            o
+            for o in self._app.oms.orders.values()
+            if o.account_id == account_id and o.credit_phase in ("WAIT", "PARTIAL")
+        ]
+        now_us = self._app.clock.now_us()
+        res = self._app.oms.credit_ledger.transfer_fin_limit(
+            account_id,
+            from_owner=from_owner,
+            to_owner=to_owner,
+            amount_e4=amount_e4,
+            request_id=req_id,
+            actor=actor,
+            ts_us=now_us,
+            expected_risk_rev=int(expected_risk_rev) if expected_risk_rev is not None else None,
+            expected_snapshot_key=str(expected_snapshot_key) if expected_snapshot_key is not None else None,
+            fin_quota_max_e4=snap.asset.fin_quota_max_e4 if snap is not None else None,
+            fin_quota_available_e4=snap.asset.fin_quota_available_e4 if snap is not None else None,
+            active_orders=active_orders,
+            schedule=aa.fee_schedule,
+            note=str(note) if note is not None else None,
+        )
+        return res
+
+    def alloc_credit_unblock_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """CAS per-reason credit block resolution under ADMIN lock; never blocked by active blocks (C4a)."""
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        reason = str(payload.get("reason") or "")
+        scope_key = str(payload.get("scope_key") or "*")
+        if not req_id or not reason:
+            raise GatewayError(E_INVALID_PARAM, "request_id and reason are required")
+        expected_risk_rev = payload.get("expected_risk_rev")
+        expected_snapshot_key = payload.get("expected_snapshot_key")
+        note = str(payload.get("note") or "")
+        return self._app.oms.credit_ledger.resolve_credit_block(
+            account_id,
+            reason=reason,
+            scope_key=scope_key,
+            request_id=req_id,
+            actor=actor,
+            ts_us=self._app.clock.now_us(),
+            expected_risk_rev=int(expected_risk_rev) if expected_risk_rev is not None else None,
+            expected_snapshot_key=str(expected_snapshot_key) if expected_snapshot_key is not None else None,
+            note=note,
+        )
+
+    def alloc_credit_switch_debt_owner_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """ADMIN-locked S1 debt_owner transition (C4a)."""
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        raw_new = payload.get("new_debt_owner")
+        new_owner = str(raw_new) if raw_new not in (None, "") else None
+        expected_risk_rev = payload.get("expected_risk_rev")
+        expected_snapshot_key = payload.get("expected_snapshot_key")
+        note = str(payload.get("note") or "")
+        return self._app.oms.credit_ledger.switch_debt_owner(
+            account_id,
+            new_debt_owner=new_owner,
+            request_id=req_id,
+            actor=actor,
+            ts_us=self._app.clock.now_us(),
+            expected_risk_rev=int(expected_risk_rev) if expected_risk_rev is not None else None,
+            expected_snapshot_key=str(expected_snapshot_key) if expected_snapshot_key is not None else None,
+            note=note,
+        )
 
     def alloc_lifecycle_web(
         self, account_id: str, *, op: str, payload: dict[str, Any], actor: str
@@ -2250,6 +2563,7 @@ class GatewayService:
                     frozen=freezes,
                     unproven=unproven,
                     positions=[],
+                    credit=self._build_nb_credit_dto(account_id, UNASSIGNED_OWNER, aa),
                 )
             uv = derive_unassigned(alloc.list_owners(account_id), alloc.list_positions(account_id), phys_snap)
             cash_e4 = uv.u_cash_e4 if uv.u_cash_e4 is not None else 0
@@ -2279,6 +2593,7 @@ class GatewayService:
                 frozen=freezes,
                 unproven=unproven,
                 positions=pos_dtos,
+                credit=self._build_nb_credit_dto(account_id, UNASSIGNED_OWNER, aa),
             )
 
         ol = alloc.get_owner(account_id, target_owner)
@@ -2313,6 +2628,33 @@ class GatewayService:
             frozen=freezes,
             unproven=unproven,
             positions=pos_list,
+            credit=self._build_nb_credit_dto(account_id, target_owner, aa),
+        )
+
+    def _build_nb_credit_dto(
+        self, account_id: str, target_owner: str, aa: Any
+    ) -> nb_w.AllocCreditDTO | None:
+        if aa.account_type != "CREDIT":
+            return None
+        summary = self._build_credit_web_summary(account_id, aa)
+        own_c = summary["owners"].get(target_owner) if target_owner != UNASSIGNED_OWNER else None
+        acc_c = summary["account"]
+        return nb_w.AllocCreditDTO(
+            fin_limit_e4=own_c["fin_limit_e4"] if own_c is not None else None,
+            principal_debt_e4=own_c["principal_debt_e4"] if own_c is not None else None,
+            interest_e4=own_c["interest_e4"] if own_c is not None else None,
+            fee_e4=own_c["fee_e4"] if own_c is not None else None,
+            pending_net_e4=own_c["pending_net_e4"] if own_c is not None else None,
+            free_limit_e4=own_c["free_limit_e4"] if own_c is not None else None,
+            cover_e4=own_c["cover_e4"] if own_c is not None else None,
+            account=nb_w.AllocCreditAccountDTO(
+                fin_quota_available_e4=acc_c["fin_quota_available_e4"],
+                available_margin_e4=acc_c["available_margin_e4"],
+                maintenance_ratio_bp=acc_c["maintenance_ratio_bp"],
+                risk_rev=int(summary["risk_rev"]),
+                blocks=list(summary["block_reasons"]),
+            ),
+            ready=bool(summary["ready"]),
         )
 
     def query_orders_as_of(self, accounts: Collection[str], strategy_id: str) -> dict[str, nb_w.QueryOrdersAsOfDTO]:

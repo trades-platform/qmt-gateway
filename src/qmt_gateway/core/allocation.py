@@ -802,18 +802,33 @@ class AllocationEngine:
                 ).fetchone()
                 sum_pend = int(pend_row[0]) if pend_row is not None else 0
                 if new_net_gen + sum_pend < 0:
-                    uow.execute(
-                        "INSERT OR IGNORE INTO alloc_credit_block("
-                        "account_id, reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us) "
-                        "VALUES(?, 'REPAY_CONFLICT', ?, 'MANUAL', '[\"TRADE\"]', ?, ?, ?)",
-                        (
-                            order.account_id,
-                            f"order:{order.order_uid}",
-                            f"p_o_negative:{order.order_uid}",
-                            actor,
-                            now_us,
-                        ),
+                    from qmt_gateway.core.credit_allocation import record_credit_block_in_uow
+
+                    record_credit_block_in_uow(
+                        uow,
+                        account_id=order.account_id,
+                        reason="REPAY_CONFLICT",
+                        scope_key=f"order:{order.order_uid}",
+                        severity="MANUAL",
+                        blocked_ops_json='["TRADE"]',
+                        evidence_key=f"p_o_negative:{order.order_uid}",
+                        actor=actor,
+                        ts_us=now_us,
                     )
+            if order.account_type is AccountType.CREDIT and own.state == "RETIRED":
+                from qmt_gateway.core.credit_allocation import record_credit_block_in_uow
+
+                record_credit_block_in_uow(
+                    uow,
+                    account_id=order.account_id,
+                    reason="EXTERNAL_ACTIVITY",
+                    scope_key=f"owner:{order.strategy_id}",
+                    severity="MANUAL",
+                    blocked_ops_json='["TRADE"]',
+                    evidence_key=f"retired_owner_fill:{order.order_uid}",
+                    actor=actor,
+                    ts_us=now_us,
+                )
             uow.execute(
                 "UPDATE alloc_accounts SET last_post_us = ? WHERE account_id = ?",
                 (now_us, order.account_id),
@@ -1333,6 +1348,20 @@ class AllocationEngine:
                 free_src = src.cash_e4 - self.reserved_cash_e4(account_id, from_owner)
                 if amount_e4 > free_src:
                     raise GatewayError(E_ALLOC_CASH, f"transfer {amount_e4} exceeds free cash {free_src}")
+                at_row = uow.execute(
+                    "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if at_row is not None and str(at_row[0]) == "CREDIT":
+                    from qmt_gateway.core.credit_allocation import verify_credit_cash_out_cover
+
+                    verify_credit_cash_out_cover(
+                        self.db.conn,
+                        account_id=account_id,
+                        owner=from_owner,
+                        cash_out_e4=amount_e4,
+                        op_name="TRANSFER_OUT",
+                    )
 
             if to_owner != UNASSIGNED_OWNER:
                 dst = self.get_owner(account_id, to_owner, conn=self.db.conn)
@@ -1467,6 +1496,20 @@ class AllocationEngine:
                 src_pos = self.get_pos(account_id, from_owner, symbol, conn=self.db.conn)
                 if src_pos is None:
                     raise GatewayError(E_ALLOC_QTY, f"owner {from_owner} has no position in {symbol}")
+                at_row_p = uow.execute(
+                    "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if at_row_p is not None and str(at_row_p[0]) == "CREDIT":
+                    from qmt_gateway.core.credit_allocation import verify_credit_cash_out_cover
+
+                    verify_credit_cash_out_cover(
+                        self.db.conn,
+                        account_id=account_id,
+                        owner=from_owner,
+                        cash_out_e4=0,
+                        op_name="TRANSFER_OUT",
+                    )
                 pos_total_cap = max(0, src_pos.total_qty)
                 free_sell = max(0, src_pos.sellable_qty - self.reserved_sell_qty(account_id, from_owner, symbol))
                 src_locked = max(0, min(pos_total_cap, src_pos.total_qty - max(0, src_pos.sellable_qty)))
@@ -1666,6 +1709,21 @@ class AllocationEngine:
                 free_c = own.cash_e4 - self.reserved_cash_e4(account_id, owner)
                 if -cash_delta_e4 > free_c:
                     raise GatewayError(E_ALLOC_CASH, f"cash ADJUST {cash_delta_e4} exceeds free cash {free_c}")
+
+            at_row_adj = uow.execute(
+                "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if at_row_adj is not None and str(at_row_adj[0]) == "CREDIT":
+                from qmt_gateway.core.credit_allocation import verify_credit_cash_out_cover
+
+                verify_credit_cash_out_cover(
+                    self.db.conn,
+                    account_id=account_id,
+                    owner=owner,
+                    cash_out_e4=(-cash_delta_e4 if cash_delta_e4 < 0 else 0),
+                    op_name="ADJUST",
+                )
 
             # Position validation
             eff_cost_delta = cost_delta_e4

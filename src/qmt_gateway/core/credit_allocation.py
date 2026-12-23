@@ -23,6 +23,7 @@ from qmt_gateway.constants import (
     E_CONFLICT,
     E_FORBIDDEN,
     E_INVALID_PARAM,
+    E_NOT_FOUND,
     E_RISK_MARGIN_RATIO,
 )
 from qmt_gateway.core.credit_snapshot import CreditCapabilities, CreditSnapshotResult, compute_own_cash_e4
@@ -39,6 +40,7 @@ from qmt_gateway.domain.models import (
 )
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.storage.db import Database, UnitOfWork
+import hashlib
 
 INT64_MIN: int = -(1 << 63)
 INT64_MAX: int = (1 << 63) - 1
@@ -855,6 +857,23 @@ class CreditLedgerEngine:
                     "WHERE account_id = ? AND owner = ?",
                     (leg.cash_delta_e4, leg.limit_delta_e4, ts_us, account_id, leg.owner),
                 )
+            if leg.owner is not None and kind not in ("LIMIT", "CORRECTION"):
+                st_row = uow.execute(
+                    "SELECT state FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                    (account_id, leg.owner),
+                ).fetchone()
+                if st_row is not None and str(st_row[0]) == "RETIRED":
+                    record_credit_block_in_uow(
+                        uow,
+                        account_id=account_id,
+                        reason="EXTERNAL_ACTIVITY",
+                        scope_key=f"owner:{leg.owner}",
+                        severity="MANUAL",
+                        blocked_ops_json='["TRADE"]',
+                        evidence_key=f"retired_owner_fact:{fact_id}",
+                        actor=actor,
+                        ts_us=ts_us,
+                    )
             if leg.order_uid is not None and (
                 leg.debit_delta_e4 or leg.not_exec_delta_e4 or leg.financed_delta_e4 or leg.financed_qty_delta
             ):
@@ -910,6 +929,492 @@ class CreditLedgerEngine:
             )
 
         return CreditFactResult(fact_id=fact_id, replayed=False, conflict=False, legs_written=len(legs))
+
+    # ------------------------------------------------------------------ §9 Credit Admin Gate (ADMIN lock + CAS)
+
+    @staticmethod
+    def _check_req_replay(
+        conn: sqlite3.Connection, *, request_id: str, op: str, params_sha: str
+    ) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if str(row[0]) != op or str(row[1]) != params_sha:
+            raise GatewayError(
+                E_CONFLICT,
+                f"request_id {request_id!r} already used with different parameters",
+                data={"reason": "request_id_reused", "request_id": request_id},
+            )
+        parsed: dict[str, Any] = json.loads(str(row[2]))
+        return parsed
+
+    @staticmethod
+    def _acquire_admin_lock(uow: UnitOfWork, account_id: str, request_id: str, ts_us: int) -> None:
+        lk = uow.execute(
+            "SELECT kind, holder_order_uid, admin_request_id FROM alloc_credit_lock WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        if lk is not None:
+            raise GatewayError(
+                E_CONFLICT,
+                f"credit lock held on {account_id} (kind={lk[0]}, order={lk[1]})",
+                data={"reason": "credit_lock_held", "kind": str(lk[0]), "holder_order_uid": lk[1]},
+            )
+        uow.execute(
+            "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+            "VALUES(?, 'ADMIN', NULL, ?, ?)",
+            (account_id, request_id, ts_us),
+        )
+
+    @staticmethod
+    def _release_admin_lock(uow: UnitOfWork, account_id: str, request_id: str) -> None:
+        uow.execute(
+            "DELETE FROM alloc_credit_lock WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+            (account_id, request_id),
+        )
+
+    @staticmethod
+    def _check_gate_cas(
+        uow: UnitOfWork,
+        account_id: str,
+        *,
+        expected_risk_rev: int | None,
+        expected_snapshot_key: str | None,
+        op_name: str,
+        owner: str | None = None,
+    ) -> CreditGateState:
+        gate = load_credit_gate(uow.db.conn, account_id)
+        if gate is None:
+            raise GatewayError(E_NOT_FOUND, f"alloc_credit_gate missing for {account_id}")
+        if expected_risk_rev is not None and gate.risk_rev != expected_risk_rev:
+            raise GatewayError(
+                E_CONFLICT,
+                f"risk_rev mismatch on {account_id}: expected={expected_risk_rev}, actual={gate.risk_rev}",
+                data={"reason": "risk_rev_mismatch", "actual_risk_rev": gate.risk_rev},
+            )
+        if expected_snapshot_key is not None and gate.snapshot_key != expected_snapshot_key:
+            raise GatewayError(
+                E_CONFLICT,
+                f"snapshot_key mismatch on {account_id}: "
+                f"expected={expected_snapshot_key!r}, actual={gate.snapshot_key!r}",
+                data={"reason": "snapshot_key_mismatch", "actual_snapshot_key": gate.snapshot_key},
+            )
+        blk_ok, blk_msg = check_credit_op_blocks(uow.db.conn, account_id, op_name=op_name, owner=owner)
+        if not blk_ok:
+            raise GatewayError(E_ALLOC_FROZEN, blk_msg or f"credit op {op_name} blocked")
+        return gate
+
+    @staticmethod
+    def _record_admin_req(
+        uow: UnitOfWork,
+        *,
+        request_id: str,
+        op: str,
+        params_sha: str,
+        result: Mapping[str, Any],
+        actor: str,
+        ts_us: int,
+    ) -> None:
+        uow.execute(
+            "INSERT INTO alloc_requests(request_id, op, params_sha256, result_json, actor, ts_us) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (request_id, op, params_sha, canonical_json(dict(result)), actor, ts_us),
+        )
+
+    def transfer_fin_limit(
+        self,
+        account_id: str,
+        *,
+        from_owner: str,
+        to_owner: str,
+        amount_e4: int,
+        request_id: str,
+        actor: str,
+        ts_us: int,
+        expected_risk_rev: int | None = None,
+        expected_snapshot_key: str | None = None,
+        fin_quota_max_e4: int | None = None,
+        fin_quota_available_e4: int | None = None,
+        active_orders: Sequence[Order] = (),
+        schedule: FeeSchedule | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """ADMIN-locked ``fin_limit_e4`` transfer between ``UNASSIGNED`` and the S1 ``debt_owner`` (§9)."""
+        if amount_e4 <= 0 or from_owner == to_owner:
+            raise GatewayError(E_INVALID_PARAM, "amount_e4 must be > 0 and from_owner != to_owner")
+        if "UNASSIGNED" not in (from_owner, to_owner):
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "fin_limit_e4 transfer must involve UNASSIGNED (UNASSIGNED <-> debt_owner)",
+            )
+        op = "TRANSFER_FIN_LIMIT"
+        p_sha = _credit_params_sha(
+            {
+                "account_id": account_id,
+                "from_owner": from_owner,
+                "to_owner": to_owner,
+                "amount_e4": amount_e4,
+                "note": note,
+            }
+        )
+        if (replay := self._check_req_replay(self.db.conn, request_id=request_id, op=op, params_sha=p_sha)) is not None:
+            return replay
+
+        is_in = from_owner == "UNASSIGNED"
+        sid = to_owner if is_in else from_owner
+        op_name = "LIMIT_IN" if is_in else "LIMIT_OUT"
+
+        with UnitOfWork(self.db) as uow:
+            if (
+                replay2 := self._check_req_replay(uow.db.conn, request_id=request_id, op=op, params_sha=p_sha)
+            ) is not None:
+                return replay2
+            self._acquire_admin_lock(uow, account_id, request_id, ts_us)
+            try:
+                gate = self._check_gate_cas(
+                    uow,
+                    account_id,
+                    expected_risk_rev=expected_risk_rev,
+                    expected_snapshot_key=expected_snapshot_key,
+                    op_name=op_name,
+                    owner=sid,
+                )
+                own_row = uow.execute(
+                    "SELECT state, fin_limit_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                    (account_id, sid),
+                ).fetchone()
+                if own_row is None:
+                    raise GatewayError(E_NOT_FOUND, f"owner {sid} not found on {account_id}")
+                cur_limit = int(own_row[1])
+
+                if is_in:
+                    if str(own_row[0]) != "ACTIVE":
+                        raise GatewayError(E_CONFLICT, f"owner {sid} is not ACTIVE on {account_id}")
+                    if gate.stage != "S1" or gate.debt_owner != sid:
+                        raise GatewayError(
+                            E_FORBIDDEN,
+                            f"S1 fin_limit_e4 allocation only allowed for debt_owner={gate.debt_owner!r}",
+                            data={"debt_owner": gate.debt_owner},
+                        )
+                    # H2 fail-closed: LIMIT_IN MUST have proven broker fin_quota_max_e4 & fin_quota_available_e4!
+                    if fin_quota_max_e4 is None or fin_quota_available_e4 is None:
+                        raise GatewayError(
+                            E_ACCOUNT_NOT_READY,
+                            "VALID CreditSnapshot with broker fin_quota_max_e4 and fin_quota_available_e4 "
+                            "is required for LIMIT_IN",
+                            data={"reason": "credit_snapshot_required"},
+                        )
+                    sum_l_row = uow.execute(
+                        "SELECT COALESCE(SUM(fin_limit_e4), 0) FROM alloc_owners WHERE account_id = ?",
+                        (account_id,),
+                    ).fetchone()
+                    sum_l = int(sum_l_row[0]) if sum_l_row is not None else 0
+                    if sum_l + amount_e4 > fin_quota_max_e4:
+                        raise GatewayError(
+                            E_ALLOC_CASH,
+                            f"fin_limit allocation {amount_e4} exceeds U_L={fin_quota_max_e4 - sum_l}",
+                            data={"u_l_e4": fin_quota_max_e4 - sum_l},
+                        )
+                    used_q = 0
+                    if schedule is not None:
+                        for o in active_orders:
+                            if o.account_id != account_id or o.credit_phase not in ("WAIT", "PARTIAL"):
+                                continue
+                            fm, mb = parse_credit_terms(o.credit_terms_json)
+                            used_q = checked_add_i64(
+                                used_q,
+                                credit_order_consumption(
+                                    o,
+                                    schedule,
+                                    fee_mode=fm,
+                                    margin_bp=mb,
+                                    proved_debit_e4=o.proved_debit_e4,
+                                    proved_not_exec_e4=o.proved_not_exec_e4,
+                                    proved_financed_e4=o.proved_financed_e4,
+                                ).fin_quota_e4,
+                            )
+                    if amount_e4 > fin_quota_available_e4 - used_q:
+                        raise GatewayError(
+                            E_ALLOC_CASH,
+                            f"fin_limit allocation {amount_e4} exceeds broker quota headroom "
+                            f"{fin_quota_available_e4 - used_q}",
+                        )
+                    delta = amount_e4
+                else:
+                    c_rows = uow.execute(
+                        "SELECT principal_e4, interest_e4, fee_e4 FROM alloc_fin_contract "
+                        "WHERE account_id = ? AND owner = ? AND state <> 'CLOSED'",
+                        (account_id, sid),
+                    ).fetchall()
+                    sum_pc = sum(int(r[0]) for r in c_rows)
+                    sum_i = sum(int(r[1]) for r in c_rows)
+                    sum_f = sum(int(r[2]) for r in c_rows)
+                    res_lim = 0
+                    sum_h = 0
+                    if schedule is not None:
+                        for o in active_orders:
+                            if (
+                                o.account_id != account_id
+                                or o.strategy_id != sid
+                                or o.credit_phase not in ("WAIT", "PARTIAL")
+                            ):
+                                continue
+                            fm, mb = parse_credit_terms(o.credit_terms_json)
+                            r5 = credit_order_reserve(
+                                o,
+                                schedule,
+                                fee_mode=fm,
+                                margin_bp=mb,
+                                credit_phase=o.credit_phase,
+                                proved_debit_e4=o.proved_debit_e4,
+                                proved_not_exec_e4=o.proved_not_exec_e4,
+                                proved_financed_e4=o.proved_financed_e4,
+                            )
+                            res_lim = checked_add_i64(res_lim, r5.limit_e4)
+                            if o.biz is OrderBiz.MARGIN_BUY:
+                                m_o = compute_credit_order_metrics(
+                                    o, schedule, fee_mode=fm, proved_financed_e4=o.proved_financed_e4
+                                )
+                                sum_h = checked_add_i64(sum_h, m_o.h_e4)
+                    free_limit = cur_limit - sum_pc - sum_h - res_lim
+                    if amount_e4 > free_limit:
+                        raise GatewayError(
+                            E_ALLOC_CASH,
+                            f"fin_limit reclaim {amount_e4} exceeds free_limit={free_limit}",
+                            data={"free_limit_e4": free_limit},
+                        )
+                    l_after = cur_limit - amount_e4
+                    if l_after == 0 and (len(c_rows) > 0 or sum_i != 0 or sum_f != 0):
+                        raise GatewayError(
+                            E_CONFLICT,
+                            "cannot reduce fin_limit_e4 to 0 while owner has open contracts or unpaid interest/fee",
+                        )
+                    delta = -amount_e4
+
+                fact_res = self.apply_credit_fact_uow(
+                    uow,
+                    account_id=account_id,
+                    fact_key=f"limit:{request_id}",
+                    kind="LIMIT",
+                    source={
+                        "request_id": request_id,
+                        "from_owner": from_owner,
+                        "to_owner": to_owner,
+                        "amount_e4": amount_e4,
+                        "note": note or "",
+                    },
+                    legs=[CreditLegSpec(owner=sid, limit_delta_e4=delta)],
+                    actor=actor,
+                    ts_us=ts_us,
+                )
+                new_gate = load_credit_gate(uow.db.conn, account_id)
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "from_owner": from_owner,
+                    "to_owner": to_owner,
+                    "amount_e4": amount_e4,
+                    "fin_limit_e4": cur_limit + delta,
+                    "fact_id": fact_res.fact_id,
+                    "risk_rev": new_gate.risk_rev if new_gate is not None else gate.risk_rev,
+                }
+                self._record_admin_req(
+                    uow,
+                    request_id=request_id,
+                    op=op,
+                    params_sha=p_sha,
+                    result=result,
+                    actor=actor,
+                    ts_us=ts_us,
+                )
+                return result
+            finally:
+                self._release_admin_lock(uow, account_id, request_id)
+
+    def resolve_credit_block(
+        self,
+        account_id: str,
+        *,
+        reason: str,
+        scope_key: str,
+        request_id: str,
+        actor: str,
+        ts_us: int,
+        expected_risk_rev: int | None = None,
+        expected_snapshot_key: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """CAS per-reason block resolution under ADMIN lock; NEVER blocked by active blocks (§9, B10.1)."""
+        op = "CREDIT_UNBLOCK"
+        p_sha = _credit_params_sha(
+            {
+                "account_id": account_id,
+                "reason": reason,
+                "scope_key": scope_key,
+                "note": note,
+            }
+        )
+        if (replay := self._check_req_replay(self.db.conn, request_id=request_id, op=op, params_sha=p_sha)) is not None:
+            return replay
+
+        with UnitOfWork(self.db) as uow:
+            if (
+                replay2 := self._check_req_replay(uow.db.conn, request_id=request_id, op=op, params_sha=p_sha)
+            ) is not None:
+                return replay2
+            self._acquire_admin_lock(uow, account_id, request_id, ts_us)
+            try:
+                gate = self._check_gate_cas(
+                    uow,
+                    account_id,
+                    expected_risk_rev=expected_risk_rev,
+                    expected_snapshot_key=expected_snapshot_key,
+                    op_name="UNBLOCK",
+                )
+                cur = uow.execute(
+                    "DELETE FROM alloc_credit_block WHERE account_id = ? AND reason = ? AND scope_key = ?",
+                    (account_id, reason, scope_key),
+                )
+                if cur.rowcount != 1:
+                    raise GatewayError(
+                        E_NOT_FOUND,
+                        f"credit block ({reason}, {scope_key}) not found on {account_id}",
+                        data={"reason": reason, "scope_key": scope_key},
+                    )
+                new_gate = load_credit_gate(uow.db.conn, account_id)
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "reason": reason,
+                    "scope_key": scope_key,
+                    "resolved": True,
+                    "risk_rev": new_gate.risk_rev if new_gate is not None else gate.risk_rev,
+                }
+                self._record_admin_req(
+                    uow,
+                    request_id=request_id,
+                    op=op,
+                    params_sha=p_sha,
+                    result=result,
+                    actor=actor,
+                    ts_us=ts_us,
+                )
+                return result
+            finally:
+                self._release_admin_lock(uow, account_id, request_id)
+
+    def switch_debt_owner(
+        self,
+        account_id: str,
+        *,
+        new_debt_owner: str | None,
+        request_id: str,
+        actor: str,
+        ts_us: int,
+        expected_risk_rev: int | None = None,
+        expected_snapshot_key: str | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """ADMIN-locked S1 ``debt_owner`` transition (zero open contracts, zero limit, zero in-flight; §9)."""
+        op = "SWITCH_DEBT_OWNER"
+        p_sha = _credit_params_sha(
+            {
+                "account_id": account_id,
+                "new_debt_owner": new_debt_owner,
+                "note": note,
+            }
+        )
+        if (replay := self._check_req_replay(self.db.conn, request_id=request_id, op=op, params_sha=p_sha)) is not None:
+            return replay
+
+        with UnitOfWork(self.db) as uow:
+            if (
+                replay2 := self._check_req_replay(uow.db.conn, request_id=request_id, op=op, params_sha=p_sha)
+            ) is not None:
+                return replay2
+            self._acquire_admin_lock(uow, account_id, request_id, ts_us)
+            try:
+                gate = self._check_gate_cas(
+                    uow,
+                    account_id,
+                    expected_risk_rev=expected_risk_rev,
+                    expected_snapshot_key=expected_snapshot_key,
+                    op_name="SWITCH_DEBT_OWNER",
+                )
+                if gate.stage != "S1":
+                    raise GatewayError(E_CONFLICT, f"cannot switch debt_owner when stage={gate.stage}")
+                old_owner = gate.debt_owner
+                if old_owner is not None:
+                    lim_row = uow.execute(
+                        "SELECT fin_limit_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                        (account_id, old_owner),
+                    ).fetchone()
+                    if lim_row is not None and int(lim_row[0]) != 0:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"old debt_owner {old_owner} still has non-zero fin_limit_e4={lim_row[0]}",
+                        )
+                    c_cnt = int(
+                        uow.execute(
+                            "SELECT COUNT(*) FROM alloc_fin_contract "
+                            "WHERE account_id = ? AND owner = ? AND state <> 'CLOSED'",
+                            (account_id, old_owner),
+                        ).fetchone()[0]
+                    )
+                    if c_cnt > 0:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"old debt_owner {old_owner} still has {c_cnt} non-CLOSED contract(s)",
+                        )
+                    o_cnt = int(
+                        uow.execute(
+                            "SELECT COUNT(*) FROM orders "
+                            "WHERE account_id = ? AND strategy_id = ? "
+                            "AND (credit_phase IN ('WAIT','PARTIAL') OR unproven_qty > 0)",
+                            (account_id, old_owner),
+                        ).fetchone()[0]
+                    )
+                    if o_cnt > 0:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"old debt_owner {old_owner} still has {o_cnt} unresolved credit/unproven order(s)",
+                        )
+
+                if new_debt_owner is not None:
+                    n_row = uow.execute(
+                        "SELECT state, trade_suspended FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                        (account_id, new_debt_owner),
+                    ).fetchone()
+                    if n_row is None or str(n_row[0]) != "ACTIVE" or int(n_row[1]) != 0:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"new debt_owner {new_debt_owner} must be an ACTIVE owner on {account_id}",
+                        )
+
+                uow.execute(
+                    "UPDATE alloc_credit_gate SET debt_owner = ? WHERE account_id = ?",
+                    (new_debt_owner, account_id),
+                )
+                new_gate = load_credit_gate(uow.db.conn, account_id)
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "old_debt_owner": old_owner,
+                    "new_debt_owner": new_debt_owner,
+                    "risk_rev": new_gate.risk_rev if new_gate is not None else gate.risk_rev,
+                }
+                self._record_admin_req(
+                    uow,
+                    request_id=request_id,
+                    op=op,
+                    params_sha=p_sha,
+                    result=result,
+                    actor=actor,
+                    ts_us=ts_us,
+                )
+                return result
+            finally:
+                self._release_admin_lock(uow, account_id, request_id)
 
 
 # ------------------------------------------------------------------ §6.4 8-check credit self-audit
@@ -1190,12 +1695,192 @@ def record_credit_block_in_uow(
     actor: str,
     ts_us: int,
 ) -> None:
+    """Insert an immutable ``alloc_credit_block`` row; ON CONFLICT DO NOTHING never downgrades ``MANUAL``."""
     uow.execute(
-        "INSERT OR REPLACE INTO alloc_credit_block("
+        "INSERT INTO alloc_credit_block("
         "account_id, reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(account_id, reason, scope_key) DO NOTHING",
         (account_id, reason, scope_key, severity, blocked_ops_json, evidence_key, actor, ts_us),
     )
+
+
+def _credit_params_sha(params: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_json(dict(params)).encode("utf-8")).hexdigest()
+
+
+def list_credit_blocks(conn: sqlite3.Connection, account_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us "
+        "FROM alloc_credit_block WHERE account_id = ? ORDER BY ts_us ASC, reason ASC, scope_key ASC",
+        (account_id,),
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        try:
+            ops = json.loads(str(r[3]))
+        except Exception:
+            ops = []
+        out.append(
+            {
+                "reason": str(r[0]),
+                "scope_key": str(r[1]),
+                "severity": str(r[2]),
+                "blocked_ops": ops if isinstance(ops, list) else [],
+                "evidence_key": str(r[4]),
+                "actor": str(r[5]),
+                "ts_us": int(r[6]),
+            }
+        )
+    return out
+
+
+def list_credit_contracts(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    owner: str | None = None,
+    include_closed: bool = False,
+) -> list[dict[str, Any]]:
+    sql = (
+        "SELECT contract_key, owner, symbol, open_day, due_day, state, "
+        "principal_e4, interest_e4, fee_e4, margin_bp, version, last_fact_id "
+        "FROM alloc_fin_contract WHERE account_id = ?"
+    )
+    args: list[Any] = [account_id]
+    if owner is not None:
+        sql += " AND owner = ?"
+        args.append(owner)
+    if not include_closed:
+        sql += " AND state <> 'CLOSED'"
+    sql += " ORDER BY open_day ASC, contract_key ASC"
+    return [
+        {
+            "contract_key": str(r[0]),
+            "owner": str(r[1]) if r[1] is not None else None,
+            "symbol": str(r[2]),
+            "open_day": str(r[3]) if r[3] is not None else None,
+            "due_day": str(r[4]) if r[4] is not None else None,
+            "state": str(r[5]),
+            "principal_e4": int(r[6]),
+            "interest_e4": int(r[7]),
+            "fee_e4": int(r[8]),
+            "margin_bp": int(r[9]) if r[9] is not None else None,
+            "version": int(r[10]),
+            "last_fact_id": int(r[11]),
+        }
+        for r in conn.execute(sql, tuple(args)).fetchall()
+    ]
+
+
+def check_credit_op_blocks(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    op_name: str,
+    owner: str | None = None,
+) -> tuple[bool, str | None]:
+    """Check ``alloc_credit_block`` for an admin/lifecycle operation (UNBLOCK & RESTORE_RESOLVE are never blocked)."""
+    if op_name in ("UNBLOCK", "RESTORE_RESOLVE"):
+        return True, None
+    owner_scope = f"owner:{owner}" if owner is not None else None
+    for r in conn.execute(
+        "SELECT reason, scope_key, blocked_ops FROM alloc_credit_block WHERE account_id = ?",
+        (account_id,),
+    ):
+        reason, scope_key, raw_ops = str(r[0]), str(r[1]), str(r[2])
+        if scope_key != "*" and scope_key != owner_scope and not scope_key.startswith(("order:", "contract:")):
+            continue
+        try:
+            ops = json.loads(raw_ops)
+        except Exception:
+            ops = []
+        if isinstance(ops, list) and op_name in ops:
+            return False, f"credit op {op_name} blocked by {reason}({scope_key})"
+    return True, None
+
+
+def verify_credit_cash_out_cover(
+    conn: sqlite3.Connection,
+    *,
+    account_id: str,
+    owner: str,
+    cash_out_e4: int,
+    op_name: str = "TRANSFER_OUT",
+    active_orders: Sequence[Order] = (),
+    schedule: FeeSchedule | None = None,
+    margin_bp_default: int = 10_000,
+    buffer_e4: int = 0,
+) -> None:
+    """Enforce §9 post-transfer ``cover_i >= 0``, block check, and ORDER-lock exclusion for shared CREDIT."""
+    blk_ok, blk_msg = check_credit_op_blocks(conn, account_id, op_name=op_name, owner=owner)
+    if not blk_ok:
+        raise GatewayError(E_ALLOC_FROZEN, blk_msg or f"credit {op_name} blocked")
+
+    lk = conn.execute(
+        "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+        (account_id,),
+    ).fetchone()
+    if lk is not None and str(lk[0]) == "ORDER":
+        raise GatewayError(
+            E_CONFLICT,
+            f"cannot execute {op_name} while ORDER credit lock is held (order={lk[1]})",
+            data={"reason": "credit_lock_held", "holder_order_uid": lk[1]},
+        )
+
+    if cash_out_e4 <= 0:
+        return
+
+    own_row = conn.execute(
+        "SELECT cash_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+        (account_id, owner),
+    ).fetchone()
+    if own_row is None:
+        raise GatewayError(E_NOT_FOUND, f"owner {owner} not found on {account_id}")
+    own_cash = int(own_row[0])
+
+    contract_needs = [
+        contract_need_e4(int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+        for r in conn.execute(
+            "SELECT principal_e4, interest_e4, fee_e4, COALESCE(margin_bp, ?) "
+            "FROM alloc_fin_contract WHERE account_id = ? AND owner = ? AND state <> 'CLOSED'",
+            (margin_bp_default, account_id, owner),
+        )
+    ]
+    res_cash = 0
+    order_27_needs: list[int] = []
+    if schedule is not None:
+        for o in active_orders:
+            if o.account_id != account_id or o.strategy_id != owner or o.credit_phase not in ("WAIT", "PARTIAL"):
+                continue
+            fm, mb = parse_credit_terms(o.credit_terms_json)
+            r5 = credit_order_reserve(
+                o,
+                schedule,
+                fee_mode=fm,
+                margin_bp=mb,
+                credit_phase=o.credit_phase,
+                proved_debit_e4=o.proved_debit_e4,
+                proved_not_exec_e4=o.proved_not_exec_e4,
+                proved_financed_e4=o.proved_financed_e4,
+            )
+            res_cash = checked_add_i64(res_cash, r5.cash_e4)
+            if o.biz is OrderBiz.MARGIN_BUY and r5.margin_e4 > 0:
+                order_27_needs.append(r5.margin_e4)
+
+    cover_after = owner_cover_e4(
+        cash_e4=own_cash - cash_out_e4,
+        reserved_cash_e4=res_cash,
+        contract_needs_e4=contract_needs,
+        order_needs_e4=order_27_needs,
+        buffer_e4=buffer_e4,
+    )
+    if cover_after < 0:
+        raise GatewayError(
+            E_ALLOC_CASH,
+            f"shared CREDIT {op_name} breaches owner margin cover: cover_after={cover_after} < 0",
+            data={"owner": owner, "cover_after_e4": cover_after},
+        )
 
 
 def _candidate_order_from_norm(norm: NormalizedOrder, *, credit_terms_json: str) -> Order:
@@ -1945,6 +2630,7 @@ __all__ = [
     "ceil_div",
     "check_credit_admission",
     "check_credit_blocks",
+    "check_credit_op_blocks",
     "check_i64",
     "checked_add_i64",
     "checked_mul_i64",
@@ -1960,6 +2646,8 @@ __all__ = [
     "floor_bp",
     "floor_div",
     "is_credit_order_settleable",
+    "list_credit_blocks",
+    "list_credit_contracts",
     "load_credit_gate",
     "owner_cover_e4",
     "parse_credit_terms",
@@ -1968,4 +2656,5 @@ __all__ = [
     "rollover_credit_account_day_in_uow",
     "run_credit_self_audit",
     "safe_js_int",
+    "verify_credit_cash_out_cover",
 ]

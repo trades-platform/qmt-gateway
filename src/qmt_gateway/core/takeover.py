@@ -503,6 +503,21 @@ class TakeoverRegistry:
             st.round_result[req.takeover_id] = res
             return res
 
+        # (b2) Shared CREDIT §10 takeover gate: refuse while unresolved credit orders/locks or
+        # CONFIRM_TAKEOVER blocks exist; confirm_takeover NEVER clears any alloc_credit_block.
+        credit_reject = self._check_credit_takeover_gate(sid, allowed_accounts)
+        if credit_reject is not None:
+            res = TakeoverConfirmResult(
+                accepted=False,
+                reason=credit_reject,
+                takeover_id=req.takeover_id,
+                round=st.current_round,
+                collected_unresolved=len(batch_map),
+                unresolved_total=unresolved_total,
+            )
+            st.round_result[req.takeover_id] = res
+            return res
+
         # (c) Completeness of non-terminal open orders
         adopted_set = set(adopt_sorted)
         missing = sorted(
@@ -609,6 +624,40 @@ class TakeoverRegistry:
         return st is not None and st.active_session_id is not None
 
     # ------------------------------------------------------------------ Internal helpers
+
+    def _check_credit_takeover_gate(
+        self,
+        sid: str,
+        allowed_accounts: frozenset[str],
+    ) -> str | None:
+        """Shared CREDIT §10 takeover gate: block confirm while credit orders/locks or CONFIRM_TAKEOVER blocks exist."""
+        from qmt_gateway.core.credit_allocation import check_credit_op_blocks
+
+        alloc_accs = self.strategy_registry.generation.alloc_accounts
+        conn = self.db.conn
+        for acc_id in sorted(allowed_accounts):
+            aa = alloc_accs.get(acc_id)
+            if aa is None or aa.account_type != "CREDIT" or aa.state not in ("ENABLING", "ACTIVE", "DISABLING"):
+                continue
+            lk = conn.execute(
+                "SELECT kind FROM alloc_credit_lock WHERE account_id = ?",
+                (acc_id,),
+            ).fetchone()
+            if lk is not None:
+                return "credit_lock_held"
+            pend_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM orders WHERE account_id = ? AND strategy_id = ? "
+                    "AND (credit_phase IN ('WAIT','PARTIAL') OR unproven_qty > 0)",
+                    (acc_id, sid),
+                ).fetchone()[0]
+            )
+            if pend_cnt > 0:
+                return "credit_pending"
+            ok_blk, _msg = check_credit_op_blocks(conn, acc_id, op_name="CONFIRM_TAKEOVER", owner=sid)
+            if not ok_blk:
+                return "credit_blocked"
+        return None
 
     @staticmethod
     def _has_live_cancel_job(

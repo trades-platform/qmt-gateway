@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import functools
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+import functools
+import hashlib
+import json
 from typing import Any, TypeVar
 
 import msgspec
@@ -58,6 +60,48 @@ class _AccountCacheEntry:
     debts_bad_row_count: int = 0
     debts_source: str | None = None
     debts_closed_ids: tuple[str, ...] = ()
+    # Real T1/T2 sandwich digest & flow cutoff evidence (C1/C4a: never fabricated; None => fail-closed BLOCK)
+    sandwich_t1_digest: str | None = None
+    sandwich_t2_digest: str | None = None
+    sandwich_t2_us: int | None = None
+    sandwich_link_epoch: int | None = None
+    sandwich_instance_id: str | None = None
+    flow_cutoff_us: int | None = None
+    flow_gap: bool = False
+
+
+def compute_credit_sandwich_digest(orders: Sequence[Any], trades: Sequence[Any]) -> str:
+    """Compute deterministic SHA-256 digest of real broker orders & trades for T1/T2 sandwich check (§4.1)."""
+
+    def _get(obj: Any, key: str) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    o_rows = sorted(
+        (
+            str(_get(o, "order_sys_id") or ""),
+            str(_get(o, "status") if _get(o, "status") is not None else ""),
+            str(_get(o, "traded_volume") if _get(o, "traded_volume") is not None else ""),
+            str(_get(o, "traded_amount") if _get(o, "traded_amount") is not None else ""),
+            str(_get(o, "remark") or ""),
+            str(_get(o, "broker_op_type") if _get(o, "broker_op_type") is not None else (_get(o, "op_type") or "")),
+        )
+        for o in orders
+    )
+    t_rows = sorted(
+        (
+            str(_get(t, "trade_id") or ""),
+            str(_get(t, "order_sys_id") or ""),
+            str(_get(t, "volume") if _get(t, "volume") is not None else ""),
+            str(_get(t, "amount") if _get(t, "amount") is not None else ""),
+            str(_get(t, "price") if _get(t, "price") is not None else ""),
+            str(_get(t, "broker_op_type") if _get(t, "broker_op_type") is not None else (_get(t, "op_type") or "")),
+        )
+        for t in trades
+    )
+    raw = json.dumps({"orders": o_rows, "trades": t_rows}, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: int) -> Position:
@@ -446,6 +490,44 @@ class AccountCache:
             positions=pos_map,
         )
 
+    def record_credit_sandwich_evidence(
+        self,
+        account_id: str,
+        *,
+        t1_digest: str | None,
+        t2_digest: str | None,
+        t2_us: int | None,
+        flow_cutoff_us: int | None,
+        flow_gap: bool = False,
+        link_epoch: int | None = None,
+        instance_id: str | None = None,
+    ) -> None:
+        """Record real T1/T2 sandwich digest and flow watermark cutoff captured around a CREDIT snapshot refresh."""
+        e = self._entry(account_id)
+        e.sandwich_t1_digest = t1_digest
+        e.sandwich_t2_digest = t2_digest
+        e.sandwich_t2_us = t2_us
+        e.sandwich_link_epoch = link_epoch if link_epoch is not None else e.full_snapshot_link_epoch
+        e.sandwich_instance_id = instance_id if instance_id is not None else e.full_snapshot_instance_id
+        e.flow_cutoff_us = flow_cutoff_us
+        e.flow_gap = flow_gap
+
+    def get_credit_sandwich_evidence(
+        self, account_id: str
+    ) -> tuple[str | None, str | None, int | None, int | None, bool]:
+        """Return ``(t1_digest, t2_digest, t2_us, flow_cutoff_us, flow_gap)`` bound to the current snapshot gen."""
+        e = self._entries.get(account_id)
+        if e is None or e.full_snapshot_req_start_us <= 0:
+            return None, None, None, None, False
+        if (
+            e.sandwich_link_epoch != e.full_snapshot_link_epoch
+            or e.sandwich_instance_id != e.full_snapshot_instance_id
+            or e.sandwich_t2_us is None
+            or e.sandwich_t2_us < e.full_snapshot_req_start_us
+        ):
+            return None, None, None, None, False
+        return e.sandwich_t1_digest, e.sandwich_t2_digest, e.sandwich_t2_us, e.flow_cutoff_us, e.flow_gap
+
     def build_credit_snapshot(
         self,
         acct: AccountRef,
@@ -587,10 +669,19 @@ class AccountCache:
         if self._rpc_caller is None:
             return
         include_debts = acct.account_type is AccountType.CREDIT
+        e = self._entry(acct.account_id)
+        if include_debts:
+            # Invalidate prior sandwich evidence so a new snapshot never reuses stale digests/cutoffs
+            e.sandwich_t1_digest = None
+            e.sandwich_t2_digest = None
+            e.sandwich_t2_us = None
+            e.sandwich_link_epoch = None
+            e.sandwich_instance_id = None
+            e.flow_cutoff_us = None
+            e.flow_gap = False
         asset_start = self._clock.now_us()
         asset_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
         res_acc = await self._rpc_caller(acct, "query_account", {"include_debts": include_debts})
-        e = self._entry(acct.account_id)
         got_asset = False
         is_placeholder = bool(isinstance(res_acc, dict) and res_acc.get("account_placeholder"))
         if isinstance(res_acc, dict) and "account" in res_acc:

@@ -164,6 +164,7 @@ D17_RESULT: dict[str, set[str]] = {
         "frozen",
         "unproven",
         "positions",
+        "credit",
     },
     "confirm_takeover": {
         "accepted",

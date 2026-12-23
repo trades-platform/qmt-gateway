@@ -39,7 +39,7 @@ from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import parse_tag
-from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderState, StateSource
+from qmt_gateway.domain.enums import AccountReadiness, AccountType, CancelState, OrderState, StateSource
 from qmt_gateway.domain.models import ObsKey, Order, order_rem_qty
 from qmt_gateway.domain.state_machine import clean_sysid
 from qmt_gateway.domain.symbols import normalize_exchange
@@ -548,7 +548,14 @@ class Reconciler:
 
         if full:
             try:
+                t1_dig: str | None = None
+                if acct.account_type is AccountType.CREDIT:
+                    from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
+
+                    t1_dig = compute_credit_sandwich_digest(raw_orders, raw_trades)
                 await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
+                if acct.account_type is AccountType.CREDIT and t1_dig is not None:
+                    await self._record_credit_sandwich_t2(acct, link=link, t1_digest=t1_dig)
                 self._run_alloc_post_snapshot_checks(acct, today)
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
@@ -934,12 +941,70 @@ class Reconciler:
                 link = self.agents.current_link(acct.agent_id)
                 if link is None or link.session.closed:
                     return
+                t1_dig: str | None = None
+                if acct.account_type is AccountType.CREDIT and self._is_credit_shared_enabled(aid):
+                    from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
+
+                    t1_orders, t1_trades, _ = await self._query_orders_trades_chunked(
+                        link, acct, "credit_t1", only_tags=None
+                    )
+                    t1_dig = compute_credit_sandwich_digest(t1_orders, t1_trades)
                 await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
+                if t1_dig is not None:
+                    await self._record_credit_sandwich_t2(acct, link=link, t1_digest=t1_dig)
                 self._run_alloc_post_snapshot_checks(acct, self._clock.trading_day())
         except Exception as exc:
             log.warning("shared-account snapshot refresh failed for %s: %s", aid, exc)
         finally:
             self._alloc_snap_inflight.discard(aid)
+
+    def _is_credit_shared_enabled(self, account_id: str) -> bool:
+        from qmt_gateway.core.credit_allocation import load_credit_gate
+
+        gate = load_credit_gate(self.db.conn, account_id)
+        return gate is not None and gate.caps.credit_enabled
+
+    async def _record_credit_sandwich_t2(
+        self,
+        acct: AccountRef,
+        *,
+        link: AgentLink,
+        t1_digest: str,
+    ) -> None:
+        """Capture real T2 orders/trades digest after CREDIT snapshot refresh (only when credit_enabled)."""
+        if not self._is_credit_shared_enabled(acct.account_id):
+            return
+        import json as _json
+
+        from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
+
+        t2_orders, t2_trades, _ = await self._query_orders_trades_chunked(
+            link, acct, "credit_t2", only_tags=None
+        )
+        t2_dig = compute_credit_sandwich_digest(t2_orders, t2_trades)
+        t2_us = self._clock.now_us()
+        flow_cutoff_us: int | None = None
+        wm_row = self.db.conn.execute(
+            "SELECT flow_wm_json FROM alloc_credit_gate WHERE account_id = ?",
+            (acct.account_id,),
+        ).fetchone()
+        if wm_row is not None and wm_row[0]:
+            try:
+                wm_obj = _json.loads(str(wm_row[0]))
+                raw_cut = wm_obj.get("cutoff_us") if isinstance(wm_obj, dict) else None
+                if isinstance(raw_cut, int) and not isinstance(raw_cut, bool):
+                    flow_cutoff_us = raw_cut
+            except Exception:
+                flow_cutoff_us = None
+        self.cache.record_credit_sandwich_evidence(
+            acct.account_id,
+            t1_digest=t1_digest,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            link_epoch=link.link_epoch,
+            instance_id=link.instance_id,
+        )
 
     def _in_trading_hours(self) -> bool:
         dt = self._clock.now_dt()

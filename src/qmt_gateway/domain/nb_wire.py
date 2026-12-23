@@ -836,6 +836,26 @@ class AllocPositionDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     cost_e4: Int64
 
 
+class AllocCreditAccountDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    fin_quota_available_e4: Int64 | None = None
+    available_margin_e4: Int64 | None = None
+    maintenance_ratio_bp: Int64 | None = None
+    risk_rev: NonNegInt64 = 0
+    blocks: list[str] = msgspec.field(default_factory=list)
+
+
+class AllocCreditDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
+    fin_limit_e4: Int64 | None = None
+    principal_debt_e4: Int64 | None = None
+    interest_e4: Int64 | None = None
+    fee_e4: Int64 | None = None
+    pending_net_e4: Int64 | None = None
+    free_limit_e4: Int64 | None = None
+    cover_e4: Int64 | None = None
+    account: AllocCreditAccountDTO
+    ready: bool
+
+
 class GetAllocationResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_id: AccountId
     owner: StrategyId
@@ -851,6 +871,7 @@ class GetAllocationResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     frozen: list[AllocFreezeDTO]
     unproven: list[AllocUnprovenDTO]
     positions: list[AllocPositionDTO]
+    credit: AllocCreditDTO | None = None
 
 
 class TakeoverUnresolvedItemDTO(msgspec.Struct, kw_only=True, omit_defaults=True):

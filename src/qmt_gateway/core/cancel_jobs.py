@@ -371,6 +371,8 @@ class CancelJobExecutor:
                 self._accepted_probed_mono.pop(uid, None)
 
     def _matching_open_orders(self, job: CancelJobRow) -> list[Order]:
+        from qmt_gateway.domain.enums import OrderBiz
+
         barrier_accts = (
             parse_switch_barrier_accounts(job.reason)
             if (job.scope == "STRATEGY" and job.kind == "STOP")
@@ -379,6 +381,9 @@ class CancelJobExecutor:
         out: list[Order] = []
         for o in self.oms.open_orders():
             if o.is_terminal or o.order_uid > job.max_order_uid:
+                continue
+            # Shared CREDIT §10: cancel ONLY risk-increasing orders (27/33); NEVER cancel or resend 31/32!
+            if o.credit_phase is not None and o.biz not in (OrderBiz.MARGIN_BUY, OrderBiz.COLLATERAL_BUY):
                 continue
             if job.scope == "GLOBAL":
                 out.append(o)
@@ -494,6 +499,31 @@ class CancelJobExecutor:
                     code="pending_strategy_intent",
                     detail=f"{len(pending_intents)} strategy(s) have active desired/switch intent",
                     data={"strategies": pending_intents},
+                )
+            )
+
+        # Condition 5 (CREDIT §10): pending WAIT/PARTIAL credit orders or held credit locks
+        pending_credit_uids = [
+            int(r[0])
+            for r in self.db.conn.execute(
+                "SELECT order_uid FROM orders WHERE credit_phase IN ('WAIT','PARTIAL') ORDER BY order_uid ASC"
+            ).fetchall()
+        ]
+        credit_locks = [
+            {"account_id": str(r[0]), "kind": str(r[1]), "holder_order_uid": r[2]}
+            for r in self.db.conn.execute(
+                "SELECT account_id, kind, holder_order_uid FROM alloc_credit_lock ORDER BY account_id ASC"
+            ).fetchall()
+        ]
+        if pending_credit_uids or credit_locks:
+            blockers.append(
+                ShutdownBlocker(
+                    code="SHUTDOWN_WITH_CREDIT_PENDING",
+                    detail=(
+                        f"{len(pending_credit_uids)} unsettled credit order(s) and "
+                        f"{len(credit_locks)} active credit lock(s)"
+                    ),
+                    data={"order_uids": pending_credit_uids, "locks": credit_locks},
                 )
             )
 

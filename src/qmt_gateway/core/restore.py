@@ -149,6 +149,31 @@ class RestoreManager:
                     (pending, req_id, ord_idx, canonical_json(op_entry), now_us),
                 )
 
+            # Shared CREDIT §10 (B10.1): mark RESTORE_PENDING, invalidate credit snapshot_key,
+            # preserve alloc_credit_lock rows, and never auto-resend repayments.
+            from qmt_gateway.core.credit_allocation import record_credit_block_in_uow
+
+            for cr_row in uow.execute(
+                "SELECT account_id FROM alloc_accounts "
+                "WHERE account_type = 'CREDIT' AND state IN ('ENABLING','ACTIVE','DISABLING')"
+            ).fetchall():
+                cr_acc = str(cr_row[0])
+                record_credit_block_in_uow(
+                    uow,
+                    account_id=cr_acc,
+                    reason="RESTORE_PENDING",
+                    scope_key="*",
+                    severity="MANUAL",
+                    blocked_ops_json='["TRADE","TRANSFER_OUT","LIMIT_IN","ADJUST"]',
+                    evidence_key=f"restore:{pending}",
+                    actor="system:restore",
+                    ts_us=now_us,
+                )
+                uow.execute(
+                    "UPDATE alloc_credit_gate SET snapshot_key = NULL WHERE account_id = ?",
+                    (cr_acc,),
+                )
+
             # PARTICIPANT & CREDENTIAL items for existing non-archived strategies
             gen = self.strategy_registry.generation
             p_ord = 1
@@ -1377,11 +1402,12 @@ class RestoreManager:
                 actor=final_actor,
             )
 
-            # Clear restore lock metadata atomically in the SAME UoW
+            # Clear restore lock metadata and credit RESTORE_PENDING blocks atomically in the SAME UoW
             uow.execute(
                 "DELETE FROM meta WHERE key IN "
                 "('restore_pending', 'restore_prev_global', 'restore_target_global')"
             )
+            uow.execute("DELETE FROM alloc_credit_block WHERE reason = 'RESTORE_PENDING'")
             self.repo.insert_audit(
                 uow,
                 now_us=now_us,

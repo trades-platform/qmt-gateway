@@ -141,6 +141,39 @@ class _OwnerOpReq(msgspec.Struct, forbid_unknown_fields=True):
     actor: str = "web:operator"
 
 
+class _CreditLimitTransferReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    from_owner: str
+    to_owner: str
+    amount_e4: int
+    expected_risk_rev: int | None = None
+    expected_snapshot_key: str | None = None
+    actor: str = "web:operator"
+    note: str | None = None
+
+
+class _CreditUnblockReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    reason: str
+    scope_key: str = "*"
+    expected_risk_rev: int | None = None
+    expected_snapshot_key: str | None = None
+    actor: str = "web:operator"
+    note: str = ""
+
+
+class _CreditDebtOwnerReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    new_debt_owner: str | None = None
+    expected_risk_rev: int | None = None
+    expected_snapshot_key: str | None = None
+    actor: str = "web:operator"
+    note: str = ""
+
+
 def _require_confirm_acc(acc: str, confirm_account_id: str) -> None:
     if confirm_account_id != acc:
         raise GatewayError(
@@ -307,6 +340,36 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
         body = svc.alloc_lifecycle_web(acc, op="reactivate_owner", payload=payload, actor=req.actor)
         return json_response(body, status_code=200, headers=NO_STORE)
 
+    async def credit_contracts(request: Request, acc: str) -> Response:
+        owner = request.query_params.get("owner") or None
+        include_closed = (request.query_params.get("include_closed") or "").lower() in ("1", "true", "yes")
+        items = svc.alloc_credit_contracts_web(acc, owner=owner, include_closed=include_closed)
+        return json_response({"items": items}, status_code=200, headers=NO_STORE)
+
+    async def credit_limit_transfer(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditLimitTransferReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.alloc_credit_limit_transfer_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def credit_unblock(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditUnblockReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.alloc_credit_unblock_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def credit_debt_owner(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditDebtOwnerReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.alloc_credit_switch_debt_owner_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
     base = "/api/v1/accounts/{acc}/allocations"
     router.add_api_route(base, get_allocations, methods=["GET"], response_model=None)
     router.add_api_route(f"{base}/config/revisions", list_config_revisions, methods=["GET"], response_model=None)
@@ -327,4 +390,8 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
     router.add_api_route(f"{base}/owners/{{sid}}/retire", retire_owner, methods=["POST"], response_model=None)
     router.add_api_route(f"{base}/reactivate-owner", reactivate_owner, methods=["POST"], response_model=None)
     router.add_api_route(f"{base}/owners/{{sid}}/reactivate", reactivate_owner, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/contracts", credit_contracts, methods=["GET"], response_model=None)
+    router.add_api_route(f"{base}/credit/limit-transfer", credit_limit_transfer, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/unblock", credit_unblock, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/debt-owner", credit_debt_owner, methods=["POST"], response_model=None)
     return router

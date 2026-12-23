@@ -2808,6 +2808,10 @@ class GatewayService:
     async def alloc_corp_action_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账公司行为（v3）
     async def alloc_unfreeze_web(self, account_id: str, *, symbol: str, reason: FreezeReason, request_id: str, actor: str, note: str = "") -> dict[str, Any]: ...  # 分账按原因解冻（v3）
     async def alloc_settle_order_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账订单人工核销（v3）
+    def alloc_credit_contracts_web(self, account_id: str, *, owner: str | None = None, include_closed: bool = False) -> list[dict[str, Any]]: ...  # 信用合约列表（C4a）
+    def alloc_credit_limit_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用融资额度划拨（C4a）
+    def alloc_credit_unblock_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用阻断 CAS 解除（C4a）
+    def alloc_credit_switch_debt_owner_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用 S1 负债主切换（C4a）
     def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
     def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
     def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）
@@ -4812,7 +4816,7 @@ stateDiagram-v2
 | `get_account_mappings` | `include_revoked=false, agent_id?(1..64)` | catalog | — | — | `{mappings, server_us}` |
 | `get_discovered_accounts` | `status∈{pending,ignored,approved,all}="pending", agent_id?(1..64)` | catalog | — | — | `{agents, items, server_us}` |
 | `get_session_policy` | `with_config=false` | any | — | — | `{cancel_on_disconnect, disconnect_grace_ms, duplicate_session, takeover_required, managed, session_guard, account_modes, daily_actions_limited, effective_calendar, config_rev?, config?}` |
-| `get_allocation` | `account_id, owner?` | read | — | — | `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason?, cash_e4, reserved_cash_e4, free_cash_e4, frozen, unproven, positions}` |
+| `get_allocation` | `account_id, owner?` | read | — | — | `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason?, cash_e4, reserved_cash_e4, free_cash_e4, frozen, unproven, positions, credit?}` |
 | `confirm_takeover` | `session_id(1..64), takeover_id, run_id?(1..64), basis={}, adopt_uids(≤2000)=[], unresolved(≤100)=[], unresolved_total=0, batch_seq(≥1)=1` | trade | — | ✔ | `{accepted, reason?, takeover_id, round, missing_uids, missing_count, intents, collected_unresolved, unresolved_total, replayed}` |
 
 - **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`，`catalog` 需 `allow_account_catalog`——三者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。`catalog` 类严格只读，且仅作用于两个目录方法（`AccountMappingDTO`/`DiscoveredAccountDTO`/`DiscoveryAgentDTO` 允许 `agent_id` 作为目录控制面关联键的唯一窄豁免，资金号一律掩码，不含操作者/IP/UA/备注/他策略 id）；`catalog` 能力不扩大 `allowed_accounts`，对 `in_scope=false` 账户的交易或资金/持仓/事件查询仍返回 `E_FORBIDDEN`。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。

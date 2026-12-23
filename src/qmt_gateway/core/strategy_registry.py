@@ -3090,16 +3090,18 @@ class StrategyRegistry:
         placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         with UnitOfWork(self.db) as uow:
             o_row = uow.execute(
-                "SELECT state, cash_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                "SELECT state, cash_e4, fin_limit_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
                 (account_id, sid),
             ).fetchone()
             if o_row is None or str(o_row["state"]) != "ACTIVE":
                 raise GatewayError(E_CONFLICT, f"owner {sid} is not an ACTIVE owner of {account_id}")
             if int(o_row["cash_e4"]) != 0:
                 raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero cash_e4")
+            if int(o_row["fin_limit_e4"]) != 0:
+                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero fin_limit_e4")
             nz_pos = uow.execute(
                 "SELECT symbol FROM alloc_pos WHERE account_id = ? AND owner = ? "
-                "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                "AND (total_qty <> 0 OR sellable_qty <> 0 OR cost_e4 <> 0) LIMIT 1",
                 (account_id, sid),
             ).fetchone()
             if nz_pos is not None:
@@ -3107,12 +3109,47 @@ class StrategyRegistry:
             open_cnt = int(
                 uow.execute(
                     f"SELECT COUNT(*) FROM orders WHERE account_id = ? AND strategy_id = ? "
-                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
+                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0 OR credit_phase IN ('WAIT','PARTIAL'))",
                     (account_id, sid, *_TERMINAL_STATES),
                 ).fetchone()[0]
             )
             if open_cnt > 0:
                 raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with {open_cnt} open/unproven order(s)")
+            acct_row = uow.execute(
+                "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if acct_row is not None and str(acct_row[0]) == "CREDIT":
+                c_cnt = int(
+                    uow.execute(
+                        "SELECT COUNT(*) FROM alloc_fin_contract "
+                        "WHERE account_id = ? AND owner = ? AND state <> 'CLOSED'",
+                        (account_id, sid),
+                    ).fetchone()[0]
+                )
+                if c_cnt > 0:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot retire owner {sid} with {c_cnt} non-CLOSED credit contract(s)",
+                    )
+                lk_row = uow.execute(
+                    "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if lk_row is not None and str(lk_row[0]) == "ORDER":
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot retire owner {sid} while ORDER credit lock is held (order={lk_row[1]})",
+                    )
+                gate_row = uow.execute(
+                    "SELECT debt_owner FROM alloc_credit_gate WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if gate_row is not None and gate_row[0] == sid:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot retire current debt_owner {sid}; step down debt_owner first",
+                    )
             cur = uow.execute(
                 "UPDATE alloc_accounts SET members_version = members_version + 1 "
                 "WHERE account_id = ? AND members_version = ?",

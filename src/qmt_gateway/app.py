@@ -411,6 +411,7 @@ class GatewayApp:
             self.reconciler.bind_eod_backup_hook(self.trigger_eod_backup)
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
+            self.oms.bind_credit_snapshot_provider(self._build_live_credit_snapshot)
             self.oms.bind_calendar(self.calendar)
             self.oms.bind_takeover(self.takeover)
             self.reconciler.bind_allocation(self.allocation, self.strategy_registry, self.calendar)
@@ -525,6 +526,47 @@ class GatewayApp:
             return True
         except RuntimeError:
             return False
+
+    def _build_live_credit_snapshot(self, account_id: str) -> Any:
+        """Build a live Q1-Q7 validated CreditSnapshot for shared CREDIT admission (default OFF / fail-closed)."""
+        import json as _json
+
+        from qmt_gateway.core.credit_allocation import load_credit_gate
+        from qmt_gateway.core.credit_snapshot import CreditSnapshotResult
+
+        gate = load_credit_gate(self.db.conn, account_id)
+        if gate is None or not gate.caps.credit_enabled:
+            return CreditSnapshotResult(status="BLOCK", snapshot=None, reasons=("credit_disabled",))
+        acct = self.router.get(account_id)
+        link = self.agents.current_link(acct.agent_id)
+        aa = self.strategy_registry.generation.alloc_accounts.get(account_id)
+        max_age_us = aa.config.snapshot_max_age_s * 1_000_000 if aa is not None else None
+        t1_dig, t2_dig, t2_us, flow_cutoff_us, flow_gap = self.cache.get_credit_sandwich_evidence(account_id)
+        if flow_cutoff_us is None:
+            wm_row = self.db.conn.execute(
+                "SELECT flow_wm_json FROM alloc_credit_gate WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if wm_row is not None and wm_row[0]:
+                try:
+                    wm_obj = _json.loads(str(wm_row[0]))
+                    raw_cut = wm_obj.get("cutoff_us") if isinstance(wm_obj, dict) else None
+                    if isinstance(raw_cut, int) and not isinstance(raw_cut, bool):
+                        flow_cutoff_us = raw_cut
+                except Exception:
+                    pass
+        return self.cache.build_credit_snapshot(
+            acct,
+            caps=gate.caps,
+            expected_link_epoch=link.link_epoch if link is not None else None,
+            expected_instance_id=link.instance_id if link is not None else None,
+            t1_digest=t1_dig,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            flow_gap=flow_gap,
+            max_age_us=max_age_us,
+        )
 
     def _on_restore_unlocked(self) -> None:
         """Immediately catch up a deferred EOD backup once restore lock is released (§5.3)."""
