@@ -12,7 +12,7 @@ Implements R7.5-C rev5 §§2, 4, 13, 14 foundation without touching STOCK or exc
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from types import MappingProxyType
 from typing import Any, Literal
@@ -290,7 +290,7 @@ class CreditExternalSignal:
     kind: ExternalSignalKind
     account_id: str
     detail: str
-    data: Mapping[str, Any] = MappingProxyType({})
+    data: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)

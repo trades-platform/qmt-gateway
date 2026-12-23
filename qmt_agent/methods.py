@@ -36,7 +36,6 @@ from qmt_agent.normalize import (
     dataframe_to_table,
     debt_identity_mismatches,
     debt_rates_out_of_range,
-    filter_open_compacts,
     filter_open_compacts_with_closed_ids,
     normalize_account,
     normalize_debt,
