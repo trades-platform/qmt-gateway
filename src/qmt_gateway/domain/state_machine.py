@@ -60,6 +60,7 @@ class BrokerOrderObs:
     traded_price_e4: int | None = None
     traded_amount_e4: int | None = None
     side: Side | None = None
+    broker_op_type: int | None = None
     remark: str | None = None
     cancel_info: str | None = None
 
@@ -75,6 +76,7 @@ class BrokerTradeObs:
     amount_e4: int = 0
     commission_e4: int | None = None
     side: Side | None = None
+    broker_op_type: int | None = None
     remark: str | None = None
     trade_time: str | None = None
 

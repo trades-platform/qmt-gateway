@@ -1103,6 +1103,17 @@
           ],
           "default": null
         },
+        "frozen_cash_e4": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "maintenance_ratio_bp": {
           "anyOf": [
             {

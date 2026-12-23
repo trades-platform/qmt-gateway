@@ -229,6 +229,7 @@ def broker_order_dto_to_obs(b: BrokerOrderDTO) -> BrokerOrderObs:
         traded_price_e4=float_to_e4(b.traded_price),
         traded_amount_e4=float_to_e4(b.traded_amount),
         side=side_val,
+        broker_op_type=b.broker_op_type if b.broker_op_type is not None else b.op_type,
         remark=b.remark,
         cancel_info=b.cancel_info,
     )
@@ -257,6 +258,7 @@ def broker_trade_dto_to_obs(t: BrokerTradeDTO) -> BrokerTradeObs:
         amount_e4=amt_e4,
         commission_e4=float_to_e4(t.commission),
         side=side_val,
+        broker_op_type=t.broker_op_type if t.broker_op_type is not None else t.op_type,
         remark=t.remark,
         trade_time=t.trade_time,
     )

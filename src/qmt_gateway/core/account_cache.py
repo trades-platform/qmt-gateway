@@ -13,6 +13,12 @@ import msgspec
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import E_AGENT_DEGRADED
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.credit_snapshot import (
+    CreditCapabilities,
+    CreditDebtEvidence,
+    CreditSnapshotResult,
+    validate_credit_snapshot,
+)
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
@@ -31,16 +37,27 @@ class _AccountCacheEntry:
     asset_obs_us: int = 0
     asset_req_start_us: int = 0
     asset_link_epoch: int | None = None
+    asset_instance_id: str | None = None
+    asset_is_placeholder: bool = False
     positions: dict[str, Position] = field(default_factory=dict)
     positions_obs_us: int = 0
     positions_req_start_us: int = 0
     positions_link_epoch: int | None = None
+    positions_instance_id: str | None = None
     has_position_snapshot: bool = False
     full_snapshot_req_start_us: int = 0
     full_snapshot_link_epoch: int | None = None
+    full_snapshot_instance_id: str | None = None
     full_snapshot_trading_day: str = ""
     debts: list[CreditDebt] = field(default_factory=list)
+    debts_evidence: list[CreditDebtEvidence] = field(default_factory=list)
     debts_obs_us: int = 0
+    debts_req_start_us: int = 0
+    debts_link_epoch: int | None = None
+    debts_degraded: bool = False
+    debts_bad_row_count: int = 0
+    debts_source: str | None = None
+    debts_closed_ids: tuple[str, ...] = ()
 
 
 def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: int) -> Position:
@@ -78,6 +95,7 @@ def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: in
             account_type="CREDIT",
             total_asset_e4=float_to_e4(dto.total_asset),
             available_cash_e4=float_to_e4(dto.available),
+            frozen_cash_e4=float_to_e4(dto.frozen),
             market_value_e4=float_to_e4(dto.market_value),
             net_asset_e4=float_to_e4(dto.net_asset),
             total_debt_e4=float_to_e4(dto.total_debt),
@@ -264,8 +282,28 @@ class AccountCache:
     def replace_debts(self, acct: AccountRef, dtos: list[BrokerDebtDTO]) -> list[CreditDebt]:
         obs_us = self._clock.now_us()
         e = self._entry(acct.account_id)
-        e.debts = [broker_debt_to_domain(d, alerts=self._alerts, account_id=acct.account_id) for d in dtos]
+        domain_rows: list[CreditDebt] = []
+        ev_rows: list[CreditDebtEvidence] = []
+        for d in dtos:
+            dom = broker_debt_to_domain(d, alerts=self._alerts, account_id=acct.account_id)
+            ct_raw = (
+                d.compact_type
+                if isinstance(d.compact_type, int) and not isinstance(d.compact_type, bool)
+                else None
+            )
+            domain_rows.append(dom)
+            ev_rows.append(
+                CreditDebtEvidence(
+                    debt=dom,
+                    compact_type_raw=ct_raw,
+                    compact_status=d.compact_status,
+                )
+            )
+        e.debts = domain_rows
+        e.debts_evidence = ev_rows
         e.debts_obs_us = obs_us
+        e.debts_degraded = False
+        e.debts_bad_row_count = 0
         return list(e.debts)
 
     def set_snapshot_direct(
@@ -275,8 +313,15 @@ class AccountCache:
         asset: StockAsset | CreditAsset | None = None,
         positions: list[Position] | None = None,
         debts: list[CreditDebt] | None = None,
+        debts_evidence: list[CreditDebtEvidence] | None = None,
         req_start_us: int | None = None,
         link_epoch: int | None = None,
+        instance_id: str | None = None,
+        asset_is_placeholder: bool = False,
+        debts_degraded: bool = False,
+        debts_bad_row_count: int = 0,
+        debts_source: str | None = None,
+        debts_closed_ids: tuple[str, ...] = (),
     ) -> None:
         obs_us = self._clock.now_us()
         start_us = req_start_us if req_start_us is not None else obs_us
@@ -286,19 +331,48 @@ class AccountCache:
             e.asset_obs_us = obs_us
             e.asset_req_start_us = start_us
             e.asset_link_epoch = link_epoch
+            e.asset_instance_id = instance_id
+            e.asset_is_placeholder = asset_is_placeholder
         if positions is not None:
             e.positions = {p.symbol: p for p in positions}
             e.positions_obs_us = obs_us
             e.positions_req_start_us = start_us
             e.positions_link_epoch = link_epoch
+            e.positions_instance_id = instance_id
             e.has_position_snapshot = True
-        if asset is not None and positions is not None:
+        if (
+            asset is not None
+            and positions is not None
+            and not asset_is_placeholder
+            and not debts_degraded
+            and debts_bad_row_count == 0
+        ):
             e.full_snapshot_req_start_us = start_us
             e.full_snapshot_link_epoch = link_epoch
+            e.full_snapshot_instance_id = instance_id
             e.full_snapshot_trading_day = self._clock.trading_day()
         if debts is not None:
             e.debts = list(debts)
+            e.debts_evidence = (
+                list(debts_evidence)
+                if debts_evidence is not None
+                else [
+                    CreditDebtEvidence(
+                        debt=d,
+                        compact_type_raw=0 if d.kind == "FIN" else 1,
+                    )
+                    for d in debts
+                ]
+            )
             e.debts_obs_us = obs_us
+            e.debts_req_start_us = start_us
+            e.debts_link_epoch = link_epoch
+        e.debts_degraded = debts_degraded
+        e.debts_bad_row_count = debts_bad_row_count
+        if debts_source is not None:
+            e.debts_source = debts_source
+        if debts_closed_ids:
+            e.debts_closed_ids = tuple(debts_closed_ids)
 
     def has_position_snapshot(self, account_id: str) -> bool:
         e = self._entries.get(account_id)
@@ -372,6 +446,84 @@ class AccountCache:
             positions=pos_map,
         )
 
+    def build_credit_snapshot(
+        self,
+        acct: AccountRef,
+        *,
+        caps: CreditCapabilities | None = None,
+        expected_link_epoch: int | None = None,
+        expected_instance_id: str | None = None,
+        prev_open_compact_ids: frozenset[str] = frozenset(),
+        close_or_renew_fact_ids: frozenset[str] = frozenset(),
+        t1_digest: Any | None = None,
+        t2_digest: Any | None = None,
+        t2_us: int | None = None,
+        flow_cutoff_us: int | None = None,
+        flow_gap: bool = False,
+        max_age_us: int | None = None,
+    ) -> CreditSnapshotResult:
+        """Build and Q1-Q7 validate a ``CreditSnapshot`` from the latest cached CREDIT evidence (C1)."""
+        e = self._entries.get(acct.account_id)
+        if e is None:
+            return validate_credit_snapshot(
+                acct,
+                asset=None,
+                positions=None,
+                debts=None,
+                req_start_us=0,
+                trading_day="",
+                expected_trading_day=self._clock.trading_day(),
+                link_epoch=None,
+                expected_link_epoch=expected_link_epoch,
+                instance_id=None,
+                expected_instance_id=expected_instance_id,
+                caps=caps,
+                now_us=self._clock.now_us(),
+                max_age_us=max_age_us,
+            )
+        credit_asset = e.asset if isinstance(e.asset, CreditAsset) else None
+        debts_ev: list[CreditDebtEvidence] | None = e.debts_evidence if e.debts_obs_us > 0 else None
+        mixed_gen = (
+            e.asset_link_epoch != e.positions_link_epoch
+            or (
+                e.asset_instance_id is not None
+                and e.positions_instance_id is not None
+                and e.asset_instance_id != e.positions_instance_id
+            )
+        )
+        eff_inst = None if mixed_gen else e.full_snapshot_instance_id
+        eff_exp_inst = expected_instance_id
+        if mixed_gen and eff_exp_inst is None:
+            eff_exp_inst = e.asset_instance_id or e.positions_instance_id or "<mixed>"
+        return validate_credit_snapshot(
+            acct,
+            asset=credit_asset,
+            positions=e.positions if e.has_position_snapshot else None,
+            debts=debts_ev,
+            req_start_us=e.full_snapshot_req_start_us,
+            trading_day=e.full_snapshot_trading_day,
+            expected_trading_day=self._clock.trading_day(),
+            link_epoch=None if mixed_gen else e.full_snapshot_link_epoch,
+            expected_link_epoch=expected_link_epoch,
+            instance_id=eff_inst,
+            expected_instance_id=eff_exp_inst,
+            asset_is_placeholder=e.asset_is_placeholder,
+            debts_degraded=e.debts_degraded,
+            debts_bad_row_count=e.debts_bad_row_count,
+            debts_source=e.debts_source,
+            closed_compact_ids=e.debts_closed_ids,
+            prev_open_compact_ids=prev_open_compact_ids,
+            close_or_renew_fact_ids=close_or_renew_fact_ids,
+            t1_digest=t1_digest,
+            t2_digest=t2_digest,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            flow_gap=flow_gap,
+            caps=caps,
+            now_us=self._clock.now_us(),
+            max_age_us=max_age_us,
+        )
+
     def long_mv_e4(self, account_id: str) -> int:
         e = self._entries.get(account_id)
         if e is None:
@@ -425,35 +577,81 @@ class AccountCache:
                 f"agent returned malformed debt row for {acct.account_id}: {exc}",
             ) from None
 
-    async def refresh(self, acct: AccountRef, *, link_epoch: int | None = None) -> None:
+    async def refresh(
+        self,
+        acct: AccountRef,
+        *,
+        link_epoch: int | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         if self._rpc_caller is None:
             return
         include_debts = acct.account_type is AccountType.CREDIT
         asset_start = self._clock.now_us()
+        asset_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
         res_acc = await self._rpc_caller(acct, "query_account", {"include_debts": include_debts})
+        e = self._entry(acct.account_id)
         got_asset = False
-        if "account" in res_acc:
+        is_placeholder = bool(isinstance(res_acc, dict) and res_acc.get("account_placeholder"))
+        if isinstance(res_acc, dict) and "account" in res_acc:
             dto_acc = msgspec.convert(res_acc["account"], BrokerAccountDTO, strict=False)
             self.update_asset(acct, dto_acc)
-            ea = self._entry(acct.account_id)
-            ea.asset_req_start_us = asset_start
-            ea.asset_link_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
+            e.asset_req_start_us = asset_start
+            e.asset_link_epoch = asset_epoch
+            e.asset_instance_id = instance_id
+            e.asset_is_placeholder = is_placeholder
             got_asset = True
-        if include_debts and isinstance(res_acc.get("debts"), list) and not res_acc.get("debts_degraded"):
-            debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res_acc["debts"]]
-            self.replace_debts(acct, debt_dtos)
+
+        debts_ok = not include_debts
+        if include_debts:
+            raw_src = res_acc.get("debts_source") if isinstance(res_acc, dict) else None
+            e.debts_source = str(raw_src) if isinstance(raw_src, str) else None
+            raw_closed = res_acc.get("debts_closed_ids") if isinstance(res_acc, dict) else None
+            e.debts_closed_ids = (
+                tuple(str(cid) for cid in raw_closed if isinstance(cid, str) and cid.strip())
+                if isinstance(raw_closed, list)
+                else ()
+            )
+            degraded = not isinstance(res_acc, dict) or bool(res_acc.get("debts_degraded"))
+            raw_debts = res_acc.get("debts") if isinstance(res_acc, dict) else None
+            if degraded or not isinstance(raw_debts, list):
+                # C1: debt degradation / missing debts MUST NOT advance full_snapshot_req_start_us
+                # and MUST preserve any previously cached good debts snapshot.
+                e.debts_degraded = True
+                e.debts_bad_row_count = 0
+                debts_ok = False
+            else:
+                converted: list[BrokerDebtDTO] = []
+                bad_rows = 0
+                for raw_row in raw_debts:
+                    try:
+                        converted.append(msgspec.convert(raw_row, BrokerDebtDTO, strict=False))
+                    except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError):
+                        bad_rows += 1
+                if bad_rows > 0:
+                    # Q3: any bad row invalidates the entire batch — never silently drop bad rows!
+                    e.debts_degraded = True
+                    e.debts_bad_row_count = bad_rows
+                    debts_ok = False
+                else:
+                    self.replace_debts(acct, converted)
+                    e.debts_req_start_us = asset_start
+                    e.debts_link_epoch = asset_epoch
+                    debts_ok = True
 
         pos_start = self._clock.now_us()
+        pos_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
         res_pos = await self._rpc_caller(acct, "query_positions", {})
         pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res_pos.get("positions", [])]
         self.replace_positions(acct, pos_dtos)
-        e = self._entry(acct.account_id)
         e.positions_req_start_us = pos_start
-        eff_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
-        e.positions_link_epoch = eff_epoch
-        if got_asset:
+        e.positions_link_epoch = pos_epoch
+        e.positions_instance_id = instance_id
+        same_gen = (e.asset_link_epoch == pos_epoch) and (e.asset_instance_id == instance_id)
+        if got_asset and not is_placeholder and debts_ok and same_gen:
             e.full_snapshot_req_start_us = min(asset_start, pos_start)
-            e.full_snapshot_link_epoch = eff_epoch
+            e.full_snapshot_link_epoch = pos_epoch
+            e.full_snapshot_instance_id = instance_id
             e.full_snapshot_trading_day = self._clock.trading_day()
 
     async def _fetch_asset(self, acct: AccountRef) -> None:
@@ -469,14 +667,25 @@ class AccountCache:
         self.update_asset(acct, dto)
         e = self._entry(acct.account_id)
         e.asset_req_start_us = req_start
+        e.asset_is_placeholder = bool(res.get("account_placeholder"))
         if link_ep is not None:
             e.asset_link_epoch = link_ep
-        if (
-            acct.account_type is AccountType.CREDIT
-            and isinstance(res.get("debts"), list)
-            and not res.get("debts_degraded")
-        ):
-            self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
+        if acct.account_type is AccountType.CREDIT:
+            if res.get("debts_degraded") or not isinstance(res.get("debts"), list):
+                e.debts_degraded = True
+            else:
+                converted: list[BrokerDebtDTO] = []
+                bad_rows = 0
+                for raw_row in res["debts"]:
+                    try:
+                        converted.append(msgspec.convert(raw_row, BrokerDebtDTO, strict=False))
+                    except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError):
+                        bad_rows += 1
+                if bad_rows > 0:
+                    e.debts_degraded = True
+                    e.debts_bad_row_count = bad_rows
+                else:
+                    self.replace_debts(acct, converted)
 
     async def _fetch_positions(self, acct: AccountRef) -> list[Position]:
         assert self._rpc_caller is not None

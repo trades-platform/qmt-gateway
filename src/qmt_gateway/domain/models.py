@@ -162,6 +162,7 @@ class CreditAsset(msgspec.Struct, kw_only=True, omit_defaults=True):
     account_type: str
     total_asset_e4: int | None = None
     available_cash_e4: int | None = None
+    frozen_cash_e4: int | None = None
     market_value_e4: int | None = None
     net_asset_e4: int | None = None
     total_debt_e4: int | None = None

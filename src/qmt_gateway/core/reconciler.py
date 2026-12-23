@@ -548,7 +548,7 @@ class Reconciler:
 
         if full:
             try:
-                await self.cache.refresh(acct, link_epoch=link.link_epoch)
+                await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
                 self._run_alloc_post_snapshot_checks(acct, today)
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
@@ -934,7 +934,7 @@ class Reconciler:
                 link = self.agents.current_link(acct.agent_id)
                 if link is None or link.session.closed:
                     return
-                await self.cache.refresh(acct, link_epoch=link.link_epoch)
+                await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
                 self._run_alloc_post_snapshot_checks(acct, self._clock.trading_day())
         except Exception as exc:
             log.warning("shared-account snapshot refresh failed for %s: %s", aid, exc)
