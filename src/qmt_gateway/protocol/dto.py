@@ -110,6 +110,7 @@ class BrokerOrderDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     traded_amount: float | None = None
     price_type: int | None = None
     op_type: int | None = None
+    broker_op_type: int | None = None
     op_name: str | None = None
     side: str | None = None
     remark: str | None = None
@@ -136,6 +137,7 @@ class BrokerTradeDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     trade_time: str | None = None
     remark: str | None = None
     op_type: int | None = None
+    broker_op_type: int | None = None
     op_name: str | None = None
     side: str | None = None
     raw: dict[str, Any] | None = None
@@ -149,6 +151,7 @@ class BrokerOrderErrorDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     symbol: str | None = None
     remark: str | None = None
     op_type: int | None = None
+    broker_op_type: int | None = None
     volume: int | float | None = None
     price: float | None = None
 

@@ -1,0 +1,163 @@
+{
+  "schema": 1,
+  "description": "Language-neutral deterministic int64 _e4 allocation formula golden vectors (INV-13, shared-account-allocation §4.1, §5, §7.1)",
+  "fee_vectors": [
+    {
+      "name": "buy_zero_fill_zero_fee",
+      "side": "BUY",
+      "amount_e4": 0,
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 0
+    },
+    {
+      "name": "sell_zero_fill_zero_fee",
+      "side": "SELL",
+      "amount_e4": 0,
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 0
+    },
+    {
+      "name": "buy_min_commission_plus_ceil_xfer",
+      "side": "BUY",
+      "amount_e4": 10000001,
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 50101
+    },
+    {
+      "name": "sell_min_commission_plus_stamp_and_xfer",
+      "side": "SELL",
+      "amount_e4": 10000000,
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 55100
+    },
+    {
+      "name": "buy_above_min_commission_f1",
+      "side": "BUY",
+      "amount_e4": 1000000000,
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 260000
+    },
+    {
+      "name": "sell_above_min_commission_f2",
+      "side": "SELL",
+      "amount_e4": 1000000000,
+      "schedule": {"commission_ppm": 150, "min_commission_e4": 10000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected_fee_e4": 660000
+    }
+  ],
+  "cost_out_vectors": [
+    {"name": "zero_total_before", "cost_e4": 500000, "dq": 100, "total_before": 0, "expected": 0},
+    {"name": "negative_total_before", "cost_e4": 500000, "dq": 100, "total_before": -50, "expected": 0},
+    {"name": "exact_closeout", "cost_e4": 1234567, "dq": 300, "total_before": 300, "expected": 1234567},
+    {"name": "over_closeout", "cost_e4": 1234567, "dq": 400, "total_before": 300, "expected": 1234567},
+    {"name": "partial_floor_div", "cost_e4": 1000000, "dq": 100, "total_before": 300, "expected": 333333}
+  ],
+  "order_formula_vectors": [
+    {
+      "name": "open_buy_limit_no_fill",
+      "order": {
+        "side": "BUY", "state": "ACCEPTED", "qty": 1000, "ref_price_e4": 100000,
+        "trade_qty_sum": 0, "trade_amount_sum_e4": 0, "status_filled_qty": 0, "status_filled_amount_e4": 0,
+        "unpriced_qty": 0, "unproven_qty": 0, "manual_qty": 0, "manual_amount_e4": 0, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 0, "eff_amount_e4": 0, "open_qty": 1000, "day_buy_e4": 100000000,
+        "reserve_cash_e4": 100051000, "reserve_sell_qty": 0
+      }
+    },
+    {
+      "name": "buy_status_overtakes_trade_missing_amount",
+      "order": {
+        "side": "BUY", "state": "PARTIALLY_FILLED", "qty": 1000, "ref_price_e4": 100000,
+        "trade_qty_sum": 200, "trade_amount_sum_e4": 20400000, "status_filled_qty": 500, "status_filled_amount_e4": 0,
+        "unpriced_qty": 0, "unproven_qty": 0, "manual_qty": 0, "manual_amount_e4": 0, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 500, "eff_amount_e4": 50400000, "open_qty": 500, "day_buy_e4": 100400000,
+        "reserve_cash_e4": 50000496, "reserve_sell_qty": 0
+      }
+    },
+    {
+      "name": "sell_status_overtakes_trade_never_overcredits",
+      "order": {
+        "side": "SELL", "state": "PARTIALLY_FILLED", "qty": 1000, "ref_price_e4": 100000,
+        "trade_qty_sum": 200, "trade_amount_sum_e4": 20400000, "status_filled_qty": 500, "status_filled_amount_e4": 0,
+        "unpriced_qty": 0, "unproven_qty": 0, "manual_qty": 0, "manual_amount_e4": 0, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 500, "eff_amount_e4": 20400000, "open_qty": 500, "day_buy_e4": 70400000,
+        "reserve_cash_e4": 0, "reserve_sell_qty": 500
+      }
+    },
+    {
+      "name": "terminal_expired_retains_unproven_qty",
+      "order": {
+        "side": "BUY", "state": "EXPIRED", "qty": 1000, "ref_price_e4": 100000,
+        "trade_qty_sum": 400, "trade_amount_sum_e4": 40000000, "status_filled_qty": 400, "status_filled_amount_e4": 40000000,
+        "unpriced_qty": 0, "unproven_qty": 600, "manual_qty": 0, "manual_amount_e4": 0, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 400, "eff_amount_e4": 40000000, "open_qty": 600, "day_buy_e4": 100000000,
+        "reserve_cash_e4": 60000600, "reserve_sell_qty": 0
+      }
+    },
+    {
+      "name": "f02_manual_writeoff_100_1000_late_40_400_plus_60_unpriced",
+      "order": {
+        "side": "SELL", "state": "EXPIRED", "qty": 100, "ref_price_e4": 10,
+        "trade_qty_sum": 100, "trade_amount_sum_e4": 400, "status_filled_qty": 100, "status_filled_amount_e4": 400,
+        "unpriced_qty": 60, "unproven_qty": 0, "manual_qty": 100, "manual_amount_e4": 1000, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 100, "eff_amount_e4": 1000, "open_qty": 0, "day_buy_e4": 1000,
+        "reserve_cash_e4": 0, "reserve_sell_qty": 0
+      }
+    },
+    {
+      "name": "overfill_clamps_rem_to_zero_no_negative_reserve",
+      "order": {
+        "side": "BUY", "state": "FILLED", "qty": 100, "ref_price_e4": 100000,
+        "trade_qty_sum": 120, "trade_amount_sum_e4": 12000000, "status_filled_qty": 120, "status_filled_amount_e4": 12000000,
+        "unpriced_qty": 0, "unproven_qty": 0, "manual_qty": 0, "manual_amount_e4": 0, "fee_ver": 1
+      },
+      "schedule": {"commission_ppm": 250, "min_commission_e4": 50000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+      "expected": {
+        "eff_qty": 120, "eff_amount_e4": 12000000, "open_qty": 0, "day_buy_e4": 12000000,
+        "reserve_cash_e4": 0, "reserve_sell_qty": 0
+      }
+    }
+  ],
+  "unassigned_vectors": [
+    {
+      "name": "negative_owner_isolated_not_netted",
+      "owners": [
+        {"owner": "A", "cash_e4": -1000000},
+        {"owner": "B", "cash_e4": 1000000}
+      ],
+      "positions": [
+        {"owner": "A", "symbol": "600000.SH", "total_qty": -100, "sellable_qty": -100},
+        {"owner": "B", "symbol": "600000.SH", "total_qty": 100, "sellable_qty": 100}
+      ],
+      "physical": {
+        "available_cash_e4": 0,
+        "frozen_cash_e4": 0,
+        "positions": {"600000.SH": {"total_qty": 0, "available_qty": 0}}
+      },
+      "expected": {
+        "claims_cash_e4": 1000000,
+        "deficit_cash_e4": 1000000,
+        "u_cash_e4": -1000000,
+        "claims_qty": {"600000.SH": 100},
+        "deficit_qty": {"600000.SH": 100},
+        "u_qty": {"600000.SH": -100},
+        "u_sell": {"600000.SH": -100},
+        "u_locked": {"600000.SH": -100}
+      }
+    }
+  ]
+}

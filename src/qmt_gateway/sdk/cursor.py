@@ -119,7 +119,7 @@ class CursorBook:
 
     # ------------------------------------------------------------------ session start
 
-    def begin_session(self) -> tuple[dict[str, int], str | None]:
+    def begin_session(self, *, omit_cursors: bool = False) -> tuple[dict[str, int], str | None]:
         """Reset per-session state; returns ``(hello.last_seq_map, hello.seq_epoch or None)``."""
         self.established = False
         self.session_epoch = ""
@@ -135,7 +135,16 @@ class CursorBook:
         self.decode_failure = False
         self.gap_accs = set()
         self.proto_accs = set()
-        for acc in self.accounts:
+        if omit_cursors:
+            return {}, None
+        # B6-01 + B7-N1 (§9.7): in negotiated mode after a process restart (self.accounts is empty before hello_ack),
+        # seed the initial last_seq_map from ACTIVE persisted cursor records (skipping inactive/removed accounts!).
+        target_accs = (
+            self.accounts
+            if self.accounts
+            else tuple(_utf8_sorted(k for k, r in self.mem.items() if r.active))
+        )
+        for acc in target_accs:
             rec = self.mem.get(acc)
             if rec is not None and rec.epoch == self.latest_epoch:
                 n = rec.seq
@@ -154,6 +163,61 @@ class CursorBook:
                 n = -1
             self.sent[acc] = n
         return dict(self.sent), (self.latest_epoch or None)
+
+    def adopt_negotiated_accounts(
+        self,
+        ack_accounts: Sequence[str],
+        *,
+        omitted_cursors: bool = False,
+    ) -> list[tuple[str, int]]:
+        """Update ``self.accounts`` from ``hello_ack.accounts`` in negotiated mode (§9.7).
+
+        Returns ``[(account_id, next_seq), ...]`` requiring ``on_resync(..., "server_resync")``
+        (any acked account that has a stored cursor which was not sent in ``hello.last_seq_map``,
+        plus newly added accounts).
+        """
+        _ = omitted_cursors
+        prev_set = set(self.accounts)
+        new_accs = tuple(_utf8_sorted(ack_accounts))
+        self.accounts = new_accs
+        resync_list: list[tuple[str, int]] = []
+        for acc in new_accs:
+            if acc not in self.sent:
+                if self.initial_replay == "earliest":
+                    self.sent[acc] = 0
+                    self.cursor[acc] = self.base[acc] = 0
+                else:
+                    self.sent[acc] = -1
+                stored_rec = self.records.get(acc)
+                if stored_rec is not None:
+                    resync_list.append((acc, stored_rec.seq + 1))
+                elif prev_set and acc not in prev_set:
+                    resync_list.append((acc, 1))
+        # Keep removed account records locally marked active=False (§9.7, B7-N1):
+        # - subsequent restarts do NOT send inactive accounts in last_seq_map (preserving B6 N6);
+        # - if the account is later re-added, stored_rec still exists and triggers on_resync!
+        active_set = set(new_accs)
+        for k in list(self.sent):
+            if k not in active_set:
+                self.sent.pop(k, None)
+                self.cursor.pop(k, None)
+                self.base.pop(k, None)
+                self.expect_resync.discard(k)
+                self.persistable.discard(k)
+                self.acc_epoch.pop(k, None)
+        for k, rec in list(self.mem.items()):
+            if k not in active_set and rec.active:
+                self.mem[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=False)
+            elif k in active_set and not rec.active:
+                self.mem[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=True)
+        for k, rec in list(self.records.items()):
+            if k not in active_set and rec.active:
+                self.records[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=False)
+                self.dirty = True
+            elif k in active_set and not rec.active:
+                self.records[k] = AccountRecord(epoch=rec.epoch, seq=rec.seq, active=True)
+                self.dirty = True
+        return resync_list
 
     def on_hello_ack(self, *, gateway_id: str, seq_epoch: str, observe_all: bool) -> VisibilityMarker | None:
         """Session established (``server_proof`` verified). Returns the visibility marker to queue first, if any."""

@@ -245,7 +245,7 @@ class NbQuoteFanout:
     # ---- quota (D14 "配额预留", D16)
 
     def quota_limit(self, s: NbSession) -> int:
-        strat = self.hub.cfg.strategies.get(s.strategy_id or "")
+        strat = self.hub.strategy_generation().published_strategies.get(s.strategy_id or "")
         return strat.max_quote_symbols if strat is not None else 0
 
     def quota_used(self, s: NbSession) -> int:

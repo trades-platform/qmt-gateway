@@ -108,13 +108,42 @@ class TlsClientSettings:
         object.__setattr__(self, "server_cert_sha256", tuple(self.server_cert_sha256))
 
 
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    """Public read-only view of the currently established northbound session (R§6.2 G1)."""
+
+    gateway_id: str
+    seq_epoch: str
+    session_id: str
+    accounts: tuple[str, ...]
+    can_trade: bool
+    observe_all: bool
+    gen: int
+    config_rev: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EndInfo:
+    """Structured reason for the most recent ended session / handshake failure (R§6.2 G1b)."""
+
+    reason: str
+    category: str
+    code: str | None = None
+    detail: str | None = None
+    field: str | None = None
+    gen: int = 0
+    ts_us: int = 0
+
+
 __all__ = [
     "ClientHandlers",
     "ClientState",
+    "EndInfo",
     "EventType",
     "MaybeAwaitable",
     "NbEvent",
     "ResyncReason",
+    "SessionInfo",
     "TERMINAL_STATES",
     "TlsClientSettings",
     "ZmqClientSettings",
