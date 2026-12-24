@@ -59,6 +59,7 @@ class RuntimeConfig:
     max_disconnect_grace_ms: int = 10_000
     env_allowlist: tuple[str, ...] = ()
     paper_initial_cash_e4: int = 1_000_000_000  # 100,000.00 RMB default for paper mode
+    execution: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +198,10 @@ def runtime_config_from_dict(
         raise ConfigValidationError("invalid field 'config.env_passthrough'")
     merged_allow = tuple(dict.fromkeys([*env_allowlist, *passthrough_raw]))
 
+    raw_exec = cfg.get("execution")
+    if raw_exec is not None and not isinstance(raw_exec, dict):
+        raise ConfigValidationError("invalid field 'config.execution': must be an object")
+
     return RuntimeConfig(
         sid=sid,
         gateway_url=gateway_url,
@@ -212,6 +217,7 @@ def runtime_config_from_dict(
         max_disconnect_grace_ms=max_grace,
         env_allowlist=merged_allow,
         paper_initial_cash_e4=paper_cash,
+        execution=dict(raw_exec) if raw_exec is not None else None,
     )
 
 

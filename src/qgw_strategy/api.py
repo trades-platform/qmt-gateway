@@ -24,6 +24,16 @@ MarketPhase = Literal[
     "CLOSED",
     "UNKNOWN",
 ]
+ParentState = Literal[
+    "PENDING",
+    "WORKING",
+    "CANCELLING",
+    "SUSPENDED",
+    "DONE",
+    "CANCELLED",
+    "EXPIRED",
+    "FAILED",
+]
 
 MAX_BARS_BATCH_SYMBOLS = 50
 
@@ -186,6 +196,71 @@ class StartSnapshot(msgspec.Struct, frozen=True, kw_only=True):
     ts_us: int
 
 
+class ExecRequest(msgspec.Struct, frozen=True, kw_only=True):
+    """Parent execution request submitted by a signal ``Strategy`` via ``ctx.execute(...)``."""
+
+    account: str
+    symbol: str
+    side: Side
+    qty: int
+    limit_price_e4: int | None = None
+    profile: str | None = None
+    policy: str | None = None
+    params: Mapping[str, Any] | None = None
+    ttl_s: int | None = 300
+    parent_id: str | None = None
+    tag: str | None = None
+
+
+class ParentRef(msgspec.Struct, frozen=True):
+    """Opaque handle referencing a managed parent execution order."""
+
+    parent_id: str
+    account: str
+
+
+class ChildOrderView(OrderView, frozen=True, kw_only=True, omit_defaults=True):
+    """Read-only snapshot of a child order belonging to a parent execution order."""
+
+    parent_id: str = ""
+    seq: int = 0
+
+    @property
+    def remaining_qty(self) -> int:
+        return max(0, self.qty - self.filled_qty)
+
+
+class ParentOrderView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+    """Read-only snapshot of a parent execution order exposed to strategies and policies."""
+
+    parent_id: str
+    account: str
+    symbol: str
+    side: Side
+    qty: int
+    filled_qty: int = 0
+    filled_amount_e4: int = 0
+    open_child_qty: int = 0
+    state: ParentState = "PENDING"
+    policy: str = ""
+    limit_price_e4: int | None = None
+    reason: str | None = None
+    children: tuple[ChildOrderView, ...] = ()
+    created_us: int = 0
+    updated_us: int = 0
+    ttl_budget_ms: int | None = None
+    active_elapsed_ms: int = 0
+    replaces_used: int = 0
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in ("DONE", "CANCELLED", "EXPIRED", "FAILED")
+
+    @property
+    def remaining_qty(self) -> int:
+        return max(0, self.qty - self.filled_qty - self.open_child_qty)
+
+
 # ------------------------------------------------------------------ interfaces
 
 
@@ -293,6 +368,10 @@ class Context(Protocol):
         non_trading_day: bool = False,
     ) -> None: ...
 
+    async def execute(self, req: ExecRequest) -> ParentRef: ...
+    async def cancel_parent(self, ref: ParentRef, reason: str = "strategy") -> None: ...
+    def parents(self, *, active_only: bool = True) -> tuple[ParentOrderView, ...]: ...
+
 
 class Strategy(ABC):
     """Base class for user strategies under ``strategies/``."""
@@ -311,6 +390,9 @@ class Strategy(ABC):
     async def on_order(self, ctx: Context, order: OrderView) -> None:
         return None
 
+    async def on_parent(self, ctx: Context, parent: ParentOrderView) -> None:
+        return None
+
     async def on_resync(self, ctx: Context, account: str, next_seq: int, reason: str) -> None:
         return None
 
@@ -322,7 +404,9 @@ __all__ = [
     "AssetView",
     "Bar",
     "BrokerAdapter",
+    "ChildOrderView",
     "Context",
+    "ExecRequest",
     "InstrumentView",
     "MAX_BARS_BATCH_SYMBOLS",
     "MarketPhase",
@@ -332,6 +416,9 @@ __all__ = [
     "OrderRejected",
     "OrderView",
     "Params",
+    "ParentOrderView",
+    "ParentRef",
+    "ParentState",
     "PositionView",
     "QuoteView",
     "RiskPausedError",

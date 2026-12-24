@@ -22,12 +22,15 @@ from qgw_strategy.api import (
     Bar,
     BrokerAdapter,
     Context,
+    ExecRequest,
     InstrumentView,
     MarketPhase,
     NotLive,
     OrderRef,
     OrderRejected,
     OrderView,
+    ParentOrderView,
+    ParentRef,
     PositionView,
     QuoteView,
     RiskPausedError,
@@ -38,6 +41,8 @@ from qgw_strategy.api import (
     StrategyMode,
     TimerCallback,
 )
+from qgw_strategy.exec.engine import ExecConfig, ExecutionManager, OnParentCallback
+from qgw_strategy.exec.rules import default_tick_e4_for_symbol
 
 # ------------------------------------------------------------------ State stores
 
@@ -144,12 +149,14 @@ class FakeBroker(BrokerAdapter):
         commission_bp: int = 3,
         stamp_tax_bp: int = 5,
         auto_fill: bool = True,
+        defer_cancel: bool = False,
         now_us: int = 1_766_370_000_000_000,
     ) -> None:
         self._accounts = tuple(accounts)
         self._live = True
         self._now_us = now_us
         self._auto_fill = auto_fill
+        self._defer_cancel = defer_cancel
         self._commission_bp = commission_bp
         self._stamp_tax_bp = stamp_tax_bp
         self._next_uid = 1
@@ -163,6 +170,7 @@ class FakeBroker(BrokerAdapter):
         self._subscribed: set[str] = set()
         self._ready: dict[str, bool] = {a: True for a in self._accounts}
         self.inject_error: Exception | None = None
+        self.inject_cancel_error: Exception | None = None
         self.placed_orders: list[OrderView] = []
         self.cancelled_uids: list[int] = []
         self.on_order_cb: Callable[[OrderView], Awaitable[None] | None] | None = None
@@ -259,27 +267,40 @@ class FakeBroker(BrokerAdapter):
             await self.fill_order(uid, fill_price_e4=price_e4)
         return ov.ref
 
+    def _apply_fill_delta(self, o: OrderView, delta_qty: int, fill_price_e4: int) -> int:
+        if delta_qty <= 0:
+            return 0
+        amt = fill_price_e4 * delta_qty
+        fee = self._fee_e4(o.side, amt)
+        pos = self._pos.setdefault((o.account, o.symbol), _SimPos())
+        if o.side == "BUY":
+            self._cash[o.account] -= amt + fee
+            pos.total_qty += delta_qty
+            pos.cost_e4 += amt + fee  # T+1: sellable unchanged until rollover
+        else:
+            self._cash[o.account] += amt - fee
+            old_total = pos.total_qty
+            pos.total_qty -= delta_qty
+            pos.sellable_qty -= delta_qty
+            if pos.total_qty <= 0:
+                pos.cost_e4 = 0
+            elif old_total > 0:
+                pos.cost_e4 -= (pos.cost_e4 * delta_qty) // old_total
+        return amt
+
+    async def _emit_order(self, ov: OrderView) -> None:
+        if self.on_order_cb is not None:
+            r = self.on_order_cb(ov)
+            if r is not None:
+                await r
+
     async def fill_order(self, order_uid: int, *, fill_price_e4: int | None = None) -> OrderView:
         o = self._orders[order_uid]
         if o.is_terminal:
             return o
         px = fill_price_e4 if fill_price_e4 is not None else o.price_e4
-        amt = px * o.qty
-        fee = self._fee_e4(o.side, amt)
-        pos = self._pos.setdefault((o.account, o.symbol), _SimPos())
-        if o.side == "BUY":
-            self._cash[o.account] -= amt + fee
-            pos.total_qty += o.qty
-            pos.cost_e4 += amt + fee  # T+1: sellable unchanged until rollover
-        else:
-            self._cash[o.account] += amt - fee
-            old_total = pos.total_qty
-            pos.total_qty -= o.qty
-            pos.sellable_qty -= o.qty
-            if pos.total_qty <= 0:
-                pos.cost_e4 = 0
-            elif old_total > 0:
-                pos.cost_e4 -= (pos.cost_e4 * o.qty) // old_total
+        delta = max(0, o.qty - o.filled_qty)
+        add_amt = self._apply_fill_delta(o, delta, px)
         filled = OrderView(
             order_uid=o.order_uid,
             account=o.account,
@@ -290,24 +311,35 @@ class FakeBroker(BrokerAdapter):
             price_e4=o.price_e4,
             state="FILLED",
             filled_qty=o.qty,
-            filled_amount_e4=amt,
+            filled_amount_e4=o.filled_amount_e4 + add_amt,
+            unproven_qty=0,
             broker_order_id=o.broker_order_id,
             created_us=o.created_us,
             updated_us=self._now_us,
         )
         self._orders[order_uid] = filled
-        if self.on_order_cb is not None:
-            r = self.on_order_cb(filled)
-            if r is not None:
-                await r
+        await self._emit_order(filled)
         return filled
 
-    async def cancel(self, ref: OrderRef) -> None:
-        o = self._orders.get(ref.order_uid)
-        if o is None or o.is_terminal:
-            return
-        self.cancelled_uids.append(o.order_uid)
-        self._orders[o.order_uid] = OrderView(
+    async def partial_fill(
+        self,
+        order_uid: int,
+        fill_qty: int,
+        *,
+        fill_price_e4: int | None = None,
+        unproven_qty: int = 0,
+    ) -> OrderView:
+        """Apply an incremental fill to an open order and emit ``PARTIALLY_FILLED`` or ``FILLED``."""
+        o = self._orders[order_uid]
+        if o.is_terminal:
+            return o
+        rem = max(0, o.qty - o.filled_qty)
+        delta = min(max(0, fill_qty), rem)
+        px = fill_price_e4 if fill_price_e4 is not None else o.price_e4
+        add_amt = self._apply_fill_delta(o, delta, px)
+        new_filled = o.filled_qty + delta
+        new_state = "FILLED" if new_filled >= o.qty else "PARTIALLY_FILLED"
+        updated = OrderView(
             order_uid=o.order_uid,
             account=o.account,
             cid=o.cid,
@@ -315,13 +347,101 @@ class FakeBroker(BrokerAdapter):
             side=o.side,
             qty=o.qty,
             price_e4=o.price_e4,
-            state="CANCELLED",
-            filled_qty=o.filled_qty,
-            filled_amount_e4=o.filled_amount_e4,
+            state=new_state,
+            filled_qty=new_filled,
+            filled_amount_e4=o.filled_amount_e4 + add_amt,
+            unproven_qty=0 if new_state == "FILLED" else unproven_qty,
             broker_order_id=o.broker_order_id,
             created_us=o.created_us,
             updated_us=self._now_us,
         )
+        self._orders[order_uid] = updated
+        await self._emit_order(updated)
+        return updated
+
+    async def complete_cancel(
+        self,
+        order_uid: int,
+        *,
+        extra_fill_qty: int = 0,
+        fill_price_e4: int | None = None,
+        unproven_qty: int = 0,
+    ) -> OrderView:
+        """Finalize a ``CANCEL_PENDING`` order (optionally with a race fill during cancel and/or ``unproven_qty``)."""
+        o = self._orders[order_uid]
+        rem = max(0, o.qty - o.filled_qty)
+        delta = min(max(0, extra_fill_qty), rem)
+        px = fill_price_e4 if fill_price_e4 is not None else o.price_e4
+        add_amt = self._apply_fill_delta(o, delta, px)
+        new_filled = o.filled_qty + delta
+        new_state = "FILLED" if new_filled >= o.qty else "CANCELLED"
+        updated = OrderView(
+            order_uid=o.order_uid,
+            account=o.account,
+            cid=o.cid,
+            symbol=o.symbol,
+            side=o.side,
+            qty=o.qty,
+            price_e4=o.price_e4,
+            state=new_state,
+            filled_qty=new_filled,
+            filled_amount_e4=o.filled_amount_e4 + add_amt,
+            unproven_qty=0 if new_state == "FILLED" else unproven_qty,
+            broker_order_id=o.broker_order_id,
+            created_us=o.created_us,
+            updated_us=self._now_us,
+        )
+        self._orders[order_uid] = updated
+        await self._emit_order(updated)
+        return updated
+
+    async def settle_unproven(
+        self,
+        order_uid: int,
+        *,
+        extra_fill_qty: int = 0,
+        fill_price_e4: int | None = None,
+    ) -> OrderView:
+        """Resolve a terminal order's ``unproven_qty`` to 0 (optionally reporting late fill shares)."""
+        return await self.complete_cancel(
+            order_uid,
+            extra_fill_qty=extra_fill_qty,
+            fill_price_e4=fill_price_e4,
+            unproven_qty=0,
+        )
+
+    async def external_cancel(self, order_uid: int, *, unproven_qty: int = 0) -> OrderView:
+        """Simulate a broker/gateway-initiated cancel NOT requested by ``ExecutionManager``."""
+        return await self.complete_cancel(order_uid, unproven_qty=unproven_qty)
+
+    async def cancel(self, ref: OrderRef) -> None:
+        if not self._live:
+            raise NotLive("broker is not live")
+        if self.inject_cancel_error is not None:
+            raise self.inject_cancel_error
+        o = self._orders.get(ref.order_uid)
+        if o is None or o.is_terminal:
+            return
+        self.cancelled_uids.append(o.order_uid)
+        next_state = "CANCEL_PENDING" if self._defer_cancel else "CANCELLED"
+        updated = OrderView(
+            order_uid=o.order_uid,
+            account=o.account,
+            cid=o.cid,
+            symbol=o.symbol,
+            side=o.side,
+            qty=o.qty,
+            price_e4=o.price_e4,
+            state=next_state,
+            filled_qty=o.filled_qty,
+            filled_amount_e4=o.filled_amount_e4,
+            unproven_qty=o.unproven_qty,
+            broker_order_id=o.broker_order_id,
+            created_us=o.created_us,
+            updated_us=self._now_us,
+        )
+        self._orders[o.order_uid] = updated
+        await self._emit_order(updated)
 
     async def open_orders(self, account: str | None = None) -> list[OrderView]:
         return [
@@ -383,7 +503,7 @@ class FakeBroker(BrokerAdapter):
         if symbol in self._instruments:
             return self._instruments[symbol]
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
-        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=100)
+        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=default_tick_e4_for_symbol(symbol))
 
     def account_ready(self, account: str) -> bool:
         return self._ready.get(account, False)
@@ -633,7 +753,7 @@ class PaperBroker(BrokerAdapter):
         o = self._orders.get(ref.order_uid)
         if o is None or o.is_terminal:
             return
-        self._orders[o.order_uid] = OrderView(
+        cancelled = OrderView(
             order_uid=o.order_uid,
             account=o.account,
             cid=o.cid,
@@ -648,6 +768,11 @@ class PaperBroker(BrokerAdapter):
             created_us=o.created_us,
             updated_us=self._now_us_fn(),
         )
+        self._orders[o.order_uid] = cancelled
+        if self._on_order_cb is not None:
+            r = self._on_order_cb(cancelled)
+            if r is not None:
+                await r
 
     async def open_orders(self, account: str | None = None) -> list[OrderView]:
         return [
@@ -704,7 +829,7 @@ class PaperBroker(BrokerAdapter):
         if self._instrument_fn is not None:
             return await self._instrument_fn(symbol)
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
-        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=100)
+        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=default_tick_e4_for_symbol(symbol))
 
     def account_ready(self, account: str) -> bool:
         return account in self._cash and self._live
@@ -739,6 +864,8 @@ class PaperBroker(BrokerAdapter):
 class TestContext:
     """Minimal ``Context`` implementation for offline strategy unit tests with ``FakeBroker``."""
 
+    __test__ = False
+
     strategy_id: str
     params: Any
     broker: FakeBroker
@@ -749,6 +876,31 @@ class TestContext:
     trading_day_flag: bool | None = True
     phase: MarketPhase = "CONTINUOUS"
     timers: list[tuple[float, str, TimerCallback | None, float, bool]] = field(default_factory=list)
+    exec_config: ExecConfig | None = None
+    on_parent_cb: OnParentCallback | None = None
+    exec_manager: ExecutionManager | None = None
+
+    def __post_init__(self) -> None:
+        if self.exec_manager is None:
+            self.exec_manager = ExecutionManager(
+                broker=self.broker,
+                config=self.exec_config,
+                now_us_fn=self.now_us,
+                market_phase_fn=self.market_phase,
+                log=self.log,
+                on_parent_cb=self.on_parent_cb,
+            )
+            prev_cb = self.broker.on_order_cb
+            mgr = self.exec_manager
+
+            async def _chained_order_cb(ov: OrderView) -> None:
+                await mgr.on_order(ov)
+                if prev_cb is not None:
+                    r = prev_cb(ov)
+                    if r is not None:
+                        await r
+
+            self.broker.on_order_cb = _chained_order_cb
 
     def now_us(self) -> int:
         return self.broker._now_us
@@ -770,6 +922,18 @@ class TestContext:
     ) -> None:
         self.timers.append((seconds, name, fn, jitter_s, non_trading_day))
 
+    async def execute(self, req: ExecRequest) -> ParentRef:
+        assert self.exec_manager is not None
+        return await self.exec_manager.execute(req)
+
+    async def cancel_parent(self, ref: ParentRef, reason: str = "strategy") -> None:
+        assert self.exec_manager is not None
+        await self.exec_manager.cancel_parent(ref, reason=reason)
+
+    def parents(self, *, active_only: bool = True) -> tuple[ParentOrderView, ...]:
+        assert self.exec_manager is not None
+        return self.exec_manager.parents(active_only=active_only)
+
 
 def make_test_context(
     strategy_id: str,
@@ -777,6 +941,8 @@ def make_test_context(
     broker: FakeBroker,
     *,
     mode: StrategyMode = "live",
+    exec_config: ExecConfig | None = None,
+    on_parent_cb: OnParentCallback | None = None,
 ) -> Context:
     return TestContext(
         strategy_id=strategy_id,
@@ -784,6 +950,8 @@ def make_test_context(
         broker=broker,
         mode=mode,
         accounts=broker._accounts,
+        exec_config=exec_config,
+        on_parent_cb=on_parent_cb,
     )
 
 

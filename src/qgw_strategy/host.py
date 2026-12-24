@@ -23,7 +23,10 @@ from typing import Any
 
 from qgw_strategy.api import (
     BrokerAdapter,
+    ExecRequest,
     MarketPhase,
+    ParentOrderView,
+    ParentRef,
     QuoteView,
     StartSnapshot,
     StateStore,
@@ -42,6 +45,12 @@ from qgw_strategy.config import (
     parse_managed_config_json,
     read_stdin_first_line,
     runtime_config_from_dict,
+)
+from qgw_strategy.exec import (
+    ExecJournal,
+    ExecutionManager,
+    ExecValidationError,
+    parse_exec_config,
 )
 from qgw_strategy.live import (
     IntentLog,
@@ -92,7 +101,7 @@ _AUTH_FAIL_EXIT3_CODES = frozenset(
 
 @dataclass(slots=True)
 class _WorkItem:
-    kind: str  # "quote" | "order" | "timer" | "resync"
+    kind: str  # "quote" | "order" | "timer" | "resync" | "exec_tick"
     gen: tuple[str, int] | None
     payload: Any
 
@@ -112,6 +121,7 @@ class _HostContext:
         log: StrategyLogger,
         bridge: LiveClientBridge,
         register_timer: Callable[[float, str, TimerCallback | None, float, bool], None],
+        exec_manager: ExecutionManager,
     ) -> None:
         self._sid = strategy_id
         self._mode = mode
@@ -122,6 +132,7 @@ class _HostContext:
         self._log = log
         self._bridge = bridge
         self._register_timer = register_timer
+        self._exec_manager = exec_manager
 
     @property
     def strategy_id(self) -> str:
@@ -170,6 +181,15 @@ class _HostContext:
         non_trading_day: bool = False,
     ) -> None:
         self._register_timer(seconds, name, fn, jitter_s, non_trading_day)
+
+    async def execute(self, req: ExecRequest) -> ParentRef:
+        return await self._exec_manager.execute(req)
+
+    async def cancel_parent(self, ref: ParentRef, reason: str = "strategy") -> None:
+        await self._exec_manager.cancel_parent(ref, reason=reason)
+
+    def parents(self, *, active_only: bool = True) -> tuple[ParentOrderView, ...]:
+        return self._exec_manager.parents(active_only=active_only)
 
 
 def _check_seq_json_integrity(seq_path: Path, expected_sid: str) -> None:
@@ -780,6 +800,52 @@ class StrategyHost:
 
             timer_tasks.append(loop.create_task(_tloop(), name=f"qgw-timer-{name}"))
 
+        try:
+            exec_cfg = parse_exec_config(cfg.execution)
+        except ExecValidationError as exc:
+            await self._safe_close_bridge(bridge)
+            if stdin_task is not None:
+                stdin_task.cancel()
+            self._sink.emit(level="ERROR", ev="config_error", msg=str(exc))
+            self._sink.flush()
+            self._write_status("exited", exit_code=EXIT_CONFIG, exit_reason=str(exc))
+            return EXIT_CONFIG
+
+        ctx_ref: list[_HostContext] = []
+        sink_ref = self._sink
+
+        async def _on_parent(parent: ParentOrderView) -> None:
+            sink_ref.emit(
+                level="INFO",
+                ev="parent",
+                msg=f"parent {parent.parent_id} {parent.state}",
+                fields={
+                    "parent_id": parent.parent_id,
+                    "account": parent.account,
+                    "symbol": parent.symbol,
+                    "side": parent.side,
+                    "qty": parent.qty,
+                    "filled_qty": parent.filled_qty,
+                    "open_child_qty": parent.open_child_qty,
+                    "state": parent.state,
+                    "policy": parent.policy,
+                    "reason": parent.reason,
+                },
+            )
+            if ctx_ref:
+                await strategy.on_parent(ctx_ref[0], parent)
+
+        exec_mgr = ExecutionManager(
+            broker=active_broker,
+            config=exec_cfg,
+            journal=ExecJournal(self.state_dir / "exec.jsonl"),
+            now_us_fn=lambda: int(time.time() * 1_000_000),
+            market_phase_fn=bridge.broker.market_phase,
+            trading_day_fn=bridge.broker.trading_day,
+            log=logger,
+            on_parent_cb=_on_parent,
+        )
+
         ctx = _HostContext(
             strategy_id=self.sid,
             mode=cfg.mode,
@@ -790,7 +856,9 @@ class StrategyHost:
             log=logger,
             bridge=bridge,
             register_timer=_register_timer,
+            exec_manager=exec_mgr,
         )
+        ctx_ref.append(ctx)
 
         # Invoke strategy.on_start under current generation binding
         gen_tok = current_generation_var.set(bridge.broker.current_generation)
@@ -831,11 +899,15 @@ class StrategyHost:
                             q: QuoteView = item.payload
                             if paper_broker is not None:
                                 await paper_broker.on_quote(q)
+                            await exec_mgr.on_quote(q)
                             await strategy.on_quote(ctx, q)
                         elif item.kind == "order":
                             acc, seq, ov = item.payload
                             if seq > snapshot_owner_seqs.get(acc, 0):
+                                await exec_mgr.on_order(ov)
                                 await strategy.on_order(ctx, ov)
+                        elif item.kind == "exec_tick":
+                            await exec_mgr.tick()
                         elif item.kind == "timer":
                             t_name, t_fn = item.payload
                             if t_fn is not None:
@@ -846,6 +918,7 @@ class StrategyHost:
                                 await strategy.on_timer(ctx, t_name)
                         elif item.kind == "resync":
                             r_acc, r_seq, r_rsn = item.payload
+                            await exec_mgr.on_resync(r_acc, r_rsn)
                             await strategy.on_resync(ctx, r_acc, r_seq, r_rsn)
                     except Exception as exc:
                         sink.emit(level="ERROR", ev="strategy_error", msg=traceback.format_exc())
@@ -981,9 +1054,21 @@ class StrategyHost:
             except asyncio.CancelledError:
                 pass
 
+        async def _exec_tick_loop() -> None:
+            try:
+                while not stop_evt.is_set():
+                    await asyncio.sleep(0.25)
+                    if stop_evt.is_set():
+                        break
+                    if exec_mgr.has_active_parents():
+                        _enqueue(_WorkItem("exec_tick", bridge.broker.current_generation, None))
+            except asyncio.CancelledError:
+                pass
+
         worker_t = loop.create_task(_worker_loop(), name="qgw-strategy-worker")
         monitor_t = loop.create_task(_monitor_loop(), name="qgw-strategy-monitor")
         hb_t = loop.create_task(_hb_loop(), name="qgw-strategy-hb")
+        exec_tick_t = loop.create_task(_exec_tick_loop(), name="qgw-strategy-exec-tick")
 
         def _on_monitor_done(t: asyncio.Task[None]) -> None:
             if not stop_evt.is_set() and not t.cancelled():
@@ -996,11 +1081,11 @@ class StrategyHost:
         await self._stop_evt.wait()
 
         # ---- STEP 7: Budgeted stop (<= 12s) ----
-        for t in (*timer_tasks, hb_t, monitor_t, worker_t):
+        for t in (*timer_tasks, exec_tick_t, hb_t, monitor_t, worker_t):
             t.cancel()
         if stdin_task is not None:
             stdin_task.cancel()
-        await asyncio.gather(*timer_tasks, hb_t, monitor_t, worker_t, return_exceptions=True)
+        await asyncio.gather(*timer_tasks, exec_tick_t, hb_t, monitor_t, worker_t, return_exceptions=True)
 
         await self._budgeted_stop(bridge, strategy, ctx, state_store, cfg, self._exit_code, self._stop_reason)
         return self._exit_code
