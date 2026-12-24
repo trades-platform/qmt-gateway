@@ -353,8 +353,8 @@ def test_nb_cfg_16_unix_path_unique() -> None:
 
 
 def test_nb_cfg_17_listeners_require_strategies() -> None:
-    """T-NB-CFG-17: non-empty listeners with empty strategies is rejected; disabled northbound allows none."""
-    _bad(_with(_tree(), strategies={}), r"strategies must be non-empty")
+    """T-NB-CFG-17 (updated in v3 R§9.1): non-empty listeners allow empty strategies so a fresh DB can boot."""
+    assert _ok(_with(_tree(), strategies={})).strategies == {}
     assert _ok(_with(_tree(), northbound__listeners=[], strategies={})).strategies == {}
     assert _ok(_with(_tree(), northbound=None, strategies={})).northbound is None
     assert _ok(_with(_tree(), northbound__listeners=[])).strategies

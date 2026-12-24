@@ -1,0 +1,540 @@
+"""Web API tests for strategy control & config CRUD endpoints (§7.2, §9.6–§9.9, B9)."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fastapi")
+import httpx  # noqa: E402
+
+from qmt_gateway.clock import FakeClock  # noqa: E402
+from qmt_gateway.config import load_config_text  # noqa: E402
+from qmt_gateway.core.strategy_registry import StrategyRevConfig  # noqa: E402
+from qmt_gateway.service import GatewayService  # noqa: E402
+from qmt_gateway.web.app import create_app  # noqa: E402
+
+WEB_TOKEN = "b9_strat_web_bearer_token_at_least_32_characters_long"
+AGENT_TOKEN = "b9_strat_agent_htsc01_token_at_least_32_characters"
+
+
+def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    dt = datetime.datetime(2026, 12, 22, hour, minute, tzinfo=tz)
+    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+
+
+def _make_cfg(tmp_path: Path) -> Any:
+    return load_config_text(
+        'node_id: "1"\n'
+        "database:\n"
+        f'  path: "{(tmp_path / "strat_web.db").as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "bkp").as_posix()}"\n'
+        "logging:\n"
+        f'  strategy_log_root: "{(tmp_path / "logs").as_posix()}"\n'
+        "agent_listen:\n"
+        '  endpoints: ["tcp://127.0.0.1:0"]\n'
+        "agents:\n"
+        f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
+        "accounts:\n"
+        '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
+        '  acc_b: {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
+        'calendar:\n  open_days: ["20261222"]\n'
+        "northbound:\n"
+        '  gateway_id: "gw-b9-strat"\n'
+        "  listeners:\n"
+        '    - url: "tcp://127.0.0.1:0"\n'
+        "strategy_runner:\n"
+        "  enabled: true\n"
+        f'  state_root: "{(tmp_path / "st").as_posix()}"\n'
+        '  env_allowlist: ["TICKFLOW_TOKEN"]\n'
+    )
+
+
+def _headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    base = {
+        "Authorization": f"Bearer {WEB_TOKEN}",
+        "Origin": "http://test",
+        "Content-Type": "application/json",
+    }
+    if extra:
+        base.update(extra)
+    return base
+
+
+async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    child_code = "import sys; sys.stdin.readline(); cmd = sys.stdin.readline().strip(); sys.exit(0)"
+    monkeypatch.setattr(svc.spm, "_build_argv", lambda *a, **kw: [sys.executable, "-c", child_code])
+    try:
+        svc.strategy_registry.create_strategy(
+            "s_live",
+            StrategyRevConfig(
+                kind="managed",
+                mode="live",
+                entry="strategies.sma_cross:SmaCrossStrategy",
+                allowed_accounts=("acc_a",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+                duplicate_session="reject",
+                stop_orders="cancel",
+            ),
+            request_id="cr-s_live",
+            actor="op",
+            publish=True,
+        )
+        svc.strategy_registry.create_strategy(
+            "s_stopped",
+            StrategyRevConfig(
+                kind="managed",
+                mode="live",
+                entry="strategies.sma_cross:SmaCrossStrategy",
+                allowed_accounts=("acc_b",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+                duplicate_session="reject",
+                stop_orders="cancel",
+            ),
+            request_id="cr-s_stopped",
+            actor="op",
+            publish=True,
+        )
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Origin mismatch -> 403; non-JSON Content-Type -> 415
+                r_org = await client.post(
+                    "/api/v1/strategies/s_live/start",
+                    headers=_headers({"Origin": "https://evil.example"}),
+                    json={"expected_rev": 0},
+                )
+                assert r_org.status_code == 403
+
+                r_ct = await client.post(
+                    "/api/v1/strategies/s_live/start",
+                    headers={"Authorization": f"Bearer {WEB_TOKEN}", "Content-Type": "text/plain"},
+                    content="{}",
+                )
+                assert r_ct.status_code == 415
+                assert r_ct.headers.get("cache-control") == "no-store"
+
+                # 2. Pause s_live first -> start returns risk_paused: True!
+                r_bad_cf = await client.post(
+                    "/api/v1/strategies/s_live/pause",
+                    headers=_headers(),
+                    json={"confirm_sid": "wrong", "reason": "check"},
+                )
+                assert r_bad_cf.status_code == 422
+
+                r_p = await client.post(
+                    "/api/v1/strategies/s_live/pause",
+                    headers=_headers(),
+                    json={"confirm_sid": "s_live", "reason": "ops_hold", "request_id": "req-pause-1"},
+                )
+                assert r_p.status_code == 200 and r_p.json()["paused"] is True
+
+                # Idempotency replay with same request_id returns cached 200; different params -> 409!
+                r_p2 = await client.post(
+                    "/api/v1/strategies/s_live/pause",
+                    headers=_headers(),
+                    json={"confirm_sid": "s_live", "reason": "ops_hold", "request_id": "req-pause-1"},
+                )
+                assert r_p2.status_code == 200
+                r_p_diff = await client.post(
+                    "/api/v1/strategies/s_live/pause",
+                    headers=_headers(),
+                    json={"confirm_sid": "s_live", "reason": "other", "request_id": "req-pause-1"},
+                )
+                assert r_p_diff.status_code == 409 and r_p_diff.json()["error"]["data"]["reason"] == "request_id_reused"
+
+                # 3. Start with wrong expected_rev -> 409 CAS
+                r_cas = await client.post(
+                    "/api/v1/strategies/s_live/start",
+                    headers=_headers(),
+                    json={"expected_rev": 99},
+                )
+                assert r_cas.status_code == 409
+
+                # 4. Valid start -> 200 with risk_paused=True & Cache-Control: no-store
+                r_st = await client.post(
+                    "/api/v1/strategies/s_live/start",
+                    headers=_headers(),
+                    json={"expected_rev": 0, "request_id": "req-start-1"},
+                )
+                assert r_st.status_code == 200
+                assert r_st.headers.get("cache-control") == "no-store"
+                body_st = r_st.json()
+                assert body_st["risk_paused"] is True
+                run_id = body_st["run_id"]
+                assert run_id
+
+                # 5. GET /strategies & /strategies/{sid}/status include rev pointers, safe_to_shutdown, last_run
+                r_list = await client.get("/api/v1/strategies", headers=_headers())
+                assert r_list.status_code == 200
+                assert "safe_to_shutdown" in r_list.json() and "last_run" in r_list.json()
+                r_det = await client.get("/api/v1/strategies/s_live/status", headers=_headers())
+                assert r_det.status_code == 200
+                det = r_det.json()
+                assert det["current_rev"] == 1 and det["effective_rev"] == 1 and det["risk_paused"] is True
+
+                # 6. stop-all requires confirm == 'STOP-ALL' and covers BOTH running AND stopped sids!
+                r_sa_bad = await client.post(
+                    "/api/v1/strategies/stop-all",
+                    headers=_headers(),
+                    json={"confirm": "NO"},
+                )
+                assert r_sa_bad.status_code == 422
+                r_sa = await client.post(
+                    "/api/v1/strategies/stop-all",
+                    headers=_headers(),
+                    json={"confirm": "STOP-ALL", "request_id": "req-stop-all-1"},
+                )
+                assert r_sa.status_code == 200
+                assert set(r_sa.json()["stopped"]) == {"s_live", "s_stopped"}
+
+                # Cancel jobs were enqueued for both (stop_orders='cancel')
+                r_cj = await client.get("/api/v1/cancel-jobs", headers=_headers())
+                assert r_cj.status_code == 200
+                assert {j["scope_id"] for j in r_cj.json()["items"]} >= {"s_live", "s_stopped"}
+
+                # 7. B10-01: restore-last-run with explicit sids filter starts ONLY checked strategies!
+                for _ in range(50):
+                    if not svc._app.spm.has_live_run("s_live"):
+                        break
+                    await asyncio.sleep(0.02)
+                for rsid in ("s_live", "s_stopped"):
+                    svc.strategy_registry.mark_restorable(rsid, rev=1)
+                    sp = svc.strategy_registry.generation.strategies[rsid]
+                    svc.strategy_registry.update_desired_action(
+                        rsid,
+                        desired="running",
+                        action="none",
+                        expected_rev=sp.desired.action_rev,
+                        expected_run_id=sp.desired.run_id,
+                        target_rev=1,
+                        actor="op",
+                    )
+                r_rlr = await client.post(
+                    "/api/v1/strategies/restore-last-run",
+                    headers=_headers(),
+                    json={"sids": ["s_live"], "request_id": "rlr-only-live"},
+                )
+                assert r_rlr.status_code == 200
+                assert r_rlr.json()["started"] == ["s_live"]
+                assert svc._app.spm.has_live_run("s_live") is True
+                assert svc._app.spm.has_live_run("s_stopped") is False
+                # Empty sids list starts nothing
+                r_rlr_empty = await client.post(
+                    "/api/v1/strategies/restore-last-run",
+                    headers=_headers(),
+                    json={"sids": [], "request_id": "rlr-empty"},
+                )
+                assert r_rlr_empty.status_code == 200 and r_rlr_empty.json()["started"] == []
+
+                # 8. Per-sid rate limit (6/min -> 7th returns 429 E_BUSY)
+                got_429 = False
+                for i in range(10):
+                    r_rl = await client.post(
+                        "/api/v1/strategies/s_stopped/resume",
+                        headers=_headers(),
+                        json={"request_id": f"rl-{i}"},
+                    )
+                    if r_rl.status_code == 429:
+                        got_429 = True
+                        break
+                assert got_429
+    finally:
+        await svc.stop(0.2)
+
+
+async def test_strategy_config_crud_credential_once_concurrent_limits_and_archive_vs_apply(
+    tmp_path: Path,
+) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. GET /api/v1/strategy-entries runs `qgw-strategy describe`
+                r_desc = await client.get("/api/v1/strategy-entries", headers=_headers())
+                assert r_desc.status_code == 200
+                assert "strategies.sma_cross:SmaCrossStrategy" in r_desc.text
+
+                # 2. Reject illegal entry & disallowed env_passthrough var!
+                bad_entry = {
+                    "sid": "s_bad_entry",
+                    "config": {
+                        "kind": "managed",
+                        "mode": "paper",
+                        "entry": "os:system",
+                        "allowed_accounts": ["acc_a"],
+                        "can_trade": False,
+                    },
+                }
+                assert (await client.post("/api/v1/strategies", headers=_headers(), json=bad_entry)).status_code == 422
+
+                bad_env = {
+                    "sid": "s_bad_env",
+                    "config": {
+                        "kind": "managed",
+                        "mode": "paper",
+                        "entry": "strategies.sma_cross:SmaCrossStrategy",
+                        "allowed_accounts": ["acc_a"],
+                        "can_trade": False,
+                        "env_passthrough": ["QGW_WEB_TOKEN"],
+                        "params": {"account": "acc_a", "symbol": "600519.SH"},
+                    },
+                }
+                assert (await client.post("/api/v1/strategies", headers=_headers(), json=bad_env)).status_code == 422
+
+                # 3. Create external_host strategy + save rev 2 + rollback (creates rev 3!) + list revisions
+                ext_cfg = {
+                    "kind": "external_host",
+                    "mode": "paper",
+                    "entry": "strategies.sma_cross:SmaCrossStrategy",
+                    "allowed_accounts": ["acc_a"],
+                    "can_trade": False,
+                    "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 3, "slow_window": 5},
+                }
+                r_cr = await client.post(
+                    "/api/v1/strategies",
+                    headers=_headers(),
+                    json={"sid": "s_ext", "config": ext_cfg, "publish": True, "request_id": "cr-ext-1"},
+                )
+                assert r_cr.status_code == 201 and r_cr.json()["current_rev"] == 1
+
+                ext_cfg2 = {
+                    **ext_cfg,
+                    "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 4, "slow_window": 8},
+                }
+                r_sv = await client.put(
+                    "/api/v1/strategies/s_ext/config",
+                    headers=_headers(),
+                    json={"config": ext_cfg2, "expected_config_rev": 1, "request_id": "sv-ext-2"},
+                )
+                assert r_sv.status_code == 200 and r_sv.json()["current_rev"] == 2
+
+                r_rb = await client.post(
+                    "/api/v1/strategies/s_ext/config/rollback",
+                    headers=_headers(),
+                    json={"from_rev": 1, "expected_config_rev": 2, "request_id": "rb-ext-3"},
+                )
+                assert r_rb.status_code == 200 and r_rb.json()["current_rev"] == 3
+
+                r_hist = await client.get("/api/v1/strategies/s_ext/config/revisions", headers=_headers())
+                assert r_hist.status_code == 200 and len(r_hist.json()["revisions"]) == 3
+
+                # 4. Credential issue returns secret ONCE ONLY; replay -> already_issued=True, NO secret
+                r_c1 = await client.post(
+                    "/api/v1/strategies/s_ext/credentials",
+                    headers=_headers(),
+                    json={"request_id": "cred-req-1", "expected_credential_version": None},
+                )
+                assert r_c1.status_code == 200
+                c1 = r_c1.json()
+                assert c1["already_issued"] is False and len(c1["secret"]) >= 32 and c1["credential_version"] == 1
+
+                r_c1_rep = await client.post(
+                    "/api/v1/strategies/s_ext/credentials",
+                    headers=_headers(),
+                    json={"request_id": "cred-req-1", "expected_credential_version": None},
+                )
+                assert r_c1_rep.status_code == 200
+                c1_rep = r_c1_rep.json()
+                assert c1_rep["already_issued"] is True
+                assert "secret" not in c1_rep
+                assert c1_rep["credential_version"] == 1  # Never re-rotated!
+
+                # Read/history endpoints NEVER expose secret or K!
+                r_cfg_get = await client.get("/api/v1/strategies/s_ext/config", headers=_headers())
+                assert c1["secret"] not in r_cfg_get.text
+
+                # 5. Concurrent limits CAS: two operators edit same version -> EXACTLY [1, 0] (one 200, one 409)
+                r_lim_a, r_lim_b = await asyncio.gather(
+                    client.put(
+                        "/api/v1/strategies/s_ext/limits",
+                        headers=_headers(),
+                        json={"expected_limits_version": 1, "max_open_orders": 10},
+                    ),
+                    client.put(
+                        "/api/v1/strategies/s_ext/limits",
+                        headers=_headers(),
+                        json={"expected_limits_version": 1, "max_open_orders": 20},
+                    ),
+                )
+                assert sorted([r_lim_a.status_code, r_lim_b.status_code]) == [200, 409]
+
+                # 6. Archive vs apply race with same expected_rev -> EXACTLY one 200 and one 409!
+                cur_rev = (await client.get("/api/v1/strategies/s_ext/config", headers=_headers())).json()["action_rev"]
+                r_arch, r_app = await asyncio.gather(
+                    client.post(
+                        "/api/v1/strategies/s_ext/archive",
+                        headers=_headers(),
+                        json={"confirm_sid": "s_ext", "expected_rev": cur_rev, "expected_run_id": None},
+                    ),
+                    client.post(
+                        "/api/v1/strategies/s_ext/config/apply",
+                        headers=_headers(),
+                        json={"target_rev": 2, "expected_rev": cur_rev, "expected_run_id": None},
+                    ),
+                )
+                assert sorted([r_arch.status_code, r_app.status_code]) == [200, 409]
+
+                # Unarchive restores ACTIVE if archived
+                if r_arch.status_code == 200:
+                    r_un = await client.post("/api/v1/strategies/s_ext/unarchive", headers=_headers(), json={})
+                    assert r_un.status_code == 200 and r_un.json()["state"] == "ACTIVE"
+
+                # 7. Fee schedules create & list
+                r_fs = await client.post(
+                    "/api/v1/fee-schedules",
+                    headers=_headers(),
+                    json={
+                        "commission_ppm": 200,
+                        "min_commission_e4": 50000,
+                        "stamp_duty_ppm": 500,
+                        "transfer_fee_ppm": 10,
+                    },
+                )
+                assert r_fs.status_code == 201 and r_fs.json()["fee_ver"] >= 1
+                r_fs_l = await client.get("/api/v1/fee-schedules", headers=_headers())
+                assert r_fs_l.status_code == 200 and len(r_fs_l.json()["items"]) >= 1
+    finally:
+        await svc.stop(0.2)
+
+
+async def test_strategy_display_name_create_rename_clear_validation_and_allocations(tmp_path: Path) -> None:
+    """display_name: create, rename without rev bump/restart, clear to null, validation, /strategies & /allocations."""
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        # Verify fresh v1 schema includes nullable display_name column and stays at SCHEMA_VERSION=1
+        cols = {str(r[1]) for r in svc._app.db.conn.execute("PRAGMA table_info(strategy_configs)").fetchall()}
+        assert "display_name" in cols
+        assert int(svc._app.db.conn.execute("PRAGMA user_version").fetchone()[0]) == 1
+
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                # 1. Create with display_name (trimmed)
+                r_cr = await client.post(
+                    "/api/v1/strategies",
+                    headers=_headers(),
+                    json={
+                        "sid": "s_named",
+                        "display_name": "  沪深300双均线  ",
+                        "request_id": "cr-named-1",
+                        "publish": True,
+                        "config": {
+                            "kind": "unmanaged_sdk",
+                            "allowed_accounts": ["acc_a"],
+                            "can_trade": False,
+                            "cancel_on_disconnect": False,
+                            "takeover_required": False,
+                        },
+                    },
+                )
+                assert r_cr.status_code == 201, r_cr.text
+                assert r_cr.json()["display_name"] == "沪深300双均线"
+
+                # 2. Verify /strategies list & /config return display_name
+                r_lst = await client.get("/api/v1/strategies", headers=_headers())
+                item = next(x for x in r_lst.json()["items"] if x["sid"] == "s_named")
+                assert item["display_name"] == "沪深300双均线"
+                rev_before = (item["current_rev"], item["effective_rev"], item["action_rev"])
+                revs_count_before = int(
+                    svc._app.db.conn.execute(
+                        "SELECT COUNT(*) FROM strategy_config_revs WHERE sid = 's_named'"
+                    ).fetchone()[0]
+                )
+
+                # Enable shared allocation on acc_a with s_named and verify /allocations returns display_name!
+                from qmt_gateway.core.strategy_registry import AllocConfig
+
+                fs = svc.strategy_registry.get_or_create_fee_schedule()
+                svc.strategy_registry.enable_allocation(
+                    "acc_a",
+                    owners=["s_named"],
+                    alloc_cfg=AllocConfig(),
+                    fee_ver=fs.fee_ver,
+                    account_day="20261222",
+                    request_id="en-named-1",
+                    actor="op",
+                )
+                r_al1 = await client.get("/api/v1/accounts/acc_a/allocations", headers=_headers())
+                assert r_al1.status_code == 200
+                own1 = next(o for o in r_al1.json()["owners"] if o["owner"] == "s_named")
+                assert own1["display_name"] == "沪深300双均线"
+
+                # 3. Rename via PUT /display-name -> NO rev bump, NO new strategy_config_revs row!
+                r_ren = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "中证500反转"},
+                )
+                assert r_ren.status_code == 200, r_ren.text
+                assert r_ren.json() == {"sid": "s_named", "display_name": "中证500反转"}
+
+                r_cfg = await client.get("/api/v1/strategies/s_named/config", headers=_headers())
+                assert r_cfg.json()["display_name"] == "中证500反转"
+                assert (
+                    r_cfg.json()["current_rev"],
+                    r_cfg.json()["effective_rev"],
+                    r_cfg.json()["action_rev"],
+                ) == rev_before
+                revs_count_after = int(
+                    svc._app.db.conn.execute(
+                        "SELECT COUNT(*) FROM strategy_config_revs WHERE sid = 's_named'"
+                    ).fetchone()[0]
+                )
+                assert revs_count_after == revs_count_before
+
+                r_al2 = await client.get("/api/v1/accounts/acc_a/allocations", headers=_headers())
+                own2 = next(o for o in r_al2.json()["owners"] if o["owner"] == "s_named")
+                assert own2["display_name"] == "中证500反转"
+
+                # 4. Clear to null (whitespace-only or explicit null)
+                r_clr = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "   "},
+                )
+                assert r_clr.status_code == 200 and r_clr.json()["display_name"] is None
+                r_clr2 = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": None},
+                )
+                assert r_clr2.status_code == 200 and r_clr2.json()["display_name"] is None
+
+                # 5. Validation rejections: >64 chars, control chars, unknown sid -> 404
+                r_long = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "名" * 65},
+                )
+                assert r_long.status_code == 422
+
+                r_ctrl = await client.put(
+                    "/api/v1/strategies/s_named/display-name",
+                    headers=_headers(),
+                    json={"display_name": "bad\nname"},
+                )
+                assert r_ctrl.status_code == 422
+
+                r_404 = await client.put(
+                    "/api/v1/strategies/no_such_sid/display-name",
+                    headers=_headers(),
+                    json={"display_name": "测试"},
+                )
+                assert r_404.status_code == 404
+    finally:
+        await svc.stop(0.2)

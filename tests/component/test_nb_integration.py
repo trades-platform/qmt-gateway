@@ -183,8 +183,17 @@ async def test_nb_pro_35_no_northbound_section_binds_nothing_new_and_keeps_task_
     sock_before = _listening_sockets()
     tasks_before = set(asyncio.all_tasks())
 
-    # HEAD-equivalent entry body: the service alone.
-    bare = await GatewayService.start(cfg, account_provenance=loaded.provenance)
+    # HEAD-equivalent entry body: the service alone (hands off the lifecycle lock acquired by load_entry_config).
+    try:
+        bare = await GatewayService.start(
+            cfg,
+            account_provenance=loaded.provenance,
+            lifecycle_lock=loaded.lifecycle_lock,
+        )
+    except BaseException:
+        if loaded.lifecycle_lock is not None:
+            loaded.lifecycle_lock.release()
+        raise
     try:
         await _settle()
         _assert_single_loopback_tcp(bare.bound_addresses)
