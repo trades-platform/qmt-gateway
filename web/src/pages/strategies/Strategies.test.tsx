@@ -417,7 +417,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(merged).toEqual(existing);
   });
 
-  it("B10-03: 消费真实后端 describe 响应 {strategies: {...}}，解析 $ref/$defs 与 secret_ref_fields", () => {
+  it("B10-03: 消费真实后端 describe 响应 {strategies: {...}}，解析 $ref/$defs 与默认表单渲染", () => {
     // 真实捕获自 `python -m qgw_strategy describe --strategies-dir strategies`
     const realDescribePayload = {
       strategies: {
@@ -429,11 +429,10 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
               SmaCrossParams: {
                 additionalProperties: false,
                 properties: {
-                  account: { type: "string" },
-                  fast_window: { default: 3, type: "integer" },
-                  market_token: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
-                  slow_window: { default: 5, type: "integer" },
-                  symbol: { type: "string" },
+                  account: { type: "string", title: "交易账户" },
+                  fast_window: { default: 3, type: "integer", title: "快均线周期" },
+                  slow_window: { default: 5, type: "integer", title: "慢均线周期" },
+                  symbol: { type: "string", title: "标的证券代码" },
                 },
                 required: ["account", "symbol"],
                 title: "SmaCrossParams",
@@ -442,7 +441,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
             },
             $ref: "#/$defs/SmaCrossParams",
           },
-          secret_ref_fields: ["market_token"],
+          secret_ref_fields: [],
         },
       },
     };
@@ -452,13 +451,11 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(entries[0]!.entry).toBe("strategies.sma_cross:SmaCrossStrategy");
 
     const props = resolveParamsProperties(entries[0]!.params_schema);
-    expect(Object.keys(props).sort()).toEqual(["account", "fast_window", "market_token", "slow_window", "symbol"]);
+    expect(Object.keys(props).sort()).toEqual(["account", "fast_window", "slow_window", "symbol"]);
 
     const defaults = buildDefaultParamsFromSchema(entries[0]);
     expect(defaults.fast_window).toBe(3);
     expect(defaults.slow_window).toBe(5);
-    // 可空 SecretRef | None 默认必须为 null（绝不填非法 "${ENV:}"）
-    expect(defaults.market_token).toBeNull();
 
     const dlgHtml = renderToStaticMarkup(
       <StrategyConfigDialog
@@ -474,8 +471,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(dlgHtml).toContain("表单模式");
     expect(dlgHtml).toContain("JSON 源码");
     expect(dlgHtml).toContain("fast_window");
-    expect(dlgHtml).toContain("market_token");
-    expect(dlgHtml).toContain("当前未设置（将提交为 null）");
+    expect(dlgHtml).toContain("快均线周期");
   });
 
   it("N1 & N5: archive/apply 均须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
@@ -1072,7 +1068,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
   it("P1 回归：编辑态仅含必填字段的最小参数（省略带默认值可选字段）校验 0 错误且不阻断保存", () => {
     const smaEntry = {
       entry: "strategies.sma_cross:SmaCrossStrategy",
-      secret_ref_fields: ["market_token"],
+      secret_ref_fields: [],
       params_schema: {
         $ref: "#/$defs/SmaCrossParams",
         $defs: {
@@ -1089,12 +1085,6 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
               price_offset_e4: { type: "integer", title: "委托价格偏移（万分之一元）", default: 0 },
               backoff_base_us: { type: "integer", title: "风控暂停初始退避（微秒）", default: 5_000_000, minimum: 0 },
               backoff_max_us: { type: "integer", title: "风控暂停最大退避（微秒）", default: 60_000_000, minimum: 0 },
-              market_token: {
-                anyOf: [{ type: "string" }, { type: "null" }],
-                default: null,
-                title: "行情接口令牌（可选）",
-                "x-qgw-secret-ref": true,
-              },
             },
           },
         },

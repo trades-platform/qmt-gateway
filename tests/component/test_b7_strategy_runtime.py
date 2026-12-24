@@ -41,7 +41,7 @@ from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
 from qmt_gateway.service import GatewayService
-from qgw_strategy.api import NotLive
+from qgw_strategy.api import NotLive, Params, SecretRef
 from qgw_strategy.live import IntentLog, IntentRecord, LiveClientBridge, current_generation_var
 from qgw_strategy.logsink import (
     MAX_LINE_BYTES,
@@ -53,6 +53,12 @@ from qgw_strategy.logsink import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+class _SyntheticSecretParams(Params):
+    account: str
+    symbol: str
+    api_token: SecretRef | None = None
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 SEC_LIVE = "live_secret_0123456789_abcdef_0123456789"
 SEC_PAPER = "paper_secret_0123456789_abcdef_0123456789"
@@ -367,7 +373,7 @@ def test_b7_logsink_step0_redaction_segments_truncation_drops_and_status_perms(t
 # ---- 3. CLI describe & check (ref-only Params without needing secret values!) ----
 
 
-def test_b7_cli_describe_and_check_ref_only_params() -> None:
+def test_b7_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     p_desc = subprocess.run(
         [sys.executable, "-m", "qgw_strategy", "describe"],
         cwd=REPO_ROOT,
@@ -379,23 +385,54 @@ def test_b7_cli_describe_and_check_ref_only_params() -> None:
     assert p_desc.returncode == 0, p_desc.stderr
     desc = json.loads(p_desc.stdout)
     assert "strategies.sma_cross:SmaCrossStrategy" in desc["strategies"]
-    entry_info = desc["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
-    assert "market_token" in entry_info["secret_ref_fields"]
+    sma_info = desc["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
+    assert sma_info["secret_ref_fields"] == []
+
+    # Dedicated synthetic strategy verifying generic SecretRef describe & check behavior
+    fake_root = tmp_path / "secret_pkg"
+    sdir = fake_root / "strategies"
+    sdir.mkdir(parents=True)
+    (sdir / "__init__.py").write_text("", encoding="utf-8")
+    (sdir / "secret_demo.py").write_text(
+        "from qgw_strategy.api import Params, SecretRef, Strategy\n"
+        "class SecretDemoParams(Params):\n"
+        "    account: str\n"
+        "    symbol: str\n"
+        "    api_token: SecretRef | None = None\n"
+        "class SecretDemoStrategy(Strategy):\n"
+        "    Params = SecretDemoParams\n"
+        "    async def on_start(self, ctx, snapshot):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    env_synth = _sub_env()
+    env_synth["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{fake_root}"
+    env_synth.pop("TICKFLOW_TOKEN", None)
+
+    p_sdesc = subprocess.run(
+        [sys.executable, "-m", "qgw_strategy", "describe", "--strategies-dir", str(sdir)],
+        cwd=fake_root,
+        env=env_synth,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sdesc.returncode == 0, p_sdesc.stderr
+    sdesc = json.loads(p_sdesc.stdout)
+    assert "api_token" in sdesc["strategies"]["strategies.secret_demo:SecretDemoStrategy"]["secret_ref_fields"]
 
     # check with ${ENV:TICKFLOW_TOKEN} succeeds EVEN THOUGH TICKFLOW_TOKEN is NOT set in env!
     ok_cfg = json.dumps(
         {
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "entry": "strategies.secret_demo:SecretDemoStrategy",
             "env_allowlist": ["TICKFLOW_TOKEN"],
-            "params": {"account": "acc_shared", "symbol": "600000.SH", "market_token": "${ENV:TICKFLOW_TOKEN}"},
+            "params": {"account": "acc_shared", "symbol": "600000.SH", "api_token": "${ENV:TICKFLOW_TOKEN}"},
         }
     )
-    env_no_tok = _sub_env()
-    env_no_tok.pop("TICKFLOW_TOKEN", None)
     p_ok = subprocess.run(
         [sys.executable, "-m", "qgw_strategy", "check"],
-        cwd=REPO_ROOT,
-        env=env_no_tok,
+        cwd=fake_root,
+        env=env_synth,
         input=ok_cfg,
         capture_output=True,
         text=True,
@@ -406,14 +443,14 @@ def test_b7_cli_describe_and_check_ref_only_params() -> None:
     # Plaintext value in SecretRef field -> exit 2!
     bad_cfg = json.dumps(
         {
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
-            "params": {"account": "acc_shared", "symbol": "600000.SH", "market_token": "raw_plaintext_tok"},
+            "entry": "strategies.secret_demo:SecretDemoStrategy",
+            "params": {"account": "acc_shared", "symbol": "600000.SH", "api_token": "raw_plaintext_tok"},
         }
     )
     p_bad = subprocess.run(
         [sys.executable, "-m", "qgw_strategy", "check"],
-        cwd=REPO_ROOT,
-        env=env_no_tok,
+        cwd=fake_root,
+        env=env_synth,
         input=bad_cfg,
         capture_output=True,
         text=True,
@@ -1045,7 +1082,6 @@ async def test_b7_r1_06_import_exception_redacts_env_ref_and_n2_n3(tmp_path: Pat
     from qgw_strategy.api import OrderOutcomeUnknown
     from qgw_strategy.config import EnvRefError, expand_and_validate_params
     from qgw_strategy.live import GatewayBroker
-    from strategies.sma_cross import SmaCrossParams
 
     # B7-06: Create a temporary strategies package whose module raises with its token at import time!
     fake_root = tmp_path / "custom_repo"
@@ -1070,7 +1106,7 @@ async def test_b7_r1_06_import_exception_redacts_env_ref_and_n2_n3(tmp_path: Pat
                     "entry": "strategies.boom_import:Boom",
                     "mode": "live",
                     "allowed_accounts": ["acc_shared"],
-                    "params": {"market_token": "${ENV:MY_IMPORT_TOK}"},
+                    "params": {"api_token": "${ENV:MY_IMPORT_TOK}"},
                 },
             }
         )
@@ -1099,8 +1135,8 @@ async def test_b7_r1_06_import_exception_redacts_env_ref_and_n2_n3(tmp_path: Pat
     # N3: Empty env_allowlist MUST DENY any ${ENV:...} reference!
     with pytest.raises(EnvRefError, match="disallowed"):
         expand_and_validate_params(
-            SmaCrossParams,
-            {"account": "acc_shared", "symbol": "600000.SH", "market_token": "${ENV:MY_IMPORT_TOK}"},
+            _SyntheticSecretParams,
+            {"account": "acc_shared", "symbol": "600000.SH", "api_token": "${ENV:MY_IMPORT_TOK}"},
             env_allowlist=(),
             environ={"MY_IMPORT_TOK": secret_tok},
             expand_secrets=True,

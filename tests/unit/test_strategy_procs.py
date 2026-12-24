@@ -22,10 +22,17 @@ from qmt_gateway.constants import E_CONFLICT
 from qmt_gateway.core.strategy_procs import is_widening_revision
 from qmt_gateway.core.strategy_registry import StrategyRevConfig
 from qmt_gateway.errors import GatewayError
+from qgw_strategy.api import Params, SecretRef
 from qmt_gateway.storage.db import UnitOfWork
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
+
+
+class _N6SecretParams(Params):
+    account: str
+    symbol: str
+    api_token: SecretRef | None = None
 
 
 def _clock_at(hour: int = 10, minute: int = 0, day: int = 22) -> FakeClock:
@@ -547,9 +554,27 @@ async def test_b8_restore_rules_7check_gate_shutdown_fence_stop_report_and_symli
 
 
 async def test_b8_b7_r2_n6_env_passthrough_and_n7_fatal_client_exit_1(tmp_path: Path) -> None:
+    import os
+
     from qgw_strategy.config import expand_and_validate_params, parse_managed_config_json
     from qgw_strategy.host import EXIT_CRASH, StrategyHost
-    from strategies.sma_cross import SmaCrossParams
+
+    fake_root = tmp_path / "n6_pkg"
+    sdir = fake_root / "strategies"
+    sdir.mkdir(parents=True)
+    (sdir / "__init__.py").write_text("", encoding="utf-8")
+    (sdir / "secret_n6.py").write_text(
+        "from qgw_strategy.api import Params, SecretRef, Strategy\n"
+        "class N6Params(Params):\n"
+        "    account: str\n"
+        "    symbol: str\n"
+        "    api_token: SecretRef | None = None\n"
+        "class N6Strategy(Strategy):\n"
+        "    Params = N6Params\n"
+        "    async def on_start(self, ctx, snapshot):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
 
     # N6: config.env_passthrough alone (without separate env_allowlist) permits declared ${ENV:...} var!
     raw = json.dumps(
@@ -558,29 +583,32 @@ async def test_b8_b7_r2_n6_env_passthrough_and_n7_fatal_client_exit_1(tmp_path: 
             "config_rev": 1,
             "gateway": {"url": "tcp://127.0.0.1:7201", "gateway_id": "gw-b8"},
             "config": {
-                "entry": "strategies.sma_cross:SmaCrossStrategy",
+                "entry": "strategies.secret_n6:N6Strategy",
                 "mode": "live",
                 "allowed_accounts": ["acc_a"],
                 "env_passthrough": ["TICKFLOW_TOKEN"],
-                "params": {"account": "acc_a", "symbol": "600000.SH", "market_token": "${ENV:TICKFLOW_TOKEN}"},
+                "params": {"account": "acc_a", "symbol": "600000.SH", "api_token": "${ENV:TICKFLOW_TOKEN}"},
             },
         }
     )
     rcfg = parse_managed_config_json(raw, expected_sid="s_n6")
     assert "TICKFLOW_TOKEN" in rcfg.env_allowlist
     params, expanded = expand_and_validate_params(
-        SmaCrossParams,
+        _N6SecretParams,
         rcfg.params,
         env_allowlist=rcfg.env_allowlist,
         environ={"TICKFLOW_TOKEN": "tok-n6"},
         expand_secrets=True,
     )
-    assert params.market_token == "tok-n6" and expanded == ["tok-n6"]
+    assert params.api_token == "tok-n6" and expanded == ["tok-n6"]
 
     # Also verify CLI `qgw-strategy check` honors config.env_passthrough!
+    env_n6 = dict(os.environ)
+    env_n6["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{fake_root}"
     chk = subprocess.run(
         [sys.executable, "-m", "qgw_strategy", "check"],
-        cwd=REPO_ROOT,
+        cwd=fake_root,
+        env=env_n6,
         input=raw,
         capture_output=True,
         text=True,
