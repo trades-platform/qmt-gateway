@@ -53,10 +53,12 @@ function parseStrictNumericInput(
   raw: string,
   kind: "integer" | "number",
   nullable: boolean,
-): { ok: true; value: number | null } | { ok: false; error: string } {
+  optionalWithDefault = false,
+): { ok: true; value: number | null | undefined } | { ok: false; error: string } {
   const t = raw.trim();
   if (t === "") {
     if (nullable) return { ok: true, value: null };
+    if (optionalWithDefault) return { ok: true, value: undefined };
     return { ok: false, error: kind === "integer" ? "该项为必填整数，请输入有效整数" : "该项为必填数值，请输入有效数字" };
   }
   if (kind === "integer") {
@@ -207,8 +209,14 @@ export function ParamsForm({
     const unitHint = suffixUnitHint(key, description);
 
     const setFieldValue = (nextVal: unknown): void => {
-      const nextContainer = { ...containerObj, [key]: nextVal };
-      onUpdateContainer(nextContainer);
+      if (nextVal === undefined) {
+        const nextContainer = { ...containerObj };
+        delete nextContainer[key];
+        onUpdateContainer(nextContainer);
+      } else {
+        const nextContainer = { ...containerObj, [key]: nextVal };
+        onUpdateContainer(nextContainer);
+      }
     };
 
     const clearNumericDraft = (): void => {
@@ -385,23 +393,30 @@ export function ParamsForm({
       );
     } else if (!isComplexUnion && (base.type === "integer" || base.type === "number")) {
       const kind = base.type;
+      const optionalWithDefault = !requiredSet.has(key) && hasDefault;
       const displayVal =
         path in numDrafts
           ? numDrafts[path]!
           : typeof curVal === "number" && Number.isFinite(curVal)
             ? String(curVal)
             : "";
+      const numPlaceholder =
+        optionalWithDefault && rawSpec.default !== null
+          ? `留空使用默认：${String(rawSpec.default)}`
+          : kind === "integer"
+            ? "请输入整数"
+            : "请输入数值";
       control = (
         <input
           type="text"
           inputMode={kind === "integer" ? "numeric" : "decimal"}
           aria-label={label}
-          placeholder={kind === "integer" ? "请输入整数" : "请输入数值"}
+          placeholder={numPlaceholder}
           value={displayVal}
           onChange={(e) => {
             const nextRaw = e.target.value;
             setNumDrafts((prev) => ({ ...prev, [path]: nextRaw }));
-            const parsed = parseStrictNumericInput(nextRaw, kind, nullable);
+            const parsed = parseStrictNumericInput(nextRaw, kind, nullable, optionalWithDefault);
             if (parsed.ok) {
               const nextE = { ...numErrors };
               delete nextE[path];
