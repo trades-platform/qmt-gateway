@@ -220,13 +220,11 @@ def _read_gateway_db_overlay(
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         ver_row = conn.execute("PRAGMA user_version").fetchone()
-        if ver_row is None or int(ver_row[0]) < 2:
-            return [], [("PASS", f"{gateway_db} schema user_version < 2 (no overlay rows)")]
         tbl = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_mappings'"
         ).fetchone()
-        if tbl is None:
-            return [], []
+        if ver_row is None or int(ver_row[0]) < 1 or tbl is None:
+            return [], [("PASS", f"{gateway_db} has no account_mappings table (no overlay rows)")]
         rows = conn.execute(
             "SELECT account_id, broker_account_id, account_type FROM account_mappings "
             "WHERE state = 'ACTIVE' AND agent_id = ? ORDER BY account_id ASC",
