@@ -15,11 +15,16 @@ import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
 import {
   bpToPctLabel,
   computePositionMarketValueE4,
+  creditBizLabel,
   creditBlockReasonLabel,
   creditContractStateLabel,
+  creditFlowModeLabel,
   creditStageLabel,
   fmtE4OrPending,
+  formatEpochUs,
+  maintRatioLabel,
   maintRatioTone,
+  resolveCreditThresholds,
   summarizeUnassignedPositions,
   sumPositiveOwnerCashE4,
 } from "./helpers";
@@ -30,6 +35,7 @@ export interface AllocActionPreset {
   reason?: AllocFreezeView["reason"];
   creditReason?: string;
   creditScopeKey?: string;
+  orderUid?: number;
 }
 
 export interface AllocationsViewProps {
@@ -60,7 +66,11 @@ export function AllocationsView({
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
   const ownerNameBySid = new Map((data?.owners ?? []).map((o) => [o.owner, o.display_name ?? null]));
   const credit = data?.credit ?? null;
+  const isCreditAcc = data !== null && data.account_type === "CREDIT";
   const isNonStock = data !== null && data.account_type !== undefined && data.account_type !== "STOCK";
+  const creditThresholds = credit ? resolveCreditThresholds(credit, data?.config ?? null) : null;
+  const unsettledCreditOrders = credit?.unsettled_orders ?? [];
+  const showTestModeBanner = Boolean(credit && (credit.has_test_evidence || credit.test_mode));
   const positiveClaimsCashE4 = data ? sumPositiveOwnerCashE4(data.owners) : 0;
   const unassignedPos = data?.unassigned?.positions ?? [];
   const unassignedPosSummary = summarizeUnassignedPositions(unassignedPos);
@@ -112,6 +122,11 @@ export function AllocationsView({
               启用共享分账
             </Button>
           )}
+          {data.state === "DISABLED" && isCreditAcc && (
+            <Button size="sm" variant="primary" disabled={safeMode} onClick={() => onOpenAction("credit_enable")}>
+              启用两融共享分账
+            </Button>
+          )}
           {data.state === "ENABLING" && (
             <Button size="sm" variant="danger" disabled={safeMode} onClick={() => onOpenAction("cancel_enable")}>
               取消启用过渡
@@ -135,29 +150,61 @@ export function AllocationsView({
               <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("corp_action")}>
                 公司行为
               </Button>
-              <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("settle_order")}>
-                未决核销
-              </Button>
+              {credit ? (
+                <>
+                  <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("credit_caps")}>
+                    更新能力证据
+                  </Button>
+                  <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("credit_debt_owner")}>
+                    切换债务主
+                  </Button>
+                  <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("credit_fact")}>
+                    补录信用事实
+                  </Button>
+                  <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("credit_settle_order")}>
+                    信用单核销
+                  </Button>
+                </>
+              ) : (
+                <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("settle_order")}>
+                  未决核销
+                </Button>
+              )}
               <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("add_owner")}>
                 + 添加成员
               </Button>
-              <Button size="sm" variant="danger" disabled={safeMode} onClick={() => onOpenAction("disable")}>
-                停用共享分账
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={safeMode}
+                onClick={() => onOpenAction(credit ? "credit_disable" : "disable")}
+              >
+                {credit ? "停用两融共享" : "停用共享分账"}
               </Button>
             </>
           )}
         </div>
       )}
 
-      {data && data.state === "DISABLED" && isNonStock && (
+      {data && data.state === "DISABLED" && isNonStock && !isCreditAcc && (
         <div className="banner banner-warn">
-          当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账（仅普通股票账户 STOCK 可直接启用；两融共享分账默认关闭，须待 C5 实盘门禁核验后开放）。
+          当前账户类型为 {data.account_type}，暂不支持在页面启用共享分账。
         </div>
       )}
 
       {/* 两融共享概览与阻断清单（仅 CREDIT 账户显示，STOCK 保持 100% 不变） */}
-      {data && credit && (
+      {data && credit && creditThresholds && (
         <>
+          {showTestModeBanner && (
+            <div className="banner banner-danger">
+              <strong>受限测试凭证模式生效中（TEST）：</strong>
+              测试项：{(credit.test_evidence_fields ?? []).join(", ") || "存在测试假设"}；
+              最大融资额度 {fmtE4OrPending(credit.test_mode?.max_fin_limit_e4)} 元 · 单笔上限{" "}
+              {fmtE4OrPending(credit.test_mode?.max_order_notional_e4)} 元 · 到期时间{" "}
+              {formatEpochUs(credit.test_mode?.expires_us)}（到期自动阻断，请尽快补齐券商核验凭证）。
+            </div>
+          )}
+
           <div className="panel">
             <div className="panel-head">
               <span className="title">两融融资共享概览</span>
@@ -179,7 +226,9 @@ export function AllocationsView({
                   <strong className="b10-alloc-tile-val mono">
                     {fmtE4OrPending(credit.account.available_margin_e4)}
                   </strong>
-                  <span className="b10-alloc-tile-sub">能力版本 v{credit.caps_version}</span>
+                  <span className="b10-alloc-tile-sub">
+                    能力版本 v{credit.caps_version} · 流水模式 {creditFlowModeLabel(credit.flow_mode)}
+                  </span>
                 </div>
                 <div className="b10-alloc-tile">
                   <span className="b10-alloc-tile-label">账户维持担保比例</span>
@@ -187,15 +236,19 @@ export function AllocationsView({
                     {bpToPctLabel(credit.account.maintenance_ratio_bp)}
                   </strong>
                   <span className="b10-alloc-tile-sub">
-                    <Tag tone={maintRatioTone(credit.account.maintenance_ratio_bp)}>
-                      {credit.account.maintenance_ratio_bp === null
-                        ? "待核实"
-                        : credit.account.maintenance_ratio_bp < 15000
-                          ? "低于阻断线"
-                          : credit.account.maintenance_ratio_bp < 16000
-                            ? "预警区间"
-                            : "正常"}
-                    </Tag>
+                    <Tag
+                      tone={maintRatioTone(
+                        credit.account.maintenance_ratio_bp,
+                        creditThresholds.block_bp,
+                        creditThresholds.warn_bp,
+                      )}
+                    >
+                      {maintRatioLabel(credit.account.maintenance_ratio_bp, creditThresholds)}
+                    </Tag>{" "}
+                    <span className="muted mono">
+                      （紧 {bpToPctLabel(creditThresholds.emergency_bp)} / 阻 {bpToPctLabel(creditThresholds.block_bp)} / 警{" "}
+                      {bpToPctLabel(creditThresholds.warn_bp)}）
+                    </span>
                   </span>
                 </div>
                 <div className="b10-alloc-tile">
@@ -215,6 +268,9 @@ export function AllocationsView({
                       : "未指定"}
                   </span>
                 </div>
+              </div>
+              <div className="b10-hint mono">
+                快照键：{credit.snapshot_key ?? "待核实"} · 流水水位截止：{formatEpochUs(credit.flow_wm?.cutoff_us)}
               </div>
             </div>
           </div>
@@ -613,6 +669,80 @@ export function AllocationsView({
               </div>
             ) : (
               <div className="b10-hint">暂无未结清融资合约</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 未决信用单列表（仅 CREDIT 账户显示；支持直达补录事实与人工核销） */}
+      {data && credit && (
+        <div className="panel">
+          <div className="panel-head">
+            <span className="title">未决信用单 ({unsettledCreditOrders.length})</span>
+          </div>
+          <div className="panel-body">
+            {unsettledCreditOrders.length > 0 ? (
+              <div className="b10-table-scroll">
+                <table className="b10-table b10-table-sticky">
+                  <thead>
+                    <tr>
+                      <th>订单号</th>
+                      <th>归属策略</th>
+                      <th>股票代码</th>
+                      <th>业务类型</th>
+                      <th>状态 / 阶段</th>
+                      <th className="b10-num">成交 / 委托</th>
+                      <th className="b10-num">已证融资 / 扣款（元）</th>
+                      <th className="b10-num">未证明数量</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {unsettledCreditOrders.map((o) => (
+                      <tr key={o.order_uid}>
+                        <td className="mono">#{o.order_uid}</td>
+                        <td className="mono">
+                          {formatStrategyLabel(o.strategy_id, ownerNameBySid.get(o.strategy_id))}
+                        </td>
+                        <td className="mono">{o.symbol || "—"}</td>
+                        <td>{creditBizLabel(o.biz)}</td>
+                        <td className="mono">
+                          <Tag tone="warn">{o.credit_phase}</Tag> {o.state}
+                        </td>
+                        <td className="mono b10-num">
+                          {o.biz === "DIRECT_REPAY"
+                            ? `${fmtE4OrPending(o.amount_e4)} 元`
+                            : `${fmtInt(o.filled_qty)} / ${fmtInt(o.qty)}`}
+                        </td>
+                        <td className="mono b10-num">
+                          {fmtE4(o.proved_financed_e4)} / {fmtE4(o.proved_debit_e4)}
+                        </td>
+                        <td className="mono b10-num">{fmtInt(o.unproven_qty)}</td>
+                        <td>
+                          <div className="b10-actions">
+                            <Button
+                              size="sm"
+                              disabled={safeMode}
+                              onClick={() => onOpenAction("credit_fact", { orderUid: o.order_uid })}
+                            >
+                              补录事实
+                            </Button>
+                            <Button
+                              size="sm"
+                              disabled={safeMode}
+                              onClick={() => onOpenAction("credit_settle_order", { orderUid: o.order_uid })}
+                            >
+                              人工核销
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="b10-hint">暂无未决信用单</div>
             )}
           </div>
         </div>

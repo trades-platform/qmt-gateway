@@ -2,7 +2,13 @@
 
 import { useState, type FormEvent, type ReactNode } from "react";
 
-import { allocationsApi, type AccountAllocationsResp, type FreezeReason } from "../../api/allocations";
+import {
+  allocationsApi,
+  type AccountAllocationsResp,
+  type CreditEvidenceClass,
+  type CreditTestModeView,
+  type FreezeReason,
+} from "../../api/allocations";
 import { newRequestId, strategiesApi, type FeeScheduleView } from "../../api/strategies";
 import { fmtE4 } from "../../lib/format";
 import { Button } from "../../ui/Button";
@@ -10,19 +16,24 @@ import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
 import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
+import { CreditCapsEditorTable, CreditEnableWizard } from "./CreditEnableWizard";
 import {
+  buildCreditCapsPayload,
   buildOwnerSelectOptions,
   computeBatchTargetPlan,
+  computeTestModeExpiresUs,
   computeTotalCostE4,
   creditBlockReasonLabel,
   e4ToYuanInput,
   executeBatchTransfers,
   formatFeeScheduleOption,
+  initCreditCapDrafts,
   signedYuanToE4,
   UNASSIGNED_OWNER,
   wanToPpm,
   yuanToE4,
   type BatchRowExecResult,
+  type CreditCapDraftRow,
 } from "./helpers";
 
 export type AllocDialogKind =
@@ -37,7 +48,13 @@ export type AllocDialogKind =
   | "adjust"
   | "corp_action"
   | "unfreeze"
+  | "credit_enable"
+  | "credit_caps"
+  | "credit_debt_owner"
+  | "credit_disable"
   | "credit_unblock"
+  | "credit_fact"
+  | "credit_settle_order"
   | "settle_order"
   | "reconcile"
   | "fee_schedule";
@@ -53,6 +70,7 @@ export interface AllocActionDialogProps {
     reason?: FreezeReason;
     creditReason?: string;
     creditScopeKey?: string;
+    orderUid?: number;
   };
   initialError?: string | null;
   onClose: () => void;
@@ -71,7 +89,13 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   adjust: "人工账本调整 (ADJUST)",
   corp_action: "公司行为分配 (CORP_ACTION)",
   unfreeze: "按原因显式解冻 (UNFREEZE)",
+  credit_enable: "启用两融共享分账",
+  credit_caps: "更新两融能力证据 (CAS)",
+  credit_debt_owner: "切换融资债务主 (CAS)",
+  credit_disable: "停用两融共享分账",
   credit_unblock: "解除两融阻断 (CAS)",
+  credit_fact: "补录信用事实 (CAS)",
+  credit_settle_order: "信用未决单人工核销 (CAS)",
   settle_order: "未决订单人工核销 (SETTLE_ORDER)",
   reconcile: "触发账户全量对账",
   fee_schedule: "创建费率模板",
@@ -119,9 +143,27 @@ export function AllocActionDialog({
   const [bonusDen, setBonusDen] = useState("1");
   const [divYuan, setDivYuan] = useState("0");
   const [freezeReason, setFreezeReason] = useState<FreezeReason>(preset?.reason ?? "MANUAL");
-  const [orderUid, setOrderUid] = useState("");
+  const [orderUid, setOrderUid] = useState(preset?.orderUid !== undefined ? String(preset.orderUid) : "");
   const [manualQty, setManualQty] = useState("0");
   const [manualAmtYuan, setManualAmtYuan] = useState("0");
+
+  // E4 CREDIT management dialog states
+  const [capDrafts, setCapDrafts] = useState<Record<string, CreditCapDraftRow>>(() =>
+    initCreditCapDrafts({ existingCaps: alloc?.credit?.caps ?? null }),
+  );
+  const [capTestMaxFinYuan, setCapTestMaxFinYuan] = useState(() =>
+    alloc?.credit?.test_mode ? e4ToYuanInput(alloc.credit.test_mode.max_fin_limit_e4) : "10000",
+  );
+  const [capTestMaxOrderYuan, setCapTestMaxOrderYuan] = useState(() =>
+    alloc?.credit?.test_mode ? e4ToYuanInput(alloc.credit.test_mode.max_order_notional_e4) : "5000",
+  );
+  const [capTestDays, setCapTestDays] = useState("7");
+  const [newDebtOwner, setNewDebtOwner] = useState<string>(alloc?.credit?.debt_owner ?? "");
+  const [factKey, setFactKey] = useState("");
+  const [factKind, setFactKind] = useState("REPAY");
+  const [factCloseKey, setFactCloseKey] = useState("");
+  const [factSourceJson, setFactSourceJson] = useState("{}");
+  const [factLegsJson, setFactLegsJson] = useState("[]");
 
   // Fee schedule fields（前端按万分之几 / 元展示，提交时精确换算为 ppm / e4）
   const [commWan, setCommWan] = useState("2.5");
@@ -131,6 +173,17 @@ export function AllocActionDialog({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
+
+  if (kind === "credit_enable") {
+    return (
+      <CreditEnableWizard
+        accountId={accountId}
+        feeSchedules={feeSchedules}
+        onClose={onClose}
+        onDone={onDone}
+      />
+    );
+  }
 
   const hasCredit = Boolean(alloc?.credit);
   const ownerOptions = buildOwnerSelectOptions(alloc?.owners ?? [], [fromOwner, toOwner]);
@@ -214,8 +267,66 @@ export function AllocActionDialog({
   const parsedManualAmtE4 = kind === "settle_order" ? yuanToE4(manualAmtYuan) : null;
   const settleOrderValid = kind !== "settle_order" || parsedManualAmtE4 !== null;
 
+  const parsedCapDays = Number.parseInt(capTestDays, 10);
+  const capTestExpUs = computeTestModeExpiresUs(parsedCapDays);
+  const capDaysValid = capTestExpUs !== null;
+  const builtCapUpdate =
+    kind === "credit_caps" ? buildCreditCapsPayload(capDrafts, { testExpiresUs: capTestExpUs }) : null;
+  const capTestMaxFinE4 =
+    kind === "credit_caps" && builtCapUpdate?.hasTestEvidence ? yuanToE4(capTestMaxFinYuan) : null;
+  const capTestMaxOrderE4 =
+    kind === "credit_caps" && builtCapUpdate?.hasTestEvidence ? yuanToE4(capTestMaxOrderYuan) : null;
+  const creditCapsValid =
+    kind !== "credit_caps" ||
+    (builtCapUpdate !== null &&
+      builtCapUpdate.errors.length === 0 &&
+      (!builtCapUpdate.hasTestEvidence ||
+        (capTestMaxFinE4 !== null &&
+          capTestMaxFinE4 > 0 &&
+          capTestMaxOrderE4 !== null &&
+          capTestMaxOrderE4 > 0 &&
+          capDaysValid)));
+
+  let factJsonError: string | null = null;
+  let parsedFactSource: Record<string, unknown> = {};
+  let parsedFactLegs: Array<Record<string, unknown>> = [];
+  if (kind === "credit_fact" || kind === "credit_settle_order") {
+    try {
+      const s = JSON.parse(factSourceJson.trim() || "{}");
+      if (typeof s !== "object" || s === null || Array.isArray(s)) {
+        factJsonError = "source 必须为 JSON 对象";
+      } else {
+        parsedFactSource = s as Record<string, unknown>;
+      }
+    } catch {
+      factJsonError = "source JSON 格式非法";
+    }
+    if (!factJsonError) {
+      try {
+        const l = JSON.parse(factLegsJson.trim() || "[]");
+        if (!Array.isArray(l)) {
+          factJsonError = "legs 必须为 JSON 数组";
+        } else {
+          parsedFactLegs = l as Array<Record<string, unknown>>;
+        }
+      } catch {
+        factJsonError = "legs JSON 格式非法";
+      }
+    }
+  }
+  const creditFactValid =
+    kind !== "credit_fact" || (!factJsonError && factKey.trim().length > 0 && factKind.trim().length > 0);
+  const creditSettleValid =
+    kind !== "credit_settle_order" || (!factJsonError && /^\d+$/.test(orderUid.trim()) && Number(orderUid) > 0);
+
   const needsConfirmAcc = kind !== "fee_schedule";
-  const needsNote = kind === "adjust" || kind === "settle_order" || kind === "unfreeze" || kind === "credit_unblock";
+  const needsNote =
+    kind === "adjust" ||
+    kind === "settle_order" ||
+    kind === "unfreeze" ||
+    kind === "credit_unblock" ||
+    kind === "credit_fact" ||
+    kind === "credit_settle_order";
   const enableBlockedByAccountType =
     kind === "enable" && alloc?.account_type !== undefined && alloc.account_type !== "STOCK";
   const canSubmit =
@@ -229,7 +340,10 @@ export function AllocActionDialog({
     feeScheduleValid &&
     adjustValid &&
     corpActionValid &&
-    settleOrderValid;
+    settleOrderValid &&
+    creditCapsValid &&
+    creditFactValid &&
+    creditSettleValid;
 
   const mv = alloc?.members_version ?? 0;
 
@@ -405,6 +519,76 @@ export function AllocActionDialog({
           note: note.trim(),
           actor,
         });
+      } else if (kind === "credit_caps" && builtCapUpdate) {
+        const expUs = builtCapUpdate.hasTestEvidence ? computeTestModeExpiresUs(parsedCapDays) : null;
+        const freshBuilt = buildCreditCapsPayload(capDrafts, { testExpiresUs: expUs });
+        const tm: CreditTestModeView | null =
+          freshBuilt.hasTestEvidence && expUs !== null
+            ? {
+                max_fin_limit_e4: capTestMaxFinE4 ?? 0,
+                max_order_notional_e4: capTestMaxOrderE4 ?? 0,
+                expires_us: expUs,
+              }
+            : null;
+        await allocationsApi.creditUpdateCaps(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          expected_caps_version: alloc?.credit?.caps_version ?? 0,
+          caps: freshBuilt.caps,
+          test_mode: tm,
+          actor,
+          note: note.trim() || null,
+        });
+      } else if (kind === "credit_debt_owner") {
+        await allocationsApi.creditSwitchDebtOwner(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          new_debt_owner: newDebtOwner.trim() || null,
+          expected_risk_rev: alloc?.credit?.risk_rev ?? null,
+          expected_snapshot_key: alloc?.credit?.snapshot_key ?? null,
+          actor,
+          note: note.trim(),
+        });
+      } else if (kind === "credit_disable") {
+        await allocationsApi.creditDisable(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          expected_members_version: mv,
+          confirm_traders: confirmTraders
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          actor,
+        });
+      } else if (kind === "credit_fact") {
+        await allocationsApi.creditRecordFact(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          fact_key: factKey.trim(),
+          kind: factKind.trim(),
+          note: note.trim(),
+          order_uid: orderUid.trim() ? Number(orderUid) : null,
+          source: parsedFactSource,
+          legs: parsedFactLegs,
+          close_contract_key: factCloseKey.trim() || null,
+          expected_risk_rev: alloc?.credit?.risk_rev ?? null,
+          expected_snapshot_key: alloc?.credit?.snapshot_key ?? null,
+          actor,
+        });
+      } else if (kind === "credit_settle_order") {
+        await allocationsApi.creditSettleOrder(accountId, {
+          confirm_account_id: confirmAcc,
+          request_id: reqId,
+          order_uid: Number(orderUid),
+          note: note.trim(),
+          fact_key: factKey.trim() || null,
+          source: parsedFactSource,
+          legs: parsedFactLegs,
+          close_contract_key: factCloseKey.trim() || null,
+          expected_risk_rev: alloc?.credit?.risk_rev ?? null,
+          expected_snapshot_key: alloc?.credit?.snapshot_key ?? null,
+          actor,
+        });
       } else if (kind === "settle_order") {
         await allocationsApi.settleOrder(accountId, {
           confirm_account_id: confirmAcc,
@@ -433,7 +617,7 @@ export function AllocActionDialog({
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className={kind === "batch_target" ? "modal b10-modal-wide" : "modal"}>
+      <div className={kind === "batch_target" || kind === "credit_caps" ? "modal b10-modal-wide" : "modal"}>
         <div className="modal-head">
           <span className="title">
             {DIALOG_TITLES[kind]} · {accountId}
@@ -825,6 +1009,230 @@ export function AllocActionDialog({
               </div>
               <div className="b10-hint">
                 解除阻断走管理锁 + 风险版本 CAS（当前 v{alloc?.credit?.risk_rev ?? 0}），不受现有阻断拦截；重启不会自动清除任何阻断。
+              </div>
+            </>
+          )}
+
+          {kind === "credit_caps" && (
+            <>
+              <div className="b10-hint">
+                更新能力证据走管理锁 + 能力版本 CAS（当前 v{alloc?.credit?.caps_version ?? 0}），严禁在此切换启用开关（请通过启用/停用生命周期操作）。
+              </div>
+              <CreditCapsEditorTable
+                drafts={capDrafts}
+                onChange={(field, patch) =>
+                  setCapDrafts((prev) => ({
+                    ...prev,
+                    [field]: {
+                      ...(prev[field] ?? {
+                        field,
+                        valueStr: "",
+                        evidenceClass: "BROKER" as CreditEvidenceClass,
+                        evidenceKey: "",
+                        validUntilDate: "",
+                      }),
+                      ...patch,
+                    },
+                  }))
+                }
+              />
+              {builtCapUpdate && builtCapUpdate.errors.length > 0 && (
+                <div className="banner banner-danger">
+                  <ul className="b10-list">
+                    {builtCapUpdate.errors.map((e, i) => (
+                      <li key={i}>{e}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {builtCapUpdate?.hasTestEvidence && (
+                <div className="b10-grid-2">
+                  <label className="b10-field">
+                    <span>测试模式最大融资额度（元）</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={capTestMaxFinYuan}
+                      onChange={(e) => setCapTestMaxFinYuan(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="b10-field">
+                    <span>测试模式单笔委托上限（元）</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={capTestMaxOrderYuan}
+                      onChange={(e) => setCapTestMaxOrderYuan(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="b10-field">
+                    <span>测试模式有效期（天，1–7 天）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={7}
+                      value={capTestDays}
+                      onChange={(e) => setCapTestDays(e.target.value)}
+                      required
+                    />
+                  </label>
+                </div>
+              )}
+            </>
+          )}
+
+          {kind === "credit_debt_owner" && (
+            <>
+              <label className="b10-field">
+                <span>目标融资债务主（S1 单主体模式）</span>
+                <select
+                  aria-label="目标融资债务主"
+                  value={newDebtOwner}
+                  onChange={(e) => setNewDebtOwner(e.target.value)}
+                >
+                  <option value="">清空债务主（无融资主体）</option>
+                  {(alloc?.owners ?? [])
+                    .filter((o) => o.state === "ACTIVE")
+                    .map((o) => (
+                      <option key={o.owner} value={o.owner}>
+                        {formatStrategyLabel(o.owner, o.display_name)}
+                      </option>
+                    ))}
+                </select>
+                <span className="b10-hint">
+                  切换前原债务主须已清零融资额度、未结清合约及未决信用单（管理锁 + 风险版本 CAS 当前 v{alloc?.credit?.risk_rev ?? 0}）。
+                </span>
+              </label>
+            </>
+          )}
+
+          {kind === "credit_disable" && (
+            <>
+              <div className="banner banner-warn">
+                停用两融共享分账前须确保：无未结清融资合约、各成员融资额度为 0、无未决信用单且无持锁操作。停用后两融共享开关将原子关闭。
+              </div>
+              <label className="b10-field">
+                <span>停用后仍具交易权策略确认列表 (confirm_traders，逗号分隔，须精确匹配)</span>
+                <input type="text" value={confirmTraders} onChange={(e) => setConfirmTraders(e.target.value)} />
+              </label>
+            </>
+          )}
+
+          {kind === "credit_fact" && (
+            <>
+              <div className="b10-grid-2">
+                <label className="b10-field">
+                  <span>事实幂等键 (fact_key，必填)</span>
+                  <input
+                    type="text"
+                    placeholder="如 manual_repay:101"
+                    value={factKey}
+                    onChange={(e) => setFactKey(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="b10-field">
+                  <span>事实类型 (kind)</span>
+                  <select aria-label="信用事实类型" value={factKind} onChange={(e) => setFactKind(e.target.value)}>
+                    <option value="REPAY">还款归因 (REPAY)</option>
+                    <option value="OPEN">开仓合约 (OPEN)</option>
+                    <option value="INTEREST_ACCRUE">计息 (INTEREST_ACCRUE)</option>
+                    <option value="INTEREST_DEBIT">付息扣款 (INTEREST_DEBIT)</option>
+                    <option value="CORRECTION">人工冲正 (CORRECTION)</option>
+                    <option value="MANUAL_EVIDENCE">人工凭证 (MANUAL_EVIDENCE)</option>
+                    <option value="CLOSE">关闭合约 (CLOSE)</option>
+                    <option value="DEBIT">资金扣款 (DEBIT)</option>
+                    <option value="NOT_EXEC">未执行证明 (NOT_EXEC)</option>
+                  </select>
+                </label>
+                <label className="b10-field">
+                  <span>关联订单号 (order_uid，可选)</span>
+                  <input type="number" value={orderUid} onChange={(e) => setOrderUid(e.target.value)} />
+                </label>
+                <label className="b10-field">
+                  <span>同步关闭合约编号 (close_contract_key，可选)</span>
+                  <input
+                    type="text"
+                    placeholder="如 K-27-1"
+                    value={factCloseKey}
+                    onChange={(e) => setFactCloseKey(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="b10-field">
+                <span>来源说明 JSON (source)</span>
+                <textarea
+                  rows={2}
+                  className="mono"
+                  value={factSourceJson}
+                  onChange={(e) => setFactSourceJson(e.target.value)}
+                />
+              </label>
+              <label className="b10-field">
+                <span>分录明细 JSON 数组 (legs)</span>
+                <textarea
+                  rows={3}
+                  className="mono"
+                  value={factLegsJson}
+                  onChange={(e) => setFactLegsJson(e.target.value)}
+                />
+              </label>
+              {factJsonError && <span className="b10-hint warn">{factJsonError}</span>}
+              <div className="b10-hint">
+                管理锁或同单订单锁保护 + 风险版本 CAS（当前 v{alloc?.credit?.risk_rev ?? 0}），全程留存审计日志。
+              </div>
+            </>
+          )}
+
+          {kind === "credit_settle_order" && (
+            <>
+              <div className="b10-grid-2">
+                <label className="b10-field">
+                  <span>订单号 (order_uid，必填)</span>
+                  <input type="number" value={orderUid} onChange={(e) => setOrderUid(e.target.value)} required />
+                </label>
+                <label className="b10-field">
+                  <span>核销幂等键 (fact_key，留空自动生成)</span>
+                  <input
+                    type="text"
+                    placeholder="可选"
+                    value={factKey}
+                    onChange={(e) => setFactKey(e.target.value)}
+                  />
+                </label>
+                <label className="b10-field">
+                  <span>同步关闭合约编号 (close_contract_key，可选)</span>
+                  <input
+                    type="text"
+                    placeholder="如 K-27-1"
+                    value={factCloseKey}
+                    onChange={(e) => setFactCloseKey(e.target.value)}
+                  />
+                </label>
+              </div>
+              <label className="b10-field">
+                <span>附加来源 JSON (source，可选)</span>
+                <textarea
+                  rows={2}
+                  className="mono"
+                  value={factSourceJson}
+                  onChange={(e) => setFactSourceJson(e.target.value)}
+                />
+              </label>
+              <label className="b10-field">
+                <span>终结分录 JSON 数组 (legs，可选)</span>
+                <textarea
+                  rows={2}
+                  className="mono"
+                  value={factLegsJson}
+                  onChange={(e) => setFactLegsJson(e.target.value)}
+                />
+              </label>
+              {factJsonError && <span className="b10-hint warn">{factJsonError}</span>}
+              <div className="b10-hint">
+                校验可核销条件后写入 FINAL 事实并释放订单单飞锁（风险版本 CAS 当前 v{alloc?.credit?.risk_rev ?? 0}）。
               </div>
             </>
           )}

@@ -1,6 +1,13 @@
 /* 共享账户分账前端纯函数辅助：元↔e4 精确字符串转换、正向认领守恒汇总、成员下拉项、批量目标划拨计划。 */
 
-import type { AllocOwnerView, AllocUnassignedPosView } from "../../api/allocations";
+import type {
+  AllocCreditSummaryView,
+  AllocOwnerView,
+  AllocUnassignedPosView,
+  CreditEvidenceClass,
+  CreditPreflightSuggestedCap,
+  CreditThresholdsView,
+} from "../../api/allocations";
 import type { FeeScheduleView } from "../../api/strategies";
 import { fmtE4 } from "../../lib/format";
 import { formatStrategyLabel } from "../strategies/helpers";
@@ -8,6 +15,41 @@ import { formatStrategyLabel } from "../strategies/helpers";
 export const UNASSIGNED_OWNER = "UNASSIGNED";
 export const UNASSIGNED_OPTION_LABEL = "未归属余量（手工/新入金）";
 export const CREDIT_PENDING_LABEL = "待核实";
+
+export const CREDIT_ENABLE_ACK_BROKER = "确认启用两融共享分账";
+export const CREDIT_ENABLE_ACK_TEST = "确认以测试凭证启用两融共享分账";
+
+export const DEFAULT_CREDIT_THRESHOLDS: CreditThresholdsView = {
+  block_bp: 15000,
+  emergency_bp: 13000,
+  warn_bp: 16000,
+  margin_bp_default: 10000,
+  buffer_e4: 0,
+  due_warn_days: 7,
+};
+
+/** 从后端两融摘要（或 config.credit）解析维持担保比例阈值（修复 C4b N1，缺失时安全回退默认四线）。 */
+export function resolveCreditThresholds(
+  credit?: Pick<AllocCreditSummaryView, "thresholds"> | null,
+  config?: Record<string, unknown> | null,
+): CreditThresholdsView {
+  const src =
+    credit?.thresholds ??
+    (config && typeof config.credit === "object" && config.credit !== null
+      ? (config.credit as Partial<CreditThresholdsView>)
+      : null);
+  if (!src) return DEFAULT_CREDIT_THRESHOLDS;
+  const pick = (v: unknown, fb: number): number =>
+    typeof v === "number" && Number.isSafeInteger(v) ? v : fb;
+  return {
+    block_bp: pick(src.block_bp, DEFAULT_CREDIT_THRESHOLDS.block_bp),
+    emergency_bp: pick(src.emergency_bp, DEFAULT_CREDIT_THRESHOLDS.emergency_bp),
+    warn_bp: pick(src.warn_bp, DEFAULT_CREDIT_THRESHOLDS.warn_bp),
+    margin_bp_default: pick(src.margin_bp_default, DEFAULT_CREDIT_THRESHOLDS.margin_bp_default),
+    buffer_e4: pick(src.buffer_e4, DEFAULT_CREDIT_THRESHOLDS.buffer_e4),
+    due_warn_days: pick(src.due_warn_days, DEFAULT_CREDIT_THRESHOLDS.due_warn_days),
+  };
+}
 
 /** 维保基点（bp，10000 = 100.00%）→ 中文百分比文案；未知或非安全整数返回「待核实」（纯整数运算，无浮点误差）。 */
 export function bpToPctLabel(bp: number | null | undefined): string {
@@ -32,8 +74,8 @@ export function fmtE4OrPending(v: number | null | undefined, dp = 2): string {
 /** 四线维持担保比例色阶（< blockBp 危险红，< warnBp 预警黄，>= warnBp 正常绿，未知灰）。 */
 export function maintRatioTone(
   bp: number | null | undefined,
-  blockBp = 15000,
-  warnBp = 16000,
+  blockBp = DEFAULT_CREDIT_THRESHOLDS.block_bp,
+  warnBp = DEFAULT_CREDIT_THRESHOLDS.warn_bp,
 ): "ok" | "warn" | "danger" | "unknown" {
   if (bp === null || bp === undefined || !Number.isSafeInteger(bp)) {
     return "unknown";
@@ -41,6 +83,419 @@ export function maintRatioTone(
   if (bp < blockBp) return "danger";
   if (bp < warnBp) return "warn";
   return "ok";
+}
+
+/** 四线维持担保比例中文状态文案（按配置 emergency_bp / block_bp / warn_bp 判定）。 */
+export function maintRatioLabel(
+  bp: number | null | undefined,
+  thresholds: Pick<CreditThresholdsView, "emergency_bp" | "block_bp" | "warn_bp"> = DEFAULT_CREDIT_THRESHOLDS,
+): string {
+  if (bp === null || bp === undefined || !Number.isSafeInteger(bp)) {
+    return CREDIT_PENDING_LABEL;
+  }
+  if (bp < thresholds.emergency_bp) return "跌破紧急线";
+  if (bp < thresholds.block_bp) return "低于阻断线";
+  if (bp < thresholds.warn_bp) return "预警区间";
+  return "正常";
+}
+
+/** 微秒时间戳 → 可读本地时间文案，空值或非法值返回「待核实」。 */
+export function formatEpochUs(us: number | null | undefined): string {
+  if (us === null || us === undefined || !Number.isFinite(us) || us <= 0) {
+    return CREDIT_PENDING_LABEL;
+  }
+  const d = new Date(Math.trunc(us / 1000));
+  if (Number.isNaN(d.getTime())) return CREDIT_PENDING_LABEL;
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const CREDIT_PREFLIGHT_BLOCKER_ZH: Record<string, string> = {
+  AGENT_OFFLINE: "交易端（Agent）未在线",
+  SNAPSHOT_NOT_VALID: "未获取到有效两融夹读快照（请先执行全量对账）",
+  SLO_PRESENT: "账户存在融券负债或融券业务",
+  BROKER_DEBT_NONZERO: "券商账户当前仍有未结清融资负债或未平合约（仅支持零负债启用）",
+  ACCOUNT_NOT_IDLE: "账户存在在途委托或未证明成交数量",
+  ALREADY_ACTIVE: "账户已启用共享分账",
+  ALREADY_ENABLING: "账户正处于启用过渡状态",
+  ALREADY_DISABLING: "账户正处于停用过渡状态",
+};
+
+export function creditPreflightBlockerLabel(code: string): string {
+  return CREDIT_PREFLIGHT_BLOCKER_ZH[code] ? `${CREDIT_PREFLIGHT_BLOCKER_ZH[code]}（${code}）` : code;
+}
+
+const CREDIT_BIZ_ZH: Record<string, string> = {
+  MARGIN_BUY: "融资买入 (27)",
+  SELL_TO_REPAY: "卖券还款 (31)",
+  DIRECT_REPAY: "直接还款 (32)",
+  COLLATERAL_BUY: "担保品买入 (33)",
+  COLLATERAL_SELL: "担保品卖出 (34)",
+};
+
+export function creditBizLabel(biz: string): string {
+  return CREDIT_BIZ_ZH[biz] ?? biz;
+}
+
+export function creditFlowModeLabel(mode: string | null | undefined): string {
+  if (mode === "snapshot_diff") return "夹读快照差分 (snapshot_diff)";
+  if (mode === "broker_flow") return "券商实时流水 (broker_flow)";
+  return mode ? mode : CREDIT_PENDING_LABEL;
+}
+
+export function creditSnapshotStatusLabel(status: string): string {
+  if (status === "VALID") return "有效 (VALID)";
+  if (status === "RETRY") return "待重试 (RETRY)";
+  if (status === "BLOCK") return "阻断 (BLOCK)";
+  return status;
+}
+
+const MAX_TEST_MODE_MS = 7 * 86_400_000;
+const CLOCK_SKEW_MARGIN_MS = 60_000;
+
+/** 计算测试模式到期时间（微秒），7 天上限预留 60 秒时钟偏移余量避免服务端边界拒绝。 */
+export function computeTestModeExpiresUs(days: number, nowMs = Date.now()): number | null {
+  if (!Number.isInteger(days) || days < 1 || days > 7) return null;
+  const deltaMs = Math.min(days * 86_400_000, MAX_TEST_MODE_MS - CLOCK_SKEW_MARGIN_MS);
+  return (nowMs + deltaMs) * 1000;
+}
+
+const CREDIT_CAP_SOURCE_ZH: Record<string, string> = {
+  AUTO: "自动读取",
+  RULE: "架构规则",
+  DEFAULT_CONSERVATIVE: "保守默认",
+  OPERATOR: "人工核验",
+};
+
+export function creditCapSourceLabel(src: string): string {
+  return CREDIT_CAP_SOURCE_ZH[src] ?? src;
+}
+
+export interface CreditCapMeta {
+  field: string;
+  vc: string;
+  label: string;
+  kind: "select" | "bool" | "number" | "int" | "text";
+  requiredForS1: boolean;
+  options?: ReadonlyArray<{ value: string; label: string }>;
+  hint: string;
+}
+
+export const CREDIT_CAP_META: readonly CreditCapMeta[] = [
+  {
+    field: "cash_formula",
+    vc: "VC-1",
+    label: "自有资金口径",
+    kind: "select",
+    requiredForS1: true,
+    options: [
+      { value: "available", label: "仅可用资金（保守）" },
+      { value: "available_plus_frozen", label: "可用资金 + 冻结资金" },
+    ],
+    hint: "实盘确认券商可用资金是否已扣减在途冻结。",
+  },
+  {
+    field: "cash_flow_atomic",
+    vc: "VC-1",
+    label: "资金流水与资产原子一致",
+    kind: "bool",
+    requiredForS1: false,
+    hint: "夹读快照差分模式下强制关闭（否）。",
+  },
+  {
+    field: "asset_trade_atomic",
+    vc: "VC-2",
+    label: "成交与资产快照原子一致",
+    kind: "bool",
+    requiredForS1: false,
+    hint: "保守关闭（否）时对已成交未落账部分做保守扣减。",
+  },
+  {
+    field: "maint_scale_verified",
+    vc: "VC-2",
+    label: "维持担保比例量纲系数",
+    kind: "number",
+    requiredForS1: true,
+    hint: "1.0 表示倍数值（如 2.50 = 250%），0.01 表示百分数（如 250）。",
+  },
+  {
+    field: "maint_zero_debt_sentinel_bp",
+    vc: "VC-2",
+    label: "零负债维保哨兵值（基点，可选）",
+    kind: "int",
+    requiredForS1: false,
+    hint: "零负债时柜台返回的哨兵值（如无留空）。",
+  },
+  {
+    field: "margin_ratio_source",
+    vc: "VC-3",
+    label: "保证金比例来源（可选）",
+    kind: "text",
+    requiredForS1: false,
+    hint: "填 broker 或核验口径，未核验时按 100% 保证金保守拦截 27。",
+  },
+  {
+    field: "debt_includes_interest",
+    vc: "VC-4",
+    label: "券商总负债口径是否含利息",
+    kind: "bool",
+    requiredForS1: true,
+    hint: "须核对柜台 total_debt 与未结清合约本息合计一致。",
+  },
+  {
+    field: "auto_repay_34",
+    vc: "VC-5",
+    label: "担保品卖出 (34) 自动抵债行为（可选）",
+    kind: "select",
+    requiredForS1: false,
+    options: [
+      { value: "", label: "未核验（暂不放行 34）" },
+      { value: "NEVER", label: "从不自动抵债（放行 34）" },
+      { value: "ALWAYS", label: "总是自动抵债（拦截 34）" },
+      { value: "CONDITIONAL", label: "条件自动抵债（拦截 34）" },
+    ],
+    hint: "仅确认 NEVER 后才允许普通担保品卖出（34）。",
+  },
+  {
+    field: "contract_link_key",
+    vc: "VC-6a",
+    label: "合约归因关联键",
+    kind: "text",
+    requiredForS1: true,
+    hint: "默认 single_flight（单飞锁确定性归因）。",
+  },
+  {
+    field: "repay_cash_encoding",
+    vc: "VC-7",
+    label: "直接还款 (32) 金额编码方式",
+    kind: "text",
+    requiredForS1: true,
+    hint: "须与下单配置 orders.direct_repay_encoding 一致。",
+  },
+  {
+    field: "fee_mode",
+    vc: "VC-8",
+    label: "融资买入费用归属（可选）",
+    kind: "select",
+    requiredForS1: false,
+    options: [
+      { value: "", label: "未核验" },
+      { value: "CASH", label: "自有现金扣费 (CASH)" },
+      { value: "FINANCED", label: "计入融资本金 (FINANCED)" },
+    ],
+    hint: "核实融资买入佣金/规费是从自有资金扣除还是计入负债。",
+  },
+  {
+    field: "repay_sell_order",
+    vc: "VC-9",
+    label: "卖券还款 (31) 冲减顺序（可选）",
+    kind: "text",
+    requiredForS1: false,
+    hint: "例如 FIFO；若已核验 VC-7 则此项可留空。",
+  },
+  {
+    field: "flow_mode",
+    vc: "VC-10",
+    label: "流水监测模式",
+    kind: "select",
+    requiredForS1: true,
+    options: [
+      { value: "snapshot_diff", label: "夹读快照差分 (snapshot_diff)" },
+      { value: "broker_flow", label: "券商实时流水 (broker_flow)" },
+    ],
+    hint: "生产默认采用夹读快照差分模式。",
+  },
+  {
+    field: "flow_retention_days",
+    vc: "VC-10",
+    label: "对账流水保留天数",
+    kind: "int",
+    requiredForS1: true,
+    hint: "必须为正整数（默认 30 天）。",
+  },
+  {
+    field: "external_identify",
+    vc: "VC-11",
+    label: "支持识别外部挂撤单",
+    kind: "bool",
+    requiredForS1: true,
+    hint: "启用后可按备注前缀识别非本网关外部委托。",
+  },
+  {
+    field: "exclusive_broker_entry",
+    vc: "VC-11",
+    label: "独占交易入口声明",
+    kind: "bool",
+    requiredForS1: true,
+    hint: "声明该账户仅通过本网关交易，不在券商客户端手工操作。",
+  },
+  {
+    field: "recovery_retention_days",
+    vc: "VC-12",
+    label: "故障恢复补核窗口天数",
+    kind: "int",
+    requiredForS1: true,
+    hint: "必须为正整数（默认 30 天）。",
+  },
+];
+
+export interface CreditCapDraftRow {
+  field: string;
+  valueStr: string;
+  evidenceClass: CreditEvidenceClass;
+  evidenceKey: string;
+  validUntilDate: string; // YYYY-MM-DD（留空表示不设单独到期日；TEST 项自动对齐 test_mode.expires_us）
+}
+
+function capValueToStr(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "boolean") return val ? "true" : "false";
+  return String(val);
+}
+
+/** 从预检 suggested_caps 或现有 caps_json 构造向导/编辑器的初始能力凭证草稿。 */
+export function initCreditCapDrafts(opts: {
+  suggested?: Record<string, CreditPreflightSuggestedCap> | null;
+  existingCaps?: Record<string, unknown> | null;
+  defaultEvidenceKey?: string;
+}): Record<string, CreditCapDraftRow> {
+  const out: Record<string, CreditCapDraftRow> = {};
+  const fallbackKey = opts.defaultEvidenceKey ?? "broker-check-01";
+  for (const meta of CREDIT_CAP_META) {
+    const ex = opts.existingCaps?.[meta.field];
+    if (ex && typeof ex === "object" && "value" in ex) {
+      const rec = ex as Record<string, unknown>;
+      const vu = typeof rec.valid_until === "number" && rec.valid_until > 0
+        ? new Date(Math.trunc(rec.valid_until / 1000)).toISOString().slice(0, 10)
+        : "";
+      out[meta.field] = {
+        field: meta.field,
+        valueStr: capValueToStr(rec.value),
+        evidenceClass: rec.evidence_class === "TEST" ? "TEST" : "BROKER",
+        evidenceKey: typeof rec.evidence_key === "string" ? rec.evidence_key : fallbackKey,
+        validUntilDate: vu,
+      };
+      continue;
+    }
+    const sug = opts.suggested?.[meta.field];
+    const vStr = sug ? capValueToStr(sug.value) : "";
+    out[meta.field] = {
+      field: meta.field,
+      valueStr: vStr,
+      evidenceClass: "BROKER",
+      evidenceKey: vStr !== "" ? fallbackKey : "",
+      validUntilDate: "",
+    };
+  }
+  return out;
+}
+
+export interface BuiltCreditCapsResult {
+  caps: Record<string, unknown>;
+  hasTestEvidence: boolean;
+  testFields: string[];
+  errors: string[];
+}
+
+/** 将能力草稿序列化为后端可接受的 caps 对象（用于 POST /credit/enable 或 PUT /credit/caps，绝不写入 credit_enabled）。 */
+export function buildCreditCapsPayload(
+  drafts: Readonly<Record<string, CreditCapDraftRow>>,
+  opts: { testExpiresUs?: number | null } = {},
+): BuiltCreditCapsResult {
+  const caps: Record<string, unknown> = {};
+  const testFields: string[] = [];
+  const errors: string[] = [];
+
+  for (const meta of CREDIT_CAP_META) {
+    const row = drafts[meta.field];
+    if (!row) continue;
+    const raw = row.valueStr.trim();
+    if (raw === "") {
+      if (meta.requiredForS1) {
+        errors.push(`${meta.vc} ${meta.label} 为 S1 必填项`);
+      }
+      continue;
+    }
+
+    let parsed: unknown = raw;
+    if (meta.kind === "bool") {
+      if (raw !== "true" && raw !== "false") {
+        errors.push(`${meta.vc} ${meta.label} 必须为 是/否`);
+        continue;
+      }
+      parsed = raw === "true";
+    } else if (meta.kind === "int") {
+      if (!/^-?\d+$/.test(raw)) {
+        errors.push(`${meta.vc} ${meta.label} 必须为整数`);
+        continue;
+      }
+      parsed = Number.parseInt(raw, 10);
+    } else if (meta.kind === "number") {
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) {
+        errors.push(`${meta.vc} ${meta.label} 必须为正数`);
+        continue;
+      }
+      parsed = n;
+    }
+
+    const evKey = row.evidenceKey.trim();
+    if (!evKey) {
+      errors.push(`${meta.vc} ${meta.label} 缺少凭证编号 (evidence_key)`);
+      continue;
+    }
+
+    let validUntil: number | null = null;
+    if (row.validUntilDate.trim()) {
+      const tsMs = Date.parse(`${row.validUntilDate.trim()}T23:59:59Z`);
+      if (Number.isNaN(tsMs)) {
+        errors.push(`${meta.vc} ${meta.label} 有效期格式非法`);
+        continue;
+      }
+      validUntil = tsMs * 1000;
+    }
+
+    if (row.evidenceClass === "TEST") {
+      testFields.push(meta.field);
+      const exp = opts.testExpiresUs ?? null;
+      if (exp !== null && exp > 0) {
+        validUntil = validUntil !== null ? Math.min(validUntil, exp) : exp;
+      }
+    }
+
+    caps[meta.field] = {
+      value: parsed,
+      evidence_key: evKey,
+      evidence_class: row.evidenceClass,
+      valid_until: validUntil,
+    };
+  }
+
+  const flowVal = (caps.flow_mode as { value?: unknown } | undefined)?.value;
+  const atomicVal = (caps.cash_flow_atomic as { value?: unknown } | undefined)?.value;
+  if (flowVal === "snapshot_diff" && atomicVal === true) {
+    errors.push("夹读快照差分模式 (snapshot_diff) 下，资金流水原子一致必须为「否」");
+  }
+  const flowDays = (caps.flow_retention_days as { value?: unknown } | undefined)?.value;
+  if (typeof flowDays === "number" && flowDays <= 0) {
+    errors.push("VC-10 对账流水保留天数必须为正整数");
+  }
+  const recDays = (caps.recovery_retention_days as { value?: unknown } | undefined)?.value;
+  if (typeof recDays === "number" && recDays <= 0) {
+    errors.push("VC-12 故障恢复补核窗口天数必须为正整数");
+  }
+  const extId = (caps.external_identify as { value?: unknown } | undefined)?.value;
+  const exclEntry = (caps.exclusive_broker_entry as { value?: unknown } | undefined)?.value;
+  if (extId !== true || exclEntry !== true) {
+    errors.push("VC-11 启用 S1 要求「支持识别外部挂撤单」与「独占交易入口声明」均为「是」");
+  }
+
+  return {
+    caps,
+    hasTestEvidence: testFields.length > 0,
+    testFields,
+    errors,
+  };
 }
 
 const CREDIT_BLOCK_REASON_ZH: Record<string, string> = {

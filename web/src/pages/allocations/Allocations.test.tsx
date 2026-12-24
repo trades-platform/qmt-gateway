@@ -1,20 +1,27 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { AccountAllocationsResp, AllocOwnerView } from "../../api/allocations";
+import type { AccountAllocationsResp, AllocOwnerView, CreditPreflightResp } from "../../api/allocations";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
+import { CreditEnableWizard } from "./CreditEnableWizard";
 import {
   bpToPctLabel,
+  buildCreditCapsPayload,
   buildOwnerSelectOptions,
   computeBatchTargetPlan,
   computePositionMarketValueE4,
   computeTotalCostE4,
+  CREDIT_ENABLE_ACK_BROKER,
+  CREDIT_ENABLE_ACK_TEST,
   e4ToYuanInput,
   executeBatchTransfers,
   formatFeeScheduleOption,
+  initCreditCapDrafts,
+  maintRatioLabel,
   maintRatioTone,
   ppmToWanLabel,
+  resolveCreditThresholds,
   signedYuanToE4,
   summarizeUnassignedPositions,
   sumPositiveOwnerCashE4,
@@ -725,7 +732,7 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
     expect(unblockHtml).toContain("当前 v7");
   });
 
-  it("Issue #46：DISABLED 的 CREDIT 账户（含 credit=null）隐藏「启用共享分账」并提示，DISABLED 的 STOCK 账户保持可启用", () => {
+  it("E4 / Issue #46：DISABLED 的 CREDIT 账户展示「启用两融共享分账」入口（非通用 STOCK 启用），STOCK 保持原入口且通用弹窗防御非 STOCK", () => {
     const disabledCredit: AccountAllocationsResp = {
       account_id: "acc_c",
       account_type: "CREDIT",
@@ -751,8 +758,9 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
         onOpenAction={NOOP}
       />,
     );
+    expect(creditHtml).toContain(">启用两融共享分账<");
     expect(creditHtml).not.toContain(">启用共享分账<");
-    expect(creditHtml).toContain("当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账");
+    expect(creditHtml).not.toContain("暂不支持在页面启用共享分账");
 
     const disabledStock: AccountAllocationsResp = {
       ...disabledCredit,
@@ -774,9 +782,9 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(stockHtml).toContain(">启用共享分账<");
-    expect(stockHtml).not.toContain("当前账户为两融账户（CREDIT），暂不支持在页面启用共享分账");
+    expect(stockHtml).not.toContain(">启用两融共享分账<");
 
-    // 防御性校验：即使误打开 enable 弹窗，非 STOCK 账户也展示提示并禁用提交
+    // 防御性校验：通用 enable 弹窗仍严格禁止非 STOCK 账户提交
     const enableDialogHtml = renderToStaticMarkup(
       <AllocActionDialog
         accountId="acc_c"
@@ -788,5 +796,262 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(enableDialogHtml).toContain("仅普通股票账户（STOCK）支持在页面启用共享分账");
+  });
+
+  it("E4：三步两融启用向导 — 预检阻断、全 BROKER 生产模式 vs TEST 受限模式及 caps 负载校验", () => {
+    const basePreflight: CreditPreflightResp = {
+      account_id: "acc_credit",
+      account_type: "CREDIT",
+      alloc_state: "DISABLED",
+      broker: {
+        total_debt_e4: 0,
+        fin_debt_e4: 0,
+        slo_debt_e4: 0,
+        open_compacts: 0,
+        fin_quota_max_e4: 3_000_000_000,
+        fin_quota_available_e4: 2_000_000_000,
+      },
+      snapshot: { status: "VALID", reasons: [], t2_us: 1_797_818_400_000_000, age_ms: 50 },
+      flow: { mode: "snapshot_diff", cutoff_us: 1_797_818_400_000_000, gap: false },
+      open_orders: { non_terminal: 0, unproven: 0 },
+      pre_enable_external_today: { orders: 1, trades: 1, order_ids: ["EXT-1"], trade_ids: ["TR-1"] },
+      suggested_caps: {
+        cash_formula: { value: "available", source: "DEFAULT_CONSERVATIVE", why: "保守采用可用资金口径" },
+        cash_flow_atomic: { value: false, source: "RULE", why: "snapshot_diff 模式下强制 false" },
+        asset_trade_atomic: { value: false, source: "DEFAULT_CONSERVATIVE", why: "保守扣减" },
+        maint_scale_verified: { value: 1.0, source: "AUTO", why: "量纲" },
+        debt_includes_interest: { value: true, source: "OPERATOR", why: "含息" },
+        contract_link_key: { value: "single_flight", source: "RULE", why: "单飞" },
+        repay_cash_encoding: { value: "amount", source: "AUTO", why: "金额编码" },
+        flow_mode: { value: "snapshot_diff", source: "RULE", why: "夹读差分" },
+        flow_retention_days: { value: 30, source: "OPERATOR", why: "保留天数" },
+        external_identify: { value: true, source: "OPERATOR", why: "识别外部单" },
+        exclusive_broker_entry: { value: true, source: "OPERATOR", why: "独占入口" },
+        recovery_retention_days: { value: 30, source: "OPERATOR", why: "恢复窗口" },
+      },
+      blockers: ["BROKER_DEBT_NONZERO"],
+      can_enable: false,
+    };
+
+    // Step 1：存在预检阻断项 + 启用前外部活动提示，下一步禁用
+    const step1Html = renderToStaticMarkup(
+      <CreditEnableWizard
+        accountId="acc_credit"
+        feeSchedules={[]}
+        initialPreflight={basePreflight}
+        initialStep={1}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(step1Html).toContain("存在 1 项阻断");
+    expect(step1Html).toContain("BROKER_DEBT_NONZERO");
+    expect(step1Html).toContain("当日启用前检测到 1 笔非网关委托、1 笔非网关成交");
+    expect(step1Html).toContain('disabled="">下一步：核对能力证据</button>');
+
+    // Step 2 & 3（全 BROKER 凭证）：生产模式，无红色测试条，预期口令为 BROKER 口令
+    const okPreflight: CreditPreflightResp = { ...basePreflight, blockers: [], can_enable: true };
+    const brokerDrafts = initCreditCapDrafts({ suggested: okPreflight.suggested_caps });
+    const builtBroker = buildCreditCapsPayload(brokerDrafts);
+    expect(builtBroker.errors).toEqual([]);
+    expect(builtBroker.hasTestEvidence).toBe(false);
+    expect("credit_enabled" in builtBroker.caps).toBe(false);
+
+    const step2BrokerHtml = renderToStaticMarkup(
+      <CreditEnableWizard
+        accountId="acc_credit"
+        feeSchedules={[]}
+        initialPreflight={okPreflight}
+        initialStep={2}
+        initialDrafts={brokerDrafts}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(step2BrokerHtml).toContain("声明为券商核验（生产模式）");
+    expect(step2BrokerHtml).not.toContain("含测试凭证（TEST）— 受限测试模式");
+
+    const step3BrokerHtml = renderToStaticMarkup(
+      <CreditEnableWizard
+        accountId="acc_credit"
+        feeSchedules={[]}
+        initialPreflight={okPreflight}
+        initialStep={3}
+        initialDrafts={brokerDrafts}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(step3BrokerHtml).toContain(CREDIT_ENABLE_ACK_BROKER);
+    expect(step3BrokerHtml).not.toContain("测试模式最大融资额度（元）");
+
+    // Step 3（含 TEST 凭证）：红色受限测试横幅 + 测试上限/有效期字段 + TEST 确认口令
+    const testDrafts = {
+      ...brokerDrafts,
+      debt_includes_interest: { ...brokerDrafts.debt_includes_interest!, evidenceClass: "TEST" as const },
+    };
+    const builtTest = buildCreditCapsPayload(testDrafts, { testExpiresUs: 1_800_000_000_000_000 });
+    expect(builtTest.hasTestEvidence).toBe(true);
+    expect(builtTest.testFields).toEqual(["debt_includes_interest"]);
+
+    const step3TestHtml = renderToStaticMarkup(
+      <CreditEnableWizard
+        accountId="acc_credit"
+        feeSchedules={[]}
+        initialPreflight={okPreflight}
+        initialStep={3}
+        initialDrafts={testDrafts}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(step3TestHtml).toContain("受限测试凭证模式（含 1 项 TEST 凭证）");
+    expect(step3TestHtml).toContain("测试模式最大融资额度（元）");
+    expect(step3TestHtml).toContain("测试模式有效期（天，1–7 天）");
+    expect(step3TestHtml).toContain(CREDIT_ENABLE_ACK_TEST);
+
+    // buildCreditCapsPayload 拦截 snapshot_diff + cash_flow_atomic=true 与空 evidence_key
+    const badDrafts = {
+      ...brokerDrafts,
+      cash_flow_atomic: { ...brokerDrafts.cash_flow_atomic!, valueStr: "true" },
+      cash_formula: { ...brokerDrafts.cash_formula!, evidenceKey: "" },
+    };
+    const builtBad = buildCreditCapsPayload(badDrafts);
+    expect(builtBad.errors.some((e) => e.includes("缺少凭证编号"))).toBe(true);
+    expect(builtBad.errors.some((e) => e.includes("snapshot_diff"))).toBe(true);
+  });
+
+  it("E4：活跃 CREDIT 管理界面（测试横幅、配置驱动维保色阶、流水水位、未决信用单表与全部管理弹窗）", () => {
+    const customThresholds = {
+      emergency_bp: 14000,
+      block_bp: 17000,
+      warn_bp: 19000,
+      margin_bp_default: 10000,
+      buffer_e4: 0,
+      due_warn_days: 7,
+    };
+    expect(resolveCreditThresholds({ thresholds: customThresholds })).toEqual(customThresholds);
+    // 16500 在默认阈值下为正常，但在自定义 block_bp=17000 下必须判定为 danger「低于阻断线」（修复 C4b N1）
+    expect(maintRatioTone(16500, customThresholds.block_bp, customThresholds.warn_bp)).toBe("danger");
+    expect(maintRatioLabel(16500, customThresholds)).toBe("低于阻断线");
+    expect(maintRatioLabel(13500, customThresholds)).toBe("跌破紧急线");
+
+    const activeCreditAlloc: AccountAllocationsResp = {
+      ...SAMPLE_ALLOC,
+      account_id: "acc_credit",
+      account_type: "CREDIT",
+      credit: {
+        stage: "S1",
+        debt_owner: "s1",
+        risk_rev: 9,
+        caps_version: 3,
+        snapshot_key: "snap-e4-9",
+        ready: true,
+        has_test_evidence: true,
+        test_evidence_fields: ["debt_includes_interest"],
+        test_mode: {
+          max_fin_limit_e4: 100_000_000,
+          max_order_notional_e4: 50_000_000,
+          expires_us: 1_798_423_200_000_000,
+        },
+        flow_mode: "snapshot_diff",
+        flow_wm: { mode: "snapshot_diff", cutoff_us: 1_797_818_400_000_000 },
+        thresholds: customThresholds,
+        lock: { kind: "ORDER", holder_order_uid: 88, admin_request_id: null, acquired_us: 100 },
+        blocks: [],
+        block_reasons: [],
+        contracts: [],
+        unsettled_orders: [
+          {
+            order_uid: 88,
+            strategy_id: "s1",
+            symbol: "600519.SH",
+            biz: "MARGIN_BUY",
+            side: "BUY",
+            state: "PARTIAL_FILLED",
+            state_source: "BROKER",
+            qty: 1000,
+            filled_qty: 500,
+            price_e4: 100_000,
+            amount_e4: null,
+            credit_phase: "WAIT",
+            proved_debit_e4: 0,
+            proved_not_exec_e4: 0,
+            proved_financed_e4: 50_000_000,
+            proved_financed_qty: 500,
+            unproven_qty: 0,
+            created_us: 100,
+            updated_us: 200,
+          },
+        ],
+        owners: {},
+        account: {
+          fin_quota_available_e4: 2_000_000_000,
+          available_margin_e4: 1_500_000_000,
+          maintenance_ratio_bp: 16500, // < custom block_bp 17000 -> 低于阻断线
+        },
+        unassigned: {
+          u_cash_e4: 500_000_000,
+          u_limit_e4: 1_000_000_000,
+          u_principal_e4: 0,
+          u_interest_e4: 0,
+          u_fee_e4: 0,
+          missing_compact_ids: [],
+        },
+      },
+    };
+
+    const pageHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_credit"]}
+        selectedAcc="acc_credit"
+        onSelectAcc={NOOP}
+        data={activeCreditAlloc}
+        feeSchedules={[]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(pageHtml).toContain("受限测试凭证模式生效中（TEST）");
+    expect(pageHtml).toContain("debt_includes_interest");
+    expect(pageHtml).toContain("10,000.00");
+    expect(pageHtml).toContain("更新能力证据");
+    expect(pageHtml).toContain("切换债务主");
+    expect(pageHtml).toContain("补录信用事实");
+    expect(pageHtml).toContain("停用两融共享");
+    expect(pageHtml).toContain("165.00%");
+    expect(pageHtml).toContain("低于阻断线");
+    expect(pageHtml).toContain("快照键：snap-e4-9");
+    expect(pageHtml).toContain("未决信用单 (1)");
+    expect(pageHtml).toContain("#88");
+    expect(pageHtml).toContain("融资买入 (27)");
+    expect(pageHtml).toContain("补录事实");
+    expect(pageHtml).toContain("人工核销");
+
+    // 5 个新增两融管理弹窗均正常渲染且使用 CAS / 纯中文文案
+    for (const [kind, expectText] of [
+      ["credit_caps", "更新两融能力证据 (CAS)"],
+      ["credit_debt_owner", "切换融资债务主 (CAS)"],
+      ["credit_disable", "停用两融共享分账前须确保"],
+      ["credit_fact", "补录信用事实 (CAS)"],
+      ["credit_settle_order", "信用未决单人工核销 (CAS)"],
+    ] as const) {
+      const dHtml = renderToStaticMarkup(
+        <AllocActionDialog
+          accountId="acc_credit"
+          kind={kind}
+          alloc={activeCreditAlloc}
+          feeSchedules={[]}
+          preset={{ orderUid: 88 }}
+          onClose={NOOP}
+          onDone={NOOP}
+        />,
+      );
+      expect(dHtml).toContain(expectText);
+      expect(dHtml).toContain('disabled="">确认执行</button>');
+    }
   });
 });

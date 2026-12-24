@@ -124,6 +124,107 @@ export interface AllocCreditUnassignedView {
   missing_compact_ids: string[];
 }
 
+export type CreditEvidenceClass = "BROKER" | "TEST";
+
+export interface CreditCapEntryView {
+  value: unknown;
+  evidence_key: string;
+  evidence_class: CreditEvidenceClass;
+  broker?: string | null;
+  account_type?: string;
+  terminal_ver?: string | null;
+  valid_until?: number | null;
+}
+
+export interface CreditTestModeView {
+  max_fin_limit_e4: number;
+  max_order_notional_e4: number;
+  expires_us: number;
+}
+
+export interface CreditThresholdsView {
+  block_bp: number;
+  emergency_bp: number;
+  warn_bp: number;
+  margin_bp_default: number;
+  buffer_e4: number;
+  due_warn_days: number;
+}
+
+export interface CreditFlowWmView {
+  mode?: string;
+  cutoff_us?: number;
+  t2_us?: number;
+  snapshot_key?: string;
+  [k: string]: unknown;
+}
+
+export interface CreditUnsettledOrderView {
+  order_uid: number;
+  strategy_id: string;
+  symbol: string;
+  biz: string;
+  side: string;
+  state: string;
+  state_source: string;
+  qty: number;
+  filled_qty: number;
+  price_e4: number;
+  amount_e4: number | null;
+  credit_phase: string;
+  proved_debit_e4: number;
+  proved_not_exec_e4: number;
+  proved_financed_e4: number;
+  proved_financed_qty: number;
+  unproven_qty: number;
+  created_us: number;
+  updated_us: number;
+}
+
+export interface CreditPreflightSuggestedCap {
+  value: unknown;
+  source: string;
+  why: string;
+}
+
+export interface CreditPreflightResp {
+  account_id: string;
+  account_type: "CREDIT";
+  alloc_state: string | null;
+  broker: {
+    total_debt_e4: number | null;
+    fin_debt_e4: number | null;
+    slo_debt_e4: number | null;
+    open_compacts: number | null;
+    fin_quota_max_e4: number | null;
+    fin_quota_available_e4: number | null;
+  };
+  snapshot: {
+    status: "VALID" | "RETRY" | "BLOCK";
+    reasons: string[];
+    t2_us: number | null;
+    age_ms: number | null;
+  };
+  flow: {
+    mode: string;
+    cutoff_us: number | null;
+    gap: boolean;
+  };
+  open_orders: {
+    non_terminal: number;
+    unproven: number;
+  };
+  pre_enable_external_today: {
+    orders: number;
+    trades: number;
+    order_ids: string[];
+    trade_ids: string[];
+  };
+  suggested_caps: Record<string, CreditPreflightSuggestedCap>;
+  blockers: string[];
+  can_enable: boolean;
+}
+
 export interface AllocCreditSummaryView {
   stage: "S0" | "S1" | null;
   debt_owner: string | null;
@@ -131,10 +232,18 @@ export interface AllocCreditSummaryView {
   caps_version: number;
   snapshot_key: string | null;
   ready: boolean;
+  caps?: Record<string, unknown> | null;
+  has_test_evidence?: boolean;
+  test_evidence_fields?: string[];
+  test_mode?: CreditTestModeView | null;
+  flow_mode?: string | null;
+  flow_wm?: CreditFlowWmView | null;
+  thresholds?: CreditThresholdsView | null;
   lock: AllocCreditLockView | null;
   blocks: AllocCreditBlockView[];
   block_reasons: string[];
   contracts: AllocCreditContractView[];
+  unsettled_orders?: CreditUnsettledOrderView[];
   owners: Record<string, AllocCreditOwnerView>;
   account: AllocCreditAccountView;
   unassigned: AllocCreditUnassignedView;
@@ -432,6 +541,118 @@ export const allocationsApi = {
     request<Record<string, unknown>>(
       "POST",
       `/accounts/${encodeURIComponent(acc)}/allocations/credit/debt-owner`,
+      body,
+    ).then((r) => r.data),
+
+  creditPreflight: (acc: string, signal?: AbortSignal) =>
+    request<CreditPreflightResp>(
+      "GET",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/preflight`,
+      undefined,
+      signal,
+    ).then((r) => r.data),
+
+  creditEnable: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      owners: string[];
+      caps: Record<string, unknown>;
+      ack_text: string;
+      debt_owner?: string | null;
+      fee_ver?: number | null;
+      config?: Record<string, unknown>;
+      test_mode?: CreditTestModeView | null;
+      account_day?: string | null;
+      actor: string;
+      note?: string | null;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/enable`,
+      body,
+    ).then((r) => r.data),
+
+  creditUpdateCaps: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      expected_caps_version: number;
+      caps: Record<string, unknown>;
+      test_mode?: CreditTestModeView | null;
+      actor: string;
+      note?: string | null;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "PUT",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/caps`,
+      body,
+    ).then((r) => r.data),
+
+  creditDisable: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      expected_members_version: number;
+      confirm_traders: string[];
+      actor: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/disable`,
+      body,
+    ).then((r) => r.data),
+
+  creditRecordFact: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      fact_key: string;
+      kind: string;
+      note: string;
+      order_uid?: number | null;
+      corrects_fact_id?: number | null;
+      source?: Record<string, unknown>;
+      legs?: Array<Record<string, unknown>>;
+      new_contract?: Record<string, unknown> | null;
+      close_contract_key?: string | null;
+      expected_risk_rev?: number | null;
+      expected_snapshot_key?: string | null;
+      actor: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/facts`,
+      body,
+    ).then((r) => r.data),
+
+  creditSettleOrder: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      order_uid: number;
+      note: string;
+      fact_key?: string | null;
+      source?: Record<string, unknown>;
+      legs?: Array<Record<string, unknown>>;
+      close_contract_key?: string | null;
+      expected_risk_rev?: number | null;
+      expected_snapshot_key?: string | null;
+      actor: string;
+    },
+  ) =>
+    request<Record<string, unknown>>(
+      "POST",
+      `/accounts/${encodeURIComponent(acc)}/allocations/credit/settle-order`,
       body,
     ).then((r) => r.data),
 };
