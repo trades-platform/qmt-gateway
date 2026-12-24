@@ -32,7 +32,7 @@
 |---|---|
 | 信号策略（`Strategy`） | 现有 `qgw_strategy.api.Strategy` 子类，只决策买卖方向、数量与保护价 |
 | 执行策略（`ExecPolicy`） | 可插拔执行算法（内置或 `exec_policies/` 用户自定义），只决策如何把母单拆成子单及何时改价/撤单 |
-| 母单（Parent / `ExecRequest`） | 信号策略提交给执行引擎的一笔目标指令（含 `parent_id`、`qty`、`limit_price_e4`、`expire_at_us` 等） |
+| 母单（Parent / `ExecRequest`） | 信号策略提交给执行引擎的一笔目标指令（含 `parent_id`、`qty`、`limit_price_e4`、`ttl_s` 等） |
 | 子单（Child） | 执行引擎经 `BrokerAdapter.place` 发往网关的真实限价委托（`OrderRef` / `OrderView`） |
 | 执行引擎（`ExecEngine`） | 运行在策略进程内 `qgw_strategy.exec` 中的宿主托管状态机与不变量守卫 |
 
@@ -79,9 +79,9 @@ ParentState = Literal[
     "WORKING",     # 活跃执行中（挂单、等待撤单改价或等待拆单切片）
     "CANCELLING",  # 撤单收敛中（等待全部在途子单终态）
     "SUSPENDED",   # 已挂起（断线/换代/风控暂停/外部撤单/未知结果）
-    "DONE",        # 已完成（filled_qty == qty 或买单余量不足 1 手结束）
+    "DONE",        # 已全部成交（filled_qty == qty）
     "CANCELLED",   # 已撤销且全部子单终态
-    "EXPIRED",     # 到达 TTL 或最大改单次数，全部子单终态
+    "EXPIRED",     # 有效预算耗尽、超最大追价次数、收盘未成或买单余量不足最小买量（below_min_buy_qty），全部子单终态
     "FAILED",      # 插件异常或连续非风控拒单超阈值，全部子单终态
 ]
 
@@ -89,12 +89,12 @@ class ExecRequest(msgspec.Struct, frozen=True, kw_only=True):
     account: str
     symbol: str
     side: Side                                # "BUY" | "SELL"
-    qty: int                                  # 目标总股数（买须 100 整数倍；卖允许零股一次清仓）
+    qty: int                                  # 目标总股数（买按板块校验 min_buy_qty/buy_step；卖允许零股一次清仓，见 §4.1 I9）
     limit_price_e4: int | None = None         # 保护价（买上限 / 卖下限；None 仍受涨跌停与滑点保护）
     profile: str | None = None                # 选择配置中的具名执行方式；None 使用 default_profile
     policy: str | None = None                 # 代码内显式指定 policy entry（可选）
     params: Mapping[str, Any] | None = None   # 代码内参数覆盖（运行期按 Params Schema 严格校验）
-    ttl_s: int | None = None                  # 母单硬超时（秒，仅计连续竞价有效时间；默认 300s）
+    ttl_s: int | None = None                  # 有效连续竞价时间预算（秒，仅在 CONTINUOUS 时段扣减；None 表示当日收盘前有效；默认 300s）
     parent_id: str | None = None              # 幂等键；None 由引擎生成 8~16 字节短 hex
     tag: str | None = None                    # 策略备注（日志与 Web 展示）
 
@@ -117,7 +117,8 @@ class ParentOrderView(msgspec.Struct, frozen=True, kw_only=True):
     children: tuple[OrderView, ...] = ()
     created_us: int = 0
     updated_us: int = 0
-    expire_at_us: int = 0
+    ttl_budget_ms: int | None = None          # 有效连续竞价总预算（ms；None 表示不限预算直至收盘）
+    active_elapsed_ms: int = 0                # 已消耗的连续竞价有效时长（ms，午休不递增，持久化于 PCKPT）
 
 # Context 增量方法
 async def execute(self, req: ExecRequest) -> ParentRef: ...
@@ -176,15 +177,15 @@ stateDiagram-v2
   [*] --> PENDING: execute() 校验通过 + fsync PARENT_NEW
   PENDING --> WORKING: policy.on_start 返回
   WORKING --> WORKING: 子单成交 / 定时器撤改价 / 下一切片
-  WORKING --> CANCELLING: cancel_parent / TTL到期 / 保护触发 / finish(EXPIRED|FAILED)
-  WORKING --> DONE: filled_qty == qty（或买单余量不足1手）
+  WORKING --> CANCELLING: cancel_parent / 有效预算耗尽 / 买余量不足min_buy_qty / finish(EXPIRED|FAILED)
+  WORKING --> DONE: filled_qty == qty
   WORKING --> SUSPENDED: NotLive / 换代 / RiskPaused / 外部撤单 / OrderOutcomeUnknown
   CANCELLING --> CANCELLED: 全部子单终态且 unproven_qty == 0（撤销路径）
-  CANCELLING --> EXPIRED: 全部子单终态且 unproven_qty == 0（超时/超改单路径）
+  CANCELLING --> EXPIRED: 全部子单终态且 unproven_qty == 0（预算耗尽/超改单/收盘/余量不足最小买量）
   CANCELLING --> FAILED: 全部子单终态且 unproven_qty == 0（异常/拒单路径）
   CANCELLING --> DONE: 撤单在途恰好全部成交
   SUSPENDED --> WORKING: 显式 resume 或重启策略=resume 且对账安全
-  SUSPENDED --> CANCELLING: cancel_parent / 重启策略=cancel / 超过 expire_at_us
+  SUSPENDED --> CANCELLING: cancel_parent / 重启策略=cancel / 预算耗尽或已收盘
   DONE --> [*]
   CANCELLED --> [*]
   EXPIRED --> [*]
@@ -236,19 +237,31 @@ sequenceDiagram
 |---|---|---|
 | **I1** | **防超买 / 防超卖** | 任意时刻满足 `filled_qty + Σ非终态子单剩余量 + 新子单 ≤ qty`；`place_child` 自动按 `remaining_qty()` 截断，余量为 0 直接返回 `None` |
 | **I2** | **撤单在途严禁补单** | 非终态子单集合涵盖全部 `OPEN_ORDER_STATES`（`SUBMITTING` / `SUBMITTED` / `ACCEPTED` / `PARTIALLY_FILLED` / `CANCEL_PENDING` / `UNKNOWN`）及 `unproven_qty > 0`。在共享分账下（`allocation.py:118`），`CANCEL_PENDING` 期间资金与可卖股数仍 100% 占用；必须等子单到达终态且 `unproven_qty == 0` 后，按最新真实 `filled_qty` 重算余量再下新子单。若 `cancel()` 遇 `E_ORDER_TERMINAL`（恰巧已成），不判失败，等待终态 `on_order` 收敛 |
-| **I3** | **价格保护与涨跌停/跳价/滑点裁剪** | 1) 停牌（`instrument.suspended`）直接拒绝；2) 严格满足买单 `px ≤ limit_price_e4`、卖单 `px ≥ limit_price_e4`；3) 校验相对首笔参考价 `ref_price_e4` 的硬滑点上限 `max_slippage_bp`；4) 钳位至 `[down_limit_e4, up_limit_e4]` 并按 `price_tick_e4` 取整（股票 `100`=¥0.01，ETF `10`=¥0.001；买向下、卖向上）；5) **涨停 `ask1=0/None` 或跌停 `bid1=0/None`**：仅当策略显式设置 `chase_to_limit=True` 时回退至涨跌停价，否则挂起等待或按策略结束，严禁下 0 价单 |
-| **I4** | **防撤单风暴与频率预算** | 强制 `min_reprice_interval_s`（≥1s）、`max_chases`（默认 ≤3，硬上限 10）、`max_child_orders_per_parent`（默认 20）、`max_active_parents`（默认 20），保护券商/交易所撤单率与网关 `max_daily_actions` 限额 |
+| **I3** | **价格保护与涨跌停/跳价/滑点裁剪** | 1) 停牌（`instrument.suspended`）直接拒绝；2) 严格满足买单 `px ≤ limit_price_e4`、卖单 `px ≥ limit_price_e4`；3) 校验相对首笔参考价 `ref_price_e4` 的硬滑点上限 `max_slippage_bp`；4) 钳位至 `[down_limit_e4, up_limit_e4]` 并按 `price_tick_e4` 取整（`MAIN`/`GEM`/`STAR` 为 `100`=¥0.01，`ETF`/`CB` 为 `10`=¥0.001；买向下、卖向上）；5) **涨停 `ask1=0/None` 或跌停 `bid1=0/None`**：仅当策略显式设置 `chase_to_limit=True` 时回退至涨跌停价，否则挂起等待或按策略结束，严禁下 0 价单 |
+| **I4** | **防撤单风暴与频率预算** | 强制 `min_reprice_interval_s`（≥1s）、`max_chases`（默认 `2`，硬上限 `10`）、`max_child_orders_per_parent`（默认 `20`）、`max_active_parents`（默认 `20`），保护券商/交易所撤单率与网关 `max_daily_actions` 限额 |
 | **I5** | **默认单活跃子单** | 追价类策略同时至多存在 1 笔非终态子单；拆单类策略受 `max_concurrent_children`（默认 1）约束 |
 | **I6** | **先落盘后下单** | `exec.jsonl` 与 `intents.jsonl` 完成 `fsync` 后才调用 `BrokerAdapter.place` |
 | **I7** | **代次强绑定** | 每次 `place/cancel` 携带 `current_generation_var`；遇 `NotLive` 立即转 `SUSPENDED` |
 | **I8** | **共享分账预检与硬仲裁** | `execute()` 入口用 `AssetView.free_cash_e4` / `PositionView.free_sellable_qty` 做母单软预检；每笔子单最终仍由网关 `order_reserve` 做原子硬校验 |
-| **I9** | **A 股整手与卖出零股规则** | 买单子单向下取 100 股整数倍（剩余不足 100 股按 `odd_lot` 策略收敛）；卖单若部分成交产生零股（`remaining % 100 != 0`），下一笔子单必须一次性报出全部剩余零股（严禁丢弃或取整为 0） |
+| **I9** | **分板块申报数量、步长与卖方专用零股规则** | 按 `InstrumentClass` 强制校验买入最小数量与步长（见下表）；**零股仅允许卖出，买方严禁申报零股**。买单部分成交后若剩余量 `< min_buy_qty`（例如科创板买 300 成 150 剩 150 < 200），不再发子单并收敛为 `EXPIRED(reason="below_min_buy_qty")`；若剩余量 `≥ min_buy_qty`，向下按 `min_buy_qty + k × buy_step` 对齐（科创板 `buy_step=1`，剩 250 精确补 250）。卖单若产生零股，必须一次性报出全部剩余零股，不得拆散或丢弃 |
 
-### 4.2 A 股交易时段与异常微结构防护
+#### 分板块最小数量、步长与最小变动价位对照表（对齐 `qmt_gateway.domain.symbols`）
+
+| 标的类别 (`InstrumentClass`) | 买入最小数量 (`min_buy_qty`) | 买入步长 (`buy_step`) | 默认最小价位 (`price_tick_e4`) | 零股规则 |
+|---|---|---|---|---|
+| `MAIN`（主板股票） | 100 股 | 100 股 | `100`（¥0.01） | **仅允许卖出零股**（不足 100 股须一次性全部报卖） |
+| `GEM`（创业板股票） | 100 股 | 100 股 | `100`（¥0.01） | **仅允许卖出零股**（不足 100 股须一次性全部报卖） |
+| `ETF`（交易型基金） | 100 份 | 100 份 | `10`（¥0.001） | **仅允许卖出零股**（不足 100 份须一次性全部报卖） |
+| `STAR`（科创板股票） | 200 股 | **1 股**（≥200 后按 1 股递增） | `100`（¥0.01） | **仅允许卖出零股**（不足 200 股须一次性全部报卖） |
+| `CB`（可转债） | 10 张 | 10 张 | `10`（¥0.001） | **仅允许卖出零股**（不足 10 张须一次性全部报卖） |
+
+### 4.2 A 股交易时段、有效预算与异常微结构防护
 
 1. **陈旧 L1 行情保护**：`QuoteView.ts_us` 若距 `now_us()` 超过 `max_quote_age_ms`（默认 5000ms）或买一/卖一为空，引擎不以 0 价下单，而是按策略 `no_quote: "wait" | "fail"` 等待新行情或终止。
-2. **午休暂停计时（`MIDDAY_BREAK`）**：引擎定时器仅在 `market_phase() == "CONTINUOUS"` 时段扣减有效倒计时；11:30–13:00 午休期间不推进 10s 追价计时也不误判超时。
-3. **禁撤窗口延迟（`NO_CANCEL`）**：在 `09:20–09:25` 与 `14:57–15:00`（`market_phase() == "NO_CANCEL"`）以及集合竞价阶段，引擎冻结撤改单动作，等待进入 `CONTINUOUS` 后再执行，绝不因撤单被延迟而叠加新子单。
+2. **统一有效连续竞价时间预算（含 `MIDDAY_BREAK` 停表）**：母单超时统一采用**有效连续竞价时间预算模型**（`ttl_budget_ms = ttl_s * 1000`，不使用在提交瞬间锁死的绝对墙钟时间戳）。引擎仅在 `market_phase() == "CONTINUOUS"` 时段递增 `active_elapsed_ms` 并随 `PCKPT` 持久化；11:30–13:00 午休（`MIDDAY_BREAK`）期间自动暂停追价定时器与预算扣减。一旦 `ttl_budget_ms is not None` 且 `active_elapsed_ms >= ttl_budget_ms`，引擎触发撤单收敛至 `EXPIRED(reason="ttl_exhausted")`。
+3. **禁撤窗口延迟（`NO_CANCEL`）与 `14:57–15:00` 收盘收敛规则**：
+   - 早盘禁撤窗（`09:20–09:25`）与集合竞价阶段：引擎冻结撤改单动作，等待进入 `CONTINUOUS` 后再执行，绝不因撤单延迟而叠加新子单；
+   - **尾盘收盘集合竞价（`14:57–15:00`）**：此阶段已无后续连续竞价且交易所禁止撤单。若母单此时仍有在途子单，引擎**不再发起撤改单**，允许子单静候收盘撮合；至 `15:00` 收盘（`market_phase() == "CLOSED"`）且全部子单进入终态（成交或券商日终撤销/过期）后，未完全成交的母单自动收敛为 `EXPIRED(reason="market_close")`（若收盘撮合全成则转 `DONE`）。若 `14:57` 进入禁撤窗时母单无在途子单，则直接收敛为 `EXPIRED(reason="market_close_no_cancel")`，不在禁撤窗补发新单。
 4. **`OrderOutcomeUnknown`（`E_TIMEOUT`）处理**：`place_child` 捕获 `OrderOutcomeUnknown` 后，将该子单按全量计入在途并立即把母单置为 `SUSPENDED(reason="unknown_outcome")`，每 2s 通过 `query_orders(client_order_ids=[cid])` 轮询直至可判定，**严禁自动重发**。
 5. **外部撤单与风控对抗防护**：若子单出现非引擎发起的撤单或风控拒单（Kill Switch、断线撤单、清撤任务、`RiskPausedError`、`E_TAKEOVER_PENDING`），母单立即转入 `SUSPENDED`，**绝不自动追单对抗网关安全保护**；恢复需人工/策略显式 `resume` 或新母单。普通业务拒单（如价格越界）连续达到 `2` 次则转 `FAILED`。
 
@@ -262,22 +275,22 @@ sequenceDiagram
 
 - **确定性子单 CID**：`cid = f"ex:{parent_id}:{seq:03d}"`（远小于 128 字节限制），既可在网关回报与日志中直接反查母单，也自动写入现有 `intents.jsonl`（`IntentRecord` 新增向后兼容的可选字段 `parent_id: str | None = None`）。
 - **母单日志记录**：
-  - `PARENT_NEW`：`execute()` 返回前落盘（同 `parent_id` 重复调用直接幂等返回原 `ParentRef`）；包含 `req`、`policy`、`params`、`ref_price_e4`、`expire_at_us`、`on_restart`。
+  - `PARENT_NEW`：`execute()` 返回前落盘（同 `parent_id` 重复调用直接幂等返回原 `ParentRef`）；包含 `req`、`policy`、`params`、`ref_price_e4`、`ttl_budget_ms`、`trading_day`、`on_restart`。
   - `CHILD`：`{parent_id, cid, seq}`，与 `intents.jsonl` 前置同序落盘。
-  - `PSTATE` / `PCKPT`：母单状态变更、`filled_by_cid` 快照及插件 `pc.state`（每回调至多一次）。
+  - `PSTATE` / `PCKPT`：母单状态变更、`filled_by_cid` 快照、`active_elapsed_ms` 预算进度及插件 `pc.state`（每回调至多一次）。
 
 ### 5.2 断线、重启与接管对账流程
 
 1. **断线兜底**：策略进程若在追单途中崩溃或断网，网关现有 `cancel_on_disconnect=True` + `TakeoverRegistry` 在 `t0 + disconnect_grace_ms` 自动入队 `DISCONNECT` 撤单任务，确保不会遗留无人看管的挂单。
-2. **启动对账顺序**：
-   - 第一步：`LiveClientBridge` 按既有 §4.2 完成 `query_open_orders_paginated` + `intents.jsonl` 核对 + `confirm_takeover`，拿到 `StartSnapshot` 与 `unresolved_cids`。
-   - 第二步：**在调用 `strategy.on_start(ctx, snapshot)` 之前**，宿主执行 `ExecEngine.reconcile_on_start(snapshot, unresolved_cids)`：
-     - 将 `cid` 匹配 `ex:<parent_id>:*` 的在途子单绑定回母单，并以券商真实 `filled_qty` 刷新 `filled_by_cid`；
-     - 凡存在属于某母单的 `unresolved_cid`，该母单强制冻结为 `SUSPENDED(reason="unresolved_intent")`，绝不重复下单；
+2. **启动对账顺序与未决子单判定**：
+   - 第一步：`LiveClientBridge` 按既有 §4.2 完成 `query_open_orders_paginated` + `intents.jsonl` 核对 + `confirm_takeover`（注意：`live.py:1103-1119` 中 `ReconcileOutcome.unresolved_cids` 仅在接管被拒 `accepted=False` 时填充，宿主循环直至接管通过才进入 `on_start`，因此**不得**依赖 `reconcile.unresolved_cids`）。接管通过前，网关已通过 `intent_checks` 拦截未核销的 `SENT` 意图直至其被标记为 `NOT_SENT`（确认未发）或 `ACCOUNTED`（已入账），随后 `LiveClientBridge` 压缩 `intents.jsonl` 并交出 `StartSnapshot`。
+   - 第二步：**在调用 `strategy.on_start(ctx, snapshot)` 之前**，宿主执行 `ExecEngine.reconcile_on_start(snapshot, intent_log)`：
+     - 从 `exec.jsonl` 重建非终态母单，结合 `snapshot.orders` 与按子单 `cid` 补查的 `query_orders(client_order_ids=...)` 绑定全部 `ex:<parent_id>:*` 子单并刷新 `filled_by_cid`；
+     - **未决子单状态推导**：检查压缩后的 `intents.jsonl` 中是否仍残留状态为 `SENT` 且未出现在网关 `orders` 中的 `ex:<parent_id>:*` 记录，并对照网关 `intent_checks` 核销结果：已被核销为 `NOT_SENT` 的子单确认未达券商、不计在途；已命中 `orders` 或核销为 `ACCOUNTED` 的按真实 `filled_qty` 入账；若仍存在未查明且未核销的 `SENT` 记录，立即将该母单冻结为 `SUSPENDED(reason="unresolved_intent")` 并轮询 `query_orders(client_order_ids=[cid])` 直至可判定，绝不重复下单；
      - 按 `execution.on_restart` 收敛：
-       - **`"cancel"`（默认，推荐）**：撤销任何存活在途子单并收敛至 `CANCELLED(reason="restart")`（或超时转 `EXPIRED`），绝不自动追逐过期信号；信号策略可在 `on_start` 中根据 `ctx.parents(active_only=False)` 自行决定是否发新母单。
-       - **`"resume"`（显式开启）**：发布校验强制要求 `on_start_orders == "adopt"`，且仅对 `now_us < expire_at_us` 且无 `unresolved_cid` 的母单触发 `SUSPENDED → on_resume(pc)`。
-3. **进程内重连（`on_resync`）**：先暂停所有执行定时器，通过 `broker.open_orders()` 重新拉取子单真实状态并刷新 `filled_by_cid`，再按 `on_restart` 规则恢复或挂起。
+       - **`"cancel"`（默认，推荐）**：撤销任何存活在途子单并收敛至 `CANCELLED(reason="restart")`（若跨交易日或有效预算已耗尽则转 `EXPIRED`），绝不自动追逐过期信号；信号策略可在 `on_start` 中根据 `ctx.parents(active_only=False)` 自行决定是否发新母单。
+       - **`"resume"`（显式开启）**：发布校验强制要求 `on_start_orders == "adopt"`，且仅对**当日有效、未达收盘、`ttl_budget_ms is None or active_elapsed_ms < ttl_budget_ms` 且无未决 `SENT` 子单**的母单触发 `SUSPENDED → on_resume(pc)`。
+3. **进程内重连（`on_resync`）**：先暂停所有执行定时器，通过 `broker.open_orders()` 与 `intents.jsonl` 残留 `SENT` 记录重新核对子单真实状态并刷新 `filled_by_cid`，再按 `on_restart` 规则恢复或挂起。
 
 ---
 
@@ -287,7 +300,7 @@ sequenceDiagram
 
 - **内置执行策略**（`qgw_strategy.exec.builtin`）：
   - `builtin:limit`（保护价直挂）：`price: "limit" | "bid1" | "ask1" | "last"`、`timeout_s?`。
-  - `builtin:passive_then_chase`（先挂后追）：`wait_s=10`、`max_chases=3`、`chase_to="opposite_best" | "opposite_best_plus_ticks"`、`extra_ticks=0`、`min_reprice_interval_s=3`、`max_slippage_bp=50`、`chase_to_limit=False`、`no_quote="wait" | "fail"`、`odd_lot="drop" | "final_chase"`。
+  - `builtin:passive_then_chase`（先挂后追）：`wait_s=10`、`max_chases=2`、`chase_to="opposite_best" | "opposite_best_plus_ticks"`、`extra_ticks=0`、`min_reprice_interval_s=3`、`max_slippage_bp=50`、`chase_to_limit=False`、`no_quote="wait" | "fail"`（买单余量不足 `min_buy_qty` 按 I9 收敛为 `EXPIRED(reason="below_min_buy_qty")`，卖单零股按 I9 一次清仓）。
   - `builtin:split_twap`（均匀拆单 / TWAP）：`slices=5`、`interval_s=60`、`slice_policy="passive_then_chase" | "limit"`、`end_by_hhmm?`、`max_participation_bp?`。
 - **用户自定义目录**：仓库根目录新增 `exec_policies/`（规范与 `strategies/` 同构：`exec_policies.<mod>:<Class>`，导入前同样先注入 Step 0 脱敏器）。
 - **`qgw-strategy describe` 增量输出**（向后兼容新增顶层 `exec_policies` 键）：
@@ -425,7 +438,7 @@ class PassiveThenChasePolicy(ExecPolicy):
 | 阶段 | 交付内容 | 验证重点 |
 |---|---|---|
 | **Phase 1：SDK 执行内核与内置策略** | `qgw_strategy/exec/{api,engine,journal,builtin}.py`（母单 FSM、I1–I9 守卫、交易时段定时器堆、`exec.jsonl`、3 个内置策略） | `FakeBroker` + 可控时钟单测：撤单在途部分成交、卖零股清仓、涨跌停 `ask1=0`、午休停表、禁撤窗延迟、`OrderOutcomeUnknown`、外部撤单挂起 |
-| **Phase 2：Host 集成、恢复对账与配置校验** | `host.py` 串行队列接入、`live.py` `IntentRecord.parent_id`、`config.py` `describe/check` 支持 `exec_policies/`、`StrategyRevConfig.execution` 校验 | 重启 `cancel` vs `resume`、代次换代、`unresolved_cids` 冻结、`qgw-strategy check` 严格校验 |
+| **Phase 2：Host 集成、恢复对账与配置校验** | `host.py` 串行队列接入、`live.py` `IntentRecord.parent_id`、`config.py` `describe/check` 支持 `exec_policies/`、`StrategyRevConfig.execution` 校验 | 重启 `cancel` vs `resume`、代次换代、`intents.jsonl` 残留 `SENT` 与 `intent_checks` 核销对账、`qgw-strategy check` 严格校验 |
 | **Phase 3：Web UI 与 Paper 增强** | `StrategyDialogs.tsx` 接入「下单执行方式」分区并复用 `<ParamsForm>`；策略详情「母单执行」只读表；`PaperBroker` 可选 `trade_through` 成交模型 | Vitest 表单/切换/纯中文校验 + `tsc --noEmit` + 模拟盘 `passive_then_chase` 端到端验证 |
 | **Phase 4（可选 v2）** | 网关侧 `place_order(parent_id, parent_qty)` 二次硬防线（防止 SDK 被外部篡改时母单超量） | 网关 OMS 压测与回归 |
 
