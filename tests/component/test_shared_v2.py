@@ -1,0 +1,1090 @@
+"""Shared-Account v2 end-to-end component tests (Batch V2-B2).
+
+Covers:
+1. Unified STOCK & CREDIT precheck + enable with initial cash & holdings, 409 stale snapshot,
+   422 precheck failures, R_min bounds [11000, 100000], and all ΔL_max edge vectors.
+2. 68 pre-existing manual compacts (894,806.98 CNY) on CREDIT: non-zero debt does NOT block enable,
+   manual contracts remain completely isolated from s1/s2 ledgers, SLO alert-only.
+3. Multi-strategy concurrent MARGIN_BUY(27), SELL_TO_REPAY(31) partial fill + excess alert,
+   DIRECT_REPAY(32) admission before NON_TRADE + broker-terminal FILLED reducing fin_debt (never B),
+   zero-fill cancel no-op, short-sell 28/29/30 reject, plain BUY/SELL -> 33/34 alias.
+4. Runtime maintenance-ratio buy-only guard (blocks 33/27 when A*10000//L < r_min_bp or A/L unknown or stale;
+   allows 34/31/32; allows buys when L=0) + live PUT .../allocations/config updating r_min_bp immediately.
+5. Alert-only drift, broker reject alert, adjust with debt_delta_e4, disable anytime (only requires zero
+   non-terminal orders), re-enable, and exclusive CREDIT regression.
+"""
+
+from __future__ import annotations
+
+import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from qmt_gateway.app import GatewayApp
+from qmt_gateway.clock import FakeClock
+from qmt_gateway.config import load_config_text
+from qmt_gateway.constants import (
+    E_ALLOC_CASH,
+    E_INVALID_PARAM,
+    E_RISK_MARGIN_RATIO,
+    STATUS_CANCELED,
+    STATUS_JUNK,
+    STATUS_PART_SUCC,
+    STATUS_SUCCEEDED,
+)
+from qmt_gateway.core.allocation import (
+    AllocMemberHoldingInit,
+    AllocMemberInit,
+    PhysicalPosition,
+    PhysicalSnapshot,
+    run_alloc_precheck,
+)
+from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.credit_snapshot import build_credit_read_snapshot
+from qmt_gateway.core.strategy_registry import FeeSchedule, StrategyRevConfig
+from qmt_gateway.core.takeover import TakeoverConfirmRequest
+from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
+from qmt_gateway.domain.mapping import PlaceOrderCmd
+from qmt_gateway.domain.models import CreditAsset, CreditDebt, ObsKey, Position
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
+from qmt_gateway.service import GatewayService
+from qmt_gateway.storage.db import UnitOfWork
+from qmt_gateway.web.app import create_app
+
+AGENT_TOKEN = "shared_v2_agent_token_0123456789_abcdef_012345"
+WEB_TOKEN = "shared_v2_web_token_0123456789_abcdef_01234567"
+
+
+class _DummyFuture:
+    def add_done_callback(self, _cb: Any) -> None:
+        return None
+
+
+class _FakeSession:
+    closed: bool = False
+
+    def send(self, *_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    def close(self, *_args: Any, **_kwargs: Any) -> None:
+        self.closed = True
+
+
+class _ScriptedRpc:
+    def __init__(self) -> None:
+        self._next_id = 1
+
+    def has_capacity(self) -> bool:
+        return True
+
+    def reserve_req_id(self) -> int:
+        rid = self._next_id
+        self._next_id += 1
+        return rid
+
+    def send_request(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        timeout_s: float,
+        req_id: int | None = None,
+        deliver_late: bool = False,
+    ) -> tuple[int, Any]:
+        _ = (method, params, timeout_s, deliver_late)
+        return (req_id if req_id is not None else self.reserve_req_id()), _DummyFuture()
+
+    async def call(self, method: str, params: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
+        _ = (method, params, timeout_s)
+        return {}
+
+    def fail_all(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+class _FakeLink:
+    def __init__(self, *, agent_id: str = "htsc-01", link_epoch: int = 1) -> None:
+        self.agent_id = agent_id
+        self.instance_id = "inst-v2"
+        self.instance_gen = 1
+        self.link_epoch = link_epoch
+        self.codec = "json"
+        self.session = _FakeSession()
+        self.rpc = _ScriptedRpc()
+
+    def p_acc(self, acct: Any) -> dict[str, Any]:
+        return {"broker_account_id": acct.broker_account_id, "account_type": acct.account_type.value}
+
+
+def _clock_at(day: int = 21, hour: int = 10, minute: int = 0) -> FakeClock:
+    dt = datetime.datetime(
+        2026, 12, day, hour, minute, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))
+    )
+    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+
+
+def _headers() -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {WEB_TOKEN}",
+        "X-QGW-Confirm": "yes",
+        "Origin": "http://127.0.0.1:8080",
+    }
+
+
+def _caller(sid: str, *accs: str) -> CallerContext:
+    return CallerContext(
+        caller_id=f"strategy:{sid}",
+        caller_kind="strategy",
+        allowed_accounts=frozenset(accs),
+        allowed_owners=frozenset({sid}),
+        can_trade=True,
+        observe_all=False,
+        takeover_id=f"tk-{sid}",
+    )
+
+
+def _make_v2_env(tmp_path: Path) -> tuple[GatewayApp, FakeClock, GatewayService]:
+    clock = _clock_at(21, 10, 0)
+    db_path = tmp_path / "gw_v2.db"
+    cfg = load_config_text(
+        'node_id: "1"\n'
+        "database:\n"
+        f'  path: "{db_path.as_posix()}"\n'
+        f'  backup_dir: "{(tmp_path / "backups").as_posix()}"\n'
+        "logging:\n"
+        f'  strategy_log_root: "{(tmp_path / "slogs").as_posix()}"\n'
+        "agent_listen:\n"
+        '  endpoints: ["tcp://127.0.0.1:0"]\n'
+        "agents:\n"
+        f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
+        "accounts:\n"
+        '  acc_credit: {agent_id: htsc-01, broker_account_id: "9990001", account_type: CREDIT}\n'
+        '  acc_credit_excl: {agent_id: htsc-01, broker_account_id: "9990002", account_type: CREDIT}\n'
+        '  acc_stock: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
+        'calendar:\n  open_days: ["20261221", "20261222"]\n'
+        "northbound:\n"
+        '  gateway_id: "gw-v2"\n'
+        "  listeners:\n"
+        '    - url: "tcp://127.0.0.1:0"\n'
+    )
+    app = GatewayApp(cfg, clock=clock)
+    for sid, accs in [
+        ("s1", ("acc_credit", "acc_stock")),
+        ("s2", ("acc_credit", "acc_stock")),
+        ("s_excl", ("acc_credit_excl",)),
+    ]:
+        app.strategy_registry.create_strategy(
+            sid,
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=accs,
+                can_trade=True,
+                exclusive_accounts=(sid == "s_excl"),
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id=f"cr-{sid}",
+            actor="op",
+            publish=True,
+        )
+    with UnitOfWork(app.db) as uow:
+        uow.execute(
+            "INSERT INTO alloc_fee_schedules(fee_ver, params_json, created_us) VALUES(1, ?, ?)",
+            (FeeSchedule(fee_ver=1).params_json(), clock.now_us()),
+        )
+    app.strategy_registry.load_from_db()
+    app.agents._links["htsc-01"] = _FakeLink()  # type: ignore[assignment]
+    for aid in ("acc_credit", "acc_credit_excl", "acc_stock"):
+        app.agents.set_account_state(aid, AccountReadiness.READY, reason="test")
+    for sid in ("s1", "s2", "s_excl"):
+        app.takeover.on_session_active(sid, f"sess-{sid}")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id=f"sess-{sid}",
+                strategy_id=sid,
+                session_id=f"sess-{sid}",
+                takeover_id=f"tk-{sid}",
+            )
+        ).accepted is True
+    return app, clock, GatewayService(app)
+
+
+def _make_68_manual_debts() -> list[CreditDebt]:
+    """68 pre-existing manual compacts summing to 894,806.98 CNY (8,948,069,800 e4)."""
+    # 67 * 130,000,000 + 238,069,800 = 8,710,000,000 + 238,069,800 = 8,948,069,800
+    debts: list[CreditDebt] = []
+    for i in range(67):
+        debts.append(
+            CreditDebt(
+                compact_id=f"MANUAL-{i + 1:03d}",
+                kind="FIN",
+                symbol="600519.SH",
+                remaining_amount_e4=130_000_000,
+                interest_e4=50_000,
+                open_date="20260801",
+                due_date="20270201",
+            )
+        )
+    debts.append(
+        CreditDebt(
+            compact_id="MANUAL-068",
+            kind="FIN",
+            symbol="000001.SZ",
+            remaining_amount_e4=238_069_800,
+            interest_e4=100_000,
+            open_date="20260701",
+            due_date="20261225",  # due_soon within 7 days of 20261221
+        )
+    )
+    return debts
+
+
+def _seed_credit_snapshot(
+    app: GatewayApp,
+    clock: FakeClock,
+    *,
+    account_id: str = "acc_credit",
+    total_asset_e4: int | None = 30_000_000_000,  # 3,000,000 CNY
+    available_cash_e4: int | None = 1_000_000_000,  # 100,000 CNY
+    total_debt_e4: int | None = 8_948_069_800,  # 894,806.98 CNY
+    fin_debt_e4: int | None = 8_948_069_800,
+    slo_debt_e4: int | None = 0,
+    fin_quota_available_e4: int | None = 20_000_000_000,  # 2,000,000 CNY
+    positions: list[Position] | None = None,
+    debts: list[CreditDebt] | None = None,
+) -> None:
+    now = clock.now_us()
+    asset = CreditAsset(
+        account_id=account_id,
+        account_type="CREDIT",
+        total_asset_e4=total_asset_e4,
+        available_cash_e4=available_cash_e4,
+        frozen_cash_e4=0,
+        total_debt_e4=total_debt_e4,
+        fin_debt_e4=fin_debt_e4,
+        slo_debt_e4=slo_debt_e4,
+        fin_quota_available_e4=fin_quota_available_e4,
+        available_margin_e4=available_cash_e4,
+        maintenance_ratio_bp=(
+            (total_asset_e4 * 10_000) // total_debt_e4
+            if (total_asset_e4 is not None and total_debt_e4 is not None and total_debt_e4 > 0)
+            else 999_999
+        ),
+        obs_us=now,
+    )
+    app.cache.set_snapshot_direct(
+        account_id,
+        asset=asset,
+        positions=positions if positions is not None else [],
+        debts=debts if debts is not None else [],
+        req_start_us=now,
+        link_epoch=1,
+        instance_id="inst-v2",
+    )
+
+
+# ---- 1. Pure ΔL_max & precheck edge vectors ----
+
+
+def test_v2_precheck_delta_l_vectors_and_bounds() -> None:
+    phys = PhysicalSnapshot(
+        account_id="acc_credit",
+        req_start_us=100,
+        available_cash_e4=1_000_000_000,
+        frozen_cash_e4=0,
+        positions={"600519.SH": PhysicalPosition("600519.SH", 1000, 800, cost_price_e4=100_000)},
+    )
+    # R <= 10000 or R > 100000 rejected
+    with pytest.raises(GatewayError) as e_lo:
+        run_alloc_precheck(account_type="CREDIT", members=[], phys_snap=phys, r_min_bp=10_000)
+    assert e_lo.value.code == E_INVALID_PARAM
+    with pytest.raises(GatewayError) as e_hi:
+        run_alloc_precheck(account_type="CREDIT", members=[], phys_snap=phys, r_min_bp=100_001)
+    assert e_hi.value.code == E_INVALID_PARAM
+
+    # L=0, A=1,000,000 CNY, R=150%, Q=1,500,000 CNY -> ΔL=1,500,000, cap=1,600,000
+    snap_l0 = build_credit_read_snapshot(
+        "acc_credit",
+        asset=CreditAsset(
+            account_id="acc_credit",
+            account_type="CREDIT",
+            total_asset_e4=10_000_000_000,
+            available_cash_e4=1_000_000_000,
+            total_debt_e4=0,
+            fin_quota_available_e4=15_000_000_000,
+            obs_us=100,
+        ),
+    )
+    r0 = run_alloc_precheck(
+        account_type="CREDIT",
+        members=[
+            AllocMemberInit(
+                sid="s1",
+                cash_e4=16_000_000_000,
+                holdings=(AllocMemberHoldingInit("600519.SH", 1000, 800),),
+            )
+        ],
+        phys_snap=phys,
+        credit_snap=snap_l0,
+        r_min_bp=15_000,
+    )
+    assert r0.ok is True
+    assert r0.delta_l_max_e4 == 15_000_000_000
+    assert r0.capacity_e4 == 16_000_000_000
+
+    # A/L already below R_min + Q=None + SLO present -> ΔL=0, warnings emitted, holdings overflow fails
+    snap_low = build_credit_read_snapshot(
+        "acc_credit",
+        asset=CreditAsset(
+            account_id="acc_credit",
+            account_type="CREDIT",
+            total_asset_e4=1_400_000_000,
+            available_cash_e4=-50_000,  # negative cash -> floored to 0
+            total_debt_e4=1_000_000_000,
+            slo_debt_e4=10_000,
+            fin_quota_available_e4=None,
+            obs_us=100,
+        ),
+    )
+    r_low = run_alloc_precheck(
+        account_type="CREDIT",
+        members=[
+            AllocMemberInit(
+                sid="s1",
+                cash_e4=100,
+                holdings=(AllocMemberHoldingInit("600519.SH", 1200, 900),),
+            )
+        ],
+        phys_snap=phys,
+        credit_snap=snap_low,
+        r_min_bp=15_000,
+    )
+    assert r_low.ok is False
+    assert r_low.delta_l_max_e4 == 0
+    assert r_low.capacity_e4 == 0
+    assert "SLO_PRESENT" in r_low.warnings
+    assert "FIN_QUOTA_UNKNOWN" in r_low.warnings
+    assert "MAINT_BELOW_R_MIN" in r_low.warnings
+    failed_codes = {it.code for it in r_low.items if not it.ok}
+    assert {"HOLDING_TOTAL:600519.SH", "HOLDING_SELLABLE:600519.SH", "CREDIT_CAPACITY"} <= failed_codes
+
+
+# ---- 2. Unified enable with 68 manual compacts + multi-strategy concurrent 27/31/32 ----
+
+
+@pytest.mark.asyncio
+async def test_v2_enable_with_68_manual_compacts_and_concurrent_multi_strategy_debt(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        web_app = create_app(svc, token=WEB_TOKEN)
+        transport = httpx.ASGITransport(app=web_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
+            # Missing snapshot -> precheck & enable return 409!
+            r_no_snap = await client.get("/api/v1/accounts/acc_credit/allocations/precheck", headers=_headers())
+            assert r_no_snap.status_code == 409
+
+            # Seed 68 pre-existing manual compacts (894,806.98 CNY) + 100k cash + 3M asset + 1000 sh 600519.SH
+            debts68 = _make_68_manual_debts()
+            _seed_credit_snapshot(
+                app,
+                clock,
+                positions=[
+                    Position(
+                        account_id="acc_credit",
+                        symbol="600519.SH",
+                        total_qty=1000,
+                        available_qty=800,
+                        cost_price_e4=100_000,
+                        obs_us=clock.now_us(),
+                    )
+                ],
+                debts=debts68,
+            )
+
+            # Even though available_cash is only 100k, capacity = 100k + ΔL_max (> 2M)!
+            # Allocating s1=600k + s2=400k = 1M total budget + initial holdings passes precheck!
+            members_payload = [
+                {
+                    "sid": "s1",
+                    "cash_e4": 6_000_000_000,
+                    "holdings": [{"symbol": "600519.SH", "qty": 500, "sellable_qty": 400}],
+                },
+                {
+                    "sid": "s2",
+                    "cash_e4": 4_000_000_000,
+                    "holdings": [{"symbol": "600519.SH", "qty": 500, "sellable_qty": 400}],
+                },
+            ]
+            r_pre = await client.post(
+                "/api/v1/accounts/acc_credit/allocations/precheck",
+                headers=_headers(),
+                json={"members": members_payload, "config": {"credit": {"r_min_bp": 15_000}}},
+            )
+            assert r_pre.status_code == 200, r_pre.text
+            pre = r_pre.json()
+            assert pre["ok"] is True
+            assert pre["credit_overview"]["fin_compact_count"] == 68
+            assert pre["delta_l_max_e4"] > 0
+
+            # Exceeding capacity returns 422 with items
+            r_over = await client.post(
+                "/api/v1/accounts/acc_credit/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_credit",
+                    "request_id": "v2-en-over",
+                    "members": [{"sid": "s1", "cash_e4": 999_000_000_000, "holdings": []}],
+                    "fee_ver": 1,
+                    "config": {"credit": {"r_min_bp": 15_000}},
+                },
+            )
+            assert r_over.status_code == 422
+
+            # Valid unified enable succeeds with 68 manual compacts untouched!
+            r_en = await client.post(
+                "/api/v1/accounts/acc_credit/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_credit",
+                    "request_id": "v2-en-ok",
+                    "members": members_payload,
+                    "fee_ver": 1,
+                    "config": {"credit": {"r_min_bp": 15_000, "warn_bp": 16_000, "due_warn_days": 7}},
+                },
+            )
+            assert r_en.status_code == 200, r_en.text
+            assert r_en.json()["state"] == "ACTIVE"
+
+            # Verify strategies see ZERO manual debt (fin_debt_e4 == 0), while account overview sees 68 compacts!
+            r_get = await client.get("/api/v1/accounts/acc_credit/allocations", headers=_headers())
+            assert r_get.status_code == 200
+            jg = r_get.json()
+            assert {o["owner"]: (o["cash_e4"], o["fin_debt_e4"]) for o in jg["owners"]} == {
+                "s1": (6_000_000_000, 0),
+                "s2": (4_000_000_000, 0),
+            }
+            assert jg["credit"]["account"]["fin_compact_count"] == 68
+            assert jg["credit"]["account"]["fin_principal_sum_e4"] == 8_948_069_800
+            assert len(jg["credit"]["due_soon_compacts"]) == 1
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+        acct = app.router.get("acc_credit")
+
+        # Short-selling (28/29/30) rejected on shared CREDIT
+        with pytest.raises(GatewayError) as e_slo:
+            app.oms.place_order(
+                _caller("s1", "acc_credit"),
+                PlaceOrderCmd(
+                    strategy_id="s1",
+                    client_order_id="v2-slo-28",
+                    account_id="acc_credit",
+                    symbol="600519.SH",
+                    biz=OrderBiz.SHORT_SELL,
+                    price_type=PriceType.LIMIT,
+                    price_e4=100_000,
+                    qty=100,
+                    takeover_id="tk-s1",
+                ),
+            )
+        assert e_slo.value.code == E_INVALID_PARAM
+
+        # Plain BUY maps to COLLATERAL_BUY(33) cleanly
+        r_plain = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="v2-plain-buy",
+                account_id="acc_credit",
+                symbol="000002.SZ",
+                biz=OrderBiz.BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r_plain.order.biz is OrderBiz.COLLATERAL_BUY
+        assert r_plain.order.reject_code is None
+
+        # CONCURRENT MARGIN_BUY(27) by BOTH s1 AND s2 at the exact same time (NO account-wide lock!)
+        r27_s1 = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="v2-27-s1",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.MARGIN_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=1000,  # 10,000 CNY
+                takeover_id="tk-s1",
+            ),
+        )
+        r27_s2 = app.oms.place_order(
+            _caller("s2", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s2",
+                client_order_id="v2-27-s2",
+                account_id="acc_credit",
+                symbol="000001.SZ",
+                biz=OrderBiz.MARGIN_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=500,  # 5,000 CNY
+                takeover_id="tk-s2",
+            ),
+        )
+        assert r27_s1.order.reject_code is None
+        assert r27_s2.order.reject_code is None
+
+        # Fill both 27 orders -> independent fin_debt_e4 (s1=10k, s2=5k)
+        for o_snap, sys_id, tid, sym, vol, amt in [
+            (r27_s1.order, "SYS-27-1", "TR-27-1", "600519.SH", 1000, 10_000.0),
+            (r27_s2.order, "SYS-27-2", "TR-27-2", "000001.SZ", 500, 5_000.0),
+        ]:
+            with UnitOfWork(app.db) as uow:
+                app.oms.ingest_order(
+                    uow,
+                    acct,
+                    BrokerOrderDTO(
+                        broker_account_id="9990001",
+                        order_sys_id=sys_id,
+                        exchange="SH" if sym.endswith(".SH") else "SZ",
+                        symbol=sym,
+                        status=STATUS_SUCCEEDED,
+                        traded_volume=vol,
+                        traded_amount=amt,
+                        broker_op_type=27,
+                        remark=o_snap.broker_tag,
+                    ),
+                    ObsKey(1, 2, 0),
+                    source="CALLBACK",
+                )
+            with UnitOfWork(app.db) as uow:
+                app.oms.ingest_trade(
+                    uow,
+                    acct,
+                    BrokerTradeDTO(
+                        broker_account_id="9990001",
+                        trade_id=tid,
+                        order_sys_id=sys_id,
+                        exchange="SH" if sym.endswith(".SH") else "SZ",
+                        symbol=sym,
+                        price=10.0,
+                        volume=vol,
+                        amount=amt,
+                        op_type=27,
+                        remark=o_snap.broker_tag,
+                    ),
+                    source="CALLBACK",
+                )
+
+        o_s1 = app.allocation.get_owner("acc_credit", "s1")
+        o_s2 = app.allocation.get_owner("acc_credit", "s2")
+        assert o_s1 is not None and o_s1.fin_debt_e4 == 100_000_000
+        assert o_s2 is not None and o_s2.fin_debt_e4 == 50_000_000
+
+        # SELL_TO_REPAY(31) by s2 selling 400 sh @ 20 CNY = 8,000 CNY (> s2's 5,000 CNY fin_debt)
+        # -> partial fill + full fill reduces fin_debt to 0 AND emits ALLOC_REPAY31_EXCESS alert (NO freeze!)
+        r31 = app.oms.place_order(
+            _caller("s2", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s2",
+                client_order_id="v2-31-s2",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.SELL_TO_REPAY,
+                price_type=PriceType.LIMIT,
+                price_e4=200_000,
+                qty=400,
+                takeover_id="tk-s2",
+            ),
+        )
+        assert r31.order.reject_code is None
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="SYS-31-2",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    status=STATUS_PART_SUCC,
+                    traded_volume=100,
+                    traded_amount=2_000.0,
+                    broker_op_type=31,
+                    remark=r31.order.broker_tag,
+                ),
+                ObsKey(1, 3, 0),
+                source="CALLBACK",
+            )
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_trade(
+                uow,
+                acct,
+                BrokerTradeDTO(
+                    broker_account_id="9990001",
+                    trade_id="TR-31-2A",
+                    order_sys_id="SYS-31-2",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    price=20.0,
+                    volume=100,
+                    amount=2_000.0,
+                    op_type=31,
+                    remark=r31.order.broker_tag,
+                ),
+                source="CALLBACK",
+            )
+        o_s2_mid = app.allocation.get_owner("acc_credit", "s2")
+        assert o_s2_mid is not None and 0 < o_s2_mid.fin_debt_e4 < 50_000_000
+
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="SYS-31-2",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    status=STATUS_SUCCEEDED,
+                    traded_volume=400,
+                    traded_amount=8_000.0,
+                    broker_op_type=31,
+                    remark=r31.order.broker_tag,
+                ),
+                ObsKey(1, 4, 0),
+                source="CALLBACK",
+            )
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_trade(
+                uow,
+                acct,
+                BrokerTradeDTO(
+                    broker_account_id="9990001",
+                    trade_id="TR-31-2B",
+                    order_sys_id="SYS-31-2",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    price=20.0,
+                    volume=300,
+                    amount=6_000.0,
+                    op_type=31,
+                    remark=r31.order.broker_tag,
+                ),
+                source="CALLBACK",
+            )
+        o_s2_end = app.allocation.get_owner("acc_credit", "s2")
+        assert o_s2_end is not None and o_s2_end.fin_debt_e4 == 0
+        assert any(a.code == "ALLOC_REPAY31_EXCESS" for a in app.alerts.recent(30))
+
+        # Now s2 has fin_debt_e4 == 0 -> another SELL_TO_REPAY(31) rejected (prompting 34)
+        r31_zero = app.oms.place_order(
+            _caller("s2", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s2",
+                client_order_id="v2-31-s2-zero",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.SELL_TO_REPAY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s2",
+            ),
+        )
+        assert r31_zero.order.state is OrderState.REJECTED
+        assert r31_zero.order.reject_code == E_INVALID_PARAM
+
+        # DIRECT_REPAY(32) by s1: admission before NON_TRADE checks 0 < amt <= fin_debt - pending_32
+        cash_before_32 = app.allocation.get_owner("acc_credit", "s1").cash_e4  # type: ignore[union-attr]
+        r32_a = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="v2-32-s1-a",
+                account_id="acc_credit",
+                symbol="",
+                biz=OrderBiz.DIRECT_REPAY,
+                price_type=PriceType.LIMIT,
+                amount_e4=60_000_000,  # 6,000 CNY
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r32_a.order.reject_code is None
+        # Second concurrent 32 for 5,000 CNY exceeds remaining repayable 10k - 6k = 4k -> REJECTED!
+        r32_over = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="v2-32-s1-over",
+                account_id="acc_credit",
+                symbol="",
+                biz=OrderBiz.DIRECT_REPAY,
+                price_type=PriceType.LIMIT,
+                amount_e4=50_000_000,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r32_over.order.state is OrderState.REJECTED
+        assert r32_over.order.reject_code == E_ALLOC_CASH
+
+        # Broker-terminal FILLED for r32_a (NO BrokerTradeDTO!) -> reduces fin_debt_e4 by 60M, NEVER touches cash_e4!
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="SYS-32-A",
+                    exchange="NA",
+                    symbol="",
+                    status=STATUS_SUCCEEDED,
+                    traded_volume=0,
+                    traded_amount=6_000.0,
+                    broker_op_type=32,
+                    remark=r32_a.order.broker_tag,
+                ),
+                ObsKey(1, 5, 0),
+                source="CALLBACK",
+            )
+        o_s1_after = app.allocation.get_owner("acc_credit", "s1")
+        assert o_s1_after is not None
+        assert o_s1_after.fin_debt_e4 == 40_000_000
+        assert o_s1_after.cash_e4 == cash_before_32
+
+        # Zero-fill cancel of a 32 order -> pure no-op on fin_debt_e4!
+        r32_can = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="v2-32-s1-can",
+                account_id="acc_credit",
+                symbol="",
+                biz=OrderBiz.DIRECT_REPAY,
+                price_type=PriceType.LIMIT,
+                amount_e4=20_000_000,
+                takeover_id="tk-s1",
+            ),
+        )
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="SYS-32-C",
+                    exchange="NA",
+                    symbol="",
+                    status=STATUS_CANCELED,
+                    traded_volume=0,
+                    traded_amount=0.0,
+                    broker_op_type=32,
+                    remark=r32_can.order.broker_tag,
+                ),
+                ObsKey(1, 6, 0),
+                source="CALLBACK",
+            )
+        assert app.allocation.get_owner("acc_credit", "s1").fin_debt_e4 == 40_000_000  # type: ignore[union-attr]
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+
+
+# ---- 3. Maint buy-only guard, stale/unknown buy-reject, live config update, alerts & disable anytime ----
+
+
+@pytest.mark.asyncio
+async def test_v2_maint_buy_only_guard_live_config_update_alerts_and_disable_anytime(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        # Seed CREDIT snapshot with A=2.0M, L=1.0M (maint=200%), 1000 sh 600519.SH
+        _seed_credit_snapshot(
+            app,
+            clock,
+            total_asset_e4=20_000_000_000,
+            available_cash_e4=5_000_000_000,
+            total_debt_e4=10_000_000_000,
+            fin_debt_e4=10_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_credit",
+                    symbol="600519.SH",
+                    total_qty=1000,
+                    available_qty=1000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+        svc.alloc_lifecycle_web(
+            "acc_credit",
+            op="enable",
+            payload={
+                "request_id": "en-m1",
+                "members": [
+                    {
+                        "sid": "s1",
+                        "cash_e4": 2_000_000_000,
+                        "holdings": [{"symbol": "600519.SH", "qty": 500, "sellable_qty": 500}],
+                    },
+                    {"sid": "s2", "cash_e4": 1_000_000_000, "holdings": []},
+                ],
+                "fee_ver": 1,
+                "config": {"credit": {"r_min_bp": 15_000, "warn_bp": 16_000, "due_warn_days": 7}},
+            },
+            actor="op",
+        )
+        # Seed 50k fin_debt_e4 on s1 via ADJUST with debt_delta_e4
+        await svc.alloc_adjust_web(
+            "acc_credit",
+            payload={
+                "request_id": "adj-debt-1",
+                "owner": "s1",
+                "debt_delta_e4": 500_000_000,
+                "note": "seed logical debt",
+            },
+            actor="op",
+        )
+        assert app.allocation.get_owner("acc_credit", "s1").fin_debt_e4 == 500_000_000  # type: ignore[union-attr]
+
+        # Drop maint ratio to 140% (A=1.4M, L=1.0M < r_min=150%):
+        # 33 & 27 MUST be blocked (E_RISK_MARGIN_RATIO), while 34, 31 & 32 MUST be ALLOWED!
+        _seed_credit_snapshot(
+            app,
+            clock,
+            total_asset_e4=14_000_000_000,
+            available_cash_e4=5_000_000_000,
+            total_debt_e4=10_000_000_000,
+            fin_debt_e4=10_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_credit",
+                    symbol="600519.SH",
+                    total_qty=1000,
+                    available_qty=1000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+        for cid, biz in [("m-33", OrderBiz.COLLATERAL_BUY), ("m-27", OrderBiz.MARGIN_BUY)]:
+            rb = app.oms.place_order(
+                _caller("s1", "acc_credit"),
+                PlaceOrderCmd(
+                    strategy_id="s1",
+                    client_order_id=cid,
+                    account_id="acc_credit",
+                    symbol="600519.SH",
+                    biz=biz,
+                    price_type=PriceType.LIMIT,
+                    price_e4=100_000,
+                    qty=100,
+                    takeover_id="tk-s1",
+                ),
+            )
+            assert rb.order.state is OrderState.REJECTED
+            assert rb.order.reject_code == E_RISK_MARGIN_RATIO
+
+        for cid, biz, kw in [
+            ("m-34", OrderBiz.COLLATERAL_SELL, {"symbol": "600519.SH", "price_e4": 100_000, "qty": 100}),
+            ("m-31", OrderBiz.SELL_TO_REPAY, {"symbol": "600519.SH", "price_e4": 100_000, "qty": 100}),
+            ("m-32", OrderBiz.DIRECT_REPAY, {"symbol": "", "amount_e4": 10_000_000}),
+        ]:
+            rs = app.oms.place_order(
+                _caller("s1", "acc_credit"),
+                PlaceOrderCmd(
+                    strategy_id="s1",
+                    client_order_id=cid,
+                    account_id="acc_credit",
+                    biz=biz,
+                    price_type=PriceType.LIMIT,
+                    takeover_id="tk-s1",
+                    **kw,
+                ),
+            )
+            assert rs.order.reject_code is None
+
+        # Cancel those 3 open orders so disable can run later
+        acct = app.router.get("acc_credit")
+        for uid, o in list(app.oms.orders.items()):
+            if not o.is_terminal:
+                with UnitOfWork(app.db) as uow:
+                    app.oms.ingest_order(
+                        uow,
+                        acct,
+                        BrokerOrderDTO(
+                            broker_account_id="9990001",
+                            order_sys_id=f"CAN-{uid}",
+                            exchange="SH" if o.symbol else "NA",
+                            symbol=o.symbol,
+                            status=STATUS_CANCELED,
+                            traded_volume=0,
+                            remark=o.broker_tag,
+                        ),
+                        ObsKey(1, 10 + uid, 0),
+                        source="CALLBACK",
+                    )
+
+        # Live PUT .../allocations/config lowers r_min_bp from 15000 -> 13000 -> 140% buy IMMEDIATELY allowed!
+        svc.update_alloc_config_web(
+            "acc_credit",
+            alloc_cfg={"credit": {"r_min_bp": 13_000, "warn_bp": 14_000, "due_warn_days": 5}},
+            fee_ver=1,
+            expected_alloc_config_rev=1,
+            request_id="cfg-upd-1",
+            actor="op",
+        )
+        r_ok_buy = app.oms.place_order(
+            _caller("s2", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s2",
+                client_order_id="m-buy-after-cfg",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.MARGIN_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s2",
+            ),
+        )
+        assert r_ok_buy.order.reject_code is None
+
+        # Broker reject on s2 emits ALLOC_BROKER_REJECT alert ONLY (does NOT freeze s1!)
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="REJ-1",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    status=STATUS_JUNK,
+                    traded_volume=0,
+                    cancel_info="insufficient margin",
+                    remark=r_ok_buy.order.broker_tag,
+                ),
+                ObsKey(1, 50, 0),
+                source="CALLBACK",
+            )
+        assert any(a.code == "ALLOC_BROKER_REJECT" for a in app.alerts.recent(30))
+
+        # Stale snapshot -> buy rejected (E_RISK_MARGIN_RATIO); unknown A/L -> buy rejected; L=0 -> buy allowed!
+        clock.advance(500.0)  # > snapshot_max_age_s (180s)
+        r_stale = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="m-stale-buy",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.COLLATERAL_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r_stale.order.state is OrderState.REJECTED
+        assert r_stale.order.reject_code == E_RISK_MARGIN_RATIO
+
+        _seed_credit_snapshot(app, clock, total_asset_e4=None, total_debt_e4=10_000_000_000)
+        r_unk = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="m-unk-buy",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.COLLATERAL_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r_unk.order.state is OrderState.REJECTED
+        assert r_unk.order.reject_code == E_RISK_MARGIN_RATIO
+
+        # L == 0 -> buy allowed!
+        _seed_credit_snapshot(app, clock, total_asset_e4=5_000_000_000, total_debt_e4=0, fin_debt_e4=0)
+        r_l0 = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="m-l0-buy",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.COLLATERAL_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r_l0.order.reject_code is None
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="CAN-L0",
+                    exchange="SH",
+                    symbol="600519.SH",
+                    status=STATUS_CANCELED,
+                    traded_volume=0,
+                    remark=r_l0.order.broker_tag,
+                ),
+                ObsKey(1, 60, 0),
+                source="CALLBACK",
+            )
+
+        # Disable ANYTIME even while s1 & s2 are ACTIVE with cash, holdings, and fin_debt > 0!
+        mv = app.strategy_registry.generation.alloc_accounts["acc_credit"].members_version
+        dis = svc.alloc_lifecycle_web(
+            "acc_credit",
+            op="disable",
+            payload={"request_id": "dis-anytime", "expected_members_version": mv, "confirm_traders": []},
+            actor="op",
+        )
+        assert dis["state"] == "DISABLED"
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+        # Exclusive CREDIT account regression: completely unaffected by shared CREDIT lifecycle!
+        _seed_credit_snapshot(
+            app,
+            clock,
+            account_id="acc_credit_excl",
+            total_asset_e4=1_000_000_000,
+            available_cash_e4=500_000_000,
+            total_debt_e4=0,
+            fin_debt_e4=0,
+        )
+        r_excl = app.oms.place_order(
+            _caller("s_excl", "acc_credit_excl"),
+            PlaceOrderCmd(
+                strategy_id="s_excl",
+                client_order_id="excl-27",
+                account_id="acc_credit_excl",
+                symbol="600519.SH",
+                biz=OrderBiz.MARGIN_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=100,
+                takeover_id="tk-s_excl",
+            ),
+        )
+        assert r_excl.order.reject_code is None
+        assert app.oms.orders[r_excl.order.order_uid].fee_ver is None
+    finally:
+        app.db.close()

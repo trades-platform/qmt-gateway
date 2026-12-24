@@ -159,10 +159,10 @@ async def test_p2_2_serve_web_bind_failure_raises_runtime_error_and_stops_servic
         stop_called = False
         orig_stop = GatewayService.stop
 
-        async def _spy_stop(self: GatewayService) -> None:
+        async def _spy_stop(self: GatewayService, *args: Any, **kwargs: Any) -> Any:
             nonlocal stop_called
             stop_called = True
-            await orig_stop(self)
+            return await orig_stop(self, *args, **kwargs)
 
         monkeypatch.setattr(GatewayService, "stop", _spy_stop)
         cfg = make_web_gw_cfg(tmp_path / "p2_2.db")

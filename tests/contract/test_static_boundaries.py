@@ -89,7 +89,7 @@ def test_sta_04_core_runtime_boundaries() -> None:
     assert core_deps == {"msgspec", "pyyaml"}, f"unexpected core dependencies: {core_deps}"
 
     extras: dict[str, list[str]] = project.get("optional-dependencies", {})
-    assert set(extras.keys()) <= {"uvloop", "web", "nb-zmq"}
+    assert set(extras.keys()) <= {"uvloop", "web", "nb-zmq", "strategy"}
     web_deps = {_dep_name(d) for d in extras["web"]}
     assert web_deps == {"fastapi", "uvicorn"}, f"unexpected [web] extra deps: {web_deps}"
     if "nb-zmq" in extras:
