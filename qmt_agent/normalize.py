@@ -592,6 +592,7 @@ def normalize_order(
         "traded_amount": _clean_float(raw["traded_amount"]),
         "price_type": _clean_int(raw["price_type"]),
         "op_type": op_type,
+        "broker_op_type": op_type,
         "op_name": op_name,
         "side": derive_side(op_type, raw["direction"], op_name),
         "remark": _clean_str(raw["remark"]),
@@ -649,6 +650,7 @@ def normalize_trade(
         "trade_time": trade_time,
         "remark": _clean_str(raw["remark"]),
         "op_type": op_type,
+        "broker_op_type": op_type,
         "op_name": op_name,
         "side": derive_side(op_type, raw["direction"], op_name),
     }
@@ -728,28 +730,43 @@ def normalize_debt(obj):
     }
 
 
-def filter_open_compacts(rows):
-    """Filter out closed credit compacts; retain any row with unknown status or residual interest (D-03, §2.4)."""
+def filter_open_compacts_with_closed_ids(rows):
+    """Filter out closed credit compacts and return ``(kept, dropped, closed_ids)`` (§4.2, C1).
+
+    Retains any row with unknown status or residual interest; captures non-empty ``compact_id`` values of dropped
+    closed contracts so Gateway can distinguish explicit close vs unexplained disappearance.
+    """
     kept = []
+    closed_ids = []
     dropped = 0
     for row in rows:
         st = row.get("compact_status")
-        if st in _CLOSED_COMPACT_STATUS:
+        is_closed = st in _CLOSED_COMPACT_STATUS
+        if not is_closed:
+            vol = row.get("real_compact_vol")
+            bal = row.get("real_compact_balance")
+            interest = row.get("real_compact_interest")
+            if (
+                vol is not None
+                and bal is not None
+                and vol <= 0
+                and bal <= 0
+                and not (interest is not None and interest > 0)
+            ):
+                is_closed = True
+        if is_closed:
             dropped += 1
-            continue
-        vol = row.get("real_compact_vol")
-        bal = row.get("real_compact_balance")
-        interest = row.get("real_compact_interest")
-        if (
-            vol is not None
-            and bal is not None
-            and vol <= 0
-            and bal <= 0
-            and not (interest is not None and interest > 0)
-        ):
-            dropped += 1
+            cid = _clean_str(row.get("compact_id"))
+            if cid:
+                closed_ids.append(cid)
             continue
         kept.append(row)
+    return kept, dropped, closed_ids
+
+
+def filter_open_compacts(rows):
+    """Filter out closed credit compacts; retain any row with unknown status or residual interest (D-03, §2.4)."""
+    kept, dropped, _closed_ids = filter_open_compacts_with_closed_ids(rows)
     return kept, dropped
 
 
@@ -804,12 +821,14 @@ def normalize_order_error(order_args, err_msg, config=None):
         vol = vol_raw
     else:
         vol = _clean_float(vol_raw)
+    op_type = _clean_int(raw["op_type"])
     norm = {
         "broker_account_id": baid,
         "account_type": atype,
         "symbol": _clean_str(raw["symbol"]),
         "remark": _clean_str(raw["remark"]),
-        "op_type": _clean_int(raw["op_type"]),
+        "op_type": op_type,
+        "broker_op_type": op_type,
         "volume": vol,
         "price": _clean_float(raw["price"]),
         "err_msg": _clean_str(err_msg) or "",

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+import functools
 from typing import Any, TypeVar
 
 import msgspec
@@ -13,6 +13,7 @@ import msgspec
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import E_AGENT_DEGRADED
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.credit_snapshot import CreditReadSnapshot, build_credit_read_snapshot
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
@@ -29,11 +30,26 @@ _T = TypeVar("_T")
 class _AccountCacheEntry:
     asset: StockAsset | CreditAsset | None = None
     asset_obs_us: int = 0
+    asset_req_start_us: int = 0
+    asset_link_epoch: int | None = None
+    asset_instance_id: str | None = None
+    asset_is_placeholder: bool = False
     positions: dict[str, Position] = field(default_factory=dict)
     positions_obs_us: int = 0
+    positions_req_start_us: int = 0
+    positions_link_epoch: int | None = None
+    positions_instance_id: str | None = None
     has_position_snapshot: bool = False
+    full_snapshot_req_start_us: int = 0
+    full_snapshot_link_epoch: int | None = None
+    full_snapshot_instance_id: str | None = None
+    full_snapshot_trading_day: str = ""
     debts: list[CreditDebt] = field(default_factory=list)
     debts_obs_us: int = 0
+    debts_req_start_us: int = 0
+    debts_link_epoch: int | None = None
+    debts_degraded: bool = False
+    debts_bad_row_count: int = 0
 
 
 def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: int) -> Position:
@@ -71,6 +87,7 @@ def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: in
             account_type="CREDIT",
             total_asset_e4=float_to_e4(dto.total_asset),
             available_cash_e4=float_to_e4(dto.available),
+            frozen_cash_e4=float_to_e4(dto.frozen),
             market_value_e4=float_to_e4(dto.market_value),
             net_asset_e4=float_to_e4(dto.net_asset),
             total_debt_e4=float_to_e4(dto.total_debt),
@@ -176,11 +193,22 @@ class AccountCache:
         self._alerts = alerts
         self._entries: dict[str, _AccountCacheEntry] = {}
         self._rpc_caller: AgentRpcCaller | None = None
+        self._link_epoch_lookup: Callable[[str], int | None] | None = None
         # (account_id, kind) -> cache-owned refresh task shared by every concurrent caller (single-flight).
         self._inflight: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
-    def set_rpc_caller(self, caller: AgentRpcCaller) -> None:
+    def set_rpc_caller(
+        self,
+        caller: AgentRpcCaller,
+        *,
+        link_epoch_lookup: Callable[[str], int | None] | None = None,
+    ) -> None:
         self._rpc_caller = caller
+        if link_epoch_lookup is not None:
+            self._link_epoch_lookup = link_epoch_lookup
+
+    def _current_link_epoch(self, agent_id: str) -> int | None:
+        return self._link_epoch_lookup(agent_id) if self._link_epoch_lookup is not None else None
 
     async def _single_flight(self, account_id: str, kind: str, fetch: Callable[[], Awaitable[_T]]) -> _T:
         """Coalesce concurrent refreshes of one ``(account_id, kind)`` into one Agent request.
@@ -248,6 +276,8 @@ class AccountCache:
         e = self._entry(acct.account_id)
         e.debts = [broker_debt_to_domain(d, alerts=self._alerts, account_id=acct.account_id) for d in dtos]
         e.debts_obs_us = obs_us
+        e.debts_degraded = False
+        e.debts_bad_row_count = 0
         return list(e.debts)
 
     def set_snapshot_direct(
@@ -257,23 +287,136 @@ class AccountCache:
         asset: StockAsset | CreditAsset | None = None,
         positions: list[Position] | None = None,
         debts: list[CreditDebt] | None = None,
+        req_start_us: int | None = None,
+        link_epoch: int | None = None,
+        instance_id: str | None = None,
+        asset_is_placeholder: bool = False,
+        debts_degraded: bool = False,
+        debts_bad_row_count: int = 0,
     ) -> None:
         obs_us = self._clock.now_us()
+        start_us = req_start_us if req_start_us is not None else obs_us
         e = self._entry(account_id)
         if asset is not None:
             e.asset = asset
             e.asset_obs_us = obs_us
+            e.asset_req_start_us = start_us
+            e.asset_link_epoch = link_epoch
+            e.asset_instance_id = instance_id
+            e.asset_is_placeholder = asset_is_placeholder
         if positions is not None:
             e.positions = {p.symbol: p for p in positions}
             e.positions_obs_us = obs_us
+            e.positions_req_start_us = start_us
+            e.positions_link_epoch = link_epoch
+            e.positions_instance_id = instance_id
             e.has_position_snapshot = True
+        if (
+            asset is not None
+            and positions is not None
+            and not asset_is_placeholder
+            and not debts_degraded
+            and debts_bad_row_count == 0
+        ):
+            e.full_snapshot_req_start_us = start_us
+            e.full_snapshot_link_epoch = link_epoch
+            e.full_snapshot_instance_id = instance_id
+            e.full_snapshot_trading_day = self._clock.trading_day()
         if debts is not None:
             e.debts = list(debts)
             e.debts_obs_us = obs_us
+            e.debts_req_start_us = start_us
+            e.debts_link_epoch = link_epoch
+        e.debts_degraded = debts_degraded
+        e.debts_bad_row_count = debts_bad_row_count
 
     def has_position_snapshot(self, account_id: str) -> bool:
         e = self._entries.get(account_id)
         return e is not None and e.has_position_snapshot
+
+    def position_total_qty(self, account_id: str, symbol: str) -> int | None:
+        e = self._entries.get(account_id)
+        if e is None or not e.has_position_snapshot:
+            return None
+        p = e.positions.get(symbol)
+        return p.total_qty if p is not None else 0
+
+    def asset_req_start_us(self, account_id: str) -> int:
+        e = self._entries.get(account_id)
+        return e.asset_req_start_us if e is not None else 0
+
+    def positions_req_start_us(self, account_id: str) -> int:
+        e = self._entries.get(account_id)
+        return e.positions_req_start_us if e is not None else 0
+
+    def full_snapshot_req_start_us(self, account_id: str) -> int:
+        e = self._entries.get(account_id)
+        return e.full_snapshot_req_start_us if e is not None else 0
+
+    def has_complete_snapshot(
+        self,
+        account_id: str,
+        *,
+        link_epoch: int | None = None,
+        max_age_us: int | None = None,
+    ) -> bool:
+        """True iff both asset & positions were fetched in a complete snapshot matching link_epoch and max_age_us."""
+        e = self._entries.get(account_id)
+        if e is None or e.asset is None or not e.has_position_snapshot or e.full_snapshot_req_start_us <= 0:
+            return False
+        if (
+            link_epoch is not None
+            and e.full_snapshot_link_epoch is not None
+            and e.full_snapshot_link_epoch != link_epoch
+        ):
+            return False
+        if max_age_us is not None:
+            age_us = self._clock.now_us() - e.full_snapshot_req_start_us
+            if age_us > max_age_us:
+                return False
+        return True
+
+    def build_physical_snapshot(self, account_id: str) -> Any | None:
+        """Build an ``allocation.PhysicalSnapshot`` from the latest complete snapshot (None if incomplete)."""
+        from qmt_gateway.core.allocation import PhysicalPosition, PhysicalSnapshot
+
+        e = self._entries.get(account_id)
+        if e is None or e.asset is None or not e.has_position_snapshot or e.full_snapshot_req_start_us <= 0:
+            return None
+        avail_cash: int | None = e.asset.available_cash_e4
+        frozen_cash: int | None = (
+            e.asset.frozen_cash_e4 if isinstance(e.asset, (StockAsset, CreditAsset)) else None
+        )
+        pos_map = {
+            sym: PhysicalPosition(
+                symbol=sym,
+                total_qty=p.total_qty,
+                available_qty=p.available_qty,
+                cost_price_e4=p.cost_price_e4,
+            )
+            for sym, p in e.positions.items()
+        }
+        return PhysicalSnapshot(
+            account_id=account_id,
+            req_start_us=e.full_snapshot_req_start_us,
+            available_cash_e4=avail_cash,
+            frozen_cash_e4=frozen_cash,
+            positions=pos_map,
+        )
+
+    def build_credit_read_snapshot(self, account_id: str) -> CreditReadSnapshot:
+        """Build a read-only CREDIT summary from cached broker asset & compacts (Shared-Account v2)."""
+        e = self._entries.get(account_id)
+        if e is None:
+            return build_credit_read_snapshot(account_id, asset=None, debts=())
+        ca = e.asset if isinstance(e.asset, CreditAsset) else None
+        return build_credit_read_snapshot(
+            account_id,
+            asset=ca,
+            debts=e.debts,
+            obs_us=max(e.asset_obs_us, e.debts_obs_us),
+            req_start_us=e.full_snapshot_req_start_us,
+        )
 
     def long_mv_e4(self, account_id: str) -> int:
         e = self._entries.get(account_id)
@@ -328,24 +471,79 @@ class AccountCache:
                 f"agent returned malformed debt row for {acct.account_id}: {exc}",
             ) from None
 
-    async def refresh(self, acct: AccountRef) -> None:
+    async def refresh(
+        self,
+        acct: AccountRef,
+        *,
+        link_epoch: int | None = None,
+        instance_id: str | None = None,
+    ) -> None:
         if self._rpc_caller is None:
             return
         include_debts = acct.account_type is AccountType.CREDIT
+        e = self._entry(acct.account_id)
+        asset_start = self._clock.now_us()
+        asset_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
         res_acc = await self._rpc_caller(acct, "query_account", {"include_debts": include_debts})
-        if "account" in res_acc:
+        got_asset = False
+        is_placeholder = bool(isinstance(res_acc, dict) and res_acc.get("account_placeholder"))
+        if isinstance(res_acc, dict) and "account" in res_acc:
             dto_acc = msgspec.convert(res_acc["account"], BrokerAccountDTO, strict=False)
             self.update_asset(acct, dto_acc)
-        if include_debts and isinstance(res_acc.get("debts"), list) and not res_acc.get("debts_degraded"):
-            debt_dtos = [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res_acc["debts"]]
-            self.replace_debts(acct, debt_dtos)
+            e.asset_req_start_us = asset_start
+            e.asset_link_epoch = asset_epoch
+            e.asset_instance_id = instance_id
+            e.asset_is_placeholder = is_placeholder
+            got_asset = True
 
+        debts_ok = not include_debts
+        if include_debts:
+            degraded = not isinstance(res_acc, dict) or bool(res_acc.get("debts_degraded"))
+            raw_debts = res_acc.get("debts") if isinstance(res_acc, dict) else None
+            if degraded or not isinstance(raw_debts, list):
+                # C1: debt degradation / missing debts MUST NOT advance full_snapshot_req_start_us
+                # and MUST preserve any previously cached good debts snapshot.
+                e.debts_degraded = True
+                e.debts_bad_row_count = 0
+                debts_ok = False
+            else:
+                converted: list[BrokerDebtDTO] = []
+                bad_rows = 0
+                for raw_row in raw_debts:
+                    try:
+                        converted.append(msgspec.convert(raw_row, BrokerDebtDTO, strict=False))
+                    except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError):
+                        bad_rows += 1
+                if bad_rows > 0:
+                    # Q3: any bad row invalidates the entire batch — never silently drop bad rows!
+                    e.debts_degraded = True
+                    e.debts_bad_row_count = bad_rows
+                    debts_ok = False
+                else:
+                    self.replace_debts(acct, converted)
+                    e.debts_req_start_us = asset_start
+                    e.debts_link_epoch = asset_epoch
+                    debts_ok = True
+
+        pos_start = self._clock.now_us()
+        pos_epoch = link_epoch if link_epoch is not None else self._current_link_epoch(acct.agent_id)
         res_pos = await self._rpc_caller(acct, "query_positions", {})
         pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res_pos.get("positions", [])]
         self.replace_positions(acct, pos_dtos)
+        e.positions_req_start_us = pos_start
+        e.positions_link_epoch = pos_epoch
+        e.positions_instance_id = instance_id
+        same_gen = (e.asset_link_epoch == pos_epoch) and (e.asset_instance_id == instance_id)
+        if got_asset and not is_placeholder and debts_ok and same_gen:
+            e.full_snapshot_req_start_us = min(asset_start, pos_start)
+            e.full_snapshot_link_epoch = pos_epoch
+            e.full_snapshot_instance_id = instance_id
+            e.full_snapshot_trading_day = self._clock.trading_day()
 
     async def _fetch_asset(self, acct: AccountRef) -> None:
         assert self._rpc_caller is not None
+        req_start = self._clock.now_us()
+        link_ep = self._current_link_epoch(acct.agent_id)
         res = await self._rpc_caller(
             acct,
             "query_account",
@@ -353,18 +551,40 @@ class AccountCache:
         )
         dto = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
         self.update_asset(acct, dto)
-        if (
-            acct.account_type is AccountType.CREDIT
-            and isinstance(res.get("debts"), list)
-            and not res.get("debts_degraded")
-        ):
-            self.replace_debts(acct, [msgspec.convert(d, BrokerDebtDTO, strict=False) for d in res["debts"]])
+        e = self._entry(acct.account_id)
+        e.asset_req_start_us = req_start
+        e.asset_is_placeholder = bool(res.get("account_placeholder"))
+        if link_ep is not None:
+            e.asset_link_epoch = link_ep
+        if acct.account_type is AccountType.CREDIT:
+            if res.get("debts_degraded") or not isinstance(res.get("debts"), list):
+                e.debts_degraded = True
+            else:
+                converted: list[BrokerDebtDTO] = []
+                bad_rows = 0
+                for raw_row in res["debts"]:
+                    try:
+                        converted.append(msgspec.convert(raw_row, BrokerDebtDTO, strict=False))
+                    except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError):
+                        bad_rows += 1
+                if bad_rows > 0:
+                    e.debts_degraded = True
+                    e.debts_bad_row_count = bad_rows
+                else:
+                    self.replace_debts(acct, converted)
 
     async def _fetch_positions(self, acct: AccountRef) -> list[Position]:
         assert self._rpc_caller is not None
+        req_start = self._clock.now_us()
+        link_ep = self._current_link_epoch(acct.agent_id)
         res = await self._rpc_caller(acct, "query_positions", {})
         pos_dtos = [msgspec.convert(p, BrokerPositionDTO, strict=False) for p in res.get("positions", [])]
-        return self.replace_positions(acct, pos_dtos)
+        out = self.replace_positions(acct, pos_dtos)
+        e = self._entry(acct.account_id)
+        e.positions_req_start_us = req_start
+        if link_ep is not None:
+            e.positions_link_epoch = link_ep
+        return out
 
     async def _fetch_debts(self, acct: AccountRef) -> list[CreditDebt]:
         assert self._rpc_caller is not None

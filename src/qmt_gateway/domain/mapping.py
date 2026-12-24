@@ -122,6 +122,8 @@ class PlaceOrderCmd:
     price_e4: int | None = None
     protect_price_e4: int | None = None
     tags: Mapping[str, str] | None = None
+    takeover_id: str | None = None
+    takeover_round: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,11 +150,37 @@ class NormalizedOrder:
     tags: dict[str, str] | None
 
 
+SHARED_CREDIT_WHITELIST_BIZ: frozenset[OrderBiz] = frozenset(
+    {
+        OrderBiz.COLLATERAL_BUY,
+        OrderBiz.COLLATERAL_SELL,
+        OrderBiz.MARGIN_BUY,
+        OrderBiz.SELL_TO_REPAY,
+        OrderBiz.DIRECT_REPAY,
+    }
+)
+CREDIT_SHORT_SELL_BIZ: frozenset[OrderBiz] = frozenset(
+    {
+        OrderBiz.SHORT_SELL,
+        OrderBiz.BUY_TO_RETURN,
+        OrderBiz.RETURN_STOCK,
+    }
+)
+CREDIT_LOCKED_BIZ: frozenset[OrderBiz] = frozenset(
+    {
+        OrderBiz.MARGIN_BUY,
+        OrderBiz.SELL_TO_REPAY,
+        OrderBiz.DIRECT_REPAY,
+    }
+)
+
+
 def resolve_biz(
     account_type: AccountType,
     biz: OrderBiz,
     *,
     credit_alias_plain_buy_sell: bool = True,
+    shared_credit: bool = False,
 ) -> tuple[OrderBiz, BizSpec]:
     """Normalize plain BUY/SELL alias on CREDIT accounts and check account_type compatibility."""
     resolved = biz
@@ -165,6 +193,18 @@ def resolve_biz(
             if not credit_alias_plain_buy_sell:
                 raise GatewayError(E_INVALID_PARAM, "plain SELL disabled on CREDIT account")
             resolved = OrderBiz.COLLATERAL_SELL
+        if shared_credit:
+            if resolved in CREDIT_SHORT_SELL_BIZ:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"short-selling biz {resolved.value} is forbidden on shared CREDIT account (SLO_PRESENT)",
+                    data={"reason": "SLO_PRESENT"},
+                )
+            if resolved not in SHARED_CREDIT_WHITELIST_BIZ:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"biz {resolved.value} is not whitelisted on shared CREDIT account",
+                )
 
     spec = BIZ_SPECS.get(resolved)
     if spec is None or account_type not in spec.allowed_account_types:
@@ -271,6 +311,7 @@ def normalize_and_validate_order(
     policy: OrderValidationPolicy,
     *,
     tick_e4: int | None = None,
+    shared_credit: bool = False,
 ) -> NormalizedOrder:
     """Validate and normalize a PlaceOrderCmd before fingerprinting & persistence."""
     if not STRATEGY_ID_RE.match(cmd.strategy_id):
@@ -294,7 +335,13 @@ def normalize_and_validate_order(
         acct.account_type,
         cmd.biz,
         credit_alias_plain_buy_sell=policy.credit_alias_plain_buy_sell,
+        shared_credit=shared_credit,
     )
+    if shared_credit and cmd.price_type is not PriceType.LIMIT:
+        raise GatewayError(
+            E_INVALID_PARAM,
+            f"shared CREDIT accounts only support LIMIT orders, got {cmd.price_type.value}",
+        )
 
     if resolved_biz is OrderBiz.DIRECT_REPAY:
         if cmd.qty is not None:

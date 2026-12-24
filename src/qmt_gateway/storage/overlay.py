@@ -13,7 +13,8 @@ from qmt_gateway.storage.db import canonical_db_path
 def read_account_overlay(db_path: str | Path) -> list[OverlayAccount]:
     """Read ACTIVE account_mappings rows from gateway.db without mutating the database.
 
-    Returns [] for ':memory:', non-existent DB files, or pre-v2 databases (user_version < 2).
+    Returns [] for ':memory:', non-existent DB files, uninitialized databases (user_version < 1),
+    or databases without an ``account_mappings`` table.
     """
     if str(db_path) == ":memory:":
         return []
@@ -29,7 +30,7 @@ def read_account_overlay(db_path: str | Path) -> list[OverlayAccount]:
         conn.execute("PRAGMA busy_timeout = 5000")
         ver_row = conn.execute("PRAGMA user_version").fetchone()
         user_version = int(ver_row[0]) if ver_row is not None else 0
-        if user_version < 2:
+        if user_version < 1:
             return []
         tbl = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_mappings'"
@@ -58,3 +59,33 @@ def read_account_overlay(db_path: str | Path) -> list[OverlayAccount]:
     finally:
         if conn is not None:
             conn.close()
+
+
+def read_yaml_strategies_digest(db_path: str | Path) -> str | None:
+    """Read ``meta.yaml_strategies_digest`` read-only without mutating the database (R§9.10).
+
+    Returns ``None`` for ``:memory:``, non-existent DB files, or databases without a ``meta`` table / key.
+    """
+    if str(db_path) == ":memory:":
+        return None
+    resolved = canonical_db_path(db_path)
+    if not resolved.exists():
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        uri = f"{resolved.as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        if tbl is None:
+            return None
+        row = conn.execute("SELECT value FROM meta WHERE key = 'yaml_strategies_digest'").fetchone()
+        return str(row["value"]) if row is not None else None
+    except sqlite3.Error:
+        raise ConfigError("gateway database metadata cannot be read (sqlite error)") from None
+    finally:
+        if conn is not None:
+            conn.close()
+

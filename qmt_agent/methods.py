@@ -36,7 +36,7 @@ from qmt_agent.normalize import (
     dataframe_to_table,
     debt_identity_mismatches,
     debt_rates_out_of_range,
-    filter_open_compacts,
+    filter_open_compacts_with_closed_ids,
     normalize_account,
     normalize_debt,
     normalize_divid_factors,
@@ -580,6 +580,7 @@ def m_query_positions(rt, p):
 def m_query_account(rt, p):
     aseq_at = rt.link.aseq_head()
     raw_list = rt.backend.get_trade_detail_data(p["broker_account_id"], p["account_type"], "ACCOUNT") or []
+    is_placeholder = len(raw_list) == 0
     acct_obj = (
         raw_list[0]
         if raw_list
@@ -587,11 +588,13 @@ def m_query_account(rt, p):
     )
     account = normalize_account(acct_obj, config=rt.config, fallback_account_type=p["account_type"])
     out = {"account": account, "aseq_at": aseq_at}
+    if is_placeholder:
+        out["account_placeholder"] = True
     if p.get("include_debts", False):
         if p["account_type"] == "CREDIT":
             raw_debts = list(rt.backend.get_credit_debts(p["broker_account_id"]) or [])
             debts = [normalize_debt(d) for d in raw_debts]
-            kept, dropped = filter_open_compacts(debts)
+            kept, dropped, closed_ids = filter_open_compacts_with_closed_ids(debts)
             _note_credit_debts(rt, raw_debts, debts, account=account, kept=kept)
             for d in kept:
                 if not d.get("name") and d.get("symbol"):
@@ -599,6 +602,12 @@ def m_query_account(rt, p):
             out["debts"] = kept
             if dropped > 0:
                 out["debts_closed_dropped"] = dropped
+            if closed_ids:
+                out["debts_closed_ids"] = closed_ids
+            src = getattr(rt.backend, "credit_debts_source", None)
+            src_val = src() if callable(src) else None
+            if src_val is not None:
+                out["debts_source"] = src_val
             if _is_credit_debts_degraded(rt.backend, raw_debts, debts, account):
                 out["debts_degraded"] = True
         else:
