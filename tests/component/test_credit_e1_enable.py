@@ -707,27 +707,23 @@ async def test_e1_test_mode_limits_expiry_and_c2_hard_reject_27_31_32(tmp_path: 
         )
         assert tk_res.accepted is True
 
-        # Sign-off C2 mandatory gate: 27 / 31 / 32 MUST be hard-rejected with CREDIT_FACT_PROJECTOR_MISSING!
-        for cid, biz, kw in [
-            ("cid-c2-27", OrderBiz.MARGIN_BUY, {"symbol": "600519.SH", "price_e4": 100_000, "qty": 100}),
-            ("cid-c2-31", OrderBiz.SELL_TO_REPAY, {"symbol": "600519.SH", "price_e4": 100_000, "qty": 100}),
-            ("cid-c2-32", OrderBiz.DIRECT_REPAY, {"symbol": "", "amount_e4": 10_000_000}),
-        ]:
-            res = app.oms.place_order(
-                _caller("s1"),
-                PlaceOrderCmd(
-                    strategy_id="s1",
-                    client_order_id=cid,
-                    account_id="acc_credit",
-                    biz=biz,
-                    price_type=PriceType.LIMIT,
-                    takeover_id="tk-e1",
-                    **kw,
-                ),
-            )
-            assert res.order.state is OrderState.REJECTED
-            assert res.order.reject_code == E_ACCOUNT_NOT_READY
-            assert "CREDIT_FACT_PROJECTOR_MISSING" in (res.order.reject_msg or "")
+        # Batch E3 removed C2 hard-reject: MARGIN_BUY(27) exceeding test_mode limit is rejected by test_mode!
+        r27_over = app.oms.place_order(
+            _caller("s1"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="cid-e3-27-over",
+                account_id="acc_credit",
+                symbol="600519.SH",
+                biz=OrderBiz.MARGIN_BUY,
+                price_type=PriceType.LIMIT,
+                price_e4=100_000,
+                qty=600,  # 6,000 yuan > 5,000 test_mode ceiling
+                takeover_id="tk-e1",
+            ),
+        )
+        assert r27_over.order.state is OrderState.REJECTED
+        assert r27_over.order.reject_code == E_ALLOC_CASH
 
         # COLLATERAL_BUY(33) > test_mode.max_order_notional_e4 (6,000 > 5,000) -> rejected E_ALLOC_CASH!
         r33_over = app.oms.place_order(

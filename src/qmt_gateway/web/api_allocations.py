@@ -207,6 +207,37 @@ class _CreditDisableReq(msgspec.Struct, forbid_unknown_fields=True):
     actor: str = "web:operator"
 
 
+class _CreditFactReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    fact_key: str
+    kind: str
+    note: str
+    order_uid: int | None = None
+    corrects_fact_id: int | None = None
+    source: dict[str, Any] = msgspec.field(default_factory=dict)
+    legs: list[dict[str, Any]] = msgspec.field(default_factory=list)
+    new_contract: dict[str, Any] | None = None
+    close_contract_key: str | None = None
+    expected_risk_rev: int | None = None
+    expected_snapshot_key: str | None = None
+    actor: str = "web:operator"
+
+
+class _CreditSettleOrderReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    order_uid: int
+    note: str
+    fact_key: str | None = None
+    source: dict[str, Any] = msgspec.field(default_factory=dict)
+    legs: list[dict[str, Any]] = msgspec.field(default_factory=list)
+    close_contract_key: str | None = None
+    expected_risk_rev: int | None = None
+    expected_snapshot_key: str | None = None
+    actor: str = "web:operator"
+
+
 def _require_confirm_acc(acc: str, confirm_account_id: str) -> None:
     if confirm_account_id != acc:
         raise GatewayError(
@@ -430,6 +461,22 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
         body = svc.disable_credit_allocation_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
         return json_response(body, status_code=200, headers=NO_STORE)
 
+    async def credit_apply_fact(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditFactReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.alloc_credit_apply_fact_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def credit_settle_order(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditSettleOrderReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.alloc_credit_settle_order_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
     base = "/api/v1/accounts/{acc}/allocations"
     router.add_api_route(base, get_allocations, methods=["GET"], response_model=None)
     router.add_api_route(f"{base}/config/revisions", list_config_revisions, methods=["GET"], response_model=None)
@@ -458,4 +505,6 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
     router.add_api_route(f"{base}/credit/enable", credit_enable, methods=["POST"], response_model=None)
     router.add_api_route(f"{base}/credit/caps", credit_update_caps, methods=["PUT"], response_model=None)
     router.add_api_route(f"{base}/credit/disable", credit_disable, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/facts", credit_apply_fact, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/settle-order", credit_settle_order, methods=["POST"], response_model=None)
     return router

@@ -67,6 +67,7 @@ from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import make_tag, parse_tag
 from qmt_gateway.domain.enums import (
     AccountReadiness,
+    AccountType,
     CancelState,
     InstrumentClass,
     OrderBiz,
@@ -84,7 +85,16 @@ from qmt_gateway.domain.mapping import (
     normalize_and_validate_order,
     resolve_direct_repay_params,
 )
-from qmt_gateway.domain.models import AckPayload, ObsKey, Order, OrderSnapshot, QuoteSnapshot, TradeReport
+from qmt_gateway.domain.models import (
+    AckPayload,
+    ObsKey,
+    Order,
+    OrderSnapshot,
+    QuoteSnapshot,
+    TradeReport,
+    order_eff_qty,
+    order_price_gap,
+)
 from qmt_gateway.domain.money import e4_to_float, float_to_e4
 from qmt_gateway.domain.state_machine import (
     STATUS_MAP,
@@ -2615,6 +2625,54 @@ class OMS:
                             data={"account_id": new.account_id, "owner": new.strategy_id, "order_uid": uid},
                         )
                     )
+            # Sign-off C3: strictly scoped zero-fill broker-terminal auto-FINAL inside the SAME UoW
+            # (shared CREDIT WAIT/PARTIAL only, NEVER 32 DIRECT_REPAY; STOCK & exclusive CREDIT byte-identical!)
+            if (
+                new.credit_phase in ("WAIT", "PARTIAL")
+                and new.account_type is AccountType.CREDIT
+                and new.biz is not OrderBiz.DIRECT_REPAY
+                and new.state.is_terminal
+                and new.state_source is StateSource.BROKER
+                and order_eff_qty(new) == 0
+                and new.unproven_qty == 0
+                and order_price_gap(new) == 0
+            ):
+                sched = self.allocation.require_fee_schedule(new.fee_ver, conn=self.db.conn)
+                fm, _mb = parse_credit_terms(new.credit_terms_json)
+                p_row = uow.execute(
+                    "SELECT COALESCE(net_generated_e4, 0) FROM alloc_order_posted WHERE order_uid = ?",
+                    (uid,),
+                ).fetchone()
+                net_gen = int(p_row[0]) if p_row is not None else 0
+                l_row = uow.execute(
+                    "SELECT COALESCE(SUM(pending_delta_e4), 0) FROM alloc_credit_leg WHERE order_uid = ?",
+                    (uid,),
+                ).fetchone()
+                pend_net = net_gen + (int(l_row[0]) if l_row is not None else 0)
+                ok_zero, _why = is_credit_order_settleable(
+                    new,
+                    sched,
+                    fee_mode=fm,
+                    proved_debit_e4=new.proved_debit_e4,
+                    proved_not_exec_e4=new.proved_not_exec_e4,
+                    proved_financed_e4=new.proved_financed_e4,
+                    pending_net_e4=pend_net,
+                )
+                if ok_zero:
+                    fin_res = self.credit_ledger.apply_credit_fact_uow(
+                        uow,
+                        account_id=new.account_id,
+                        fact_key=f"auto_zero_final:{uid}",
+                        kind="FINAL",
+                        source={"auto_zero_fill": True, "state": new.state.value, "biz": new.biz.value},
+                        legs=(),
+                        order_uid=uid,
+                        settle_order=True,
+                        actor="system:oms",
+                        ts_us=new.updated_us or self._clock.now_us(),
+                    )
+                    new.credit_phase = "SETTLED"
+                    new.settle_fact_id = fin_res.fact_id
         uow.working[uid] = new
         uow.working_by_tag[new.broker_tag] = uid
         if new.broker_order_id is not None:

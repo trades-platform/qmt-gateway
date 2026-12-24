@@ -54,8 +54,8 @@ CREDIT_SHARED_BIZ: frozenset[str] = frozenset(
     {"COLLATERAL_BUY", "COLLATERAL_SELL", "MARGIN_BUY", "SELL_TO_REPAY", "DIRECT_REPAY"}
 )
 CREDIT_LOCK_BIZ: frozenset[str] = frozenset({"MARGIN_BUY", "SELL_TO_REPAY", "DIRECT_REPAY"})
-# Sign-off C2 mandatory batch boundary: hard-reject 27/31/32 until Batch E3 fact projector lands
-CREDIT_FACT_PROJECTOR_READY: bool = False
+# Batch E3: SA-4 fact projector & audited settlement are now live (Sign-off C2 removed)
+CREDIT_FACT_PROJECTOR_READY: bool = True
 
 
 # ------------------------------------------------------------------ §5.6 Checked int64 arithmetic & rounding
@@ -459,7 +459,7 @@ def evaluate_maint_gate(
     if before_bp < emergency_bp:
         return False, "emergency", before_bp, None
 
-    after_zero_ok = zero_debt_verified and after_debt_e4 == 0
+    after_zero_ok = after_debt_e4 == 0 and (zero_debt_verified or before_debt_e4 > 0)
     after_bp = calc_maint_ratio_bp(after_asset_e4, after_debt_e4, zero_debt_verified=after_zero_ok)
     if after_bp is None:
         return False, "debt_unknown", before_bp, None
@@ -695,6 +695,7 @@ class CreditLedgerEngine:
         corrects_fact_id: int | None = None,
         new_contract: Mapping[str, Any] | None = None,
         close_contract_key: str | None = None,
+        close_contract_keys: Sequence[str] = (),
         settle_order: bool = False,
         actor: str = "system",
         ts_us: int = 0,
@@ -896,31 +897,34 @@ class CreditLedgerEngine:
                     ),
                 )
 
-        if close_contract_key is not None:
+        keys_to_close: list[str] = list(close_contract_keys)
+        if close_contract_key is not None and close_contract_key not in keys_to_close:
+            keys_to_close.append(close_contract_key)
+        for ck in keys_to_close:
             row = uow.execute(
                 "SELECT principal_e4, interest_e4, fee_e4 FROM alloc_fin_contract "
                 "WHERE account_id = ? AND contract_key = ?",
-                (account_id, close_contract_key),
+                (account_id, ck),
             ).fetchone()
             if row is None:
-                raise GatewayError(E_CONFLICT, f"contract {close_contract_key} not found on {account_id}")
+                raise GatewayError(E_CONFLICT, f"contract {ck} not found on {account_id}")
             if int(row[0]) == 0 and int(row[1]) == 0 and int(row[2]) == 0:
                 uow.execute(
                     "UPDATE alloc_fin_contract SET state = 'CLOSED', version = version + 1, last_fact_id = ? "
                     "WHERE account_id = ? AND contract_key = ?",
-                    (fact_id, account_id, close_contract_key),
+                    (fact_id, account_id, ck),
                 )
             else:
                 uow.execute(
                     "UPDATE alloc_fin_contract SET state = 'DISPUTED', version = version + 1, last_fact_id = ? "
                     "WHERE account_id = ? AND contract_key = ?",
-                    (fact_id, account_id, close_contract_key),
+                    (fact_id, account_id, ck),
                 )
                 uow.execute(
                     "INSERT OR IGNORE INTO alloc_credit_block("
                     "account_id, reason, scope_key, severity, blocked_ops, evidence_key, actor, ts_us) "
                     "VALUES(?, 'CONTRACT_DISPUTED', ?, 'MANUAL', '[\"TRADE\"]', ?, ?, ?)",
-                    (account_id, f"contract:{close_contract_key}", f"fact:{fact_id}", actor, ts_us),
+                    (account_id, f"contract:{ck}", f"fact:{fact_id}", actor, ts_us),
                 )
 
         if settle_order and order_uid is not None:

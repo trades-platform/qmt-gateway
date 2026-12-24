@@ -1628,6 +1628,38 @@ class GatewayService:
         from qmt_gateway.core.strategy_registry import CreditAllocThresholds
 
         ct = aa.config.credit if aa.config.credit is not None else CreditAllocThresholds()
+        unsettled_orders = [
+            {
+                "order_uid": int(r[0]),
+                "strategy_id": str(r[1]),
+                "symbol": str(r[2]),
+                "biz": str(r[3]),
+                "side": str(r[4]),
+                "state": str(r[5]),
+                "state_source": str(r[6]),
+                "qty": int(r[7]),
+                "filled_qty": int(r[8]),
+                "price_e4": int(r[9]),
+                "amount_e4": int(r[10]) if r[10] is not None else None,
+                "credit_phase": str(r[11]),
+                "proved_debit_e4": int(r[12]),
+                "proved_not_exec_e4": int(r[13]),
+                "proved_financed_e4": int(r[14]),
+                "proved_financed_qty": int(r[15]),
+                "unproven_qty": int(r[16]),
+                "created_us": int(r[17]),
+                "updated_us": int(r[18]),
+            }
+            for r in conn.execute(
+                "SELECT order_uid, strategy_id, symbol, biz, side, state, state_source, "
+                "qty, filled_qty, price_e4, amount_e4, credit_phase, "
+                "proved_debit_e4, proved_not_exec_e4, proved_financed_e4, proved_financed_qty, "
+                "unproven_qty, created_us, updated_us "
+                "FROM orders WHERE account_id = ? AND credit_phase IN ('WAIT','PARTIAL') "
+                "ORDER BY order_uid ASC",
+                (account_id,),
+            ).fetchall()
+        ]
 
         return {
             "stage": gate.stage if gate is not None else None,
@@ -1651,6 +1683,7 @@ class GatewayService:
             "blocks": blocks,
             "block_reasons": block_names,
             "contracts": contracts,
+            "unsettled_orders": unsettled_orders,
             "owners": owners_credit,
             "account": {
                 "fin_quota_available_e4": _s(snap.asset.fin_quota_available_e4) if snap is not None else None,
@@ -2485,6 +2518,375 @@ class GatewayService:
             request_id=req_id,
             actor=actor,
         )
+
+    @staticmethod
+    def _parse_credit_leg_specs(raw_legs: Any) -> list[Any]:
+        from qmt_gateway.core.credit_allocation import CreditLegSpec
+
+        if not raw_legs:
+            return []
+        if not isinstance(raw_legs, list):
+            raise GatewayError(E_INVALID_PARAM, "legs must be a list", data={"field": "legs"})
+        out: list[CreditLegSpec] = []
+        for item in raw_legs:
+            if not isinstance(item, Mapping):
+                raise GatewayError(E_INVALID_PARAM, "each leg must be an object", data={"field": "legs"})
+            out.append(
+                CreditLegSpec(
+                    contract_key=str(item["contract_key"]) if item.get("contract_key") not in (None, "") else None,
+                    owner=str(item["owner"]) if item.get("owner") not in (None, "") else None,
+                    order_uid=int(item["order_uid"]) if item.get("order_uid") is not None else None,
+                    principal_delta_e4=int(item.get("principal_delta_e4", 0)),
+                    interest_delta_e4=int(item.get("interest_delta_e4", 0)),
+                    fee_delta_e4=int(item.get("fee_delta_e4", 0)),
+                    cash_delta_e4=int(item.get("cash_delta_e4", 0)),
+                    limit_delta_e4=int(item.get("limit_delta_e4", 0)),
+                    pending_delta_e4=int(item.get("pending_delta_e4", 0)),
+                    debit_delta_e4=int(item.get("debit_delta_e4", 0)),
+                    not_exec_delta_e4=int(item.get("not_exec_delta_e4", 0)),
+                    financed_delta_e4=int(item.get("financed_delta_e4", 0)),
+                    financed_qty_delta=int(item.get("financed_qty_delta", 0)),
+                )
+            )
+        return out
+
+    def alloc_credit_apply_fact_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """Audited manual credit fact entry (resolving CONTRACT_DISPUTED / REPAY_CONFLICT / ambiguous orders; E3)."""
+        from qmt_gateway.core.credit_allocation import _credit_params_sha, load_credit_gate
+
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "").strip()
+        fact_key = str(payload.get("fact_key") or "").strip()
+        kind = str(payload.get("kind") or "").strip()
+        note = str(payload.get("note") or "").strip()
+        if not req_id or not fact_key or not kind or not note:
+            raise GatewayError(E_INVALID_PARAM, "request_id, fact_key, kind, and non-empty note are required")
+        if kind == "FINAL":
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "use POST .../credit/settle-order for FINAL settlement facts",
+                data={"field": "kind"},
+            )
+        raw_uid = payload.get("order_uid")
+        order_uid = int(raw_uid) if raw_uid is not None else None
+        raw_corr = payload.get("corrects_fact_id")
+        corrects_fact_id = int(raw_corr) if raw_corr is not None else None
+        source = dict(payload.get("source") or {})
+        source.setdefault("note", note)
+        source.setdefault("request_id", req_id)
+        legs = self._parse_credit_leg_specs(payload.get("legs"))
+        new_contract = dict(payload["new_contract"]) if isinstance(payload.get("new_contract"), Mapping) else None
+        raw_close = payload.get("close_contract_key")
+        close_ck = str(raw_close) if raw_close not in (None, "") else None
+        exp_rr = int(payload["expected_risk_rev"]) if payload.get("expected_risk_rev") is not None else None
+        exp_sk = str(payload["expected_snapshot_key"]) if payload.get("expected_snapshot_key") is not None else None
+
+        op = "CREDIT_MANUAL_FACT"
+        p_sha = _credit_params_sha(
+            {
+                "account_id": account_id,
+                "fact_key": fact_key,
+                "kind": kind,
+                "order_uid": order_uid,
+                "source": source,
+                "note": note,
+            }
+        )
+        ledger = self._app.oms.credit_ledger
+        if (rep := ledger._check_req_replay(self._app.db.conn, request_id=req_id, op=op, params_sha=p_sha)) is not None:
+            return rep
+
+        now_us = self._app.clock.now_us()
+        with UnitOfWork(self._app.db) as uow:
+            if (rep2 := ledger._check_req_replay(uow.db.conn, request_id=req_id, op=op, params_sha=p_sha)) is not None:
+                return rep2
+            gate = load_credit_gate(uow.db.conn, account_id)
+            if gate is None:
+                raise GatewayError(E_NOT_FOUND, f"alloc_credit_gate missing for {account_id}")
+            if exp_rr is not None and gate.risk_rev != exp_rr:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"risk_rev mismatch on {account_id}: expected={exp_rr}, actual={gate.risk_rev}",
+                    data={"reason": "risk_rev_mismatch", "actual_risk_rev": gate.risk_rev},
+                )
+            if exp_sk is not None and gate.snapshot_key != exp_sk:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"snapshot_key mismatch on {account_id}: expected={exp_sk!r}, actual={gate.snapshot_key!r}",
+                    data={"reason": "snapshot_key_mismatch"},
+                )
+
+            # Reuse matching same-order ORDER lock if held, otherwise acquire temporary ADMIN lock
+            lk = uow.execute(
+                "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            acquired_admin = False
+            if lk is None:
+                uow.execute(
+                    "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+                    "VALUES(?, 'ADMIN', NULL, ?, ?)",
+                    (account_id, req_id, now_us),
+                )
+                acquired_admin = True
+            elif not (str(lk[0]) == "ORDER" and order_uid is not None and lk[1] == order_uid):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"credit lock held on {account_id} (kind={lk[0]}, order={lk[1]})",
+                    data={"reason": "credit_lock_held"},
+                )
+
+            try:
+                fres = ledger.apply_credit_fact_uow(
+                    uow,
+                    account_id=account_id,
+                    fact_key=fact_key,
+                    kind=kind,
+                    source=source,
+                    legs=legs,
+                    order_uid=order_uid,
+                    corrects_fact_id=corrects_fact_id,
+                    new_contract=new_contract,
+                    close_contract_key=close_ck,
+                    settle_order=False,
+                    actor=actor,
+                    ts_us=now_us,
+                )
+                new_gate = load_credit_gate(uow.db.conn, account_id)
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "fact_id": fres.fact_id,
+                    "replayed": fres.replayed,
+                    "conflict": fres.conflict,
+                    "legs_written": fres.legs_written,
+                    "risk_rev": new_gate.risk_rev if new_gate is not None else gate.risk_rev,
+                    "request_id": req_id,
+                }
+                ledger._record_admin_req(
+                    uow,
+                    request_id=req_id,
+                    op=op,
+                    params_sha=p_sha,
+                    result=result,
+                    actor=actor,
+                    ts_us=now_us,
+                )
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=now_us,
+                    actor=actor,
+                    action="CREDIT_MANUAL_FACT",
+                    target=f"{account_id}:{fact_key}",
+                    detail={"kind": kind, "order_uid": order_uid, "fact_id": fres.fact_id, "note": note},
+                )
+                touched = {u for u in [order_uid, *(lg.order_uid for lg in legs)] if u is not None}
+                reloaded = [o for u in sorted(touched) if (o := self._app.repo.get_order(u)) is not None]
+                if reloaded:
+                    def _reindex_f() -> None:
+                        for ro in reloaded:
+                            self._app.oms._index_order(ro)
+
+                    uow.after_commit_state(_reindex_f)
+                return result
+            finally:
+                if acquired_admin:
+                    uow.execute(
+                        "DELETE FROM alloc_credit_lock "
+                        "WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+                        (account_id, req_id),
+                    )
+
+    def alloc_credit_settle_order_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """Audited manual settlement & ORDER lock release for shared CREDIT orders via FINAL fact (E3)."""
+        from qmt_gateway.core.credit_allocation import (
+            _credit_params_sha,
+            is_credit_order_settleable,
+            load_credit_gate,
+            parse_credit_terms,
+        )
+
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "").strip()
+        note = str(payload.get("note") or "").strip()
+        raw_uid = payload.get("order_uid")
+        if not req_id or not note or raw_uid is None:
+            raise GatewayError(E_INVALID_PARAM, "request_id, order_uid, and non-empty note are required")
+        order_uid = int(raw_uid)
+        fact_key = str(payload.get("fact_key") or f"manual_final:{order_uid}:{req_id}").strip()
+        legs = self._parse_credit_leg_specs(payload.get("legs"))
+        source = dict(payload.get("source") or {})
+        source.setdefault("manual_settle", True)
+        source.setdefault("note", note)
+        source.setdefault("request_id", req_id)
+        raw_close = payload.get("close_contract_key")
+        close_ck = str(raw_close) if raw_close not in (None, "") else None
+        exp_rr = int(payload["expected_risk_rev"]) if payload.get("expected_risk_rev") is not None else None
+        exp_sk = str(payload["expected_snapshot_key"]) if payload.get("expected_snapshot_key") is not None else None
+
+        op = "CREDIT_SETTLE_ORDER"
+        p_sha = _credit_params_sha(
+            {
+                "account_id": account_id,
+                "order_uid": order_uid,
+                "fact_key": fact_key,
+                "source": source,
+                "note": note,
+            }
+        )
+        ledger = self._app.oms.credit_ledger
+        if (rep := ledger._check_req_replay(self._app.db.conn, request_id=req_id, op=op, params_sha=p_sha)) is not None:
+            return rep
+
+        now_us = self._app.clock.now_us()
+        with UnitOfWork(self._app.db) as uow:
+            if (rep2 := ledger._check_req_replay(uow.db.conn, request_id=req_id, op=op, params_sha=p_sha)) is not None:
+                return rep2
+            gate = load_credit_gate(uow.db.conn, account_id)
+            if gate is None:
+                raise GatewayError(E_NOT_FOUND, f"alloc_credit_gate missing for {account_id}")
+            if exp_rr is not None and gate.risk_rev != exp_rr:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"risk_rev mismatch on {account_id}: expected={exp_rr}, actual={gate.risk_rev}",
+                    data={"reason": "risk_rev_mismatch", "actual_risk_rev": gate.risk_rev},
+                )
+            if exp_sk is not None and gate.snapshot_key != exp_sk:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"snapshot_key mismatch on {account_id}: expected={exp_sk!r}, actual={gate.snapshot_key!r}",
+                    data={"reason": "snapshot_key_mismatch"},
+                )
+
+            order = self._app.repo.get_order(order_uid)
+            if order is None or order.account_id != account_id:
+                raise GatewayError(E_NOT_FOUND, f"order {order_uid} not found on {account_id}")
+            if order.credit_phase not in ("WAIT", "PARTIAL"):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"order {order_uid} credit_phase={order.credit_phase!r} cannot be settled",
+                )
+            if order.fee_ver is None:
+                raise GatewayError(E_CONFLICT, f"order {order_uid} missing fee_ver")
+
+            # Acquire temporary ADMIN lock if unlocked, or reuse this order's ORDER lock (reject other locks!)
+            lk = uow.execute(
+                "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            acquired_admin = False
+            if lk is None:
+                uow.execute(
+                    "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+                    "VALUES(?, 'ADMIN', NULL, ?, ?)",
+                    (account_id, req_id, now_us),
+                )
+                acquired_admin = True
+            elif not (str(lk[0]) == "ORDER" and lk[1] == order_uid):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"credit lock held on {account_id} by another holder (kind={lk[0]}, order={lk[1]})",
+                    data={"reason": "credit_lock_held"},
+                )
+
+            try:
+                sched = self._app.allocation.require_fee_schedule(order.fee_ver, conn=self._app.db.conn)
+                fm, _mb = parse_credit_terms(order.credit_terms_json)
+                add_debit = sum(lg.debit_delta_e4 for lg in legs if lg.order_uid == order_uid)
+                add_not_exec = sum(lg.not_exec_delta_e4 for lg in legs if lg.order_uid == order_uid)
+                add_fin = sum(lg.financed_delta_e4 for lg in legs if lg.order_uid == order_uid)
+                add_pend = sum(lg.pending_delta_e4 for lg in legs if lg.order_uid == order_uid)
+                p_row = uow.execute(
+                    "SELECT COALESCE(net_generated_e4, 0) FROM alloc_order_posted WHERE order_uid = ?",
+                    (order_uid,),
+                ).fetchone()
+                net_gen = int(p_row[0]) if p_row is not None else 0
+                l_row = uow.execute(
+                    "SELECT COALESCE(SUM(pending_delta_e4), 0) FROM alloc_credit_leg WHERE order_uid = ?",
+                    (order_uid,),
+                ).fetchone()
+                pend_net = net_gen + (int(l_row[0]) if l_row is not None else 0) + add_pend
+
+                ok_s, why = is_credit_order_settleable(
+                    order,
+                    sched,
+                    fee_mode=fm,
+                    proved_debit_e4=order.proved_debit_e4 + add_debit,
+                    proved_not_exec_e4=order.proved_not_exec_e4 + add_not_exec,
+                    proved_financed_e4=order.proved_financed_e4 + add_fin,
+                    pending_net_e4=pend_net,
+                )
+                if not ok_s:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"credit order {order_uid} is not settleable: {why}",
+                        data={"order_uid": order_uid, "reason": why},
+                    )
+
+                fres = ledger.apply_credit_fact_uow(
+                    uow,
+                    account_id=account_id,
+                    fact_key=fact_key,
+                    kind="FINAL",
+                    source=source,
+                    legs=legs,
+                    order_uid=order_uid,
+                    close_contract_key=close_ck,
+                    settle_order=True,
+                    actor=actor,
+                    ts_us=now_us,
+                )
+                new_gate = load_credit_gate(uow.db.conn, account_id)
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "order_uid": order_uid,
+                    "fact_id": fres.fact_id,
+                    "credit_phase": "SETTLED",
+                    "risk_rev": new_gate.risk_rev if new_gate is not None else gate.risk_rev,
+                    "request_id": req_id,
+                }
+                ledger._record_admin_req(
+                    uow,
+                    request_id=req_id,
+                    op=op,
+                    params_sha=p_sha,
+                    result=result,
+                    actor=actor,
+                    ts_us=now_us,
+                )
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=now_us,
+                    actor=actor,
+                    action="CREDIT_SETTLE_ORDER",
+                    target=f"{account_id}:{order_uid}",
+                    detail={"order_uid": order_uid, "fact_id": fres.fact_id, "note": note},
+                )
+                fresh = self._app.repo.get_order(order_uid)
+                if fresh is not None:
+                    def _reindex_s(f_o: Any = fresh) -> None:
+                        self._app.oms._index_order(f_o)
+
+                    uow.after_commit_state(_reindex_s)
+                return result
+            finally:
+                if acquired_admin:
+                    uow.execute(
+                        "DELETE FROM alloc_credit_lock "
+                        "WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+                        (account_id, req_id),
+                    )
 
     def alloc_lifecycle_web(
         self, account_id: str, *, op: str, payload: dict[str, Any], actor: str

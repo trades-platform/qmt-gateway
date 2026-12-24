@@ -987,6 +987,26 @@ class Reconciler:
             flow_cutoff_us=flow_cutoff_us,
             flow_gap=flow_gap,
         )
+        # E3: run SA-4 single-flight fact projector FIRST on VALID snapshot so legitimate newly opened (27)
+        # and repaid/closed (31/32) contracts are projected BEFORE external-signal & DEBT_DRIFT checks.
+        # Isolated in its own try/except (R1 H1) so a projection error NEVER skips security/drift checks.
+        if snap_res.ready and snap_res.snapshot is not None and self.strategy_registry is not None:
+            aa_c = self.strategy_registry.generation.alloc_accounts.get(aid)
+            if aa_c is not None and aa_c.state == "ACTIVE":
+                try:
+                    from qmt_gateway.core.credit_facts import project_credit_facts_for_account
+
+                    project_credit_facts_for_account(
+                        self.db,
+                        account_id=aid,
+                        today=today,
+                        snap=snap_res.snapshot,
+                        schedule=aa_c.fee_schedule,
+                        oms=self.oms,
+                        now_us=now_us,
+                    )
+                except Exception as exc:
+                    log.warning("credit fact projection failed for %s: %s", aid, exc)
         cur_asset, cur_debts_ev, _req_us, _deg, _bad, _ph = self.cache.credit_snapshot_inputs(aid)
         cur_debts = tuple(ev.debt for ev in cur_debts_ev)
         prev_debts = self._prev_credit_debts.get(aid, ())

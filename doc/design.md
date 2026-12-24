@@ -2816,6 +2816,8 @@ class GatewayService:
     def enable_credit_allocation_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融共享原子启用（E1）
     def update_credit_caps_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融能力凭证更新（E1）
     def disable_credit_allocation_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融共享安全停用（E1）
+    def alloc_credit_apply_fact_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融人工事实录入（E3）
+    def alloc_credit_settle_order_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融订单人工核销与释锁（E3）
     def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
     def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
     def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）
