@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import NbQuoteChannelConfig, StrategyConfig
+from qmt_gateway.service import PublishedStrategy
 from qmt_gateway.constants import E_QUOTE_SOURCE_UNAVAILABLE, MSG_HB
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.errors import GatewayError
@@ -159,7 +160,7 @@ class NbQuoteChannelManager:
         self,
         cfg: NbQuoteChannelConfig,
         *,
-        strategies: Mapping[str, StrategyConfig],
+        strategies: Mapping[str, StrategyConfig | PublishedStrategy],
         limiter: ConnectionLimiter,
         clock: Clock,
         publisher: QuotePublisher | None = None,

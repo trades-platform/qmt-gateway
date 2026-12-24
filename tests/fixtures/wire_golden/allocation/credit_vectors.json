@@ -1,0 +1,169 @@
+{
+  "schema": 1,
+  "spec": "R7.5-C rev5 §16",
+  "default_schedule": {
+    "commission_ppm": 250,
+    "min_commission_e4": 50000,
+    "stamp_duty_ppm": 500,
+    "transfer_fee_ppm": 10
+  },
+  "fee_gap_vectors": [
+    {
+      "name": "B3.rev3_fee_gap_1share_1yuan",
+      "price_e4": 10000,
+      "qty": 100,
+      "eff_qty": 0,
+      "eff_amount_e4": 0,
+      "expected_fee_gap_e4": 40009
+    }
+  ],
+  "b_open_vectors": [
+    {
+      "name": "B3.rev2_double_fee_20e4",
+      "fee_mode": "FINANCED",
+      "price_e4": 100000,
+      "qty": 400,
+      "eff_qty": 400,
+      "trade_qty_sum": 380,
+      "trade_amount_sum_e4": 38000000,
+      "eff_amount_e4": 38000000,
+      "expected_a_up_e4": 40000000,
+      "expected_b_open_e4": 0
+    }
+  ],
+  "relief_lb_vectors": [
+    {
+      "name": "B4.relief_two_contracts",
+      "repay_x_e4": 200,
+      "contracts": [[10200, 8050], [10200, 8050]],
+      "expected_relief_e4": 160
+    }
+  ],
+  "rounding_vectors": [
+    {
+      "name": "ADV.ceil_bp_individual_vs_merged",
+      "items": [[10004, 8000], [10004, 8000]],
+      "expected_sum_individual": 16008,
+      "expected_merged": 16007
+    }
+  ],
+  "maint_vectors": [
+    {
+      "name": "B4.27_financed_ratio_15999",
+      "biz": "MARGIN_BUY",
+      "fee_mode": "FINANCED",
+      "margin_bp": 10000,
+      "asset_e4": 20000000000,
+      "debt_e4": 10000000000,
+      "price_e4": 100000,
+      "qty": 25000,
+      "expected_margin_e4": 2500650000,
+      "expected_after_bp": 15999
+    },
+    {
+      "name": "R4.1.31_1share_1yuan_y_zero_15000bp",
+      "biz": "SELL_TO_REPAY",
+      "asset_e4": 150060000,
+      "debt_e4": 100000000,
+      "price_e4": 10000,
+      "px_mark_e4": 10000,
+      "qty": 1,
+      "block_bp": 15000,
+      "emergency_bp": 13000,
+      "expected_after_bp": 15000,
+      "expected_allowed": true
+    },
+    {
+      "name": "R4.5.34_filled_100_at_10y_adverse_55100",
+      "biz": "COLLATERAL_SELL",
+      "asset_e4": 100000000,
+      "debt_e4": 50000000,
+      "price_e4": 100000,
+      "px_mark_e4": 100000,
+      "qty": 100,
+      "filled_qty": 100,
+      "filled_amount_e4": 10000000,
+      "expected_adverse_asset_drop_e4": 55100
+    }
+  ],
+  "sell_to_repay_two_leg_vectors": [
+    {
+      "name": "R4.6.step1_1share_1yuan_shortfall",
+      "old_amount_e4": 0,
+      "new_amount_e4": 10000,
+      "expected_delta_cash_e4": -40006,
+      "expected_delta_net_gen_e4": 0,
+      "expected_new_fee_e4": 50006
+    },
+    {
+      "name": "R4.6.step2_additional_100yuan_fill",
+      "old_amount_e4": 10000,
+      "new_amount_e4": 1010000,
+      "expected_delta_cash_e4": 40006,
+      "expected_delta_net_gen_e4": 959484,
+      "expected_new_fee_e4": 50516
+    }
+  ],
+  "live_exit_vectors": [
+    {
+      "name": "R4.7.vc9_100_all_reserved_false",
+      "need_due_e4": 10000000,
+      "vc7_enabled": false,
+      "free_cash_e4": 0,
+      "headroom_repay_cash_e4": 0,
+      "vc9_enabled": true,
+      "holdings": [{"symbol": "600000.SH", "sellable_qty": 100, "reserved_sell_qty": 100, "headroom_sell_qty": 100, "phys_total_qty": 200, "p_floor_e4": 100000}],
+      "expected": false
+    },
+    {
+      "name": "R4.7.vc9_100_unreserved_net_994_49_false",
+      "need_due_e4": 10000000,
+      "vc7_enabled": false,
+      "free_cash_e4": 0,
+      "headroom_repay_cash_e4": 0,
+      "vc9_enabled": true,
+      "holdings": [{"symbol": "600000.SH", "sellable_qty": 100, "reserved_sell_qty": 0, "headroom_sell_qty": 100, "phys_total_qty": 200, "p_floor_e4": 100000}],
+      "expected": false
+    },
+    {
+      "name": "R4.2.vc9_101_of_200_odd_lot_blocked_false",
+      "need_due_e4": 10000000,
+      "vc7_enabled": false,
+      "free_cash_e4": 0,
+      "headroom_repay_cash_e4": 0,
+      "vc9_enabled": true,
+      "holdings": [{"symbol": "600000.SH", "sellable_qty": 101, "reserved_sell_qty": 0, "headroom_sell_qty": 101, "phys_total_qty": 200, "p_floor_e4": 100000}],
+      "expected": false
+    },
+    {
+      "name": "R4.2.vc9_101_of_101_odd_lot_allowed_true",
+      "need_due_e4": 10000000,
+      "vc7_enabled": false,
+      "free_cash_e4": 0,
+      "headroom_repay_cash_e4": 0,
+      "vc9_enabled": true,
+      "holdings": [{"symbol": "600000.SH", "sellable_qty": 101, "reserved_sell_qty": 0, "headroom_sell_qty": 101, "phys_total_qty": 101, "p_floor_e4": 100000}],
+      "expected": true
+    },
+    {
+      "name": "R4.7.vc7_headroom_zero_false",
+      "need_due_e4": 10000000,
+      "vc7_enabled": true,
+      "free_cash_e4": 20000000,
+      "headroom_repay_cash_e4": 0,
+      "vc9_enabled": false,
+      "holdings": [],
+      "expected": false
+    },
+    {
+      "name": "R4.7.vc7_headroom_1500y_true",
+      "need_due_e4": 10000000,
+      "vc7_enabled": true,
+      "free_cash_e4": 20000000,
+      "headroom_repay_cash_e4": 15000000,
+      "vc9_enabled": false,
+      "holdings": [],
+      "expected": true
+    }
+  ]
+}

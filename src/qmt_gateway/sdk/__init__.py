@@ -38,12 +38,16 @@ from qmt_gateway.domain.nb_wire import (
     AccountStatusDTO,
     CancelAllResultDTO,
     CancelOrderResultDTO,
+    ConfirmTakeoverResultDTO,
     DiscoveredAccountDTO,
     DiscoveryAgentDTO,
     GetAccountMappingsResultDTO,
+    GetAllocationResultDTO,
     GetDiscoveredAccountsResultDTO,
+    GetSessionPolicyResultDTO,
     PlaceOrderResultDTO,
     SubscribeQuotesResultDTO,
+    TakeoverUnresolvedItemDTO,
 )
 from qmt_gateway.sdk.client import ClientHooks, ClientStats, GatewayClient
 from qmt_gateway.sdk.errors import (
@@ -54,7 +58,15 @@ from qmt_gateway.sdk.errors import (
     SeqStoreError,
     SeqStoreFailedError,
 )
-from qmt_gateway.sdk.types import ClientHandlers, ClientState, NbEvent, TlsClientSettings, ZmqClientSettings
+from qmt_gateway.sdk.types import (
+    ClientHandlers,
+    ClientState,
+    EndInfo,
+    NbEvent,
+    SessionInfo,
+    TlsClientSettings,
+    ZmqClientSettings,
+)
 
 __all__ = [
     "AccountMappingDTO",
@@ -71,14 +83,18 @@ __all__ = [
     "ClientState",
     "ClientStats",
     "ConfigError",
+    "ConfirmTakeoverResultDTO",
     "CreditAsset",
     "CreditDebt",
     "DiscoveredAccountDTO",
     "DiscoveryAgentDTO",
+    "EndInfo",
     "GatewayClient",
     "GatewayError",
     "GetAccountMappingsResultDTO",
+    "GetAllocationResultDTO",
     "GetDiscoveredAccountsResultDTO",
+    "GetSessionPolicyResultDTO",
     "NbEvent",
     "OrderBiz",
     "OrderSnapshot",
@@ -91,8 +107,10 @@ __all__ = [
     "SdkUsageError",
     "SeqStoreError",
     "SeqStoreFailedError",
+    "SessionInfo",
     "StockAsset",
     "SubscribeQuotesResultDTO",
+    "TakeoverUnresolvedItemDTO",
     "TlsClientSettings",
     "TradeReport",
     "ZmqClientSettings",

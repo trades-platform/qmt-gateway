@@ -56,6 +56,7 @@ WriteHook = Callable[[str], None]
 class AccountRecord:
     epoch: str
     seq: int
+    active: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,12 @@ class StoreState:
 
 
 def encode_state(state: StoreState) -> bytes:
+    def _enc(rec: AccountRecord) -> dict[str, Any]:
+        d: dict[str, Any] = {"epoch": rec.epoch, "seq": rec.seq}
+        if not rec.active:
+            d["active"] = False
+        return d
+
     doc = {
         "v": STORE_VERSION,
         "strategy_id": state.strategy_id,
@@ -75,7 +82,7 @@ def encode_state(state: StoreState) -> bytes:
         "observe_all": state.observe_all,
         "latest_epoch": state.latest_epoch,
         "accounts": {
-            acc: {"epoch": rec.epoch, "seq": rec.seq}
+            acc: _enc(rec)
             for acc, rec in sorted(state.accounts.items(), key=lambda kv: kv[0].encode())
         },
     }
@@ -113,14 +120,21 @@ def decode_state(data: bytes, *, strategy_id: str) -> StoreState:
         raise SeqStoreError("seq store is corrupt (accounts)")
     records: dict[str, AccountRecord] = {}
     for acc, rec in accs.items():
-        if _ACCOUNT_RE.fullmatch(acc) is None or not isinstance(rec, dict) or set(rec) != {"epoch", "seq"}:
+        if (
+            _ACCOUNT_RE.fullmatch(acc) is None
+            or not isinstance(rec, dict)
+            or not ({"epoch", "seq"} <= set(rec) <= {"epoch", "seq", "active"})
+        ):
             raise SeqStoreError("seq store is corrupt (account record)")
         epoch, seq = rec["epoch"], rec["seq"]
+        active = rec.get("active", True)
         if not isinstance(epoch, str) or _EPOCH_RE.fullmatch(epoch) is None:
             raise SeqStoreError("seq store is corrupt (account epoch)")
         if not _is_int(seq) or not 0 <= seq <= _INT64_MAX:
             raise SeqStoreError("seq store is corrupt (account seq)")
-        records[acc] = AccountRecord(epoch=epoch, seq=seq)
+        if type(active) is not bool:
+            raise SeqStoreError("seq store is corrupt (account active)")
+        records[acc] = AccountRecord(epoch=epoch, seq=seq, active=active)
     return StoreState(strategy_id=sid, gateway_id=gid, observe_all=oa, latest_epoch=latest, accounts=records)
 
 

@@ -1,4 +1,4 @@
-# Rejected: non-empty northbound.listeners requires at least one strategy.
+# Valid in v3 (R§9.1): non-empty northbound.listeners allows empty strategies so a fresh DB can boot.
 node_id: "1"
 agent_listen:
   endpoints: ["tcp://127.0.0.1:7101"]

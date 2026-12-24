@@ -510,6 +510,48 @@
       "p": "GetDiscoveredAccountsResultDTO"
     },
     {
+      "name": "rpc_req_get_session_policy",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_session_policy",
+      "p": "GetSessionPolicyParams"
+    },
+    {
+      "name": "rpc_resp_get_session_policy",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_session_policy",
+      "p": "GetSessionPolicyResultDTO"
+    },
+    {
+      "name": "rpc_req_get_allocation",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "get_allocation",
+      "p": "GetAllocationParams"
+    },
+    {
+      "name": "rpc_resp_get_allocation",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "get_allocation",
+      "p": "GetAllocationResultDTO"
+    },
+    {
+      "name": "rpc_req_confirm_takeover",
+      "dir": "c2s",
+      "t": "rpc_req",
+      "m": "confirm_takeover",
+      "p": "ConfirmTakeoverParams"
+    },
+    {
+      "name": "rpc_resp_confirm_takeover",
+      "dir": "s2c",
+      "t": "rpc_resp",
+      "m": "confirm_takeover",
+      "p": "ConfirmTakeoverResultDTO"
+    },
+    {
       "name": "rpc_resp_cancel_all_truncated",
       "dir": "s2c",
       "t": "rpc_resp",

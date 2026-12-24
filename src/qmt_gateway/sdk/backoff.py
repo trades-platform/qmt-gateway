@@ -63,6 +63,7 @@ class HandshakeProtocolError(Exception):
 class AuthFail:
     code: str
     retry_after_ms: int | None = None
+    field: str | None = None
 
 
 def decode_auth_fail(frame: bytes) -> AuthFail:
@@ -93,7 +94,8 @@ def decode_auth_fail(frame: bytes) -> AuthFail:
         return AuthFail(code=code, retry_after_ms=ms)
     if data is not None and not isinstance(data, dict):
         raise HandshakeProtocolError("bad auth_fail data")
-    return AuthFail(code=code)
+    field_val = data.get("field") if isinstance(data, dict) and isinstance(data.get("field"), str) else None
+    return AuthFail(code=code, field=field_val)
 
 
 class NbBackoff:

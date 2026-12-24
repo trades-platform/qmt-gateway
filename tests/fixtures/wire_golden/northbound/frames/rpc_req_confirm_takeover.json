@@ -1,0 +1,1 @@
+{"v":1,"t":"rpc_req","ts_us":1765000000000001,"id":32,"m":"confirm_takeover","p":{"session_id":"s-0123456789abcdef","takeover_id":"tk-round-1","run_id":"run-1","basis":{"effective_rev":1,"owner_seq":{"htsc_stock_01":10}},"adopt_uids":[101]}}
