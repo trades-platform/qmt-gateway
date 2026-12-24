@@ -14,11 +14,14 @@ import {
   DISCONNECT_GRACE_HINT,
   DUPLICATE_SESSION_OPTIONS,
   EMPTY_LOG_STATE,
+  extractEnvVarName,
+  formatEnvRef,
   formatStrategyError,
   formatStrategyLabel,
   isPendingRestart,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
+  mergeParamsOnEntrySwitch,
   normalizeDescribeEntries,
   ON_START_ORDERS_OPTIONS,
   reconcileRestoreSelection,
@@ -28,7 +31,9 @@ import {
   STRATEGY_KIND_OPTIONS,
   STRATEGY_MODE_OPTIONS,
   strategyStatusBadge,
+  validateParamsAgainstSchema,
 } from "./helpers";
+import { ParamsForm } from "./ParamsForm";
 import { StrategiesView } from "./StrategiesPage";
 import { ConfirmActionDialog, CredentialOnceModal, RenameStrategyDialog, StrategyConfigDialog } from "./StrategyDialogs";
 import { StrategyLogPanelView } from "./StrategyLogPanel";
@@ -452,7 +457,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     const defaults = buildDefaultParamsFromSchema(entries[0]);
     expect(defaults.fast_window).toBe(3);
     expect(defaults.slow_window).toBe(5);
-    expect(defaults.market_token).toBe("${ENV:}");
+    // 可空 SecretRef | None 默认必须为 null（绝不填非法 "${ENV:}"）
+    expect(defaults.market_token).toBeNull();
 
     const dlgHtml = renderToStaticMarkup(
       <StrategyConfigDialog
@@ -465,8 +471,11 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       />,
     );
     expect(dlgHtml).toContain("strategies.sma_cross:SmaCrossStrategy");
-    expect(dlgHtml).toContain("Schema 字段：account, fast_window, market_token, slow_window, symbol");
-    expect(dlgHtml).toContain("秘钥引用字段：market_token");
+    expect(dlgHtml).toContain("表单模式");
+    expect(dlgHtml).toContain("JSON 源码");
+    expect(dlgHtml).toContain("fast_window");
+    expect(dlgHtml).toContain("market_token");
+    expect(dlgHtml).toContain("当前未设置（将提交为 null）");
   });
 
   it("N1 & N5: archive/apply 均须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
@@ -862,5 +871,201 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(editUnjoinedHtml).toContain("尚未成为有效共享成员");
     expect(editUnjoinedHtml).toContain("前往「共享账户分账」页面添加成员");
     expect(FORBIDDEN_JARGON.test(editUnjoinedHtml)).toBe(false);
+  });
+
+  it("ParamsForm：表单渲染（中文标签/必填/可空/秘钥引用与白名单警告/数组/嵌套对象/未知字段清理/无Schema与JSON切换）", () => {
+    const richEntry = {
+      entry: "strategies.demo:DemoStrategy",
+      secret_ref_fields: ["api_key"],
+      params_schema: {
+        $ref: "#/$defs/DemoParams",
+        $defs: {
+          RiskCfg: {
+            type: "object",
+            properties: {
+              max_slip_bp: { type: "integer", title: "最大滑点（基点）", default: 20, minimum: 0 },
+              dry_run: { type: "boolean", title: "演练开关", default: false },
+            },
+            required: ["max_slip_bp"],
+          },
+          DemoParams: {
+            type: "object",
+            additionalProperties: false,
+            required: ["account", "order_mode", "lot_size"],
+            properties: {
+              account: { type: "string", title: "交易账户", description: "选择下单账户" },
+              order_mode: { type: "string", title: "执行方式", enum: ["TWAP", "VWAP"], default: "TWAP" },
+              lot_size: { type: "integer", title: "单笔股数", minimum: 100, multipleOf: 100, default: 100 },
+              symbols: { type: "array", title: "标的列表", items: { type: "string" }, default: [] },
+              risk: { $ref: "#/$defs/RiskCfg", title: "风控子参数" },
+              extra_map: { type: "object", title: "自定义权重映射" },
+              api_key: {
+                anyOf: [{ type: "string" }, { type: "null" }],
+                default: null,
+                title: "行情接口密钥",
+                "x-qgw-secret-ref": true,
+              },
+              opt_note: { anyOf: [{ type: "string" }, { type: "null" }], default: null, title: "可选备注" },
+            },
+          },
+        },
+      },
+    };
+
+    // 1. 默认值生成：可空 SecretRef 必须为 null，嵌套对象递归填默认
+    const defaults = buildDefaultParamsFromSchema(richEntry);
+    expect(defaults.api_key).toBeNull();
+    expect(defaults.opt_note).toBeNull();
+    expect(defaults.order_mode).toBe("TWAP");
+    expect(defaults.risk).toEqual({ max_slip_bp: 20, dry_run: false });
+
+    // 2. 环境变量引用辅助与严格校验（含 env_passthrough 警告、小数拒绝、必填空值拒绝）
+    expect(extractEnvVarName("${ENV:TICKFLOW_TOKEN}")).toBe("TICKFLOW_TOKEN");
+    expect(formatEnvRef("TICKFLOW_TOKEN")).toBe("${ENV:TICKFLOW_TOKEN}");
+
+    const vBad = validateParamsAgainstSchema(
+      {
+        account: "",
+        order_mode: "TWAP",
+        lot_size: 150.5,
+        symbols: ["600519.SH"],
+        risk: { max_slip_bp: -1, dry_run: false },
+        api_key: "${ENV:TICKFLOW_TOKEN}",
+        opt_note: null,
+      },
+      richEntry,
+      [], // TICKFLOW_TOKEN 不在白名单
+    );
+    expect(vBad.errors.account).toContain("必填");
+    expect(vBad.errors.lot_size).toContain("整数");
+    expect(vBad.errors["risk.max_slip_bp"]).toContain("不能小于 0");
+    expect(vBad.envWarnings.api_key).toContain("TICKFLOW_TOKEN");
+    expect(vBad.envWarnings.api_key).toContain("透传环境变量白名单");
+    expect(vBad.errors.opt_note).toBeUndefined();
+
+    // 3. 表单模式渲染：中文标签 + 灰字键名 + account 下拉 + enum + tag 数组 + 嵌套折叠 + 秘钥白名单告警 + 未知字段黄条
+    const formVal: Record<string, unknown> = {
+      account: "acc_a",
+      order_mode: "VWAP",
+      lot_size: 200,
+      symbols: ["600519.SH", "000001.SZ"],
+      risk: { max_slip_bp: 15, dry_run: true },
+      extra_map: { k: 1 },
+      api_key: "${ENV:MY_SECRET}",
+      opt_note: null,
+      legacy_removed_key: 42,
+    };
+    const formHtml = renderToStaticMarkup(
+      <ParamsForm
+        entrySchema={richEntry}
+        value={formVal}
+        rawJsonText={JSON.stringify(formVal, null, 2)}
+        mode="form"
+        allowedAccounts={["acc_a", "acc_b"]}
+        envPassthrough={[]}
+        isEditMode={true}
+        onModeChange={NOOP}
+        onChangeValue={NOOP}
+        onChangeRawJson={NOOP}
+      />,
+    );
+    expect(formHtml).toContain("表单模式");
+    expect(formHtml).toContain("JSON 源码");
+    expect(formHtml).toContain("交易账户");
+    expect(formHtml).toContain('<option value="acc_a" selected="">acc_a</option>');
+    expect(formHtml).toContain('<option value="acc_b">acc_b</option>');
+    expect(formHtml).toContain('<option value="VWAP" selected="">VWAP</option>');
+    expect(formHtml).toContain("600519.SH");
+    expect(formHtml).toContain("风控子参数");
+    expect(formHtml).toContain("最大滑点（基点）");
+    expect(formHtml).toContain("已开启");
+    expect(formHtml).toContain("${ENV:MY_SECRET}");
+    expect(formHtml).toContain("MY_SECRET 尚未加入上方「透传环境变量白名单」");
+    expect(formHtml).toContain("不设置");
+    expect(formHtml).toContain("当前未设置（将提交为 null）");
+    expect(formHtml).toContain("检测到未在当前参数定义中的已有字段");
+    expect(formHtml).toContain("legacy_removed_key");
+    expect(formHtml).toContain("一键清理未知字段");
+
+    // 4. JSON 源码模式渲染
+    const jsonHtml = renderToStaticMarkup(
+      <ParamsForm
+        entrySchema={richEntry}
+        value={formVal}
+        rawJsonText={JSON.stringify(formVal, null, 2)}
+        mode="json"
+        allowedAccounts={["acc_a"]}
+        envPassthrough={[]}
+        isEditMode={false}
+        onModeChange={NOOP}
+        onChangeValue={NOOP}
+        onChangeRawJson={NOOP}
+      />,
+    );
+    expect(jsonHtml).toContain("策略参数 JSON 源码");
+    expect(jsonHtml).toContain("表单模式");
+
+    // 5. 无 Schema 策略入口自动回退 JSON 模式并显示中文提示
+    const noSchemaHtml = renderToStaticMarkup(
+      <ParamsForm
+        entrySchema={undefined}
+        value={{ custom: 1 }}
+        rawJsonText='{"custom": 1}'
+        mode="form"
+        allowedAccounts={[]}
+        envPassthrough={[]}
+        isEditMode={false}
+        onModeChange={NOOP}
+        onChangeValue={NOOP}
+        onChangeRawJson={NOOP}
+      />,
+    );
+    expect(noSchemaHtml).toContain("该策略入口未提供参数说明，请直接按策略文档以 JSON 格式填写参数");
+    expect(noSchemaHtml).not.toContain(">表单模式<");
+
+    // 6. 切换策略入口迁移同名兼容字段并列出移除/新增项
+    const sw = mergeParamsOnEntrySwitch(
+      { account: "acc_a", old_only: 9, lot_size: "not_int" },
+      richEntry,
+    );
+    expect(sw.merged.account).toBe("acc_a");
+    expect(sw.merged.lot_size).toBe(100);
+    expect(sw.droppedKeys).toContain("old_only");
+    expect(sw.droppedKeys).toContain("lot_size");
+    expect(sw.addedKeys).toContain("order_mode");
+
+    // 7. unmanaged_sdk 隐藏策略参数区域
+    const sdkHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_sdk_hide",
+          kind: "unmanaged_sdk",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: null,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: { kind: "unmanaged_sdk", allowed_accounts: ["acc_a"], params: {} },
+          effective_config: null,
+        }}
+        entries={[richEntry]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(sdkHtml).not.toContain("策略参数配置");
   });
 });
