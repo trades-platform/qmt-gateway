@@ -1,0 +1,710 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+
+import { ApiHttpError } from "../../api/client";
+import {
+  followStrategyLogs,
+  newRequestId,
+  shouldReconnectLogSse,
+  type StrategiesListResp,
+  type StrategySummaryView,
+} from "../../api/strategies";
+import {
+  buildDefaultParamsFromSchema,
+  DISCONNECT_GRACE_HINT,
+  DUPLICATE_SESSION_OPTIONS,
+  EMPTY_LOG_STATE,
+  formatStrategyError,
+  formatStrategyLabel,
+  isPendingRestart,
+  launchRevisionOptions,
+  mergeEditedStrategyConfig,
+  normalizeDescribeEntries,
+  ON_START_ORDERS_OPTIONS,
+  reconcileRestoreSelection,
+  reduceSseLogEvent,
+  resolveParamsProperties,
+  STOP_ORDERS_OPTIONS,
+  STRATEGY_KIND_OPTIONS,
+  STRATEGY_MODE_OPTIONS,
+  strategyStatusBadge,
+} from "./helpers";
+import { StrategiesView } from "./StrategiesPage";
+import { ConfirmActionDialog, CredentialOnceModal, RenameStrategyDialog, StrategyConfigDialog } from "./StrategyDialogs";
+import { StrategyLogPanelView } from "./StrategyLogPanel";
+
+const NOOP = (): void => undefined;
+
+const SAMPLE_LIVE: StrategySummaryView = {
+  sid: "s_live",
+  kind: "managed",
+  mode: "live",
+  state: "ACTIVE",
+  proc_state: "RUNNING",
+  connected: true,
+  takeover_confirmed: true,
+  run_id: "run-abc",
+  pid: 12345,
+  action: "none",
+  action_rev: 3,
+  desired: "running",
+  config_rev: 1,
+  current_rev: 2,
+  effective_rev: 1,
+  restorable_rev: 1,
+  target_rev: 1,
+  auto_restore: true,
+  auto_restore_version: 2,
+  limits_version: 1,
+  credential_state: null,
+  credential_version: null,
+  risk_paused: true,
+  last_exit_code: null,
+  last_reason: null,
+  crash_count_5m: 0,
+  allowed_accounts: ["acc_a"],
+  can_trade: true,
+  entry: "strategies.sma_cross:SmaCrossStrategy",
+};
+
+const SAMPLE_FAILED: StrategySummaryView = {
+  ...SAMPLE_LIVE,
+  sid: "s_fail",
+  proc_state: "FAILED",
+  connected: false,
+  takeover_confirmed: false,
+  run_id: null,
+  pid: null,
+  current_rev: 1,
+  effective_rev: 1,
+  risk_paused: false,
+  last_exit_code: 3,
+  last_reason: "policy_refused",
+  action: "switch_wait",
+  target_rev: 2,
+};
+
+const LIST_DATA: StrategiesListResp = {
+  gen_id: 9,
+  runner_enabled: true,
+  restore_pending: false,
+  safe_to_shutdown: {
+    safe: false,
+    blockers: [{ code: "OPEN_CANCEL_JOB", detail: "job #7 OPEN", data: {} }],
+  },
+  last_run: {
+    restorable: [{ sid: "s_live", rev: 1 }],
+    count: 1,
+    auto_restore_gate_ok: true,
+    auto_restore_gate_reasons: [],
+  },
+  items: [SAMPLE_LIVE, SAMPLE_FAILED],
+};
+
+describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
+  it("渲染状态徽标、版本指针/待重启、switch_wait、risk_paused、safe_to_shutdown 与上次运行恢复横幅", () => {
+    expect(strategyStatusBadge(SAMPLE_LIVE)).toEqual({ label: "RUNNING", tone: "ok" });
+    expect(strategyStatusBadge(SAMPLE_FAILED)).toEqual({
+      label: "FAILED(exit=3/policy_refused)",
+      tone: "danger",
+    });
+    expect(isPendingRestart(SAMPLE_LIVE)).toBe(true);
+    expect(isPendingRestart(SAMPLE_FAILED)).toBe(false);
+
+    const html = renderToStaticMarkup(
+      <StrategiesView
+        data={LIST_DATA}
+        selectedSid="s_live"
+        selectedStatus={null}
+        selectedRestoreSids={new Set(["s_live"])}
+        busySid={null}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onSelectSid={NOOP}
+        onToggleRestoreSid={NOOP}
+        onRestoreSelected={NOOP}
+        onOpenStopAll={NOOP}
+        onOpenCreate={NOOP}
+        onStart={NOOP}
+        onResume={NOOP}
+        onOpenConfirm={NOOP}
+        onOpenEdit={NOOP}
+        onOpenRevisions={NOOP}
+        onOpenLimits={NOOP}
+        onOpenCredential={NOOP}
+        onApplyExternal={NOOP}
+        onCancelApply={NOOP}
+        onArchiveToggle={NOOP}
+        logPanel={<div data-testid="stub-log" />}
+      />,
+    );
+    expect(html).toContain("RUNNING");
+    expect(html).toContain("FAILED(exit=3/policy_refused)");
+    expect(html).toContain("待重启生效");
+    expect(html).toContain("风控已暂停");
+    expect(html).toContain("switch_wait");
+    expect(html).toContain("safe_to_shutdown: 阻塞(1)");
+    expect(html).toContain("OPEN_CANCEL_JOB");
+    expect(html).toContain("一键恢复上次运行");
+    expect(html).toContain("全部停止 (STOP-ALL)");
+  });
+
+  it("ConfirmActionDialog 要求输入 confirm_sid、展示 CAS 版本与 409 冲突文案，且每次生成全新 request_id", () => {
+    const id1 = newRequestId("stop");
+    const id2 = newRequestId("stop");
+    expect(id1).not.toEqual(id2);
+
+    const casMsg = formatStrategyError(
+      new ApiHttpError(409, "E_CONFLICT", "stale", { reason: "stale_rev", resource: "strategy_desired" }, ""),
+    );
+    expect(casMsg).toContain("409 stale_rev");
+    expect(casMsg).toContain("strategy_desired");
+
+    const html = renderToStaticMarkup(
+      <ConfirmActionDialog
+        strategy={SAMPLE_LIVE}
+        action="stop"
+        initialError={casMsg}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(html).toContain("停止策略 s_live");
+    expect(html).toContain("action_rev=3");
+    expect(html).toContain("409 stale_rev");
+    // 未输入 confirm_sid 前提交按钮处于禁用状态
+    expect(html).toContain('disabled="">确认执行</button>');
+  });
+
+  it("SSE 日志归约（log/gap/seg/end）与纯文本转义（<script> 严禁注入 DOM）", () => {
+    let st = EMPTY_LOG_STATE;
+    st = reduceSseLogEvent(st, "log", {
+      level: "ERROR",
+      msg: "<script>alert(1)</script>",
+      cursor: "1:42",
+    });
+    st = reduceSseLogEvent(st, "seg", { seg: 2 });
+    st = reduceSseLogEvent(st, "gap", { reason: "lag_exceeded", cursor: "2:100" });
+    st = reduceSseLogEvent(st, "end", { reason: "server_stop" });
+
+    expect(st.cursor).toBe("2:100");
+    expect(st.segments).toEqual([2]);
+    expect(st.gaps).toEqual(["lag_exceeded"]);
+    expect(st.endedReason).toBe("server_stop");
+
+    const html = renderToStaticMarkup(
+      <StrategyLogPanelView
+        sid="s_live"
+        stream="app"
+        onStreamChange={NOOP}
+        level=""
+        onLevelChange={NOOP}
+        following={false}
+        onToggleFollow={NOOP}
+        onReload={NOOP}
+        logsStatus="permission_denied"
+        remoteStatus="remote-mounted"
+        state={{ ...st, truncated: true }}
+        error={null}
+      />,
+    );
+    // <script> 必须被转义为 &lt;script&gt;，绝不出现裸 <script> 标签！
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).toContain("lag_exceeded");
+    expect(html).toContain("切段 #2");
+    expect(html).toContain("已截断");
+    expect(html).toContain("server_stop");
+    expect(html).toContain("permission_denied");
+    expect(html).toContain("remote-mounted");
+  });
+
+  it("followStrategyLogs 按游标重连，且在收到 end 或 401/403/404/429 时立即停止重连", async () => {
+    expect(shouldReconnectLogSse(true, null)).toBe(false);
+    for (const status of [401, 403, 404, 429]) {
+      expect(shouldReconnectLogSse(false, new ApiHttpError(status, "E_ERR", "x", null, ""))).toBe(false);
+    }
+    expect(shouldReconnectLogSse(false, new ApiHttpError(503, "E_ERR", "x", null, ""))).toBe(true);
+
+    // 模拟第 1 次断流后按最新游标重连，第 2 次收到 end 停止
+    const urls: string[] = [];
+    let calls = 0;
+    const ac = new AbortController();
+    await followStrategyLogs({
+      sid: "s_live",
+      stream: "app",
+      initialCursor: "1:0",
+      signal: ac.signal,
+      retryDelayMs: 1,
+      onEvent: NOOP,
+      sseOpener: async (url, opts) => {
+        urls.push(url);
+        calls += 1;
+        if (calls === 1) {
+          opts.onEvent("log", { msg: "a", cursor: "1:55" });
+          return { ended: false };
+        }
+        opts.onEvent("end", { reason: "server_stop" });
+        return { ended: true };
+      },
+    });
+    expect(urls.length).toBe(2);
+    expect(urls[0]).toContain("cursor=1%3A0");
+    expect(urls[1]).toContain("cursor=1%3A55");
+
+    // 收到 429 时立即停止，不重连
+    let calls429 = 0;
+    let fatalSeen = false;
+    await followStrategyLogs({
+      sid: "s_live",
+      stream: "app",
+      signal: new AbortController().signal,
+      retryDelayMs: 1,
+      onEvent: NOOP,
+      onError: (_e, fatal) => {
+        fatalSeen = fatal;
+      },
+      sseOpener: async () => {
+        calls429 += 1;
+        throw new ApiHttpError(429, "E_BUSY", "limit", null, "");
+      },
+    });
+    expect(calls429).toBe(1);
+    expect(fatalSeen).toBe(true);
+  });
+
+  it("CredentialOnceModal 一次性展示口令与警告，重放 already_issued 不暴露明文", () => {
+    const htmlOnce = renderToStaticMarkup(
+      <CredentialOnceModal
+        sid="s_ext"
+        currentVersion={null}
+        initialResult={{ sid: "s_ext", credential_version: 1, already_issued: false, secret: "ONCE_SECRET_VALUE_999" }}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(htmlOnce).toContain("仅此一次显示");
+    expect(htmlOnce).toContain("ONCE_SECRET_VALUE_999");
+
+    const htmlReplay = renderToStaticMarkup(
+      <CredentialOnceModal
+        sid="s_ext"
+        currentVersion={1}
+        initialResult={{ sid: "s_ext", credential_version: 1, already_issued: true }}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(htmlReplay).toContain("already_issued");
+    expect(htmlReplay).not.toContain("ONCE_SECRET_VALUE_999");
+  });
+
+  it("B10-01 & N7: reconcileRestoreSelection 保留取消勾选，列表变化时只移除消失项且仅默认勾选新增项", () => {
+    const restorable = [
+      { sid: "s_keep", rev: 1 },
+      { sid: "s_unchecked", rev: 1 },
+    ];
+    // 首次加载初始化勾选全部
+    const init = reconcileRestoreSelection(new Set(), null, restorable);
+    expect(Array.from(init.selected).sort()).toEqual(["s_keep", "s_unchecked"]);
+
+    // 用户取消勾选全部（空集合）后，4s 轮询收到相同列表 -> 必须保持空集合，绝不重新勾选！
+    const afterUncheckAll = reconcileRestoreSelection(new Set(), init.knownSids, restorable);
+    expect(afterUncheckAll.selected.size).toBe(0);
+
+    // 用户仅勾选 s_keep 并点击恢复后，s_keep 从 restorable 消失 -> s_unchecked 绝不可被重新勾选！
+    const afterKeepRestored = reconcileRestoreSelection(
+      new Set(["s_keep"]),
+      init.knownSids,
+      [{ sid: "s_unchecked", rev: 1 }],
+    );
+    expect(afterKeepRestored.selected.size).toBe(0);
+
+    // 新增 s_new 出现在列表时，仅默认勾选 s_new，s_unchecked 保持未勾选！
+    const afterNewAppears = reconcileRestoreSelection(
+      afterKeepRestored.selected,
+      afterKeepRestored.knownSids,
+      [
+        { sid: "s_unchecked", rev: 1 },
+        { sid: "s_new", rev: 2 },
+      ],
+    );
+    expect(Array.from(afterNewAppears.selected)).toEqual(["s_new"]);
+
+    // 视图在 selectedRestoreSids 为空时禁用「一键恢复上次运行」按钮
+    const htmlEmpty = renderToStaticMarkup(
+      <StrategiesView
+        data={LIST_DATA}
+        selectedSid="s_live"
+        selectedStatus={null}
+        selectedRestoreSids={new Set()}
+        busySid={null}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onSelectSid={NOOP}
+        onToggleRestoreSid={NOOP}
+        onRestoreSelected={NOOP}
+        onOpenStopAll={NOOP}
+        onOpenCreate={NOOP}
+        onStart={NOOP}
+        onResume={NOOP}
+        onOpenConfirm={NOOP}
+        onOpenEdit={NOOP}
+        onOpenRevisions={NOOP}
+        onOpenLimits={NOOP}
+        onOpenCredential={NOOP}
+        onApplyExternal={NOOP}
+        onCancelApply={NOOP}
+        onArchiveToggle={NOOP}
+        logPanel={<div />}
+      />,
+    );
+    expect(htmlEmpty).toContain('disabled="">一键恢复上次运行</button>');
+  });
+
+  it("B10-02: mergeEditedStrategyConfig 原样保留所有未编辑的安全/访问/运行字段（round-trip 零丢失）", () => {
+    const existing: Record<string, unknown> = {
+      schema: 1,
+      kind: "external_host",
+      mode: "live",
+      entry: "strategies.sma_cross:SmaCrossStrategy",
+      allowed_accounts: ["acc_a"],
+      can_trade: true,
+      cancel_on_disconnect: true,
+      takeover_required: true,
+      exclusive_accounts: false,
+      duplicate_session: "replace",
+      stop_orders: "leave",
+      on_start_orders: "adopt",
+      disconnect_grace_ms: 8000,
+      allowed_ips: ["10.1.2.3/32"],
+      tls_client_cert_sha256: ["deadbeef"],
+      zmq_curve_public_keys: ["curve-key-1"],
+      max_quote_symbols: 50,
+      observe_all: true,
+      allow_download: true,
+      allow_account_catalog: true,
+      env_passthrough: ["TICKFLOW_TOKEN"],
+      params: { account: "acc_a", symbol: "600519.SH" },
+    };
+
+    // 模拟打开弹窗不做任何修改直接保存
+    const merged = mergeEditedStrategyConfig(existing, {
+      kind: "external_host",
+      mode: "live",
+      entry: "strategies.sma_cross:SmaCrossStrategy",
+      allowed_accounts: ["acc_a"],
+      can_trade: true,
+      cancel_on_disconnect: true,
+      takeover_required: true,
+      exclusive_accounts: false,
+      duplicate_session: "replace",
+      stop_orders: "leave",
+      on_start_orders: "adopt",
+      disconnect_grace_ms: 8000,
+      env_passthrough: ["TICKFLOW_TOKEN"],
+      params: { account: "acc_a", symbol: "600519.SH" },
+    });
+    expect(merged).toEqual(existing);
+  });
+
+  it("B10-03: 消费真实后端 describe 响应 {strategies: {...}}，解析 $ref/$defs 与 secret_ref_fields", () => {
+    // 真实捕获自 `python -m qgw_strategy describe --strategies-dir strategies`
+    const realDescribePayload = {
+      strategies: {
+        "strategies.sma_cross:SmaCrossStrategy": {
+          doc: "Dual simple-moving-average crossover strategy.",
+          entry: "strategies.sma_cross:SmaCrossStrategy",
+          params_schema: {
+            $defs: {
+              SmaCrossParams: {
+                additionalProperties: false,
+                properties: {
+                  account: { type: "string" },
+                  fast_window: { default: 3, type: "integer" },
+                  market_token: { anyOf: [{ type: "string" }, { type: "null" }], default: null },
+                  slow_window: { default: 5, type: "integer" },
+                  symbol: { type: "string" },
+                },
+                required: ["account", "symbol"],
+                title: "SmaCrossParams",
+                type: "object",
+              },
+            },
+            $ref: "#/$defs/SmaCrossParams",
+          },
+          secret_ref_fields: ["market_token"],
+        },
+      },
+    };
+
+    const entries = normalizeDescribeEntries(realDescribePayload);
+    expect(entries.length).toBe(1);
+    expect(entries[0]!.entry).toBe("strategies.sma_cross:SmaCrossStrategy");
+
+    const props = resolveParamsProperties(entries[0]!.params_schema);
+    expect(Object.keys(props).sort()).toEqual(["account", "fast_window", "market_token", "slow_window", "symbol"]);
+
+    const defaults = buildDefaultParamsFromSchema(entries[0]);
+    expect(defaults.fast_window).toBe(3);
+    expect(defaults.slow_window).toBe(5);
+    expect(defaults.market_token).toBe("${ENV:}");
+
+    const dlgHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={entries}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(dlgHtml).toContain("strategies.sma_cross:SmaCrossStrategy");
+    expect(dlgHtml).toContain("Schema 字段：account, fast_window, market_token, slow_window, symbol");
+    expect(dlgHtml).toContain("秘钥引用字段：market_token");
+  });
+
+  it("N1 & N5: archive/apply 均须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
+    const opts = launchRevisionOptions(SAMPLE_LIVE);
+    expect(opts.map((o) => o.rev)).toEqual([2, 1]);
+    expect(opts[0]!.label).toContain("current");
+    expect(opts[1]!.label).toContain("effective / restorable");
+
+    const startHtml = renderToStaticMarkup(
+      <ConfirmActionDialog strategy={SAMPLE_LIVE} action="start" onClose={NOOP} onDone={NOOP} />,
+    );
+    expect(startHtml).toContain("启动策略 s_live");
+    expect(startHtml).toContain("rev 2 (current)");
+    expect(startHtml).toContain("rev 1 (effective / restorable)");
+
+    const archHtml = renderToStaticMarkup(
+      <ConfirmActionDialog strategy={SAMPLE_LIVE} action="archive" onClose={NOOP} onDone={NOOP} />,
+    );
+    expect(archHtml).toContain("归档策略 s_live");
+    expect(archHtml).toContain("立即吊销");
+    expect(archHtml).toContain('disabled="">确认执行</button>');
+
+    const applyHtml = renderToStaticMarkup(
+      <ConfirmActionDialog strategy={SAMPLE_LIVE} action="apply" onClose={NOOP} onDone={NOOP} />,
+    );
+    expect(applyHtml).toContain("应用外部策略配置 s_live");
+    expect(applyHtml).toContain('disabled="">确认执行</button>');
+  });
+
+  it("StrategyConfigDialog 展示纯中文标签、下拉项与动态说明（高风险项使用 .b10-hint.warn，保留底层 option value）", () => {
+    expect(STRATEGY_KIND_OPTIONS.map((o) => o.value)).toEqual(["managed", "external_host", "unmanaged_sdk"]);
+    expect(STRATEGY_MODE_OPTIONS.map((o) => o.value)).toEqual(["live", "paper", "observe"]);
+    expect(DUPLICATE_SESSION_OPTIONS.map((o) => o.value)).toEqual(["reject", "replace"]);
+    expect(STOP_ORDERS_OPTIONS.map((o) => o.value)).toEqual(["cancel", "leave"]);
+    expect(ON_START_ORDERS_OPTIONS.map((o) => o.value)).toEqual(["cancel", "adopt"]);
+
+    // 1. 新建弹窗默认状态（managed / paper / reject / cancel / cancel）
+    const createHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    for (const label of [
+      "策略托管方式",
+      "运行模式",
+      "重复连接处理",
+      "策略与网关断线宽限（毫秒）",
+      "停止时未成交挂单",
+      "启动时遗留挂单",
+    ]) {
+      expect(createHtml).toContain(`<span>${label}</span>`);
+    }
+    expect(createHtml).toContain('<option value="managed" selected="">由网关托管运行</option>');
+    expect(createHtml).toContain('<option value="external_host">外部进程运行</option>');
+    expect(createHtml).toContain('<option value="unmanaged_sdk">独立 SDK 接入</option>');
+    expect(createHtml).toContain('<option value="live">实盘</option>');
+    expect(createHtml).toContain('<option value="paper" selected="">模拟盘</option>');
+    expect(createHtml).toContain('<option value="observe">只读观察</option>');
+    expect(createHtml).toContain('<option value="reject" selected="">拒绝新连接（防双开）</option>');
+    expect(createHtml).toContain('<option value="replace">新连接踢掉旧连接</option>');
+    expect(createHtml).toContain('<option value="cancel" selected="">立即撤单</option>');
+    expect(createHtml).toContain('<option value="leave">暂留挂单</option>');
+    expect(createHtml).toContain('<option value="cancel" selected="">先全部撤掉</option>');
+    expect(createHtml).toContain('<option value="adopt">接管继续跟踪</option>');
+
+    expect(createHtml).toContain('<span class="b10-hint">网关负责自动拉起、监控和重启这个策略进程。</span>');
+    expect(createHtml).toContain('<span class="b10-hint">用真实行情在本地模拟成交，不会往券商发任何真实委托。</span>');
+    expect(createHtml).toContain(
+      '<span class="b10-hint">同一个策略如果已有在线连接，就拒绝新连入，避免误双开重复下单。</span>',
+    );
+    expect(createHtml).toContain(`<span class="b10-hint">${DISCONNECT_GRACE_HINT}</span>`);
+    expect(createHtml).toContain('<span class="b10-hint">点停止/重启时先封禁新单，再由网关把在途挂单全部撤掉。</span>');
+    expect(createHtml).toContain('<span class="b10-hint">启动接管前先把这个策略之前留下的未成交挂单撤掉，更干净。</span>');
+    expect(createHtml).not.toContain('class="b10-hint warn"');
+
+    // 2. 编辑弹窗高风险组合（external_host / live / replace / leave / adopt）
+    const editRiskyHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_ext",
+          kind: "external_host",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: 1,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "external_host",
+            mode: "live",
+            entry: "strategies.sma_cross:SmaCrossStrategy",
+            allowed_accounts: ["acc_a"],
+            duplicate_session: "replace",
+            stop_orders: "leave",
+            on_start_orders: "adopt",
+            disconnect_grace_ms: 5000,
+          },
+          effective_config: null,
+        }}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editRiskyHtml).toContain('<span class="b10-hint">策略进程在外部自行启动，通过北向接口接入网关。</span>');
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">真实下单到券商；启动前会强制校验接管确认和断线撤单保护。</span>',
+    );
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">直接踢掉旧连接改用新连接；实盘和共享账户下禁止使用。</span>',
+    );
+    expect(editRiskyHtml).toContain(
+      '<span class="b10-hint warn">停机时不马上撤单；但如果超过断线宽限还没重连，网关仍会撤。</span>',
+    );
+    expect(editRiskyHtml).toContain('<span class="b10-hint">保留之前的挂单并纳入本轮跟踪，不自动撤掉。</span>');
+
+    // 3. 独立 SDK 模式：显示对应托管说明，运行模式下拉禁用且不显示误导性 warn 提示
+    const editSdkHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_sdk",
+          kind: "unmanaged_sdk",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: null,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "unmanaged_sdk",
+            mode: null,
+            allowed_accounts: ["acc_a"],
+            duplicate_session: "reject",
+            stop_orders: "cancel",
+            on_start_orders: "cancel",
+            disconnect_grace_ms: 3000,
+          },
+          effective_config: null,
+        }}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editSdkHtml).toContain('<span class="b10-hint">任意使用北向 SDK 的程序自行连接网关，不受托管限制。</span>');
+    expect(editSdkHtml).not.toContain('class="b10-hint warn"');
+  });
+
+  it("策略显示名称 display_name：formatStrategyLabel、创建弹窗输入、列表主副行与改名弹窗", () => {
+    expect(formatStrategyLabel("s1", "沪深300双均线")).toBe("沪深300双均线（s1）");
+    expect(formatStrategyLabel("s1", "  中证500  ")).toBe("中证500（s1）");
+    expect(formatStrategyLabel("s1", null)).toBe("s1");
+    expect(formatStrategyLabel("s1", "   ")).toBe("s1");
+
+    const namedLive: StrategySummaryView = { ...SAMPLE_LIVE, display_name: "沪深300双均线" };
+    const listHtml = renderToStaticMarkup(
+      <StrategiesView
+        data={{ ...LIST_DATA, items: [namedLive, SAMPLE_FAILED] }}
+        selectedSid="s_live"
+        selectedStatus={null}
+        selectedRestoreSids={new Set(["s_live"])}
+        busySid={null}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onSelectSid={NOOP}
+        onToggleRestoreSid={NOOP}
+        onRestoreSelected={NOOP}
+        onOpenStopAll={NOOP}
+        onOpenCreate={NOOP}
+        onStart={NOOP}
+        onResume={NOOP}
+        onOpenConfirm={NOOP}
+        onOpenRename={NOOP}
+        onOpenEdit={NOOP}
+        onOpenRevisions={NOOP}
+        onOpenLimits={NOOP}
+        onOpenCredential={NOOP}
+        onApplyExternal={NOOP}
+        onCancelApply={NOOP}
+        onArchiveToggle={NOOP}
+        logPanel={<div />}
+      />,
+    );
+    expect(listHtml).toContain("策略名称 / ID");
+    expect(listHtml).toContain("<strong>沪深300双均线</strong>");
+    expect(listHtml).toContain('<div class="muted mono">s_live</div>');
+    expect(listHtml).toContain("沪深300双均线（s_live） (rev 1)");
+    expect(listHtml).toContain(">改名</button>");
+
+    const createHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={[]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(createHtml).toContain("策略名称（展示用，可留空）");
+    expect(createHtml).toContain("随时可改且不重启策略");
+
+    const renameHtml = renderToStaticMarkup(
+      <RenameStrategyDialog strategy={namedLive} onClose={NOOP} onDone={NOOP} />,
+    );
+    expect(renameHtml).toContain("修改策略显示名称 · s_live");
+    expect(renameHtml).toContain('value="沪深300双均线"');
+    expect(renameHtml).toContain("不会重启策略");
+  });
+});

@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import msgspec
 from starlette.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 SSE_KEEPALIVE_S: float = 15.0
+
+
+class _GuardedSSEResponse(StreamingResponse):
+    """StreamingResponse guaranteeing ``on_close`` runs even if client disconnects before iteration starts (B9-05)."""
+
+    def __init__(self, *args: Any, on_close: Callable[[], None] | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if self._on_close is not None:
+                self._on_close()
 
 
 def format_sse_event(event: str, payload: Any) -> bytes:
@@ -21,7 +37,10 @@ def sse_response(
     events: AsyncIterator[tuple[str, Any]],
     *,
     keepalive_s: float = SSE_KEEPALIVE_S,
+    on_close: Callable[[], None] | None = None,
 ) -> StreamingResponse:
+    release_cb = on_close if on_close is not None else getattr(events, "release", None)
+
     async def _stream() -> AsyncIterator[bytes]:
         ait = events.__aiter__()
 
@@ -55,12 +74,15 @@ def sse_response(
             aclose = getattr(ait, "aclose", None)
             if aclose is not None:
                 await aclose()
+            if callable(release_cb):
+                release_cb()
 
-    return StreamingResponse(
+    return _GuardedSSEResponse(
         _stream(),
         media_type="text/event-stream; charset=utf-8",
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+        on_close=release_cb if callable(release_cb) else None,
     )

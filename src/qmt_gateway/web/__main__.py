@@ -23,8 +23,9 @@ from qmt_gateway.__main__ import (
     install_shutdown_signals,
     load_entry_config,
 )
-from qmt_gateway.config import AccountProvenance, GatewayConfig
+from qmt_gateway.config import AccountProvenance, GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.errors import ConfigError
+from typing import Any
 
 log = logging.getLogger("qmt_gateway.web")
 
@@ -43,10 +44,18 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def check_web_token(cfg: GatewayConfig, token: str) -> None:
+def check_web_token(
+    cfg: GatewayConfig,
+    token: str,
+    *,
+    yaml_import_plan: YamlStrategiesImportPlan | None = None,
+) -> None:
     """``QGW_WEB_TOKEN`` must differ from every Agent token, strategy secret and proxy secret (D20/D22); checked
     before any listener starts. The message never contains a credential."""
-    if token in set(cfg.secret_values()):
+    existing = set(cfg.secret_values())
+    if yaml_import_plan is not None and yaml_import_plan.action == "import":
+        existing.update(st.secret for st in yaml_import_plan.strategies.values() if st.secret)
+    if token in existing:
         raise ConfigError("环境变量 QGW_WEB_TOKEN 不得与任何 Agent/策略/代理口令相同")
 
 
@@ -59,6 +68,8 @@ async def _run(
     static_dir: Path | None,
     guard: StartupGuard | None = None,
     account_provenance: AccountProvenance | None = None,
+    yaml_import_plan: YamlStrategiesImportPlan | None = None,
+    lifecycle_lock: Any = None,
 ) -> None:
     """Service → northbound → Workbench (D20). A startup failure runs the reverse cleanup and re-raises the original
     exception; ``guard.serving`` is set once everything started."""
@@ -70,10 +81,13 @@ async def _run(
     guard = guard or StartupGuard(_PROG)
     loop = asyncio.get_running_loop()
     stop_event = ShutdownEvent()
+    lock_handed_off = False
     try:
-        check_web_token(cfg, token)
+        check_web_token(cfg, token, yaml_import_plan=yaml_import_plan)
         install_shutdown_signals(loop, stop_event)
     except Exception as exc:
+        if lifecycle_lock is not None:
+            lifecycle_lock.release()
         guard.failed(exc)
         raise
 
@@ -83,17 +97,34 @@ async def _run(
     remove_sighup: Callable[[], None] | None = None
     try:
         try:
-            svc = await GatewayService.start(cfg, account_provenance=account_provenance)
+            lock_handed_off = True
+            svc = await GatewayService.start(
+                cfg,
+                account_provenance=account_provenance,
+                lifecycle_lock=lifecycle_lock,
+                yaml_import_plan=yaml_import_plan,
+                extra_principal_secrets=(token,),
+            )
+            svc.configure_strategy_logs(extra_secrets=(token,))
+            stop_event.add_fence(svc.begin_spm_shutdown)
             nb = await start_northbound(svc, cfg)
             if nb is not None:
                 # The stop-signal callback fences the northbound layer before `web.stop()` starts draining (D20).
                 stop_event.add_fence(nb.begin_shutdown)
+                if nb.bound_addresses:
+                    from qmt_gateway.core.strategy_procs import select_local_nb_url
+
+                    local_url = select_local_nb_url(nb.bound_addresses)
+                    if local_url is not None:
+                        svc.spm.bind_nb_url_provider(lambda: local_url)
                 if sys.platform != "win32":
                     remove_sighup = install_sighup_reload(loop, nb)
             web = await serve_web(svc, host=host, port=port, token=token, static_dir=static_dir)
             # uvicorn configured its loggers inside serve_web(): cover every handler added since start (D22).
             refresh_log_redaction(_UVICORN_LOGGERS)
         except Exception as exc:
+            if not lock_handed_off and lifecycle_lock is not None:
+                lifecycle_lock.release()
             guard.failed(exc)
             raise
         log.info(
@@ -104,14 +135,32 @@ async def _run(
             web.port,
         )
         guard.serving = True
+        try:
+            await svc.run_auto_restore(web_ready=True)
+        except Exception:
+            log.exception("auto-restore on startup failed")
         await stop_event.wait()
     finally:
         log.info("qmt-gateway-web shutting down...")
+        ext_errors: list[str] = []
+        if svc is not None:
+            svc.begin_spm_shutdown()
         if nb is not None:
             nb.begin_shutdown()  # also on error paths: fenced before any await below
+        if svc is not None:
+            try:
+                spm_rep = await svc.stop_all_strategies()
+                ext_errors.extend(spm_rep.errors)
+            except Exception as exc:
+                log.exception("error stopping strategies")
+                ext_errors.append(f"spm_stop:{type(exc).__name__}")
         try:
             if web is not None:
-                await web.stop()
+                try:
+                    await web.stop()
+                except Exception as exc:
+                    log.exception("error stopping web server")
+                    ext_errors.append(f"web_stop:{type(exc).__name__}")
         finally:
             try:
                 if remove_sighup is not None:
@@ -119,10 +168,14 @@ async def _run(
             finally:
                 try:
                     if nb is not None:
-                        await nb.stop()
+                        try:
+                            await nb.stop()
+                        except Exception as exc:
+                            log.exception("error stopping northbound")
+                            ext_errors.append(f"nb_stop:{type(exc).__name__}")
                 finally:
                     if svc is not None:
-                        await svc.stop()
+                        await svc.stop(external_errors=ext_errors)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -156,13 +209,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"拒绝绑定非回环地址 {args.host!r}；如需远程访问请显式传入 --allow-remote\n")
         return 2
 
-    loaded = load_entry_config(args.config, extra_secrets=(token,))
-    if loaded is None:
-        return 2
-    configure_event_loop_policy(loaded.config)
-    static_dir = Path(args.static_dir) if args.static_dir else None
     guard = StartupGuard(_PROG)
+    loaded = None
     try:
+        loaded = load_entry_config(args.config, extra_secrets=(token,))
+        if loaded is None:
+            return 2
+        configure_event_loop_policy(loaded.config)
+        static_dir = Path(args.static_dir) if args.static_dir else None
         asyncio.run(
             _run(
                 loaded.config,
@@ -172,12 +226,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 static_dir=static_dir,
                 guard=guard,
                 account_provenance=loaded.provenance,
+                yaml_import_plan=loaded.yaml_import_plan,
+                lifecycle_lock=loaded.lifecycle_lock,
             )
         )
     except Exception as exc:  # token conflict and any other startup failure: one sanitized line (D22)
         if guard.serving:
             raise
         return guard.report(exc)
+    finally:
+        if loaded is not None and loaded.lifecycle_lock is not None:
+            loaded.lifecycle_lock.release()
     return 0
 
 

@@ -36,18 +36,22 @@ class WebHandle:
         host: str,
         port: int,
         *,
+        svc: GatewayService | None = None,
         order_loops: OrderLoopManager | None = None,
         benches: BenchManager | None = None,
     ) -> None:
         self._server = server
         self._task = task
+        self._svc = svc
         self._order_loops = order_loops
         self._benches = benches
         self.host = host
         self.port = port
 
     async def stop(self) -> None:
-        # Abort active order loops & benchmarks first so SSE streams emit `end` and close promptly.
+        # Broadcast server_stop to strategy log SSE streams & abort loops/benches BEFORE uvicorn drains (§7.1).
+        if self._svc is not None:
+            self._svc.strategy_logs_begin_shutdown()
         if self._order_loops is not None:
             await self._order_loops.stop()
         if self._benches is not None:
@@ -116,6 +120,7 @@ async def serve_web(
         task,
         host,
         actual_port,
+        svc=svc,
         order_loops=rt.order_loops,
         benches=rt.benches,
     )
