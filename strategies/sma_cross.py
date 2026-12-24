@@ -10,6 +10,9 @@ Demonstrates:
 from __future__ import annotations
 
 from collections import deque
+from typing import Annotated
+
+import msgspec
 
 from qgw_strategy.api import (
     Context,
@@ -27,15 +30,74 @@ from qgw_strategy.api import (
 
 
 class SmaCrossParams(Params):
-    account: str
-    symbol: str
-    fast_window: int = 3
-    slow_window: int = 5
-    qty: int = 100
-    price_offset_e4: int = 0
-    backoff_base_us: int = 5_000_000  # 5s initial backoff after RiskPausedError
-    backoff_max_us: int = 60_000_000  # 60s max backoff
-    market_token: SecretRef | None = None
+    account: Annotated[
+        str,
+        msgspec.Meta(
+            title="交易账户",
+            description="策略下单使用的网关逻辑账户编号（须在授权账户列表内）",
+        ),
+    ]
+    symbol: Annotated[
+        str,
+        msgspec.Meta(
+            title="标的证券代码",
+            description="订阅行情与下单的证券代码，例如 600519.SH 或 000001.SZ",
+        ),
+    ]
+    fast_window: Annotated[
+        int,
+        msgspec.Meta(
+            title="快均线周期",
+            description="短期移动平均窗口长度（须小于慢均线周期）",
+            ge=1,
+        ),
+    ] = 3
+    slow_window: Annotated[
+        int,
+        msgspec.Meta(
+            title="慢均线周期",
+            description="长期移动平均窗口长度（须大于快均线周期）",
+            ge=2,
+        ),
+    ] = 5
+    qty: Annotated[
+        int,
+        msgspec.Meta(
+            title="单笔下单股数",
+            description="每次金叉买入或死叉卖出的委托股数（通常为 100 股整数倍）",
+            ge=1,
+        ),
+    ] = 100
+    price_offset_e4: Annotated[
+        int,
+        msgspec.Meta(
+            title="委托价格偏移（万分之一元）",
+            description="限价单相对最新价的偏移量，10000 表示 1.0000 元，0 表示按最新价",
+        ),
+    ] = 0
+    backoff_base_us: Annotated[
+        int,
+        msgspec.Meta(
+            title="风控暂停初始退避（微秒）",
+            description="遇到风控暂停后的首次重试等待时间，5000000 表示 5 秒",
+            ge=0,
+        ),
+    ] = 5_000_000  # 5s initial backoff after RiskPausedError
+    backoff_max_us: Annotated[
+        int,
+        msgspec.Meta(
+            title="风控暂停最大退避（微秒）",
+            description="指数退避等待时间上限，60000000 表示 60 秒",
+            ge=0,
+        ),
+    ] = 60_000_000  # 60s max backoff
+    market_token: Annotated[
+        SecretRef | None,
+        msgspec.Meta(
+            title="行情接口令牌（可选）",
+            description="可选外部行情令牌环境变量名（系统自动生成环境变量引用，严禁明文）",
+        ),
+    ] = None
 
 
 class SmaCrossStrategy(Strategy):

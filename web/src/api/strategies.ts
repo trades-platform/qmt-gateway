@@ -123,27 +123,43 @@ export interface StrategyRevisionsResp {
 }
 
 export interface ParamsFieldSchema {
-  type?: string;
-  default?: unknown;
+  type?: string | string[];
+  title?: string;
   description?: string;
+  default?: unknown;
+  enum?: unknown[];
+  const?: unknown;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  exclusiveMaximum?: number;
+  multipleOf?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  items?: ParamsFieldSchema;
+  properties?: Record<string, ParamsFieldSchema>;
+  required?: string[];
+  additionalProperties?: boolean | ParamsFieldSchema;
+  $ref?: string;
+  anyOf?: ParamsFieldSchema[];
+  oneOf?: ParamsFieldSchema[];
   secret_ref?: boolean;
   format?: string;
-  anyOf?: Array<{ type?: string }>;
+  "x-qgw-secret-ref"?: boolean;
+  "x-qgw-widget"?: string;
+  "x-qgw-unit"?: string;
 }
 
 export interface ParamsSchemaObject {
   $ref?: string;
-  $defs?: Record<
-    string,
-    {
-      properties?: Record<string, ParamsFieldSchema>;
-      required?: string[];
-      title?: string;
-      type?: string;
-    }
-  >;
+  $defs?: Record<string, ParamsFieldSchema>;
   properties?: Record<string, ParamsFieldSchema>;
   required?: string[];
+  additionalProperties?: boolean | ParamsFieldSchema;
+  title?: string;
+  description?: string;
+  type?: string;
 }
 
 export interface StrategyEntrySchema {

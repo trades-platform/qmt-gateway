@@ -130,43 +130,359 @@ export function normalizeDescribeEntries(resp: StrategyEntriesResp | null | unde
   return [];
 }
 
+export interface ResolvedParamsSchema {
+  properties: Record<string, ParamsFieldSchema>;
+  required: Set<string>;
+  additionalProperties: boolean | ParamsFieldSchema;
+  defs: Record<string, ParamsFieldSchema>;
+}
+
+export interface UnwrappedFieldSchema {
+  base: ParamsFieldSchema;
+  nullable: boolean;
+  isComplexUnion: boolean;
+}
+
+const ENV_REF_EXACT_RE = /^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$/;
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function resolveSchemaRef(
+  spec: ParamsFieldSchema | undefined,
+  defs: Record<string, ParamsFieldSchema>,
+  depth = 0,
+): ParamsFieldSchema {
+  if (!spec || typeof spec !== "object" || depth > 8) return {};
+  if (typeof spec.$ref === "string") {
+    const prefix = "#/$defs/";
+    const defName = spec.$ref.startsWith(prefix) ? spec.$ref.slice(prefix.length) : spec.$ref;
+    const target = defs[defName];
+    if (target && typeof target === "object") {
+      const resolvedTarget = resolveSchemaRef(target, defs, depth + 1);
+      const { $ref: _ignored, ...outerMeta } = spec;
+      return { ...resolvedTarget, ...outerMeta };
+    }
+  }
+  return spec;
+}
+
+/** 解析 JSON Schema 顶层或 `$ref` -> `$defs[Name]` 的完整对象定义。 */
+export function resolveParamsSchema(schema: ParamsSchemaObject | undefined): ResolvedParamsSchema {
+  const empty: ResolvedParamsSchema = {
+    properties: {},
+    required: new Set<string>(),
+    additionalProperties: true,
+    defs: {},
+  };
+  if (!schema || typeof schema !== "object") return empty;
+  const defs = schema.$defs && typeof schema.$defs === "object" ? schema.$defs : {};
+  let target: ParamsFieldSchema | ParamsSchemaObject = schema;
+  if (typeof schema.$ref === "string") {
+    const prefix = "#/$defs/";
+    const defName = schema.$ref.startsWith(prefix) ? schema.$ref.slice(prefix.length) : schema.$ref;
+    if (defs[defName] && typeof defs[defName] === "object") {
+      target = defs[defName]!;
+    }
+  }
+  const properties =
+    target.properties && typeof target.properties === "object" ? target.properties : {};
+  const required = new Set<string>(Array.isArray(target.required) ? target.required : []);
+  const additionalProperties =
+    target.additionalProperties !== undefined ? target.additionalProperties : true;
+  return { properties, required, additionalProperties, defs };
+}
+
 /** B10-03: 解析 JSON Schema 顶层 `properties` 或 `$ref` -> `$defs[Name].properties`。 */
 export function resolveParamsProperties(
   schema: ParamsSchemaObject | undefined,
 ): Record<string, ParamsFieldSchema> {
-  if (!schema || typeof schema !== "object") return {};
-  if (schema.properties && typeof schema.properties === "object") {
-    return schema.properties;
+  return resolveParamsSchema(schema).properties;
+}
+
+export function isNullableFieldSchema(spec: ParamsFieldSchema | undefined): boolean {
+  if (!spec || typeof spec !== "object") return false;
+  if (spec.type === "null") return true;
+  if (Array.isArray(spec.type) && spec.type.includes("null")) return true;
+  const branches = spec.anyOf ?? spec.oneOf;
+  if (Array.isArray(branches) && branches.some((b) => b && b.type === "null")) {
+    return true;
   }
-  if (typeof schema.$ref === "string" && schema.$defs && typeof schema.$defs === "object") {
-    const prefix = "#/$defs/";
-    const defName = schema.$ref.startsWith(prefix) ? schema.$ref.slice(prefix.length) : schema.$ref;
-    const target = schema.$defs[defName];
-    if (target?.properties && typeof target.properties === "object") {
-      return target.properties;
+  return false;
+}
+
+export function isSecretFieldSchema(
+  fieldName: string,
+  spec: ParamsFieldSchema | undefined,
+  secretFields: ReadonlySet<string>,
+): boolean {
+  if (secretFields.has(fieldName)) return true;
+  if (!spec || typeof spec !== "object") return false;
+  return Boolean(spec["x-qgw-secret-ref"] || spec.secret_ref || spec.format === "env-ref");
+}
+
+/** 解包 `$ref` 与 `anyOf`/`oneOf` 可空联合，保留外层 title/description/default/x-qgw-* 元数据。 */
+export function unwrapFieldSchema(
+  rawSpec: ParamsFieldSchema | undefined,
+  defs: Record<string, ParamsFieldSchema> = {},
+): UnwrappedFieldSchema {
+  const spec = resolveSchemaRef(rawSpec, defs);
+  let nullable = false;
+  const branches = spec.anyOf ?? spec.oneOf;
+  if (Array.isArray(branches) && branches.length > 0) {
+    const nonNull: ParamsFieldSchema[] = [];
+    for (const b of branches) {
+      if (b && b.type === "null") {
+        nullable = true;
+      } else if (b) {
+        nonNull.push(resolveSchemaRef(b, defs));
+      }
     }
+    const { anyOf: _a, oneOf: _o, ...outerMeta } = spec;
+    if (nonNull.length === 1) {
+      return { base: { ...nonNull[0]!, ...outerMeta }, nullable, isComplexUnion: false };
+    }
+    return { base: { ...outerMeta, anyOf: nonNull }, nullable, isComplexUnion: true };
   }
-  return {};
+  if (Array.isArray(spec.type)) {
+    const nonNullTypes = spec.type.filter((t) => t !== "null");
+    nullable = nonNullTypes.length < spec.type.length;
+    if (nonNullTypes.length === 1) {
+      return { base: { ...spec, type: nonNullTypes[0]! }, nullable, isComplexUnion: false };
+    }
+    return { base: spec, nullable, isComplexUnion: true };
+  }
+  return { base: spec, nullable: spec.type === "null", isComplexUnion: false };
+}
+
+export function extractEnvVarName(val: unknown): string {
+  if (typeof val !== "string") return "";
+  const m = ENV_REF_EXACT_RE.exec(val.trim());
+  if (m) return m[1]!;
+  if (val.trim() === "${ENV:}") return "";
+  return val.trim();
+}
+
+export function formatEnvRef(varName: string): string {
+  const clean = varName.trim();
+  return clean ? `\${ENV:${clean}}` : "";
+}
+
+function defaultForFieldSchema(
+  fieldName: string,
+  rawSpec: ParamsFieldSchema,
+  defs: Record<string, ParamsFieldSchema>,
+  secretFields: ReadonlySet<string>,
+  depth = 0,
+): unknown {
+  if (depth > 6) return null;
+  const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, defs);
+  if (rawSpec.default !== undefined) {
+    return rawSpec.default;
+  }
+  if (isSecretFieldSchema(fieldName, rawSpec, secretFields)) {
+    return nullable ? null : "";
+  }
+  if (nullable) {
+    return null;
+  }
+  if (isComplexUnion) {
+    return null;
+  }
+  if (Array.isArray(base.enum) && base.enum.length > 0) {
+    return base.enum[0];
+  }
+  if (base.type === "integer" || base.type === "number") {
+    return 0;
+  }
+  if (base.type === "boolean") {
+    return false;
+  }
+  if (base.type === "array") {
+    return [];
+  }
+  if (base.type === "object") {
+    if (base.properties && typeof base.properties === "object") {
+      const nested: Record<string, unknown> = {};
+      for (const [nk, nspec] of Object.entries(base.properties)) {
+        nested[nk] = defaultForFieldSchema(nk, nspec, defs, secretFields, depth + 1);
+      }
+      return nested;
+    }
+    return {};
+  }
+  return "";
 }
 
 export function buildDefaultParamsFromSchema(entry: StrategyEntrySchema | undefined): Record<string, unknown> {
-  const props = resolveParamsProperties(entry?.params_schema);
+  const resolved = resolveParamsSchema(entry?.params_schema);
   const secretFields = new Set(entry?.secret_ref_fields ?? []);
   const out: Record<string, unknown> = {};
-  for (const [k, spec] of Object.entries(props)) {
-    if (secretFields.has(k) || spec.secret_ref || spec.format === "env-ref") {
-      out[k] = spec.default !== undefined && spec.default !== null ? spec.default : "${ENV:}";
-    } else if (spec.default !== undefined) {
-      out[k] = spec.default;
-    } else if (spec.type === "integer" || spec.type === "number") {
-      out[k] = 0;
-    } else if (spec.type === "boolean") {
-      out[k] = false;
-    } else {
-      out[k] = "";
-    }
+  for (const [k, spec] of Object.entries(resolved.properties)) {
+    out[k] = defaultForFieldSchema(k, spec, resolved.defs, secretFields);
   }
   return out;
+}
+
+export function isValueCompatibleWithField(
+  val: unknown,
+  rawSpec: ParamsFieldSchema,
+  defs: Record<string, ParamsFieldSchema>,
+): boolean {
+  const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, defs);
+  if (val === null) return nullable;
+  if (val === undefined) return false;
+  if (isComplexUnion) return true;
+  if (Array.isArray(base.enum) && base.enum.length > 0) {
+    return base.enum.includes(val);
+  }
+  if (base.type === "string") return typeof val === "string";
+  if (base.type === "integer") return typeof val === "number" && Number.isSafeInteger(val);
+  if (base.type === "number") return typeof val === "number" && Number.isFinite(val);
+  if (base.type === "boolean") return typeof val === "boolean";
+  if (base.type === "array") return Array.isArray(val);
+  if (base.type === "object") return typeof val === "object" && !Array.isArray(val);
+  return true;
+}
+
+export function mergeParamsOnEntrySwitch(
+  prevParams: Record<string, unknown>,
+  nextEntry: StrategyEntrySchema | undefined,
+): { merged: Record<string, unknown>; droppedKeys: string[]; addedKeys: string[] } {
+  const nextDefaults = buildDefaultParamsFromSchema(nextEntry);
+  const resolved = resolveParamsSchema(nextEntry?.params_schema);
+  if (Object.keys(resolved.properties).length === 0) {
+    return { merged: { ...prevParams }, droppedKeys: [], addedKeys: [] };
+  }
+  const merged: Record<string, unknown> = {};
+  const addedKeys: string[] = [];
+  for (const [k, spec] of Object.entries(resolved.properties)) {
+    if (Object.prototype.hasOwnProperty.call(prevParams, k) && isValueCompatibleWithField(prevParams[k], spec, resolved.defs)) {
+      merged[k] = prevParams[k];
+    } else {
+      merged[k] = nextDefaults[k];
+      if (!Object.prototype.hasOwnProperty.call(prevParams, k)) {
+        addedKeys.push(k);
+      }
+    }
+  }
+  const droppedKeys = Object.keys(prevParams).filter(
+    (k) => !(k in resolved.properties) || !isValueCompatibleWithField(prevParams[k], resolved.properties[k]!, resolved.defs),
+  );
+  return { merged, droppedKeys, addedKeys };
+}
+
+export function validateParamsAgainstSchema(
+  params: Record<string, unknown>,
+  entry: StrategyEntrySchema | undefined,
+  envPassthrough: readonly string[] = [],
+): { errors: Record<string, string>; envWarnings: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const envWarnings: Record<string, string> = {};
+  const resolved = resolveParamsSchema(entry?.params_schema);
+  if (Object.keys(resolved.properties).length === 0) {
+    return { errors, envWarnings };
+  }
+  const secretFields = new Set(entry?.secret_ref_fields ?? []);
+  const envSet = new Set(envPassthrough);
+
+  function checkObject(
+    obj: Record<string, unknown>,
+    props: Record<string, ParamsFieldSchema>,
+    reqSet: ReadonlySet<string>,
+    prefix: string,
+  ): void {
+    for (const [k, rawSpec] of Object.entries(props)) {
+      const path = prefix ? `${prefix}.${k}` : k;
+      const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, resolved.defs);
+      const val = obj[k];
+      const isReq = reqSet.has(k) && !nullable;
+      const isSecret = isSecretFieldSchema(k, rawSpec, secretFields);
+
+      if (val === undefined || val === null) {
+        if (val === null && nullable) continue;
+        if (isReq || !nullable) {
+          errors[path] = "该项为必填项，请填写有效值";
+        }
+        continue;
+      }
+
+      if (isSecret) {
+        if (typeof val !== "string" || !ENV_REF_EXACT_RE.test(val)) {
+          errors[path] = "请填写合法的环境变量名（仅允许字母、数字与下划线，严禁明文秘钥）";
+        } else {
+          const vn = extractEnvVarName(val);
+          if (vn && !envSet.has(vn)) {
+            envWarnings[path] = `环境变量 ${vn} 尚未加入上方「透传环境变量白名单」，启动前请先加入白名单。`;
+          }
+        }
+        continue;
+      }
+
+      if (isComplexUnion) continue;
+
+      if (Array.isArray(base.enum) && base.enum.length > 0) {
+        if (!base.enum.includes(val)) {
+          errors[path] = "当前值不在允许的枚举选项内";
+        }
+        continue;
+      }
+
+      if (base.type === "string") {
+        if (typeof val !== "string") {
+          errors[path] = "请输入文本字符串";
+        } else if (isReq && val.trim() === "") {
+          errors[path] = "该项为必填项，不能为空";
+        } else if (typeof base.minLength === "number" && val.length < base.minLength) {
+          errors[path] = `长度不能少于 ${base.minLength} 个字符`;
+        } else if (typeof base.maxLength === "number" && val.length > base.maxLength) {
+          errors[path] = `长度不能超过 ${base.maxLength} 个字符`;
+        }
+      } else if (base.type === "integer" || base.type === "number") {
+        if (typeof val !== "number" || !Number.isFinite(val)) {
+          errors[path] = base.type === "integer" ? "请输入有效整数" : "请输入有效数值";
+        } else if (base.type === "integer" && !Number.isSafeInteger(val)) {
+          errors[path] = "请输入有效整数（不支持小数）";
+        } else if (typeof base.minimum === "number" && val < base.minimum) {
+          errors[path] = `数值不能小于 ${base.minimum}`;
+        } else if (typeof base.maximum === "number" && val > base.maximum) {
+          errors[path] = `数值不能大于 ${base.maximum}`;
+        } else if (typeof base.exclusiveMinimum === "number" && val <= base.exclusiveMinimum) {
+          errors[path] = `数值必须大于 ${base.exclusiveMinimum}`;
+        } else if (typeof base.exclusiveMaximum === "number" && val >= base.exclusiveMaximum) {
+          errors[path] = `数值必须小于 ${base.exclusiveMaximum}`;
+        } else if (typeof base.multipleOf === "number" && base.multipleOf > 0) {
+          if (base.type === "integer" && Number.isInteger(base.multipleOf) && val % base.multipleOf !== 0) {
+            errors[path] = `数值须为 ${base.multipleOf} 的整数倍`;
+          }
+        }
+      } else if (base.type === "boolean") {
+        if (typeof val !== "boolean") {
+          errors[path] = "请选择开或关";
+        }
+      } else if (base.type === "array") {
+        if (!Array.isArray(val)) {
+          errors[path] = "请输入列表数组";
+        }
+      } else if (base.type === "object") {
+        if (typeof val !== "object" || Array.isArray(val)) {
+          errors[path] = "请输入合法对象";
+        } else if (base.properties && typeof base.properties === "object") {
+          checkObject(
+            val as Record<string, unknown>,
+            base.properties,
+            new Set(Array.isArray(base.required) ? base.required : []),
+            path,
+          );
+        }
+      }
+    }
+  }
+
+  checkObject(params, resolved.properties, resolved.required, "");
+  return { errors, envWarnings };
+}
+
+export function isValidEnvVarName(varName: string): boolean {
+  return ENV_VAR_NAME_RE.test(varName.trim());
 }
 
 /** B10-02: 在 `{ ...existingConfig }` 基础上仅覆写表单编辑的字段，绝不清空未展示的安全/访问/运行字段。 */

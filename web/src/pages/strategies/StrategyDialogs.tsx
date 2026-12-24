@@ -39,12 +39,15 @@ import {
   formatStrategyError,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
+  mergeParamsOnEntrySwitch,
   ON_START_ORDERS_OPTIONS,
   resolveParamsProperties,
   STOP_ORDERS_OPTIONS,
   STRATEGY_KIND_OPTIONS,
   STRATEGY_MODE_OPTIONS,
+  validateParamsAgainstSchema,
 } from "./helpers";
+import { ParamsForm } from "./ParamsForm";
 
 export type ConfirmableAction = "start" | "stop" | "restart" | "pause" | "archive" | "apply";
 
@@ -380,13 +383,28 @@ export function StrategyConfigDialog({
   const [envPass, setEnvPass] = useState<string>(
     Array.isArray(cur.env_passthrough) ? (cur.env_passthrough as string[]).join(",") : "",
   );
+  const initSchema = entries.find((e) => e.entry === entry);
+  const [paramsObj, setParamsObj] = useState<Record<string, unknown>>(() =>
+    cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
+      ? { ...(cur.params as Record<string, unknown>) }
+      : buildDefaultParamsFromSchema(initSchema),
+  );
   const [paramsJson, setParamsJson] = useState<string>(() =>
     JSON.stringify(
-      cur.params ?? buildDefaultParamsFromSchema(entries.find((e) => e.entry === entry)),
+      cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
+        ? cur.params
+        : buildDefaultParamsFromSchema(initSchema),
       null,
       2,
     ),
   );
+  const [paramsMode, setParamsMode] = useState<"form" | "json">(() =>
+    Object.keys(resolveParamsProperties(initSchema?.params_schema)).length > 0 ? "form" : "json",
+  );
+  const [paramsDraftErrors, setParamsDraftErrors] = useState<boolean>(false);
+  const [paramsSubmitErrors, setParamsSubmitErrors] = useState<Record<string, string>>({});
+  const [entrySwitchNotice, setEntrySwitchNotice] = useState<string | null>(null);
+  const entryDraftsRef = useRef<Record<string, Record<string, unknown>>>({});
   const [confirmSid, setConfirmSid] = useState("");
   const [publishNow, setPublishNow] = useState(mode === "create");
   const [note, setNote] = useState("");
@@ -543,12 +561,48 @@ export function StrategyConfigDialog({
   }
 
   const selectedSchema = entries.find((e) => e.entry === entry);
-  const schemaProps = resolveParamsProperties(selectedSchema?.params_schema);
+  const hasSelectedSchema = Object.keys(resolveParamsProperties(selectedSchema?.params_schema)).length > 0;
+  const envPassthroughList = envPass
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
   const kindOption = findSelectOption(STRATEGY_KIND_OPTIONS, kind);
   const modeOption = kind === "unmanaged_sdk" ? undefined : findSelectOption(STRATEGY_MODE_OPTIONS, runMode);
   const dupOption = findSelectOption(DUPLICATE_SESSION_OPTIONS, dupSession);
   const stopOrdersOption = findSelectOption(STOP_ORDERS_OPTIONS, stopOrders);
   const onStartOrdersOption = findSelectOption(ON_START_ORDERS_OPTIONS, onStartOrders);
+
+  function handleEntryChange(nextEntry: string): void {
+    entryDraftsRef.current[entry] = paramsObj;
+    setEntry(nextEntry);
+    setParamsSubmitErrors({});
+    setParamsDraftErrors(false);
+    const nextSchema = entries.find((x) => x.entry === nextEntry);
+    const nextHasSchema = Object.keys(resolveParamsProperties(nextSchema?.params_schema)).length > 0;
+    const cached = entryDraftsRef.current[nextEntry];
+    let nextParams: Record<string, unknown>;
+    if (cached) {
+      nextParams = cached;
+      setEntrySwitchNotice(null);
+    } else if (mode === "create") {
+      nextParams = buildDefaultParamsFromSchema(nextSchema);
+      setEntrySwitchNotice(null);
+    } else {
+      const { merged, droppedKeys, addedKeys } = mergeParamsOnEntrySwitch(paramsObj, nextSchema);
+      nextParams = merged;
+      if (droppedKeys.length > 0 || addedKeys.length > 0) {
+        const parts: string[] = [];
+        if (droppedKeys.length > 0) parts.push(`已移除不兼容旧字段：${droppedKeys.join("、")}`);
+        if (addedKeys.length > 0) parts.push(`已补充新入口默认字段：${addedKeys.join("、")}`);
+        setEntrySwitchNotice(`切换策略入口已自动迁移同名兼容参数（${parts.join("；")}）。`);
+      } else {
+        setEntrySwitchNotice(null);
+      }
+    }
+    setParamsObj(nextParams);
+    setParamsJson(JSON.stringify(nextParams, null, 2));
+    setParamsMode(nextHasSchema ? "form" : "json");
+  }
 
   const hasFailedPrecheck =
     mode === "create" &&
@@ -560,17 +614,7 @@ export function StrategyConfigDialog({
   async function handleSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
     setError(null);
-    let parsedParams: Record<string, unknown> = {};
-    try {
-      const raw = JSON.parse(paramsJson || "{}");
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        throw new Error("params 必须是 JSON 对象");
-      }
-      parsedParams = raw as Record<string, unknown>;
-    } catch (err) {
-      setError(`Params JSON 格式错误: ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
+    setParamsSubmitErrors({});
 
     const allowedAccounts = accountsText
       .split(",")
@@ -580,6 +624,37 @@ export function StrategyConfigDialog({
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
+
+    let parsedParams: Record<string, unknown> = {};
+    if (kind === "unmanaged_sdk") {
+      parsedParams =
+        mode === "edit" && cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
+          ? (cur.params as Record<string, unknown>)
+          : {};
+    } else if (paramsMode === "form" && hasSelectedSchema) {
+      if (paramsDraftErrors) {
+        setError("策略参数中存在格式错误，请先修正下方标红提示项。");
+        return;
+      }
+      const { errors: vErrors } = validateParamsAgainstSchema(paramsObj, selectedSchema, envPassthrough);
+      if (Object.keys(vErrors).length > 0) {
+        setParamsSubmitErrors(vErrors);
+        setError("策略参数校验未通过，请修正下方标红提示项后再提交。");
+        return;
+      }
+      parsedParams = paramsObj;
+    } else {
+      try {
+        const raw: unknown = JSON.parse(paramsJson || "{}");
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+          throw new Error("策略参数必须是 JSON 对象");
+        }
+        parsedParams = raw as Record<string, unknown>;
+      } catch (err) {
+        setError(`策略参数 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
 
     const initialAllocations: StrategyInitialAllocationInput[] = [];
     if (mode === "create") {
@@ -711,14 +786,7 @@ export function StrategyConfigDialog({
                 list="b10-strategy-entries"
                 value={entry}
                 disabled={kind === "unmanaged_sdk"}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setEntry(next);
-                  const sch = entries.find((x) => x.entry === next);
-                  if (sch && mode === "create") {
-                    setParamsJson(JSON.stringify(buildDefaultParamsFromSchema(sch), null, 2));
-                  }
-                }}
+                onChange={(e) => handleEntryChange(e.target.value)}
               />
               <datalist id="b10-strategy-entries">
                 {entries.map((e) => (
@@ -1094,23 +1162,26 @@ export function StrategyConfigDialog({
             <span>透传环境变量白名单（逗号分隔，仅限网关配置允许项）</span>
             <input type="text" placeholder="TICKFLOW_TOKEN" value={envPass} onChange={(e) => setEnvPass(e.target.value)} />
           </label>
-          <label className="b10-field">
-            <span>
-              策略参数 Params JSON（秘钥字段请仅填写引用 <code className="mono">{"${ENV:VAR_NAME}"}</code>，禁止填明文）
-            </span>
-            <textarea
-              className="mono b10-textarea"
-              rows={6}
-              value={paramsJson}
-              onChange={(e) => setParamsJson(e.target.value)}
+          {kind !== "unmanaged_sdk" && (
+            <ParamsForm
+              entrySchema={selectedSchema}
+              value={paramsObj}
+              rawJsonText={paramsJson}
+              mode={paramsMode}
+              allowedAccounts={selectedAccounts}
+              envPassthrough={envPassthroughList}
+              isEditMode={mode === "edit"}
+              onModeChange={setParamsMode}
+              onChangeValue={(nextObj, nextJson) => {
+                setParamsObj(nextObj);
+                setParamsJson(nextJson);
+                setParamsSubmitErrors({});
+              }}
+              onChangeRawJson={setParamsJson}
+              onDraftErrorsChange={setParamsDraftErrors}
+              externalErrors={paramsSubmitErrors}
+              switchNotice={entrySwitchNotice}
             />
-          </label>
-          {Object.keys(schemaProps).length > 0 && (
-            <div className="muted b10-schema-hint">
-              Schema 字段：{Object.keys(schemaProps).join(", ")}
-              {(selectedSchema?.secret_ref_fields?.length ?? 0) > 0 &&
-                ` · 秘钥引用字段：${selectedSchema!.secret_ref_fields!.join(", ")}`}
-            </div>
           )}
           <div className="b10-grid-2">
             <label className="b10-field">
