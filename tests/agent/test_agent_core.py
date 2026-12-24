@@ -599,6 +599,78 @@ class TestAgentCore(unittest.TestCase):
             },
         )
 
+    def test_normalize_account_total_debt_fallback(self):
+        base_keys = set(normalize_account({}))
+        # Primary m_dTotalDebt / total_debt always wins (including 0.0).
+        primary = normalize_account(
+            _HostObj(m_dTotalDebt=1234.56, m_dFinDebt=896374.51, m_dSloDebt=10.0)
+        )
+        self.assertEqual(primary["total_debt"], 1234.56)
+        self.assertEqual(set(primary), base_keys)
+        zero_primary = normalize_account({"total_debt": 0.0, "fin_debt": 896374.51})
+        self.assertEqual(zero_primary["total_debt"], 0.0)
+
+        # Tier-1 HTSC fallback: m_dTotalDebt unset (DBL_MAX / None), m_dFinDebt populated.
+        htsc = normalize_account(
+            _HostObj(
+                m_strAccountID="8880002",
+                m_nAccountType=3,
+                m_dTotalDebt=_DBL_MAX,
+                m_dFinDebt=896374.51,
+                m_dSloDebt=_DBL_MAX,
+            )
+        )
+        self.assertEqual(htsc["total_debt"], 896374.51)
+        self.assertEqual(htsc["fin_debt"], 896374.51)
+        self.assertIsNone(htsc["slo_debt"])
+        self.assertEqual(set(htsc), base_keys)
+
+        # Tier-1 sums all non-None components (fin_debt + slo_debt + m_dOtherRealCompactBalance).
+        tier1_sum = normalize_account(
+            _HostObj(
+                m_dTotalDebt=_DBL_MAX,
+                m_dFinDebt=100.25,
+                m_dSloDebt=20.5,
+                m_dOtherRealCompactBalance=4.25,
+                m_dFinCompactBalance=9999.0,
+            )
+        )
+        self.assertEqual(tier1_sum["total_debt"], 125.0)
+        self.assertEqual(set(tier1_sum), base_keys)
+
+        # Tier-1 zero debt stays 0.0 (does not fall through to tier-2 or None).
+        tier1_zero = normalize_account(
+            _HostObj(m_dTotalDebt=_DBL_MAX, m_dFinDebt=0.0, m_dFinCompactBalance=500.0)
+        )
+        self.assertEqual(tier1_zero["total_debt"], 0.0)
+
+        # Tier-2 fallback: compact balances when tier-1 fields are all missing/DBL_MAX.
+        tier2 = normalize_account(
+            _HostObj(
+                m_dTotalDebt=_DBL_MAX,
+                m_dFinDebt=_DBL_MAX,
+                m_dSloDebt=_DBL_MAX,
+                m_dFinCompactBalance=800.5,
+                m_dSloCompactBalance=19.5,
+            )
+        )
+        self.assertEqual(tier2["total_debt"], 820.0)
+        self.assertEqual(set(tier2), base_keys)
+
+        # All debt fields missing / DBL_MAX -> total_debt stays None.
+        all_missing = normalize_account(
+            _HostObj(
+                m_dTotalDebt=_DBL_MAX,
+                m_dFinDebt=_DBL_MAX,
+                m_dSloDebt=_DBL_MAX,
+                m_dOtherRealCompactBalance=_DBL_MAX,
+                m_dFinCompactBalance=_DBL_MAX,
+                m_dSloCompactBalance=_DBL_MAX,
+            )
+        )
+        self.assertIsNone(all_missing["total_debt"])
+        self.assertIsNone(normalize_account({})["total_debt"])
+
     def test_i21_identity_tolerance_and_scope(self):
         def row(**kw):
             base = {

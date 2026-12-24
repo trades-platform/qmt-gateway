@@ -697,6 +697,19 @@ def normalize_account(obj, config=None, fallback_account_type=None):
     # shadow a later valid spelling (m_dInstrumentValue=DBL_MAX vs m_dStockValue) (#21, same rule as #11 debts).
     for key, candidates in _ACCOUNT_NUM_ATTRS:
         out[key] = _pick_clean(obj, candidates, _clean_float)
+    # HTSC CCreditAccountDetail may leave m_dTotalDebt unset (DBL_MAX -> None) while m_dFinDebt / compact
+    # balances are populated; derive total_debt without adding any wire keys.
+    if out["total_debt"] is None:
+        other_debt = _pick_clean(obj, ("m_dOtherRealCompactBalance",), _clean_float)
+        tier1 = [v for v in (out["fin_debt"], out["slo_debt"], other_debt) if v is not None]
+        if tier1:
+            out["total_debt"] = _finite_float(sum(tier1))
+        else:
+            fin_compact = _pick_clean(obj, ("m_dFinCompactBalance",), _clean_float)
+            slo_compact = _pick_clean(obj, ("m_dSloCompactBalance",), _clean_float)
+            tier2 = [v for v in (fin_compact, slo_compact, other_debt) if v is not None]
+            if tier2:
+                out["total_debt"] = _finite_float(sum(tier2))
     return out
 
 

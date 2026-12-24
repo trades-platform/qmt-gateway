@@ -119,3 +119,109 @@ def test_build_credit_read_snapshot_and_slo_detection() -> None:
     assert has_slo_exposure(asset, slo_debts) is True
     assert safe_js_int(MAX_SAFE_INT) == MAX_SAFE_INT
     assert safe_js_int(MAX_SAFE_INT + 1) is None
+
+
+def test_broker_account_to_domain_total_debt_fallback() -> None:
+    from qmt_gateway.core.account_cache import broker_account_to_domain
+    from qmt_gateway.domain.accounts import AccountRef
+    from qmt_gateway.domain.enums import AccountType
+    from qmt_gateway.protocol.dto import BrokerAccountDTO
+
+    acct = AccountRef(
+        account_id="htsc_credit_01",
+        provider="htsc",
+        agent_id="htsc-01",
+        broker_account_id="8880002",
+        account_type=AccountType.CREDIT,
+    )
+
+    # HTSC case: dto.total_debt is None, fin_debt populated, slo_debt None -> fin_debt_e4
+    a1 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=None,
+            fin_debt=896374.51,
+            slo_debt=None,
+        ),
+        obs_us=1,
+    )
+    assert isinstance(a1, CreditAsset)
+    assert a1.total_debt_e4 == 8_963_745_100
+    assert a1.fin_debt_e4 == 8_963_745_100
+    assert a1.slo_debt_e4 is None
+
+    # Primary dto.total_debt wins (including 0.0)
+    a2 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=0.0,
+            fin_debt=896374.51,
+            slo_debt=10.0,
+        ),
+        obs_us=2,
+    )
+    assert isinstance(a2, CreditAsset)
+    assert a2.total_debt_e4 == 0
+
+    # Sum both fin_debt and slo_debt in integer e4 when total_debt is None
+    a3 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=None,
+            fin_debt=896374.51,
+            slo_debt=100.25,
+        ),
+        obs_us=3,
+    )
+    assert isinstance(a3, CreditAsset)
+    assert a3.total_debt_e4 == 8_964_747_600
+
+    # Zero fin_debt stays 0 (not None)
+    a4 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=None,
+            fin_debt=0.0,
+            slo_debt=None,
+        ),
+        obs_us=4,
+    )
+    assert isinstance(a4, CreditAsset)
+    assert a4.total_debt_e4 == 0
+
+    # Both None or non-finite -> total_debt_e4 stays None
+    a5 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=None,
+            fin_debt=None,
+            slo_debt=None,
+        ),
+        obs_us=5,
+    )
+    assert isinstance(a5, CreditAsset)
+    assert a5.total_debt_e4 is None
+
+    a6 = broker_account_to_domain(
+        acct,
+        BrokerAccountDTO(
+            broker_account_id="8880002",
+            account_type="CREDIT",
+            total_debt=float("nan"),
+            fin_debt=float("nan"),
+            slo_debt=None,
+        ),
+        obs_us=6,
+    )
+    assert isinstance(a6, CreditAsset)
+    assert a6.total_debt_e4 is None

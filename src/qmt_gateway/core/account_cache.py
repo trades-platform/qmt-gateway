@@ -17,7 +17,7 @@ from qmt_gateway.core.credit_snapshot import CreditReadSnapshot, build_credit_re
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
-from qmt_gateway.domain.money import float_ratio_to_bp, float_to_e4
+from qmt_gateway.domain.money import INT64_MAX, INT64_MIN, float_ratio_to_bp, float_to_e4
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerAccountDTO, BrokerDebtDTO, BrokerPositionDTO
 
@@ -82,6 +82,15 @@ def broker_position_to_domain(acct: AccountRef, dto: BrokerPositionDTO, obs_us: 
 
 def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: int) -> StockAsset | CreditAsset:
     if acct.account_type is AccountType.CREDIT:
+        fin_debt_e4 = float_to_e4(dto.fin_debt)
+        slo_debt_e4 = float_to_e4(dto.slo_debt)
+        total_debt_e4 = float_to_e4(dto.total_debt)
+        if total_debt_e4 is None:
+            debt_parts = [v for v in (fin_debt_e4, slo_debt_e4) if v is not None]
+            if debt_parts:
+                s = sum(debt_parts)
+                if INT64_MIN <= s <= INT64_MAX:
+                    total_debt_e4 = s
         return CreditAsset(
             account_id=acct.account_id,
             account_type="CREDIT",
@@ -90,9 +99,9 @@ def broker_account_to_domain(acct: AccountRef, dto: BrokerAccountDTO, obs_us: in
             frozen_cash_e4=float_to_e4(dto.frozen),
             market_value_e4=float_to_e4(dto.market_value),
             net_asset_e4=float_to_e4(dto.net_asset),
-            total_debt_e4=float_to_e4(dto.total_debt),
-            fin_debt_e4=float_to_e4(dto.fin_debt),
-            slo_debt_e4=float_to_e4(dto.slo_debt),
+            total_debt_e4=total_debt_e4,
+            fin_debt_e4=fin_debt_e4,
+            slo_debt_e4=slo_debt_e4,
             slo_market_value_e4=float_to_e4(dto.slo_market_value),
             maintenance_ratio_bp=float_ratio_to_bp(dto.maintenance_ratio, scale=acct.maintenance_ratio_scale),
             available_margin_e4=float_to_e4(dto.available_margin),
