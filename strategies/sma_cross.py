@@ -4,7 +4,6 @@ Demonstrates:
 - Pure integer fixed-point pricing (``*_e4``)
 - Golden-cross BUY / death-cross SELL with open-order & position deduplication
 - Exponential backoff on ``RiskPausedError``
-- Optional ``SecretRef`` field showcasing ref-only secret parameter validation without plaintext secrets
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from qgw_strategy.api import (
     Params,
     QuoteView,
     RiskPausedError,
-    SecretRef,
     StartSnapshot,
     Strategy,
 )
@@ -91,13 +89,6 @@ class SmaCrossParams(Params):
             ge=0,
         ),
     ] = 60_000_000  # 60s max backoff
-    market_token: Annotated[
-        SecretRef | None,
-        msgspec.Meta(
-            title="行情接口令牌（可选）",
-            description="可选外部行情令牌环境变量名（系统自动生成环境变量引用，严禁明文）",
-        ),
-    ] = None
 
 
 class SmaCrossStrategy(Strategy):
