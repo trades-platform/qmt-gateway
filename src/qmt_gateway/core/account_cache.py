@@ -472,7 +472,9 @@ class AccountCache:
         if e is None or e.asset is None or not e.has_position_snapshot or e.full_snapshot_req_start_us <= 0:
             return None
         avail_cash: int | None = e.asset.available_cash_e4
-        frozen_cash: int | None = e.asset.frozen_cash_e4 if isinstance(e.asset, StockAsset) else None
+        frozen_cash: int | None = (
+            e.asset.frozen_cash_e4 if isinstance(e.asset, (StockAsset, CreditAsset)) else None
+        )
         pos_map = {
             sym: PhysicalPosition(
                 symbol=sym,

@@ -1413,7 +1413,13 @@ class GatewayService:
 
         unassigned_out: dict[str, Any] | None = None
         if phys_snap is not None:
-            uv = derive_unassigned(owners_list, all_positions, phys_snap)
+            eff_cf: str | None = None
+            if aa.account_type == "CREDIT":
+                from qmt_gateway.core.credit_allocation import load_credit_gate
+
+                g_u = load_credit_gate(self._app.db.conn, account_id)
+                eff_cf = g_u.caps.active_cash_formula(self._app.clock.now_us()) if g_u is not None else None
+            uv = derive_unassigned(owners_list, all_positions, phys_snap, cash_formula=eff_cf)
             u_pos = []
             for sym in sorted(set(uv.u_qty) | set(uv.u_sell)):
                 last_px, stale = self._quote_price_for_pnl(sym)
@@ -1606,6 +1612,23 @@ class GatewayService:
         if overflow and "CREDIT_STALE" not in block_names:
             block_names.append("CREDIT_STALE")
 
+        wm_row = conn.execute(
+            "SELECT flow_wm_json FROM alloc_credit_gate WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        flow_wm: dict[str, Any] | None = None
+        if wm_row is not None and wm_row[0]:
+            try:
+                parsed_wm = json.loads(str(wm_row[0]))
+                if isinstance(parsed_wm, dict):
+                    flow_wm = parsed_wm
+            except Exception:
+                flow_wm = None
+
+        from qmt_gateway.core.strategy_registry import CreditAllocThresholds
+
+        ct = aa.config.credit if aa.config.credit is not None else CreditAllocThresholds()
+
         return {
             "stage": gate.stage if gate is not None else None,
             "debt_owner": gate.debt_owner if gate is not None else None,
@@ -1613,6 +1636,17 @@ class GatewayService:
             "caps_version": gate.caps_version if gate is not None else 0,
             "snapshot_key": gate.snapshot_key if gate is not None else None,
             "ready": bool(snap is not None and gate is not None and gate.caps.s1_open(now_us) and not overflow),
+            "caps": gate.caps.to_dict() if gate is not None else None,
+            "has_test_evidence": gate.caps.has_test_evidence() if gate is not None else False,
+            "test_evidence_fields": list(gate.caps.test_evidence_fields()) if gate is not None else [],
+            "test_mode": (
+                gate.caps.test_mode.to_dict()
+                if (gate is not None and gate.caps.test_mode is not None)
+                else None
+            ),
+            "flow_mode": gate.caps.active_flow_mode(now_us) if gate is not None else None,
+            "flow_wm": flow_wm,
+            "thresholds": ct.to_dict(),
             "lock": lock_out,
             "blocks": blocks,
             "block_reasons": block_names,
@@ -2164,6 +2198,266 @@ class GatewayService:
             expected_risk_rev=int(expected_risk_rev) if expected_risk_rev is not None else None,
             expected_snapshot_key=str(expected_snapshot_key) if expected_snapshot_key is not None else None,
             note=note,
+        )
+
+    def credit_preflight_web(self, account_id: str) -> dict[str, Any]:
+        """Read-only CREDIT shared-account enablement preflight (no DB writes; E1 SA-1/SA-3)."""
+        from qmt_gateway.core.credit_snapshot import (
+            CreditCapEntry,
+            CreditCapabilities,
+        )
+        from qmt_gateway.domain.enums import AccountType
+        from qmt_gateway.domain.models import CreditAsset
+
+        acct = self._app.router.get(account_id)
+        if acct.account_type is not AccountType.CREDIT:
+            raise GatewayError(
+                E_INVALID_PARAM, f"credit preflight requires CREDIT account, got {acct.account_type.value}"
+            )
+
+        now_us = self._app.clock.now_us()
+        aa = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+        alloc_state = aa.state if aa is not None else None
+        link = self._app.agents.current_link(acct.agent_id)
+        agent_online = link is not None and not link.session.closed
+
+        # Build temporary probe caps to validate live cached CreditSnapshot even before alloc_credit_gate exists
+        probe_caps = CreditCapabilities(
+            credit_enabled=True,
+            caps_version=1,
+            cash_formula=CreditCapEntry(value="available", evidence_key="preflight"),
+            cash_flow_atomic=CreditCapEntry(value=False, evidence_key="preflight"),
+            asset_trade_atomic=CreditCapEntry(value=False, evidence_key="preflight"),
+            maint_scale_verified=CreditCapEntry(value=acct.maintenance_ratio_scale, evidence_key="preflight"),
+            debt_includes_interest=CreditCapEntry(value=True, evidence_key="preflight"),
+            contract_link_key=CreditCapEntry(value="single_flight", evidence_key="preflight"),
+            repay_cash_encoding=CreditCapEntry(
+                value=self._app.config.orders.direct_repay_encoding, evidence_key="preflight"
+            ),
+            flow_mode=CreditCapEntry(value="snapshot_diff", evidence_key="preflight"),
+            flow_retention_days=CreditCapEntry(value=30, evidence_key="preflight"),
+            external_identify=CreditCapEntry(value=True, evidence_key="preflight"),
+            exclusive_broker_entry=CreditCapEntry(value=True, evidence_key="preflight"),
+            recovery_retention_days=CreditCapEntry(value=30, evidence_key="preflight"),
+        )
+        t1_dig, t2_dig, t2_us, flow_cutoff_us, flow_gap = self._app.cache.get_credit_sandwich_evidence(account_id)
+        snap_res = self._app.cache.build_credit_snapshot(
+            acct,
+            caps=probe_caps,
+            expected_link_epoch=link.link_epoch if link is not None else None,
+            expected_instance_id=link.instance_id if link is not None else None,
+            t1_digest=t1_dig,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            flow_gap=flow_gap,
+        )
+        raw_asset_entry = self._app.cache._entries.get(account_id)
+        raw_asset = (
+            raw_asset_entry.asset
+            if (raw_asset_entry is not None and isinstance(raw_asset_entry.asset, CreditAsset))
+            else None
+        )
+        raw_debts = raw_asset_entry.debts if raw_asset_entry is not None else ()
+
+        total_debt = raw_asset.total_debt_e4 if raw_asset is not None else None
+        fin_debt = raw_asset.fin_debt_e4 if raw_asset is not None else None
+        slo_debt = raw_asset.slo_debt_e4 if raw_asset is not None else None
+        open_compacts = len(raw_debts) if (raw_asset_entry is not None and raw_asset_entry.debts_obs_us > 0) else None
+
+        non_term = sum(1 for o in self._app.oms.orders.values() if o.account_id == account_id and not o.is_terminal)
+        unproven = sum(1 for o in self._app.oms.orders.values() if o.account_id == account_id and o.unproven_qty > 0)
+
+        blockers: list[str] = []
+        if not agent_online:
+            blockers.append("AGENT_OFFLINE")
+        if alloc_state is not None and alloc_state != "DISABLED":
+            blockers.append(f"ALREADY_{alloc_state}")
+        if not snap_res.ready:
+            blockers.append("SNAPSHOT_NOT_VALID")
+        if slo_debt is not None and slo_debt != 0:
+            blockers.append("SLO_PRESENT")
+        if (total_debt is not None and total_debt != 0) or (open_compacts is not None and open_compacts != 0):
+            blockers.append("BROKER_DEBT_NONZERO")
+        if non_term > 0 or unproven > 0:
+            blockers.append("ACCOUNT_NOT_IDLE")
+
+        maint_sentinel = (
+            raw_asset.maintenance_ratio_bp
+            if (raw_asset is not None and total_debt == 0 and raw_asset.maintenance_ratio_bp is not None)
+            else None
+        )
+        suggested_caps: dict[str, dict[str, Any]] = {
+            "cash_formula": {"value": "available", "source": "DEFAULT_CONSERVATIVE", "why": "保守采用可用资金口径"},
+            "cash_flow_atomic": {"value": False, "source": "RULE", "why": "snapshot_diff 模式下强制 false"},
+            "asset_trade_atomic": {"value": False, "source": "DEFAULT_CONSERVATIVE", "why": "已成交未反映按保守扣减"},
+            "maint_scale_verified": {
+                "value": acct.maintenance_ratio_scale,
+                "source": "AUTO",
+                "why": "取自账户配置维保量纲",
+            },
+            "maint_zero_debt_sentinel_bp": {"value": maint_sentinel, "source": "AUTO", "why": "零负债时柜台原始维保值"},
+            "margin_ratio_source": {"value": "broker", "source": "OPERATOR", "why": "保证金比例来源需人工确认"},
+            "debt_includes_interest": {"value": True, "source": "OPERATOR", "why": "负债是否含息需实盘确认"},
+            "auto_repay_34": {"value": None, "source": "OPERATOR", "why": "仅确认 NEVER 后才放行 34"},
+            "contract_link_key": {"value": "single_flight", "source": "RULE", "why": "单飞锁归因模式 (SA-4)"},
+            "repay_cash_encoding": {
+                "value": self._app.config.orders.direct_repay_encoding,
+                "source": "AUTO",
+                "why": "取自 orders.direct_repay_encoding 配置",
+            },
+            "fee_mode": {"value": "CASH", "source": "OPERATOR", "why": "融资买入费用归属需实盘确认"},
+            "repay_sell_order": {"value": None, "source": "OPERATOR", "why": "卖券还款冲减顺序需实盘确认"},
+            "flow_mode": {"value": "snapshot_diff", "source": "RULE", "why": "夹读快照差分模式 (SA-2)"},
+            "flow_retention_days": {"value": 30, "source": "OPERATOR", "why": "对账保留天数"},
+            "external_identify": {"value": True, "source": "OPERATOR", "why": "识别外部挂撤单"},
+            "exclusive_broker_entry": {"value": True, "source": "OPERATOR", "why": "运维声明不在客户端手工交易"},
+            "recovery_retention_days": {"value": 30, "source": "OPERATOR", "why": "恢复补核覆盖期"},
+        }
+
+        snap_age_ms = (
+            max(0, (now_us - snap_res.snapshot.req_start_us) // 1000)
+            if snap_res.snapshot is not None
+            else None
+        )
+        return {
+            "account_id": account_id,
+            "account_type": "CREDIT",
+            "alloc_state": alloc_state,
+            "broker": {
+                "total_debt_e4": total_debt,
+                "fin_debt_e4": fin_debt,
+                "slo_debt_e4": slo_debt,
+                "open_compacts": open_compacts,
+                "fin_quota_max_e4": raw_asset.fin_quota_max_e4 if raw_asset is not None else None,
+                "fin_quota_available_e4": raw_asset.fin_quota_available_e4 if raw_asset is not None else None,
+            },
+            "snapshot": {
+                "status": snap_res.status,
+                "reasons": list(snap_res.reasons),
+                "t2_us": t2_us,
+                "age_ms": snap_age_ms,
+            },
+            "flow": {
+                "mode": "snapshot_diff",
+                "cutoff_us": flow_cutoff_us,
+                "gap": bool(flow_gap or flow_cutoff_us is None),
+            },
+            "open_orders": {"non_terminal": non_term, "unproven": unproven},
+            "suggested_caps": suggested_caps,
+            "blockers": blockers,
+            "can_enable": len(blockers) == 0,
+        }
+
+    def enable_credit_allocation_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """Enable shared CREDIT account via single atomic UoW (SA-1/SA-3/SA-5)."""
+        from qmt_gateway.core.credit_snapshot import CreditCapabilities
+
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        raw_caps = dict(payload.get("caps") or {})
+        if payload.get("test_mode") is not None:
+            raw_caps["test_mode"] = payload["test_mode"]
+        raw_caps["credit_enabled"] = True
+        caps = CreditCapabilities.from_json(raw_caps)
+
+        preflight = self.credit_preflight_web(account_id)
+        broker = preflight["broker"]
+        snap_ok = preflight["snapshot"]["status"] == "VALID"
+        if "AGENT_OFFLINE" in preflight["blockers"]:
+            raise GatewayError(
+                E_ACCOUNT_NOT_READY,
+                f"agent for {account_id} is offline",
+                data={"reason": "AGENT_OFFLINE"},
+            )
+
+        raw_cfg = payload.get("config") or {}
+        alloc_cfg = self._parse_alloc_cfg(raw_cfg) if isinstance(raw_cfg, Mapping) else AllocConfig()
+        fv_raw = payload.get("fee_ver")
+        fee_ver = (
+            int(fv_raw)
+            if fv_raw is not None
+            else int(self.create_fee_schedule_web(actor=actor)["fee_ver"])
+        )
+        owners = [str(s) for s in (payload.get("owners") or [])]
+        raw_do = payload.get("debt_owner")
+        debt_owner = str(raw_do) if raw_do not in (None, "") else None
+        account_day = str(payload.get("account_day") or self._app.clock.trading_day())
+        ack_text = str(payload.get("ack_text") or "")
+        note = str(payload["note"]) if payload.get("note") is not None else None
+
+        return self._app.strategy_registry.enable_credit_allocation(
+            account_id,
+            owners=owners,
+            debt_owner=debt_owner,
+            fee_ver=fee_ver,
+            alloc_cfg=alloc_cfg,
+            caps=caps,
+            account_day=account_day,
+            ack_text=ack_text,
+            request_id=req_id,
+            actor=actor,
+            broker_total_debt_e4=broker["total_debt_e4"],
+            broker_open_compacts=broker["open_compacts"],
+            broker_slo_debt_e4=broker["slo_debt_e4"],
+            snapshot_valid=snap_ok,
+            note=note,
+        )
+
+    def update_credit_caps_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """Update CREDIT capability evidence under ADMIN lock + CAS (forbids toggling credit_enabled)."""
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        raw_caps = dict(payload.get("caps") or {})
+        if payload.get("test_mode") is not None:
+            raw_caps["test_mode"] = payload["test_mode"]
+        exp_ver = int(payload.get("expected_caps_version", 0))
+        note = str(payload["note"]) if payload.get("note") is not None else None
+        return self._app.strategy_registry.set_credit_caps(
+            account_id,
+            caps_payload=raw_caps,
+            expected_caps_version=exp_ver,
+            request_id=req_id,
+            actor=actor,
+            note=note,
+        )
+
+    def disable_credit_allocation_web(
+        self,
+        account_id: str,
+        *,
+        payload: dict[str, Any],
+        actor: str,
+    ) -> dict[str, Any]:
+        """Disable shared CREDIT mode safely (SA-5)."""
+        self._app.router.get(account_id)
+        req_id = str(payload.get("request_id") or "")
+        if not req_id:
+            raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
+        exp_mv = int(payload.get("expected_members_version", 0))
+        confirm_traders = [str(s) for s in (payload.get("confirm_traders") or [])]
+        return self._app.strategy_registry.disable_credit_allocation(
+            account_id,
+            expected_members_version=exp_mv,
+            confirm_traders=confirm_traders,
+            request_id=req_id,
+            actor=actor,
         )
 
     def alloc_lifecycle_web(

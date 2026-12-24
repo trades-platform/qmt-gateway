@@ -31,6 +31,7 @@ from qmt_gateway.config import (
     normalize_strategy_id,
 )
 from qmt_gateway.constants import (
+    E_ACCOUNT_NOT_READY,
     E_CONFLICT,
     E_INVALID_PARAM,
     E_NOT_FOUND,
@@ -315,6 +316,45 @@ class FeeSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class CreditAllocThresholds:
+    """Per-account CREDIT maintenance & margin thresholds stored under ``AllocConfig.credit`` (E1, E4)."""
+
+    block_bp: int = 15_000
+    emergency_bp: int = 13_000
+    warn_bp: int = 16_000
+    margin_bp_default: int = 10_000
+    buffer_e4: int = 0
+    due_warn_days: int = 7
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "block_bp": self.block_bp,
+            "emergency_bp": self.emergency_bp,
+            "warn_bp": self.warn_bp,
+            "margin_bp_default": self.margin_bp_default,
+            "buffer_e4": self.buffer_e4,
+            "due_warn_days": self.due_warn_days,
+        }
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> CreditAllocThresholds | None:
+        if raw is None:
+            return None
+        if isinstance(raw, CreditAllocThresholds):
+            return raw
+        if not isinstance(raw, Mapping):
+            raise ValueError("invalid alloc config credit thresholds")
+        return cls(
+            block_bp=int(raw.get("block_bp", 15_000)),
+            emergency_bp=int(raw.get("emergency_bp", 13_000)),
+            warn_bp=int(raw.get("warn_bp", 16_000)),
+            margin_bp_default=int(raw.get("margin_bp_default", 10_000)),
+            buffer_e4=int(raw.get("buffer_e4", 0)),
+            due_warn_days=int(raw.get("due_warn_days", 7)),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AllocConfig:
     """Per-revision shared-account configuration stored in ``alloc_config_revs.config_json`` (§2)."""
 
@@ -325,9 +365,10 @@ class AllocConfig:
     snapshot_refresh_s: int = 60
     snapshot_max_age_s: int = 180
     workbench: str = "forbid"  # MVP only allowed value
+    credit: CreditAllocThresholds | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema": self.schema,
             "self_trade": self.self_trade,
             "drift_confirm_runs": self.drift_confirm_runs,
@@ -336,6 +377,9 @@ class AllocConfig:
             "snapshot_max_age_s": self.snapshot_max_age_s,
             "workbench": self.workbench,
         }
+        if self.credit is not None:
+            out["credit"] = self.credit.to_dict()
+        return out
 
     def to_json(self) -> str:
         return canonical_json(self.to_dict())
@@ -353,6 +397,7 @@ class AllocConfig:
             snapshot_refresh_s=int(obj.get("snapshot_refresh_s", 60)),
             snapshot_max_age_s=int(obj.get("snapshot_max_age_s", 180)),
             workbench=str(obj.get("workbench", "forbid")),
+            credit=CreditAllocThresholds.from_raw(obj.get("credit")),
         )
         validate_alloc_config(cfg)
         return cfg
@@ -394,6 +439,20 @@ def validate_alloc_config(cfg: AllocConfig) -> None:
         raise GatewayError(E_INVALID_PARAM, "snapshot_max_age_s must be >= snapshot_refresh_s")
     if cfg.workbench != "forbid":
         raise GatewayError(E_INVALID_PARAM, "workbench must be 'forbid' on shared accounts")
+    if cfg.credit is not None:
+        ct = cfg.credit
+        if ct.emergency_bp <= 0 or ct.block_bp < ct.emergency_bp or ct.warn_bp < ct.block_bp:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "credit thresholds require 0 < emergency_bp <= block_bp <= warn_bp",
+                data={"field": "config.credit"},
+            )
+        if ct.margin_bp_default <= 0 or ct.margin_bp_default > 100_000:
+            raise GatewayError(E_INVALID_PARAM, "credit.margin_bp_default must be in (0, 100000]")
+        if ct.buffer_e4 < 0:
+            raise GatewayError(E_INVALID_PARAM, "credit.buffer_e4 must be >= 0")
+        if ct.due_warn_days < 0 or ct.due_warn_days > 365:
+            raise GatewayError(E_INVALID_PARAM, "credit.due_warn_days must be in [0, 365]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -3371,6 +3430,645 @@ class StrategyRegistry:
                 )
             self.stage_publish(uow)
         return expected_members_version + 1
+
+    # ------------------------------------------------------------------ CREDIT shared lifecycle (E1, SA-1/3/5)
+
+    def enable_credit_allocation(
+        self,
+        account_id: str,
+        *,
+        owners: Iterable[str],
+        debt_owner: str | None,
+        fee_ver: int,
+        alloc_cfg: AllocConfig,
+        caps: Any,
+        account_day: str,
+        ack_text: str,
+        request_id: str,
+        actor: str,
+        broker_total_debt_e4: int | None,
+        broker_open_compacts: int | None,
+        broker_slo_debt_e4: int | None,
+        snapshot_valid: bool,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically enable a shared CREDIT account (S1 zero-debt enablement, SA-1/SA-3/SA-5)."""
+        from dataclasses import replace as _replace
+
+        from qmt_gateway.core.credit_snapshot import (
+            CREDIT_ENABLE_ACK_BROKER,
+            CREDIT_ENABLE_ACK_TEST,
+            CreditCapabilities,
+            validate_credit_caps_for_write,
+        )
+
+        self._require_writable()
+        validate_alloc_config(alloc_cfg)
+        cfg_acc = self.config.accounts.get(account_id)
+        if cfg_acc is None:
+            raise GatewayError(E_NOT_FOUND, f"unknown logical account: {account_id}")
+        if cfg_acc.account_type != "CREDIT":
+            raise GatewayError(E_INVALID_PARAM, f"credit enable requires CREDIT account, got {cfg_acc.account_type}")
+        if not isinstance(caps, CreditCapabilities):
+            raise GatewayError(E_INVALID_PARAM, "caps must be CreditCapabilities")
+
+        now_us = self.clock.now_us()
+        enabled_caps = _replace(caps, credit_enabled=True, caps_version=1)
+        validate_credit_caps_for_write(enabled_caps, now_us=now_us)
+
+        expected_ack = CREDIT_ENABLE_ACK_TEST if enabled_caps.has_test_evidence() else CREDIT_ENABLE_ACK_BROKER
+        if ack_text.strip() != expected_ack:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"ack_text must equal {expected_ack!r}",
+                data={"field": "ack_text", "expected": expected_ack},
+            )
+
+        owner_list = list(dict.fromkeys(owners))
+        if debt_owner is not None and debt_owner not in owner_list:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"debt_owner {debt_owner!r} must be included in owners",
+                data={"field": "debt_owner"},
+            )
+
+        req_params = {
+            "account_id": account_id,
+            "owners": owner_list,
+            "debt_owner": debt_owner,
+            "fee_ver": fee_ver,
+            "config": alloc_cfg.to_dict(),
+            "caps": enabled_caps.to_dict(),
+            "ack_text": ack_text.strip(),
+            "note": note,
+        }
+        p_sha = hashlib.sha256(canonical_json(req_params).encode("utf-8")).hexdigest()
+        ex_req = self.db.conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if ex_req is not None:
+            if str(ex_req[0]) != "CREDIT_ENABLE" or str(ex_req[1]) != p_sha:
+                raise GatewayError(E_CONFLICT, f"request_id {request_id!r} already used with different parameters")
+            parsed_rep: dict[str, Any] = json.loads(str(ex_req[2]))
+            return parsed_rep
+
+        if not snapshot_valid:
+            raise GatewayError(
+                E_ACCOUNT_NOT_READY,
+                f"VALID CreditSnapshot is required to enable shared CREDIT account {account_id}",
+                data={"reason": "SNAPSHOT_NOT_VALID"},
+            )
+        if broker_slo_debt_e4 is None or broker_slo_debt_e4 != 0:
+            raise GatewayError(
+                E_CONFLICT,
+                f"cannot enable shared CREDIT account {account_id} with SLO debt ({broker_slo_debt_e4})",
+                data={"reason": "SLO_PRESENT"},
+            )
+        if (
+            broker_total_debt_e4 is None
+            or broker_total_debt_e4 != 0
+            or broker_open_compacts is None
+            or broker_open_compacts != 0
+        ):
+            raise GatewayError(
+                E_CONFLICT,
+                f"S1 zero-debt enablement requires broker total_debt=0 and open_compacts=0 "
+                f"(got debt={broker_total_debt_e4}, compacts={broker_open_compacts})",
+                data={"reason": "BROKER_DEBT_NONZERO"},
+            )
+
+        with UnitOfWork(self.db) as uow:
+            ex_req2 = uow.execute(
+                "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if ex_req2 is not None:
+                if str(ex_req2[0]) != "CREDIT_ENABLE" or str(ex_req2[1]) != p_sha:
+                    raise GatewayError(E_CONFLICT, f"request_id {request_id!r} already used with different parameters")
+                parsed_rep2: dict[str, Any] = json.loads(str(ex_req2[2]))
+                return parsed_rep2
+
+            if uow.execute("SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone() is None:
+                raise GatewayError(E_NOT_FOUND, f"dangling fee_ver={fee_ver}")
+
+            existing = uow.execute(
+                "SELECT state, config_rev, members_version, agent_id, broker_account_id, account_type "
+                "FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["state"]) != "DISABLED":
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"account {account_id} already has alloc_accounts state={existing['state']}",
+                    )
+                if (
+                    str(existing["agent_id"]) != cfg_acc.agent_id
+                    or str(existing["broker_account_id"]) != cfg_acc.broker_account_id
+                    or str(existing["account_type"]) != "CREDIT"
+                ):
+                    raise GatewayError(E_CONFLICT, f"physical identity mismatch for shared account {account_id}")
+                nz_cash = uow.execute(
+                    "SELECT owner FROM alloc_owners WHERE account_id = ? "
+                    "AND (cash_e4 <> 0 OR fin_limit_e4 <> 0) LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if nz_cash is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"cannot re-enable {account_id}: owner {nz_cash[0]} has non-zero cash/limit"
+                    )
+                nz_pos = uow.execute(
+                    "SELECT owner, symbol FROM alloc_pos WHERE account_id = ? "
+                    "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if nz_pos is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"cannot re-enable {account_id}: owner {nz_pos[0]} has non-zero pos {nz_pos[1]}"
+                    )
+                c_open = uow.execute(
+                    "SELECT contract_key FROM alloc_fin_contract WHERE account_id = ? AND state <> 'CLOSED' LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if c_open is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"cannot re-enable {account_id}: open/disputed contract {c_open[0]}"
+                    )
+                lk = uow.execute(
+                    "SELECT kind FROM alloc_credit_lock WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if lk is not None:
+                    raise GatewayError(E_CONFLICT, f"cannot re-enable {account_id}: active credit lock ({lk[0]})")
+                frz = uow.execute(
+                    "SELECT symbol, reason FROM alloc_freeze WHERE account_id = ? LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if frz is not None:
+                    raise GatewayError(E_CONFLICT, f"cannot re-enable {account_id}: active freeze {frz[0]}:{frz[1]}")
+
+            for sid in owner_list:
+                self._validate_owner_candidate_in_uow(uow, account_id, sid)
+
+            has_blockers = self._has_open_or_unproven_orders_in_uow(uow, account_id, account_day)
+            target_state: AllocAccountState = "ENABLING" if has_blockers else "ACTIVE"
+
+            # SA-5 write order: DISABLED -> config_revs -> owners -> alloc_credit_gate(credit_enabled=1) -> ACTIVE
+            if existing is None:
+                uow.execute(
+                    "INSERT INTO alloc_accounts("
+                    "account_id, agent_id, broker_account_id, account_type, state, config_rev, "
+                    "members_version, account_day, last_post_us, enabled_us) "
+                    "VALUES(?, ?, ?, 'CREDIT', 'DISABLED', 1, 1, ?, 0, ?)",
+                    (account_id, cfg_acc.agent_id, cfg_acc.broker_account_id, account_day, now_us),
+                )
+                uow.execute(
+                    "INSERT INTO alloc_config_revs("
+                    "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
+                    "VALUES(?, 1, ?, ?, ?, ?, ?, ?)",
+                    (account_id, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                )
+                for sid in owner_list:
+                    uow.execute(
+                        "INSERT INTO alloc_owners("
+                        "account_id, owner, state, trade_suspended, cash_e4, fin_limit_e4, version, updated_us) "
+                        "VALUES(?, ?, 'ACTIVE', 0, 0, 0, 0, ?)",
+                        (account_id, sid, now_us),
+                    )
+            else:
+                new_cfg_rev = int(existing["config_rev"]) + 1
+                new_mv = int(existing["members_version"]) + 1
+                uow.execute(
+                    "INSERT INTO alloc_config_revs("
+                    "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                    (account_id, new_cfg_rev, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                )
+                uow.execute(
+                    "UPDATE alloc_accounts SET config_rev = ?, members_version = ?, account_day = ?, enabled_us = ? "
+                    "WHERE account_id = ? AND state = 'DISABLED'",
+                    (new_cfg_rev, new_mv, account_day, now_us, account_id),
+                )
+                for sid in owner_list:
+                    if (
+                        uow.execute(
+                            "SELECT 1 FROM alloc_owners WHERE account_id = ? AND owner = ?",
+                            (account_id, sid),
+                        ).fetchone()
+                        is None
+                    ):
+                        uow.execute(
+                            "INSERT INTO alloc_owners("
+                            "account_id, owner, state, trade_suspended, cash_e4, fin_limit_e4, version, updated_us) "
+                            "VALUES(?, ?, 'ACTIVE', 0, 0, 0, 0, ?)",
+                            (account_id, sid, now_us),
+                        )
+                    else:
+                        uow.execute(
+                            "UPDATE alloc_owners SET state = 'ACTIVE', trade_suspended = 0, updated_us = ? "
+                            "WHERE account_id = ? AND owner = ?",
+                            (now_us, account_id, sid),
+                        )
+
+            gate_ex = uow.execute(
+                "SELECT caps_version FROM alloc_credit_gate WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if gate_ex is None:
+                caps_ver = 1
+                final_caps = _replace(enabled_caps, caps_version=caps_ver)
+                uow.execute(
+                    "INSERT INTO alloc_credit_gate("
+                    "account_id, stage, debt_owner, risk_rev, caps_version, caps_json, snapshot_key, flow_wm_json) "
+                    "VALUES(?, 'S1', ?, 1, 1, ?, NULL, NULL)",
+                    (account_id, debt_owner, final_caps.to_json()),
+                )
+            else:
+                caps_ver = int(gate_ex[0]) + 1
+                final_caps = _replace(enabled_caps, caps_version=caps_ver)
+                uow.execute(
+                    "UPDATE alloc_credit_gate "
+                    "SET stage = 'S1', debt_owner = ?, caps_version = ?, caps_json = ?, snapshot_key = NULL "
+                    "WHERE account_id = ?",
+                    (debt_owner, caps_ver, final_caps.to_json(), account_id),
+                )
+
+            uow.execute(
+                "UPDATE alloc_accounts SET state = ? WHERE account_id = ? AND state = 'DISABLED'",
+                (target_state, account_id),
+            )
+            rr_row = uow.execute(
+                "SELECT risk_rev FROM alloc_credit_gate WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            risk_rev = int(rr_row[0]) if rr_row is not None else 1
+
+            result: dict[str, Any] = {
+                "account_id": account_id,
+                "account_type": "CREDIT",
+                "state": target_state,
+                "stage": "S1",
+                "debt_owner": debt_owner,
+                "risk_rev": risk_rev,
+                "caps_version": caps_ver,
+                "test_mode": final_caps.test_mode.to_dict() if final_caps.test_mode is not None else None,
+                "has_test_evidence": final_caps.has_test_evidence(),
+                "request_id": request_id,
+            }
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op="CREDIT_ENABLE",
+                params=req_params,
+                result=result,
+                actor=actor,
+                now_us=now_us,
+            )
+            audit_detail = {
+                "state": target_state,
+                "debt_owner": debt_owner,
+                "caps_version": caps_ver,
+                "has_test_evidence": final_caps.has_test_evidence(),
+                "test_evidence_fields": list(final_caps.test_evidence_fields()),
+                "evidence_keys": {
+                    k: v.get("evidence_key", "")
+                    for k, v in final_caps.to_dict().items()
+                    if isinstance(v, dict) and "evidence_key" in v
+                },
+                "note": note,
+            }
+            uow.execute(
+                "INSERT INTO audit_log(ts_us, actor, action, target, detail_json) VALUES(?, ?, ?, ?, ?)",
+                (now_us, actor, "CREDIT_ENABLE", account_id, canonical_json(audit_detail)),
+            )
+            self.stage_publish(uow)
+        return result
+
+    def set_credit_caps(
+        self,
+        account_id: str,
+        *,
+        caps_payload: Mapping[str, Any],
+        expected_caps_version: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Update CREDIT capability evidence under ADMIN lock + CAS (forbids toggling ``credit_enabled``)."""
+        from dataclasses import replace as _replace
+
+        from qmt_gateway.core.credit_snapshot import CreditCapabilities, validate_credit_caps_for_write
+
+        self._require_writable()
+        if "credit_enabled" in caps_payload:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "credit_enabled cannot be mutated via PUT caps; use credit enable/disable lifecycle",
+                data={"field": "credit_enabled"},
+            )
+        now_us = self.clock.now_us()
+        req_params = {
+            "account_id": account_id,
+            "expected_caps_version": expected_caps_version,
+            "caps_payload": dict(caps_payload),
+            "note": note,
+        }
+        p_sha = hashlib.sha256(canonical_json(req_params).encode("utf-8")).hexdigest()
+        ex_req = self.db.conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if ex_req is not None:
+            if str(ex_req[0]) != "CREDIT_SET_CAPS" or str(ex_req[1]) != p_sha:
+                raise GatewayError(E_CONFLICT, f"request_id {request_id!r} already used with different parameters")
+            rep_cached: dict[str, Any] = json.loads(str(ex_req[2]))
+            return rep_cached
+
+        with UnitOfWork(self.db) as uow:
+            lk = uow.execute(
+                "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if lk is not None:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"credit lock held on {account_id} (kind={lk[0]}, order={lk[1]})",
+                    data={"reason": "credit_lock_held"},
+                )
+            uow.execute(
+                "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+                "VALUES(?, 'ADMIN', NULL, ?, ?)",
+                (account_id, request_id, now_us),
+            )
+            try:
+                g_row = uow.execute(
+                    "SELECT caps_version, caps_json FROM alloc_credit_gate WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if g_row is None:
+                    raise GatewayError(E_NOT_FOUND, f"alloc_credit_gate missing for {account_id}")
+                cur_ver = int(g_row[0])
+                if cur_ver != expected_caps_version:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"caps_version mismatch on {account_id}: expected={expected_caps_version}, actual={cur_ver}",
+                        data={"reason": "caps_version_mismatch", "actual_caps_version": cur_ver},
+                    )
+                old_caps = CreditCapabilities.from_json(str(g_row[1]))
+                merged_raw = dict(caps_payload)
+                merged_raw["credit_enabled"] = old_caps.credit_enabled
+                new_ver = cur_ver + 1
+                new_caps = _replace(CreditCapabilities.from_json(merged_raw), caps_version=new_ver)
+                if old_caps.credit_enabled:
+                    validate_credit_caps_for_write(new_caps, now_us=now_us)
+
+                uow.execute(
+                    "UPDATE alloc_credit_gate "
+                    "SET caps_version = ?, caps_json = ?, snapshot_key = NULL "
+                    "WHERE account_id = ? AND caps_version = ?",
+                    (new_ver, new_caps.to_json(), account_id, expected_caps_version),
+                )
+                rr_row = uow.execute(
+                    "SELECT risk_rev FROM alloc_credit_gate WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "caps_version": new_ver,
+                    "risk_rev": int(rr_row[0]) if rr_row is not None else 1,
+                    "has_test_evidence": new_caps.has_test_evidence(),
+                    "test_mode": new_caps.test_mode.to_dict() if new_caps.test_mode is not None else None,
+                    "request_id": request_id,
+                }
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="CREDIT_SET_CAPS",
+                    params=req_params,
+                    result=result,
+                    actor=actor,
+                    now_us=now_us,
+                )
+                uow.execute(
+                    "INSERT INTO audit_log(ts_us, actor, action, target, detail_json) VALUES(?, ?, ?, ?, ?)",
+                    (
+                        now_us,
+                        actor,
+                        "CREDIT_SET_CAPS",
+                        account_id,
+                        canonical_json(
+                            {
+                                "caps_version": new_ver,
+                                "has_test_evidence": new_caps.has_test_evidence(),
+                                "test_evidence_fields": list(new_caps.test_evidence_fields()),
+                                "note": note,
+                            }
+                        ),
+                    ),
+                )
+                return result
+            finally:
+                uow.execute(
+                    "DELETE FROM alloc_credit_lock WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+                    (account_id, request_id),
+                )
+
+    def disable_credit_allocation(
+        self,
+        account_id: str,
+        *,
+        expected_members_version: int,
+        confirm_traders: Iterable[str] = (),
+        request_id: str,
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        """Disable shared CREDIT mode safely (SA-5: state->DISABLED before clearing credit_enabled)."""
+        from dataclasses import replace as _replace
+
+        from qmt_gateway.core.credit_snapshot import CreditCapabilities
+
+        self._require_writable()
+        confirm_set = frozenset(confirm_traders)
+        now_us = self.clock.now_us()
+        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
+
+        req_params = {
+            "account_id": account_id,
+            "expected_members_version": expected_members_version,
+            "confirm_traders": sorted(confirm_set),
+        }
+        p_sha = hashlib.sha256(canonical_json(req_params).encode("utf-8")).hexdigest()
+        ex_req = self.db.conn.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?",
+            (request_id,),
+        ).fetchone()
+        if ex_req is not None:
+            if str(ex_req[0]) != "CREDIT_DISABLE" or str(ex_req[1]) != p_sha:
+                raise GatewayError(E_CONFLICT, f"request_id {request_id!r} already used with different parameters")
+            rep_c: dict[str, Any] = json.loads(str(ex_req[2]))
+            return rep_c
+
+        with UnitOfWork(self.db) as uow:
+            a_row = uow.execute(
+                "SELECT state, account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if a_row is None:
+                raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
+            if str(a_row["account_type"]) != "CREDIT":
+                raise GatewayError(E_INVALID_PARAM, f"account {account_id} is not a CREDIT shared account")
+            if str(a_row["state"]) == "DISABLED":
+                raise GatewayError(E_CONFLICT, f"account {account_id} is already DISABLED")
+
+            lk = uow.execute(
+                "SELECT kind, holder_order_uid FROM alloc_credit_lock WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if lk is not None:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"cannot disable {account_id} while credit lock is held (kind={lk[0]}, order={lk[1]})",
+                    data={"reason": "credit_lock_held"},
+                )
+            uow.execute(
+                "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+                "VALUES(?, 'ADMIN', NULL, ?, ?)",
+                (account_id, request_id, now_us),
+            )
+            try:
+                active_own = uow.execute(
+                    "SELECT owner FROM alloc_owners WHERE account_id = ? AND state = 'ACTIVE' LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if active_own is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"all owners must be RETIRED before disabling ({active_own[0]} active)"
+                    )
+                nz_own = uow.execute(
+                    "SELECT owner FROM alloc_owners WHERE account_id = ? "
+                    "AND (cash_e4 <> 0 OR fin_limit_e4 <> 0) LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if nz_own is not None:
+                    raise GatewayError(E_CONFLICT, f"owner {nz_own[0]} has non-zero cash/fin_limit on {account_id}")
+                nz_pos = uow.execute(
+                    "SELECT owner, symbol FROM alloc_pos WHERE account_id = ? "
+                    "AND (total_qty <> 0 OR sellable_qty <> 0) LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if nz_pos is not None:
+                    raise GatewayError(E_CONFLICT, f"owner {nz_pos[0]} has non-zero position in {nz_pos[1]}")
+                c_cnt = int(
+                    uow.execute(
+                        "SELECT COUNT(*) FROM alloc_fin_contract WHERE account_id = ? AND state <> 'CLOSED'",
+                        (account_id,),
+                    ).fetchone()[0]
+                )
+                if c_cnt > 0:
+                    raise GatewayError(E_CONFLICT, f"cannot disable {account_id} with {c_cnt} non-CLOSED contract(s)")
+                open_cnt = int(
+                    uow.execute(
+                        f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
+                        f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0 "
+                        f"OR credit_phase IN ('WAIT','PARTIAL'))",
+                        (account_id, *_TERMINAL_STATES),
+                    ).fetchone()[0]
+                )
+                if open_cnt > 0:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot disable {account_id} with {open_cnt} open/unproven/unsettled order(s)",
+                    )
+                frz = uow.execute(
+                    "SELECT symbol, reason FROM alloc_freeze WHERE account_id = ? LIMIT 1",
+                    (account_id,),
+                ).fetchone()
+                if frz is not None:
+                    raise GatewayError(E_CONFLICT, f"cannot disable {account_id}: active freeze {frz[0]}:{frz[1]}")
+
+                # SA-5c: flip alloc_accounts.state = 'DISABLED' FIRST, then clear credit_enabled & debt_owner!
+                cur = uow.execute(
+                    "UPDATE alloc_accounts SET state = 'DISABLED', members_version = members_version + 1 "
+                    "WHERE account_id = ? AND members_version = ?",
+                    (account_id, expected_members_version),
+                )
+                if cur.rowcount != 1:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        "stale alloc members version",
+                        data={"reason": "stale_rev", "resource": "alloc_members"},
+                    )
+                g_row = uow.execute(
+                    "SELECT caps_version, caps_json FROM alloc_credit_gate WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                if g_row is not None:
+                    old_caps = CreditCapabilities.from_json(str(g_row[1]))
+                    off_caps = _replace(old_caps, credit_enabled=False, caps_version=int(g_row[0]) + 1)
+                    uow.execute(
+                        "UPDATE alloc_credit_gate "
+                        "SET debt_owner = NULL, caps_version = ?, caps_json = ?, snapshot_key = NULL "
+                        "WHERE account_id = ?",
+                        (off_caps.caps_version, off_caps.to_json(), account_id),
+                    )
+                for sid in confirm_set:
+                    uow.execute(
+                        "UPDATE alloc_owners SET trade_suspended = 0, updated_us = ? "
+                        "WHERE account_id = ? AND owner = ?",
+                        (now_us, account_id, sid),
+                    )
+                post_gen = self._build_generation(
+                    self.db.conn,
+                    raise_on_shared_mismatch=False,
+                    emit_invalid_alerts=False,
+                    strict_graph_error=True,
+                )
+                post_traders = post_gen.tradable_by_account.get(account_id, frozenset())
+                if post_traders != confirm_set:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        "post-disable tradable strategies differ from confirm_traders",
+                        data={
+                            "reason": "confirm_traders_mismatch",
+                            "expected": sorted(confirm_set),
+                            "actual": sorted(post_traders),
+                        },
+                    )
+                result: dict[str, Any] = {
+                    "account_id": account_id,
+                    "state": "DISABLED",
+                    "members_version": expected_members_version + 1,
+                    "credit_enabled": False,
+                }
+                self.record_alloc_request_in_uow(
+                    uow,
+                    request_id=request_id,
+                    op="CREDIT_DISABLE",
+                    params=req_params,
+                    result=result,
+                    actor=actor,
+                    now_us=now_us,
+                )
+                uow.execute(
+                    "INSERT INTO audit_log(ts_us, actor, action, target, detail_json) VALUES(?, ?, ?, ?, ?)",
+                    (
+                        now_us,
+                        actor,
+                        "CREDIT_DISABLE",
+                        account_id,
+                        canonical_json(
+                            {"members_version": expected_members_version + 1, "confirm_traders": sorted(confirm_set)}
+                        ),
+                    ),
+                )
+                self.stage_publish(uow)
+            finally:
+                uow.execute(
+                    "DELETE FROM alloc_credit_lock WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+                    (account_id, request_id),
+                )
+        return result
 
     # Archive / Unarchive (§9.9)
 

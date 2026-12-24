@@ -282,7 +282,7 @@ def _setup_shared_credit_app(
             "INSERT INTO alloc_accounts("
             "account_id, agent_id, broker_account_id, account_type, state, config_rev, "
             "members_version, account_day, last_post_us, enabled_us) "
-            "VALUES('acc_credit', 'htsc-01', '9990001', 'CREDIT', 'ACTIVE', 1, 1, ?, 0, ?)",
+            "VALUES('acc_credit', 'htsc-01', '9990001', 'CREDIT', 'DISABLED', 1, 1, ?, 0, ?)",
             (today, now_us),
         )
         uow.execute(
@@ -309,6 +309,7 @@ def _setup_shared_credit_app(
             "VALUES('acc_credit', 'S1', ?, 1, 1, ?, 'snap-c3-1')",
             (debt_owner, eff_caps.to_json()),
         )
+        uow.execute("UPDATE alloc_accounts SET state = 'ACTIVE' WHERE account_id = 'acc_credit'")
         # Matching journal/leg seeds so self-audit stays 100% consistent
         uow.execute(
             "INSERT INTO alloc_journal("
@@ -482,9 +483,12 @@ def _setup_shared_credit_app(
             else (),
         )
     }
+    merged_ov: dict[str, Any] = {"allow_debt_biz": True}
+    if overrides:
+        merged_ov.update(overrides)
     app.oms.bind_credit_snapshot_provider(
         lambda aid: snap_box.get(aid),
-        overrides={"acc_credit": overrides} if overrides else None,
+        overrides={"acc_credit": merged_ov},
     )
     return app, clock, snap_box
 
@@ -1348,10 +1352,12 @@ def test_c3_c2_r1_advisories_repaid_e4_and_admin_lock_precheck(tmp_path: Path) -
 
 
 def test_c3_credit_enabled_default_off_and_op_type_mismatch_alert(tmp_path: Path) -> None:
+    import sqlite3
+
     clock_ref = _clock_at(21, 10, 0)
-    # credit_enabled=False -> StrategyRegistry refuses shared CREDIT account by default!
+    # credit_enabled=False -> SA-5 trigger / StrategyRegistry refuses activating shared CREDIT account by default!
     caps_off = _verified_s1_caps(clock_ref.now_us(), credit_enabled=False)
-    with pytest.raises(ConfigError, match="must be STOCK"):
+    with pytest.raises((ConfigError, sqlite3.IntegrityError)):
         _setup_shared_credit_app(tmp_path / "off", caps=caps_off)
 
     # Layer 2 state_machine: broker_op_type != order.op_type raises CREDIT_OP_TYPE_MISMATCH alert

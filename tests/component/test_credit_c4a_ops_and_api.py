@@ -201,12 +201,12 @@ def _setup_c4a_app(
             "INSERT INTO alloc_fee_schedules(fee_ver, params_json, created_us) VALUES(1, ?, ?)",
             (FeeSchedule(fee_ver=1).params_json(), now_us),
         )
-        # Shared CREDIT account
+        # Shared CREDIT account (SA-5: INSERT DISABLED -> gate(credit_enabled=1) -> UPDATE ACTIVE)
         uow.execute(
             "INSERT INTO alloc_accounts("
             "account_id, agent_id, broker_account_id, account_type, state, config_rev, "
             "members_version, account_day, last_post_us, enabled_us) "
-            "VALUES('acc_credit', 'htsc-01', '9990001', 'CREDIT', 'ACTIVE', 1, 1, ?, 0, ?)",
+            "VALUES('acc_credit', 'htsc-01', '9990001', 'CREDIT', 'DISABLED', 1, 1, ?, 0, ?)",
             (today, now_us),
         )
         uow.execute(
@@ -233,6 +233,7 @@ def _setup_c4a_app(
             "VALUES('acc_credit', 'S1', ?, 1, 1, ?, 'snap-c4a-1')",
             (debt_owner, caps.to_json()),
         )
+        uow.execute("UPDATE alloc_accounts SET state = 'ACTIVE' WHERE account_id = 'acc_credit'")
         if s1_cash_e4:
             uow.execute(
                 "INSERT INTO alloc_journal("
@@ -1043,8 +1044,9 @@ async def test_c4a_web_api_credit_endpoints_and_live_snapshot_wiring(tmp_path: P
         await svc._fresh_physical_snapshot("acc_credit")
         assert seen_instance_ids == ["inst-c4a"]
 
-        # Live snapshot provider fail-closed when credit_enabled=false
+        # Live snapshot provider fail-closed when credit_enabled=false (SA-5c: disable account before clearing flag)
         with UnitOfWork(app.db) as uow:
+            uow.execute("UPDATE alloc_accounts SET state = 'DISABLED' WHERE account_id = 'acc_credit'")
             uow.execute(
                 "UPDATE alloc_credit_gate SET caps_json = ? WHERE account_id = 'acc_credit'",
                 (_verified_s1_caps(clock.now_us(), credit_enabled=False).to_json(),),

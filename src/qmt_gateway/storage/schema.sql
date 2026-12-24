@@ -848,4 +848,19 @@ CREATE TRIGGER tr_rr_contract_ins AFTER INSERT ON alloc_fin_contract
 CREATE TRIGGER tr_rr_contract_upd AFTER UPDATE ON alloc_fin_contract
   BEGIN UPDATE alloc_credit_gate SET risk_rev = risk_rev + 1 WHERE account_id = NEW.account_id; END;
 
+-- SA-5: Enforce alloc_accounts(CREDIT, in-use) <-> alloc_credit_gate.credit_enabled = 1
+CREATE TRIGGER tr_alloc_credit_insert_disabled BEFORE INSERT ON alloc_accounts
+  WHEN NEW.account_type = 'CREDIT' AND NEW.state NOT IN ('DISABLED','SHADOW')
+  BEGIN SELECT RAISE(ABORT, 'CREDIT shared account must be created DISABLED then enabled with gate'); END;
+CREATE TRIGGER tr_alloc_credit_state_needs_gate BEFORE UPDATE OF state ON alloc_accounts
+  WHEN NEW.account_type = 'CREDIT' AND NEW.state IN ('ENABLING','ACTIVE')
+   AND NOT EXISTS (SELECT 1 FROM alloc_credit_gate g WHERE g.account_id = NEW.account_id
+                   AND json_extract(g.caps_json, '$.credit_enabled') = 1)
+  BEGIN SELECT RAISE(ABORT, 'CREDIT shared account requires credit gate with credit_enabled'); END;
+CREATE TRIGGER tr_gate_enabled_while_active BEFORE UPDATE OF caps_json ON alloc_credit_gate
+  WHEN json_extract(NEW.caps_json, '$.credit_enabled') IS NOT 1
+   AND EXISTS (SELECT 1 FROM alloc_accounts a WHERE a.account_id = NEW.account_id
+               AND a.state IN ('ENABLING','ACTIVE','DISABLING'))
+  BEGIN SELECT RAISE(ABORT, 'credit_enabled cannot be cleared while shared CREDIT is in use'); END;
+
 PRAGMA user_version = 1;

@@ -174,6 +174,39 @@ class _CreditDebtOwnerReq(msgspec.Struct, forbid_unknown_fields=True):
     note: str = ""
 
 
+class _CreditEnableReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    owners: list[str]
+    caps: dict[str, Any]
+    ack_text: str
+    debt_owner: str | None = None
+    fee_ver: int | None = None
+    config: dict[str, Any] = msgspec.field(default_factory=dict)
+    test_mode: dict[str, Any] | None = None
+    account_day: str | None = None
+    actor: str = "web:operator"
+    note: str | None = None
+
+
+class _CreditCapsUpdateReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    expected_caps_version: int
+    caps: dict[str, Any]
+    test_mode: dict[str, Any] | None = None
+    actor: str = "web:operator"
+    note: str | None = None
+
+
+class _CreditDisableReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    expected_members_version: int
+    confirm_traders: list[str] = msgspec.field(default_factory=list)
+    actor: str = "web:operator"
+
+
 def _require_confirm_acc(acc: str, confirm_account_id: str) -> None:
     if confirm_account_id != acc:
         raise GatewayError(
@@ -370,6 +403,33 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
         body = svc.alloc_credit_switch_debt_owner_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
         return json_response(body, status_code=200, headers=NO_STORE)
 
+    async def credit_preflight(_request: Request, acc: str) -> Response:
+        return json_response(svc.credit_preflight_web(acc), status_code=200, headers=NO_STORE)
+
+    async def credit_enable(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditEnableReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.enable_credit_allocation_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def credit_update_caps(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditCapsUpdateReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.update_credit_caps_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def credit_disable(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _CreditDisableReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.disable_credit_allocation_web(acc, payload=msgspec.structs.asdict(req), actor=req.actor)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
     base = "/api/v1/accounts/{acc}/allocations"
     router.add_api_route(base, get_allocations, methods=["GET"], response_model=None)
     router.add_api_route(f"{base}/config/revisions", list_config_revisions, methods=["GET"], response_model=None)
@@ -394,4 +454,8 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
     router.add_api_route(f"{base}/credit/limit-transfer", credit_limit_transfer, methods=["POST"], response_model=None)
     router.add_api_route(f"{base}/credit/unblock", credit_unblock, methods=["POST"], response_model=None)
     router.add_api_route(f"{base}/credit/debt-owner", credit_debt_owner, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/preflight", credit_preflight, methods=["GET"], response_model=None)
+    router.add_api_route(f"{base}/credit/enable", credit_enable, methods=["POST"], response_model=None)
+    router.add_api_route(f"{base}/credit/caps", credit_update_caps, methods=["PUT"], response_model=None)
+    router.add_api_route(f"{base}/credit/disable", credit_disable, methods=["POST"], response_model=None)
     return router

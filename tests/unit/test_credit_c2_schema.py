@@ -57,11 +57,12 @@ def _setup_credit_db(
             "VALUES(?, 1, 'managed', '{}', ?, 'op', ?)",
             (sid, f"req-{sid}", now),
         )
+    init_state = "SHADOW" if state == "SHADOW" else "DISABLED"
     c.execute(
         "INSERT INTO alloc_accounts(account_id, agent_id, broker_account_id, account_type, state, "
         "config_rev, members_version, account_day, last_post_us, enabled_us) "
         "VALUES('acc_c', 'htsc-01', '8880002', 'CREDIT', ?, 1, 1, '20261223', 0, ?)",
-        (state, now),
+        (init_state, now),
     )
     c.execute(
         "INSERT INTO alloc_config_revs(account_id, rev, fee_ver, config_json, request_id, actor, created_us) "
@@ -75,12 +76,14 @@ def _setup_credit_db(
             "VALUES('acc_c', ?, 'ACTIVE', 0, 1000000000, 0, 1, ?)",
             (sid, now),
         )
-    caps = json.dumps({"auto_repay_34": {"value": auto_repay_34}})
+    caps = json.dumps({"credit_enabled": True, "auto_repay_34": {"value": auto_repay_34}})
     c.execute(
         "INSERT INTO alloc_credit_gate(account_id, stage, debt_owner, risk_rev, caps_version, caps_json) "
         "VALUES('acc_c', ?, ?, 1, 1, ?)",
         (stage, debt_owner, caps),
     )
+    if state != init_state:
+        c.execute("UPDATE alloc_accounts SET state = ? WHERE account_id = 'acc_c'", (state,))
     c.execute("COMMIT")
     return db
 

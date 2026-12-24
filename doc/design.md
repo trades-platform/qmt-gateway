@@ -2812,6 +2812,10 @@ class GatewayService:
     def alloc_credit_limit_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用融资额度划拨（SCHEMA_VERSION=1，C4a）
     def alloc_credit_unblock_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用阻断 CAS 解除（SCHEMA_VERSION=1，C4a）
     def alloc_credit_switch_debt_owner_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 信用 S1 负债主切换（SCHEMA_VERSION=1，C4a）
+    def credit_preflight_web(self, account_id: str) -> dict[str, Any]: ...  # 两融共享启用只读预检（E1）
+    def enable_credit_allocation_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融共享原子启用（E1）
+    def update_credit_caps_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融能力凭证更新（E1）
+    def disable_credit_allocation_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 两融共享安全停用（E1）
     def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
     def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
     def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）

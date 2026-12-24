@@ -219,10 +219,14 @@ def derive_unassigned(
     owners: Iterable[OwnerLedger],
     positions: Iterable[PosLedger],
     snap: PhysicalSnapshot,
+    *,
+    cash_formula: str | None = None,
 ) -> UnassignedView:
     """Derive ``UNASSIGNED`` and positive claims / isolated deficits (§7.1).
 
     Negative owner balances are isolated into ``deficit_*`` and NEVER net against positive claims.
+    STOCK branch (``cash_formula is None`` or ``"available_plus_frozen"``) uses ``avail + frozen`` unchanged;
+    CREDIT may pass ``cash_formula="available"`` per verified VC-1 (``None`` cash fields stay fail-closed).
     """
     claims_cash = 0
     deficit_cash = 0
@@ -249,7 +253,14 @@ def derive_unassigned(
 
     phys_cash: int | None
     u_cash: int | None
-    if snap.available_cash_e4 is not None and snap.frozen_cash_e4 is not None:
+    if cash_formula == "available":
+        if snap.available_cash_e4 is not None:
+            phys_cash = snap.available_cash_e4
+            u_cash = phys_cash - claims_cash
+        else:
+            phys_cash = None
+            u_cash = None
+    elif snap.available_cash_e4 is not None and snap.frozen_cash_e4 is not None:
         phys_cash = snap.available_cash_e4 + snap.frozen_cash_e4
         u_cash = phys_cash - claims_cash
     else:
@@ -1328,7 +1339,22 @@ class AllocationEngine:
                 if has_orphans or has_unproven_cash:
                     raise GatewayError(E_CONFLICT, "cannot claim UNASSIGNED cash with orphans or unproven cash orders")
                 owners = self.list_owners(account_id, conn=self.db.conn)
-                uv = derive_unassigned(owners, (), snap)
+                at_in = uow.execute(
+                    "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+                    (account_id,),
+                ).fetchone()
+                eff_cash_formula: str | None = None
+                if at_in is not None and str(at_in[0]) == "CREDIT":
+                    from qmt_gateway.core.credit_allocation import load_credit_gate
+
+                    gate_in = load_credit_gate(self.db.conn, account_id)
+                    eff_cash_formula = gate_in.caps.active_cash_formula(ts_us) if gate_in is not None else None
+                    if eff_cash_formula is None:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            "CREDIT cash_formula capability is unverified; cannot compute UNASSIGNED cash",
+                        )
+                uv = derive_unassigned(owners, (), snap, cash_formula=eff_cash_formula)
                 if uv.u_cash_e4 is None or snap.available_cash_e4 is None:
                     raise GatewayError(E_CONFLICT, "physical cash is unknown")
                 sum_free_owners = sum(

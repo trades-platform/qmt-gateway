@@ -54,6 +54,8 @@ CREDIT_SHARED_BIZ: frozenset[str] = frozenset(
     {"COLLATERAL_BUY", "COLLATERAL_SELL", "MARGIN_BUY", "SELL_TO_REPAY", "DIRECT_REPAY"}
 )
 CREDIT_LOCK_BIZ: frozenset[str] = frozenset({"MARGIN_BUY", "SELL_TO_REPAY", "DIRECT_REPAY"})
+# Sign-off C2 mandatory batch boundary: hard-reject 27/31/32 until Batch E3 fact projector lands
+CREDIT_FACT_PROJECTOR_READY: bool = False
 
 
 # ------------------------------------------------------------------ §5.6 Checked int64 arithmetic & rounding
@@ -1142,6 +1144,16 @@ class CreditLedgerEngine:
                             f"fin_limit allocation {amount_e4} exceeds broker quota headroom "
                             f"{fin_quota_available_e4 - used_q}",
                         )
+                    if gate.caps.test_mode is not None and cur_limit + amount_e4 > gate.caps.test_mode.max_fin_limit_e4:
+                        raise GatewayError(
+                            E_ALLOC_CASH,
+                            f"fin_limit {cur_limit + amount_e4} exceeds test_mode.max_fin_limit_e4 "
+                            f"({gate.caps.test_mode.max_fin_limit_e4})",
+                            data={
+                                "reason": "test_mode_limit",
+                                "max_fin_limit_e4": gate.caps.test_mode.max_fin_limit_e4,
+                            },
+                        )
                     delta = amount_e4
                 else:
                     c_rows = uow.execute(
@@ -1977,6 +1989,7 @@ def check_credit_admission(
     due_warn_days: int = 7,
     need_due_e4_override: int | None = None,
     phys_total_qty_by_symbol: Mapping[str, int] | None = None,
+    allow_debt_biz: bool | None = None,
 ) -> CreditAdmissionDecision:
     """Full rev5 §2/§5/§7/§13 pre-trade admission gate for shared CREDIT orders.
 
@@ -2017,6 +2030,31 @@ def check_credit_admission(
             code=E_ACCOUNT_NOT_READY,
             msg=f"shared CREDIT gate not open for S1 on {account_id} (stage={gate.stage})",
         )
+
+    # Sign-off C2 mandatory boundary (until Batch E3 fact projector lands): hard-reject 27/31/32
+    eff_allow_debt = CREDIT_FACT_PROJECTOR_READY if allow_debt_biz is None else allow_debt_biz
+    if norm.biz.value in CREDIT_LOCK_BIZ and not eff_allow_debt:
+        return CreditAdmissionDecision(
+            ok=False,
+            code=E_ACCOUNT_NOT_READY,
+            msg=(
+                f"CREDIT_FACT_PROJECTOR_MISSING: {norm.biz.value} is disabled until Batch E3 "
+                "fact projector lands"
+            ),
+        )
+
+    # SA-3: enforce test_mode single-order notional ceiling whenever test_mode is active
+    if gate.caps.test_mode is not None:
+        ord_notional = norm.amount_e4 if norm.amount_e4 is not None else checked_mul_i64(norm.price_e4, norm.qty)
+        if ord_notional > gate.caps.test_mode.max_order_notional_e4:
+            return CreditAdmissionDecision(
+                ok=False,
+                code=E_ALLOC_CASH,
+                msg=(
+                    f"test_mode_limit: order notional {ord_notional} exceeds "
+                    f"test_mode.max_order_notional_e4={gate.caps.test_mode.max_order_notional_e4}"
+                ),
+            )
 
     biz_code = CREDIT_BIZ_CODES[norm.biz]
 

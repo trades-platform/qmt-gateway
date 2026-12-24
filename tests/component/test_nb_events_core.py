@@ -47,7 +47,7 @@ TOK = "nb_events_core_token_must_be_at_least_32_chars_01"
 ACC = "htsc_stock_01"
 ACC2 = "htsc_credit_01"
 # sha256 of the frozen schema.sql (LF line endings); updated for Issue #40 v2 DDL.
-SCHEMA_SQL_SHA256 = "3e8ed5ce3cdf480fbf046b756151a030e99f0707d9308dea6ab5c9c0d6aa5f96"
+SCHEMA_SQL_SHA256 = "8e5434ef3a530a71d19ed7341423f5684e8d6a7d803f845e8f7bcb5cd35e3281"
 CTX_ALL = CallerContext.internal("all")
 DAY_US = 86_400 * 1_000_000
 

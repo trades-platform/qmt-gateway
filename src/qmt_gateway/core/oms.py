@@ -403,6 +403,7 @@ class OMS:
             for sym, p in snap_res.snapshot.positions.items():
                 phys_totals.setdefault(sym, p.total_qty)
 
+        ct = aa.config.credit
         return check_credit_admission(
             self.db.conn,
             account_id=acct.account_id,
@@ -415,13 +416,14 @@ class OMS:
             px_marks_e4=px_marks,
             reflected_order_uids=ov.get("reflected_order_uids", ()),
             debit_reflected_order_uids=ov.get("debit_reflected_order_uids", ()),
-            margin_bp_default=int(ov.get("margin_bp_default", 10_000)),
-            buffer_e4=int(ov.get("buffer_e4", 0)),
-            block_bp=int(ov.get("block_bp", 15_000)),
-            emergency_bp=int(ov.get("emergency_bp", 13_000)),
-            due_warn_days=int(ov.get("due_warn_days", 7)),
+            margin_bp_default=int(ov.get("margin_bp_default", ct.margin_bp_default if ct is not None else 10_000)),
+            buffer_e4=int(ov.get("buffer_e4", ct.buffer_e4 if ct is not None else 0)),
+            block_bp=int(ov.get("block_bp", ct.block_bp if ct is not None else 15_000)),
+            emergency_bp=int(ov.get("emergency_bp", ct.emergency_bp if ct is not None else 13_000)),
+            due_warn_days=int(ov.get("due_warn_days", ct.due_warn_days if ct is not None else 7)),
             need_due_e4_override=ov.get("need_due_e4_override"),
             phys_total_qty_by_symbol=phys_totals,
+            allow_debt_biz=ov.get("allow_debt_biz"),
         )
 
     def apply_credit_fact(

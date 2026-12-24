@@ -26,6 +26,12 @@ DEFAULT_CREDIT_SHARED_ENABLED: bool = False
 DEFAULT_DEBT_IDENTITY_TOL_E4: int = 150  # 0.015 CNY in e4 (matches qmt_agent/normalize.py _DEBT_IDENTITY_TOL)
 REQUIRED_DEBTS_SOURCE: str = "get_unclosed_compacts"
 MAX_SAFE_INT: int = (1 << 53) - 1
+MAX_TEST_MODE_DAYS: int = 7
+MAX_TEST_MODE_US: int = MAX_TEST_MODE_DAYS * 86_400 * 1_000_000
+DEFAULT_TEST_MAX_FIN_LIMIT_E4: int = 100_000_000  # 10,000 yuan
+DEFAULT_TEST_MAX_ORDER_NOTIONAL_E4: int = 50_000_000  # 5,000 yuan
+CREDIT_ENABLE_ACK_BROKER: str = "确认启用两融共享分账"
+CREDIT_ENABLE_ACK_TEST: str = "确认以测试凭证启用两融共享分账"
 
 _FIN_COMPACT_TYPES: frozenset[int] = frozenset({0, 48})
 _SLO_COMPACT_TYPES: frozenset[int] = frozenset({1, 49})
@@ -34,6 +40,8 @@ _CREDIT_SLO_OPS: frozenset[int] = frozenset({28, 29, 30})
 _FORCED_LIQ_MARKERS: tuple[str, ...] = ("强平", "强制平仓", "违约处置", "强制还券", "强制还款")
 
 SnapshotStatus = Literal["VALID", "RETRY", "BLOCK"]
+EvidenceClass = Literal["BROKER", "TEST"]
+FlowMode = Literal["snapshot_diff", "broker_flow"]
 ExternalSignalKind = Literal[
     "SLO_DEBT_PRESENT",
     "EXTERNAL_CREDIT_ACTIVITY",
@@ -44,11 +52,50 @@ ExternalSignalKind = Literal[
 
 
 @dataclass(frozen=True, slots=True)
+class CreditTestMode:
+    """Bounded limits & expiry required whenever any active capability uses ``evidence_class='TEST'`` (SA-3)."""
+
+    max_fin_limit_e4: int = DEFAULT_TEST_MAX_FIN_LIMIT_E4
+    max_order_notional_e4: int = DEFAULT_TEST_MAX_ORDER_NOTIONAL_E4
+    expires_us: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "max_fin_limit_e4": self.max_fin_limit_e4,
+            "max_order_notional_e4": self.max_order_notional_e4,
+            "expires_us": self.expires_us,
+        }
+
+    @classmethod
+    def from_raw(cls, raw: Any) -> CreditTestMode | None:
+        if raw is None:
+            return None
+        if isinstance(raw, CreditTestMode):
+            return raw
+        if not isinstance(raw, Mapping):
+            return None
+        m_lim = raw.get("max_fin_limit_e4")
+        m_ord = raw.get("max_order_notional_e4")
+        exp = raw.get("expires_us")
+        if (
+            not isinstance(m_lim, int)
+            or isinstance(m_lim, bool)
+            or not isinstance(m_ord, int)
+            or isinstance(m_ord, bool)
+            or not isinstance(exp, int)
+            or isinstance(exp, bool)
+        ):
+            return None
+        return cls(max_fin_limit_e4=m_lim, max_order_notional_e4=m_ord, expires_us=exp)
+
+
+@dataclass(frozen=True, slots=True)
 class CreditCapEntry:
-    """Single VC capability bound to its evidence metadata (§13)."""
+    """Single VC capability bound to its evidence metadata (§13, SA-3)."""
 
     value: Any = None
     evidence_key: str = ""
+    evidence_class: EvidenceClass = "TEST"
     broker: str = ""
     account_type: str = "CREDIT"
     terminal_ver: str = ""
@@ -68,6 +115,7 @@ class CreditCapEntry:
         return {
             "value": self.value,
             "evidence_key": self.evidence_key,
+            "evidence_class": self.evidence_class,
             "broker": self.broker,
             "account_type": self.account_type,
             "terminal_ver": self.terminal_ver,
@@ -83,9 +131,12 @@ class CreditCapEntry:
         if isinstance(raw, Mapping):
             vu = raw.get("valid_until")
             vu_int = int(vu) if isinstance(vu, int) and not isinstance(vu, bool) else None
+            raw_cls = str(raw.get("evidence_class") or "TEST").upper()
+            ev_cls: EvidenceClass = "BROKER" if raw_cls == "BROKER" else "TEST"
             return cls(
                 value=raw.get("value"),
                 evidence_key=str(raw.get("evidence_key") or ""),
+                evidence_class=ev_cls,
                 broker=str(raw.get("broker") or ""),
                 account_type=str(raw.get("account_type") or "CREDIT"),
                 terminal_ver=str(raw.get("terminal_ver") or ""),
@@ -115,10 +166,12 @@ class CreditCapabilities:
     repay_cash_encoding: CreditCapEntry | None = None  # VC-7: str
     fee_mode: CreditCapEntry | None = None  # VC-8: "CASH" | "FINANCED"
     repay_sell_order: CreditCapEntry | None = None  # VC-9: str
+    flow_mode: CreditCapEntry | None = None  # VC-10: "snapshot_diff" | "broker_flow" (SA-2)
     flow_retention_days: CreditCapEntry | None = None  # VC-10: int
     external_identify: CreditCapEntry | None = None  # VC-11.identify: bool
     exclusive_broker_entry: CreditCapEntry | None = None  # VC-11.exclusive: bool
     recovery_retention_days: CreditCapEntry | None = None  # VC-12: int
+    test_mode: CreditTestMode | None = None  # SA-3: mandatory bounded limits when any active cap is TEST
 
     def active_cash_formula(self, now_us: int) -> str | None:
         v = self.cash_formula.active_value(now_us) if self.cash_formula is not None else None
@@ -167,9 +220,29 @@ class CreditCapabilities:
     def active_vc9(self, now_us: int) -> bool:
         return self.repay_sell_order is not None and bool(self.repay_sell_order.active_value(now_us))
 
+    def active_flow_mode(self, now_us: int) -> str | None:
+        v = self.flow_mode.active_value(now_us) if self.flow_mode is not None else None
+        return v if isinstance(v, str) and v in ("snapshot_diff", "broker_flow") else None
+
+    def test_evidence_fields(self) -> tuple[str, ...]:
+        out: list[str] = []
+        for fname in _CAP_FIELDS:
+            entry = getattr(self, fname)
+            if entry is not None and entry.value is not None and entry.evidence_class == "TEST":
+                out.append(fname)
+        return tuple(out)
+
+    def has_test_evidence(self) -> bool:
+        return len(self.test_evidence_fields()) > 0
+
+    def is_test_mode_expired(self, now_us: int) -> bool:
+        return self.test_mode is not None and now_us > self.test_mode.expires_us
+
     def s0_open(self, now_us: int) -> bool:
         """§13: ``S0_open = VC1 ∧ VC2 ∧ VC4 ∧ VC6a ∧ VC10 ∧ VC11.identify ∧ VC12`` (requires flag enabled)."""
         if not self.credit_enabled:
+            return False
+        if self.is_test_mode_expired(now_us):
             return False
         vc1 = self.active_cash_formula(now_us) is not None
         vc2 = self.active_maint_scale(now_us) is not None
@@ -212,6 +285,8 @@ class CreditCapabilities:
             entry = getattr(self, fname)
             if entry is not None:
                 out[fname] = entry.to_dict()
+        if self.test_mode is not None:
+            out["test_mode"] = self.test_mode.to_dict()
         return out
 
     def to_json(self) -> str:
@@ -229,6 +304,7 @@ class CreditCapabilities:
             "caps_version": int(obj.get("caps_version", 0))
             if isinstance(obj.get("caps_version", 0), int) and not isinstance(obj.get("caps_version", 0), bool)
             else 0,
+            "test_mode": CreditTestMode.from_raw(obj.get("test_mode")),
         }
         for fname in _CAP_FIELDS:
             kw[fname] = CreditCapEntry.from_raw(obj.get(fname))
@@ -248,11 +324,80 @@ _CAP_FIELDS: tuple[str, ...] = (
     "repay_cash_encoding",
     "fee_mode",
     "repay_sell_order",
+    "flow_mode",
     "flow_retention_days",
     "external_identify",
     "exclusive_broker_entry",
     "recovery_retention_days",
 )
+
+
+def validate_credit_caps_for_write(caps: CreditCapabilities, *, now_us: int) -> None:
+    """Validate capability table before ``enable_credit_allocation`` or ``set_credit_caps`` (SA-2, SA-3).
+
+    - Requires ``s1_open(now_us)`` to hold;
+    - Every populated capability entry MUST carry a non-empty ``evidence_key``;
+    - Under ``flow_mode == 'snapshot_diff'``, ``cash_flow_atomic`` MUST be ``False``;
+    - If ANY populated entry has ``evidence_class == 'TEST'``, ``test_mode`` is mandatory with positive
+      ``max_fin_limit_e4`` / ``max_order_notional_e4``, ``expires_us <= now_us + 7d``, and every TEST
+      entry's ``valid_until <= test_mode.expires_us``.
+    - If ALL populated entries are ``evidence_class == 'BROKER'``, ``test_mode`` is not required.
+    """
+    from qmt_gateway.constants import E_INVALID_PARAM
+    from qmt_gateway.errors import GatewayError
+
+    if not caps.s1_open(now_us):
+        raise GatewayError(
+            E_INVALID_PARAM,
+            "credit capabilities do not satisfy S1_open(now_us); check VC-1..VC-12 entries and expiry",
+            data={"reason": "s1_open_not_satisfied"},
+        )
+    for fname in _CAP_FIELDS:
+        entry = getattr(caps, fname)
+        if entry is not None and entry.value is not None:
+            if not entry.evidence_key.strip():
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"capability {fname} requires non-empty evidence_key",
+                    data={"field": fname},
+                )
+    if caps.active_flow_mode(now_us) == "snapshot_diff" and caps.active_cash_flow_atomic(now_us):
+        raise GatewayError(
+            E_INVALID_PARAM,
+            "flow_mode='snapshot_diff' requires cash_flow_atomic=false",
+            data={"field": "cash_flow_atomic"},
+        )
+    test_fields = caps.test_evidence_fields()
+    if test_fields:
+        tm = caps.test_mode
+        if tm is None:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "test_mode (max_fin_limit_e4, max_order_notional_e4, expires_us) is required "
+                f"when TEST evidence is present ({', '.join(test_fields)})",
+                data={"field": "test_mode", "test_fields": list(test_fields)},
+            )
+        if tm.max_fin_limit_e4 <= 0 or tm.max_order_notional_e4 <= 0:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "test_mode limits must be positive integers",
+                data={"field": "test_mode"},
+            )
+        if tm.expires_us <= now_us or tm.expires_us > now_us + MAX_TEST_MODE_US:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"test_mode.expires_us must be within (now, now+{MAX_TEST_MODE_DAYS}d]",
+                data={"field": "test_mode.expires_us"},
+            )
+        for fname in test_fields:
+            entry = getattr(caps, fname)
+            assert entry is not None
+            if entry.valid_until is None or entry.valid_until > tm.expires_us:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"TEST capability {fname}.valid_until must be set and <= test_mode.expires_us",
+                    data={"field": fname},
+                )
 
 
 def compute_own_cash_e4(
