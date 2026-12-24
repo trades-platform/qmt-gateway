@@ -515,14 +515,31 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       />,
     );
     for (const label of [
+      "授权账户",
+      "允许下单交易",
+      "断线自动撤单",
+      "启动前需接管确认",
+      "独占账户（禁止共享）",
       "策略托管方式",
       "运行模式",
       "重复连接处理",
       "策略与网关断线宽限（毫秒）",
       "停止时未成交挂单",
       "启动时遗留挂单",
+      "透传环境变量白名单（逗号分隔，仅限网关配置允许项）",
+      "变更备注",
     ]) {
       expect(createHtml).toContain(`<span>${label}</span>`);
+    }
+    for (const rawKey of [
+      "<span>can_trade</span>",
+      "<span>cancel_on_disconnect</span>",
+      "<span>takeover_required</span>",
+      "<span>exclusive_accounts</span>",
+      "(allowed_accounts)",
+      "(env_passthrough",
+    ]) {
+      expect(createHtml).not.toContain(rawKey);
     }
     expect(createHtml).toContain('<option value="managed" selected="">由网关托管运行</option>');
     expect(createHtml).toContain('<option value="external_host">外部进程运行</option>');

@@ -728,7 +728,7 @@ export function StrategyConfigDialog({
             </label>
           </div>
           <div className="b10-field">
-            <span>授权账户 (allowed_accounts)</span>
+            <span>授权账户</span>
             {availableAccounts.length > 0 ? (
               <>
                 {selectedAccounts.length > 0 && (
@@ -1025,19 +1025,19 @@ export function StrategyConfigDialog({
           <div className="b10-check-row">
             <label className="b10-check">
               <input type="checkbox" checked={canTrade} onChange={(e) => setCanTrade(e.target.checked)} />
-              <span>can_trade</span>
+              <span>允许下单交易</span>
             </label>
             <label className="b10-check">
               <input type="checkbox" checked={cod} onChange={(e) => setCod(e.target.checked)} />
-              <span>cancel_on_disconnect</span>
+              <span>断线自动撤单</span>
             </label>
             <label className="b10-check">
               <input type="checkbox" checked={takeover} onChange={(e) => setTakeover(e.target.checked)} />
-              <span>takeover_required</span>
+              <span>启动前需接管确认</span>
             </label>
             <label className="b10-check">
               <input type="checkbox" checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} />
-              <span>exclusive_accounts</span>
+              <span>独占账户（禁止共享）</span>
             </label>
             {mode === "create" && (
               <label className="b10-check">
@@ -1091,7 +1091,7 @@ export function StrategyConfigDialog({
             </label>
           </div>
           <label className="b10-field">
-            <span>透传环境变量名白名单 (env_passthrough，逗号分隔；仅限 YAML env_allowlist 允许项)</span>
+            <span>透传环境变量白名单（逗号分隔，仅限网关配置允许项）</span>
             <input type="text" placeholder="TICKFLOW_TOKEN" value={envPass} onChange={(e) => setEnvPass(e.target.value)} />
           </label>
           <label className="b10-field">
@@ -1118,7 +1118,7 @@ export function StrategyConfigDialog({
               <input type="text" value={operator} onChange={(e) => setOperator(e.target.value)} />
             </label>
             <label className="b10-field">
-              <span>变更备注 (note)</span>
+              <span>变更备注</span>
               <input type="text" value={note} onChange={(e) => setNote(e.target.value)} />
             </label>
           </div>
