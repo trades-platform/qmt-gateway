@@ -187,6 +187,24 @@ export interface CreditPreflightSuggestedCap {
   why: string;
 }
 
+export interface CreditPreflightCompactView {
+  compact_id: string;
+  symbol: string;
+  principal_e4: number | null;
+  interest_e4: number | null;
+  open_date: string | null;
+  due_date: string | null;
+  due_soon: boolean;
+  overdue: boolean;
+}
+
+export interface CreditPreflightExistingDebt {
+  total_debt_e4: number | null;
+  compacts: CreditPreflightCompactView[];
+  adopt_ids: string[];
+  requires_debt_owner: boolean;
+}
+
 export interface CreditPreflightResp {
   account_id: string;
   account_type: "CREDIT";
@@ -214,6 +232,7 @@ export interface CreditPreflightResp {
     non_terminal: number;
     unproven: number;
   };
+  existing_debt?: CreditPreflightExistingDebt;
   pre_enable_external_today: {
     orders: number;
     trades: number;
@@ -564,6 +583,7 @@ export const allocationsApi = {
       fee_ver?: number | null;
       config?: Record<string, unknown>;
       test_mode?: CreditTestModeView | null;
+      expected_adopt_ids?: string[];
       account_day?: string | null;
       actor: string;
       note?: string | null;

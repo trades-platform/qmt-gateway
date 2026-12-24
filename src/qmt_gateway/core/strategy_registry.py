@@ -3450,11 +3450,15 @@ class StrategyRegistry:
         broker_open_compacts: int | None,
         broker_slo_debt_e4: int | None,
         snapshot_valid: bool,
+        adopt_debts: Iterable[Any] = (),
+        expected_adopt_ids: Iterable[str] | None = None,
+        snapshot_key: str | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
-        """Atomically enable a shared CREDIT account (S1 zero-debt enablement, SA-1/SA-3/SA-5)."""
+        """Atomically enable a shared CREDIT account (S1 with optional SA-6 genesis adoption)."""
         from dataclasses import replace as _replace
 
+        from qmt_gateway.core.credit_allocation import CreditLedgerEngine, CreditLegSpec
         from qmt_gateway.core.credit_snapshot import (
             CREDIT_ENABLE_ACK_BROKER,
             CREDIT_ENABLE_ACK_TEST,
@@ -3492,6 +3496,7 @@ class StrategyRegistry:
                 data={"field": "debt_owner"},
             )
 
+        sorted_exp_ids = sorted(str(x) for x in expected_adopt_ids) if expected_adopt_ids is not None else None
         req_params = {
             "account_id": account_id,
             "owners": owner_list,
@@ -3499,6 +3504,7 @@ class StrategyRegistry:
             "fee_ver": fee_ver,
             "config": alloc_cfg.to_dict(),
             "caps": enabled_caps.to_dict(),
+            "expected_adopt_ids": sorted_exp_ids,
             "ack_text": ack_text.strip(),
             "note": note,
         }
@@ -3525,17 +3531,76 @@ class StrategyRegistry:
                 f"cannot enable shared CREDIT account {account_id} with SLO debt ({broker_slo_debt_e4})",
                 data={"reason": "SLO_PRESENT"},
             )
-        if (
-            broker_total_debt_e4 is None
-            or broker_total_debt_e4 != 0
-            or broker_open_compacts is None
-            or broker_open_compacts != 0
-        ):
+
+        # SA-6 genesis adoption validation: SLO/unidentifiable -> reject; debt>0 -> debt_owner required + CAS ID set
+        validated_adopts: list[tuple[str, str, int, int, str | None, str | None]] = []
+        seen_cids: set[str] = set()
+        for d in adopt_debts:
+            dkind = getattr(d, "kind", None)
+            if dkind != "FIN":
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"cannot enable shared CREDIT account {account_id} with non-FIN compact (kind={dkind!r})",
+                    data={"reason": "SLO_PRESENT"},
+                )
+            cid_raw = getattr(d, "compact_id", None)
+            cid = str(cid_raw).strip() if cid_raw is not None else ""
+            rem = getattr(d, "remaining_amount_e4", None)
+            intr = getattr(d, "interest_e4", None)
+            if (
+                not cid
+                or cid in seen_cids
+                or not isinstance(rem, int)
+                or isinstance(rem, bool)
+                or rem < 0
+                or not isinstance(intr, int)
+                or isinstance(intr, bool)
+                or intr < 0
+            ):
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"cannot adopt unidentifiable compact on {account_id}: id={cid!r}, rem={rem!r}, int={intr!r}",
+                    data={"reason": "ADOPT_UNIDENTIFIABLE", "compact_id": cid},
+                )
+            seen_cids.add(cid)
+            sym_raw = getattr(d, "symbol", None)
+            sym = str(sym_raw).strip().upper() if sym_raw else ""
+            od = getattr(d, "open_date", None)
+            dd = getattr(d, "due_date", None)
+            validated_adopts.append(
+                (cid, sym, rem, intr, str(od) if od else None, str(dd) if dd else None)
+            )
+        validated_adopts.sort(key=lambda item: item[0])
+
+        has_existing_debt = (
+            bool(validated_adopts)
+            or (broker_total_debt_e4 is not None and broker_total_debt_e4 != 0)
+            or (broker_open_compacts is not None and broker_open_compacts != 0)
+        )
+        if has_existing_debt and not validated_adopts:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"broker reports non-zero debt ({broker_total_debt_e4}) or compacts ({broker_open_compacts}) "
+                "but no identifiable FIN compacts were provided for genesis adoption",
+                data={"reason": "ADOPT_UNIDENTIFIABLE"},
+            )
+        if has_existing_debt and debt_owner is None:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "debt_owner is required when enabling shared CREDIT account with existing financing debt",
+                data={"field": "debt_owner", "reason": "DEBT_OWNER_REQUIRED"},
+            )
+        actual_adopt_ids = [item[0] for item in validated_adopts]
+        if sorted_exp_ids is not None and sorted_exp_ids != actual_adopt_ids:
             raise GatewayError(
                 E_CONFLICT,
-                f"S1 zero-debt enablement requires broker total_debt=0 and open_compacts=0 "
-                f"(got debt={broker_total_debt_e4}, compacts={broker_open_compacts})",
-                data={"reason": "BROKER_DEBT_NONZERO"},
+                f"broker open compact set changed since preflight "
+                f"(expected={sorted_exp_ids}, actual={actual_adopt_ids})",
+                data={
+                    "reason": "ADOPT_SET_CHANGED",
+                    "expected": sorted_exp_ids,
+                    "actual": actual_adopt_ids,
+                },
             )
 
         with UnitOfWork(self.db) as uow:
@@ -3681,18 +3746,94 @@ class StrategyRegistry:
                 uow.execute(
                     "INSERT INTO alloc_credit_gate("
                     "account_id, stage, debt_owner, risk_rev, caps_version, caps_json, snapshot_key, flow_wm_json) "
-                    "VALUES(?, 'S1', ?, 1, 1, ?, NULL, NULL)",
-                    (account_id, debt_owner, final_caps.to_json()),
+                    "VALUES(?, 'S1', ?, 1, 1, ?, ?, NULL)",
+                    (account_id, debt_owner, final_caps.to_json(), snapshot_key),
                 )
             else:
                 caps_ver = int(gate_ex[0]) + 1
                 final_caps = _replace(enabled_caps, caps_version=caps_ver)
                 uow.execute(
                     "UPDATE alloc_credit_gate "
-                    "SET stage = 'S1', debt_owner = ?, caps_version = ?, caps_json = ?, snapshot_key = NULL "
+                    "SET stage = 'S1', debt_owner = ?, caps_version = ?, caps_json = ?, snapshot_key = ? "
                     "WHERE account_id = ?",
-                    (debt_owner, caps_ver, final_caps.to_json(), account_id),
+                    (debt_owner, caps_ver, final_caps.to_json(), snapshot_key, account_id),
                 )
+
+            # SA-6 genesis adoption while account is STILL DISABLED, under temporary ADMIN lock:
+            # gate(S1, debt_owner) -> ADMIN lock -> N x RULE(adopt=1) -> LIMIT(ΣP) -> release ADMIN lock -> ACTIVE
+            adopted_principal_e4 = 0
+            if validated_adopts:
+                assert debt_owner is not None
+                ct = alloc_cfg.credit if alloc_cfg.credit is not None else CreditAllocThresholds()
+                uow.execute(
+                    "INSERT INTO alloc_credit_lock(account_id, kind, holder_order_uid, admin_request_id, acquired_us) "
+                    "VALUES(?, 'ADMIN', NULL, ?, ?)",
+                    (account_id, request_id, now_us),
+                )
+                try:
+                    ledger = CreditLedgerEngine(self.db)
+                    for cid, sym, rem_e4, intr_e4, od, dd in validated_adopts:
+                        adopted_principal_e4 += rem_e4
+                        ledger.apply_credit_fact_uow(
+                            uow,
+                            account_id=account_id,
+                            fact_key=f"adopt:{request_id}:{cid}",
+                            kind="RULE",
+                            source={
+                                "adopt": 1,
+                                "contract_key": cid,
+                                "principal_e4": rem_e4,
+                                "interest_e4": intr_e4,
+                                "open_date": od,
+                                "due_date": dd,
+                                "snapshot_key": snapshot_key,
+                            },
+                            new_contract={
+                                "contract_key": cid,
+                                "owner": debt_owner,
+                                "symbol": sym,
+                                "open_day": od,
+                                "due_day": dd,
+                                "margin_bp": ct.margin_bp_default,
+                            },
+                            legs=(
+                                CreditLegSpec(
+                                    contract_key=cid,
+                                    owner=debt_owner,
+                                    principal_delta_e4=rem_e4,
+                                    interest_delta_e4=intr_e4,
+                                ),
+                            ),
+                            actor=actor,
+                            ts_us=now_us,
+                        )
+                    if adopted_principal_e4 > 0:
+                        ledger.apply_credit_fact_uow(
+                            uow,
+                            account_id=account_id,
+                            fact_key=f"adopt_limit:{request_id}",
+                            kind="LIMIT",
+                            source={
+                                "adopt": 1,
+                                "request_id": request_id,
+                                "owner": debt_owner,
+                                "amount_e4": adopted_principal_e4,
+                            },
+                            legs=(
+                                CreditLegSpec(
+                                    owner=debt_owner,
+                                    limit_delta_e4=adopted_principal_e4,
+                                ),
+                            ),
+                            actor=actor,
+                            ts_us=now_us,
+                        )
+                finally:
+                    uow.execute(
+                        "DELETE FROM alloc_credit_lock "
+                        "WHERE account_id = ? AND kind = 'ADMIN' AND admin_request_id = ?",
+                        (account_id, request_id),
+                    )
 
             uow.execute(
                 "UPDATE alloc_accounts SET state = ? WHERE account_id = ? AND state = 'DISABLED'",
@@ -3717,6 +3858,8 @@ class StrategyRegistry:
                 "debt_owner": debt_owner,
                 "risk_rev": risk_rev,
                 "caps_version": caps_ver,
+                "adopted_count": len(validated_adopts),
+                "adopted_principal_e4": adopted_principal_e4,
                 "test_mode": final_caps.test_mode.to_dict() if final_caps.test_mode is not None else None,
                 "has_test_evidence": final_caps.has_test_evidence(),
                 "request_id": request_id,
@@ -3734,6 +3877,9 @@ class StrategyRegistry:
                 "state": target_state,
                 "debt_owner": debt_owner,
                 "caps_version": caps_ver,
+                "adopted_count": len(validated_adopts),
+                "adopted_principal_e4": adopted_principal_e4,
+                "adopted_ids": actual_adopt_ids,
                 "has_test_evidence": final_caps.has_test_evidence(),
                 "test_evidence_fields": list(final_caps.test_evidence_fields()),
                 "evidence_keys": {

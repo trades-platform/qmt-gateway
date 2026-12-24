@@ -113,8 +113,8 @@ export function formatEpochUs(us: number | null | undefined): string {
 const CREDIT_PREFLIGHT_BLOCKER_ZH: Record<string, string> = {
   AGENT_OFFLINE: "交易端（Agent）未在线",
   SNAPSHOT_NOT_VALID: "未获取到有效两融夹读快照（请先执行全量对账）",
-  SLO_PRESENT: "账户存在融券负债或融券业务",
-  BROKER_DEBT_NONZERO: "券商账户当前仍有未结清融资负债或未平合约（仅支持零负债启用）",
+  SLO_PRESENT: "账户存在融券负债或非融资合约（当前仅支持融资业务）",
+  ADOPT_UNIDENTIFIABLE: "存在缺少合约编号或本息字段异常的存量合约，无法安全承接",
   ACCOUNT_NOT_IDLE: "账户存在在途委托或未证明成交数量",
   ALREADY_ACTIVE: "账户已启用共享分账",
   ALREADY_ENABLING: "账户正处于启用过渡状态",
@@ -123,6 +123,26 @@ const CREDIT_PREFLIGHT_BLOCKER_ZH: Record<string, string> = {
 
 export function creditPreflightBlockerLabel(code: string): string {
   return CREDIT_PREFLIGHT_BLOCKER_ZH[code] ? `${CREDIT_PREFLIGHT_BLOCKER_ZH[code]}（${code}）` : code;
+}
+
+const CREDIT_SNAPSHOT_REASON_ZH: Record<string, string> = {
+  missing_sandwich_digest: "尚未完成夹读对账，请先点击「立即全量对账」",
+  sandwich_digest_mismatch: "夹读前后资金或合约发生变化，请稍后重试全量对账",
+  FLOW_GAP: "尚未采集到连续资金流水水位，请先执行全量对账",
+  flow_cutoff_missing: "缺少资金流水截止水位，请先执行全量对账",
+  asset_missing: "尚未获取到柜台两融资产快照",
+  asset_placeholder: "柜台资产快照尚未就绪（占位数据）",
+  positions_missing: "尚未获取到柜台持仓快照",
+  debts_missing: "尚未获取到柜台未结清合约快照",
+  debts_degraded: "柜台未结清合约查询降级或异常",
+  debts_source_invalid: "柜台合约来源不满足 get_unclosed_compacts 要求",
+  Q5_debt_identity_mismatch: "柜台总负债与未结清合约本息合计不一致",
+  Q1_maint_ratio_unit_suspect: "维持担保比例量纲疑似异常，请核对配置",
+  SLO_DEBT_PRESENT: "检测到融券负债，不支持两融共享启用",
+};
+
+export function creditSnapshotReasonLabel(reason: string): string {
+  return CREDIT_SNAPSHOT_REASON_ZH[reason] ? `${CREDIT_SNAPSHOT_REASON_ZH[reason]}（${reason}）` : reason;
 }
 
 const CREDIT_BIZ_ZH: Record<string, string> = {

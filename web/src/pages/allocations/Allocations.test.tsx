@@ -811,7 +811,7 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
         fin_quota_max_e4: 3_000_000_000,
         fin_quota_available_e4: 2_000_000_000,
       },
-      snapshot: { status: "VALID", reasons: [], t2_us: 1_797_818_400_000_000, age_ms: 50 },
+      snapshot: { status: "BLOCK", reasons: ["missing_sandwich_digest"], t2_us: null, age_ms: null },
       flow: { mode: "snapshot_diff", cutoff_us: 1_797_818_400_000_000, gap: false },
       open_orders: { non_terminal: 0, unproven: 0 },
       pre_enable_external_today: { orders: 1, trades: 1, order_ids: ["EXT-1"], trade_ids: ["TR-1"] },
@@ -829,11 +829,38 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
         exclusive_broker_entry: { value: true, source: "OPERATOR", why: "独占入口" },
         recovery_retention_days: { value: 30, source: "OPERATOR", why: "恢复窗口" },
       },
-      blockers: ["BROKER_DEBT_NONZERO"],
+      blockers: ["SNAPSHOT_NOT_VALID"],
       can_enable: false,
+      existing_debt: {
+        total_debt_e4: 500_150_000,
+        compacts: [
+          {
+            compact_id: "K-OLD-1",
+            symbol: "600519.SH",
+            principal_e4: 300_000_000,
+            interest_e4: 100_000,
+            open_date: "20260601",
+            due_date: "20261201",
+            due_soon: true,
+            overdue: true,
+          },
+          {
+            compact_id: "K-OLD-2",
+            symbol: "000001.SZ",
+            principal_e4: 200_000_000,
+            interest_e4: 50_000,
+            open_date: "20261101",
+            due_date: "20270501",
+            due_soon: false,
+            overdue: false,
+          },
+        ],
+        adopt_ids: ["K-OLD-1", "K-OLD-2"],
+        requires_debt_owner: true,
+      },
     };
 
-    // Step 1：存在预检阻断项 + 启用前外部活动提示，下一步禁用
+    // Step 1：存在快照阻断项（中文原因）+ 存量融资负债表 + 逾期警告 + 一键「立即全量对账」，下一步禁用
     const step1Html = renderToStaticMarkup(
       <CreditEnableWizard
         accountId="acc_credit"
@@ -845,12 +872,22 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(step1Html).toContain("存在 1 项阻断");
-    expect(step1Html).toContain("BROKER_DEBT_NONZERO");
+    expect(step1Html).toContain("SNAPSHOT_NOT_VALID");
+    expect(step1Html).toContain("尚未完成夹读对账，请先点击「立即全量对账」");
+    expect(step1Html).toContain("立即全量对账");
+    expect(step1Html).toContain("存量融资负债（共 2 笔，本金合计 50,000.00 元");
+    expect(step1Html).toContain("K-OLD-1");
+    expect(step1Html).toContain("已逾期");
     expect(step1Html).toContain("当日启用前检测到 1 笔非网关委托、1 笔非网关成交");
     expect(step1Html).toContain('disabled="">下一步：核对能力证据</button>');
 
-    // Step 2 & 3（全 BROKER 凭证）：生产模式，无红色测试条，预期口令为 BROKER 口令
-    const okPreflight: CreditPreflightResp = { ...basePreflight, blockers: [], can_enable: true };
+    // Step 2 & 3（全 BROKER 凭证）：生产模式，无红色测试条，有存量负债时债务主必选且显示承接确认勾选
+    const okPreflight: CreditPreflightResp = {
+      ...basePreflight,
+      snapshot: { status: "VALID", reasons: [], t2_us: 1_797_818_400_000_000, age_ms: 50 },
+      blockers: [],
+      can_enable: true,
+    };
     const brokerDrafts = initCreditCapDrafts({ suggested: okPreflight.suggested_caps });
     const builtBroker = buildCreditCapsPayload(brokerDrafts);
     expect(builtBroker.errors).toEqual([]);
@@ -883,9 +920,11 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(step3BrokerHtml).toContain(CREDIT_ENABLE_ACK_BROKER);
-    expect(step3BrokerHtml).not.toContain("测试模式最大融资额度（元）");
+    expect(step3BrokerHtml).toContain("存在存量负债，必选");
+    expect(step3BrokerHtml).toContain("承接全部存量融资负债（共 2 笔，本金 50,000.00 元）");
+    expect(step3BrokerHtml).not.toContain("测试模式新增融资额度上限（元）");
 
-    // Step 3（含 TEST 凭证）：红色受限测试横幅 + 测试上限/有效期字段 + TEST 确认口令
+    // Step 3（含 TEST 凭证）：红色受限测试横幅 + 新增融资额度上限/有效期字段 + TEST 确认口令
     const testDrafts = {
       ...brokerDrafts,
       debt_includes_interest: { ...brokerDrafts.debt_includes_interest!, evidenceClass: "TEST" as const },
@@ -906,7 +945,7 @@ describe("AllocationsPage 与确认弹窗测试 (B10)", () => {
       />,
     );
     expect(step3TestHtml).toContain("受限测试凭证模式（含 1 项 TEST 凭证）");
-    expect(step3TestHtml).toContain("测试模式最大融资额度（元）");
+    expect(step3TestHtml).toContain("测试模式新增融资额度上限（元）");
     expect(step3TestHtml).toContain("测试模式有效期（天，1–7 天）");
     expect(step3TestHtml).toContain(CREDIT_ENABLE_ACK_TEST);
 

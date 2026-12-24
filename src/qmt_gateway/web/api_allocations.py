@@ -184,6 +184,7 @@ class _CreditEnableReq(msgspec.Struct, forbid_unknown_fields=True):
     fee_ver: int | None = None
     config: dict[str, Any] = msgspec.field(default_factory=dict)
     test_mode: dict[str, Any] | None = None
+    expected_adopt_ids: list[str] = msgspec.field(default_factory=list)
     account_day: str | None = None
     actor: str = "web:operator"
     note: str | None = None

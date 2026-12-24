@@ -676,6 +676,40 @@ class CreditFactResult:
     legs_written: int = 0
 
 
+def adopted_outstanding_principal_e4(conn: sqlite3.Connection, account_id: str) -> int:
+    """Sum remaining principal_e4 of non-CLOSED contracts created via genesis adoption (``RULE`` + ``$.adopt=1``)."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(c.principal_e4), 0) "
+        "FROM alloc_fin_contract c "
+        "WHERE c.account_id = ? AND c.state <> 'CLOSED' "
+        "AND EXISTS ("
+        "  SELECT 1 FROM alloc_credit_leg l "
+        "  JOIN alloc_credit_fact f ON f.fact_id = l.fact_id "
+        "  WHERE l.account_id = c.account_id AND l.contract_key = c.contract_key "
+        "    AND f.kind = 'RULE' AND json_extract(f.source_json, '$.adopt') = 1"
+        ")",
+        (account_id,),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def non_adopted_outstanding_principal_e4(conn: sqlite3.Connection, account_id: str, owner: str) -> int:
+    """Sum remaining principal_e4 of non-CLOSED strategy-opened (non-adopted) contracts for ``owner``."""
+    row = conn.execute(
+        "SELECT COALESCE(SUM(c.principal_e4), 0) "
+        "FROM alloc_fin_contract c "
+        "WHERE c.account_id = ? AND c.owner = ? AND c.state <> 'CLOSED' "
+        "AND NOT EXISTS ("
+        "  SELECT 1 FROM alloc_credit_leg l "
+        "  JOIN alloc_credit_fact f ON f.fact_id = l.fact_id "
+        "  WHERE l.account_id = c.account_id AND l.contract_key = c.contract_key "
+        "    AND f.kind = 'RULE' AND json_extract(f.source_json, '$.adopt') = 1"
+        ")",
+        (account_id, owner),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 class CreditLedgerEngine:
     """Single-UoW credit fact deduplication, contract projection, and balance update engine (§6.4)."""
 
@@ -1148,16 +1182,20 @@ class CreditLedgerEngine:
                             f"fin_limit allocation {amount_e4} exceeds broker quota headroom "
                             f"{fin_quota_available_e4 - used_q}",
                         )
-                    if gate.caps.test_mode is not None and cur_limit + amount_e4 > gate.caps.test_mode.max_fin_limit_e4:
-                        raise GatewayError(
-                            E_ALLOC_CASH,
-                            f"fin_limit {cur_limit + amount_e4} exceeds test_mode.max_fin_limit_e4 "
-                            f"({gate.caps.test_mode.max_fin_limit_e4})",
-                            data={
-                                "reason": "test_mode_limit",
-                                "max_fin_limit_e4": gate.caps.test_mode.max_fin_limit_e4,
-                            },
-                        )
+                    if gate.caps.test_mode is not None:
+                        adopted_pc = adopted_outstanding_principal_e4(uow.db.conn, account_id)
+                        max_allowed_lim = checked_add_i64(adopted_pc, gate.caps.test_mode.max_fin_limit_e4)
+                        if cur_limit + amount_e4 > max_allowed_lim:
+                            raise GatewayError(
+                                E_ALLOC_CASH,
+                                f"fin_limit {cur_limit + amount_e4} exceeds adopted_principal({adopted_pc}) + "
+                                f"test_mode.max_fin_limit_e4({gate.caps.test_mode.max_fin_limit_e4})",
+                                data={
+                                    "reason": "test_mode_limit",
+                                    "adopted_principal_e4": adopted_pc,
+                                    "max_fin_limit_e4": gate.caps.test_mode.max_fin_limit_e4,
+                                },
+                            )
                     delta = amount_e4
                 else:
                     c_rows = uow.execute(
@@ -2463,6 +2501,18 @@ def check_credit_admission(
                 msg=f"owner cover insufficient for COLLATERAL_BUY: cover_after={cover_after} < 0",
             )
     elif norm.biz is OrderBiz.MARGIN_BUY:
+        if gate.caps.test_mode is not None:
+            non_adopted_pc = non_adopted_outstanding_principal_e4(conn, account_id, norm.strategy_id)
+            new_exposure = checked_add_i64(checked_add_i64(non_adopted_pc, owner_sum_h), new_res.limit_e4)
+            if new_exposure > gate.caps.test_mode.max_fin_limit_e4:
+                return CreditAdmissionDecision(
+                    ok=False,
+                    code=E_ALLOC_CASH,
+                    msg=(
+                        f"test_mode_limit: incremental financing exposure {new_exposure} exceeds "
+                        f"test_mode.max_fin_limit_e4={gate.caps.test_mode.max_fin_limit_e4}"
+                    ),
+                )
         if new_res.limit_e4 > free_limit:
             return CreditAdmissionDecision(
                 ok=False,

@@ -25,6 +25,7 @@ import {
   creditCapSourceLabel,
   creditFlowModeLabel,
   creditPreflightBlockerLabel,
+  creditSnapshotReasonLabel,
   creditSnapshotStatusLabel,
   fmtE4OrPending,
   formatEpochUs,
@@ -191,6 +192,7 @@ export function CreditEnableWizard({
   const [step, setStep] = useState<1 | 2 | 3>(initialStep);
   const [preflight, setPreflight] = useState<CreditPreflightResp | null>(initialPreflight);
   const [loadingPreflight, setLoadingPreflight] = useState(initialPreflight === null);
+  const [reconciling, setReconciling] = useState(false);
   const [preflightErr, setPreflightErr] = useState<string | null>(null);
 
   const [drafts, setDrafts] = useState<Record<string, CreditCapDraftRow>>(() =>
@@ -200,6 +202,7 @@ export function CreditEnableWizard({
   // Step 3 fields
   const [ownersText, setOwnersText] = useState("");
   const [debtOwner, setDebtOwner] = useState("");
+  const [adoptConfirmed, setAdoptConfirmed] = useState(false);
   const [feeVer, setFeeVer] = useState<string>(String(feeSchedules[0]?.fee_ver ?? ""));
   const [warnBp, setWarnBp] = useState("16000");
   const [blockBp, setBlockBp] = useState("15000");
@@ -238,6 +241,31 @@ export function CreditEnableWizard({
     }
   }, [initialPreflight, loadPreflight]);
 
+  async function handleQuickReconcile(): Promise<void> {
+    setReconciling(true);
+    setPreflightErr(null);
+    try {
+      await allocationsApi.reconcile(accountId, {
+        confirm_account_id: accountId,
+        actor: operator.trim() || "web:operator",
+      });
+      toast("已完成全量对账，正在刷新预检结果", "ok");
+      await loadPreflight();
+    } catch (err) {
+      setPreflightErr(formatStrategyError(err));
+    } finally {
+      setReconciling(false);
+    }
+  }
+
+  const existingDebt = preflight?.existing_debt;
+  const adoptCompacts = existingDebt?.compacts ?? [];
+  const adoptIds = existingDebt?.adopt_ids ?? [];
+  const requiresDebtOwner = Boolean(existingDebt?.requires_debt_owner);
+  const adoptPrincipalTotalE4 = adoptCompacts.reduce((acc, c) => acc + (c.principal_e4 ?? 0), 0);
+  const overdueCount = adoptCompacts.filter((c) => c.overdue).length;
+  const dueSoonCount = adoptCompacts.filter((c) => c.due_soon && !c.overdue).length;
+
   const parsedDays = Number.parseInt(testDays, 10);
   const computedTestExpiresUs = computeTestModeExpiresUs(parsedDays);
   const daysValid = computedTestExpiresUs !== null;
@@ -265,13 +293,17 @@ export function CreditEnableWizard({
   const bpValid =
     Number.isInteger(wBp) && Number.isInteger(bBp) && Number.isInteger(eBp) && eBp > 0 && eBp < bBp && bBp < wBp;
 
-  const debtOwnerValid = debtOwner === "" || ownerList.includes(debtOwner);
+  const debtOwnerValid = requiresDebtOwner
+    ? debtOwner !== "" && ownerList.includes(debtOwner)
+    : debtOwner === "" || ownerList.includes(debtOwner);
+  const adoptAckValid = !requiresDebtOwner || adoptConfirmed;
   const canSubmit =
     !submitting &&
     Boolean(preflight?.can_enable) &&
     builtCaps.errors.length === 0 &&
     ownerList.length > 0 &&
     debtOwnerValid &&
+    adoptAckValid &&
     bpValid &&
     testModeValid &&
     ackText.trim() === expectedAck &&
@@ -318,6 +350,7 @@ export function CreditEnableWizard({
         fee_ver: feeVer.trim() ? Number(feeVer) : null,
         caps: finalBuilt.caps,
         test_mode: testMode,
+        expected_adopt_ids: adoptIds,
         config: {
           credit: {
             warn_bp: wBp,
@@ -361,8 +394,11 @@ export function CreditEnableWizard({
           {step === 1 && (
             <>
               <div className="b10-actions">
-                <Button size="sm" type="button" onClick={() => void loadPreflight()} disabled={loadingPreflight}>
+                <Button size="sm" type="button" onClick={() => void loadPreflight()} disabled={loadingPreflight || reconciling}>
                   {loadingPreflight ? <Spinner /> : "重新预检"}
+                </Button>
+                <Button size="sm" type="button" onClick={() => void handleQuickReconcile()} disabled={reconciling || loadingPreflight}>
+                  {reconciling ? <Spinner /> : "立即全量对账"}
                 </Button>
                 {preflight && (
                   <Tag tone={preflight.can_enable ? "ok" : "danger"}>
@@ -393,7 +429,7 @@ export function CreditEnableWizard({
                       </strong>
                       <span className="b10-alloc-tile-sub mono">
                         {preflight.snapshot.reasons.length > 0
-                          ? preflight.snapshot.reasons.join(", ")
+                          ? preflight.snapshot.reasons.map(creditSnapshotReasonLabel).join("；")
                           : `快照时间 ${formatEpochUs(preflight.snapshot.t2_us)}`}
                       </span>
                     </div>
@@ -407,6 +443,59 @@ export function CreditEnableWizard({
                       </span>
                     </div>
                   </div>
+
+                  {adoptCompacts.length > 0 && (
+                    <div className="panel">
+                      <div className="panel-head">
+                        <span className="title">
+                          存量融资负债（共 {adoptCompacts.length} 笔，本金合计 {fmtE4OrPending(adoptPrincipalTotalE4)} 元 — 启用时将由债务主创世承接）
+                        </span>
+                      </div>
+                      <div className="panel-body">
+                        {(overdueCount > 0 || dueSoonCount > 0) && (
+                          <div className="banner banner-warn">
+                            存在 {overdueCount} 笔已逾期合约、{dueSoonCount} 笔临近到期合约；启用后系统将自动计入还款出口门禁（可能阻断新融资买入 27，放行卖券/直接还款 31/32）。
+                          </div>
+                        )}
+                        <div className="b10-table-scroll">
+                          <table className="b10-table b10-table-sticky">
+                            <thead>
+                              <tr>
+                                <th>合约编号</th>
+                                <th>股票代码</th>
+                                <th className="b10-num">剩余本金（元）</th>
+                                <th className="b10-num">应付利息（元）</th>
+                                <th>开仓日</th>
+                                <th>到期日</th>
+                                <th>提示</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {adoptCompacts.map((c) => (
+                                <tr key={c.compact_id}>
+                                  <td className="mono">{c.compact_id}</td>
+                                  <td className="mono">{c.symbol || "—"}</td>
+                                  <td className="mono b10-num">{fmtE4OrPending(c.principal_e4)}</td>
+                                  <td className="mono b10-num">{fmtE4OrPending(c.interest_e4)}</td>
+                                  <td className="mono">{c.open_date ?? "待核实"}</td>
+                                  <td className="mono">{c.due_date ?? "待核实"}</td>
+                                  <td>
+                                    {c.overdue ? (
+                                      <Tag tone="danger">已逾期</Tag>
+                                    ) : c.due_soon ? (
+                                      <Tag tone="warn">临近到期</Tag>
+                                    ) : (
+                                      <Tag tone="ok">正常</Tag>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {(preflight.pre_enable_external_today.orders > 0 ||
                     preflight.pre_enable_external_today.trades > 0) && (
@@ -424,6 +513,11 @@ export function CreditEnableWizard({
                           <li key={b}>{creditPreflightBlockerLabel(b)}</li>
                         ))}
                       </ul>
+                      {preflight.snapshot.reasons.length > 0 && (
+                        <div className="b10-hint">
+                          快照明细：{preflight.snapshot.reasons.map(creditSnapshotReasonLabel).join("；")}
+                        </div>
+                      )}
                     </div>
                   )}
                 </>
@@ -502,13 +596,16 @@ export function CreditEnableWizard({
                   />
                 </label>
                 <label className="b10-field">
-                  <span>单一融资债务主（debt_owner，须在成员中或留空）</span>
+                  <span>
+                    单一融资债务主（debt_owner，{requiresDebtOwner ? "存在存量负债，必选" : "须在成员中或留空"}）
+                  </span>
                   <select
                     aria-label="单一融资债务主"
                     value={debtOwner}
                     onChange={(e) => setDebtOwner(e.target.value)}
+                    required={requiresDebtOwner}
                   >
-                    <option value="">暂不指定（后续可切换）</option>
+                    <option value="">{requiresDebtOwner ? "请选择承接存量负债的债务主" : "暂不指定（后续可切换）"}</option>
                     {ownerList.map((o) => (
                       <option key={o} value={o}>
                         {o}
@@ -553,10 +650,27 @@ export function CreditEnableWizard({
                 </label>
               </div>
 
+              {requiresDebtOwner && (
+                <div className="banner banner-warn">
+                  <label className="b10-check-row">
+                    <input
+                      type="checkbox"
+                      aria-label="确认承接存量融资负债"
+                      checked={adoptConfirmed}
+                      onChange={(e) => setAdoptConfirmed(e.target.checked)}
+                    />{" "}
+                    <span>
+                      确认由「{debtOwner || "所选债务主"}」承接全部存量融资负债（共 {adoptCompacts.length} 笔，本金{" "}
+                      {fmtE4OrPending(adoptPrincipalTotalE4)} 元），并自动划入等额融资额度；担保品持仓与现金仍保留在未归属余量，启用后按需通过资金/持仓划拨分配。
+                    </span>
+                  </label>
+                </div>
+              )}
+
               {hasTest && (
                 <div className="b10-grid-2">
                   <label className="b10-field">
-                    <span>测试模式最大融资额度（元）</span>
+                    <span>测试模式新增融资额度上限（元）</span>
                     <input
                       type="text"
                       inputMode="decimal"
@@ -564,6 +678,7 @@ export function CreditEnableWizard({
                       onChange={(e) => setTestMaxFinYuan(e.target.value)}
                       required
                     />
+                    <span className="b10-hint">仅限制承接存量本金之外的新增融资敞口，存量超限仍允许启用。</span>
                   </label>
                   <label className="b10-field">
                     <span>测试模式单笔委托上限（元）</span>

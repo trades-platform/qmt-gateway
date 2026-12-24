@@ -623,6 +623,10 @@ flowchart TB
   - 信用日切按标的执行「全或无」解锁（核验 `surplus = 柜台可卖 - Σ已可卖认领 >= Σ待解锁` 才整标解锁，否则整标保持锁定并写 `ROLLOVER_UNCONFIRMED`）。
 - **管理门、撤单、接管、恢复与可观测**：
   - 额度划拨（`UNASSIGNED ↔ debt_owner`，`LIMIT_IN` 强依赖 `VALID` 快照与非空券商授信）、按原因 CAS 解阻（永不被阻断自身拦截）、换主、退役均经 `ADMIN` 锁与 CAS；`cancel_jobs` 仅撤风险递增单（`27`/`33`），绝不撤单或重发 `31`/`32`；北向 `get_allocation` 扩展可空 `credit` 子对象（`STOCK` 省略，超 `±(2^53-1)` 置 `null` 并附 `CREDIT_STALE`）；Web `/allocations` 提供纯中文融资概览、四线维保徽标、阻断解阻、成员扩展列与合约台账。
+- **SA-6 存量融资负债创世承接（非零负债启用）**：
+  - 允许在存在未结清融资合约（`kind='FIN'`）且零融券负债（`SLO_PRESENT` 仍硬阻断）的账户上直接启用 `S1` 共享分账。
+  - 在 `enable_credit_allocation` 同一 `UnitOfWork` 内，于 `alloc_accounts.state='DISABLED'` 与临时 `ADMIN` 锁保护下，通过 `tr_contract_open_terms` 的创世承接分支（`kind='RULE'` 且 `$.adopt=1`、`$.contract_key=NEW.contract_key`）将全部柜台 `FIN` 合约承接给 `debt_owner`（`margin_bp = thresholds.margin_bp_default`），并同步写入等额 `LIMIT = ΣP` 事实（保持 `free_limit = 0`、无 `DEBT_DRIFT`/`QUOTA_DRIFT`）；启用进入 `ACTIVE` 后 `CLAIM` 仍由触发器硬禁止。
+  - 请求体须携带 `expected_adopt_ids` 与实时 `VALID` 快照合约集合做 CAS（不一致报 409 `ADOPT_SET_CHANGED`）；担保品持仓与现金保留在 `UNASSIGNED` 由运维另行划拨；`TEST` 模式的 `max_fin_limit_e4` 仅约束承接之外的新增融资敞口。
 - **C5 实盘放行前置条件（VC-1…VC-12 & `flow_wm_json`）**：
   - 开启实盘 `S1` 前须在真实 Windows 大 QMT 主机完成 `VC-1…VC-12` 券商口径取证（总门 `S1_open = S0_open ∧ VC11.exclusive ∧ (VC7 ∨ VC9)`），并接入真实资金流水拉取器持续回写 `alloc_credit_gate.flow_wm_json.cutoff_us`（在流水水位生产者接入前，实时快照按设计保持 fail-closed `FLOW_GAP` 阻断）。
 

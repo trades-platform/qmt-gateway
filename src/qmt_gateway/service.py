@@ -2321,6 +2321,29 @@ class GatewayService:
             if r[0]
         ]
 
+        from qmt_gateway.core.credit_allocation import _due_cutoff_day
+        from qmt_gateway.core.strategy_registry import CreditAllocThresholds
+
+        has_non_fin = any(d.kind != "FIN" for d in raw_debts)
+        fin_debts = [d for d in raw_debts if d.kind == "FIN"]
+        seen_adopt_ids: set[str] = set()
+        unidentifiable = False
+        for d in fin_debts:
+            cid = str(d.compact_id or "").strip()
+            if (
+                not cid
+                or cid in seen_adopt_ids
+                or d.remaining_amount_e4 is None
+                or d.remaining_amount_e4 < 0
+                or d.interest_e4 is None
+                or d.interest_e4 < 0
+            ):
+                unidentifiable = True
+            else:
+                seen_adopt_ids.add(cid)
+        if (total_debt is not None and total_debt > 0) and (open_compacts is not None and open_compacts == 0):
+            unidentifiable = True
+
         blockers: list[str] = []
         if not agent_online:
             blockers.append("AGENT_OFFLINE")
@@ -2328,12 +2351,29 @@ class GatewayService:
             blockers.append(f"ALREADY_{alloc_state}")
         if not snap_res.ready:
             blockers.append("SNAPSHOT_NOT_VALID")
-        if slo_debt is not None and slo_debt != 0:
+        if (slo_debt is not None and slo_debt != 0) or has_non_fin:
             blockers.append("SLO_PRESENT")
-        if (total_debt is not None and total_debt != 0) or (open_compacts is not None and open_compacts != 0):
-            blockers.append("BROKER_DEBT_NONZERO")
+        if unidentifiable:
+            blockers.append("ADOPT_UNIDENTIFIABLE")
         if non_term > 0 or unproven > 0:
             blockers.append("ACCOUNT_NOT_IDLE")
+
+        due_cutoff = _due_cutoff_day(today, CreditAllocThresholds().due_warn_days)
+        adopt_compacts = [
+            {
+                "compact_id": str(d.compact_id or ""),
+                "symbol": d.symbol or "",
+                "principal_e4": d.remaining_amount_e4,
+                "interest_e4": d.interest_e4,
+                "open_date": d.open_date,
+                "due_date": d.due_date,
+                "due_soon": bool(d.due_date and d.due_date <= due_cutoff),
+                "overdue": bool(d.due_date and d.due_date < today),
+            }
+            for d in sorted(fin_debts, key=lambda x: str(x.compact_id or ""))
+        ]
+        adopt_ids = sorted(seen_adopt_ids)
+        requires_debt_owner = bool(fin_debts) or bool(total_debt is not None and total_debt != 0)
 
         maint_sentinel = (
             raw_asset.maintenance_ratio_bp
@@ -2397,6 +2437,12 @@ class GatewayService:
                 "gap": bool(flow_gap or flow_cutoff_us is None),
             },
             "open_orders": {"non_terminal": non_term, "unproven": unproven},
+            "existing_debt": {
+                "total_debt_e4": total_debt,
+                "compacts": adopt_compacts,
+                "adopt_ids": adopt_ids,
+                "requires_debt_owner": requires_debt_owner,
+            },
             "pre_enable_external_today": {
                 "orders": len(pre_ext_orders),
                 "trades": len(pre_ext_trades),
@@ -2415,10 +2461,10 @@ class GatewayService:
         payload: dict[str, Any],
         actor: str,
     ) -> dict[str, Any]:
-        """Enable shared CREDIT account via single atomic UoW (SA-1/SA-3/SA-5)."""
+        """Enable shared CREDIT account via single atomic UoW (SA-1/SA-3/SA-5/SA-6)."""
         from qmt_gateway.core.credit_snapshot import CreditCapabilities
 
-        self._app.router.get(account_id)
+        acct = self._app.router.get(account_id)
         req_id = str(payload.get("request_id") or "")
         if not req_id:
             raise GatewayError(E_INVALID_PARAM, "request_id is required", data={"field": "request_id"})
@@ -2430,13 +2476,30 @@ class GatewayService:
 
         preflight = self.credit_preflight_web(account_id)
         broker = preflight["broker"]
-        snap_ok = preflight["snapshot"]["status"] == "VALID"
         if "AGENT_OFFLINE" in preflight["blockers"]:
             raise GatewayError(
                 E_ACCOUNT_NOT_READY,
                 f"agent for {account_id} is offline",
                 data={"reason": "AGENT_OFFLINE"},
             )
+
+        # Validate live cached snapshot against the submitted capabilities to obtain authoritative debts for adoption
+        link = self._app.agents.current_link(acct.agent_id)
+        t1_dig, t2_dig, t2_us, flow_cutoff_us, flow_gap = self._app.cache.get_credit_sandwich_evidence(account_id)
+        snap_res = self._app.cache.build_credit_snapshot(
+            acct,
+            caps=caps,
+            expected_link_epoch=link.link_epoch if link is not None else None,
+            expected_instance_id=link.instance_id if link is not None else None,
+            t1_digest=t1_dig,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            flow_gap=flow_gap,
+        )
+        snap_ok = bool(snap_res.ready and snap_res.snapshot is not None)
+        adopt_debts = snap_res.snapshot.debts if (snap_ok and snap_res.snapshot is not None) else ()
+        snap_key = f"t2:{snap_res.snapshot.t2_us}" if (snap_ok and snap_res.snapshot is not None) else None
 
         raw_cfg = payload.get("config") or {}
         alloc_cfg = self._parse_alloc_cfg(raw_cfg) if isinstance(raw_cfg, Mapping) else AllocConfig()
@@ -2449,6 +2512,8 @@ class GatewayService:
         owners = [str(s) for s in (payload.get("owners") or [])]
         raw_do = payload.get("debt_owner")
         debt_owner = str(raw_do) if raw_do not in (None, "") else None
+        raw_exp_ids = payload.get("expected_adopt_ids")
+        expected_adopt_ids = [str(x) for x in raw_exp_ids] if isinstance(raw_exp_ids, list) else []
         account_day = str(payload.get("account_day") or self._app.clock.trading_day())
         ack_text = str(payload.get("ack_text") or "")
         note = str(payload["note"]) if payload.get("note") is not None else None
@@ -2468,6 +2533,9 @@ class GatewayService:
             broker_open_compacts=broker["open_compacts"],
             broker_slo_debt_e4=broker["slo_debt_e4"],
             snapshot_valid=snap_ok,
+            adopt_debts=adopt_debts,
+            expected_adopt_ids=expected_adopt_ids,
+            snapshot_key=snap_key,
             note=note,
         )
 

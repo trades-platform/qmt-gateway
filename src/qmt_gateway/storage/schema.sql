@@ -598,7 +598,7 @@ CREATE TRIGGER tr_contract_no_delete BEFORE DELETE ON alloc_fin_contract
 CREATE TRIGGER tr_contract_open_terms BEFORE INSERT ON alloc_fin_contract
   WHEN NEW.owner IS NOT NULL
   BEGIN
-    SELECT RAISE(ABORT, 'owned contract must come from its owner MARGIN_BUY OPEN with the sealed margin_bp, or a same-owner same-margin RENEW')
+    SELECT RAISE(ABORT, 'owned contract must come from its owner MARGIN_BUY OPEN with the sealed margin_bp, a same-owner same-margin RENEW, or genesis adoption RULE during DISABLED enable under ADMIN lock')
     WHERE NOT EXISTS (SELECT 1 FROM alloc_credit_fact f JOIN orders o ON o.order_uid = f.order_uid
                       WHERE f.fact_id = NEW.last_fact_id AND f.kind = 'OPEN' AND o.account_id = NEW.account_id
                         AND o.strategy_id = NEW.owner AND o.biz = 'MARGIN_BUY'
@@ -606,7 +606,16 @@ CREATE TRIGGER tr_contract_open_terms BEFORE INSERT ON alloc_fin_contract
       AND NOT EXISTS (SELECT 1 FROM alloc_credit_fact f JOIN alloc_fin_contract old
                         ON old.account_id = f.account_id AND old.contract_key = json_extract(f.source_json, '$.old_contract_key')
                       WHERE f.fact_id = NEW.last_fact_id AND f.kind = 'RENEW' AND old.owner = NEW.owner
-                        AND old.margin_bp = NEW.margin_bp);
+                        AND old.margin_bp = NEW.margin_bp)
+      AND NOT EXISTS (SELECT 1 FROM alloc_credit_fact f
+                        JOIN alloc_accounts a ON a.account_id = NEW.account_id
+                        JOIN alloc_credit_gate g ON g.account_id = NEW.account_id
+                        JOIN alloc_credit_lock l ON l.account_id = NEW.account_id
+                      WHERE f.fact_id = NEW.last_fact_id AND f.kind = 'RULE'
+                        AND json_extract(f.source_json, '$.adopt') = 1
+                        AND json_extract(f.source_json, '$.contract_key') = NEW.contract_key
+                        AND a.state = 'DISABLED' AND g.stage = 'S1' AND g.debt_owner = NEW.owner
+                        AND l.kind = 'ADMIN');
   END;
 CREATE TRIGGER tr_contract_owner_immutable BEFORE UPDATE OF owner, margin_bp ON alloc_fin_contract
   WHEN OLD.owner IS NOT NEW.owner OR OLD.margin_bp IS NOT NEW.margin_bp
