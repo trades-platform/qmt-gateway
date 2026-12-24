@@ -30,6 +30,10 @@
 
 图例：✔ 已实现；✘ 明确不做。北向（策略侧）不复用 §13 的草案，以 §20 为准。
 
+> **后续专题设计（R7.4，尚未编码，待按 B1–B12 分批实施）**。本文仍描述**现行实现（schema v2）**；策略配置改为数据库存储后受影响的章节已在 §11、§12、§20.10、§21.3 标注：
+> - 策略独立进程运行、Gateway 内置托管（SPM）与 Web 统管日志：[doc/strategy-runtime.md](strategy-runtime.md)
+> - 单账户多策略共享分账（`STOCK` + `CREDIT` 统一单事务模型与运行时监控）：[doc/shared-account-allocation.md](shared-account-allocation.md)
+
 Phase 1 的端到端闭环：**调用方（集成测试 / 同进程嵌入脚本）→ `GatewayService`（Python async）→ 领域与核心层 → AgentLink(TCP/npipe) → qmt_agent → 真实大 QMT**，无需任何 Web 框架或策略 SDK 即可完成下单、撤单、回报、对账、行情、事件流的全部验收（§17）。仓库不提供任何 Mock/Demo QMT 后端或模拟行情/持仓数据，涉及宿主的验收一律在真实大 QMT 上进行。
 
 ### 0.2 术语表（消歧约定）
@@ -1100,8 +1104,11 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 | `E_ORDER_TERMINAL` | 3003 | 409 | 否 | 对终态订单撤单 |
 | `E_RISK_PAUSED` | 4001 | 409 | 是（瞬时，不落库） | Kill Switch |
 | `E_RISK_RATE` / `E_RISK_CANCEL_RATE` | 4002 / 4012 | 429 | 是（瞬时，不落库） | 频率 |
+| `E_MARKET_CLOSED` | 4017 | 409 | 是（瞬时，不落库） | 非交易日、日历未知或不在申报时段 |
+| `E_TAKEOVER_PENDING` | 4018 | 409 | 是（瞬时，不落库） | 无有效接管确认或 `takeover_id` 不符 |
+| `E_RISK_DAILY_ACTIONS` | 4019 | 409 | 否（瞬时，不落库） | 当日报撤次数达上限 |
 
-**订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)。
+**订单拒绝原因码**（出现在 `OrderSnapshot.reject_code`，不是 RPC/HTTP 错误）：`E_NOT_DELIVERED`(3101)、`E_DEADLINE_EXCEEDED`(3102)、`E_QMT_EXCEPTION`(3103)、`E_QMT_REJECTED`(3104)、`E_QMT_CANCEL_FAILED`(3105，撤单结果)、`E_RECON_NOT_FOUND_EOD`(3106)、`E_MANUAL_RESOLVED`(3107)、`E_QMT_API_UNAVAILABLE`(3108)、`E_EOD_EXPIRED`(3109)，以及决策类风控与分账码 `E_RISK_BLACKLIST`(4003)、`E_RISK_NO_REF_PRICE`(4004)、`E_RISK_NOTIONAL`(4005)、`E_RISK_QTY`(4006)、`E_RISK_PRICE_BAND`(4007)、`E_RISK_DAILY_BUY`(4008)、`E_RISK_EXPOSURE`(4009)、`E_RISK_MARGIN_RATIO`(4010)、`E_RISK_OPEN_ORDERS`(4011)、`E_ALLOC_CASH`(4013)、`E_ALLOC_QTY`(4014)、`E_ALLOC_FROZEN`(4015)、`E_RISK_SELF_TRADE`(4016)。
 
 **北向专用错误码**（独立表 `constants.NB_ERROR_CODE_NUMBERS`；不并入 Gateway↔Agent 共享的 `ERROR_CODE_NUMBERS`，不进入 T-CON-08 常量一致性清单，`qmt_agent` 不感知；两表数值不相交，`T-NB-STA-01`）：
 
@@ -2743,8 +2750,81 @@ class GatewayService:
     async def start(cls, config: GatewayConfig, *, clock: Clock | None = None, allow_account_remap: bool = False,
                     auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
                     run_ticker: bool = True,
-                    account_provenance: AccountProvenance | None = None) -> "GatewayService": ...
-    async def stop(self, grace_s: float = 5.0) -> None: ...
+                    account_provenance: AccountProvenance | None = None,
+                    lifecycle_lock: DbLifecycleLock | None = None,
+                    yaml_import_plan: YamlStrategiesImportPlan | None = None,
+                    extra_principal_secrets: Iterable[str] = ()) -> "GatewayService": ...
+    async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport: ...
+    @property
+    def strategy_registry(self) -> StrategyRegistry: ...   # DB 策略与分账配置注册表（v3）
+    @property
+    def allocation(self) -> AllocationEngine: ...          # 单事务共享分账核心引擎（v3）
+    @property
+    def ops_journal(self) -> OpsJournal | None: ...        # 库外只追加操作日志（v3）
+    @property
+    def takeover(self) -> TakeoverRegistry: ...            # 接管确认注册表与下单门（v3）
+    @property
+    def cancel_jobs(self) -> CancelJobExecutor: ...        # 持久清撤执行器与停机检查（v3）
+    @property
+    def spm(self) -> StrategyProcessManager: ...           # 内置策略进程托管器（v3）
+    def begin_spm_shutdown(self) -> None: ...              # 同步停机围栏（v3）
+    def strategy_procs_overview(self) -> list[StrategyProcView]: ...  # 托管策略运行概览（v3）
+    async def start_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str) -> StrategyProcView: ...  # 启动托管策略（v3）
+    async def stop_strategy(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "manual_stop") -> StrategyProcView: ...  # 停止托管策略（v3）
+    async def restart_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str, reason: str = "restart") -> StrategyProcView: ...  # 重启托管策略（v3）
+    async def restore_last_run(self, *, actor: str, sids: Sequence[str] | None = None) -> list[str]: ...  # 一键恢复上次运行（v3）
+    async def run_auto_restore(self, *, web_ready: bool) -> list[str]: ...  # 7 项门控启动自动恢复（v3）
+    async def stop_all_strategies(self, *, grace_s: float | None = None) -> StopReport: ...  # 全部停机（v3）
+    def configure_strategy_logs(self, *, extra_secrets: Iterable[str] = ()) -> None: ...  # 策略日志附加脱敏秘钥（v3）
+    def strategy_logs_begin_shutdown(self) -> None: ...  # 策略日志 SSE 停机广播（v3）
+    async def read_strategy_logs(self, sid: str, *, stream: LogStream = "app", cursor: str | None = None, direction: LogDirection = "backward", limit: int = 200, level: str | None = None) -> dict[str, Any]: ...  # 有界分页读策略日志（v3）
+    def open_strategy_log_stream(self, sid: str, *, stream: LogStream = "app", cursor: str | None = None, level: str | None = None, poll_interval_s: float = 1.0) -> AsyncIterator[tuple[str, Any]]: ...  # 策略日志 SSE 跟随（v3）
+    def list_strategies_summary(self) -> dict[str, Any]: ...  # 策略列表与总览（v3）
+    async def strategy_full_status(self, sid: str) -> dict[str, Any]: ...  # 策略完整运行状态（v3）
+    def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]: ...  # 清撤任务列表（v3）
+    async def stop_all_managed_strategies(self, *, actor: str, reason: str = "stop_all") -> dict[str, Any]: ...  # 一键停止全部托管策略（v3）
+    async def describe_strategy_entries(self) -> dict[str, Any]: ...  # 描述可用策略入口与 Params Schema（v3）
+    async def create_strategy_web(self, *, sid: str, config: dict[str, Any], request_id: str, actor: str, publish: bool = False, note: str | None = None, display_name: str | None = None) -> dict[str, Any]: ...  # Web 新建策略（v3）
+    def set_strategy_display_name_web(self, sid: str, display_name: str | None, *, actor: str = "web:operator") -> dict[str, Any]: ...  # 更新策略显示名称（原地更新不递增 rev）
+    def get_strategy_config_web(self, sid: str) -> dict[str, Any]: ...  # 读取策略配置与版本指针（v3）
+    async def save_strategy_config_web(self, sid: str, *, config: dict[str, Any], expected_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 保存策略草稿版本（v3）
+    def list_strategy_revisions_web(self, sid: str) -> dict[str, Any]: ...  # 策略配置历史与差异（v3）
+    def rollback_strategy_config_web(self, sid: str, *, from_rev: int, expected_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 回滚创建新版本（v3）
+    def apply_strategy_config_web(self, sid: str, *, target_rev: int, expected_rev: int, expected_run_id: str | None, actor: str, reason: str | None = None, request_id: str | None = None) -> dict[str, Any]: ...  # 外部策略应用配置（v3）
+    def cancel_strategy_apply_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消切换屏障（v3）
+    def update_strategy_limits_web(self, sid: str, *, max_daily_buy_notional_e4: int | None, max_open_orders: int | None, max_consecutive_rejects: int | None, expected_limits_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 热更新策略限额（v3）
+    def update_strategy_auto_restore_web(self, sid: str, *, auto_restore: bool, expected_auto_restore_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 更新自动恢复开关（v3）
+    def issue_strategy_credential_web(self, sid: str, *, expected_credential_version: int | None, request_id: str, actor: str) -> dict[str, Any]: ...  # 签发/轮换外部口令（仅显一次，v3）
+    def revoke_strategy_credential_web(self, sid: str, *, expected_credential_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 吊销外部口令（v3）
+    def archive_strategy_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 归档策略（v3）
+    def unarchive_strategy_web(self, sid: str, *, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消归档策略（v3）
+    def list_fee_schedules_web(self) -> list[dict[str, Any]]: ...  # 费率模板列表（v3）
+    def create_fee_schedule_web(self, *, commission_ppm: int = 250, min_commission_e4: int = 50_000, stamp_duty_ppm: int = 500, transfer_fee_ppm: int = 10, request_id: str | None = None, actor: str = "web:operator") -> dict[str, Any]: ...  # 创建费率模板（v3）
+    def get_account_allocations_web(self, account_id: str) -> dict[str, Any]: ...  # 账户分账与浮盈视图（v3）
+    def list_alloc_config_revisions_web(self, account_id: str) -> list[dict[str, Any]]: ...  # 分账配置历史（v3）
+    def update_alloc_config_web(self, account_id: str, *, alloc_cfg: dict[str, Any], fee_ver: int, expected_alloc_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 更新分账参数与费率（v3）
+    async def alloc_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账资金/持仓划拨（v3）
+    async def alloc_adjust_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账人工调整（v3）
+    async def alloc_corp_action_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账公司行为（v3）
+    async def alloc_settle_order_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账订单人工核销（v3）
+    def alloc_precheck_web(self, account_id: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]: ...  # 统一 STOCK/CREDIT 启用前一次校对（v2）
+    def alloc_lifecycle_web(self, account_id: str, *, op: str, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 共享账户启停与成员管理（v3）
+    def get_restore_status(self) -> dict[str, Any]: ...  # 恢复锁核对清单状态（v3）
+    def resolve_restore_item(self, item_id: str, *, action: str, actor: str, batch_id: str | None = None, note: str | None = None) -> dict[str, Any]: ...  # 处理恢复待办（REDO/SKIP/REISSUE，v3）
+    def resolve_restore_intent(self, sid: str, client_order_id: str, *, state: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 处理未决下单意图（v3）
+    def acknowledge_restore_orphan(self, account_id: str, broker_trade_id: str, *, resolution: Literal["EXTERNAL", "ADJUSTED"] = "EXTERNAL", actor: str, note: str) -> dict[str, Any]: ...  # 恢复期确认 ORPHAN 成交（v3）
+    def unlock_restore(self, *, confirm: str, actor: str, batch_id: str | None = None) -> dict[str, Any]: ...  # 解锁恢复锁（应用目标 GLOBAL，v3）
+    def confirm_takeover(self, req: TakeoverConfirmRequest) -> TakeoverConfirmResult: ...  # 接管确认（R3 规则②，v3）
+    def safe_to_shutdown(self) -> ShutdownReadiness: ...   # 四条件安全停机检查（v3）
+    def on_strategy_session_active(self, strategy_id: str, session_id: str) -> None: ...   # 北向会话激活同步（v3）
+    def on_strategy_session_closed(self, strategy_id: str, session_id: str, *, stopping: bool = False) -> None: ...  # 北向会话断开同步（v3）
+    def bind_shutdown_grace_probe(self, probe: Callable[[], list[str]]) -> None: ...       # 绑定断线宽限期停机探针（v3）
+    def get_session_policy(self, strategy_id: str, accounts: Collection[str], *, with_config: bool = False) -> GetSessionPolicyResultDTO: ...  # 会话策略与有效日历（v3）
+    def get_allocation_view(self, ctx: CallerContext, account_id: str, *, owner: str | None = None) -> GetAllocationResultDTO: ...  # 共享分账只读视图（v3）
+    def query_orders_as_of(self, accounts: Collection[str], strategy_id: str) -> dict[str, QueryOrdersAsOfDTO]: ...  # 查单水位快照（v3）
+    def snapshot_meta(self, account_id: str, kind: Literal["asset", "positions"], max_age_ms: int) -> tuple[int | None, int | None, bool]: ...  # 快照前置采样元数据（v3）
+    def config_generation(self) -> ConfigGeneration: ...   # 当前已发布不可变配置代（v3）
+    def is_workbench_account_forbidden(self, account_id: str) -> bool: ...  # Workbench 下单禁入预检（v3）
     @property
     def bound_addresses(self) -> list[str]: ...            # Agent 链路实际监听地址
     @property
@@ -2825,8 +2905,8 @@ class GatewayService:
                                     wait_s: float = 0.0) -> DownloadJob: ...
     async def download_status(self, ctx: CallerContext, agent_id: str, job_id: str) -> DownloadJob: ...
     # 风控与运维
-    async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False) -> None: ...
-    async def resume(self, ctx: CallerContext, scope: str, scope_id: str) -> None: ...
+    async def pause(self, ctx: CallerContext, scope: str, scope_id: str, reason: str, cancel_open: bool = False, *, request_id: str | None = None) -> None: ...
+    async def resume(self, ctx: CallerContext, scope: str, scope_id: str, *, request_id: str | None = None) -> None: ...
     def risk_status(self, ctx: CallerContext) -> RiskStatus: ...
     def agents_status(self) -> list[AgentStatus]: ...
     async def diag_rpc(self, ctx: CallerContext, method: str, *, agent_id: str | None = None,
@@ -2871,6 +2951,8 @@ class GatewayService:
 ---
 
 ## 11. 配置（YAML，语言中立）
+
+> **v3 变更（R7.4，已实施 B1）**：`strategies` 段改为仅在升级时导入一次，之后策略只存数据库；加载时先分离该段，再对其余部分展开环境变量；`listeners` 非空时不再要求 `strategies` 非空。见 [doc/strategy-runtime.md](strategy-runtime.md) §9.10。
 
 ### 11.1 解析流程
 
@@ -3114,6 +3196,8 @@ timer 的注册能力位追加 `resident_timer`；`dispatch_mode` 和 hb 的 `mo
 ---
 
 ## 12. 语言中立契约（Gateway 可被 Rust 零侵入替换，RB §2.5）
+
+> **v3 变更（R7.4，已实施 B1）**：「同一份 YAML 与同一个 `gateway.db`」仍然成立，策略与分账配置的契约由 YAML 移至 v3 表与版本 JSON（只用 `INTEGER`/`TEXT`）。
 
 ### 12.1 冻结范围
 
@@ -3890,6 +3974,7 @@ systemctl start qmt-gateway
 | T-NB-ZMQ-70 | E2E | CURVE `zmq+tcp` 下单/撤单/断线补发/全量重放 + `tls://` 主通道加 CURVE `split` 行情通道端到端 | 通过 |
 | T-NB-QCH-30 | Perf | 1000 个 `split` 会话 × 300 symbol 扇出发布端 CPU ≤ 同规模 `multiplexed` | 通过 |
 | T-NB-CAT-01..06 | C | 北向只读账户目录：`01` 缺 `allow_account_catalog` 解码前 `E_FORBIDDEN`、`02` 全部 7 个管理/写门面方法不在北向表（`E_METHOD_NOT_FOUND`）、`03` 授权会话查映射与发现（掩码/无 PII/`in_scope`/排序/过滤）、`04` `in_scope=false` 账户仍禁交易与查询且只读零变更、`05` `SAFE_MODE` 照常读与非法 `status`/`agent_id` 回 `E_INVALID_PARAM`、`06` SDK 端到端往返与旧服务端 `E_METHOD_NOT_FOUND` | 通过 |
+| T-NB-STR-01..06 | C | 策略托管与分账北向增量（29→32）：`01` `get_session_policy`（含 `with_config` 脱敏投影与只读/paper 会话）、`02` `get_allocation`（自有/`observe_all`/`UNASSIGNED` 纯内存读）、`03` `confirm_takeover`（承载会话强绑定、分批 `unresolved_total`、R3 规则②与 `place_order(takeover_id)`）、`04` `query_orders`（`after_uid` 升序/`client_order_ids`/`include_unproven`/`as_of` 与旧请求逐字节一致）、`05` `get_asset`/`get_positions`（`with_req_start` 与旧请求逐字节一致）、`06` SDK 协商账户模式（`accounts=None`、`session_info`、`last_end` 与移除账户 `last_seq_map` 内部单次静默重试不改 `last_end`） | 通过 |
 
 ---
 
@@ -4697,14 +4782,14 @@ stateDiagram-v2
 
 | `m` | `p`（括号内为约束与默认值） | 类别 | Agent / 南向 | 副作用 | 结果 `p` |
 |---|---|---|---|---|---|
-| `place_order` | `account_id, client_order_id(^[A-Za-z0-9_.:-]{1,64}$), biz, symbol?, qty?(≥1), amount_e4?(≥1), price_type="LIMIT", price_e4?(≥1), protect_price_e4?(≥1), tags?(≤8 项，键值各 ≤32)` | trade | — | ✔ | `{order, ack_seq?, duplicate}` |
+| `place_order` | `account_id, client_order_id(^[A-Za-z0-9_.:-]{1,64}$), biz, symbol?, qty?(≥1), amount_e4?(≥1), price_type="LIMIT", price_e4?(≥1), protect_price_e4?(≥1), tags?(≤8 项，键值各 ≤32), takeover_id?, round?` | trade | — | ✔ | `{order, ack_seq?, duplicate}` |
 | `cancel_order` | `account_id, order_uid?(≥1), client_order_id?, client_cancel_id?`（`order_uid` 与 `client_order_id` 恰给其一） | trade·优先 | — | ✔ | `{cancel_uid, order, cancel_state, ack_seq?}` |
 | `cancel_all` | `account_id?, symbol?` | trade·优先 | — | ✔ | `{cancelled:[{order_uid, cancel_uid, cancel_state}], cancelled_count, skipped, truncated}` |
 | `get_order` | `order_uid(≥1)` | read | — | — | `{order}` |
-| `query_orders` | `account_id?, strategy_id?, symbol?, trading_day?(YYYYMMDD), states?(≤16), limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{orders}` |
+| `query_orders` | `account_id?, strategy_id?, symbol?, trading_day?(YYYYMMDD), states?(≤16), limit(1..1000)=100, offset(0..100000)=0, after_uid?(≥0), client_order_ids?(1..100 项), include_unproven=false` | read | — | — | `{orders, as_of?}` |
 | `query_trades` | `account_id?, order_uid?, strategy_id?, symbol?, trading_day?, limit(1..1000)=100, offset(0..100000)=0` | read | — | — | `{trades}` |
-| `get_asset` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{account_type, stock?, credit?}` |
-| `get_positions` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{positions}` |
+| `get_asset` | `account_id, max_age_ms(0..86400000)=1000, with_req_start=false` | read | ✔ / light | — | `{account_type, stock?, credit?, req_start_us?, link_epoch?, stale?}` |
+| `get_positions` | `account_id, max_age_ms(0..86400000)=1000, with_req_start=false` | read | ✔ / light | — | `{positions, req_start_us?, link_epoch?, stale?}` |
 | `get_debts` | `account_id, max_age_ms(0..86400000)=1000` | read | ✔ / light | — | `{debts}` |
 | `get_account_status` | `{}` | read | — | — | `{accounts:[AccountStatusDTO]}` |
 | `read_events` | `account_id, after_seq(0..2^63-1), limit(1..500)=500, owner?` | read | — | — | `{events:[{account_id, seq, pseq, own?, type, order_uid?, ts_us, payload}]}` |
@@ -4726,6 +4811,9 @@ stateDiagram-v2
 | `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
 | `get_account_mappings` | `include_revoked=false, agent_id?(1..64)` | catalog | — | — | `{mappings, server_us}` |
 | `get_discovered_accounts` | `status∈{pending,ignored,approved,all}="pending", agent_id?(1..64)` | catalog | — | — | `{agents, items, server_us}` |
+| `get_session_policy` | `with_config=false` | any | — | — | `{cancel_on_disconnect, disconnect_grace_ms, duplicate_session, takeover_required, managed, session_guard, account_modes, daily_actions_limited, effective_calendar, config_rev?, config?}` |
+| `get_allocation` | `account_id, owner?` | read | — | — | `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason?, cash_e4, reserved_cash_e4, free_cash_e4, frozen, unproven, positions, credit?}` |
+| `confirm_takeover` | `session_id(1..64), takeover_id, run_id?(1..64), basis={}, adopt_uids(≤2000)=[], unresolved(≤100)=[], unresolved_total=0, batch_seq(≥1)=1` | trade | — | ✔ | `{accepted, reason?, takeover_id, round, missing_uids, missing_count, intents, collected_unresolved, unresolved_total, replayed}` |
 
 - **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`，`catalog` 需 `allow_account_catalog`——三者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。`catalog` 类严格只读，且仅作用于两个目录方法（`AccountMappingDTO`/`DiscoveredAccountDTO`/`DiscoveryAgentDTO` 允许 `agent_id` 作为目录控制面关联键的唯一窄豁免，资金号一律掩码，不含操作者/IP/UA/备注/他策略 id）；`catalog` 能力不扩大 `allowed_accounts`，对 `in_scope=false` 账户的交易或资金/持仓/事件查询仍返回 `E_FORBIDDEN`。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
 - **字符串参数**：`account_id` 匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`，`strategy_id`/`owner` 匹配策略正则，`symbol` 1–32 字符；越界一律 `E_INVALID_PARAM{field}`。
@@ -4798,6 +4886,8 @@ stateDiagram-v2
 ```
 
 ### 20.10 断线策略、配置与运行时
+
+> **v3 变更（R7.4，已实施 B1）**：本节「当前配置」指数据库中已发布的 `effective_rev`；移除账户须先清空该账户的在途委托（[doc/strategy-runtime.md](strategy-runtime.md) §9.4）。
 
 **断线策略（`northbound/policy.py`，D15）**：`DisconnectPolicy` 为每个策略维护一个状态机（`policy.state(sid)` ∈ `idle`/`active`/`grace`/`startup_grace`/`offline`/`decided`），全部钩子同步执行，只经门面 `cancel_orders_on_disconnect`、`open_order_counts_by_strategy`、`emit_alert` 访问核心。Hub 的调用点：`commit_handoff` 首步 `settle_expired(sid, now)`（D12 提交点读取的同一 `now`，先于驱逐旧会话与激活新会话）；`activate` 末尾 `on_session_active(sid, now)`；`on_disconnect` 对最后一个 `ACTIVE` 会话调用 `on_session_closed(session, now)`（Hub 已保证 `terminal_kind ∈ {normal, revoked}`、未在停机、该策略已无 `ACTIVE` 会话，策略侧再复核一次）；`tick()` 第 4 步 `tick(now)`；`begin_shutdown()`；运行时在开放准入前一刻以同一 `now` 调用 `arm_startup_grace(now)` 与 `open_admission(now)`。
 
@@ -5078,7 +5168,7 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 1. **未映射账户 fail-closed 语义不变**：§4.4.3 校验与 `auth_fail` 原样不变；发现表不参与 `AccountRouter`、`AccountCache`、`OMS`、`Reconciler`、`GET /api/v1/accounts` 或北向路径；审批后**不热改**运行期拓扑，须重启 Gateway 后生效。
 2. **账户类型不得默认信任上报值**：`approve` 接口强制要求必填无默认的 `account_type` 与 `confirm_account_type` 且两者一致；与 `reported_types` 不同须显式传 `ack_type_mismatch=true`。
 3. **审批/忽略/修改/撤销全量落审计**：均在同一 `UnitOfWork` 中写入 `audit_log`（`actor = web:workbench:<operator>`，含 `client_ip`、`user_agent`、前后值与 `type_override`）；`db.safe_mode` 时一律返回 `503 E_SAFE_MODE` 拒绝变更。
-4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。
+4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。（v3 变更，R7.4 已实施 B1：策略配置仅 Web 门面可修改，北向仍不可；账户审批仍不自动授权任何策略，第 1 条的账户映射重启约束不变。）
 
 ### 21.4 运维窗口说明（R11）
 
