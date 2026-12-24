@@ -12,7 +12,7 @@ EnvironmentFile=/etc/qgw/gateway.env
 ExecStart=/opt/qmt-gateway/.venv/bin/python -m qmt_gateway -c /etc/qgw/gateway.yaml
 Restart=on-failure
 RestartSec=3
-TimeoutStopSec=15
+TimeoutStopSec=45
 LimitNOFILE=65536
 UMask=0077
 

@@ -1835,6 +1835,83 @@ def _nb_rpc_examples(sm: dict[str, Any]) -> dict[str, tuple[msgspec.Struct, msgs
                 server_us=NB_TS_US + 7,
             ),
         ),
+        "get_session_policy": (
+            nbw.GetSessionPolicyParams(with_config=False),
+            nbw.GetSessionPolicyResultDTO(
+                cancel_on_disconnect=True,
+                disconnect_grace_ms=30000,
+                duplicate_session="reject",
+                takeover_required=True,
+                managed=False,
+                session_guard="off",
+                account_modes={
+                    "htsc_stock_01": nbw.AccountPolicyDTO(
+                        mode="shared",
+                        self_trade=True,
+                        daily_actions_limited=False,
+                    )
+                },
+                daily_actions_limited={"htsc_stock_01": False},
+                effective_calendar=nbw.EffectiveCalendarDTO(
+                    trading_day="20260410",
+                    is_trading_day=True,
+                    order_windows=["09:15-11:30", "13:00-15:00"],
+                    no_cancel_windows=["09:20-09:25", "14:57-15:00"],
+                    ts_us=NB_TS_US + 8,
+                ),
+                config_rev=1,
+            ),
+        ),
+        "get_allocation": (
+            nbw.GetAllocationParams(account_id="htsc_stock_01"),
+            nbw.GetAllocationResultDTO(
+                account_id="htsc_stock_01",
+                owner="alpha1",
+                owner_version=2,
+                owner_seq=10,
+                ts_us=NB_TS_US + 9,
+                account_day="20260410",
+                ready=True,
+                cash_e4=1_000_000_000,
+                reserved_cash_e4=10_000_000,
+                free_cash_e4=990_000_000,
+                frozen=[],
+                unproven=[],
+                positions=[
+                    nbw.AllocPositionDTO(
+                        symbol="600000.SH",
+                        total_qty=1000,
+                        sellable_qty=1000,
+                        reserved_sell_qty=0,
+                        free_sellable_qty=1000,
+                        cost_e4=100_000_000,
+                    )
+                ],
+            ),
+        ),
+        "confirm_takeover": (
+            nbw.ConfirmTakeoverParams(
+                session_id="s-0123456789abcdef",
+                takeover_id="tk-round-1",
+                run_id="run-1",
+                basis={"effective_rev": 1, "owner_seq": {"htsc_stock_01": 10}},
+                adopt_uids=[101],
+                unresolved=[],
+                unresolved_total=0,
+                batch_seq=1,
+            ),
+            nbw.ConfirmTakeoverResultDTO(
+                accepted=True,
+                takeover_id="tk-round-1",
+                round=1,
+                missing_uids=[],
+                missing_count=0,
+                intents=[],
+                collected_unresolved=0,
+                unresolved_total=0,
+                replayed=False,
+            ),
+        ),
     }
 
 
