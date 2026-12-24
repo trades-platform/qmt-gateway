@@ -129,6 +129,7 @@ class Reconciler:
         self.runs_total: dict[tuple[str, str], int] = {}
         self.last_changed_items: int = 0
         self.last_query_params: list[dict[str, Any]] = []
+        self._prev_credit_debts: dict[str, tuple[Any, ...]] = {}
 
         self._trading_windows: list[tuple[int, int]] = []
         for rng in config.recon.trading_hours:
@@ -548,15 +549,19 @@ class Reconciler:
 
         if full:
             try:
-                t1_dig: str | None = None
-                if acct.account_type is AccountType.CREDIT:
-                    from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
-
-                    t1_dig = compute_credit_sandwich_digest(raw_orders, raw_trades)
                 await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
-                if acct.account_type is AccountType.CREDIT and t1_dig is not None:
-                    await self._record_credit_sandwich_t2(acct, link=link, t1_digest=t1_dig)
-                self._run_alloc_post_snapshot_checks(acct, today)
+                if acct.account_type is AccountType.CREDIT:
+                    # X1: capture real T1/T2 + compacts + cash sandwich for ALL CREDIT accounts (incl. DISABLED/no-gate)
+                    await self._record_credit_sandwich_t2(
+                        acct,
+                        link=link,
+                        t1_orders=raw_orders,
+                        t1_trades=raw_trades,
+                        t1_us=started_us,
+                    )
+                self._run_alloc_post_snapshot_checks(
+                    acct, today, raw_orders=raw_orders, raw_trades=raw_trades
+                )
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
 
@@ -905,8 +910,15 @@ class Reconciler:
 
     # ---- Scheduled Ticker Checks (T2, T3, T4, Rollover, WAL Checkpoint) ----
 
-    def _run_alloc_post_snapshot_checks(self, acct: AccountRef, today: str) -> None:
-        """After a complete snapshot refresh on an ACTIVE shared account: rollover (if trading day) + drift check."""
+    def _run_alloc_post_snapshot_checks(
+        self,
+        acct: AccountRef,
+        today: str,
+        *,
+        raw_orders: list[BrokerOrderDTO] | None = None,
+        raw_trades: list[BrokerTradeDTO] | None = None,
+    ) -> None:
+        """After a complete snapshot refresh on an ACTIVE shared account: rollover, drift, and CREDIT checks."""
         if self.allocation is None or self.strategy_registry is None:
             return
         aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
@@ -927,6 +939,167 @@ class Reconciler:
             self.allocation.evaluate_drift(acct.account_id, phys_snap)
         except Exception as exc:
             log.warning("allocation drift evaluation failed for %s: %s", acct.account_id, exc)
+        if aa.account_type == "CREDIT":
+            try:
+                self._run_credit_post_snapshot_checks(
+                    acct, today=today, raw_orders=raw_orders or [], raw_trades=raw_trades or []
+                )
+            except Exception as exc:
+                log.warning("credit post-snapshot checks failed for %s: %s", acct.account_id, exc)
+
+    def _run_credit_post_snapshot_checks(
+        self,
+        acct: AccountRef,
+        *,
+        today: str,
+        raw_orders: list[BrokerOrderDTO],
+        raw_trades: list[BrokerTradeDTO],
+    ) -> None:
+        """Run shared-CREDIT external activity, SLO, DEBT_DRIFT, and QUOTA_DRIFT checks (ACTIVE CREDIT only)."""
+        from qmt_gateway.core.credit_allocation import (
+            derive_credit_unassigned,
+            load_acknowledged_credit_externals,
+            load_credit_gate,
+            record_credit_block_in_uow,
+        )
+        from qmt_gateway.core.credit_snapshot import (
+            _CREDIT_SLO_OPS,
+            _contains_forced_liq_marker,
+            compute_own_cash_e4,
+            detect_credit_external_signals,
+        )
+
+        aid = acct.account_id
+        gate = load_credit_gate(self.db.conn, aid)
+        if gate is None or not gate.caps.credit_enabled:
+            return
+        now_us = self._clock.now_us()
+        link = self.agents.current_link(acct.agent_id)
+        t1_dig, t2_dig, t2_us, flow_cutoff_us, flow_gap = self.cache.get_credit_sandwich_evidence(aid)
+        snap_res = self.cache.build_credit_snapshot(
+            acct,
+            caps=gate.caps,
+            expected_link_epoch=link.link_epoch if link is not None else None,
+            expected_instance_id=link.instance_id if link is not None else None,
+            t1_digest=t1_dig,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=flow_cutoff_us,
+            flow_gap=flow_gap,
+        )
+        cur_asset, cur_debts_ev, _req_us, _deg, _bad, _ph = self.cache.credit_snapshot_inputs(aid)
+        cur_debts = tuple(ev.debt for ev in cur_debts_ev)
+        prev_debts = self._prev_credit_debts.get(aid, ())
+        known_tags = frozenset(o.broker_tag for o in self.oms.orders.values() if o.account_id == aid and o.broker_tag)
+        ack_order_ids, ack_trade_ids = load_acknowledged_credit_externals(self.db.conn, aid, today)
+        eff_orders = [
+            o
+            for o in raw_orders
+            if (clean_sysid(o.order_sys_id) or "") not in ack_order_ids
+            or (o.broker_op_type if o.broker_op_type is not None else o.op_type) in _CREDIT_SLO_OPS
+            or _contains_forced_liq_marker(o.op_name, o.cancel_info, o.remark) is not None
+        ]
+        eff_trades = [
+            t
+            for t in raw_trades
+            if t.trade_id not in ack_trade_ids
+            or (t.broker_op_type if t.broker_op_type is not None else t.op_type) in _CREDIT_SLO_OPS
+            or _contains_forced_liq_marker(t.op_name, t.remark) is not None
+        ]
+        known_open_ids = frozenset(
+            str(r[0])
+            for r in self.db.conn.execute(
+                "SELECT contract_key FROM alloc_fin_contract WHERE account_id = ?",
+                (aid,),
+            ).fetchall()
+        )
+        known_closed_ids = frozenset(
+            str(r[0])
+            for r in self.db.conn.execute(
+                "SELECT contract_key FROM alloc_fin_contract WHERE account_id = ? AND state = 'CLOSED'",
+                (aid,),
+            ).fetchall()
+        )
+        signals = detect_credit_external_signals(
+            aid,
+            orders=eff_orders,
+            trades=eff_trades,
+            known_broker_tags=known_tags,
+            prev_debts=prev_debts,
+            cur_debts=cur_debts,
+            known_open_fact_ids=known_open_ids,
+            known_close_or_renew_ids=known_closed_ids,
+            asset=cur_asset,
+        )
+        all_signals = list(snap_res.signals) + list(signals)
+
+        blocks_to_write: list[tuple[str, str, str, str, str]] = []
+        for sig in all_signals:
+            if sig.kind == "SLO_DEBT_PRESENT":
+                blocks_to_write.append(("SLO_PRESENT", "*", "MANUAL", '["TRADE"]', f"slo:{now_us}"))
+            elif sig.kind == "FORCED_LIQUIDATION":
+                blocks_to_write.append(
+                    ("FORCED_LIQUIDATION", "*", "MANUAL", '["TRADE","TRANSFER_OUT","LIMIT_IN"]', f"fliq:{now_us}")
+                )
+            elif sig.kind in (
+                "EXTERNAL_CREDIT_ACTIVITY",
+                "NET_ZERO_DEBT_SWAP",
+                "UNEXPLAINED_CONTRACT_DISAPPEARANCE",
+            ):
+                blocks_to_write.append(("EXTERNAL_ACTIVITY", "*", "MANUAL", '["TRADE"]', f"ext:{sig.kind}:{now_us}"))
+
+        if snap_res.ready and snap_res.snapshot is not None:
+            snap = snap_res.snapshot
+            self._prev_credit_debts[aid] = snap.debts
+            own_rows = self.db.conn.execute(
+                "SELECT cash_e4, fin_limit_e4 FROM alloc_owners WHERE account_id = ?",
+                (aid,),
+            ).fetchall()
+            proj_open = {
+                str(r[0])
+                for r in self.db.conn.execute(
+                    "SELECT contract_key FROM alloc_fin_contract WHERE account_id = ? AND state <> 'CLOSED'",
+                    (aid,),
+                ).fetchall()
+            }
+            u_view = derive_credit_unassigned(
+                own_cash_e4=compute_own_cash_e4(snap.asset, gate.caps, now_us=now_us),
+                owner_cash_e4s=[int(r[0]) for r in own_rows],
+                fin_quota_max_e4=snap.asset.fin_quota_max_e4,
+                owner_limit_e4s=[int(r[1]) for r in own_rows],
+                external_contracts=(),
+                broker_open_compact_ids=snap.open_compact_ids,
+                projected_open_compact_ids=proj_open,
+            )
+            if u_view.missing_broker_contracts:
+                blocks_to_write.append(
+                    (
+                        "DEBT_DRIFT",
+                        "*",
+                        "MANUAL",
+                        '["TRADE"]',
+                        f"missing:{','.join(u_view.missing_broker_contracts)}",
+                    )
+                )
+            if u_view.u_limit_e4 is not None and u_view.u_limit_e4 < 0:
+                blocks_to_write.append(
+                    ("QUOTA_DRIFT", "*", "TRANSIENT", '["LIMIT_IN","27"]', f"u_limit:{u_view.u_limit_e4}")
+                )
+
+        if blocks_to_write:
+            with UnitOfWork(self.db) as uow:
+                for reason, scope_key, severity, ops_json, ev_key in blocks_to_write:
+                    record_credit_block_in_uow(
+                        uow,
+                        account_id=aid,
+                        reason=reason,
+                        scope_key=scope_key,
+                        severity=severity,
+                        blocked_ops_json=ops_json,
+                        evidence_key=ev_key,
+                        actor="system:reconciler",
+                        ts_us=now_us,
+                    )
 
     async def _refresh_alloc_snapshot(self, acct: AccountRef) -> None:
         """Periodic snapshot refresh + post-snapshot drift/rollover for an ACTIVE shared account (§6.1)."""
@@ -941,18 +1114,25 @@ class Reconciler:
                 link = self.agents.current_link(acct.agent_id)
                 if link is None or link.session.closed:
                     return
-                t1_dig: str | None = None
-                if acct.account_type is AccountType.CREDIT and self._is_credit_shared_enabled(aid):
-                    from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
-
+                t1_orders: list[BrokerOrderDTO] = []
+                t1_trades: list[BrokerTradeDTO] = []
+                t1_us = self._clock.now_us()
+                if acct.account_type is AccountType.CREDIT:
                     t1_orders, t1_trades, _ = await self._query_orders_trades_chunked(
                         link, acct, "credit_t1", only_tags=None
                     )
-                    t1_dig = compute_credit_sandwich_digest(t1_orders, t1_trades)
                 await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
-                if t1_dig is not None:
-                    await self._record_credit_sandwich_t2(acct, link=link, t1_digest=t1_dig)
-                self._run_alloc_post_snapshot_checks(acct, self._clock.trading_day())
+                if acct.account_type is AccountType.CREDIT:
+                    await self._record_credit_sandwich_t2(
+                        acct,
+                        link=link,
+                        t1_orders=t1_orders,
+                        t1_trades=t1_trades,
+                        t1_us=t1_us,
+                    )
+                self._run_alloc_post_snapshot_checks(
+                    acct, self._clock.trading_day(), raw_orders=t1_orders, raw_trades=t1_trades
+                )
         except Exception as exc:
             log.warning("shared-account snapshot refresh failed for %s: %s", aid, exc)
         finally:
@@ -969,42 +1149,175 @@ class Reconciler:
         acct: AccountRef,
         *,
         link: AgentLink,
-        t1_digest: str,
+        t1_orders: list[BrokerOrderDTO],
+        t1_trades: list[BrokerTradeDTO],
+        t1_us: int,
     ) -> None:
-        """Capture real T2 orders/trades digest after CREDIT snapshot refresh (only when credit_enabled)."""
-        if not self._is_credit_shared_enabled(acct.account_id):
-            return
+        """Capture real T2 orders+trades+compacts+cash digest for ALL CREDIT accounts (X1, C1, SA-2).
+
+        - Uninitialized / DISABLED / no-gate CREDIT accounts: record evidence & cutoff in memory ONLY
+          (never writes ``alloc_credit_gate`` or ``alloc_credit_block``; unblocks preflight liveness!).
+        - Active gated CREDIT accounts (``credit_enabled=true``): monotonically advance ``flow_wm_json``
+          and ``snapshot_key`` ONLY on VALID matched sandwich under ``flow_mode='snapshot_diff'``.
+        """
         import json as _json
 
-        from qmt_gateway.core.account_cache import compute_credit_sandwich_digest
+        from qmt_gateway.core.account_cache import compute_credit_sandwich_digest, compute_credit_snapshot_key
+        from qmt_gateway.core.credit_allocation import load_credit_gate, record_credit_block_in_uow
+        from qmt_gateway.core.strategy_registry import canonical_json
 
+        aid = acct.account_id
+        asset1, debts1, req_start_us, degraded1, bad_rows1, placeholder1 = self.cache.credit_snapshot_inputs(aid)
+        snap1_complete = (
+            asset1 is not None
+            and req_start_us > 0
+            and not degraded1
+            and bad_rows1 == 0
+            and not placeholder1
+            and t1_us <= req_start_us
+        )
+
+        t1_dig = compute_credit_sandwich_digest(t1_orders, t1_trades, asset=asset1, debts=debts1)
         t2_orders, t2_trades, _ = await self._query_orders_trades_chunked(
             link, acct, "credit_t2", only_tags=None
         )
-        t2_dig = compute_credit_sandwich_digest(t2_orders, t2_trades)
+        asset2, debts2, t2_acc_ok = await self.cache.query_credit_t2_account_raw(acct)
         t2_us = self._clock.now_us()
-        flow_cutoff_us: int | None = None
+        t2_dig = compute_credit_sandwich_digest(
+            t2_orders,
+            t2_trades,
+            asset=asset2 if t2_acc_ok else None,
+            debts=debts2 if t2_acc_ok else None,
+        )
+        matched = snap1_complete and t2_acc_ok and (t1_dig == t2_dig) and (req_start_us <= t2_us)
+
+        gate = load_credit_gate(self.db.conn, aid)
+        if gate is None or not gate.caps.credit_enabled:
+            # X1: memory-only sandwich evidence for DISABLED / uninitialized CREDIT accounts (preflight!)
+            self.cache.record_credit_sandwich_evidence(
+                aid,
+                t1_digest=t1_dig,
+                t2_digest=t2_dig,
+                t1_us=t1_us,
+                t2_us=t2_us,
+                flow_cutoff_us=t2_us if matched else None,
+                flow_gap=not matched,
+                link_epoch=link.link_epoch,
+                instance_id=link.instance_id,
+            )
+            return
+
+        # Active gated CREDIT account: check existing monotonic flow watermark
+        prev_cutoff_us: int | None = None
         wm_row = self.db.conn.execute(
             "SELECT flow_wm_json FROM alloc_credit_gate WHERE account_id = ?",
-            (acct.account_id,),
+            (aid,),
         ).fetchone()
         if wm_row is not None and wm_row[0]:
             try:
                 wm_obj = _json.loads(str(wm_row[0]))
                 raw_cut = wm_obj.get("cutoff_us") if isinstance(wm_obj, dict) else None
                 if isinstance(raw_cut, int) and not isinstance(raw_cut, bool):
-                    flow_cutoff_us = raw_cut
+                    prev_cutoff_us = raw_cut
             except Exception:
-                flow_cutoff_us = None
+                prev_cutoff_us = None
+
+        flow_mode = gate.caps.active_flow_mode(t2_us)
+        if not matched:
+            self.cache.record_credit_sandwich_evidence(
+                aid,
+                t1_digest=t1_dig,
+                t2_digest=t2_dig,
+                t1_us=t1_us,
+                t2_us=t2_us,
+                flow_cutoff_us=prev_cutoff_us,
+                flow_gap=(not snap1_complete or not t2_acc_ok),
+                link_epoch=link.link_epoch,
+                instance_id=link.instance_id,
+            )
+            return
+
+        if flow_mode != "snapshot_diff":
+            self.cache.record_credit_sandwich_evidence(
+                aid,
+                t1_digest=t1_dig,
+                t2_digest=t2_dig,
+                t1_us=t1_us,
+                t2_us=t2_us,
+                flow_cutoff_us=prev_cutoff_us,
+                flow_gap=prev_cutoff_us is None or prev_cutoff_us < t2_us,
+                link_epoch=link.link_epoch,
+                instance_id=link.instance_id,
+            )
+            return
+
+        # Monotonicity guard: NEVER move cutoff_us backwards
+        if prev_cutoff_us is not None and t2_us < prev_cutoff_us:
+            self.cache.record_credit_sandwich_evidence(
+                aid,
+                t1_digest=t1_dig,
+                t2_digest=t2_dig,
+                t1_us=t1_us,
+                t2_us=t2_us,
+                flow_cutoff_us=prev_cutoff_us,
+                flow_gap=True,
+                link_epoch=link.link_epoch,
+                instance_id=link.instance_id,
+            )
+            with UnitOfWork(self.db) as uow:
+                record_credit_block_in_uow(
+                    uow,
+                    account_id=aid,
+                    reason="FLOW_GAP",
+                    scope_key="*",
+                    severity="TRANSIENT",
+                    blocked_ops_json='["TRADE"]',
+                    evidence_key=f"cutoff_regression:{t2_us}<{prev_cutoff_us}",
+                    actor="system:reconciler",
+                    ts_us=self._clock.now_us(),
+                )
+            return
+
         self.cache.record_credit_sandwich_evidence(
-            acct.account_id,
-            t1_digest=t1_digest,
+            aid,
+            t1_digest=t1_dig,
             t2_digest=t2_dig,
+            t1_us=t1_us,
             t2_us=t2_us,
-            flow_cutoff_us=flow_cutoff_us,
+            flow_cutoff_us=t2_us,
+            flow_gap=False,
             link_epoch=link.link_epoch,
             instance_id=link.instance_id,
         )
+        snap_res = self.cache.build_credit_snapshot(
+            acct,
+            caps=gate.caps,
+            expected_link_epoch=link.link_epoch,
+            expected_instance_id=link.instance_id,
+            t1_digest=t1_dig,
+            t2_digest=t2_dig,
+            t2_us=t2_us,
+            flow_cutoff_us=t2_us,
+            flow_gap=False,
+        )
+        if snap_res.ready:
+            wm_payload = {
+                "mode": "snapshot_diff",
+                "cutoff_us": t2_us,
+                "caps_version": gate.caps_version,
+                "streams": {
+                    "orders_trades": t2_us,
+                    "compacts": req_start_us,
+                    "cash": None,
+                },
+            }
+            new_snap_key = compute_credit_snapshot_key(t2_dig, req_start_us, link.link_epoch, link.instance_id)
+            with UnitOfWork(self.db) as uow:
+                uow.execute(
+                    "UPDATE alloc_credit_gate SET flow_wm_json = ?, snapshot_key = ? "
+                    "WHERE account_id = ? AND caps_version = ?",
+                    (canonical_json(wm_payload), new_snap_key, aid, gate.caps_version),
+                )
 
     def _in_trading_hours(self) -> bool:
         dt = self._clock.now_dt()

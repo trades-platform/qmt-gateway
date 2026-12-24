@@ -1112,7 +1112,34 @@ class AllocationEngine:
         ts_us = now_us if now_us is not None else self._clock.now_us()
         owners = self.list_owners(account_id)
         positions = self.list_positions(account_id)
-        uv = derive_unassigned(owners, positions, snap)
+        # A2: STOCK uses avail+frozen unchanged; CREDIT uses verified caps.cash_formula (None => unknown cash)
+        at_row = self.db.conn.execute(
+            "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        eff_cf: str | None = None
+        credit_cf_missing = False
+        if at_row is not None and str(at_row[0]) == "CREDIT":
+            from qmt_gateway.core.credit_allocation import load_credit_gate
+
+            gate = load_credit_gate(self.db.conn, account_id)
+            eff_cf = gate.caps.active_cash_formula(ts_us) if gate is not None else None
+            if eff_cf is None:
+                credit_cf_missing = True
+        if credit_cf_missing:
+            uv = derive_unassigned(
+                owners,
+                positions,
+                PhysicalSnapshot(
+                    account_id=snap.account_id,
+                    req_start_us=snap.req_start_us,
+                    available_cash_e4=None,
+                    frozen_cash_e4=None,
+                    positions=snap.positions,
+                ),
+            )
+        else:
+            uv = derive_unassigned(owners, positions, snap, cash_formula=eff_cf)
         open_buy_res = self.total_open_buy_reserve_e4(account_id)
         open_sell_by_sym = self.total_open_sell_reserve_by_symbol(account_id)
         tol = acfg.cash_drift_tolerance_e4

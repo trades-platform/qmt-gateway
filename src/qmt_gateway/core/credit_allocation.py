@@ -1295,6 +1295,16 @@ class CreditLedgerEngine:
                         f"credit block ({reason}, {scope_key}) not found on {account_id}",
                         data={"reason": reason, "scope_key": scope_key},
                     )
+                # H1: when explicitly unblocking EXTERNAL_ACTIVITY, acknowledge all currently observed same-day
+                # external broker orders/trades so unchanged rows do NOT re-fire EXTERNAL_ACTIVITY every 60s.
+                if reason == "EXTERNAL_ACTIVITY":
+                    day_row = uow.execute(
+                        "SELECT account_day FROM alloc_accounts WHERE account_id = ?",
+                        (account_id,),
+                    ).fetchone()
+                    ack_day = str(day_row[0]) if (day_row is not None and day_row[0]) else ""
+                    if ack_day:
+                        snapshot_current_external_ids_in_uow(uow, account_id, ack_day)
                 new_gate = load_credit_gate(uow.db.conn, account_id)
                 result: dict[str, Any] = {
                     "account_id": account_id,
@@ -1693,6 +1703,75 @@ def check_credit_blocks(
         if "TRADE" in ops or biz_code in ops:
             return False, f"credit blocked by {reason}({scope_key}): {ops}"
     return True, None
+
+
+def load_acknowledged_credit_externals(
+    conn: sqlite3.Connection, account_id: str, trading_day: str
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Load acknowledged pre-enable / post-unblock external ``(order_ids, trade_ids)`` for ``(account_id, day)``."""
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?",
+        (f"credit_ext_ack:{account_id}:{trading_day}",),
+    ).fetchone()
+    if row is None or not row[0]:
+        return frozenset(), frozenset()
+    try:
+        obj = json.loads(str(row[0]))
+    except Exception:
+        return frozenset(), frozenset()
+    if not isinstance(obj, dict):
+        return frozenset(), frozenset()
+    oids = frozenset(str(x) for x in (obj.get("order_ids") or []) if isinstance(x, str) and x)
+    tids = frozenset(str(x) for x in (obj.get("trade_ids") or []) if isinstance(x, str) and x)
+    return oids, tids
+
+
+def record_acknowledged_credit_externals_in_uow(
+    uow: UnitOfWork,
+    account_id: str,
+    trading_day: str,
+    *,
+    order_ids: Iterable[str] = (),
+    trade_ids: Iterable[str] = (),
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Idempotently union acknowledged external ``order_ids`` / ``trade_ids`` into ``meta`` inside caller's UoW."""
+    key = f"credit_ext_ack:{account_id}:{trading_day}"
+    old_o, old_t = load_acknowledged_credit_externals(uow.db.conn, account_id, trading_day)
+    new_o = old_o | frozenset(str(x) for x in order_ids if x)
+    new_t = old_t | frozenset(str(x) for x in trade_ids if x)
+    if new_o or new_t:
+        uow.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, canonical_json({"order_ids": sorted(new_o), "trade_ids": sorted(new_t)})),
+        )
+    return new_o, new_t
+
+
+def snapshot_current_external_ids_in_uow(
+    uow: UnitOfWork, account_id: str, trading_day: str
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Snapshot all currently observed same-day external broker order & trade IDs into the acknowledged baseline."""
+    ext_oids = [
+        str(r[0])
+        for r in uow.execute(
+            "SELECT broker_order_id FROM broker_orders_external WHERE account_id = ? AND trading_day = ?",
+            (account_id, trading_day),
+        ).fetchall()
+        if r[0]
+    ]
+    ext_tids = [
+        str(r[0])
+        for r in uow.execute(
+            "SELECT broker_trade_id FROM trades "
+            "WHERE account_id = ? AND trading_day = ? AND link_state IN ('EXTERNAL','ORPHAN')",
+            (account_id, trading_day),
+        ).fetchall()
+        if r[0]
+    ]
+    return record_acknowledged_credit_externals_in_uow(
+        uow, account_id, trading_day, order_ids=ext_oids, trade_ids=ext_tids
+    )
 
 
 def record_credit_block_in_uow(

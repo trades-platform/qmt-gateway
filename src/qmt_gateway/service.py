@@ -2267,6 +2267,26 @@ class GatewayService:
 
         non_term = sum(1 for o in self._app.oms.orders.values() if o.account_id == account_id and not o.is_terminal)
         unproven = sum(1 for o in self._app.oms.orders.values() if o.account_id == account_id and o.unproven_qty > 0)
+        today = self._app.clock.trading_day()
+        pre_ext_orders = [
+            str(r[0])
+            for r in self._app.db.conn.execute(
+                "SELECT broker_order_id FROM broker_orders_external "
+                "WHERE account_id = ? AND trading_day = ? ORDER BY broker_order_id ASC",
+                (account_id, today),
+            ).fetchall()
+            if r[0]
+        ]
+        pre_ext_trades = [
+            str(r[0])
+            for r in self._app.db.conn.execute(
+                "SELECT broker_trade_id FROM trades "
+                "WHERE account_id = ? AND trading_day = ? AND link_state IN ('EXTERNAL','ORPHAN') "
+                "ORDER BY broker_trade_id ASC",
+                (account_id, today),
+            ).fetchall()
+            if r[0]
+        ]
 
         blockers: list[str] = []
         if not agent_online:
@@ -2344,6 +2364,12 @@ class GatewayService:
                 "gap": bool(flow_gap or flow_cutoff_us is None),
             },
             "open_orders": {"non_terminal": non_term, "unproven": unproven},
+            "pre_enable_external_today": {
+                "orders": len(pre_ext_orders),
+                "trades": len(pre_ext_trades),
+                "order_ids": pre_ext_orders,
+                "trade_ids": pre_ext_trades,
+            },
             "suggested_caps": suggested_caps,
             "blockers": blockers,
             "can_enable": len(blockers) == 0,
@@ -2861,7 +2887,34 @@ class GatewayService:
                     positions=[],
                     credit=self._build_nb_credit_dto(account_id, UNASSIGNED_OWNER, aa),
                 )
-            uv = derive_unassigned(alloc.list_owners(account_id), alloc.list_positions(account_id), phys_snap)
+            # A2: STOCK uses avail+frozen unchanged; CREDIT uses verified caps.cash_formula
+            eff_cf_nb: str | None = None
+            if aa.account_type == "CREDIT":
+                from qmt_gateway.core.credit_allocation import load_credit_gate
+
+                g_nb = load_credit_gate(conn, account_id)
+                eff_cf_nb = g_nb.caps.active_cash_formula(now_us) if g_nb is not None else None
+                if eff_cf_nb is None:
+                    uv = derive_unassigned(
+                        alloc.list_owners(account_id),
+                        alloc.list_positions(account_id),
+                        PhysicalSnapshot(
+                            account_id=phys_snap.account_id,
+                            req_start_us=phys_snap.req_start_us,
+                            available_cash_e4=None,
+                            frozen_cash_e4=None,
+                            positions=phys_snap.positions,
+                        ),
+                    )
+                else:
+                    uv = derive_unassigned(
+                        alloc.list_owners(account_id),
+                        alloc.list_positions(account_id),
+                        phys_snap,
+                        cash_formula=eff_cf_nb,
+                    )
+            else:
+                uv = derive_unassigned(alloc.list_owners(account_id), alloc.list_positions(account_id), phys_snap)
             cash_e4 = uv.u_cash_e4 if uv.u_cash_e4 is not None else 0
             pos_dtos = [
                 nb_w.AllocPositionDTO(

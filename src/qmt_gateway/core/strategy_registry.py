@@ -3698,6 +3698,11 @@ class StrategyRegistry:
                 "UPDATE alloc_accounts SET state = ? WHERE account_id = ? AND state = 'DISABLED'",
                 (target_state, account_id),
             )
+            # H1: baseline all same-day pre-enable external broker orders/trades so they do NOT falsely
+            # trigger EXTERNAL_ACTIVITY after enablement.
+            from qmt_gateway.core.credit_allocation import snapshot_current_external_ids_in_uow
+
+            snapshot_current_external_ids_in_uow(uow, account_id, account_day)
             rr_row = uow.execute(
                 "SELECT risk_rev FROM alloc_credit_gate WHERE account_id = ?",
                 (account_id,),

@@ -60,9 +60,10 @@ class _AccountCacheEntry:
     debts_bad_row_count: int = 0
     debts_source: str | None = None
     debts_closed_ids: tuple[str, ...] = ()
-    # Real T1/T2 sandwich digest & flow cutoff evidence (C1/C4a: never fabricated; None => fail-closed BLOCK)
+    # Real T1/T2 sandwich digest & flow cutoff evidence (C1/C4a/E2: never fabricated; None => fail-closed BLOCK)
     sandwich_t1_digest: str | None = None
     sandwich_t2_digest: str | None = None
+    sandwich_t1_us: int | None = None
     sandwich_t2_us: int | None = None
     sandwich_link_epoch: int | None = None
     sandwich_instance_id: str | None = None
@@ -70,13 +71,43 @@ class _AccountCacheEntry:
     flow_gap: bool = False
 
 
-def compute_credit_sandwich_digest(orders: Sequence[Any], trades: Sequence[Any]) -> str:
-    """Compute deterministic SHA-256 digest of real broker orders & trades for T1/T2 sandwich check (§4.1)."""
+def compute_credit_snapshot_key(
+    t2_digest: str,
+    req_start_us: int,
+    link_epoch: int | None,
+    instance_id: str | None,
+) -> str:
+    """Deterministic 32-char snapshot_key written to ``alloc_credit_gate`` on VALID refresh (SA-2)."""
+    raw = f"{t2_digest}|{req_start_us}|{link_epoch}|{instance_id or ''}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_credit_sandwich_digest(
+    orders: Sequence[Any],
+    trades: Sequence[Any],
+    *,
+    asset: Any | None = None,
+    debts: Sequence[Any] | None = None,
+) -> str:
+    """Compute deterministic SHA-256 digest of real broker orders, trades, and non-price-moving cash/debts (C1).
+
+    STRICTLY EXCLUDES price-moving fields (``total_asset``, ``market_value``, ``maintenance_ratio``,
+    ``available_margin``, ``fin_quota_available``) so intraday price ticks NEVER cause infinite RETRY.
+    """
 
     def _get(obj: Any, key: str) -> Any:
         if isinstance(obj, dict):
             return obj.get(key)
         return getattr(obj, key, None)
+
+    def _to_e4_opt(val: Any) -> int | None:
+        if val is None:
+            return None
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+        if isinstance(val, float):
+            return float_to_e4(val)
+        return None
 
     o_rows = sorted(
         (
@@ -100,7 +131,66 @@ def compute_credit_sandwich_digest(orders: Sequence[Any], trades: Sequence[Any])
         )
         for t in trades
     )
-    raw = json.dumps({"orders": o_rows, "trades": t_rows}, separators=(",", ":"), ensure_ascii=False)
+    payload: dict[str, Any] = {"orders": o_rows, "trades": t_rows}
+
+    if asset is not None:
+        # C1: strictly non-price-moving cash & liability fields ONLY
+        if isinstance(asset, CreditAsset):
+            avail_e4 = asset.available_cash_e4
+            froz_e4 = asset.frozen_cash_e4
+            fin_d_e4 = asset.fin_debt_e4
+            tot_d_e4 = asset.total_debt_e4
+        else:
+            avail_e4 = _to_e4_opt(
+                _get(asset, "available_cash_e4")
+                if _get(asset, "available_cash_e4") is not None
+                else _get(asset, "available")
+            )
+            froz_e4 = _to_e4_opt(
+                _get(asset, "frozen_cash_e4") if _get(asset, "frozen_cash_e4") is not None else _get(asset, "frozen")
+            )
+            fin_d_e4 = _to_e4_opt(
+                _get(asset, "fin_debt_e4") if _get(asset, "fin_debt_e4") is not None else _get(asset, "fin_debt")
+            )
+            tot_d_e4 = _to_e4_opt(
+                _get(asset, "total_debt_e4") if _get(asset, "total_debt_e4") is not None else _get(asset, "total_debt")
+            )
+        payload["cash_debt"] = [avail_e4, froz_e4, fin_d_e4, tot_d_e4]
+
+    if debts is not None:
+        # C1: strictly (compact_id, remaining_amount_e4, interest_e4, status)
+        d_rows = []
+        for d in debts:
+            if isinstance(d, CreditDebtEvidence):
+                cid = str(d.debt.compact_id or "")
+                rem_e4 = d.debt.remaining_amount_e4
+                int_e4 = d.debt.interest_e4
+                st = d.compact_status
+            elif isinstance(d, CreditDebt):
+                cid = str(d.compact_id or "")
+                rem_e4 = d.remaining_amount_e4
+                int_e4 = d.interest_e4
+                st = None
+            else:
+                cid = str(_get(d, "compact_id") or "")
+                rem_raw = _get(d, "remaining_amount_e4")
+                if rem_raw is None:
+                    rem_raw = _get(d, "real_compact_balance")
+                if rem_raw is None:
+                    rem_raw = _get(d, "remaining_amount")
+                int_raw = _get(d, "interest_e4")
+                if int_raw is None:
+                    int_raw = _get(d, "real_compact_interest")
+                if int_raw is None:
+                    int_raw = _get(d, "interest")
+                rem_e4 = _to_e4_opt(rem_raw)
+                int_e4 = _to_e4_opt(int_raw)
+                st = _get(d, "compact_status")
+            d_rows.append((cid, rem_e4, int_e4, str(st) if st is not None else ""))
+        d_rows.sort()
+        payload["compacts"] = d_rows
+
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
@@ -498,6 +588,7 @@ class AccountCache:
         *,
         t1_digest: str | None,
         t2_digest: str | None,
+        t1_us: int | None = None,
         t2_us: int | None,
         flow_cutoff_us: int | None,
         flow_gap: bool = False,
@@ -508,6 +599,7 @@ class AccountCache:
         e = self._entry(account_id)
         e.sandwich_t1_digest = t1_digest
         e.sandwich_t2_digest = t2_digest
+        e.sandwich_t1_us = t1_us
         e.sandwich_t2_us = t2_us
         e.sandwich_link_epoch = link_epoch if link_epoch is not None else e.full_snapshot_link_epoch
         e.sandwich_instance_id = instance_id if instance_id is not None else e.full_snapshot_instance_id
@@ -526,9 +618,57 @@ class AccountCache:
             or e.sandwich_instance_id != e.full_snapshot_instance_id
             or e.sandwich_t2_us is None
             or e.sandwich_t2_us < e.full_snapshot_req_start_us
+            or (e.sandwich_t1_us is not None and e.sandwich_t1_us > e.full_snapshot_req_start_us)
         ):
             return None, None, None, None, False
         return e.sandwich_t1_digest, e.sandwich_t2_digest, e.sandwich_t2_us, e.flow_cutoff_us, e.flow_gap
+
+    def credit_snapshot_inputs(
+        self, account_id: str
+    ) -> tuple[CreditAsset | None, tuple[CreditDebtEvidence, ...], int, bool, int, bool]:
+        """Return ``(asset, debts_ev, full_req_start_us, debts_degraded, bad_row_count, asset_is_placeholder)``."""
+        e = self._entries.get(account_id)
+        if e is None:
+            return None, (), 0, True, 0, True
+        ca = e.asset if isinstance(e.asset, CreditAsset) else None
+        return (
+            ca,
+            tuple(e.debts_evidence),
+            e.full_snapshot_req_start_us,
+            e.debts_degraded,
+            e.debts_bad_row_count,
+            e.asset_is_placeholder,
+        )
+
+    async def query_credit_t2_account_raw(
+        self, acct: AccountRef
+    ) -> tuple[CreditAsset | None, list[CreditDebtEvidence] | None, bool]:
+        """Read-only T2 ``query_account(include_debts=True)`` for C1 compact+cash check (never mutates cache)."""
+        if self._rpc_caller is None:
+            return None, None, False
+        res = await self._rpc_caller(acct, "query_account", {"include_debts": True})
+        if not isinstance(res, dict) or "account" not in res or bool(res.get("account_placeholder")):
+            return None, None, False
+        if bool(res.get("debts_degraded")) or not isinstance(res.get("debts"), list):
+            return None, None, False
+        dto_acc = msgspec.convert(res["account"], BrokerAccountDTO, strict=False)
+        dom_acc = broker_account_to_domain(acct, dto_acc, self._clock.now_us())
+        if not isinstance(dom_acc, CreditAsset):
+            return None, None, False
+        debts_out: list[CreditDebtEvidence] = []
+        for raw_row in res["debts"]:
+            try:
+                dto_d = msgspec.convert(raw_row, BrokerDebtDTO, strict=False)
+            except (msgspec.ValidationError, msgspec.DecodeError, TypeError, ValueError):
+                return None, None, False
+            debts_out.append(
+                CreditDebtEvidence(
+                    debt=broker_debt_to_domain(dto_d),
+                    compact_type_raw=dto_d.compact_type,
+                    compact_status=dto_d.compact_status,
+                )
+            )
+        return dom_acc, debts_out, True
 
     def build_credit_snapshot(
         self,
@@ -676,6 +816,7 @@ class AccountCache:
             # Invalidate prior sandwich evidence so a new snapshot never reuses stale digests/cutoffs
             e.sandwich_t1_digest = None
             e.sandwich_t2_digest = None
+            e.sandwich_t1_us = None
             e.sandwich_t2_us = None
             e.sandwich_link_epoch = None
             e.sandwich_instance_id = None

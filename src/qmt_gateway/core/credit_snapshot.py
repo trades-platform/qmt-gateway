@@ -737,17 +737,24 @@ def validate_credit_snapshot(
 
     # Deduplicate reasons preserving order
     uniq_reasons = tuple(dict.fromkeys(reasons))
-    if uniq_reasons:
-        return CreditSnapshotResult(status="BLOCK", snapshot=None, reasons=uniq_reasons, signals=tuple(signals))
 
-    # ---- Sandwich T1 == T2 check (§4.1: ONLY T1!=T2 yields RETRY, never BLOCK) ----
-    if t1_digest is not None and t2_digest is not None and t1_digest != t2_digest:
+    # ---- Sandwich T1 == T2 check (§4.1: T1!=T2 yields RETRY when no hard quality/identity/flow_gap BLOCK) ----
+    if (
+        t1_digest is not None
+        and t2_digest is not None
+        and t1_digest != t2_digest
+        and not flow_gap
+        and (not uniq_reasons or uniq_reasons == ("FLOW_GAP",))
+    ):
         return CreditSnapshotResult(
             status="RETRY",
             snapshot=None,
             reasons=("sandwich_t1_t2_mismatch",),
             signals=tuple(signals),
         )
+
+    if uniq_reasons:
+        return CreditSnapshotResult(status="BLOCK", snapshot=None, reasons=uniq_reasons, signals=tuple(signals))
 
     assert asset is not None and own_cash_e4 is not None and positions is not None and link_epoch is not None
     snap = CreditSnapshot(
