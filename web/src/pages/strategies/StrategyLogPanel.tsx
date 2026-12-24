@@ -1,0 +1,229 @@
+/* 策略有界日志查看器：app/stderr 切换、级别过滤、SSE 游标重连、纯文本转义、gap/seg/truncated/权限提示。 */
+
+import { useEffect, useRef, useState, type ReactNode } from "react";
+
+import { followStrategyLogs, strategiesApi, type LogItemView } from "../../api/strategies";
+import { Button } from "../../ui/Button";
+import { Segmented } from "../../ui/Segmented";
+import { Tag } from "../../ui/Tag";
+
+import {
+  EMPTY_LOG_STATE,
+  formatLogLineText,
+  formatStrategyError,
+  reduceSseLogEvent,
+  type LogViewerState,
+} from "./helpers";
+
+export interface StrategyLogPanelViewProps {
+  sid: string;
+  stream: "app" | "stderr";
+  onStreamChange: (s: "app" | "stderr") => void;
+  level: string;
+  onLevelChange: (lvl: string) => void;
+  following: boolean;
+  onToggleFollow: () => void;
+  onReload: () => void;
+  logsStatus?: "ok" | "missing" | "permission_denied" | "corrupt";
+  remoteStatus?: string | null;
+  state: LogViewerState;
+  error: string | null;
+}
+
+/** 纯展示视图：所有日志行仅通过 React 文本节点渲染（严禁 dangerouslySetInnerHTML），`<script>` 等原文转义。 */
+export function StrategyLogPanelView({
+  sid,
+  stream,
+  onStreamChange,
+  level,
+  onLevelChange,
+  following,
+  onToggleFollow,
+  onReload,
+  logsStatus,
+  remoteStatus,
+  state,
+  error,
+}: StrategyLogPanelViewProps): ReactNode {
+  return (
+    <div className="panel b10-log-panel">
+      <div className="panel-head">
+        <span className="title">策略日志 · {sid}</span>
+        <Segmented
+          options={[
+            { value: "app" as const, label: "app.jsonl" },
+            { value: "stderr" as const, label: "stderr" },
+          ]}
+          value={stream}
+          onChange={onStreamChange}
+        />
+        <select
+          aria-label="日志级别"
+          value={level}
+          onChange={(e) => onLevelChange(e.target.value)}
+          disabled={stream === "stderr"}
+        >
+          <option value="">全部级别</option>
+          <option value="DEBUG">DEBUG+</option>
+          <option value="INFO">INFO+</option>
+          <option value="WARNING">WARNING+</option>
+          <option value="ERROR">ERROR+</option>
+        </select>
+        <span className="spacer" />
+        {state.truncated && <Tag tone="warn">已截断(≤256KiB)</Tag>}
+        {state.gaps.length > 0 && <Tag tone="warn">跳段/缺口({state.gaps[state.gaps.length - 1]})</Tag>}
+        {state.segments.length > 0 && <Tag tone="accent">切段 #{state.segments[state.segments.length - 1]}</Tag>}
+        {state.endedReason && <Tag tone="default">流已结束({state.endedReason})</Tag>}
+        <Button size="sm" variant={following ? "primary" : "default"} onClick={onToggleFollow}>
+          {following ? "暂停跟随" : "开启跟随(SSE)"}
+        </Button>
+        <Button size="sm" onClick={onReload}>
+          刷新
+        </Button>
+      </div>
+      <div className="panel-body b10-log-body">
+        {logsStatus === "permission_denied" && (
+          <div className="banner banner-warn">
+            日志目录无读取权限（permission_denied）：状态页保持可读，但无法拉取日志内容，请检查目录 ACL/权限。
+          </div>
+        )}
+        {remoteStatus && (
+          <div className="banner banner-warn">
+            跨主机日志状态：<code className="mono">{remoteStatus}</code>（状态文件主机名与本机不同）。
+          </div>
+        )}
+        {error && <div className="banner banner-danger">{error}</div>}
+        <pre className="b10-log-pre mono" data-testid="strategy-log-lines">
+          {state.lines.length === 0 ? (
+            <span className="muted">暂无日志记录</span>
+          ) : (
+            state.lines.map((item: LogItemView, idx: number) => (
+              <div key={`${item.cursor ?? idx}-${idx}`} className="b10-log-line">
+                {formatLogLineText(item)}
+              </div>
+            ))
+          )}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
+export function StrategyLogPanel({
+  sid,
+  logsStatus,
+  remoteStatus,
+}: {
+  sid: string;
+  logsStatus?: "ok" | "missing" | "permission_denied" | "corrupt";
+  remoteStatus?: string | null;
+}): ReactNode {
+  const [stream, setStream] = useState<"app" | "stderr">("app");
+  const [level, setLevel] = useState<string>("");
+  const [following, setFollowing] = useState<boolean>(true);
+  const [state, setState] = useState<LogViewerState>(EMPTY_LOG_STATE);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [readyKey, setReadyKey] = useState<string>("");
+  const abortRef = useRef<AbortController | null>(null);
+  const cursorRef = useRef<string | null>(null);
+  const fatalStoppedRef = useRef<boolean>(false);
+
+  const scopeKey = `${sid}|${stream}|${level}|${reloadTick}`;
+
+  // Effect 1 (B10 R2 N6): reset cursorRef on sid/stream/level change; only mark readyKey AFTER first page returns!
+  useEffect(() => {
+    const ac = new AbortController();
+    fatalStoppedRef.current = false;
+    cursorRef.current = null;
+    setReadyKey("");
+    setError(null);
+    setState(EMPTY_LOG_STATE);
+    void (async () => {
+      try {
+        const page = await strategiesApi.logs(sid, {
+          stream,
+          direction: "backward",
+          limit: 200,
+          level: stream === "app" && level ? level : null,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted) return;
+        cursorRef.current = page.next_cursor;
+        setState({
+          lines: page.items,
+          cursor: page.next_cursor,
+          gaps: [],
+          segments: [],
+          truncated: page.truncated,
+          endedReason: null,
+        });
+        setReadyKey(scopeKey);
+      } catch (err) {
+        if (!ac.signal.aborted) {
+          setError(formatStrategyError(err));
+        }
+      }
+    })();
+    return () => ac.abort();
+  }, [sid, stream, level, reloadTick, scopeKey]);
+
+  // Effect 2 (B10 N3 + N6): start SSE follow ONLY after first page for current scopeKey finished; keep terminal errors!
+  useEffect(() => {
+    abortRef.current?.abort();
+    if (!following || readyKey !== scopeKey) return;
+    const ac = new AbortController();
+    abortRef.current = ac;
+
+    void followStrategyLogs({
+      sid,
+      stream,
+      level: stream === "app" && level ? level : null,
+      initialCursor: cursorRef.current,
+      signal: ac.signal,
+      onEvent: (name, payload) => {
+        setState((prev) => {
+          const nxt = reduceSseLogEvent(prev, name, payload);
+          cursorRef.current = nxt.cursor;
+          return nxt;
+        });
+      },
+      onError: (err, fatal) => {
+        setError(formatStrategyError(err));
+        if (fatal) {
+          fatalStoppedRef.current = true;
+          setFollowing(false);
+        }
+      },
+    });
+
+    return () => {
+      ac.abort();
+    };
+  }, [sid, stream, level, following, readyKey, scopeKey]);
+
+  return (
+    <StrategyLogPanelView
+      sid={sid}
+      stream={stream}
+      onStreamChange={setStream}
+      level={level}
+      onLevelChange={setLevel}
+      following={following}
+      onToggleFollow={() => {
+        setFollowing((f) => {
+          if (!f) {
+            fatalStoppedRef.current = false;
+            setError(null);
+          }
+          return !f;
+        });
+      }}
+      onReload={() => setReloadTick((n) => n + 1)}
+      logsStatus={logsStatus}
+      remoteStatus={remoteStatus}
+      state={state}
+      error={error}
+    />
+  );
+}

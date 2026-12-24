@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from urllib.parse import urlsplit
-
 from fastapi import APIRouter
 from starlette.requests import Request
 from starlette.responses import Response
 
-from qmt_gateway.constants import E_FORBIDDEN, E_INVALID_PARAM
+from qmt_gateway.constants import E_INVALID_PARAM
 from qmt_gateway.domain.discovery import (
     ApproveDiscoveredCmd,
     DiscoveryDecisionCmd,
@@ -18,7 +16,7 @@ from qmt_gateway.domain.discovery import (
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import GatewayService
-from qmt_gateway.web.errors import error_response
+from qmt_gateway.web.guards import _NO_STORE, _check_write_headers, _client_meta
 from qmt_gateway.web.jsonio import json_response, read_body
 from qmt_gateway.web.views import (
     WORKBENCH_CALLER,
@@ -35,34 +33,6 @@ from qmt_gateway.web.views import (
     discovered_to_view,
     discovery_overview_to_resp,
 )
-
-_NO_STORE = {"Cache-Control": "no-store"}
-
-
-def _check_write_headers(request: Request) -> Response | None:
-    """Defense-in-depth checks for mutating endpoints: same-origin Origin (when present) and JSON Content-Type."""
-    origin = request.headers.get("origin")
-    if origin is not None:
-        host = (request.headers.get("host") or "").strip().lower()
-        origin_netloc = urlsplit(origin.strip()).netloc.lower()
-        if not host or not origin_netloc or origin_netloc != host:
-            raise GatewayError(E_FORBIDDEN, "cross-origin write request rejected")
-    ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if ctype != "application/json":
-        return error_response(
-            E_INVALID_PARAM,
-            "Content-Type must be application/json",
-            status_code=415,
-            headers=_NO_STORE,
-        )
-    return None
-
-
-def _client_meta(request: Request) -> tuple[str | None, str | None]:
-    ip = request.client.host if request.client is not None else None
-    ua = request.headers.get("user-agent")
-    return ip, ua
-
 
 def build_accounts_router(svc: GatewayService) -> APIRouter:
     router = APIRouter()

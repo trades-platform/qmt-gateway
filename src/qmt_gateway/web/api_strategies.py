@@ -1,0 +1,298 @@
+"""Strategy runtime control & status REST endpoints (§7.2, B9)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter
+import msgspec
+from starlette.requests import Request
+from starlette.responses import Response
+
+from qmt_gateway.constants import E_INVALID_PARAM
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.service import GatewayService
+from qmt_gateway.web.guards import (
+    NO_STORE,
+    IdempotencyCache,
+    StrategyActionLocks,
+    StrategyRateLimiter,
+    check_write_headers,
+    params_digest,
+)
+from qmt_gateway.web.jsonio import json_response, read_body
+from qmt_gateway.web.views import WORKBENCH_CALLER
+
+
+class _StartReq(msgspec.Struct, forbid_unknown_fields=True):
+    expected_rev: int
+    expected_run_id: str | None = None
+    target_rev: int | None = None
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _StopReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_sid: str
+    expected_rev: int
+    expected_run_id: str | None = None
+    reason: str = "manual_stop"
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _RestartReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_sid: str
+    expected_rev: int
+    expected_run_id: str | None = None
+    target_rev: int | None = None
+    reason: str = "restart"
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _PauseReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_sid: str
+    reason: str = "manual_pause"
+    cancel_open: bool = False
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _ResumeReq(msgspec.Struct, forbid_unknown_fields=True):
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _RestoreLastRunReq(msgspec.Struct, forbid_unknown_fields=True):
+    sids: list[str] | None = None
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+class _StopAllReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm: str
+    reason: str = "stop_all"
+    request_id: str | None = None
+    actor: str = "web:operator"
+
+
+def _proc_view_dict(pv: Any) -> dict[str, Any]:
+    return {
+        "sid": pv.sid,
+        "state": pv.state,
+        "run_id": pv.run_id,
+        "pid": pv.pid,
+        "effective_rev": pv.effective_rev,
+        "target_rev": pv.target_rev,
+        "restorable_rev": pv.restorable_rev,
+        "last_exit_code": pv.last_exit_code,
+        "last_reason": pv.last_reason,
+        "crash_count_5m": pv.crash_count_5m,
+        "backoff_until_mono": pv.backoff_until_mono,
+        "job_protected": pv.job_protected,
+    }
+
+
+def build_strategies_router(
+    svc: GatewayService,
+    *,
+    idempotency: IdempotencyCache | None = None,
+    rate_limiter: StrategyRateLimiter | None = None,
+    action_locks: StrategyActionLocks | None = None,
+) -> APIRouter:
+    router = APIRouter()
+    idem = idempotency if idempotency is not None else IdempotencyCache()
+    limiter = rate_limiter if rate_limiter is not None else StrategyRateLimiter()
+    locks = action_locks if action_locks is not None else StrategyActionLocks()
+
+    async def list_strategies(_request: Request) -> Response:
+        return json_response(svc.list_strategies_summary(), status_code=200, headers=NO_STORE)
+
+    async def get_strategy_status(_request: Request, sid: str) -> Response:
+        data = await svc.strategy_full_status(sid)
+        return json_response(data, status_code=200, headers=NO_STORE)
+
+    async def list_cancel_jobs(request: Request) -> Response:
+        raw_lim = request.query_params.get("limit", "100")
+        try:
+            lim = int(raw_lim)
+        except ValueError as exc:
+            raise GatewayError(E_INVALID_PARAM, "limit must be an integer", data={"field": "limit"}) from exc
+        return json_response({"items": svc.list_cancel_jobs(limit=lim)}, status_code=200, headers=NO_STORE)
+
+    async def start_strategy(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _StartReq)
+        dig = params_digest(
+            {
+                "sid": sid,
+                "expected_rev": req.expected_rev,
+                "expected_run_id": req.expected_run_id,
+                "target_rev": req.target_rev,
+            }
+        )
+        if (hit := idem.lookup(sid, "start", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(sid)
+        with locks.acquire(sid, "start"):
+            pv = await svc.start_strategy(
+                sid,
+                target_rev=req.target_rev,
+                expected_rev=req.expected_rev,
+                expected_run_id=req.expected_run_id,
+                actor=req.actor,
+            )
+            full = await svc.strategy_full_status(sid)
+        body = {**_proc_view_dict(pv), "risk_paused": bool(full["risk_paused"]), "action_rev": full["action_rev"]}
+        idem.store(sid, "start", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def stop_strategy(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _StopReq)
+        if req.confirm_sid != sid:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"confirm_sid must match {sid!r}",
+                data={"field": "confirm_sid"},
+            )
+        dig = params_digest(
+            {
+                "sid": sid,
+                "expected_rev": req.expected_rev,
+                "expected_run_id": req.expected_run_id,
+                "reason": req.reason,
+            }
+        )
+        if (hit := idem.lookup(sid, "stop", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(sid)
+        with locks.acquire(sid, "stop"):
+            pv = await svc.stop_strategy(
+                sid,
+                expected_rev=req.expected_rev,
+                expected_run_id=req.expected_run_id,
+                actor=req.actor,
+                reason=req.reason,
+            )
+        body = _proc_view_dict(pv)
+        idem.store(sid, "stop", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def restart_strategy(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _RestartReq)
+        if req.confirm_sid != sid:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"confirm_sid must match {sid!r}",
+                data={"field": "confirm_sid"},
+            )
+        dig = params_digest({
+            "sid": sid,
+            "expected_rev": req.expected_rev,
+            "expected_run_id": req.expected_run_id,
+            "target_rev": req.target_rev,
+            "reason": req.reason,
+        })
+        if (hit := idem.lookup(sid, "restart", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(sid)
+        with locks.acquire(sid, "restart"):
+            pv = await svc.restart_strategy(
+                sid,
+                target_rev=req.target_rev,
+                expected_rev=req.expected_rev,
+                expected_run_id=req.expected_run_id,
+                actor=req.actor,
+                reason=req.reason,
+            )
+        body = _proc_view_dict(pv)
+        idem.store(sid, "restart", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def pause_strategy(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _PauseReq)
+        if req.confirm_sid != sid:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"confirm_sid must match {sid!r}",
+                data={"field": "confirm_sid"},
+            )
+        # Validate strategy exists
+        await svc.strategy_full_status(sid)
+        dig = params_digest({"sid": sid, "reason": req.reason, "cancel_open": req.cancel_open})
+        if (hit := idem.lookup(sid, "pause", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(sid)
+        await svc.pause(
+            WORKBENCH_CALLER, "STRATEGY", sid, req.reason, cancel_open=req.cancel_open, request_id=req.request_id
+        )
+        body = {"sid": sid, "paused": True, "reason": req.reason}
+        idem.store(sid, "pause", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def resume_strategy(request: Request, sid: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _ResumeReq, allow_empty=True)
+        await svc.strategy_full_status(sid)
+        dig = params_digest({"sid": sid})
+        if (hit := idem.lookup(sid, "resume", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(sid)
+        await svc.resume(WORKBENCH_CALLER, "STRATEGY", sid, request_id=req.request_id)
+        body = {"sid": sid, "paused": False}
+        idem.store(sid, "resume", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def restore_last_run(request: Request) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _RestoreLastRunReq, allow_empty=True)
+        dig = params_digest({"op": "restore_last_run", "sids": sorted(req.sids) if req.sids is not None else None})
+        if (hit := idem.lookup("*", "restore_last_run", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(None)
+        started = await svc.restore_last_run(actor=req.actor, sids=req.sids)
+        body = {"started": started}
+        idem.store("*", "restore_last_run", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    async def stop_all(request: Request) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _StopAllReq)
+        if req.confirm != "STOP-ALL":
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "confirm must equal 'STOP-ALL'",
+                data={"field": "confirm"},
+            )
+        dig = params_digest({"op": "stop_all", "reason": req.reason})
+        if (hit := idem.lookup("*", "stop_all", req.request_id, digest=dig)) is not None:
+            return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
+        limiter.check_and_record(None)
+        body = await svc.stop_all_managed_strategies(actor=req.actor, reason=req.reason)
+        idem.store("*", "stop_all", req.request_id, digest=dig, status_code=200, body=body)
+        return json_response(body, status_code=200, headers=NO_STORE)
+
+    # Register static paths BEFORE parameterized /{sid}/... paths!
+    router.add_api_route("/api/v1/strategies", list_strategies, methods=["GET"], response_model=None)
+    router.add_api_route("/api/v1/strategies/restore-last-run", restore_last_run, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/strategies/stop-all", stop_all, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/cancel-jobs", list_cancel_jobs, methods=["GET"], response_model=None)
+
+    router.add_api_route("/api/v1/strategies/{sid}/status", get_strategy_status, methods=["GET"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/start", start_strategy, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/stop", stop_strategy, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/restart", restart_strategy, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/pause", pause_strategy, methods=["POST"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/resume", resume_strategy, methods=["POST"], response_model=None)
+    return router
