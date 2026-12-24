@@ -397,10 +397,15 @@ export function validateParamsAgainstSchema(
       const isReq = reqSet.has(k) && !nullable;
       const isSecret = isSecretFieldSchema(k, rawSpec, secretFields);
 
-      if (val === undefined || val === null) {
-        if (val === null && nullable) continue;
-        if (isReq || !nullable) {
+      if (val === undefined) {
+        if (reqSet.has(k)) {
           errors[path] = "该项为必填项，请填写有效值";
+        }
+        continue;
+      }
+      if (val === null) {
+        if (!nullable) {
+          errors[path] = "该项不可为空，请填写有效值";
         }
         continue;
       }

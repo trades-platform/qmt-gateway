@@ -1068,4 +1068,97 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(sdkHtml).not.toContain("策略参数配置");
   });
+
+  it("P1 回归：编辑态仅含必填字段的最小参数（省略带默认值可选字段）校验 0 错误且不阻断保存", () => {
+    const smaEntry = {
+      entry: "strategies.sma_cross:SmaCrossStrategy",
+      secret_ref_fields: ["market_token"],
+      params_schema: {
+        $ref: "#/$defs/SmaCrossParams",
+        $defs: {
+          SmaCrossParams: {
+            type: "object",
+            additionalProperties: false,
+            required: ["account", "symbol"],
+            properties: {
+              account: { type: "string", title: "交易账户" },
+              symbol: { type: "string", title: "标的证券代码" },
+              fast_window: { type: "integer", title: "快均线周期", default: 3, minimum: 1 },
+              slow_window: { type: "integer", title: "慢均线周期", default: 5, minimum: 2 },
+              qty: { type: "integer", title: "单笔下单股数", default: 100, minimum: 1 },
+              price_offset_e4: { type: "integer", title: "委托价格偏移（万分之一元）", default: 0 },
+              backoff_base_us: { type: "integer", title: "风控暂停初始退避（微秒）", default: 5_000_000, minimum: 0 },
+              backoff_max_us: { type: "integer", title: "风控暂停最大退避（微秒）", default: 60_000_000, minimum: 0 },
+              market_token: {
+                anyOf: [{ type: "string" }, { type: "null" }],
+                default: null,
+                title: "行情接口令牌（可选）",
+                "x-qgw-secret-ref": true,
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const minimalParams = { account: "acc_a", symbol: "600519.SH" };
+    const vMin = validateParamsAgainstSchema(minimalParams, smaEntry, []);
+    expect(vMin.errors).toEqual({});
+    expect(vMin.envWarnings).toEqual({});
+
+    // 显式传 null 给非可空可选字段仍必须报错（不弱化校验）
+    const vNullNonNullable = validateParamsAgainstSchema(
+      { account: "acc_a", symbol: "600519.SH", fast_window: null },
+      smaEntry,
+      [],
+    );
+    expect(vNullNonNullable.errors.fast_window).toContain("不可为空");
+
+    // 省略必填字段仍必须报错
+    const vMissingReq = validateParamsAgainstSchema({ account: "acc_a" }, smaEntry, []);
+    expect(vMissingReq.errors.symbol).toContain("必填");
+
+    // 编辑态渲染最小参数：不出现虚假必填报错，且占位符提示默认值
+    const editMinHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_sma_min",
+          kind: "managed",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: 1,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "managed",
+            mode: "paper",
+            entry: "strategies.sma_cross:SmaCrossStrategy",
+            allowed_accounts: ["acc_a"],
+            params: minimalParams,
+          },
+          effective_config: null,
+        }}
+        entries={[smaEntry]}
+        availableAccounts={["acc_a"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editMinHtml).toContain("快均线周期");
+    expect(editMinHtml).toContain("留空使用默认：3");
+    expect(editMinHtml).toContain("留空使用默认：100");
+    expect(editMinHtml).not.toContain("该项为必填项，请填写有效值");
+  });
 });
