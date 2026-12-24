@@ -38,6 +38,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barrier_reason
+from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP, compute_credit_capacity_e4
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database, UnitOfWork
@@ -394,6 +395,40 @@ class AllocConfig:
         return cfg
 
 
+@dataclass(frozen=True, slots=True)
+class StrategyInitialHolding:
+    """Initial holding to assign to a newly created strategy on an ACTIVE shared account."""
+
+    symbol: str
+    qty: int
+    sellable_qty: int
+    cost_e4: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "qty": self.qty,
+            "sellable_qty": self.sellable_qty,
+            "cost_e4": self.cost_e4,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyInitialAllocation:
+    """Optional atomic initial shared-account membership & cash/holdings on strategy creation."""
+
+    account_id: str
+    cash_e4: int = 0
+    holdings: tuple[StrategyInitialHolding, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "account_id": self.account_id,
+            "cash_e4": self.cash_e4,
+            "holdings": [h.to_dict() for h in self.holdings],
+        }
+
+
 def validate_fee_params(
     *,
     commission_ppm: int,
@@ -699,6 +734,7 @@ def validate_strategy_rev_config(
     is_publish: bool = False,
     alloc_accounts: Mapping[str, AllocAccountSnapshot] | None = None,
     other_curve_keys: Mapping[str, str] | None = None,
+    joining_shared_accounts: Collection[str] = (),
 ) -> None:
     """Validate strategy revision configuration (draft = structural; publish = full cross-check, §9.2–§9.3)."""
     if rev.schema != STRATEGY_CONFIG_SCHEMA_VERSION:
@@ -788,7 +824,9 @@ def validate_strategy_rev_config(
             aa = alloc_accounts.get(acc)
             if aa is not None and aa.state == "ACTIVE":
                 owner_snap = aa.owners.get(sid)
-                if owner_snap is None or owner_snap.state != "ACTIVE" or owner_snap.trade_suspended:
+                if acc not in joining_shared_accounts and (
+                    owner_snap is None or owner_snap.state != "ACTIVE" or owner_snap.trade_suspended
+                ):
                     raise GatewayError(
                         E_CONFLICT,
                         f"strategy {sid} must be an ACTIVE non-suspended owner of shared account {acc} to trade",
@@ -1558,11 +1596,68 @@ class StrategyRegistry:
         note: str | None = None,
         publish: bool = False,
         display_name: str | None = None,
+        initial_allocations: Iterable[StrategyInitialAllocation] = (),
+        phys_snapshots: Mapping[str, Any] | None = None,
+        credit_snapshots: Mapping[str, Any] | None = None,
     ) -> StrategySnapshot:
-        """Create a new strategy with rev=1, limits row, and desired row in one transaction."""
+        """Create strategy with rev=1, limits, desired, and optional shared-account initial allocations in one UoW."""
         self._require_writable()
         sid_norm = validate_strategy_id(sid)
         norm_name = normalize_display_name(display_name)
+
+        alloc_list: list[StrategyInitialAllocation] = []
+        seen_alloc_accs: set[str] = set()
+        for item in initial_allocations:
+            acc = item.account_id.strip()
+            if not acc or acc in seen_alloc_accs:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"invalid or duplicate initial_allocations account_id: {acc!r}",
+                    data={"field": "initial_allocations"},
+                )
+            if acc not in rev_cfg.allowed_accounts:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"initial_allocations account_id {acc!r} must be in allowed_accounts",
+                    data={"field": "initial_allocations", "account_id": acc},
+                )
+            if item.cash_e4 < 0:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"initial_allocations cash_e4 for {acc} must be >= 0",
+                    data={"field": "initial_allocations", "account_id": acc},
+                )
+            seen_syms: set[str] = set()
+            norm_holdings: list[StrategyInitialHolding] = []
+            for h in item.holdings:
+                sym = h.symbol.strip().upper()
+                if not sym or sym in seen_syms:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid or duplicate holding symbol {sym!r} for {acc}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                if h.qty <= 0 or h.sellable_qty < 0 or h.sellable_qty > h.qty:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid holding quantities for {acc}/{sym}: qty={h.qty}, sellable={h.sellable_qty}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                if h.cost_e4 is not None and h.cost_e4 < 0:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid holding cost_e4 for {acc}/{sym}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                seen_syms.add(sym)
+                norm_holdings.append(
+                    StrategyInitialHolding(symbol=sym, qty=h.qty, sellable_qty=h.sellable_qty, cost_e4=h.cost_e4)
+                )
+            seen_alloc_accs.add(acc)
+            alloc_list.append(
+                StrategyInitialAllocation(account_id=acc, cash_e4=item.cash_e4, holdings=tuple(norm_holdings))
+            )
+
         validate_strategy_rev_config(
             rev_cfg,
             sid=sid,
@@ -1571,6 +1666,7 @@ class StrategyRegistry:
             is_publish=publish,
             alloc_accounts=self._gen.alloc_accounts,
             other_curve_keys=self._other_curve_keys(sid),
+            joining_shared_accounts=seen_alloc_accs,
         )
         now_us = self.clock.now_us()
         default_max_rejects = 10 if rev_cfg.kind == "managed" else None
@@ -1614,24 +1710,253 @@ class StrategyRegistry:
                 "VALUES(?, 'stopped', 'none', 0, NULL, NULL, NULL, ?, ?)",
                 (sid, actor, now_us),
             )
+
+            for alloc in alloc_list:
+                acc = alloc.account_id
+                a_row = uow.execute(
+                    "SELECT state, account_type, account_day, config_rev FROM alloc_accounts WHERE account_id = ?",
+                    (acc,),
+                ).fetchone()
+                if a_row is None or str(a_row["state"]) != "ACTIVE":
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"account {acc} is not an ACTIVE shared account",
+                        data={"reason": "account_not_active_shared", "account_id": acc},
+                    )
+                acct_type = str(a_row["account_type"])
+                acct_day = str(a_row["account_day"])
+                cfg_rev = int(a_row["config_rev"])
+
+                self._validate_owner_candidate_in_uow(uow, acc, sid)
+
+                needs_snap = alloc.cash_e4 > 0 or len(alloc.holdings) > 0
+                phys_snap = phys_snapshots.get(acc) if phys_snapshots is not None else None
+                if needs_snap:
+                    if phys_snap is None:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"fresh broker snapshot required for {acc}; please run reconcile first",
+                            data={"reason": "snapshot_stale", "account_id": acc},
+                        )
+                    existing_cash_claims = sum(
+                        max(0, int(r["cash_e4"]))
+                        for r in uow.execute(
+                            "SELECT cash_e4 FROM alloc_owners WHERE account_id = ?", (acc,)
+                        ).fetchall()
+                    )
+                    if alloc.cash_e4 > 0:
+                        if acct_type == "STOCK":
+                            avail_cash = getattr(phys_snap, "available_cash_e4", None)
+                            if avail_cash is None:
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"broker available cash is unknown for {acc}",
+                                    data={"reason": "precheck_failed", "account_id": acc, "code": "CASH_UNKNOWN"},
+                                )
+                            cap = max(0, int(avail_cash))
+                            if existing_cash_claims + alloc.cash_e4 > cap:
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"initial cash {alloc.cash_e4} exceeds remaining available cash "
+                                    f"{max(0, cap - existing_cash_claims)} on {acc}",
+                                    data={
+                                        "reason": "precheck_failed",
+                                        "account_id": acc,
+                                        "code": "CASH_SUFFICIENT",
+                                    },
+                                )
+                        else:
+                            crev_row = uow.execute(
+                                "SELECT config_json FROM alloc_config_revs WHERE account_id = ? AND rev = ?",
+                                (acc, cfg_rev),
+                            ).fetchone()
+                            acfg_live = (
+                                AllocConfig.from_json(str(crev_row["config_json"]))
+                                if crev_row is not None
+                                else AllocConfig()
+                            )
+                            r_min_bp = (
+                                acfg_live.credit.r_min_bp if acfg_live.credit is not None else DEFAULT_R_MIN_BP
+                            )
+                            credit_snap = credit_snapshots.get(acc) if credit_snapshots is not None else None
+                            asset = getattr(credit_snap, "asset", None) if credit_snap is not None else None
+                            if (
+                                asset is None
+                                or asset.total_asset_e4 is None
+                                or asset.total_debt_e4 is None
+                            ):
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"broker CREDIT total_asset or total_debt is unknown for {acc}",
+                                    data={
+                                        "reason": "precheck_failed",
+                                        "account_id": acc,
+                                        "code": "CREDIT_ASSET_UNKNOWN",
+                                    },
+                                )
+                            _dl, cap_cr = compute_credit_capacity_e4(
+                                available_cash_e4=asset.available_cash_e4,
+                                total_asset_e4=asset.total_asset_e4,
+                                total_debt_e4=asset.total_debt_e4,
+                                r_min_bp=r_min_bp,
+                                fin_quota_available_e4=asset.fin_quota_available_e4,
+                            )
+                            if existing_cash_claims + alloc.cash_e4 > cap_cr:
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"initial CREDIT cash {alloc.cash_e4} exceeds remaining capacity "
+                                    f"{max(0, cap_cr - existing_cash_claims)} on {acc}",
+                                    data={
+                                        "reason": "precheck_failed",
+                                        "account_id": acc,
+                                        "code": "CREDIT_CAPACITY",
+                                    },
+                                )
+
+                    if alloc.holdings:
+                        ex_qty: dict[str, int] = {}
+                        ex_sell: dict[str, int] = {}
+                        for pr in uow.execute(
+                            "SELECT symbol, total_qty, sellable_qty FROM alloc_pos WHERE account_id = ?",
+                            (acc,),
+                        ).fetchall():
+                            psym = str(pr["symbol"])
+                            ex_qty[psym] = ex_qty.get(psym, 0) + max(0, int(pr["total_qty"]))
+                            ex_sell[psym] = ex_sell.get(psym, 0) + max(0, int(pr["sellable_qty"]))
+                        phys_positions = getattr(phys_snap, "positions", {}) or {}
+                        for h in alloc.holdings:
+                            p_phys = phys_positions.get(h.symbol)
+                            have_tot = int(p_phys.total_qty) if p_phys is not None else 0
+                            have_sell = int(p_phys.available_qty) if p_phys is not None else 0
+                            rem_tot = max(0, have_tot - ex_qty.get(h.symbol, 0))
+                            rem_sell = max(0, min(rem_tot, have_sell - ex_sell.get(h.symbol, 0)))
+                            if h.qty > rem_tot:
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"initial holding {h.symbol} qty {h.qty} exceeds unassigned {rem_tot} on {acc}",
+                                    data={
+                                        "reason": "precheck_failed",
+                                        "account_id": acc,
+                                        "code": f"HOLDING_TOTAL:{h.symbol}",
+                                    },
+                                )
+                            if h.sellable_qty > rem_sell:
+                                raise GatewayError(
+                                    E_INVALID_PARAM,
+                                    f"initial holding {h.symbol} sellable {h.sellable_qty} exceeds "
+                                    f"unassigned {rem_sell} on {acc}",
+                                    data={
+                                        "reason": "precheck_failed",
+                                        "account_id": acc,
+                                        "code": f"HOLDING_SELLABLE:{h.symbol}",
+                                    },
+                                )
+
+                uow.execute(
+                    "UPDATE alloc_accounts SET members_version = members_version + 1 "
+                    "WHERE account_id = ? AND state = 'ACTIVE'",
+                    (acc,),
+                )
+                uow.execute(
+                    "INSERT INTO alloc_owners("
+                    "account_id, owner, state, trade_suspended, cash_e4, version, updated_us) "
+                    "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
+                    (acc, sid, now_us),
+                )
+                if alloc.cash_e4 > 0:
+                    uow.execute(
+                        "UPDATE alloc_owners SET cash_e4 = cash_e4 + ?, version = version + 1, updated_us = ? "
+                        "WHERE account_id = ? AND owner = ?",
+                        (alloc.cash_e4, now_us, acc, sid),
+                    )
+                    uow.execute(
+                        "INSERT INTO alloc_journal("
+                        "account_id, owner, trading_day, kind, symbol, cash_delta_e4, "
+                        "request_id, actor, note, ts_us) "
+                        "VALUES(?, ?, ?, 'ADJUST', NULL, ?, ?, ?, ?, ?)",
+                        (
+                            acc,
+                            sid,
+                            acct_day,
+                            alloc.cash_e4,
+                            request_id,
+                            actor,
+                            note or "initial_strategy_alloc",
+                            now_us,
+                        ),
+                    )
+                phys_positions_seed = getattr(phys_snap, "positions", {}) if phys_snap is not None else {}
+                for h in alloc.holdings:
+                    h_cost = h.cost_e4
+                    if h_cost is None and h.symbol in phys_positions_seed:
+                        cp = getattr(phys_positions_seed[h.symbol], "cost_price_e4", None)
+                        h_cost = (int(cp) * h.qty) if (isinstance(cp, int) and cp >= 0) else 0
+                    eff_cost = int(h_cost) if h_cost is not None else 0
+                    uow.execute(
+                        "INSERT INTO alloc_pos("
+                        "account_id, owner, symbol, total_qty, sellable_qty, cost_e4, pos_epoch, updated_us) "
+                        "VALUES(?, ?, ?, ?, ?, ?, 0, ?) "
+                        "ON CONFLICT(account_id, owner, symbol) DO UPDATE SET "
+                        "total_qty = total_qty + excluded.total_qty, "
+                        "sellable_qty = sellable_qty + excluded.sellable_qty, "
+                        "cost_e4 = cost_e4 + excluded.cost_e4, updated_us = excluded.updated_us",
+                        (acc, sid, h.symbol, h.qty, h.sellable_qty, eff_cost, now_us),
+                    )
+                    uow.execute(
+                        "INSERT INTO alloc_journal("
+                        "account_id, owner, trading_day, kind, symbol, qty_delta, sellable_delta, cost_delta_e4, "
+                        "request_id, actor, note, ts_us) "
+                        "VALUES(?, ?, ?, 'ADJUST', ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            acc,
+                            sid,
+                            acct_day,
+                            h.symbol,
+                            h.qty,
+                            h.sellable_qty,
+                            eff_cost,
+                            request_id,
+                            actor,
+                            note or "initial_strategy_alloc",
+                            now_us,
+                        ),
+                    )
+                    uow.execute(
+                        "UPDATE alloc_owners SET version = version + 1, updated_us = ? "
+                        "WHERE account_id = ? AND owner = ?",
+                        (now_us, acc, sid),
+                    )
+
+            req_params: dict[str, Any] = {
+                "sid": sid,
+                "display_name": norm_name,
+                "config": rev_cfg.to_dict(),
+                "publish": publish,
+            }
+            req_result: dict[str, Any] = {
+                "sid": sid,
+                "display_name": norm_name,
+                "kind": rev_cfg.kind,
+                "state": "ACTIVE",
+                "current_rev": 1,
+                "effective_rev": eff_rev,
+                "restorable_rev": rest_rev,
+                "action_rev": 0,
+                "limits_version": 1,
+                "auto_restore_version": 1,
+                "config": rev_cfg.to_dict(),
+            }
+            if alloc_list:
+                alloc_dicts = [a.to_dict() for a in alloc_list]
+                req_params["initial_allocations"] = alloc_dicts
+                req_result["initial_allocations"] = alloc_dicts
+
             self.record_alloc_request_in_uow(
                 uow,
                 request_id=request_id,
                 op="create_strategy",
-                params={"sid": sid, "display_name": norm_name, "config": rev_cfg.to_dict(), "publish": publish},
-                result={
-                    "sid": sid,
-                    "display_name": norm_name,
-                    "kind": rev_cfg.kind,
-                    "state": "ACTIVE",
-                    "current_rev": 1,
-                    "effective_rev": eff_rev,
-                    "restorable_rev": rest_rev,
-                    "action_rev": 0,
-                    "limits_version": 1,
-                    "auto_restore_version": 1,
-                    "config": rev_cfg.to_dict(),
-                },
+                params=req_params,
+                result=req_result,
                 actor=actor,
                 now_us=now_us,
             )

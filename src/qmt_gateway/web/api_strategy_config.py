@@ -25,6 +25,7 @@ class _CreateStrategyReq(msgspec.Struct, forbid_unknown_fields=True):
     actor: str = "web:operator"
     publish: bool = False
     note: str | None = None
+    initial_allocations: list[dict[str, Any]] | None = None
 
 
 class _UpdateDisplayNameReq(msgspec.Struct, forbid_unknown_fields=True):
@@ -140,12 +141,15 @@ def build_strategy_config_router(
             return bad
         req = await read_body(request, _CreateStrategyReq)
         req_id = req.request_id or f"create:{req.sid}:{uuid.uuid4().hex[:12]}"
-        dig = params_digest({
+        dig_payload: dict[str, Any] = {
             "sid": req.sid,
             "display_name": req.display_name,
             "config": req.config,
             "publish": req.publish,
-        })
+        }
+        if req.initial_allocations:
+            dig_payload["initial_allocations"] = req.initial_allocations
+        dig = params_digest(dig_payload)
         if (hit := idem.lookup(req.sid, "create", req.request_id, digest=dig)) is not None:
             return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
         body = await svc.create_strategy_web(
@@ -156,6 +160,7 @@ def build_strategy_config_router(
             publish=req.publish,
             note=req.note,
             display_name=req.display_name,
+            initial_allocations=req.initial_allocations,
         )
         idem.store(req.sid, "create", req.request_id, digest=dig, status_code=201, body=body)
         return json_response(body, status_code=201, headers=NO_STORE)

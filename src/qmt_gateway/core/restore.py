@@ -792,12 +792,14 @@ class RestoreManager:
                 rev_cfg = StrategyRevConfig.from_json(
                     canonical_json(cfg_obj) if isinstance(cfg_obj, dict) else str(cfg_obj)
                 )
+                eff_rev = 1 if params.get("publish") else None
+                rest_rev = 1 if (params.get("publish") and rev_cfg.kind == "unmanaged_sdk") else None
                 uow.execute(
                     "INSERT INTO strategy_configs("
                     "sid, sid_norm, display_name, state, current_rev, effective_rev, restorable_rev, "
                     "auto_restore, auto_restore_version, created_us, updated_us) "
-                    "VALUES(?, ?, ?, 'ACTIVE', 1, ?, NULL, 0, 1, ?, ?)",
-                    (sid, sid.lower(), dn, 1 if params.get("publish") else None, now_us, now_us),
+                    "VALUES(?, ?, ?, 'ACTIVE', 1, ?, ?, 0, 1, ?, ?)",
+                    (sid, sid.lower(), dn, eff_rev, rest_rev, now_us, now_us),
                 )
                 uow.execute(
                     "INSERT INTO strategy_config_revs("
@@ -817,6 +819,99 @@ class RestoreManager:
                     "VALUES(?, 'stopped', 'none', 0, NULL, NULL, NULL, ?, ?)",
                     (sid, actor, now_us),
                 )
+                raw_init_allocs = params.get("initial_allocations") or []
+                if isinstance(raw_init_allocs, list):
+                    for alloc_d in raw_init_allocs:
+                        if not isinstance(alloc_d, dict):
+                            continue
+                        acc = str(alloc_d.get("account_id") or "").strip()
+                        if not acc:
+                            continue
+                        a_row = uow.execute(
+                            "SELECT state, account_day FROM alloc_accounts WHERE account_id = ?",
+                            (acc,),
+                        ).fetchone()
+                        if a_row is None or str(a_row["state"]) != "ACTIVE":
+                            raise GatewayError(
+                                E_CONFLICT,
+                                f"cannot redo create_strategy initial allocation: {acc} is not ACTIVE",
+                                data={"reason": "account_not_active_shared", "account_id": acc},
+                            )
+                        acct_day = str(a_row["account_day"])
+                        uow.execute(
+                            "UPDATE alloc_accounts SET members_version = members_version + 1 "
+                            "WHERE account_id = ? AND state = 'ACTIVE'",
+                            (acc,),
+                        )
+                        uow.execute(
+                            "INSERT INTO alloc_owners("
+                            "account_id, owner, state, trade_suspended, cash_e4, version, updated_us) "
+                            "VALUES(?, ?, 'ACTIVE', 0, 0, 0, ?)",
+                            (acc, sid, now_us),
+                        )
+                        cash_e4 = int(alloc_d.get("cash_e4", 0))
+                        if cash_e4 > 0:
+                            uow.execute(
+                                "UPDATE alloc_owners SET cash_e4 = cash_e4 + ?, version = version + 1, "
+                                "updated_us = ? WHERE account_id = ? AND owner = ?",
+                                (cash_e4, now_us, acc, sid),
+                            )
+                            uow.execute(
+                                "INSERT INTO alloc_journal("
+                                "account_id, owner, trading_day, kind, symbol, cash_delta_e4, "
+                                "request_id, actor, note, ts_us) "
+                                "VALUES(?, ?, ?, 'ADJUST', NULL, ?, ?, ?, ?, ?)",
+                                (acc, sid, acct_day, cash_e4, req_id, actor, note or "restore_redo", now_us),
+                            )
+                        phys_snap_r = self.cache.build_physical_snapshot(acc) if self.cache is not None else None
+                        phys_pos_r = phys_snap_r.positions if phys_snap_r is not None else {}
+                        for h_d in alloc_d.get("holdings") or []:
+                            if not isinstance(h_d, dict):
+                                continue
+                            sym = str(h_d.get("symbol") or "").strip().upper()
+                            hq = int(h_d.get("qty", 0))
+                            hs = int(h_d.get("sellable_qty", hq))
+                            if not sym or hq <= 0:
+                                continue
+                            hc = h_d.get("cost_e4")
+                            if hc is None and sym in phys_pos_r:
+                                cp = getattr(phys_pos_r[sym], "cost_price_e4", None)
+                                hc = (int(cp) * hq) if (isinstance(cp, int) and cp >= 0) else 0
+                            eff_cost = int(hc) if hc is not None else 0
+                            uow.execute(
+                                "INSERT INTO alloc_pos("
+                                "account_id, owner, symbol, total_qty, sellable_qty, cost_e4, pos_epoch, updated_us) "
+                                "VALUES(?, ?, ?, ?, ?, ?, 0, ?) "
+                                "ON CONFLICT(account_id, owner, symbol) DO UPDATE SET "
+                                "total_qty = total_qty + excluded.total_qty, "
+                                "sellable_qty = sellable_qty + excluded.sellable_qty, "
+                                "cost_e4 = cost_e4 + excluded.cost_e4, updated_us = excluded.updated_us",
+                                (acc, sid, sym, hq, hs, eff_cost, now_us),
+                            )
+                            uow.execute(
+                                "INSERT INTO alloc_journal("
+                                "account_id, owner, trading_day, kind, symbol, qty_delta, sellable_delta, "
+                                "cost_delta_e4, request_id, actor, note, ts_us) "
+                                "VALUES(?, ?, ?, 'ADJUST', ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    acc,
+                                    sid,
+                                    acct_day,
+                                    sym,
+                                    hq,
+                                    hs,
+                                    eff_cost,
+                                    req_id,
+                                    actor,
+                                    note or "restore_redo",
+                                    now_us,
+                                ),
+                            )
+                            uow.execute(
+                                "UPDATE alloc_owners SET version = version + 1, updated_us = ? "
+                                "WHERE account_id = ? AND owner = ?",
+                                (now_us, acc, sid),
+                            )
                 # Append PARTICIPANT & CREDENTIAL items in the SAME UoW (§5.3)!
                 max_p = int(
                     uow.execute(

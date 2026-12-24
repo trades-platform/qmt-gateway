@@ -1,20 +1,36 @@
 /* 策略控制与配置管理弹窗集合：停机/重启/暂停确认、StopAll、新建/编辑草稿、历史回滚、限额与自动恢复、一次性口令。 */
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import {
+  allocationsApi,
+  type AccountAllocationsResp,
+  type AllocPrecheckResp,
+} from "../../api/allocations";
 import {
   newRequestId,
   strategiesApi,
   type IssueCredentialResp,
   type StrategyConfigDetailResp,
   type StrategyEntrySchema,
+  type StrategyInitialAllocationInput,
+  type StrategyInitialHoldingInput,
   type StrategyRevisionsResp,
   type StrategySummaryView,
 } from "../../api/strategies";
+import { fmtInt } from "../../lib/format";
 import { Button } from "../../ui/Button";
+import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
+import {
+  fmtE4OrPending,
+  precheckItemLabel,
+  precheckWarningLabel,
+  sumPositiveOwnerCashE4,
+  yuanToE4,
+} from "../allocations/helpers";
 import {
   buildDefaultParamsFromSchema,
   DISCONNECT_GRACE_HINT,
@@ -307,11 +323,29 @@ export function StopAllDialog({ onClose, onDone }: { onClose: () => void; onDone
   );
 }
 
+interface InitHoldingDraft {
+  symbol: string;
+  qty: string;
+  sellableQty: string;
+}
+
+interface InitAccountAllocDraft {
+  cashYuan: string;
+  holdings: InitHoldingDraft[];
+}
+
+const EMPTY_INIT_ALLOC_DRAFT: InitAccountAllocDraft = {
+  cashYuan: "0",
+  holdings: [],
+};
+
 export function StrategyConfigDialog({
   mode,
   existing,
   entries,
   availableAccounts,
+  initialSharedAllocs,
+  initialAllocPrechecks,
   onClose,
   onDone,
 }: {
@@ -319,6 +353,8 @@ export function StrategyConfigDialog({
   existing: StrategyConfigDetailResp | null;
   entries: StrategyEntrySchema[];
   availableAccounts: string[];
+  initialSharedAllocs?: Record<string, AccountAllocationsResp>;
+  initialAllocPrechecks?: Record<string, AllocPrecheckResp>;
   onClose: () => void;
   onDone: () => void;
 }): ReactNode {
@@ -358,6 +394,154 @@ export function StrategyConfigDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Shared-account status & initial allocation drafts (create mode)
+  const [allocByAcc, setAllocByAcc] = useState<Record<string, AccountAllocationsResp>>(() => ({
+    ...(initialSharedAllocs ?? {}),
+  }));
+  const [initDrafts, setInitDrafts] = useState<Record<string, InitAccountAllocDraft>>({});
+  const [precheckByAcc, setPrecheckByAcc] = useState<Record<string, AllocPrecheckResp | null>>(() => ({
+    ...(initialAllocPrechecks ?? {}),
+  }));
+  const [precheckingAcc, setPrecheckingAcc] = useState<string | null>(null);
+  const [reconcilingAcc, setReconcilingAcc] = useState<string | null>(null);
+  const [reconcileHintByAcc, setReconcileHintByAcc] = useState<Record<string, boolean>>({});
+  const [allocErrByAcc, setAllocErrByAcc] = useState<Record<string, string | null>>({});
+  const fetchedAccsRef = useRef<Set<string>>(new Set(Object.keys(initialSharedAllocs ?? {})));
+
+  const selectedAccounts = accountsText
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const selectedAccountsKey = selectedAccounts.join(",");
+
+  useEffect(() => {
+    const missing = selectedAccountsKey
+      .split(",")
+      .map((s) => s.trim())
+      .filter((acc) => acc.length > 0 && !fetchedAccsRef.current.has(acc));
+    if (missing.length === 0) return;
+    const ac = new AbortController();
+    for (const acc of missing) {
+      fetchedAccsRef.current.add(acc);
+      void allocationsApi
+        .get(acc, ac.signal)
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          setAllocByAcc((prev) => ({ ...prev, [acc]: res }));
+        })
+        .catch(() => {
+          if (ac.signal.aborted) return;
+          fetchedAccsRef.current.delete(acc);
+        });
+    }
+    return () => ac.abort();
+  }, [selectedAccountsKey]);
+
+  const activeSharedAccounts = selectedAccounts.filter((acc) => allocByAcc[acc]?.state === "ACTIVE");
+  const unjoinedSharedAccounts =
+    mode === "edit" && existing
+      ? activeSharedAccounts.filter((acc) => {
+          const info = allocByAcc[acc];
+          return !info?.owners.some((o) => o.owner === existing.sid && o.state === "ACTIVE" && !o.trade_suspended);
+        })
+      : [];
+
+  function getDraft(acc: string): InitAccountAllocDraft {
+    return initDrafts[acc] ?? EMPTY_INIT_ALLOC_DRAFT;
+  }
+
+  function updateDraft(acc: string, updater: (curDraft: InitAccountAllocDraft) => InitAccountAllocDraft): void {
+    setPrecheckByAcc((prev) => ({ ...prev, [acc]: null }));
+    setAllocErrByAcc((prev) => ({ ...prev, [acc]: null }));
+    setInitDrafts((prev) => ({
+      ...prev,
+      [acc]: updater(prev[acc] ?? EMPTY_INIT_ALLOC_DRAFT),
+    }));
+  }
+
+  function parseAccountInitAlloc(acc: string): { payload: StrategyInitialAllocationInput | null; err: string | null } {
+    const d = getDraft(acc);
+    const cashE4 = yuanToE4(d.cashYuan.trim() || "0");
+    if (cashE4 === null) {
+      return {
+        payload: null,
+        err: `账户 ${acc} 初始资金格式不正确（须为非负数且最多 4 位小数）`,
+      };
+    }
+    const holdings: StrategyInitialHoldingInput[] = [];
+    const seenSyms = new Set<string>();
+    for (const h of d.holdings) {
+      const sym = h.symbol.trim().toUpperCase();
+      if (!sym) continue;
+      if (seenSyms.has(sym)) {
+        return { payload: null, err: `账户 ${acc} 初始持仓包含重复股票代码 ${sym}` };
+      }
+      const q = Number.parseInt(h.qty, 10);
+      const s = Number.parseInt(h.sellableQty, 10);
+      if (!Number.isInteger(q) || q <= 0 || !Number.isInteger(s) || s < 0 || s > q) {
+        return {
+          payload: null,
+          err: `账户 ${acc} 持仓 ${sym} 股数不合法（须满足 0 ≤ 可卖股数 ≤ 总股数且总股数 > 0）`,
+        };
+      }
+      seenSyms.add(sym);
+      holdings.push({ symbol: sym, qty: q, sellable_qty: s });
+    }
+    return {
+      payload: { account_id: acc, cash_e4: cashE4, holdings },
+      err: null,
+    };
+  }
+
+  async function runAccountPrecheck(acc: string): Promise<void> {
+    const { payload, err } = parseAccountInitAlloc(acc);
+    if (err || !payload) {
+      setAllocErrByAcc((prev) => ({ ...prev, [acc]: err ?? "参数格式不正确" }));
+      return;
+    }
+    setPrecheckingAcc(acc);
+    setAllocErrByAcc((prev) => ({ ...prev, [acc]: null }));
+    setReconcileHintByAcc((prev) => ({ ...prev, [acc]: false }));
+    try {
+      const res = await allocationsApi.precheck(acc, {
+        members: [
+          {
+            sid: sid.trim() || "new_strategy",
+            cash_e4: payload.cash_e4,
+            holdings: payload.holdings,
+          },
+        ],
+      });
+      setPrecheckByAcc((prev) => ({ ...prev, [acc]: res }));
+    } catch (e) {
+      const msg = formatStrategyError(e);
+      setAllocErrByAcc((prev) => ({ ...prev, [acc]: msg }));
+      if (msg.includes("reconcile") || msg.includes("snapshot") || msg.includes("对账") || msg.includes("409")) {
+        setReconcileHintByAcc((prev) => ({ ...prev, [acc]: true }));
+      }
+    } finally {
+      setPrecheckingAcc(null);
+    }
+  }
+
+  async function handleQuickReconcileAcc(acc: string): Promise<void> {
+    setReconcilingAcc(acc);
+    setAllocErrByAcc((prev) => ({ ...prev, [acc]: null }));
+    try {
+      await allocationsApi.reconcile(acc, {
+        confirm_account_id: acc,
+        actor: operator.trim() || "web:operator",
+      });
+      toast(`账户 ${acc} 已完成全量对账，正在重新核对`, "ok");
+      setReconcileHintByAcc((prev) => ({ ...prev, [acc]: false }));
+      await runAccountPrecheck(acc);
+    } catch (e) {
+      setAllocErrByAcc((prev) => ({ ...prev, [acc]: formatStrategyError(e) }));
+    } finally {
+      setReconcilingAcc(null);
+    }
+  }
+
   const selectedSchema = entries.find((e) => e.entry === entry);
   const schemaProps = resolveParamsProperties(selectedSchema?.params_schema);
   const kindOption = findSelectOption(STRATEGY_KIND_OPTIONS, kind);
@@ -365,6 +549,13 @@ export function StrategyConfigDialog({
   const dupOption = findSelectOption(DUPLICATE_SESSION_OPTIONS, dupSession);
   const stopOrdersOption = findSelectOption(STOP_ORDERS_OPTIONS, stopOrders);
   const onStartOrdersOption = findSelectOption(ON_START_ORDERS_OPTIONS, onStartOrders);
+
+  const hasFailedPrecheck =
+    mode === "create" &&
+    activeSharedAccounts.some((acc) => {
+      const pc = precheckByAcc[acc];
+      return pc !== null && pc !== undefined && !pc.ok;
+    });
 
   async function handleSubmit(e: FormEvent): Promise<void> {
     e.preventDefault();
@@ -390,7 +581,19 @@ export function StrategyConfigDialog({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    // B10-02: merge onto {...existingConfig} so unedited fields (allowed_ips, tls_client_cert_sha256, etc.) stay verbatim!
+    const initialAllocations: StrategyInitialAllocationInput[] = [];
+    if (mode === "create") {
+      for (const acc of activeSharedAccounts) {
+        const { payload, err } = parseAccountInitAlloc(acc);
+        if (err || !payload) {
+          setError(err ?? `账户 ${acc} 初始划拨参数格式不正确`);
+          return;
+        }
+        initialAllocations.push(payload);
+      }
+    }
+
+    // 合并到已有配置上，保留未在表单展示的字段
     const cfg = mergeEditedStrategyConfig(mode === "edit" ? (existing?.current_config ?? null) : null, {
       kind,
       mode: kind === "unmanaged_sdk" ? null : runMode,
@@ -419,6 +622,7 @@ export function StrategyConfigDialog({
           actor: operator.trim() || "web:operator",
           publish: publishNow,
           note: note.trim() || null,
+          ...(initialAllocations.length > 0 ? { initial_allocations: initialAllocations } : {}),
         });
         toast(`策略 ${sid.trim()} 创建成功`, "ok");
       } else if (existing) {
@@ -527,6 +731,237 @@ export function StrategyConfigDialog({
             <span>授权账户 (allowed_accounts，逗号分隔)</span>
             <input type="text" value={accountsText} onChange={(e) => setAccountsText(e.target.value)} />
           </label>
+
+          {mode === "create" && activeSharedAccounts.length > 0 && (
+            <div className="panel">
+              <div className="panel-head">
+                <span className="title">共享账户初始资金与持仓划拨（可选）</span>
+              </div>
+              <div className="panel-body">
+                <div className="b10-hint">
+                  所选账户已启用共享分账。创建策略时将自动加入该账户共享成员；以下初始资金与已有持仓均为可选（留空或填 0 表示暂不划拨，创建后仍可在共享账户分账页面随时调整）。
+                </div>
+                {canTrade && publishNow && !(cod && takeover && dupSession === "reject") && (
+                  <div className="banner banner-warn">
+                    交易已启用共享分账的账户时，须同时开启断线撤单、接管确认，并将重复连接处理设为拒绝。
+                  </div>
+                )}
+                {activeSharedAccounts.map((acc) => {
+                  const info = allocByAcc[acc];
+                  const isCredit = info?.account_type === "CREDIT" || Boolean(info?.credit);
+                  const draft = getDraft(acc);
+                  const pc = precheckByAcc[acc] ?? null;
+                  const accErr = allocErrByAcc[acc] ?? null;
+                  const isPrechecking = precheckingAcc === acc;
+                  const isReconciling = reconcilingAcc === acc;
+                  const existingClaimsE4 = info ? sumPositiveOwnerCashE4(info.owners) : 0;
+                  const refRemainingE4 = isCredit
+                    ? info?.credit?.account.capacity_e4 !== null && info?.credit?.account.capacity_e4 !== undefined
+                      ? Math.max(0, info.credit.account.capacity_e4 - existingClaimsE4)
+                      : null
+                    : (info?.unassigned?.cash_e4 ?? null);
+
+                  return (
+                    <div key={acc} className="b10-field">
+                      <div className="b10-actions">
+                        <strong className="mono">{acc}</strong>
+                        <Tag tone="default">{isCredit ? "两融账户" : "普通股票账户"}</Tag>
+                        {refRemainingE4 !== null && (
+                          <span className="muted mono">
+                            当前参考剩余可分配资金 {fmtE4OrPending(refRemainingE4)} 元
+                          </span>
+                        )}
+                      </div>
+
+                      {accErr && <div className="banner banner-danger">{accErr}</div>}
+
+                      <label className="b10-field">
+                        <span>初始资金（元）</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          aria-label={`${acc} 初始资金（元）`}
+                          placeholder="0（可留空）"
+                          value={draft.cashYuan}
+                          onChange={(e) => {
+                            const v = e.target.value;
+                            updateDraft(acc, (prev) => ({ ...prev, cashYuan: v }));
+                          }}
+                        />
+                      </label>
+
+                      <div className="b10-field">
+                        <span>初始已有持仓（可选）</span>
+                        {draft.holdings.map((h, hIdx) => (
+                          <div key={hIdx} className="b10-actions">
+                            <input
+                              type="text"
+                              placeholder="股票代码 如 600519.SH"
+                              value={h.symbol}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                updateDraft(acc, (prev) => ({
+                                  ...prev,
+                                  holdings: prev.holdings.map((hr, hi) => (hi === hIdx ? { ...hr, symbol: v } : hr)),
+                                }));
+                              }}
+                            />
+                            <input
+                              type="number"
+                              placeholder="总股数"
+                              min={0}
+                              value={h.qty}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                updateDraft(acc, (prev) => ({
+                                  ...prev,
+                                  holdings: prev.holdings.map((hr, hi) => (hi === hIdx ? { ...hr, qty: v } : hr)),
+                                }));
+                              }}
+                            />
+                            <input
+                              type="number"
+                              placeholder="可卖股数"
+                              min={0}
+                              value={h.sellableQty}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                updateDraft(acc, (prev) => ({
+                                  ...prev,
+                                  holdings: prev.holdings.map((hr, hi) =>
+                                    hi === hIdx ? { ...hr, sellableQty: v } : hr,
+                                  ),
+                                }));
+                              }}
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() =>
+                                updateDraft(acc, (prev) => ({
+                                  ...prev,
+                                  holdings: prev.holdings.filter((_, hi) => hi !== hIdx),
+                                }))
+                              }
+                            >
+                              删除
+                            </Button>
+                          </div>
+                        ))}
+                        <div className="b10-actions">
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() =>
+                              updateDraft(acc, (prev) => ({
+                                ...prev,
+                                holdings: [...prev.holdings, { symbol: "", qty: "0", sellableQty: "0" }],
+                              }))
+                            }
+                          >
+                            + 添加持仓
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="primary"
+                            onClick={() => void runAccountPrecheck(acc)}
+                            disabled={isPrechecking || isReconciling}
+                          >
+                            {isPrechecking ? <Spinner /> : "核对"}
+                          </Button>
+                          {reconcileHintByAcc[acc] && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => void handleQuickReconcileAcc(acc)}
+                              disabled={isPrechecking || isReconciling}
+                            >
+                              {isReconciling ? <Spinner /> : "立即全量对账"}
+                            </Button>
+                          )}
+                          {pc && (
+                            <Tag tone={pc.ok ? "ok" : "danger"}>
+                              {pc.ok ? "核对通过" : "核对未通过，请调整划拨额"}
+                            </Tag>
+                          )}
+                        </div>
+                      </div>
+
+                      {pc && (
+                        <>
+                          <div className="b10-batch-summary mono">
+                            {pc.account_type === "CREDIT" ? (
+                              <div>
+                                合计容量 <strong>{fmtE4OrPending(pc.capacity_e4)}</strong> 元（可用现金{" "}
+                                {fmtE4OrPending(pc.available_cash_e4)} 元 + 担保比可新增融资{" "}
+                                {fmtE4OrPending(pc.delta_l_max_e4)} 元）· 已有成员占用{" "}
+                                <strong>{fmtE4OrPending(pc.existing_claimed_cash_e4 ?? 0)}</strong> 元 · 剩余可分配{" "}
+                                <strong>{fmtE4OrPending(pc.remaining_capacity_e4 ?? pc.capacity_e4)}</strong> 元
+                              </div>
+                            ) : (
+                              <div>
+                                券商可用资金 <strong>{fmtE4OrPending(pc.available_cash_e4)}</strong> 元 · 已有成员占用{" "}
+                                <strong>{fmtE4OrPending(pc.existing_claimed_cash_e4 ?? 0)}</strong> 元 · 剩余可分配{" "}
+                                <strong>{fmtE4OrPending(pc.remaining_capacity_e4 ?? pc.capacity_e4)}</strong> 元
+                              </div>
+                            )}
+                          </div>
+
+                          {pc.warnings.length > 0 && (
+                            <div className="banner banner-warn">
+                              <ul className="b10-list">
+                                {pc.warnings.map((w) => (
+                                  <li key={w}>{precheckWarningLabel(w)}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          <table className="b10-table">
+                            <thead>
+                              <tr>
+                                <th>核对项</th>
+                                <th className="b10-num">需要</th>
+                                <th className="b10-num">剩余可用</th>
+                                <th>结果</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {pc.items.map((it) => {
+                                const isQty = it.code.startsWith("HOLDING_");
+                                return (
+                                  <tr key={it.code}>
+                                    <td>{precheckItemLabel(it.code)}</td>
+                                    <td className="mono b10-num">
+                                      {isQty ? `${fmtInt(it.need_e4)} 股` : `${fmtE4OrPending(it.need_e4)} 元`}
+                                    </td>
+                                    <td className="mono b10-num">
+                                      {isQty ? `${fmtInt(it.have_e4)} 股` : `${fmtE4OrPending(it.have_e4)} 元`}
+                                    </td>
+                                    <td>
+                                      <Tag tone={it.ok ? "ok" : "danger"}>{it.ok ? "通过" : "超出上限"}</Tag>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {mode === "edit" && unjoinedSharedAccounts.length > 0 && (
+            <div className="banner banner-warn">
+              提示：账户 {unjoinedSharedAccounts.join("、")} 已启用共享分账，但当前策略尚未成为有效共享成员。保存草稿不受影响；若需在该账户交易并发布生效，请先前往「共享账户分账」页面添加成员并按需划拨资金或持仓。
+            </div>
+          )}
           <div className="b10-check-row">
             <label className="b10-check">
               <input type="checkbox" checked={canTrade} onChange={(e) => setCanTrade(e.target.checked)} />
@@ -640,7 +1075,11 @@ export function StrategyConfigDialog({
           )}
           <div className="modal-foot">
             <Button onClick={onClose}>取消</Button>
-            <Button type="submit" variant="primary" disabled={submitting || (mode === "create" && !sid.trim())}>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={submitting || (mode === "create" && (!sid.trim() || hasFailedPrecheck))}
+            >
               {submitting ? "校验并保存..." : mode === "create" ? "创建策略" : "保存草稿版本"}
             </Button>
           </div>

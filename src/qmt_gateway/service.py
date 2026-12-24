@@ -18,6 +18,8 @@ from qmt_gateway.core.strategy_registry import (
     AllocConfig,
     ConfigGeneration as ConfigGeneration,
     PublishedStrategy as PublishedStrategy,
+    StrategyInitialAllocation,
+    StrategyInitialHolding,
     StrategyRegistry as StrategyRegistry,
     StrategyRevConfig,
     canonical_json,
@@ -616,6 +618,96 @@ class GatewayService:
     async def describe_strategy_entries(self) -> dict[str, Any]:
         return await self._app.spm.describe_entries()
 
+    @staticmethod
+    def _parse_strategy_initial_allocations(raw_allocs: Any) -> list[StrategyInitialAllocation]:
+        if not raw_allocs:
+            return []
+        if not isinstance(raw_allocs, list):
+            raise GatewayError(
+                E_INVALID_PARAM, "initial_allocations must be a list", data={"field": "initial_allocations"}
+            )
+        out: list[StrategyInitialAllocation] = []
+        seen_accs: set[str] = set()
+        for item in raw_allocs:
+            if not isinstance(item, Mapping):
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    "each initial_allocations item must be an object",
+                    data={"field": "initial_allocations"},
+                )
+            acc = str(item.get("account_id") or "").strip()
+            if not acc or acc in seen_accs:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"invalid or duplicate initial_allocations account_id: {acc!r}",
+                    data={"field": "initial_allocations"},
+                )
+            seen_accs.add(acc)
+            raw_cash = item.get("cash_e4", 0)
+            if isinstance(raw_cash, bool) or not isinstance(raw_cash, int) or raw_cash < 0:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"cash_e4 for {acc} must be a non-negative integer",
+                    data={"field": "initial_allocations", "account_id": acc},
+                )
+            raw_h = item.get("holdings") or []
+            if not isinstance(raw_h, list):
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    "initial_allocations holdings must be a list",
+                    data={"field": "initial_allocations.holdings", "account_id": acc},
+                )
+            holdings: list[StrategyInitialHolding] = []
+            seen_syms: set[str] = set()
+            for h in raw_h:
+                if not isinstance(h, Mapping):
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        "each holding must be an object",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                sym = str(h.get("symbol") or "").strip().upper()
+                if not sym or sym in seen_syms:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid or duplicate holding symbol: {sym!r}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                raw_qty = h.get("qty", 0)
+                raw_sell = h.get("sellable_qty", raw_qty)
+                if (
+                    isinstance(raw_qty, bool)
+                    or not isinstance(raw_qty, int)
+                    or isinstance(raw_sell, bool)
+                    or not isinstance(raw_sell, int)
+                    or raw_qty <= 0
+                    or raw_sell < 0
+                    or raw_sell > raw_qty
+                ):
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid holding quantities for {acc}/{sym}: qty={raw_qty}, sellable={raw_sell}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                raw_cost = h.get("cost_e4")
+                cost_e4: int | None
+                if raw_cost is None:
+                    cost_e4 = None
+                elif isinstance(raw_cost, bool) or not isinstance(raw_cost, int) or raw_cost < 0:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        f"invalid holding cost_e4 for {acc}/{sym}",
+                        data={"field": "initial_allocations.holdings", "account_id": acc},
+                    )
+                else:
+                    cost_e4 = raw_cost
+                seen_syms.add(sym)
+                holdings.append(
+                    StrategyInitialHolding(symbol=sym, qty=raw_qty, sellable_qty=raw_sell, cost_e4=cost_e4)
+                )
+            out.append(StrategyInitialAllocation(account_id=acc, cash_e4=raw_cash, holdings=tuple(holdings)))
+        return out
+
     async def create_strategy_web(
         self,
         *,
@@ -626,15 +718,100 @@ class GatewayService:
         publish: bool = False,
         note: str | None = None,
         display_name: str | None = None,
+        initial_allocations: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        from qmt_gateway.core.allocation import AllocMemberHoldingInit, AllocMemberInit, run_alloc_precheck
+        from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP
+
         rev_cfg = self._parse_rev_cfg(config)
         norm_name = normalize_display_name(display_name)
-        j_params = {"sid": sid, "display_name": norm_name, "config": rev_cfg.to_dict(), "publish": publish}
+        alloc_inits = self._parse_strategy_initial_allocations(initial_allocations)
+        j_params: dict[str, Any] = {
+            "sid": sid,
+            "display_name": norm_name,
+            "config": rev_cfg.to_dict(),
+            "publish": publish,
+        }
+        if alloc_inits:
+            j_params["initial_allocations"] = [a.to_dict() for a in alloc_inits]
         # B9-03 (§8.1 step 1): check DB idempotency BEFORE writing ops-journal intent!
         if (replay := self._lookup_alloc_request_replay(request_id, "create_strategy", j_params)) is not None:
             return replay
         # Validate entry & params off-loop before opening DB transaction (§9.8)
         await self._app.spm.check_strategy_config(sid, rev_cfg)
+
+        phys_snapshots: dict[str, Any] = {}
+        credit_snapshots: dict[str, Any] = {}
+        gen = self._app.strategy_registry.generation
+        for alloc in alloc_inits:
+            acc = alloc.account_id
+            if acc not in rev_cfg.allowed_accounts:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"initial_allocations account_id {acc!r} must be in allowed_accounts",
+                    data={"field": "initial_allocations", "account_id": acc},
+                )
+            aa = gen.alloc_accounts.get(acc)
+            if aa is None or aa.state != "ACTIVE":
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"account {acc} is not an ACTIVE shared account",
+                    data={"reason": "account_not_active_shared", "account_id": acc},
+                )
+            if alloc.cash_e4 > 0 or alloc.holdings:
+                max_age_us = aa.config.snapshot_max_age_s * 1_000_000
+                if not self._app.cache.has_complete_snapshot(acc, max_age_us=max_age_us):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"fresh broker snapshot required for {acc}; please run reconcile first",
+                        data={"reason": "snapshot_stale", "account_id": acc},
+                    )
+                phys_snap = self._app.cache.build_physical_snapshot(acc)
+                if phys_snap is None:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"complete broker snapshot required for {acc}; please run reconcile first",
+                        data={"reason": "snapshot_stale", "account_id": acc},
+                    )
+                credit_snap = (
+                    self._app.cache.build_credit_read_snapshot(acc) if aa.account_type == "CREDIT" else None
+                )
+                r_min_bp = aa.config.credit.r_min_bp if aa.config.credit is not None else DEFAULT_R_MIN_BP
+                existing_owners = self._app.allocation.list_owners(acc)
+                existing_positions = self._app.allocation.list_positions(acc)
+                member_init = AllocMemberInit(
+                    sid=sid,
+                    cash_e4=alloc.cash_e4,
+                    holdings=tuple(
+                        AllocMemberHoldingInit(
+                            symbol=h.symbol, qty=h.qty, sellable_qty=h.sellable_qty, cost_e4=h.cost_e4
+                        )
+                        for h in alloc.holdings
+                    ),
+                )
+                pre_res = run_alloc_precheck(
+                    account_type=aa.account_type,
+                    members=[member_init],
+                    phys_snap=phys_snap,
+                    credit_snap=credit_snap,
+                    r_min_bp=r_min_bp,
+                    existing_owners=existing_owners,
+                    existing_positions=existing_positions,
+                )
+                if not pre_res.ok:
+                    raise GatewayError(
+                        E_INVALID_PARAM,
+                        "allocation precheck failed",
+                        data={
+                            "reason": "precheck_failed",
+                            "account_id": acc,
+                            "items": [it.to_dict() for it in pre_res.items],
+                        },
+                    )
+                phys_snapshots[acc] = phys_snap
+                if credit_snap is not None:
+                    credit_snapshots[acc] = credit_snap
+
         self._journal_intent(request_id=request_id, op="create_strategy", actor=actor, params=j_params)
         try:
             snap = self._app.strategy_registry.create_strategy(
@@ -645,6 +822,9 @@ class GatewayService:
                 publish=publish,
                 note=note,
                 display_name=norm_name,
+                initial_allocations=alloc_inits,
+                phys_snapshots=phys_snapshots,
+                credit_snapshots=credit_snapshots,
             )
             with UnitOfWork(self._app.db) as uow:
                 self._app.repo.insert_audit(
@@ -658,6 +838,7 @@ class GatewayService:
                         "display_name": snap.display_name,
                         "current_rev": snap.current_rev,
                         "effective_rev": snap.effective_rev,
+                        "initial_allocations": [a.to_dict() for a in alloc_inits] if alloc_inits else [],
                     },
                 )
         except Exception as exc:
@@ -665,7 +846,7 @@ class GatewayService:
                 request_id=request_id, op="create_strategy", phase="aborted", actor=actor, error=str(exc)
             )
             raise
-        res = {
+        res: dict[str, Any] = {
             "sid": snap.sid,
             "display_name": snap.display_name,
             "kind": rev_cfg.kind,
@@ -678,6 +859,8 @@ class GatewayService:
             "auto_restore_version": snap.auto_restore_version,
             "config": rev_cfg.to_dict(),
         }
+        if alloc_inits:
+            res["initial_allocations"] = [a.to_dict() for a in alloc_inits]
         self._journal_outcome(
             request_id=request_id, op="create_strategy", phase="committed", actor=actor, result=res
         )
@@ -1987,14 +2170,21 @@ class GatewayService:
         *,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Read-only unified one-time pre-start check for STOCK and CREDIT shared accounts (v2)."""
+        """Read-only unified precheck for STOCK and CREDIT shared accounts (enable & active member join)."""
         from qmt_gateway.core.allocation import run_alloc_precheck
         from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP
 
         acct = self._app.router.get(account_id)
+        aa = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+        is_active_shared = aa is not None and aa.state == "ACTIVE"
         pl = payload or {}
         raw_cfg = pl.get("config") or {}
-        alloc_cfg = self._parse_alloc_cfg(raw_cfg) if isinstance(raw_cfg, Mapping) else AllocConfig()
+        if isinstance(raw_cfg, Mapping) and raw_cfg:
+            alloc_cfg = self._parse_alloc_cfg(raw_cfg)
+        elif is_active_shared and aa is not None:
+            alloc_cfg = aa.config
+        else:
+            alloc_cfg = AllocConfig()
         max_age_us = alloc_cfg.snapshot_max_age_s * 1_000_000
         if not self._app.cache.has_complete_snapshot(account_id, max_age_us=max_age_us):
             raise GatewayError(
@@ -2020,13 +2210,23 @@ class GatewayService:
             if acct.account_type.value == "CREDIT"
             else None
         )
+        existing_owners = self._app.allocation.list_owners(account_id) if is_active_shared else ()
+        existing_positions = self._app.allocation.list_positions(account_id) if is_active_shared else ()
         res = run_alloc_precheck(
             account_type=acct.account_type.value,
             members=member_inits,
             phys_snap=phys_snap,
             credit_snap=credit_snap,
             r_min_bp=r_min_bp,
+            existing_owners=existing_owners,
+            existing_positions=existing_positions,
         )
+        ex_qty_by_sym: dict[str, int] = {}
+        ex_sell_by_sym: dict[str, int] = {}
+        for ep in existing_positions:
+            sym_e = ep.symbol.strip().upper()
+            ex_qty_by_sym[sym_e] = ex_qty_by_sym.get(sym_e, 0) + max(0, ep.total_qty)
+            ex_sell_by_sym[sym_e] = ex_sell_by_sym.get(sym_e, 0) + max(0, ep.sellable_qty)
         out = res.to_dict()
         out["account_id"] = account_id
         out["broker_positions"] = [
@@ -2034,6 +2234,14 @@ class GatewayService:
                 "symbol": sym,
                 "total_qty": p.total_qty,
                 "available_qty": p.available_qty,
+                "remaining_total_qty": max(0, p.total_qty - ex_qty_by_sym.get(sym, 0)),
+                "remaining_available_qty": max(
+                    0,
+                    min(
+                        max(0, p.total_qty - ex_qty_by_sym.get(sym, 0)),
+                        p.available_qty - ex_sell_by_sym.get(sym, 0),
+                    ),
+                ),
                 "cost_price_e4": p.cost_price_e4,
             }
             for sym, p in sorted(phys_snap.positions.items())

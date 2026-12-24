@@ -17,6 +17,7 @@ Covers:
 from __future__ import annotations
 
 import datetime
+import json
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,7 @@ from qmt_gateway.core.strategy_registry import FeeSchedule, StrategyRevConfig
 from qmt_gateway.core.takeover import TakeoverConfirmRequest
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
-from qmt_gateway.domain.models import CreditAsset, CreditDebt, ObsKey, Position
+from qmt_gateway.domain.models import CreditAsset, CreditDebt, ObsKey, Position, StockAsset
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.service import GatewayService
@@ -281,6 +282,35 @@ def _seed_credit_snapshot(
         asset=asset,
         positions=positions if positions is not None else [],
         debts=debts if debts is not None else [],
+        req_start_us=now,
+        link_epoch=1,
+        instance_id="inst-v2",
+    )
+
+
+def _seed_stock_snapshot(
+    app: GatewayApp,
+    clock: FakeClock,
+    *,
+    account_id: str = "acc_stock",
+    available_cash_e4: int | None = 5_000_000_000,
+    frozen_cash_e4: int | None = 0,
+    positions: list[Position] | None = None,
+) -> None:
+    now = clock.now_us()
+    asset = StockAsset(
+        account_id=account_id,
+        account_type="STOCK",
+        total_asset_e4=(available_cash_e4 or 0) + (frozen_cash_e4 or 0),
+        available_cash_e4=available_cash_e4,
+        frozen_cash_e4=frozen_cash_e4,
+        market_value_e4=0,
+        obs_us=now,
+    )
+    app.cache.set_snapshot_direct(
+        account_id,
+        asset=asset,
+        positions=positions if positions is not None else [],
         req_start_us=now,
         link_epoch=1,
         instance_id="inst-v2",
@@ -1088,3 +1118,421 @@ async def test_v2_maint_buy_only_guard_live_config_update_alerts_and_disable_any
         assert app.oms.orders[r_excl.order.order_uid].fee_ver is None
     finally:
         app.db.close()
+
+
+@pytest.mark.asyncio
+async def test_decoupled_zero_member_enable_and_atomic_create_strategy_stock_and_credit(tmp_path: Path) -> None:
+    """0-member STOCK/CREDIT enable + atomic POST /api/v1/strategies initial_allocations, 422 rollback, zero join."""
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        # Seed STOCK snapshot: available=500,000 CNY (5,000,000,000 e4), 600519.SH qty=1000 / avail=800
+        _seed_stock_snapshot(
+            app,
+            clock,
+            account_id="acc_stock",
+            available_cash_e4=5_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_stock",
+                    symbol="600519.SH",
+                    total_qty=1000,
+                    available_qty=800,
+                    cost_price_e4=1_500_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+        # Seed CREDIT snapshot: available=100k (1e9), asset=3M (3e10), debt=1.5M (1.5e10), r_min=150%
+        # -> ΔL_max = (3e10*10000 - 15000*1.5e10)//5000 = 1.5e10, capped by fin_quota=1e10 -> capacity = 1.1e10
+        _seed_credit_snapshot(
+            app,
+            clock,
+            account_id="acc_credit",
+            available_cash_e4=1_000_000_000,
+            total_asset_e4=30_000_000_000,
+            total_debt_e4=15_000_000_000,
+            fin_debt_e4=15_000_000_000,
+            fin_quota_available_e4=10_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_credit",
+                    symbol="000001.SZ",
+                    total_qty=600,
+                    available_qty=600,
+                    cost_price_e4=120_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+        )
+
+        web_app = create_app(svc, token=WEB_TOKEN)
+        transport = httpx.ASGITransport(app=web_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
+            # 1. Precheck & Enable STOCK with 0 members
+            r_pre_s = await client.post(
+                "/api/v1/accounts/acc_stock/allocations/precheck",
+                headers=_headers(),
+                json={"members": []},
+            )
+            assert r_pre_s.status_code == 200
+            assert r_pre_s.json()["ok"] is True
+            assert r_pre_s.json()["capacity_e4"] == 5_000_000_000
+
+            r_en_s = await client.post(
+                "/api/v1/accounts/acc_stock/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_stock",
+                    "request_id": "en-stock-zero",
+                    "owners": [],
+                    "members": [],
+                    "fee_ver": 1,
+                    "actor": "op",
+                },
+            )
+            assert r_en_s.status_code == 200
+            assert r_en_s.json()["state"] == "ACTIVE"
+            assert app.allocation.list_owners("acc_stock") == []
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+            # 2. Precheck & Enable CREDIT with 0 members
+            r_pre_c = await client.post(
+                "/api/v1/accounts/acc_credit/allocations/precheck",
+                headers=_headers(),
+                json={"members": [], "config": {"credit": {"r_min_bp": 15_000, "warn_bp": 16_000, "due_warn_days": 7}}},
+            )
+            assert r_pre_c.status_code == 200
+            assert r_pre_c.json()["ok"] is True
+            assert r_pre_c.json()["capacity_e4"] == 11_000_000_000
+
+            r_en_c = await client.post(
+                "/api/v1/accounts/acc_credit/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_credit",
+                    "request_id": "en-credit-zero",
+                    "owners": [],
+                    "members": [],
+                    "fee_ver": 1,
+                    "config": {"credit": {"r_min_bp": 15_000, "warn_bp": 16_000, "due_warn_days": 7}},
+                    "actor": "op",
+                },
+            )
+            assert r_en_c.status_code == 200
+            assert r_en_c.json()["state"] == "ACTIVE"
+            assert app.allocation.list_owners("acc_credit") == []
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+            # 3. Atomic create_strategy + publish on ACTIVE STOCK with initial cash & holdings
+            mv_s_before = app.strategy_registry.generation.alloc_accounts["acc_stock"].members_version
+            r_cs1 = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_stock_1",
+                    "display_name": "普通股策略一",
+                    "publish": True,
+                    "request_id": "cs-stock-1",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_stock"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [
+                        {
+                            "account_id": "acc_stock",
+                            "cash_e4": 3_000_000_000,
+                            "holdings": [{"symbol": "600519.SH", "qty": 400, "sellable_qty": 300}],
+                        }
+                    ],
+                },
+            )
+            assert r_cs1.status_code == 201, r_cs1.text
+            assert r_cs1.json()["effective_rev"] == 1
+            assert app.strategy_registry.generation.alloc_accounts["acc_stock"].members_version == mv_s_before + 1
+            own_s1 = app.allocation.get_owner("acc_stock", "s_stock_1")
+            assert own_s1 is not None and own_s1.state == "ACTIVE" and own_s1.cash_e4 == 3_000_000_000
+            pos_s1 = app.allocation.get_pos("acc_stock", "s_stock_1", "600519.SH")
+            assert pos_s1 is not None and pos_s1.total_qty == 400 and pos_s1.sellable_qty == 300
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+            # 4. Precheck on ACTIVE STOCK deducts existing member's claims & holdings
+            r_pre_s2 = await client.post(
+                "/api/v1/accounts/acc_stock/allocations/precheck",
+                headers=_headers(),
+                json={
+                    "members": [
+                        {
+                            "sid": "s_stock_2",
+                            "cash_e4": 2_000_000_000,
+                            "holdings": [{"symbol": "600519.SH", "qty": 600, "sellable_qty": 500}],
+                        }
+                    ]
+                },
+            )
+            assert r_pre_s2.status_code == 200
+            body_pre_s2 = r_pre_s2.json()
+            assert body_pre_s2["ok"] is True
+            assert body_pre_s2["existing_claimed_cash_e4"] == 3_000_000_000
+            assert body_pre_s2["remaining_capacity_e4"] == 2_000_000_000
+            assert body_pre_s2["broker_positions"][0]["remaining_total_qty"] == 600
+            assert body_pre_s2["broker_positions"][0]["remaining_available_qty"] == 500
+
+            # 5. Over-capacity STOCK create_strategy -> 422 & ZERO orphan strategy or ledger mutation!
+            r_over_s = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_stock_over",
+                    "publish": True,
+                    "request_id": "cs-stock-over",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_stock"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [{"account_id": "acc_stock", "cash_e4": 2_000_000_001, "holdings": []}],
+                },
+            )
+            assert r_over_s.status_code == 422
+            assert "s_stock_over" not in app.strategy_registry.generation.strategies
+            assert (
+                app.db.conn.execute("SELECT 1 FROM strategy_configs WHERE sid = 's_stock_over'").fetchone() is None
+            )
+            assert app.allocation.get_owner("acc_stock", "s_stock_over") is None
+
+            # 6. Over-holdings STOCK create_strategy -> 422 & ZERO orphan strategy!
+            r_over_h = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_stock_over_h",
+                    "publish": True,
+                    "request_id": "cs-stock-over-h",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_stock"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [
+                        {
+                            "account_id": "acc_stock",
+                            "cash_e4": 0,
+                            "holdings": [{"symbol": "600519.SH", "qty": 601, "sellable_qty": 500}],
+                        }
+                    ],
+                },
+            )
+            assert r_over_h.status_code == 422
+            assert "s_stock_over_h" not in app.strategy_registry.generation.strategies
+
+            # 7. Atomic create_strategy + publish on ACTIVE CREDIT: cash > available (1e9) within capacity (1.1e10)
+            r_cc1 = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_credit_1",
+                    "display_name": "两融策略一",
+                    "publish": True,
+                    "request_id": "cs-credit-1",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_credit"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [
+                        {
+                            "account_id": "acc_credit",
+                            "cash_e4": 6_000_000_000,  # 600k > 100k available cash, within 1.1M capacity
+                            "holdings": [{"symbol": "000001.SZ", "qty": 200, "sellable_qty": 200}],
+                        }
+                    ],
+                },
+            )
+            assert r_cc1.status_code == 201, r_cc1.text
+            own_c1 = app.allocation.get_owner("acc_credit", "s_credit_1")
+            assert own_c1 is not None and own_c1.cash_e4 == 6_000_000_000
+            pos_c1 = app.allocation.get_pos("acc_credit", "s_credit_1", "000001.SZ")
+            assert pos_c1 is not None and pos_c1.total_qty == 200
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+            # 8. Second CREDIT strategy over remaining capacity (6e9 + 5e9 + 1 > 1.1e10) -> 422 & zero orphan
+            r_cc_over = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_credit_over",
+                    "publish": True,
+                    "request_id": "cs-credit-over",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_credit"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [{"account_id": "acc_credit", "cash_e4": 5_000_000_001, "holdings": []}],
+                },
+            )
+            assert r_cc_over.status_code == 422
+            assert "s_credit_over" not in app.strategy_registry.generation.strategies
+            assert app.allocation.get_owner("acc_credit", "s_credit_over") is None
+
+            # 9. Exact remaining CREDIT capacity (5e9) succeeds!
+            r_cc2 = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_credit_2",
+                    "publish": True,
+                    "request_id": "cs-credit-2",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_credit"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [{"account_id": "acc_credit", "cash_e4": 5_000_000_000, "holdings": []}],
+                },
+            )
+            assert r_cc2.status_code == 201, r_cc2.text
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+            # 10. Zero-cash / no-holdings member join skips broker snapshot freshness check!
+            clock.advance(500.0)  # expire snapshots
+            r_zero_join = await client.post(
+                "/api/v1/strategies",
+                headers=_headers(),
+                json={
+                    "sid": "s_stock_zero",
+                    "publish": True,
+                    "request_id": "cs-stock-zero",
+                    "actor": "op",
+                    "config": {
+                        "kind": "unmanaged_sdk",
+                        "allowed_accounts": ["acc_stock"],
+                        "can_trade": True,
+                        "cancel_on_disconnect": True,
+                        "takeover_required": True,
+                        "duplicate_session": "reject",
+                    },
+                    "initial_allocations": [{"account_id": "acc_stock", "cash_e4": 0, "holdings": []}],
+                },
+            )
+            assert r_zero_join.status_code == 201, r_zero_join.text
+            own_z = app.allocation.get_owner("acc_stock", "s_stock_zero")
+            assert own_z is not None and own_z.state == "ACTIVE" and own_z.cash_e4 == 0
+            assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+
+
+def test_restore_redo_create_strategy_with_initial_allocations_idempotent(tmp_path: Path) -> None:
+    """RestoreManager REDO of op='create_strategy' replays initial_allocations atomically and idempotently."""
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        # Enable acc_stock with 0 members first
+        svc.alloc_lifecycle_web(
+            "acc_stock",
+            op="enable",
+            payload={"request_id": "en-redo-s", "owners": [], "fee_ver": 1},
+            actor="op",
+        )
+        mv_before = app.strategy_registry.generation.alloc_accounts["acc_stock"].members_version
+
+        # Simulate pending restore batch with an unapplied create_strategy OP carrying initial_allocations
+        batch_id = "restore-batch-create-alloc"
+        req_id = "req-create-redo-1"
+        op_params = {
+            "sid": "s_redo_1",
+            "display_name": "恢复策略",
+            "publish": True,
+            "config": StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_stock",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+                duplicate_session="reject",
+            ).to_dict(),
+            "initial_allocations": [
+                {
+                    "account_id": "acc_stock",
+                    "cash_e4": 1_250_000_000,
+                    "holdings": [
+                        {"symbol": "600519.SH", "qty": 300, "sellable_qty": 200, "cost_e4": 450_000_000}
+                    ],
+                }
+            ],
+        }
+        now_us = clock.now_us()
+        with UnitOfWork(app.db) as uow:
+            uow.execute(
+                "INSERT INTO meta(key, value) VALUES('restore_pending', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (batch_id,),
+            )
+            uow.execute(
+                "INSERT INTO meta(key, value) VALUES('restore_target_global', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (json.dumps({"batch_id": batch_id, "paused": False}),),
+            )
+            uow.execute(
+                "INSERT INTO restore_items(batch_id, kind, item_key, ord, state, detail_json, updated_us) "
+                "VALUES(?, 'OP', ?, 1, 'OPEN', ?, ?)",
+                (
+                    batch_id,
+                    req_id,
+                    json.dumps({"request_id": req_id, "op": "create_strategy", "params": op_params}),
+                    now_us,
+                ),
+            )
+
+        res1 = app.restore.resolve_item(f"OP:{req_id}", action="REDO", actor="op", batch_id=batch_id)
+        assert res1["state"] == "REDONE"
+        assert "s_redo_1" in app.strategy_registry.generation.strategies
+        assert app.strategy_registry.generation.alloc_accounts["acc_stock"].members_version == mv_before + 1
+        own = app.allocation.get_owner("acc_stock", "s_redo_1")
+        assert own is not None and own.state == "ACTIVE" and own.cash_e4 == 1_250_000_000
+        pos = app.allocation.get_pos("acc_stock", "s_redo_1", "600519.SH")
+        assert pos is not None and pos.total_qty == 300 and pos.sellable_qty == 200 and pos.cost_e4 == 450_000_000
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+        # Re-open item & replay REDO again -> idempotent hit on alloc_requests, balances NEVER doubled!
+        with UnitOfWork(app.db) as uow:
+            uow.execute(
+                "UPDATE restore_items SET state = 'OPEN' WHERE batch_id = ? AND kind = 'OP' AND item_key = ?",
+                (batch_id, req_id),
+            )
+        res2 = app.restore.resolve_item(f"OP:{req_id}", action="REDO", actor="op", batch_id=batch_id)
+        assert res2["state"] == "REDONE"
+        assert res2.get("already_applied") is True
+        own_after = app.allocation.get_owner("acc_stock", "s_redo_1")
+        assert own_after is not None and own_after.cash_e4 == 1_250_000_000
+        pos_after = app.allocation.get_pos("acc_stock", "s_redo_1", "600519.SH")
+        assert pos_after is not None and pos_after.total_qty == 300
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+

@@ -274,7 +274,10 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     );
     expect(html).toContain("启用共享分账");
     expect(html).toContain("原有的手工持仓与融资合约完全独立保留");
-    expect(html).toContain("红利策略（s1）");
+    // 启用弹窗已与策略选择解耦：不再展示策略多选、手动策略编号输入或初始成员表格
+    expect(html).not.toContain("选择参与共享分账的策略");
+    expect(html).not.toContain("手动输入策略编号");
+    expect(html).not.toContain("红利策略（s1）");
     expect(html).toContain("最低维持担保比例（%）");
     expect(html).toContain("可用现金");
     expect(html).toContain("100,000.00");
@@ -287,6 +290,34 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(html).toContain("持仓总量校验（600519.SH）");
     expect(html).toContain("融券负债");
     expect(FORBIDDEN_JARGON.test(html)).toBe(false);
+
+    // 普通股票账户 0 成员启用弹窗（不传任何策略）也应干净渲染且无内部术语
+    const disabledStock: AccountAllocationsResp = {
+      account_id: "acc_stock",
+      account_type: "STOCK",
+      enabled: false,
+      state: "DISABLED",
+      owners: [],
+      unassigned: null,
+      deficits: [],
+      credit: null,
+    };
+    const stockHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc_stock"
+        kind="enable"
+        alloc={disabledStock}
+        feeSchedules={[]}
+        strategies={[]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(stockHtml).toContain("启用共享分账");
+    expect(stockHtml).toContain("可在「新建策略」或本页随时为策略划拨资金与持仓");
+    expect(stockHtml).not.toContain("选择参与共享分账的策略");
+    expect(stockHtml).not.toContain("手动输入策略编号");
+    expect(FORBIDDEN_JARGON.test(stockHtml)).toBe(false);
   });
 
   it("活跃 CREDIT 页面展示账户级只读总览、68 笔折叠合约表、偏差告警、修改担保比按钮及停用自动回填", () => {
