@@ -1298,3 +1298,254 @@ async def test_sell_odd_lot_never_split_and_unknown_outcome_poll_resolves() -> N
     assert polled_cids == [["ex:p_unk:001"]]
     p_done = mgr2.get_parent(r_unk.parent_id)
     assert p_done is not None and p_done.state == "DONE" and p_done.filled_qty == 100
+
+
+# ------------------------------------------------------------------ 10. E1: Host wiring & OrderOutcomeUnknown
+
+
+async def test_host_wiring_gateway_broker_unknown_outcome_not_sent_and_terminal_convergence(tmp_path: Path) -> None:
+    """E1: Host wires GatewayBroker.query_orders_by_cids + seq_epoch; resolves NOT_SENT, FILLED, CANCELLED & OPEN."""
+    from types import SimpleNamespace
+
+    from qmt_gateway.sdk import GatewayError, OrderBiz, OrderState
+
+    from qgw_strategy.exec import MemoryExecJournal
+    from qgw_strategy.host import _build_exec_manager
+    from qgw_strategy.live import GatewayBroker, IntentLog
+
+    class _FakeSdkClient:
+        def __init__(self) -> None:
+            self.session_info = SimpleNamespace(seq_epoch="ep-1")
+            self.place_error: Exception | None = None
+            self.oms_orders: dict[str, Any] = {}
+            self.query_calls: list[dict[str, Any]] = []
+            self.cancelled_uids: list[int] = []
+
+        async def query_orders(self, **kwargs: Any) -> Any:
+            self.query_calls.append(dict(kwargs))
+            cids = kwargs.get("client_order_ids") or []
+            if cids:
+                return SimpleNamespace(orders=[self.oms_orders[c] for c in cids if c in self.oms_orders], as_of={})
+            return SimpleNamespace(orders=[], as_of={})
+
+        async def get_instrument_detail(self, *, symbol: str) -> Any:
+            return SimpleNamespace(
+                detail=SimpleNamespace(
+                    symbol=symbol,
+                    exchange=symbol.split(".")[-1],
+                    name=None,
+                    price_tick_e4=100,
+                    up_limit_e4=110_000,
+                    down_limit_e4=90_000,
+                    pre_close_e4=100_000,
+                    suspended=False,
+                )
+            )
+
+        async def get_asset(self, *, account_id: str, with_req_start: bool = True) -> Any:
+            return SimpleNamespace(
+                stock=SimpleNamespace(available_cash_e4=10_000_000_000, frozen_cash_e4=0, obs_us=1),
+                credit=None,
+                stale=False,
+            )
+
+        async def place_order(self, **kwargs: Any) -> Any:
+            if self.place_error is not None:
+                raise self.place_error
+            raise AssertionError("unexpected place_order without error")
+
+        async def cancel_order(self, *, account_id: str, order_uid: int) -> None:
+            self.cancelled_uids.append(order_uid)
+
+    def _oms_snap(
+        *,
+        uid: int,
+        cid: str,
+        state: OrderState,
+        filled_qty: int = 0,
+        unproven_qty: int = 0,
+    ) -> Any:
+        return SimpleNamespace(
+            order_uid=uid,
+            account_id="acc1",
+            client_order_id=cid,
+            symbol="600000.SH",
+            side=OrderBiz.BUY,
+            qty=100,
+            price_e4=100_000,
+            state=state,
+            filled_qty=filled_qty,
+            filled_amount_e4=filled_qty * 100_000,
+            unproven_qty=unproven_qty,
+            broker_order_id=f"brk-{uid}",
+            reject_code=None,
+            created_us=1,
+            updated_us=2,
+        )
+
+    sdk = _FakeSdkClient()
+    gbroker = GatewayBroker(client=sdk, strategy_id="s_e1", intent_log=IntentLog(tmp_path / "intents.jsonl"))  # type: ignore[arg-type]
+    gbroker.set_confirmed("tk-1", 1)
+    clk = _Clock(_cst_us(2026, 12, 24, 10, 0, 0))
+    parent_events: list[ParentOrderView] = []
+
+    mgr = _build_exec_manager(
+        broker=gbroker,
+        exec_cfg=ExecConfig(unknown_poll_interval_s=2.0, unknown_not_sent_grace_s=10.0),
+        journal=MemoryExecJournal(),
+        now_us_fn=lambda: clk.now_us,
+        market_phase_fn=lambda: clk.phase,
+        trading_day_fn=lambda: "20261224",
+        log=NullLogger(),
+        on_parent_cb=lambda p: parent_events.append(p),
+    )
+
+    # Batching sanity: >100 cids splits into batches of <=100
+    await gbroker.query_orders_by_cids([f"cid:{i}" for i in range(105)])
+    assert [len(c["client_order_ids"]) for c in sdk.query_calls[-2:]] == [100, 5]
+    assert all(c["strategy_id"] == "s_e1" for c in sdk.query_calls[-2:])
+
+    # Sub-case 1: Never reached OMS -> NOT_SENT after grace -> cancel_parent converges to CANCELLED
+    sdk.place_error = GatewayError("E_TIMEOUT", "rpc timeout", data={"outcome": "unknown"})
+    r_ns = await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_ns")
+    )
+    assert mgr.get_parent("p_ns").state == "SUSPENDED"  # type: ignore[union-attr]
+    assert mgr.get_parent("p_ns").open_child_qty == 100  # type: ignore[union-attr]
+    await mgr.cancel_parent(r_ns, reason="user")
+    assert mgr.get_parent("p_ns").state == "CANCELLING"  # type: ignore[union-attr]
+
+    # Before grace deadline (4s < 10s): still CANCELLING, still open_child_qty == 100
+    clk.advance_s(4.0)
+    await mgr.tick()
+    assert mgr.get_parent("p_ns").state == "CANCELLING"  # type: ignore[union-attr]
+
+    # Past grace deadline (10s total, same seq_epoch): marked NOT_SENT -> CANCELLED, slot freed!
+    clk.advance_s(6.0)
+    await mgr.tick()
+    p_ns = mgr.get_parent("p_ns")
+    assert p_ns is not None and p_ns.state == "CANCELLED" and p_ns.open_child_qty == 0
+    assert mgr.parents(active_only=True) == ()
+    assert parent_events[-1].state == "CANCELLED"
+
+    # Sub-case 2: Never reached OMS + CLOSED -> converges to EXPIRED(market_close)
+    r_cls = await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_cls")
+    )
+    clk.phase = "CLOSED"
+    clk.advance_s(10.0)
+    await mgr.tick()
+    p_cls = mgr.get_parent(r_cls.parent_id)
+    assert p_cls is not None and p_cls.state == "EXPIRED" and p_cls.reason == "market_close"
+    assert p_cls.open_child_qty == 0 and p_cls.is_terminal
+    clk.phase = "CONTINUOUS"
+
+    # Sub-case 3: seq_epoch rotates -> MUST NOT falsely mark NOT_SENT!
+    r_ep = await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_ep")
+    )
+    sdk.session_info = SimpleNamespace(seq_epoch="ep-2")
+    clk.advance_s(30.0)
+    await mgr.tick()
+    p_ep = mgr.get_parent(r_ep.parent_id)
+    assert p_ep is not None and p_ep.state == "SUSPENDED" and p_ep.open_child_qty == 100
+    sdk.oms_orders["ex:p_ep:001"] = _oms_snap(uid=11, cid="ex:p_ep:001", state=OrderState.FILLED, filled_qty=100)
+    clk.advance_s(2.0)
+    await mgr.tick()
+    assert mgr.get_parent("p_ep").state == "DONE"  # type: ignore[union-attr]
+
+    # Sub-case 4: Already-terminal FILLED in OMS -> first 2s poll resolves DONE
+    sdk.oms_orders["ex:p_fil:001"] = _oms_snap(uid=22, cid="ex:p_fil:001", state=OrderState.FILLED, filled_qty=100)
+    await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_fil")
+    )
+    clk.advance_s(2.0)
+    await mgr.tick()
+    p_fil = mgr.get_parent("p_fil")
+    assert p_fil is not None and p_fil.state == "DONE" and p_fil.filled_qty == 100
+
+    # Sub-case 5: Already-terminal CANCELLED in OMS + cancel_parent -> first 2s poll resolves CANCELLED
+    sdk.oms_orders["ex:p_can:001"] = _oms_snap(uid=33, cid="ex:p_can:001", state=OrderState.CANCELLED, filled_qty=0)
+    r_can = await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_can")
+    )
+    await mgr.cancel_parent(r_can, reason="abort")
+    clk.advance_s(2.0)
+    await mgr.tick()
+    p_can = mgr.get_parent("p_can")
+    assert p_can is not None and p_can.state == "CANCELLED" and p_can.open_child_qty == 0
+
+    # Sub-case 6: Still-open ACCEPTED in OMS when cancel_parent already called -> poll cancels real uid -> CANCELLED
+    sdk.oms_orders["ex:p_opn:001"] = _oms_snap(uid=77, cid="ex:p_opn:001", state=OrderState.ACCEPTED, filled_qty=0)
+    r_opn = await mgr.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="p_opn")
+    )
+    await mgr.cancel_parent(r_opn, reason="abort_open")
+    clk.advance_s(2.0)
+    await mgr.tick()
+    assert 77 in sdk.cancelled_uids
+    await mgr.on_order(
+        OrderView(
+            order_uid=77,
+            account="acc1",
+            cid="ex:p_opn:001",
+            symbol="600000.SH",
+            side="BUY",
+            qty=100,
+            price_e4=100_000,
+            state="CANCELLED",
+            filled_qty=0,
+            unproven_qty=0,
+        )
+    )
+    p_opn = mgr.get_parent("p_opn")
+    assert p_opn is not None and p_opn.state == "CANCELLED" and p_opn.open_child_qty == 0
+
+
+async def test_host_wiring_fake_and_paper_broker_unknown_outcome_probe_convergence() -> None:
+    """E1 probe regression: host wiring for FakeBroker & PaperBroker resolves NOT_SENT on cancel_parent & CLOSED."""
+    from qgw_strategy.exec import MemoryExecJournal
+    from qgw_strategy.host import _build_exec_manager
+
+    # FakeBroker via _build_exec_manager
+    clk = _Clock(_cst_us(2026, 12, 24, 10, 0, 0))
+    fb = FakeBroker(accounts=("acc1",), initial_cash_e4=10_000_000_000, auto_fill=False, now_us=clk.now_us)
+    mgr_fb = _build_exec_manager(
+        broker=fb,
+        exec_cfg=ExecConfig(unknown_poll_interval_s=2.0, unknown_not_sent_grace_s=10.0),
+        journal=MemoryExecJournal(),
+        now_us_fn=lambda: clk.now_us,
+        market_phase_fn=lambda: clk.phase,
+        trading_day_fn=lambda: "20261224",
+        log=NullLogger(),
+    )
+    fb.inject_error = OrderOutcomeUnknown("E_TIMEOUT", "lost rpc")
+    r1 = await mgr_fb.execute(
+        ExecRequest(account="acc1", symbol="600000.SH", side="BUY", qty=100, limit_price_e4=100_000, parent_id="fb1")
+    )
+    fb.inject_error = None
+    clk.advance_s(60.0)
+    await mgr_fb.tick()
+    p1 = mgr_fb.get_parent("fb1")
+    assert p1 is not None and p1.state == "SUSPENDED" and p1.open_child_qty == 0
+    await mgr_fb.cancel_parent(r1)
+    p1_end = mgr_fb.get_parent("fb1")
+    assert p1_end is not None and p1_end.state == "CANCELLED" and p1_end.is_terminal
+    assert not mgr_fb.has_active_parents()
+
+    # PaperBroker via _build_exec_manager: query_orders_by_cids returns terminal orders too
+    pb = PaperBroker(accounts=("acc_p",), initial_cash_e4=10_000_000_000, now_us_fn=lambda: clk.now_us)
+    mgr_pb = _build_exec_manager(
+        broker=pb,
+        exec_cfg=ExecConfig(unknown_poll_interval_s=2.0, unknown_not_sent_grace_s=10.0),
+        journal=MemoryExecJournal(),
+        now_us_fn=lambda: clk.now_us,
+        market_phase_fn=lambda: clk.phase,
+        trading_day_fn=lambda: "20261224",
+        log=NullLogger(),
+    )
+    await pb.on_quote(QuoteView(symbol="600000.SH", last_price_e4=100_000, bid1_e4=100_000, ask1_e4=100_000))
+    ref_p = await pb.place("acc_p", "600000.SH", "BUY", 100, 100_000, cid="paper-term-1")
+    found_pb = await pb.query_orders_by_cids([ref_p.cid, "nonexistent-cid"])
+    assert len(found_pb) == 1 and found_pb[0].state == "FILLED"
+    assert mgr_pb._query_orders_by_cids_fn == pb.query_orders_by_cids

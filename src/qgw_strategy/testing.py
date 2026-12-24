@@ -450,6 +450,15 @@ class FakeBroker(BrokerAdapter):
             if not o.is_terminal and (account is None or o.account == account)
         ]
 
+    async def query_orders_by_cids(self, cids: Sequence[str]) -> list[OrderView]:
+        """Return orders of any state (open or terminal) matching ``cids``."""
+        out: list[OrderView] = []
+        for cid in cids:
+            uid = self._by_cid.get(cid)
+            if uid is not None and uid in self._orders:
+                out.append(self._orders[uid])
+        return out
+
     async def positions(self, account: str) -> list[PositionView]:
         out: list[PositionView] = []
         for (acc, sym), p in sorted(self._pos.items()):
@@ -781,6 +790,15 @@ class PaperBroker(BrokerAdapter):
             if not o.is_terminal and (account is None or o.account == account)
         ]
 
+    async def query_orders_by_cids(self, cids: Sequence[str]) -> list[OrderView]:
+        """Return paper orders of any state (open or terminal) matching ``cids``."""
+        out: list[OrderView] = []
+        for cid in cids:
+            uid = self._by_cid.get(cid)
+            if uid is not None and uid in self._orders:
+                out.append(self._orders[uid])
+        return out
+
     async def positions(self, account: str) -> list[PositionView]:
         self._maybe_rollover()
         out: list[PositionView] = []
@@ -889,6 +907,7 @@ class TestContext:
                 market_phase_fn=self.market_phase,
                 log=self.log,
                 on_parent_cb=self.on_parent_cb,
+                query_orders_by_cids_fn=self.broker.query_orders_by_cids,
             )
             prev_cb = self.broker.on_order_cb
             mgr = self.exec_manager

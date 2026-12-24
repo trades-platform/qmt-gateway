@@ -394,6 +394,10 @@ class GatewayBroker(BrokerAdapter):
     def trading_day(self) -> str:
         return self._policy.trading_day if self._policy is not None else time.strftime("%Y%m%d")
 
+    def seq_epoch(self) -> str | None:
+        si = self._client.session_info
+        return si.seq_epoch if si is not None else None
+
     def market_phase(self, now_dt: datetime.datetime | None = None) -> MarketPhase:
         if self._policy is None:
             return "UNKNOWN"
@@ -523,6 +527,23 @@ class GatewayBroker(BrokerAdapter):
         """Paginated ``query_orders`` using ascending ``after_uid`` cursor (NEVER ``OFFSET``, §4.2)."""
         orders, _as_of = await self.query_open_orders_paginated(account=account)
         return orders
+
+    async def query_orders_by_cids(self, cids: Sequence[str]) -> list[OrderView]:
+        """Query orders of ANY state (open or terminal) by ``client_order_ids`` in batches of <=100 (§4.2.4)."""
+        if not cids:
+            return []
+        out: list[OrderView] = []
+        for i in range(0, len(cids), 100):
+            batch = list(cids[i : i + 100])
+            res = await self._client.query_orders(
+                strategy_id=self._sid,
+                client_order_ids=batch,
+                include_unproven=True,
+                limit=len(batch),
+            )
+            for o in res.orders:
+                out.append(_order_snapshot_to_view(o))
+        return out
 
     async def query_open_orders_paginated(
         self,

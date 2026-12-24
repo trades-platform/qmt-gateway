@@ -108,6 +108,7 @@ class ExecConfig(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_field
     max_consecutive_rejects: int = 2
     max_concurrent_children: int = 1
     unknown_poll_interval_s: float = 2.0
+    unknown_not_sent_grace_s: float = 10.0
 
 
 def parse_exec_config(raw: Mapping[str, Any] | None) -> ExecConfig:
@@ -132,6 +133,10 @@ def parse_exec_config(raw: Mapping[str, Any] | None) -> ExecConfig:
         raise ExecValidationError("execution.max_consecutive_rejects must be >= 1")
     if cfg.max_concurrent_children < 1:
         raise ExecValidationError("execution.max_concurrent_children must be >= 1")
+    if cfg.unknown_poll_interval_s <= 0:
+        raise ExecValidationError("execution.unknown_poll_interval_s must be > 0")
+    if cfg.unknown_not_sent_grace_s < 0:
+        raise ExecValidationError("execution.unknown_not_sent_grace_s must be >= 0")
     return cfg
 
 
@@ -206,6 +211,8 @@ class _ParentRecord:
     engine_cancel_cids: set[str] = field(default_factory=set)
     deferred_cancel_cids: set[str] = field(default_factory=set)
     unknown_cids: set[str] = field(default_factory=set)
+    unknown_since_us: dict[str, int] = field(default_factory=dict)
+    unknown_seq_epoch: dict[str, str | None] = field(default_factory=dict)
     settled_cids: set[str] = field(default_factory=set)
     timers_us: dict[str, int] = field(default_factory=dict)
     deferred_order_events: list[OrderView] = field(default_factory=list)
@@ -346,6 +353,7 @@ class ExecutionManager:
         policy_registry: Mapping[str, type[ExecPolicy]] | None = None,
         symbol_class_overrides: Mapping[str, InstrumentClass] | None = None,
         query_orders_by_cids_fn: QueryOrdersByCidsFn | None = None,
+        seq_epoch_fn: Callable[[], str | None] | None = None,
     ) -> None:
         self._broker = broker
         self._config: ExecConfig = (
@@ -358,6 +366,7 @@ class ExecutionManager:
         self._log: StrategyLogger = log if log is not None else _SilentLogger()
         self._on_parent_cb = on_parent_cb
         self._query_orders_by_cids_fn = query_orders_by_cids_fn
+        self._seq_epoch_fn = seq_epoch_fn
         self._symbol_overrides = dict(symbol_class_overrides) if symbol_class_overrides else None
 
         self._policies: dict[str, type[ExecPolicy]] = dict(BUILTIN_POLICIES)
@@ -995,6 +1004,7 @@ class ExecutionManager:
             )
         except OrderOutcomeUnknown as exc:
             # §4.2.4: keep full qty in-flight as UNKNOWN, suspend immediately, NEVER auto-resubmit!
+            err_us = self._now_us()
             rec.children[cid] = ChildOrderView(
                 order_uid=0,
                 account=rec.account,
@@ -1006,12 +1016,14 @@ class ExecutionManager:
                 state="UNKNOWN",
                 reject_code=exc.code,
                 created_us=now_us,
-                updated_us=self._now_us(),
+                updated_us=err_us,
                 parent_id=rec.parent_id,
                 seq=seq,
             )
             rec.unknown_cids.add(cid)
-            rec.next_unknown_poll_us = self._now_us() + int(self._config.unknown_poll_interval_s * 1_000_000)
+            rec.unknown_since_us[cid] = err_us
+            rec.unknown_seq_epoch[cid] = self._seq_epoch()
+            rec.next_unknown_poll_us = err_us + int(self._config.unknown_poll_interval_s * 1_000_000)
             rec.timers_us.clear()
             rec.in_broker_call -= 1
             await self._transition(rec, "SUSPENDED", "unknown_outcome")
@@ -1214,6 +1226,8 @@ class ExecutionManager:
         rec.updated_us = self._now_us()
         if order.state != "UNKNOWN":
             rec.unknown_cids.discard(order.cid)
+            rec.unknown_since_us.pop(order.cid, None)
+            rec.unknown_seq_epoch.pop(order.cid, None)
             if not rec.unknown_cids:
                 rec.next_unknown_poll_us = None
         if order.state in ("ACCEPTED", "PARTIALLY_FILLED", "FILLED"):
@@ -1276,8 +1290,17 @@ class ExecutionManager:
                 else:
                     await self._transition(rec, "CANCELLED", rec.reason or "cancelled")
             else:
-                self._write_checkpoint(rec)
-                await self._notify_parent(rec)
+                # If a previously UNKNOWN child resolved to an open OMS order with real uid, cancel it now
+                if (
+                    not child.is_terminal
+                    and child.order_uid > 0
+                    and child.cid not in rec.engine_cancel_cids
+                    and child.cid not in rec.deferred_cancel_cids
+                ):
+                    await self._cancel_child_for_parent(rec, child.ref)
+                if not rec.is_terminal:
+                    self._write_checkpoint(rec)
+                    await self._notify_parent(rec)
             return
 
         # 4. Closing auction convergence (14:57-15:00 / CLOSED) (§4.2.3)
@@ -1299,6 +1322,10 @@ class ExecutionManager:
 
         # 6. Async REJECTED handling (§4.2.5)
         if settled_now and child.state == "REJECTED":
+            if child.reject_code == "E_NOT_SENT":
+                self._write_checkpoint(rec)
+                await self._notify_parent(rec)
+                return
             if _is_risk_or_not_live_code(child.reject_code):
                 rec.timers_us.clear()
                 await self._transition(rec, "SUSPENDED", child.reject_code or "risk_paused")
@@ -1398,12 +1425,18 @@ class ExecutionManager:
             await self._transition(rec, "CANCELLING", reason)
         await self._cancel_all_for_parent(rec)
 
+    def _seq_epoch(self) -> str | None:
+        return self._seq_epoch_fn() if self._seq_epoch_fn is not None else None
+
     async def _poll_unknown_children(self, rec: _ParentRecord, now_us: int) -> None:
         cids = sorted(rec.unknown_cids)
         rec.next_unknown_poll_us = now_us + int(self._config.unknown_poll_interval_s * 1_000_000)
         try:
             if self._query_orders_by_cids_fn is not None:
-                found = await self._query_orders_by_cids_fn(cids)
+                found: list[OrderView] = []
+                for i in range(0, len(cids), 100):
+                    batch = cids[i : i + 100]
+                    found.extend(await self._query_orders_by_cids_fn(batch))
             else:
                 all_open = await self._broker.open_orders(rec.account)
                 cid_set = set(cids)
@@ -1414,6 +1447,50 @@ class ExecutionManager:
 
         for ov in found:
             await self.on_order(ov)
+
+        if self._query_orders_by_cids_fn is None or rec.is_terminal or not rec.unknown_cids:
+            return
+
+        # Under same seq_epoch, if a cid is still absent past the grace deadline, treat it as NOT_SENT
+        # (terminal REJECTED stub, filled_qty=0) so open_child_qty clears and cancel/close can converge.
+        grace_us = int(self._config.unknown_not_sent_grace_s * 1_000_000)
+        cur_epoch = self._seq_epoch()
+        for cid in sorted(rec.unknown_cids):
+            if rec.is_terminal:
+                break
+            since_us = rec.unknown_since_us.get(cid, now_us)
+            if now_us - since_us < grace_us:
+                continue
+            if self._seq_epoch_fn is not None:
+                orig_epoch = rec.unknown_seq_epoch.get(cid)
+                if orig_epoch is None or cur_epoch is None or cur_epoch != orig_epoch:
+                    continue
+            child = rec.children.get(cid)
+            if child is None:
+                continue
+            self._log.info(
+                "unknown child absent from OMS past grace deadline; marking NOT_SENT",
+                parent_id=rec.parent_id,
+                cid=cid,
+                elapsed_ms=(now_us - since_us) // 1_000,
+            )
+            not_sent = OrderView(
+                order_uid=child.order_uid,
+                account=child.account,
+                cid=child.cid,
+                symbol=child.symbol,
+                side=child.side,
+                qty=child.qty,
+                price_e4=child.price_e4,
+                state="REJECTED",
+                filled_qty=0,
+                filled_amount_e4=0,
+                unproven_qty=0,
+                reject_code="E_NOT_SENT",
+                created_us=child.created_us,
+                updated_us=now_us,
+            )
+            await self.on_order(not_sent)
 
     async def _transition(self, rec: _ParentRecord, new_state: ParentState, reason: str | None) -> None:
         if rec.is_terminal:

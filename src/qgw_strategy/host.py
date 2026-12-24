@@ -47,12 +47,16 @@ from qgw_strategy.config import (
     runtime_config_from_dict,
 )
 from qgw_strategy.exec import (
+    ExecConfig,
     ExecJournal,
+    ExecJournalProtocol,
     ExecutionManager,
     ExecValidationError,
     parse_exec_config,
 )
+from qgw_strategy.exec.engine import OnParentCallback, QueryOrdersByCidsFn
 from qgw_strategy.live import (
+    GatewayBroker,
     IntentLog,
     LiveClientBridge,
     LiveEndView,
@@ -71,7 +75,7 @@ from qgw_strategy.logsink import (
     install_step0_redaction,
     write_status_json,
 )
-from qgw_strategy.testing import JsonFileStateStore, PaperBroker
+from qgw_strategy.testing import FakeBroker, JsonFileStateStore, PaperBroker
 
 HOST_VERSION = "0.2.0"
 WORKER_QUEUE_MAX = 10_000
@@ -190,6 +194,43 @@ class _HostContext:
 
     def parents(self, *, active_only: bool = True) -> tuple[ParentOrderView, ...]:
         return self._exec_manager.parents(active_only=active_only)
+
+
+def _build_exec_manager(
+    *,
+    broker: BrokerAdapter,
+    exec_cfg: ExecConfig,
+    journal: ExecJournalProtocol,
+    now_us_fn: Callable[[], int],
+    market_phase_fn: Callable[[], MarketPhase],
+    trading_day_fn: Callable[[], str],
+    log: StrategyLogger,
+    on_parent_cb: OnParentCallback | None = None,
+) -> ExecutionManager:
+    """Wire broker-specific ``query_orders_by_cids_fn`` and ``seq_epoch_fn`` into ``ExecutionManager``."""
+    query_fn: QueryOrdersByCidsFn | None = None
+    seq_epoch_fn: Callable[[], str | None] | None = None
+    if isinstance(broker, GatewayBroker):
+        query_fn = broker.query_orders_by_cids
+        seq_epoch_fn = broker.seq_epoch
+    elif isinstance(broker, (PaperBroker, FakeBroker)):
+        query_fn = broker.query_orders_by_cids
+    else:
+        maybe_q = getattr(broker, "query_orders_by_cids", None)
+        if callable(maybe_q):
+            query_fn = maybe_q
+    return ExecutionManager(
+        broker=broker,
+        config=exec_cfg,
+        journal=journal,
+        now_us_fn=now_us_fn,
+        market_phase_fn=market_phase_fn,
+        trading_day_fn=trading_day_fn,
+        log=log,
+        on_parent_cb=on_parent_cb,
+        query_orders_by_cids_fn=query_fn,
+        seq_epoch_fn=seq_epoch_fn,
+    )
 
 
 def _check_seq_json_integrity(seq_path: Path, expected_sid: str) -> None:
@@ -835,9 +876,9 @@ class StrategyHost:
             if ctx_ref:
                 await strategy.on_parent(ctx_ref[0], parent)
 
-        exec_mgr = ExecutionManager(
+        exec_mgr = _build_exec_manager(
             broker=active_broker,
-            config=exec_cfg,
+            exec_cfg=exec_cfg,
             journal=ExecJournal(self.state_dir / "exec.jsonl"),
             now_us_fn=lambda: int(time.time() * 1_000_000),
             market_phase_fn=bridge.broker.market_phase,
