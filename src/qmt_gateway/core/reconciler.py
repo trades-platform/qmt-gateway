@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import partial
@@ -30,13 +31,16 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentLink, AgentManager
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.allocation import AllocationEngine
+from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS, broker_order_digest
 from qmt_gateway.core.quotes import QuoteHub
+from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderState, StateSource
-from qmt_gateway.domain.models import ObsKey, Order
+from qmt_gateway.domain.models import ObsKey, Order, order_rem_qty
 from qmt_gateway.domain.state_machine import clean_sysid
 from qmt_gateway.domain.symbols import normalize_exchange
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO, DispatchStatusDTO, DispatchStatusEntryDTO
@@ -101,6 +105,13 @@ class Reconciler:
         self.quotes = quotes
         self.alerts = alerts
         self._clock = clock or SystemClock()
+        self.allocation: AllocationEngine | None = None
+        self.strategy_registry: StrategyRegistry | None = None
+        self.calendar: TradingCalendar | None = None
+        self._on_eod_complete: Callable[[], Any] | None = None
+        self._last_alloc_snap_mono: dict[str, float] = {}
+        self._alloc_snap_inflight: set[str] = set()
+        self.reconciled_accounts: set[str] = set()
 
         self._query_seq: int = 0
         self._account_locks: dict[str, asyncio.Lock] = {}
@@ -111,6 +122,7 @@ class Reconciler:
         self._last_grace_miss_us: dict[int, int] = {}
         self._deferred_stuck_alerted: set[int] = set()
         self._last_eod_day: str | None = None
+        self._pending_eod_passed_alert_day: str | None = None
         self._last_rollover_day: str = self._clock.trading_day()
         self._last_checkpoint_mono: float = self._clock.mono()
 
@@ -130,6 +142,16 @@ class Reconciler:
         # Lambda (not a bound method) so a patched ``request_order_probe`` is honoured.
         oms.bind_cancel_verifier(spawn=self._spawn, probe=lambda uid: self.request_order_probe(uid))
 
+    def bind_allocation(
+        self,
+        allocation: AllocationEngine,
+        strategy_registry: StrategyRegistry,
+        calendar: TradingCalendar,
+    ) -> None:
+        self.allocation = allocation
+        self.strategy_registry = strategy_registry
+        self.calendar = calendar
+
     def _eod_cutoff_us(self, day_dt: date) -> int:
         hh, mm = divmod(self._eod_minutes, 60)
         cutoff = datetime(day_dt.year, day_dt.month, day_dt.day, hh, mm, 0, tzinfo=self._clock.tz)
@@ -148,6 +170,9 @@ class Reconciler:
                 for o in self.oms.open_orders(acct.account_id)
             )
             self._last_eod_day = None if has_pre_eod_open else today
+            # N3: defer post-EOD boot warning until first tick() so failed-bind CLI keeps clean stderr
+            if self._last_eod_day == today and self._is_eod_backup_day(dt, today):
+                self._pending_eod_passed_alert_day = today
 
     def next_query_seq(self) -> int:
         self._query_seq += 1
@@ -502,9 +527,9 @@ class Reconciler:
             if full:
                 self._flag_missing_known(uow, acct, raw_orders)
                 # Finalize prior-day non-terminal orders on any successful full recon (§7.11 N-N1)
-                self._finalize_prior_days(uow, acct, today)
+                self._finalize_prior_days(uow, acct, today, raw_orders=raw_orders)
             if trigger == "eod":
-                self._eod_finalize(uow, acct, today, cutoff_us=eod_cutoff_us)
+                self._eod_finalize(uow, acct, today, cutoff_us=eod_cutoff_us, raw_orders=raw_orders)
             self.repo.insert_recon_run(
                 uow,
                 account_id=acct.account_id,
@@ -523,7 +548,8 @@ class Reconciler:
 
         if full:
             try:
-                await self.cache.refresh(acct)
+                await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
+                self._run_alloc_post_snapshot_checks(acct, today)
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
 
@@ -540,6 +566,9 @@ class Reconciler:
                 len(new_trades),
                 "STALE",
             )
+
+        if full:
+            self.reconciled_accounts.add(acct.account_id)
 
         if trigger == "register":
             target_state = AccountReadiness.DEGRADED if link.degraded else AccountReadiness.READY
@@ -646,6 +675,8 @@ class Reconciler:
         n.reject_code = code
         n.reject_msg = msg
         n.recon_flag = None
+        n.unproven_qty = 0
+        n.unproven_reason = None
         n.version = old.version + 1
         n.updated_us = now_us
         self.oms._commit_order_change(uow, old, n, emit_update=True)
@@ -760,12 +791,52 @@ class Reconciler:
                     )
                 )
 
-    def _finalize_prior_days(self, uow: UnitOfWork, acct: AccountRef, today: str) -> None:
+    def _raw_orders_seen_with_vol(
+        self,
+        raw_orders: list[BrokerOrderDTO] | None,
+        *,
+        default_day: str,
+    ) -> tuple[set[tuple[str, str, str]], set[str]]:
+        """Extract orders returned by this full query WITH an explicit ``traded_volume`` (incl. 0, §4.2).
+
+        Keys broker sysids by ``(order_day, exchange, sysid)`` because exchange order IDs repeat across days.
+        """
+        sysids: set[tuple[str, str, str]] = set()
+        tags: set[str] = set()
+        if not raw_orders:
+            return sysids, tags
+        prefix = self.config.orders.broker_tag_prefix
+        for b in raw_orders:
+            if b.traded_volume is None:
+                continue
+            sid = clean_sysid(b.order_sys_id)
+            exch = normalize_exchange(b.exchange) or "NA"
+            order_day = b.insert_date if (b.insert_date and len(b.insert_date) == 8) else default_day
+            if sid is not None:
+                sysids.add((order_day, exch, sid))
+            parsed = parse_tag(b.remark, prefix)
+            if parsed is not None:
+                tags.add(parsed.raw)
+        return sysids, tags
+
+    def _finalize_prior_days(
+        self,
+        uow: UnitOfWork,
+        acct: AccountRef,
+        today: str,
+        *,
+        raw_orders: list[BrokerOrderDTO] | None = None,
+    ) -> None:
         """Finalize any non-terminal orders from prior trading days on successful full recon (§7.11)."""
         now_us = self._clock.now_us()
+        seen_sysids, seen_tags = self._raw_orders_seen_with_vol(raw_orders, default_day=today)
         for o in list(self.oms.open_orders(acct.account_id, uow=uow)):
             if o.trading_day < today:
-                self._expire_order_eod(uow, o, now_us)
+                seen = (
+                    (o.broker_order_id is not None and (o.trading_day, o.exchange, o.broker_order_id) in seen_sysids)
+                    or (o.broker_tag in seen_tags)
+                )
+                self._expire_order_eod(uow, o, now_us, seen_with_vol=seen)
 
     def _eod_finalize(
         self,
@@ -774,14 +845,20 @@ class Reconciler:
         today: str,
         *,
         cutoff_us: int | None = None,
+        raw_orders: list[BrokerOrderDTO] | None = None,
     ) -> None:
         """T4 EOD finalization (executed ONLY when full query succeeded, §7.11)."""
         now_us = self._clock.now_us()
+        seen_sysids, seen_tags = self._raw_orders_seen_with_vol(raw_orders, default_day=today)
         for o in list(self.oms.open_orders(acct.account_id, uow=uow)):
             if o.trading_day < today or (
                 o.trading_day == today and (cutoff_us is None or o.created_us <= cutoff_us)
             ):
-                self._expire_order_eod(uow, o, now_us)
+                seen = (
+                    (o.broker_order_id is not None and (o.trading_day, o.exchange, o.broker_order_id) in seen_sysids)
+                    or (o.broker_tag in seen_tags)
+                )
+                self._expire_order_eod(uow, o, now_us, seen_with_vol=seen)
         orphans = self.repo.count_orphan_trades(acct.account_id, today)
         if orphans > 0:
             uow.after_commit_io(
@@ -794,22 +871,173 @@ class Reconciler:
                 )
             )
 
-    def _expire_order_eod(self, uow: UnitOfWork, old: Order, now_us: int) -> None:
+    def _expire_order_eod(
+        self,
+        uow: UnitOfWork,
+        old: Order,
+        now_us: int,
+        *,
+        seen_with_vol: bool = False,
+    ) -> None:
         n = old.evolve()
         code = E_RECON_NOT_FOUND_EOD if old.state is OrderState.UNKNOWN else E_EOD_EXPIRED
         n.set_state(OrderState.EXPIRED, StateSource.GATEWAY, now_us=now_us)
         n.reject_code = code
         n.reject_msg = "expired at end-of-day reconciliation"
+        # §4.2 rows 4-5: only cleared if this full raw query returned the order with explicit traded_volume
+        if old.state is not OrderState.UNKNOWN and seen_with_vol:
+            n.unproven_qty = 0
+            n.unproven_reason = None
+        else:
+            rem = order_rem_qty(n)
+            n.unproven_qty = rem
+            n.unproven_reason = "EXPIRED_UNSEEN" if rem > 0 else None
         n.version = old.version + 1
         n.updated_us = now_us
         self.oms._commit_order_change(uow, old, n, emit_update=True)
 
     # ---- Scheduled Ticker Checks (T2, T3, T4, Rollover, WAL Checkpoint) ----
 
+    def _run_alloc_post_snapshot_checks(
+        self,
+        acct: AccountRef,
+        today: str,
+    ) -> None:
+        """After a complete snapshot refresh on an ACTIVE shared account: rollover and alert-only drift checks."""
+        if self.allocation is None or self.strategy_registry is None:
+            return
+        aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+        if aa is None or aa.state != "ACTIVE":
+            return
+        phys_snap = self.cache.build_physical_snapshot(acct.account_id)
+        if phys_snap is None:
+            return
+        self._last_alloc_snap_mono[acct.account_id] = self._clock.mono()
+        # §7.2: only advance account_day when today is a confirmed trading day AND fresh full snapshot obtained
+        if aa.account_day < today and self.calendar is not None and self.calendar.is_trading_day(today) is True:
+            try:
+                self.allocation.rollover_account_day(acct.account_id, new_day=today, snap=phys_snap)
+                self.strategy_registry.load_from_db(raise_on_shared_mismatch=False)
+            except Exception as exc:
+                log.warning("allocation rollover failed for %s: %s", acct.account_id, exc)
+        try:
+            self.allocation.evaluate_drift(acct.account_id, phys_snap)
+        except Exception as exc:
+            log.warning("allocation drift evaluation failed for %s: %s", acct.account_id, exc)
+        if aa.account_type == "CREDIT":
+            self._emit_credit_monitor_alerts(acct.account_id, aa, today)
+
+    def _emit_credit_monitor_alerts(self, account_id: str, aa: Any, today: str) -> None:
+        """Read-only account-level CREDIT deviation & risk alerts (v2: alert-only, NEVER freezes)."""
+        if self.allocation is None:
+            return
+        from datetime import date, timedelta
+
+        from qmt_gateway.core.strategy_registry import CreditAllocThresholds
+
+        ct = aa.config.credit if aa.config.credit is not None else CreditAllocThresholds()
+        snap = self.cache.build_credit_read_snapshot(account_id)
+        asset = snap.asset
+        if snap.has_slo:
+            self.allocation._emit_throttled_alert(
+                account_id=account_id,
+                code="ALLOC_SLO_PRESENT",
+                dimension="*",
+                level="WARNING",
+                msg=f"shared CREDIT account {account_id} has SLO exposure on broker",
+                data={"account_id": account_id},
+            )
+        if asset is not None and asset.fin_debt_e4 is not None:
+            sum_strat_debt = sum(o.fin_debt_e4 for o in self.allocation.list_owners(account_id))
+            if sum_strat_debt > asset.fin_debt_e4:
+                self.allocation._emit_throttled_alert(
+                    account_id=account_id,
+                    code="ALLOC_DEBT_DRIFT_WARN",
+                    dimension="*",
+                    level="WARNING",
+                    msg=(
+                        f"shared CREDIT {account_id} strategy fin_debt sum ({sum_strat_debt}) > "
+                        f"broker ({asset.fin_debt_e4})"
+                    ),
+                    data={
+                        "account_id": account_id,
+                        "strategy_fin_debt_e4": sum_strat_debt,
+                        "broker_fin_debt_e4": asset.fin_debt_e4,
+                    },
+                )
+        if snap.computed_maint_bp is not None:
+            if snap.computed_maint_bp < ct.r_min_bp:
+                self.allocation._emit_throttled_alert(
+                    account_id=account_id,
+                    code="ALLOC_MAINT_BELOW_R_MIN",
+                    dimension="*",
+                    level="WARNING",
+                    msg=(
+                        f"shared CREDIT {account_id} maint ratio {snap.computed_maint_bp}bp < "
+                        f"r_min {ct.r_min_bp}bp (buys paused)"
+                    ),
+                    data={"account_id": account_id, "maint_bp": snap.computed_maint_bp, "r_min_bp": ct.r_min_bp},
+                )
+            elif snap.computed_maint_bp < ct.warn_bp:
+                self.allocation._emit_throttled_alert(
+                    account_id=account_id,
+                    code="ALLOC_MAINT_WARN",
+                    dimension="*",
+                    level="WARNING",
+                    msg=f"shared CREDIT {account_id} maint ratio {snap.computed_maint_bp}bp < warn {ct.warn_bp}bp",
+                    data={"account_id": account_id, "maint_bp": snap.computed_maint_bp, "warn_bp": ct.warn_bp},
+                )
+        if len(today) == 8 and today.isdigit():
+            cutoff = (
+                date(int(today[0:4]), int(today[4:6]), int(today[6:8])) + timedelta(days=max(0, ct.due_warn_days))
+            ).strftime("%Y%m%d")
+            due_ids = [d.compact_id for d in snap.debts if d.kind == "FIN" and d.due_date and d.due_date <= cutoff]
+            if due_ids:
+                self.allocation._emit_throttled_alert(
+                    account_id=account_id,
+                    code="ALLOC_COMPACT_DUE_SOON",
+                    dimension="*",
+                    level="WARNING",
+                    msg=f"shared CREDIT {account_id} has {len(due_ids)} compact(s) due on or before {cutoff}",
+                    data={"account_id": account_id, "compact_ids": due_ids[:20], "count": len(due_ids)},
+                )
+
+    async def _refresh_alloc_snapshot(self, acct: AccountRef) -> None:
+        """Periodic snapshot refresh + post-snapshot drift/rollover for an ACTIVE shared account (§6.1)."""
+        aid = acct.account_id
+        if aid in self._alloc_snap_inflight:
+            return
+        self._alloc_snap_inflight.add(aid)
+        try:
+            async with self._account_locks.setdefault(aid, asyncio.Lock()):
+                if self.agents.account_state(aid) is not AccountReadiness.READY:
+                    return
+                link = self.agents.current_link(acct.agent_id)
+                if link is None or link.session.closed:
+                    return
+                await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
+                self._run_alloc_post_snapshot_checks(acct, self._clock.trading_day())
+        except Exception as exc:
+            log.warning("shared-account snapshot refresh failed for %s: %s", aid, exc)
+        finally:
+            self._alloc_snap_inflight.discard(aid)
+
     def _in_trading_hours(self) -> bool:
         dt = self._clock.now_dt()
         mins = dt.hour * 60 + dt.minute
         return any(s <= mins <= e for s, e in self._trading_windows)
+
+    def bind_eod_backup_hook(self, fn: Callable[[], Any]) -> None:
+        """Bind a non-blocking callback invoked after EOD reconciliation completes (§5.3, B11a)."""
+        self._on_eod_complete = fn
+
+    def _is_eod_backup_day(self, dt: Any, today: str) -> bool:
+        """N3: Only run EOD auto-backup on trading days (skip weekends/confirmed holidays)."""
+        if self.calendar is not None:
+            is_td = self.calendar.is_trading_day(today)
+            if is_td is not None:
+                return is_td
+        return int(dt.weekday()) < 5
 
     async def run_eod(self, *, scheduled: bool = False) -> None:
         """Run T4 EOD reconciliation across all accounts with offline guard (N-N1)."""
@@ -833,6 +1061,14 @@ class Reconciler:
                     msg=f"EOD recon failed for {acct.account_id}: {exc}",
                     data={"account_id": acct.account_id},
                 )
+        if self._on_eod_complete is not None:
+            dt = self._clock.now_dt()
+            today = dt.strftime("%Y%m%d")
+            if self._is_eod_backup_day(dt, today):
+                try:
+                    self._on_eod_complete()
+                except Exception:
+                    log.exception("EOD post-hook (auto-backup) failed")
 
     async def run_day_rollover(self) -> None:
         """Day rollover: rotate risk day, shrink hot caches, prune retained events, TRUNCATE WAL (§7.11)."""
@@ -850,6 +1086,19 @@ class Reconciler:
         today = dt.strftime("%Y%m%d")
         now_mins = dt.hour * 60 + dt.minute
 
+        if self._pending_eod_passed_alert_day is not None:
+            passed_day = self._pending_eod_passed_alert_day
+            self._pending_eod_passed_alert_day = None
+            self.alerts.emit(
+                "EOD_WINDOW_PASSED_ON_BOOT",
+                level="WARNING",
+                msg=(
+                    f"gateway started after EOD time ({self.config.recon.eod_time}) on {passed_day}; "
+                    "scheduled EOD reconciliation and auto-backup will not run automatically today"
+                ),
+                data={"trading_day": passed_day, "eod_time": self.config.recon.eod_time},
+            )
+
         # 1 s cancel maintenance: failed reverts, DEFERRED retry, SENT verification (D15)
         try:
             self.oms.cancel_tick()
@@ -866,6 +1115,23 @@ class Reconciler:
                 if (now_m - last_g) >= req_s:
                     self._last_grace_mono[acct.account_id] = now_m
                     self._spawn(self._safe_reconcile(acct, "grace"), name=f"t3-grace-{acct.account_id}")
+
+        # Shared-account snapshot refresh & drift confirmation every snapshot_refresh_s (§6.1, B4-01)
+        if self.allocation is not None and self.strategy_registry is not None:
+            alloc_accts = self.strategy_registry.generation.alloc_accounts
+            for acct in self.router.all_accounts():
+                aa = alloc_accts.get(acct.account_id)
+                if aa is None or aa.state != "ACTIVE":
+                    continue
+                if self.agents.account_state(acct.account_id) is not AccountReadiness.READY:
+                    continue
+                if acct.account_id in self._alloc_snap_inflight:
+                    continue
+                refresh_s = float(aa.config.snapshot_refresh_s)
+                last_s = self._last_alloc_snap_mono.get(acct.account_id, -1e9)
+                if (now_m - last_s) >= refresh_s:
+                    self._last_alloc_snap_mono[acct.account_id] = now_m
+                    self._spawn(self._refresh_alloc_snapshot(acct), name=f"alloc-snap-{acct.account_id}")
 
         # T2: Periodic reconciliation during trading hours
         if self._in_trading_hours() and (now_m - self._last_periodic_mono) >= self.config.recon.periodic_s:

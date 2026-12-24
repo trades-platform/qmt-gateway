@@ -57,6 +57,7 @@ from qmt_gateway.storage.repos import AccountMappingRow, DiscoveredAccountRow, G
 
 if TYPE_CHECKING:
     from qmt_gateway.core.agent_manager import AgentLink
+    from qmt_gateway.core.strategy_registry import StrategyRegistry
 
 log = logging.getLogger("qmt_gateway.core.account_discovery")
 
@@ -153,6 +154,7 @@ class AccountDiscoveryService:
         clock: Clock | None = None,
         link_lookup: Callable[[str], AgentLink | None] | None = None,
         readiness_lookup: Callable[[str], AccountReadiness] | None = None,
+        strategy_registry: StrategyRegistry | None = None,
     ) -> None:
         self.config = config
         self.provenance = provenance
@@ -163,6 +165,7 @@ class AccountDiscoveryService:
         self._clock = clock or SystemClock(config.timezone)
         self._link_lookup = link_lookup or (lambda _aid: None)
         self._readiness_lookup = readiness_lookup or (lambda _acc: AccountReadiness.OFFLINE)
+        self._strategy_registry = strategy_registry
 
         self._lock = asyncio.Lock()
         self._agent_meta: dict[str, _AgentRegisterMeta] = {}
@@ -418,9 +421,9 @@ class AccountDiscoveryService:
         )
 
     def _strategies_referencing(self, account_id: str) -> tuple[str, ...]:
-        return tuple(
-            sorted(sid for sid, st in self.config.strategies.items() if account_id in st.allowed_accounts)
-        )
+        if self._strategy_registry is not None:
+            return self._strategy_registry.generation.strategies_referencing_account(account_id)
+        return ()
 
     def _to_mapping_info_from_yaml(
         self,
@@ -890,6 +893,21 @@ class AccountDiscoveryService:
             ]
             self._validate_candidate_overlay(candidate_overlay)
 
+            alloc_bind = self.db.conn.execute(
+                "SELECT agent_id, broker_account_id, account_type FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            if alloc_bind is not None and (
+                str(alloc_bind[0]) != row.agent_id
+                or str(alloc_bind[1]) != row.broker_account_id
+                or str(alloc_bind[2]) != cmd.account_type.value
+            ):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"account {account_id} physical identity is permanently bound in alloc_accounts",
+                    data={"reason": "alloc_identity_bound"},
+                )
+
             now_us = self._clock.now_us()
             with UnitOfWork(self.db) as uow:
                 mapping_id = self.repo.insert_account_mapping(
@@ -961,7 +979,7 @@ class AccountDiscoveryService:
                     "Restart qmt-gateway / qmt-gateway-web; the agent will automatically reconnect once restarted.",
                     (
                         f"If strategies should trade or view {account_id}, explicitly add '{account_id}' to "
-                        "strategies.<id>.allowed_accounts in gateway.yaml and restart."
+                        "the strategy's allowed_accounts in the Web Strategy Config UI (/strategies) and apply/restart."
                     ),
                     f"Configure risk.accounts.{account_id} in gateway.yaml before enabling live strategy trading.",
                 ],
@@ -1088,6 +1106,17 @@ class AccountDiscoveryService:
             new_type = cmd.account_type.value if cmd.account_type is not None else row.account_type
             type_changed = new_type != row.account_type
             if type_changed:
+                if (
+                    self.db.conn.execute(
+                        "SELECT 1 FROM alloc_accounts WHERE account_id = ?", (row.account_id,)
+                    ).fetchone()
+                    is not None
+                ):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"account {row.account_id} physical identity is permanently bound in alloc_accounts",
+                        data={"reason": "alloc_identity_bound"},
+                    )
                 if not cmd.ack_type_change:
                     raise GatewayError(
                         E_INVALID_PARAM,
@@ -1239,6 +1268,15 @@ class AccountDiscoveryService:
                 or row.account_id in self.provenance.yaml_accounts
             )
             if not is_redundant:
+                aa_row = self.db.conn.execute(
+                    "SELECT state FROM alloc_accounts WHERE account_id = ?", (row.account_id,)
+                ).fetchone()
+                if aa_row is not None and str(aa_row[0]) in ("ENABLING", "ACTIVE", "DISABLING"):
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot revoke {row.account_id} while shared allocation is {aa_row[0]}",
+                        data={"reason": "alloc_active"},
+                    )
                 if self.repo.count_open_orders_for_account(row.account_id) > 0:
                     raise GatewayError(
                         E_CONFLICT,
@@ -1246,9 +1284,7 @@ class AccountDiscoveryService:
                         data={"reason": "open_orders"},
                     )
                 refs: list[str] = [
-                    f"strategies.{sid}.allowed_accounts"
-                    for sid, st in sorted(self.config.strategies.items())
-                    if row.account_id in st.allowed_accounts
+                    f"strategies.{sid}.allowed_accounts" for sid in self._strategies_referencing(row.account_id)
                 ]
                 if row.account_id in self.config.risk.accounts:
                     refs.append(f"risk.accounts.{row.account_id}")

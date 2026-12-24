@@ -15,6 +15,7 @@ removes them idempotently. `refresh_log_redaction()` re-runs every active instal
 from __future__ import annotations
 
 import base64
+from collections import deque
 from collections.abc import Iterable, Mapping
 import logging
 import re
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 REDACTED = "***"
 PKG_LOGGER = "qmt_gateway"
+MAX_DYNAMIC_SECRETS = 1024
 
 _MAX_DEPTH = 32
 _PLAIN_FORMATTER = logging.Formatter()
@@ -42,35 +44,98 @@ def derived_key_forms(secret: str) -> list[str]:
     return [hx, hx.upper(), b64u, b64u.rstrip("="), b64, b64.rstrip("=")]
 
 
-def config_secrets(cfg: GatewayConfig) -> list[str]:
+def config_secrets(cfg: GatewayConfig, *, extra_strategy_secrets: Iterable[str] = ()) -> list[str]:
     """Collect the sensitive material of a gateway config (Agent tokens, strategy secrets + `K`, proxy secrets)."""
     out = list(cfg.secret_values())
     for strat in cfg.strategies.values():
         if strat.secret:
             out.extend(derived_key_forms(strat.secret))
+    for sec in extra_strategy_secrets:
+        if sec:
+            out.append(sec)
+            out.extend(derived_key_forms(sec))
     return out
 
 
 class SecretRedactor:
-    """Replaces every occurrence of a fixed secret set with `REDACTED` (longest match first)."""
+    """Replaces every occurrence of a secret set with `REDACTED` (longest match first).
 
-    __slots__ = ("_pattern",)
+    Maintains three disjoint tiers:
+    - ``_static``: boot-time host secrets (never evicted);
+    - ``_pinned``: currently active external strategy derived keys ``K`` (never evicted by ephemeral churn);
+    - ``_dynamic``: bounded FIFO (``MAX_DYNAMIC_SECRETS = 1024``) for managed per-run ephemeral secrets and
+      retired credentials (§9.6).
+    """
+
+    __slots__ = ("_static", "_pinned", "_dynamic", "_lock", "_pattern")
 
     def __init__(self, secrets: Iterable[str]) -> None:
-        uniq = sorted({s for s in secrets if s}, key=lambda s: (-len(s), s))
-        self._pattern: re.Pattern[str] | None = re.compile("|".join(map(re.escape, uniq))) if uniq else None
+        self._lock = threading.Lock()
+        self._static: set[str] = {s for s in secrets if s}
+        self._pinned: set[str] = set()
+        self._dynamic: deque[str] = deque()
+        self._pattern: re.Pattern[str] | None = None
+        self._rebuild_pattern_locked()
+
+    def _rebuild_pattern_locked(self) -> None:
+        all_items = self._static | self._pinned | set(self._dynamic)
+        uniq = sorted(all_items, key=lambda s: (-len(s), s))
+        self._pattern = re.compile("|".join(map(re.escape, uniq))) if uniq else None
+
+    def _push_dynamic_locked(self, items: Iterable[str]) -> bool:
+        changed = False
+        existing = self._static | self._pinned | set(self._dynamic)
+        for s in items:
+            if not s or s in existing:
+                continue
+            if len(self._dynamic) >= MAX_DYNAMIC_SECRETS:
+                evicted = self._dynamic.popleft()
+                existing.discard(evicted)
+            self._dynamic.append(s)
+            existing.add(s)
+            changed = True
+        return changed
+
+    def add_secrets(self, secrets: Iterable[str]) -> None:
+        """Add ephemeral/retired secrets into the bounded 1024 FIFO (never evicts static or pinned secrets)."""
+        with self._lock:
+            if self._push_dynamic_locked(secrets):
+                self._rebuild_pattern_locked()
+
+    def set_pinned_secrets(self, secrets: Iterable[str]) -> None:
+        """Replace the active pinned secret set (e.g. active DB ``K`` encodings).
+
+        Removed entries are demoted into the 1024 FIFO so rotated/revoked keys remain redacted while active
+        keys can never be evicted by ephemeral per-run secret churn.
+        """
+        new_pinned = {s for s in secrets if s}
+        with self._lock:
+            if new_pinned == self._pinned:
+                return
+            demoted = self._pinned - new_pinned
+            self._pinned = new_pinned
+            if demoted:
+                self._push_dynamic_locked(sorted(demoted))
+            self._rebuild_pattern_locked()
 
     @classmethod
-    def from_config(cls, cfg: GatewayConfig, *, extra_secrets: Iterable[str] = ()) -> SecretRedactor:
-        return cls([*config_secrets(cfg), *extra_secrets])
+    def from_config(
+        cls,
+        cfg: GatewayConfig,
+        *,
+        extra_secrets: Iterable[str] = (),
+        extra_strategy_secrets: Iterable[str] = (),
+    ) -> SecretRedactor:
+        return cls([*config_secrets(cfg, extra_strategy_secrets=extra_strategy_secrets), *extra_secrets])
 
     def __bool__(self) -> bool:
         return self._pattern is not None
 
     def redact_text(self, text: str) -> str:
-        if self._pattern is None or not text:
+        pat = self._pattern
+        if pat is None or not text:
             return text
-        return self._pattern.sub(REDACTED, text)
+        return pat.sub(REDACTED, text)
 
     def redact_value(self, value: Any) -> Any:
         """Recursively redact strings (including mapping keys) inside dict/list/tuple/set values; any other object
@@ -217,13 +282,44 @@ def refresh_log_redaction(extra_logger_names: Iterable[str] = ()) -> int:
     return sum(inst.install(names) for inst in installs)
 
 
-def install_process_log_redaction(cfg: GatewayConfig, *, extra_secrets: Iterable[str] = ()) -> LogRedactionInstall:
+def install_process_log_redaction(
+    cfg: GatewayConfig,
+    *,
+    extra_secrets: Iterable[str] = (),
+    extra_strategy_secrets: Iterable[str] = (),
+) -> LogRedactionInstall:
     """Install the process-level filter of an entry point (kept until process exit, replacing a previous one)."""
     global _PROCESS_INSTALL
-    inst = LogRedactionInstall(SecretRedactor.from_config(cfg, extra_secrets=extra_secrets))
+    inst = LogRedactionInstall(
+        SecretRedactor.from_config(
+            cfg,
+            extra_secrets=extra_secrets,
+            extra_strategy_secrets=extra_strategy_secrets,
+        )
+    )
     inst.install()
     with _REGISTRY_LOCK:
         previous, _PROCESS_INSTALL = _PROCESS_INSTALL, inst
     if previous is not None:
         previous.uninstall()
     return inst
+
+
+def register_process_redaction_secrets(secrets: Iterable[str]) -> None:
+    """Add dynamic secret strings to every active LogRedactionInstall (including the process-level filter)."""
+    items = tuple(s for s in secrets if s)
+    if not items:
+        return
+    with _REGISTRY_LOCK:
+        installs = list(_ACTIVE)
+    for inst in installs:
+        inst.filter.redactor.add_secrets(items)
+
+
+def set_process_pinned_redaction_secrets(secrets: Iterable[str]) -> None:
+    """Update pinned active external credential encodings on every active LogRedactionInstall."""
+    items = tuple(s for s in secrets if s)
+    with _REGISTRY_LOCK:
+        installs = list(_ACTIVE)
+    for inst in installs:
+        inst.filter.redactor.set_pinned_secrets(items)
