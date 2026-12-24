@@ -184,6 +184,8 @@ class AllocPrecheckResult:
     delta_l_max_e4: int = 0
     capacity_e4: int | None = None
     total_requested_cash_e4: int = 0
+    existing_claimed_cash_e4: int = 0
+    remaining_capacity_e4: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -195,6 +197,8 @@ class AllocPrecheckResult:
             "delta_l_max_e4": safe_js_int(self.delta_l_max_e4),
             "capacity_e4": safe_js_int(self.capacity_e4),
             "total_requested_cash_e4": safe_js_int(self.total_requested_cash_e4),
+            "existing_claimed_cash_e4": safe_js_int(self.existing_claimed_cash_e4),
+            "remaining_capacity_e4": safe_js_int(self.remaining_capacity_e4),
         }
 
 
@@ -205,8 +209,10 @@ def run_alloc_precheck(
     phys_snap: PhysicalSnapshot,
     credit_snap: CreditReadSnapshot | None = None,
     r_min_bp: int = DEFAULT_R_MIN_BP,
+    existing_owners: Sequence[OwnerLedger] = (),
+    existing_positions: Sequence[PosLedger] = (),
 ) -> AllocPrecheckResult:
-    """Pure one-time pre-start check for unified STOCK & CREDIT shared-account enablement (v2)."""
+    """Pure one-time pre-start check for unified STOCK & CREDIT shared-account enablement & member join (v2)."""
     if account_type == "CREDIT" and (r_min_bp < MIN_R_MIN_BP or r_min_bp > MAX_R_MIN_BP):
         raise GatewayError(
             E_INVALID_PARAM,
@@ -216,6 +222,14 @@ def run_alloc_precheck(
 
     items: list[AllocPrecheckItem] = []
     warnings: list[str] = []
+
+    existing_cash_claims = sum(max(0, o.cash_e4) for o in existing_owners)
+    existing_qty_by_sym: dict[str, int] = {}
+    existing_sell_by_sym: dict[str, int] = {}
+    for ep in existing_positions:
+        sym_e = ep.symbol.strip().upper()
+        existing_qty_by_sym[sym_e] = existing_qty_by_sym.get(sym_e, 0) + max(0, ep.total_qty)
+        existing_sell_by_sym[sym_e] = existing_sell_by_sym.get(sym_e, 0) + max(0, ep.sellable_qty)
 
     req_cash_total = 0
     req_qty_by_sym: dict[str, int] = {}
@@ -239,30 +253,33 @@ def run_alloc_precheck(
         p_phys = phys_snap.positions.get(sym)
         have_tot = p_phys.total_qty if p_phys is not None else 0
         have_sell = p_phys.available_qty if p_phys is not None else 0
+        rem_tot = max(0, have_tot - existing_qty_by_sym.get(sym, 0))
+        rem_sell = max(0, min(rem_tot, have_sell - existing_sell_by_sym.get(sym, 0)))
         need_tot = req_qty_by_sym[sym]
         need_sell = req_sell_by_sym[sym]
         items.append(
             AllocPrecheckItem(
                 code=f"HOLDING_TOTAL:{sym}",
-                ok=need_tot <= have_tot,
+                ok=need_tot <= rem_tot,
                 need_e4=need_tot,
-                have_e4=have_tot,
-                detail=f"{sym} total qty need={need_tot}, broker={have_tot}",
+                have_e4=rem_tot,
+                detail=f"{sym} total qty need={need_tot}, remaining={rem_tot} (broker={have_tot})",
             )
         )
         items.append(
             AllocPrecheckItem(
                 code=f"HOLDING_SELLABLE:{sym}",
-                ok=need_sell <= have_sell,
+                ok=need_sell <= rem_sell,
                 need_e4=need_sell,
-                have_e4=have_sell,
-                detail=f"{sym} sellable qty need={need_sell}, broker={have_sell}",
+                have_e4=rem_sell,
+                detail=f"{sym} sellable qty need={need_sell}, remaining={rem_sell} (broker={have_sell})",
             )
         )
 
     avail_cash = phys_snap.available_cash_e4
     delta_l_max = 0
     capacity: int | None = None
+    rem_capacity: int | None = None
 
     if account_type == "STOCK":
         if avail_cash is None:
@@ -277,13 +294,17 @@ def run_alloc_precheck(
             )
         else:
             capacity = max(0, avail_cash)
+            rem_capacity = max(0, capacity - existing_cash_claims)
             items.append(
                 AllocPrecheckItem(
                     code="CASH_SUFFICIENT",
-                    ok=req_cash_total <= capacity,
+                    ok=req_cash_total <= rem_capacity,
                     need_e4=req_cash_total,
-                    have_e4=capacity,
-                    detail=f"requested cash={req_cash_total}, broker available={capacity}",
+                    have_e4=rem_capacity,
+                    detail=(
+                        f"requested cash={req_cash_total}, remaining={rem_capacity} "
+                        f"(broker available={capacity}, existing={existing_cash_claims})"
+                    ),
                 )
             )
     else:
@@ -317,13 +338,17 @@ def run_alloc_precheck(
                 r_min_bp=r_min_bp,
                 fin_quota_available_e4=asset.fin_quota_available_e4,
             )
+            rem_capacity = max(0, capacity - existing_cash_claims)
             items.append(
                 AllocPrecheckItem(
                     code="CREDIT_CAPACITY",
-                    ok=req_cash_total <= capacity,
+                    ok=req_cash_total <= rem_capacity,
                     need_e4=req_cash_total,
-                    have_e4=capacity,
-                    detail=f"requested={req_cash_total}, capacity={capacity} (delta_l_max={delta_l_max})",
+                    have_e4=rem_capacity,
+                    detail=(
+                        f"requested={req_cash_total}, remaining={rem_capacity} "
+                        f"(capacity={capacity}, existing={existing_cash_claims}, delta_l_max={delta_l_max})"
+                    ),
                 )
             )
 
@@ -337,6 +362,8 @@ def run_alloc_precheck(
         delta_l_max_e4=delta_l_max,
         capacity_e4=capacity,
         total_requested_cash_e4=req_cash_total,
+        existing_claimed_cash_e4=existing_cash_claims,
+        remaining_capacity_e4=rem_capacity,
     )
 
 

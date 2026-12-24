@@ -166,10 +166,14 @@ export interface AllocPrecheckResp {
   delta_l_max_e4: number | null;
   capacity_e4: number | null;
   total_requested_cash_e4: number | null;
+  existing_claimed_cash_e4?: number | null;
+  remaining_capacity_e4?: number | null;
   broker_positions: Array<{
     symbol: string;
     total_qty: number;
     available_qty: number;
+    remaining_total_qty?: number;
+    remaining_available_qty?: number;
     cost_price_e4: number | null;
   }>;
   credit_overview?: {

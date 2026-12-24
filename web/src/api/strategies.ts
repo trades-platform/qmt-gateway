@@ -188,6 +188,19 @@ export interface StrategyLogsPageResp {
   truncated: boolean;
 }
 
+export interface StrategyInitialHoldingInput {
+  symbol: string;
+  qty: number;
+  sellable_qty: number;
+  cost_e4?: number | null;
+}
+
+export interface StrategyInitialAllocationInput {
+  account_id: string;
+  cash_e4: number;
+  holdings: StrategyInitialHoldingInput[];
+}
+
 export interface FeeScheduleView {
   fee_ver: number;
   params: {
@@ -294,6 +307,7 @@ export const strategiesApi = {
     actor: string;
     publish?: boolean;
     note?: string | null;
+    initial_allocations?: StrategyInitialAllocationInput[];
   }) => request<Record<string, unknown>>("POST", "/strategies", body).then((r) => r.data),
 
   setDisplayName: (sid: string, displayName: string | null, actor = "web:operator") =>

@@ -707,4 +707,143 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(renameHtml).toContain('value="沪深300双均线"');
     expect(renameHtml).toContain("不会重启策略");
   });
+
+  it("StrategyConfigDialog 新建模式为已启用共享账户展开初始资金/持仓与核对；编辑模式不重复划拨且提示未加入成员", () => {
+    const FORBIDDEN_JARGON = /\b(V1|V2|v1|v2|R7\.5-C|SA-[1-6]|B10|C4b|E4|CAS)\b/;
+
+    const activeCreditAlloc = {
+      account_id: "acc_credit",
+      account_type: "CREDIT" as const,
+      enabled: true,
+      state: "ACTIVE" as const,
+      owners: [
+        {
+          owner: "s_existing",
+          state: "ACTIVE" as const,
+          trade_suspended: false,
+          version: 1,
+          cash_e4: 4_000_000_000,
+          reserved_cash_e4: 0,
+          free_cash_e4: 4_000_000_000,
+          unrealized_pnl_e4: 0,
+          pnl_stale: false,
+          positions: [],
+        },
+      ],
+      unassigned: null,
+      deficits: [],
+      credit: {
+        ready: true,
+        thresholds: { r_min_bp: 15000, warn_bp: 16000, due_warn_days: 7 },
+        owners: {},
+        compacts: [],
+        due_soon_compacts: [],
+        deviation_alerts: [],
+        account: {
+          total_asset_e4: 30_000_000_000,
+          total_debt_e4: 15_000_000_000,
+          available_cash_e4: 1_000_000_000,
+          fin_quota_available_e4: 10_000_000_000,
+          available_margin_e4: 10_000_000_000,
+          maintenance_ratio_bp: 20000,
+          broker_maintenance_ratio_bp: 20000,
+          delta_l_max_e4: 10_000_000_000,
+          capacity_e4: 11_000_000_000,
+          sum_strategy_fin_debt_e4: 0,
+          has_slo: false,
+          fin_compact_count: 0,
+          fin_principal_sum_e4: 0,
+          fin_interest_sum_e4: 0,
+        },
+      },
+    };
+
+    const precheckCredit = {
+      account_id: "acc_credit",
+      account_type: "CREDIT" as const,
+      ok: true,
+      items: [
+        {
+          code: "CREDIT_CAPACITY",
+          ok: true,
+          need_e4: 5_000_000_000,
+          have_e4: 7_000_000_000,
+          detail: "ok",
+        },
+      ],
+      warnings: ["SLO_PRESENT"],
+      available_cash_e4: 1_000_000_000,
+      delta_l_max_e4: 10_000_000_000,
+      capacity_e4: 11_000_000_000,
+      total_requested_cash_e4: 5_000_000_000,
+      existing_claimed_cash_e4: 4_000_000_000,
+      remaining_capacity_e4: 7_000_000_000,
+      broker_positions: [],
+    };
+
+    const createSharedHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="create"
+        existing={null}
+        entries={[]}
+        availableAccounts={["acc_credit"]}
+        initialSharedAllocs={{ acc_credit: activeCreditAlloc }}
+        initialAllocPrechecks={{ acc_credit: precheckCredit }}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(createSharedHtml).toContain("共享账户初始资金与持仓划拨（可选）");
+    expect(createSharedHtml).toContain("初始资金（元）");
+    expect(createSharedHtml).toContain("初始已有持仓（可选）");
+    expect(createSharedHtml).toContain(">核对<");
+    expect(createSharedHtml).toContain("已有成员占用");
+    expect(createSharedHtml).toContain("400,000.00");
+    expect(createSharedHtml).toContain("剩余可分配");
+    expect(createSharedHtml).toContain("700,000.00");
+    expect(createSharedHtml).toContain("融券负债");
+    expect(FORBIDDEN_JARGON.test(createSharedHtml)).toBe(false);
+
+    // 编辑模式：不重复展示初始划拨表单；若策略尚未加入已启用共享账户成员，则给出纯中文提醒
+    const editUnjoinedHtml = renderToStaticMarkup(
+      <StrategyConfigDialog
+        mode="edit"
+        existing={{
+          sid: "s_other",
+          kind: "unmanaged_sdk",
+          state: "ACTIVE",
+          current_rev: 1,
+          effective_rev: 1,
+          restorable_rev: 1,
+          action_rev: 1,
+          run_id: null,
+          action: "none",
+          auto_restore: false,
+          auto_restore_version: 1,
+          limits: {
+            version: 1,
+            max_daily_buy_notional_e4: null,
+            max_open_orders: null,
+            max_consecutive_rejects: null,
+          },
+          credential: { state: null, version: null },
+          current_config: {
+            kind: "unmanaged_sdk",
+            allowed_accounts: ["acc_credit"],
+            can_trade: true,
+          },
+          effective_config: null,
+        }}
+        entries={[]}
+        availableAccounts={["acc_credit"]}
+        initialSharedAllocs={{ acc_credit: activeCreditAlloc }}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(editUnjoinedHtml).not.toContain("共享账户初始资金与持仓划拨（可选）");
+    expect(editUnjoinedHtml).toContain("尚未成为有效共享成员");
+    expect(editUnjoinedHtml).toContain("前往「共享账户分账」页面添加成员");
+    expect(FORBIDDEN_JARGON.test(editUnjoinedHtml)).toBe(false);
+  });
 });

@@ -5,7 +5,6 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import {
   allocationsApi,
   type AccountAllocationsResp,
-  type AllocEnableMemberInput,
   type AllocPrecheckResp,
 } from "../../api/allocations";
 import { newRequestId, strategiesApi, type FeeScheduleView, type StrategySummaryView } from "../../api/strategies";
@@ -52,18 +51,6 @@ export type AllocDialogKind =
   | "fee_schedule"
   | "update_config";
 
-export interface EnableHoldingDraft {
-  symbol: string;
-  qty: string;
-  sellableQty: string;
-}
-
-export interface EnableMemberDraft {
-  sid: string;
-  cashYuan: string;
-  holdings: EnableHoldingDraft[];
-}
-
 export interface AllocActionDialogProps {
   accountId: string;
   kind: AllocDialogKind;
@@ -102,7 +89,7 @@ export function AllocActionDialog({
   kind,
   alloc,
   feeSchedules,
-  strategies = [],
+  strategies: _strategies = [],
   preset,
   initialError = null,
   initialPrecheck = null,
@@ -117,16 +104,7 @@ export function AllocActionDialog({
   const [operator, setOperator] = useState("web:operator");
   const [note, setNote] = useState("");
 
-  // Unified STOCK + CREDIT enable state
-  const candidateStrategies = strategies.filter(
-    (s) => s.state === "ACTIVE" && (s.allowed_accounts.length === 0 || s.allowed_accounts.includes(accountId)),
-  );
-  const [enableMembers, setEnableMembers] = useState<EnableMemberDraft[]>(() =>
-    candidateStrategies.length > 0
-      ? candidateStrategies.map((s) => ({ sid: s.sid, cashYuan: "0", holdings: [] }))
-      : [],
-  );
-  const [manualSidInput, setManualSidInput] = useState("");
+  // Unified STOCK + CREDIT account-level enable state (0 members; allocations happen in 新建策略 / 划拨)
   const [rMinPct, setRMinPct] = useState(bpToPctInput(initThresholds.r_min_bp));
   const [warnPct, setWarnPct] = useState(bpToPctInput(initThresholds.warn_bp));
   const [dueWarnDays, setDueWarnDays] = useState(String(initThresholds.due_warn_days));
@@ -268,29 +246,6 @@ export function AllocActionDialog({
       parsedDueDays >= 0 &&
       parsedDueDays <= 365);
 
-  function buildEnableMembersPayload(): { members: AllocEnableMemberInput[]; err: string | null } {
-    const out: AllocEnableMemberInput[] = [];
-    for (const m of enableMembers) {
-      const cE4 = yuanToE4(m.cashYuan.trim() || "0");
-      if (cE4 === null) {
-        return { members: [], err: `策略 ${m.sid} 初始资金格式非法（需为非负数且最多 4 位小数）` };
-      }
-      const holdings: AllocEnableMemberInput["holdings"] = [];
-      for (const h of m.holdings) {
-        const sym = h.symbol.trim().toUpperCase();
-        if (!sym) continue;
-        const q = Number.parseInt(h.qty, 10);
-        const s = Number.parseInt(h.sellableQty, 10);
-        if (!Number.isInteger(q) || q <= 0 || !Number.isInteger(s) || s < 0 || s > q) {
-          return { members: [], err: `策略 ${m.sid} 持仓 ${sym} 股数非法（须满足 0 ≤ 可卖 ≤ 总股数）` };
-        }
-        holdings.push({ symbol: sym, qty: q, sellable_qty: s });
-      }
-      out.push({ sid: m.sid, cash_e4: cE4, holdings });
-    }
-    return { members: out, err: null };
-  }
-
   function buildEnableConfig(): Record<string, unknown> {
     if (!isCreditAcc || parsedRMinBp === null) return {};
     const effWarn = Math.max(parsedRMinBp, parsedRMinBp + 1000);
@@ -304,11 +259,6 @@ export function AllocActionDialog({
   }
 
   async function runPrecheck(): Promise<void> {
-    const { members, err } = buildEnableMembersPayload();
-    if (err) {
-      setError(err);
-      return;
-    }
     if (!creditRMinValid) {
       setError("最低维持担保比例须在 110% 至 1000% 之间");
       return;
@@ -318,7 +268,7 @@ export function AllocActionDialog({
     setNeedsReconcileHint(false);
     try {
       const res = await allocationsApi.precheck(accountId, {
-        members,
+        members: [],
         config: buildEnableConfig(),
       });
       setPrecheckRes(res);
@@ -351,27 +301,9 @@ export function AllocActionDialog({
     }
   }
 
-  function toggleStrategySelection(targetSid: string, checked: boolean): void {
-    setPrecheckRes(null);
-    setEnableMembers((prev) => {
-      if (checked) {
-        if (prev.some((m) => m.sid === targetSid)) return prev;
-        return [...prev, { sid: targetSid, cashYuan: "0", holdings: [] }];
-      }
-      return prev.filter((m) => m.sid !== targetSid);
-    });
-  }
-
-  function addManualStrategy(): void {
-    const clean = manualSidInput.trim();
-    if (!clean) return;
-    toggleStrategySelection(clean, true);
-    setManualSidInput("");
-  }
-
   const enableValid =
     kind !== "enable" ||
-    (enableMembers.length > 0 && creditRMinValid && (precheckRes === null || precheckRes.ok));
+    (creditRMinValid && (precheckRes === null || precheckRes.ok));
 
   const needsConfirmAcc = kind !== "fee_schedule";
   const needsNote = kind === "adjust" || kind === "settle_order";
@@ -407,16 +339,11 @@ export function AllocActionDialog({
           transfer_fee_ppm: parsedXferPpm ?? 0,
         });
       } else if (kind === "enable") {
-        const { members, err } = buildEnableMembersPayload();
-        if (err) {
-          setError(err);
-          return;
-        }
         await allocationsApi.enable(accountId, {
           confirm_account_id: confirmAcc,
           request_id: reqId,
-          members,
-          owners: members.map((m) => m.sid),
+          members: [],
+          owners: [],
           fee_ver: feeVer.trim() ? Number(feeVer) : null,
           config: buildEnableConfig(),
           actor,
@@ -598,189 +525,11 @@ export function AllocActionDialog({
 
           {kind === "enable" && (
             <>
-              {isCreditAcc && (
-                <div className="b10-hint">
-                  账户内您原有的手工持仓与融资合约完全独立保留，不会归属给任何策略，也不会阻断启用；多个策略可各自独立分配初始资金与持仓。
-                </div>
-              )}
-
-              <div className="b10-field">
-                <span>选择参与共享分账的策略（可多选）</span>
-                {candidateStrategies.length > 0 && (
-                  <div className="b10-actions">
-                    {candidateStrategies.map((st) => {
-                      const checked = enableMembers.some((m) => m.sid === st.sid);
-                      return (
-                        <label key={st.sid} className="b10-check-row">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => toggleStrategySelection(st.sid, e.target.checked)}
-                          />{" "}
-                          <span className="mono">{formatStrategyLabel(st.sid, st.display_name)}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-                <div className="b10-actions">
-                  <input
-                    type="text"
-                    placeholder="手动输入策略编号（如 s1）"
-                    value={manualSidInput}
-                    onChange={(e) => setManualSidInput(e.target.value)}
-                  />
-                  <Button type="button" size="sm" onClick={addManualStrategy}>
-                    + 加入策略
-                  </Button>
-                </div>
+              <div className="b10-hint">
+                {isCreditAcc
+                  ? "启用后账户将进入共享分账模式，您原有的手工持仓与融资合约完全独立保留，不会归属给任何策略；启用后可在「新建策略」或本页随时划拨资金与持仓。"
+                  : "启用后账户将进入共享分账模式，现有资金与手工持仓均保留在未归属余量中；启用后可在「新建策略」或本页随时为策略划拨资金与持仓。"}
               </div>
-
-              {enableMembers.length > 0 && (
-                <div className="b10-table-scroll">
-                  <table className="b10-table">
-                    <thead>
-                      <tr>
-                        <th>策略</th>
-                        <th>初始资金（元）</th>
-                        <th>初始已有持仓（可选）</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {enableMembers.map((m, mIdx) => (
-                        <tr key={m.sid}>
-                          <td className="mono">
-                            <strong>{m.sid}</strong>
-                          </td>
-                          <td>
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              aria-label={`${m.sid} 初始资金（元）`}
-                              placeholder="如 100000"
-                              value={m.cashYuan}
-                              onChange={(e) => {
-                                const v = e.target.value;
-                                setPrecheckRes(null);
-                                setEnableMembers((prev) =>
-                                  prev.map((row, idx) => (idx === mIdx ? { ...row, cashYuan: v } : row)),
-                                );
-                              }}
-                            />
-                          </td>
-                          <td>
-                            {m.holdings.map((h, hIdx) => (
-                              <div key={hIdx} className="b10-actions">
-                                <input
-                                  type="text"
-                                  placeholder="代码 如 600519.SH"
-                                  value={h.symbol}
-                                  onChange={(e) => {
-                                    const v = e.target.value;
-                                    setPrecheckRes(null);
-                                    setEnableMembers((prev) =>
-                                      prev.map((row, idx) =>
-                                        idx === mIdx
-                                          ? {
-                                              ...row,
-                                              holdings: row.holdings.map((hr, hi) =>
-                                                hi === hIdx ? { ...hr, symbol: v } : hr,
-                                              ),
-                                            }
-                                          : row,
-                                      ),
-                                    );
-                                  }}
-                                />
-                                <input
-                                  type="number"
-                                  placeholder="总股数"
-                                  min={0}
-                                  value={h.qty}
-                                  onChange={(e) => {
-                                    const v = e.target.value;
-                                    setPrecheckRes(null);
-                                    setEnableMembers((prev) =>
-                                      prev.map((row, idx) =>
-                                        idx === mIdx
-                                          ? {
-                                              ...row,
-                                              holdings: row.holdings.map((hr, hi) =>
-                                                hi === hIdx ? { ...hr, qty: v } : hr,
-                                              ),
-                                            }
-                                          : row,
-                                      ),
-                                    );
-                                  }}
-                                />
-                                <input
-                                  type="number"
-                                  placeholder="可卖股数"
-                                  min={0}
-                                  value={h.sellableQty}
-                                  onChange={(e) => {
-                                    const v = e.target.value;
-                                    setPrecheckRes(null);
-                                    setEnableMembers((prev) =>
-                                      prev.map((row, idx) =>
-                                        idx === mIdx
-                                          ? {
-                                              ...row,
-                                              holdings: row.holdings.map((hr, hi) =>
-                                                hi === hIdx ? { ...hr, sellableQty: v } : hr,
-                                              ),
-                                            }
-                                          : row,
-                                      ),
-                                    );
-                                  }}
-                                />
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="ghost"
-                                  onClick={() => {
-                                    setPrecheckRes(null);
-                                    setEnableMembers((prev) =>
-                                      prev.map((row, idx) =>
-                                        idx === mIdx
-                                          ? { ...row, holdings: row.holdings.filter((_, hi) => hi !== hIdx) }
-                                          : row,
-                                      ),
-                                    );
-                                  }}
-                                >
-                                  删除
-                                </Button>
-                              </div>
-                            ))}
-                            <Button
-                              type="button"
-                              size="sm"
-                              onClick={() => {
-                                setPrecheckRes(null);
-                                setEnableMembers((prev) =>
-                                  prev.map((row, idx) =>
-                                    idx === mIdx
-                                      ? {
-                                          ...row,
-                                          holdings: [...row.holdings, { symbol: "", qty: "0", sellableQty: "0" }],
-                                        }
-                                      : row,
-                                  ),
-                                );
-                              }}
-                            >
-                              + 添加持仓
-                            </Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
 
               <div className="b10-grid-2">
                 <label className="b10-field">
@@ -831,14 +580,14 @@ export function AllocActionDialog({
                 )}
                 {precheckRes && (
                   <Tag tone={precheckRes.ok ? "ok" : "danger"}>
-                    {precheckRes.ok ? "核对通过，可以启用" : "核对未通过，请调整分配额"}
+                    {precheckRes.ok ? "核对通过，可以启用" : "核对未通过，请检查账户快照与资产状态"}
                   </Tag>
                 )}
               </div>
 
               {precheckRes && (
                 <>
-                  {precheckRes.account_type === "CREDIT" && (
+                  {precheckRes.account_type === "CREDIT" ? (
                     <div className="b10-batch-summary mono">
                       <div>
                         可用现金 <strong>{fmtE4OrPending(precheckRes.available_cash_e4)}</strong> 元 + 按担保比可新增融资{" "}
@@ -852,6 +601,12 @@ export function AllocActionDialog({
                           {precheckRes.credit_overview.fin_compact_count} 笔（策略账本完全不计入存量负债）
                         </div>
                       )}
+                    </div>
+                  ) : (
+                    <div className="b10-batch-summary mono">
+                      <div>
+                        券商可用资金 <strong>{fmtE4OrPending(precheckRes.available_cash_e4)}</strong> 元（启用后全部保留在未归属余量，后续按需划拨给策略）
+                      </div>
                     </div>
                   )}
 
@@ -887,7 +642,7 @@ export function AllocActionDialog({
                               {isQty ? `${fmtInt(it.have_e4)} 股` : `${fmtE4OrPending(it.have_e4)} 元`}
                             </td>
                             <td>
-                              <Tag tone={it.ok ? "ok" : "danger"}>{it.ok ? "通过" : "超出上限"}</Tag>
+                              <Tag tone={it.ok ? "ok" : "danger"}>{it.ok ? "通过" : "未通过"}</Tag>
                             </td>
                           </tr>
                         );
