@@ -525,3 +525,60 @@ def test_b11_fix1_n4_hung_webhook_daemon_thread_never_delays_python_exit() -> No
     elapsed = time.monotonic() - t0
     assert cp.returncode == 0, cp.stderr
     assert elapsed < 2.0, f"process exit delayed by hung webhook ({elapsed:.2f}s)"
+
+
+@pytest.mark.asyncio
+async def test_create_fee_schedule_redo_preserves_name_and_replay_digest(tmp_path: Path) -> None:
+    """F2 regression: create_fee_schedule REDO preserves name and keeps alloc_requests digest aligned."""
+    db_src = tmp_path / "fee_name_src.db"
+    bkp_dir = tmp_path / "bkp_fee_name"
+    req_id = "op-fee-named-redo"
+
+    svc = await GatewayService.start(_make_cfg(db_src, bkp_dir), clock=_clock_at(10, 0, day=22), run_ticker=False)
+    try:
+        bkp = create_locked_backup(db_src, bkp_dir, tag="eod", now_us=_clock_at(10, 0, day=22).now_us())
+        assert bkp.backup_path is not None and bkp.backup_id is not None
+        orig = svc.create_fee_schedule_web(
+            commission_ppm=180,
+            min_commission_e4=50_000,
+            stamp_duty_ppm=500,
+            transfer_fee_ppm=10,
+            name="恢复模板",
+            request_id=req_id,
+            actor="op",
+        )
+        assert orig["name"] == "恢复模板"
+        restored = tmp_path / "fee_name_restored.db"
+        restored.write_bytes(bkp.backup_path.read_bytes())
+        bid = bkp.backup_id
+    finally:
+        await svc.stop(0.2)
+
+    svc_r = await GatewayService.start(_make_cfg(restored, bkp_dir), clock=_clock_at(10, 5, day=22), run_ticker=False)
+    try:
+        res = svc_r.resolve_restore_item(f"OP:{req_id}", action="REDO", actor="op", batch_id=bid)
+        assert res["state"] == "REDONE"
+        assert res["result"]["fee_ver"] == orig["fee_ver"]
+        assert res["result"]["name"] == "恢复模板"
+
+        row = svc_r._app.db.conn.execute(
+            "SELECT name FROM alloc_fee_schedules WHERE fee_ver = ?",
+            (orig["fee_ver"],),
+        ).fetchone()
+        assert row is not None and str(row["name"]) == "恢复模板"
+        assert svc_r.strategy_registry.generation.fee_schedules[orig["fee_ver"]].name == "恢复模板"
+
+        # Client retry with the same request_id + name MUST replay cleanly (exact alloc_requests digest match!)
+        replayed = svc_r.create_fee_schedule_web(
+            commission_ppm=180,
+            min_commission_e4=50_000,
+            stamp_duty_ppm=500,
+            transfer_fee_ppm=10,
+            name="恢复模板",
+            request_id=req_id,
+            actor="op",
+        )
+        assert replayed == orig
+    finally:
+        await svc_r.stop(0.2)
+

@@ -112,6 +112,7 @@ class _CreateFeeScheduleReq(msgspec.Struct, forbid_unknown_fields=True):
     min_commission_e4: int = 50_000
     stamp_duty_ppm: int = 500
     transfer_fee_ppm: int = 10
+    name: str | None = None
 
 
 def _requires_sid_confirm(old_cfg: dict[str, Any] | None, new_cfg: dict[str, Any]) -> bool:
@@ -361,6 +362,7 @@ def build_strategy_config_router(
             min_commission_e4=req.min_commission_e4,
             stamp_duty_ppm=req.stamp_duty_ppm,
             transfer_fee_ppm=req.transfer_fee_ppm,
+            name=req.name,
         )
         return json_response(body, status_code=201, headers=NO_STORE)
 

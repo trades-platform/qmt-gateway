@@ -394,7 +394,7 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                     r_un = await client.post("/api/v1/strategies/s_ext/unarchive", headers=_headers(), json={})
                     assert r_un.status_code == 200 and r_un.json()["state"] == "ACTIVE"
 
-                # 7. Fee schedules create & list
+                # 7. Fee schedules create (with name) & list
                 r_fs = await client.post(
                     "/api/v1/fee-schedules",
                     headers=_headers(),
@@ -403,11 +403,17 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                         "min_commission_e4": 50000,
                         "stamp_duty_ppm": 500,
                         "transfer_fee_ppm": 10,
+                        "name": "华泰万2",
                     },
                 )
                 assert r_fs.status_code == 201 and r_fs.json()["fee_ver"] >= 1
+                assert r_fs.json()["name"] == "华泰万2"
                 r_fs_l = await client.get("/api/v1/fee-schedules", headers=_headers())
                 assert r_fs_l.status_code == 200 and len(r_fs_l.json()["items"]) >= 1
+                assert any(
+                    it["fee_ver"] == r_fs.json()["fee_ver"] and it["name"] == "华泰万2"
+                    for it in r_fs_l.json()["items"]
+                )
     finally:
         await svc.stop(0.2)
 

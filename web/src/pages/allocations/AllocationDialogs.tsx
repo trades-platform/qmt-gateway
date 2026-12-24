@@ -115,6 +115,7 @@ export function AllocActionDialog({
 
   // Lifecycle / Transfer / Adjust / Fee fields
   const [feeVer, setFeeVer] = useState<string>(String(alloc?.fee_ver ?? feeSchedules[0]?.fee_ver ?? ""));
+  const [feeName, setFeeName] = useState("");
   const [confirmTraders, setConfirmTraders] = useState<string>(() =>
     (alloc?.default_confirm_traders ?? []).join(","),
   );
@@ -337,6 +338,7 @@ export function AllocActionDialog({
           min_commission_e4: parsedMinCommE4 ?? 0,
           stamp_duty_ppm: parsedStampPpm ?? 0,
           transfer_fee_ppm: parsedXferPpm ?? 0,
+          name: feeName.trim() || null,
         });
       } else if (kind === "enable") {
         await allocationsApi.enable(accountId, {
@@ -1049,7 +1051,19 @@ export function AllocActionDialog({
           )}
 
           {kind === "fee_schedule" && (
-            <div className="b10-grid-2">
+            <>
+              <label className="b10-field">
+                <span>模板名称（可选）</span>
+                <input
+                  type="text"
+                  maxLength={64}
+                  placeholder="如 华泰万1免五"
+                  value={feeName}
+                  onChange={(e) => setFeeName(e.target.value)}
+                />
+                <span className="b10-hint">便于在下拉列表中识别不同券商或费率方案；相同费率参数会复用已有模板。</span>
+              </label>
+              <div className="b10-grid-2">
               <label className="b10-field">
                 <span>佣金（万分之几）</span>
                 <input
@@ -1111,6 +1125,7 @@ export function AllocActionDialog({
                 )}
               </label>
             </div>
+            </>
           )}
 
           <div className="b10-grid-2">
