@@ -72,6 +72,9 @@ export function AllocationsView({
     unassignedPos.map((p) => p.last_px_e4),
     2,
   );
+  const [unassignedPosExpanded, setUnassignedPosExpanded] = useState(true);
+  const currentFeeSchedule =
+    data?.fee_ver !== undefined ? feeSchedules.find((fs) => fs.fee_ver === data.fee_ver) : undefined;
 
   return (
     <div className="b10-page">
@@ -93,7 +96,14 @@ export function AllocationsView({
               <Tag tone="default">{data.account_type === "CREDIT" ? "两融账户" : "普通股票账户"}</Tag>
             )}
             {data.account_day && <span className="muted mono">账日 {data.account_day}</span>}
-            {data.fee_ver !== undefined && <span className="muted mono">费率模板 {data.fee_ver}</span>}
+            {data.fee_ver !== undefined && (
+              <span className="muted mono">
+                费率模板{" "}
+                {currentFeeSchedule?.name?.trim()
+                  ? `${currentFeeSchedule.name.trim()} (#${data.fee_ver})`
+                  : data.fee_ver}
+              </span>
+            )}
           </>
         )}
         <span className="spacer" />
@@ -373,44 +383,58 @@ export function AllocationsView({
             </div>
 
             {unassignedPos.length > 0 ? (
-              <div className="b10-table-scroll">
-                <table className="b10-table b10-table-sticky">
-                  <thead>
-                    <tr>
-                      <th>股票代码</th>
-                      <th className="b10-num">总持仓（股）</th>
-                      <th className="b10-num">可卖（股）</th>
-                      <th className="b10-num">今日锁定（股）</th>
-                      <th className="b10-num">最新价（元）</th>
-                      <th className="b10-num">参考市值（元）</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {unassignedPos.map((p) => {
-                      const mvE4 = computePositionMarketValueE4(p.total_qty, p.last_px_e4);
-                      const isMissingOrStale = p.last_px_e4 === null || p.pnl_stale;
-                      return (
-                        <tr key={p.symbol}>
-                          <td className="mono">{p.symbol}</td>
-                          <td className="mono b10-num">{fmtInt(p.total_qty)}</td>
-                          <td className="mono b10-num">{fmtInt(p.sellable_qty)}</td>
-                          <td className="mono b10-num">{fmtInt(p.locked_qty)}</td>
-                          <td className="mono b10-num">
-                            {p.last_px_e4 !== null ? fmtE4(p.last_px_e4, unassignedPxDp) : "—"}
-                            {isMissingOrStale && (
-                              <>
-                                {" "}
-                                <Tag tone="warn">滞后</Tag>
-                              </>
-                            )}
-                          </td>
-                          <td className="mono b10-num">{mvE4 !== null ? fmtE4(mvE4, 2) : "—"}</td>
+              <>
+                <div className="b10-inline-actions" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                  <span className="muted">未归属持仓明细（{unassignedPos.length} 只）</span>
+                  <Button
+                    size="sm"
+                    aria-expanded={unassignedPosExpanded}
+                    onClick={() => setUnassignedPosExpanded((v) => !v)}
+                  >
+                    {unassignedPosExpanded ? "收起持仓" : "展开持仓"}
+                  </Button>
+                </div>
+                {unassignedPosExpanded && (
+                  <div className="b10-table-scroll">
+                    <table className="b10-table b10-table-sticky">
+                      <thead>
+                        <tr>
+                          <th>股票代码</th>
+                          <th className="b10-num">总持仓（股）</th>
+                          <th className="b10-num">可卖（股）</th>
+                          <th className="b10-num">今日锁定（股）</th>
+                          <th className="b10-num">最新价（元）</th>
+                          <th className="b10-num">参考市值（元）</th>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                      </thead>
+                      <tbody>
+                        {unassignedPos.map((p) => {
+                          const mvE4 = computePositionMarketValueE4(p.total_qty, p.last_px_e4);
+                          const isMissingOrStale = p.last_px_e4 === null || p.pnl_stale;
+                          return (
+                            <tr key={p.symbol}>
+                              <td className="mono">{p.symbol}</td>
+                              <td className="mono b10-num">{fmtInt(p.total_qty)}</td>
+                              <td className="mono b10-num">{fmtInt(p.sellable_qty)}</td>
+                              <td className="mono b10-num">{fmtInt(p.locked_qty)}</td>
+                              <td className="mono b10-num">
+                                {p.last_px_e4 !== null ? fmtE4(p.last_px_e4, unassignedPxDp) : "—"}
+                                {isMissingOrStale && (
+                                  <>
+                                    {" "}
+                                    <Tag tone="warn">滞后</Tag>
+                                  </>
+                                )}
+                              </td>
+                              <td className="mono b10-num">{mvE4 !== null ? fmtE4(mvE4, 2) : "—"}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
             ) : (
               <div className="b10-hint">无未归属持仓</div>
             )}

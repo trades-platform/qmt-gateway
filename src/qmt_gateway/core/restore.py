@@ -1218,11 +1218,13 @@ class RestoreManager:
                     )
                 redo_result = {"sid": sid, "action": "none"}
             elif op == "create_fee_schedule":
+                raw_name = params.get("name")
                 fs = reg.get_or_create_fee_schedule(
                     commission_ppm=int(params.get("commission_ppm", 250)),
                     min_commission_e4=int(params.get("min_commission_e4", 50_000)),
                     stamp_duty_ppm=int(params.get("stamp_duty_ppm", 500)),
                     transfer_fee_ppm=int(params.get("transfer_fee_ppm", 10)),
+                    name=raw_name if isinstance(raw_name, str) else None,
                     request_id=req_id,
                     actor=actor,
                 )
@@ -1239,7 +1241,7 @@ class RestoreManager:
                             "actual_fee_ver": fs.fee_ver,
                         },
                     )
-                redo_result = {"fee_ver": fs.fee_ver, "params": fs.params_dict()}
+                redo_result = {"fee_ver": fs.fee_ver, "name": fs.name, "params": fs.params_dict()}
 
         with UnitOfWork(self.db) as uow:
             self._reverify_batch_in_uow(uow, pending)

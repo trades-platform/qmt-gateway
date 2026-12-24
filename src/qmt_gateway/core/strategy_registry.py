@@ -288,6 +288,7 @@ class FeeSchedule:
     min_commission_e4: int = 50_000  # ¥5.0000
     stamp_duty_ppm: int = 500  # sell only
     transfer_fee_ppm: int = 10  # both sides
+    name: str | None = None
 
     def params_dict(self) -> dict[str, int]:
         return {
@@ -302,7 +303,7 @@ class FeeSchedule:
         return canonical_json(self.params_dict())
 
     @classmethod
-    def from_row(cls, fee_ver: int, raw: str) -> FeeSchedule:
+    def from_row(cls, fee_ver: int, raw: str, *, name: str | None = None) -> FeeSchedule:
         obj = json.loads(raw)
         if not isinstance(obj, dict):
             raise ValueError("fee schedule params_json must be a JSON object")
@@ -312,6 +313,7 @@ class FeeSchedule:
             min_commission_e4=int(obj["min_commission_e4"]),
             stamp_duty_ppm=int(obj["stamp_duty_ppm"]),
             transfer_fee_ppm=int(obj["transfer_fee_ppm"]),
+            name=name,
         )
 
 
@@ -1108,10 +1110,10 @@ class StrategyRegistry:
 
         # 1. Load fee schedules
         fee_schedules: dict[int, FeeSchedule] = {}
-        for r in conn.execute("SELECT fee_ver, params_json FROM alloc_fee_schedules"):
+        for r in conn.execute("SELECT fee_ver, params_json, name FROM alloc_fee_schedules"):
             fv = int(r["fee_ver"])
             try:
-                fee_schedules[fv] = FeeSchedule.from_row(fv, str(r["params_json"]))
+                fee_schedules[fv] = FeeSchedule.from_row(fv, str(r["params_json"]), name=r["name"])
             except Exception as exc:
                 return _graph_mismatch(f"alloc_fee_schedules[{fv}] invalid: {exc}")
 
@@ -2910,6 +2912,7 @@ class StrategyRegistry:
         min_commission_e4: int = 50_000,
         stamp_duty_ppm: int = 500,
         transfer_fee_ppm: int = 10,
+        name: str | None = None,
         request_id: str | None = None,
         actor: str = "system",
     ) -> FeeSchedule:
@@ -2921,42 +2924,51 @@ class StrategyRegistry:
             stamp_duty_ppm=stamp_duty_ppm,
             transfer_fee_ppm=transfer_fee_ppm,
         )
-        fs_proto = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm)
+        clean_name = name.strip() if isinstance(name, str) else None
+        if clean_name == "":
+            clean_name = None
+        if clean_name is not None and len(clean_name) > 64:
+            raise GatewayError(E_INVALID_PARAM, "fee schedule name must be <= 64 characters")
+        fs_proto = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm, clean_name)
         pjson = fs_proto.params_json()
         # N5: exclude 'schema' metadata from alloc_requests digest so create_fee_schedule_web retries replay cleanly!
-        req_params = {
+        req_params: dict[str, Any] = {
             "commission_ppm": commission_ppm,
             "min_commission_e4": min_commission_e4,
             "stamp_duty_ppm": stamp_duty_ppm,
             "transfer_fee_ppm": transfer_fee_ppm,
         }
+        if clean_name is not None:
+            req_params["name"] = clean_name
         pdict = fs_proto.params_dict()
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
             row = uow.execute(
-                "SELECT fee_ver FROM alloc_fee_schedules WHERE params_json = ?", (pjson,)
+                "SELECT fee_ver, name FROM alloc_fee_schedules WHERE params_json = ?", (pjson,)
             ).fetchone()
             if row is not None:
                 fv = int(row["fee_ver"])
+                stored_name = str(row["name"]) if row["name"] is not None else None
             else:
                 cur = uow.execute(
-                    "INSERT INTO alloc_fee_schedules(params_json, created_us) VALUES(?, ?)",
-                    (pjson, now_us),
+                    "INSERT INTO alloc_fee_schedules(params_json, name, created_us) VALUES(?, ?, ?)",
+                    (pjson, clean_name, now_us),
                 )
                 assert cur.lastrowid is not None
                 fv = int(cur.lastrowid)
+                stored_name = clean_name
             if request_id is not None:
                 self.record_alloc_request_in_uow(
                     uow,
                     request_id=request_id,
                     op="create_fee_schedule",
                     params=req_params,
-                    result={"fee_ver": fv, "params": pdict},
+                    result={"fee_ver": fv, "name": stored_name, "params": pdict},
                     actor=actor,
                     now_us=now_us,
                 )
             self.stage_publish(uow)
-        return FeeSchedule(fv, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm)
+        return FeeSchedule(fv, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm, stored_name)
 
     def update_alloc_config(
         self,

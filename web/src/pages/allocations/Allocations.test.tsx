@@ -486,6 +486,9 @@ describe("共享账户分账页面与统一弹窗测试", () => {
       params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
     };
     expect(formatFeeScheduleOption(fs)).toBe("模板 1（佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）");
+    expect(formatFeeScheduleOption({ ...fs, name: "华泰万2.5" })).toBe(
+      "华泰万2.5（模板 1：佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）",
+    );
     expect(summarizeUnassignedPositions(SAMPLE_ALLOC.unassigned!.positions).totalMarketValueE4).toBe(72_000_000);
     expect(sumPositiveOwnerCashE4(SAMPLE_ALLOC.owners)).toBe(500_000_000);
     expect(buildOwnerSelectOptions(SAMPLE_ALLOC.owners).map((o) => o.value)).toEqual(["UNASSIGNED", "s1", "s2"]);
@@ -511,5 +514,34 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     });
     expect(exec.succeededNow).toBe(2);
     expect(calls).toEqual(["s1:r-s1", "s3:r-s3"]);
+  });
+
+  it("未归属余量下的持仓列表渲染折叠按钮且顶部展示费率模板名称", () => {
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc1"]}
+        selectedAcc="acc1"
+        onSelectAcc={NOOP}
+        data={SAMPLE_ALLOC}
+        feeSchedules={[
+          {
+            fee_ver: 1,
+            name: "华泰万2.5",
+            params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
+          },
+        ]}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+
+    expect(html).toContain("费率模板 华泰万2.5 (#1)");
+    expect(html).toContain("未归属持仓明细（1 只）");
+    expect(html).toContain("收起持仓");
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain(SAMPLE_ALLOC.unassigned!.positions[0]!.symbol);
   });
 });

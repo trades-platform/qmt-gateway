@@ -727,10 +727,70 @@ export function StrategyConfigDialog({
               </datalist>
             </label>
           </div>
-          <label className="b10-field">
-            <span>授权账户 (allowed_accounts，逗号分隔)</span>
-            <input type="text" value={accountsText} onChange={(e) => setAccountsText(e.target.value)} />
-          </label>
+          <div className="b10-field">
+            <span>授权账户 (allowed_accounts)</span>
+            {availableAccounts.length > 0 ? (
+              <>
+                {selectedAccounts.length > 0 && (
+                  <div className="b10-inline-actions" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                    {selectedAccounts.map((acc) => (
+                      <Tag key={acc} tone="default">
+                        <span className="mono">{acc}</span>{" "}
+                        <button
+                          type="button"
+                          aria-label={`移除授权账户 ${acc}`}
+                          style={{
+                            border: "none",
+                            background: "transparent",
+                            color: "inherit",
+                            cursor: "pointer",
+                            padding: "0 2px",
+                            fontWeight: 600,
+                          }}
+                          onClick={() => {
+                            const next = selectedAccounts.filter((a) => a !== acc);
+                            setAccountsText(next.join(","));
+                          }}
+                        >
+                          ×
+                        </button>
+                      </Tag>
+                    ))}
+                  </div>
+                )}
+                <select
+                  aria-label="选择授权账户"
+                  value=""
+                  disabled={availableAccounts.every((a) => selectedAccounts.includes(a))}
+                  onChange={(e) => {
+                    const picked = e.target.value;
+                    if (!picked || selectedAccounts.includes(picked)) return;
+                    setAccountsText([...selectedAccounts, picked].join(","));
+                  }}
+                >
+                  <option value="">
+                    {availableAccounts.every((a) => selectedAccounts.includes(a))
+                      ? "所有可用账户均已添加"
+                      : "+ 选择添加授权账户..."}
+                  </option>
+                  {availableAccounts
+                    .filter((a) => !selectedAccounts.includes(a))
+                    .map((acc) => (
+                      <option key={acc} value={acc}>
+                        {acc}
+                      </option>
+                    ))}
+                </select>
+              </>
+            ) : (
+              <input
+                type="text"
+                placeholder="暂无已发现账户，可手动输入（逗号分隔）"
+                value={accountsText}
+                onChange={(e) => setAccountsText(e.target.value)}
+              />
+            )}
+          </div>
 
           {mode === "create" && activeSharedAccounts.length > 0 && (
             <div className="panel">

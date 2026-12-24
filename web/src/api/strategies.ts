@@ -203,6 +203,7 @@ export interface StrategyInitialAllocationInput {
 
 export interface FeeScheduleView {
   fee_ver: number;
+  name?: string | null;
   params: {
     commission_ppm: number;
     min_commission_e4: number;
@@ -426,6 +427,7 @@ export const strategiesApi = {
     min_commission_e4: number;
     stamp_duty_ppm: number;
     transfer_fee_ppm: number;
+    name?: string | null;
   }) => request<FeeScheduleView>("POST", "/fee-schedules", body).then((r) => r.data),
 
   logs: (

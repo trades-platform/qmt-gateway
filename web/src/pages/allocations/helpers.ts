@@ -203,7 +203,12 @@ export function ppmToWanLabel(ppm: number): string {
 
 /** 格式化费率模板下拉展示文案。 */
 export function formatFeeScheduleOption(fs: FeeScheduleView): string {
-  return `模板 ${fs.fee_ver}（佣金 ${ppmToWanLabel(fs.params.commission_ppm)} / 最低 ${e4ToYuanInput(fs.params.min_commission_e4)}元 / 印花税 ${ppmToWanLabel(fs.params.stamp_duty_ppm)} / 过户费 ${ppmToWanLabel(fs.params.transfer_fee_ppm)}）`;
+  const detail = `佣金 ${ppmToWanLabel(fs.params.commission_ppm)} / 最低 ${e4ToYuanInput(fs.params.min_commission_e4)}元 / 印花税 ${ppmToWanLabel(fs.params.stamp_duty_ppm)} / 过户费 ${ppmToWanLabel(fs.params.transfer_fee_ppm)}`;
+  const trimmedName = fs.name?.trim();
+  if (trimmedName) {
+    return `${trimmedName}（模板 ${fs.fee_ver}：${detail}）`;
+  }
+  return `模板 ${fs.fee_ver}（${detail}）`;
 }
 
 /** e4 安全整数 → 可编辑元字符串（纯整数运算，去尾零）。 */

@@ -270,6 +270,7 @@ CREATE UNIQUE INDEX ux_mappings_active_phys ON account_mappings(agent_id, broker
 CREATE TABLE alloc_fee_schedules (
   fee_ver    INTEGER PRIMARY KEY AUTOINCREMENT,
   params_json TEXT NOT NULL UNIQUE,
+  name       TEXT,
   created_us INTEGER NOT NULL
 );
 

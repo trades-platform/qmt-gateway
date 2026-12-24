@@ -611,10 +611,10 @@ class AllocationEngine:
         if cached is not None:
             return cached
         c = conn if conn is not None else self.db.conn
-        row = c.execute("SELECT params_json FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone()
+        row = c.execute("SELECT params_json, name FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone()
         if row is None:
             return None
-        sched = FeeSchedule.from_row(fee_ver, str(row[0]))
+        sched = FeeSchedule.from_row(fee_ver, str(row[0]), name=row[1])
         self._fee_schedules[fee_ver] = sched
         return sched
 
