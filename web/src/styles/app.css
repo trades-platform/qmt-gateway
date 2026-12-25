@@ -236,8 +236,10 @@ button:disabled {
   word-break: break-word;
 }
 
-/* SideNav 56px 图标轨，hover 展开 200px */
+/* SideNav 56px 图标轨，仅通过底部按钮手动切换展开 200px */
 .sidenav {
+  display: flex;
+  flex-direction: column;
   width: 56px;
   flex: none;
   background: var(--panel);
@@ -245,8 +247,14 @@ button:disabled {
   overflow: hidden;
   transition: width 120ms ease-out;
 }
-.sidenav:hover {
+.sidenav.expanded {
   width: 200px;
+}
+.sidenav-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 .sidenav-item {
   display: flex;
@@ -263,6 +271,10 @@ button:disabled {
   text-align: center;
   flex: none;
 }
+.sidenav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .sidenav-item.active {
   color: var(--fg);
   border-left-color: var(--accent);
@@ -270,6 +282,94 @@ button:disabled {
 }
 .sidenav-item:hover {
   color: var(--fg);
+}
+.sidenav-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+}
+.sidenav.expanded .sidenav-footer {
+  justify-content: space-between;
+  padding: 8px 10px;
+}
+.sidenav-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--bg);
+  color: var(--fg2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.sidenav-action:hover {
+  border-color: var(--fg2);
+  color: var(--fg);
+}
+.sidenav-action:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.sidenav-action .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+.sidenav-settings-btn {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  padding: 0 10px;
+}
+.sidenav-toggle-btn {
+  width: 34px;
+  padding: 0;
+  flex: none;
+}
+
+/* 系统设置弹窗（预留网站系统级配置入口） */
+.settings-section-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+.settings-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.settings-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.settings-section-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg2);
 }
 
 /* ---------- 自研原子组件 ---------- */
