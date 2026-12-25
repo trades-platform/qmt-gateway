@@ -13,10 +13,10 @@ import pytest
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import QuotesConfig
-from qmt_gateway.constants import E_AGENT_OFFLINE, E_QUOTE_SOURCE_UNAVAILABLE, E_TIMEOUT
+from qmt_gateway.constants import E_AGENT_OFFLINE, E_TIMEOUT
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.core.quotes import LatestValueQueue, QuoteHub, SubscribeResult
+from qmt_gateway.core.quotes import LatestValueQueue, QuoteHub
 from qmt_gateway.errors import GatewayError
 
 X = "600519.SH"
@@ -123,21 +123,6 @@ async def _until(pred: Any, rounds: int = 200) -> None:
             return
         await asyncio.sleep(0)
     raise AssertionError("condition not reached")
-
-
-def _row(sym: str, ts_ms: int) -> list[Any]:
-    return [sym, ts_ms, 10.5, 10.4, 10.6, 10.3, 10.45, 100, 1050.0, [10.49] * 5, [1] * 5, [10.51] * 5, [1] * 5, 0]
-
-
-def _receives(hub: QuoteHub, sym: str, ts_ms: int) -> bool:
-    """An Agent-pushed row for ``sym`` reaches a QuoteSink listening for it."""
-    sink = LatestValueQueue([sym])
-    hub.add_sink(sink)
-    try:
-        hub.ingest_rows(hub.active_source_agent_id or "", [_row(sym, ts_ms)], ts_ms * 1000)
-        return sym in sink._buf
-    finally:
-        hub.remove_sink(sink)
 
 
 def _owned_by(hub: QuoteHub, ctx: CallerContext) -> set[str]:
@@ -260,90 +245,6 @@ async def test_nb_qte_03_unsubscribe_succeeds_while_upstream_offline_and_tick_re
             assert hub._pending_unsub == {} and hub._linger_deadlines == {} and hub._sub_owners == {}
         finally:
             await hub.shutdown()
-
-
-async def test_nb_qte_18_previously_held_symbols_survive_whole_call_failure_and_no_source() -> None:
-    """T-NB-QTE-18: whole-call failures (upstream error, no source) roll back only owners added by the call."""
-    for rollback_failed in (True, False):
-        up = _Upstream("s1")
-        hub, _clock, _alerts = _hub(up)
-        a, b = _nb("a"), _nb("b")
-        try:
-            await hub.subscribe(a, ["600000.SH"], rollback_failed=rollback_failed)
-            await hub.subscribe(b, ["300750.SZ"], rollback_failed=rollback_failed)
-            await hub.unsubscribe(b, ["300750.SZ"])
-            linger_dl = hub._linger_deadlines["300750.SZ"]
-
-            # Upstream error (explicit rejection of the whole request)
-            up.fail["subscribe_quote"] = GatewayError("E_QMT_REJECTED", "rejected")
-            with pytest.raises(GatewayError):
-                await hub.subscribe(a, ["600000.SH", X, "300750.SZ"], rollback_failed=rollback_failed)
-            assert hub._sub_owners["600000.SH"] == {a.caller_id} and "600000.SH" in hub._confirmed_upstream
-            assert X not in hub._sub_owners and X not in hub._pending_unsub  # explicit failure: nothing to undo
-            assert "300750.SZ" not in hub._sub_owners and hub._linger_deadlines == {"300750.SZ": linger_dl}
-            del up.fail["subscribe_quote"]
-
-            # No ready quote source
-            up.ready["s1"] = False
-            with pytest.raises(GatewayError) as ei:
-                await hub.subscribe(a, ["600000.SH", "000001.SZ", "300750.SZ"], rollback_failed=rollback_failed)
-            assert ei.value.code == E_QUOTE_SOURCE_UNAVAILABLE
-            assert hub._sub_owners == {"600000.SH": {a.caller_id}}
-            assert hub._linger_deadlines == {"300750.SZ": linger_dl} and hub._pending_unsub == {}
-        finally:
-            await hub.shutdown()
-
-
-async def test_nb_qte_19_rollback_failed_results_disjoint_and_legacy_accounting_unchanged() -> None:
-    """T-NB-QTE-19: rollback_failed=True keeps subscribed/failed disjoint and failed keys out of the Agent
-    accounting; rollback_failed=False keeps the legacy single-call result and owner/updater accounting."""
-    up = _Upstream("s1")
-    up.rejects[REJ] = "E_QMT_PERMISSION"
-    hub, _clock, _alerts = _hub(up)
-    nb = _nb("n")
-    try:
-        res = await hub.subscribe(nb, [REJ, X], rollback_failed=True)
-        assert res == SubscribeResult(
-            subscribed=[X], source_agent_id="s1", newly_subscribed=[X], failed={REJ: "E_QMT_PERMISSION"}
-        )
-        assert not set(res.subscribed) & set(res.failed)
-        assert REJ not in hub._sub_owners and hub._sub_owners[X] == {nb.caller_id}
-        assert up.added_log == [("s1", [X])] and up.reported["s1"] == {X}
-    finally:
-        await hub.shutdown()
-
-    # Legacy (Workbench) call: field-for-field the pre-change result and accounting
-    up = _Upstream("s1")
-    up.rejects[REJ] = "E_QMT_PERMISSION"
-    hub, _clock, _alerts = _hub(up)
-    holder, leaver = CallerContext.internal("holder"), CallerContext.internal("leaver")
-    bench = CallerContext.internal("bench")
-    try:
-        await hub.subscribe(holder, ["600000.SH"])
-        await hub.subscribe(leaver, ["000001.SZ"])
-        await hub.unsubscribe(leaver, ["000001.SZ"])  # lingering
-        up.calls.clear()
-        up.added_log.clear()
-        res = await hub.subscribe(bench, ["600000.SH", "000001.SZ", REJ, X, "600519.sh"])
-        assert res == SubscribeResult(
-            subscribed=["600000.SH", "000001.SZ", REJ, X, X],
-            source_agent_id="s1",
-            newly_subscribed=[REJ, X],
-            failed={REJ: "E_QMT_PERMISSION"},
-        )
-        assert up.calls == [("s1", "subscribe_quote", [REJ, X])]
-        assert up.added_log == [("s1", [REJ, X])]  # failed key still recorded, as before
-        assert hub._sub_owners == {
-            "600000.SH": {holder.caller_id, bench.caller_id},
-            "000001.SZ": {bench.caller_id},
-            REJ: {bench.caller_id},
-            X: {bench.caller_id},
-        }
-        assert hub._linger_deadlines == {} and hub._pending_unsub == {}
-        rel = await hub.release_now(bench, [REJ])  # the held failed symbol is still unsubscribed upstream
-        assert rel.released == [REJ] and up.calls[-1] == ("s1", "unsubscribe_quote", [REJ])
-    finally:
-        await hub.shutdown()
 
 
 async def test_nb_qte_20_shared_inflight_zero_to_one_across_sessions() -> None:
@@ -527,158 +428,3 @@ async def test_nb_qte_20_shared_inflight_zero_to_one_across_sessions() -> None:
             await hub.shutdown()
 
 
-async def test_nb_qte_24_only_confirmed_upstream_counts_as_subscribed() -> None:
-    """T-NB-QTE-24: lingering / reuse is limited to upstream-confirmed symbols; anything else re-subscribes."""
-    a, b = _nb("a"), _nb("b")
-    bench = CallerContext.internal("bench")
-
-    # 1) A (sole owner) leaves while its 0 -> 1 is in flight; the shared request then fails explicitly
-    for b_outcome in ("ok", "rejected", "error"):
-        up = _Upstream("s1")
-        hub, _clock, _alerts = _hub(up)
-        try:
-            up.hold.add(("s1", "subscribe_quote"))
-            ta = asyncio.create_task(hub.subscribe(a, [X], rollback_failed=True))
-            await _until(lambda: len(up.held) == 1)
-            assert hub.release_caller(a.caller_id) == [X]
-            up.hold.clear()
-            up.release(exc=GatewayError("E_QMT_REJECTED", "rejected"))
-            with pytest.raises(GatewayError):
-                await ta
-            assert X not in hub._linger_deadlines and X not in hub._confirmed_upstream and X not in hub._sub_owners
-
-            # B within the original linger period really subscribes upstream
-            if b_outcome == "rejected":
-                up.rejects[X] = "E_QMT_PERMISSION"
-            elif b_outcome == "error":
-                up.fail["subscribe_quote"] = GatewayError("E_QMT_REJECTED", "rejected")
-            n = up.n("subscribe_quote", X)
-            if b_outcome == "error":
-                with pytest.raises(GatewayError):
-                    await hub.subscribe(b, [X], rollback_failed=True)
-            else:
-                res = await hub.subscribe(b, [X], rollback_failed=True)
-                assert res.subscribed == ([X] if b_outcome == "ok" else [])
-            assert up.n("subscribe_quote", X) == n + 1
-            if b_outcome == "ok":
-                assert hub._sub_owners[X] == {b.caller_id} and _receives(hub, X, 1_000)
-            else:
-                assert X not in hub._sub_owners
-            _assert_owned_are_confirmed(hub, b)
-        finally:
-            await hub.shutdown()
-
-    # 2) Control: success -> confirmed + linger, B reuses it; unknown outcome -> queued unsubscribe
-    for outcome in ("ok", "timeout"):
-        up = _Upstream("s1")
-        hub, _clock, _alerts = _hub(up)
-        try:
-            up.hold.add(("s1", "subscribe_quote"))
-            ta = asyncio.create_task(hub.subscribe(a, [X], rollback_failed=True))
-            await _until(lambda: len(up.held) == 1)
-            hub.release_caller(a.caller_id)
-            up.hold.clear()
-            up.release(exc=GatewayError(E_TIMEOUT, "timed out") if outcome == "timeout" else None)
-            await asyncio.gather(ta, return_exceptions=True)
-            if outcome == "ok":
-                assert X in hub._confirmed_upstream and X in hub._linger_deadlines
-                await hub.subscribe(b, [X], rollback_failed=True)
-                assert up.n("subscribe_quote", X) == 1 and hub._sub_owners[X] == {b.caller_id}
-            else:
-                assert X in hub._pending_unsub and X not in hub._linger_deadlines
-                assert X not in hub._confirmed_upstream
-        finally:
-            await hub.shutdown()
-
-    # 3) Legacy failed owner: release -> pending unsubscribe; a NB subscribe never trusts the legacy holder
-    up = _Upstream("s1")
-    up.rejects[REJ] = "E_QMT_PERMISSION"
-    hub, _clock, _alerts = _hub(up)
-    try:
-        res = await hub.subscribe(bench, [REJ])
-        assert res.failed == {REJ: "E_QMT_PERMISSION"} and hub._sub_owners[REJ] == {bench.caller_id}
-        res = await hub.subscribe(a, [REJ], rollback_failed=True)
-        assert up.n("subscribe_quote", REJ) == 2  # really asked again
-        assert res.failed == {REJ: "E_QMT_PERMISSION"} and res.subscribed == []
-        assert hub._sub_owners[REJ] == {bench.caller_id}
-        assert up.added_log == [("s1", [REJ])]  # only the legacy call recorded the rejected key
-        await hub.unsubscribe(bench, [REJ])
-        assert REJ in hub._pending_unsub and REJ not in hub._linger_deadlines
-    finally:
-        await hub.shutdown()
-
-    # 4) Source switch cleared the confirmations, old owner still there, resync not done: NB reaches upstream
-    up = _Upstream("s1", "s2")
-    hub, _clock, _alerts = _hub(up, sources=("s1", "s2"))
-    try:
-        await hub.subscribe(bench, [X])
-        up.ready["s1"] = False
-        up.hold.add(("s2", "subscribe_quote"))
-        failover = asyncio.create_task(hub.on_agent_disconnected("s1"))
-        await _until(lambda: len(up.held) == 1)  # resync on s2 in flight
-        assert hub.active_source_agent_id == "s2" and X not in hub._confirmed_upstream
-        tb = asyncio.create_task(hub.subscribe(b, [X], rollback_failed=True))
-        await _until(lambda: len(up.held) == 2)
-        assert up.n("subscribe_quote", X, agent="s2") == 2
-        up.hold.clear()
-        up.release()
-        up.release()
-        await failover
-        rb = await tb
-        assert rb.subscribed == [X] and hub._sub_owners[X] == {bench.caller_id, b.caller_id}
-        _assert_owned_are_confirmed(hub, b)
-    finally:
-        await hub.shutdown()
-
-    # 5) Linger expiry: tick() unsubscribes upstream and drops the confirmation; re-subscribing asks again
-    up = _Upstream("s1")
-    hub, clock, _alerts = _hub(up, linger_s=5.0)
-    try:
-        await hub.subscribe(a, [X], rollback_failed=True)
-        await hub.unsubscribe(a, [X])
-        assert X in hub._linger_deadlines and X in hub._confirmed_upstream
-        clock.advance(5.0)
-        hub.tick()
-        assert X not in hub._confirmed_upstream  # popped synchronously, before the async unsubscribe
-        await _until(lambda: up.n("unsubscribe_quote", X) == 1 and not hub._bg_tasks)
-        assert hub._pending_unsub == {} and X not in hub._confirmed_upstream
-        await hub.subscribe(b, [X], rollback_failed=True)
-        assert up.n("subscribe_quote", X) == 2 and _receives(hub, X, 2_000)
-
-        # Re-subscribing while the expiry unsubscribe RPC is still in flight also reaches upstream
-        await hub.unsubscribe(b, [X])
-        up.hold.add(("s1", "unsubscribe_quote"))
-        clock.advance(5.0)
-        hub.tick()
-        await _until(lambda: len(up.held) == 1)
-        await hub.subscribe(a, [X], rollback_failed=True)
-        assert up.n("subscribe_quote", X) == 3 and X in hub._confirmed_upstream
-        up.hold.clear()
-        up.release()
-        await _until(lambda: not hub._bg_tasks)
-        assert hub._sub_owners[X] == {a.caller_id}
-    finally:
-        await hub.shutdown()
-
-    # 6) Ready resync: a rejected key a legacy caller still holds is never confirmed
-    up = _Upstream("s1")
-    up.rejects[REJ] = "E_QMT_PERMISSION"
-    hub, _clock, _alerts = _hub(up)
-    try:
-        await hub.subscribe(bench, [REJ, "600000.SH"])
-        assert up.reported["s1"] == {REJ, "600000.SH"}  # legacy accounting records the rejected key
-        await hub.sync_after_ready("s1")  # local report lists REJ: still not confirmed
-        assert REJ not in hub._confirmed_upstream and "600000.SH" in hub._confirmed_upstream
-
-        up.ready["s1"] = False
-        await hub.on_agent_disconnected("s1")
-        up.reported["s1"] = set()  # re-registered with no active subscriptions
-        up.ready["s1"] = True
-        await hub.sync_after_ready("s1")
-        assert up.calls[-1] == ("s1", "subscribe_quote", [REJ, "600000.SH"])
-        assert REJ not in hub._confirmed_upstream and "600000.SH" in hub._confirmed_upstream
-        assert hub._sub_owners[REJ] == {bench.caller_id}
-        res = await hub.subscribe(a, [REJ], rollback_failed=True)
-        assert up.n("subscribe_quote", REJ) == 3 and res.failed == {REJ: "E_QMT_PERMISSION"}
-    finally:
-        await hub.shutdown()

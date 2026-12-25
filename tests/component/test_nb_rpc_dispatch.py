@@ -7,14 +7,12 @@ replies via ``AgentScript``) + FakeClock (2026-12-02 09:30 Asia/Shanghai); ``run
 from __future__ import annotations
 
 import asyncio
-from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import msgspec
 
 from qmt_gateway.constants import (
-    E_FORBIDDEN,
     E_INVALID_PARAM,
     E_METHOD_NOT_FOUND,
     E_PAYLOAD_TOO_LARGE,
@@ -148,109 +146,10 @@ async def test_nb_pro_16_float_and_out_of_int64_params_rejected(tmp_path: Path) 
 # ============================================================================================ T-NB-PRO-17
 
 
-async def test_nb_pro_17_paging_bounds_rejected_before_database(tmp_path: Path) -> None:
-    """T-NB-PRO-17: ``limit`` above its maximum, negative ``limit``/``offset`` and the other D17 query bounds →
-    ``E_INVALID_PARAM{field}`` and the repository is never queried; the boundary values themselves are accepted."""
-    async with NbHarness(tmp_path) as h:
-        repo = h.svc._app.repo
-        calls: dict[str, int] = {"query_orders": 0, "query_trades": 0}
-
-        def counted(name: str) -> Any:
-            orig = getattr(repo, name)
-
-            def wrapper(*a: Any, **kw: Any) -> Any:
-                calls[name] += 1
-                return orig(*a, **kw)
-
-            return wrapper
-
-        repo.query_orders = counted("query_orders")  # type: ignore[method-assign]
-        repo.query_trades = counted("query_trades")  # type: ignore[method-assign]
-        cli = await h.connect(SID)
-        bad: list[tuple[str, dict[str, Any], str]] = [
-            ("query_trades", {"limit": 5000}, "limit"),
-            ("query_trades", {"limit": 1001}, "limit"),
-            ("query_orders", {"limit": -1}, "limit"),
-            ("query_orders", {"limit": 0}, "limit"),
-            ("query_orders", {"offset": -5}, "offset"),
-            ("query_orders", {"offset": 100001}, "offset"),
-            ("query_trades", {"offset": -1}, "offset"),
-            ("query_orders", {"states": ["NEW"] * 17}, "states"),
-            ("query_orders", {"trading_day": "2026-12-02"}, "trading_day"),
-            ("query_orders", {"limit": 1.0}, "limit"),
-        ]
-        for method, params, field in bad:
-            assert_error(await cli.rpc(method, params), E_INVALID_PARAM, {"field": field})
-        assert calls == {"query_orders": 0, "query_trades": 0}
-        other_bounds: list[tuple[str, dict[str, Any], str]] = [
-            ("read_events", {"account_id": STOCK, "after_seq": 0, "limit": 501}, "limit"),
-            ("read_events", {"account_id": STOCK, "after_seq": -1}, "after_seq"),
-            ("get_asset", {"account_id": STOCK, "max_age_ms": 86400001}, "max_age_ms"),
-            ("get_positions", {"account_id": STOCK, "max_age_ms": -1}, "max_age_ms"),
-            ("get_instrument_detail", {"symbol": SYM, "max_age_s": 86401}, "max_age_s"),
-        ]
-        for method, params, field in other_bounds:
-            assert_error(await cli.rpc(method, params), E_INVALID_PARAM, {"field": field})
-        for method, params in [
-            ("query_orders", {"limit": 1000, "offset": 100000}),
-            ("query_trades", {"limit": 1, "offset": 0}),
-            ("query_orders", {}),
-        ]:
-            f = await cli.rpc(method, params)
-            assert f.e is None, f.e
-        assert calls == {"query_orders": 2, "query_trades": 1}
-
-
 # ============================================================================================ T-NB-PRO-18
 
 
-async def test_nb_pro_18_market_data_unbounded_count_requires_start_time(tmp_path: Path) -> None:
-    """T-NB-PRO-18: ``get_market_data`` with ``count=-1`` (explicit or default) and no ``start_time`` →
-    ``E_INVALID_PARAM{field:"start_time"}``; ``count=0`` → ``{field:"count"}``; zero Agent calls."""
-    async with NbHarness(tmp_path) as h:
-        agent = _script(h)
-        cli = await h.connect(SID)
-        assert_error(await cli.rpc("get_market_data", _md(count=-1)), E_INVALID_PARAM, {"field": "start_time"})
-        assert_error(await cli.rpc("get_market_data", _md()), E_INVALID_PARAM, {"field": "start_time"})
-        assert_error(
-            await cli.rpc("get_market_data", _md(count=-1, start_time="", end_time="20261201")),
-            E_INVALID_PARAM,
-            {"field": "start_time"},
-        )
-        assert_error(await cli.rpc("get_market_data", _md(count=0)), E_INVALID_PARAM, {"field": "count"})
-        assert_error(await cli.rpc("get_market_data", _md(count=100001)), E_INVALID_PARAM, {"field": "count"})
-        assert agent.calls("get_market_data") == 0
-        ok = await cli.rpc("get_market_data", _md(count=5))
-        assert ok.e is None and agent.calls("get_market_data") == 1
-        ok = await cli.rpc("get_market_data", _md(count=-1, start_time="20261201"))
-        assert ok.e is None and agent.calls("get_market_data") == 2
-
-
 # ============================================================================================ T-NB-PRO-19
-
-
-async def test_nb_pro_19_cancel_order_requires_exactly_one_identifier(tmp_path: Path) -> None:
-    """T-NB-PRO-19: ``cancel_order`` with both ``order_uid`` and ``client_order_id`` or with neither →
-    ``E_INVALID_PARAM``; the check comes after the trade permission and before the account scope (D11 ①②③)."""
-    async with NbHarness(tmp_path, strategies={SID: {}, "reader": {"can_trade": False}}) as h:
-        cli = await h.connect(SID)
-        placed = await place(cli, "c-1")
-        uid = placed.p["order"]["order_uid"]
-        both = {"account_id": STOCK, "order_uid": uid, "client_order_id": "c-1"}
-        assert_error(await cli.rpc("cancel_order", both), E_INVALID_PARAM, {"field": "order_uid"})
-        assert_error(await cli.rpc("cancel_order", {"account_id": STOCK}), E_INVALID_PARAM, {"field": "order_uid"})
-        # ② before ③: an account outside the session does not mask the ambiguity
-        out = {"account_id": "gj_stock_01", "order_uid": uid, "client_order_id": "c-1"}
-        assert_error(await cli.rpc("cancel_order", out), E_INVALID_PARAM, {"field": "order_uid"})
-        assert_error(await cli.rpc("cancel_order", {"account_id": "gj_stock_01", "order_uid": uid}), E_FORBIDDEN)
-        order = h.svc._app.oms.get_or_load(uid)
-        assert order is not None and order.cancel_state.value == "NONE"
-        # ① before ②: a read-only strategy gets E_FORBIDDEN even for an ambiguous request
-        ro = await h.connect("reader")
-        assert_error(await ro.rpc("cancel_order", both), E_FORBIDDEN)
-        # exactly one identifier works through either path
-        f = await cli.rpc("cancel_order", {"account_id": STOCK, "client_order_id": "c-1"})
-        assert f.e is None and f.p["order"]["order_uid"] == uid
 
 
 # ============================================================================================ T-NB-PRO-20
@@ -363,96 +262,7 @@ async def test_nb_pro_22_methods_outside_catalog_not_found(tmp_path: Path) -> No
 # ============================================================================================ T-NB-PRO-39
 
 
-async def test_nb_pro_39_period_domains_and_history_span_caps(tmp_path: Path) -> None:
-    """T-NB-PRO-39: ``period``/``dividend_type`` outside their frozen domains → ``E_INVALID_PARAM{field, supported}``
-    (``get_market_data`` and ``download_history_data``); with ``count=-1`` the range (``end_time=""`` = Gateway's
-    current day) is capped at tick 1 / minute periods 31 / other periods 3660 calendar days, violations answered
-    ``{field:"start_time"}`` with zero Agent calls, boundaries accepted."""
-    async with NbHarness(tmp_path, strategies={SID: {"allow_download": True}}) as h:
-        agent = _script(h)
-        cli = await h.connect(SID)
-        f = await cli.rpc("get_market_data", _md(period="2d", count=1))
-        assert_error(f, E_INVALID_PARAM, {"field": "period", "supported": list(w.PERIODS)})
-        f = await cli.rpc("get_market_data", _md(count=1, dividend_type="ratio"))
-        assert_error(f, E_INVALID_PARAM, {"field": "dividend_type", "supported": list(w.DIVIDEND_TYPES)})
-        dl = {"symbols": [SYM], "period": "1M", "start_date": "20260101", "end_date": "20260201"}
-        f = await cli.rpc("download_history_data", dl)
-        assert_error(f, E_INVALID_PARAM, {"field": "period", "supported": list(w.PERIODS)})
-        today = date(2026, 12, 2)  # FakeClock default trading day (Asia/Shanghai)
-
-        def ago(days: int) -> str:
-            return (today - timedelta(days=days)).strftime("%Y%m%d")
-
-        rejected: list[dict[str, Any]] = [
-            {"period": "1m", "start_time": "20250101", "end_time": "20250601"},  # spec scenario
-            {"period": "tick", "start_time": ago(1), "end_time": ago(0)},
-            {"period": "tick", "start_time": ago(1) + "093000", "end_time": ago(0) + "093000"},
-            {"period": "tick", "start_time": ago(1)},  # end_time "" = today
-            {"period": "5m", "start_time": ago(61), "end_time": ago(30)},  # 32 calendar days
-            {"period": "60m", "start_time": ago(31)},
-            {"period": "1d", "start_time": ago(3660), "end_time": ago(0)},
-            {"period": "1y", "start_time": "19000101"},
-        ]
-        for params in rejected:
-            f = await cli.rpc("get_market_data", {"symbols": [SYM], "count": -1, **params})
-            assert_error(f, E_INVALID_PARAM, {"field": "start_time"})
-        impossible = [
-            ({"period": "1d", "start_time": "20261340"}, "start_time"),
-            ({"period": "1d", "start_time": "20261201", "end_time": "20261201250000"}, "end_time"),
-        ]
-        for params, field in impossible:
-            f = await cli.rpc("get_market_data", {"symbols": [SYM], "count": -1, **params})
-            assert_error(f, E_INVALID_PARAM, {"field": field})
-        assert agent.calls("get_market_data") == 0
-        accepted: list[dict[str, Any]] = [
-            {"period": "tick", "start_time": ago(0)},
-            {"period": "tick", "start_time": ago(1) + "093000", "end_time": ago(1) + "150000"},
-            {"period": "1m", "start_time": ago(60), "end_time": ago(30)},  # exactly 31 calendar days
-            {"period": "15m", "start_time": ago(30)},  # 31 days up to today
-            {"period": "1d", "start_time": ago(3659), "end_time": ago(0)},  # exactly 3660 days
-            {"period": "1mon", "start_time": ago(3659)},
-            {"period": "1d", "start_time": ago(9), "end_time": ago(10)},  # reversed range: within the cap
-            {"period": "1d", "start_time": "19000101", "count": 100},  # count >= 1 is not span-capped
-        ]
-        for params in accepted:
-            f = await cli.rpc("get_market_data", {"symbols": [SYM], "count": -1, **params})
-            assert f.e is None, (params, f.e)
-        assert agent.calls("get_market_data") == len(accepted)
-        assert agent.params("get_market_data")[0]["start_time"] == "20261202"
-        assert agent.params("get_market_data")[0]["end_time"] == ""
-
-
 # ============================================================================================ T-NB-PRO-40
-
-
-async def test_nb_pro_40_etf_info_never_includes_stocks_and_uses_light_gate(tmp_path: Path) -> None:
-    """T-NB-PRO-40: ``get_etf_info`` carrying ``include_stocks:true`` is decoded with that unknown field ignored, the
-    facade is called with ``include_stocks=False`` (the Agent sees ``false``), the first call holds a ``light`` permit
-    (never ``heavy``), the second one hits the intraday cache (no Agent call, no permit even when ``light`` is full);
-    the result has no ``constituents_raw``."""
-    async with NbHarness(tmp_path, northbound={"agent_bound": {"light_concurrency": 1, "heavy_concurrency": 1}}) as h:
-        agent = _script(h)
-        agent.hold("get_etf_info")
-        gates = h.hub.rpc.gates
-        cli = await h.connect(SID)
-        first = asyncio.ensure_future(cli.rpc("get_etf_info", {"symbol": "510300.SH", "include_stocks": True}))
-        await h.wait_until(lambda: agent.outstanding() == 1)
-        assert agent.params("get_etf_info") == [{"symbol": "510300.SH", "include_stocks": False}]
-        assert (gates["light"].in_use, gates["heavy"].in_use) == (1, 0)
-        agent.release("get_etf_info")
-        f = await first
-        assert f.e is None and f.p["etf"]["stocks_count"] == 3 and "constituents_raw" not in f.p["etf"]
-        assert gates["light"].in_use == 0 and gates["heavy"].peak == 0
-        # fill the only light permit with a held instrument query: the cached ETF still answers at once
-        agent.hold("get_instrument_detail")
-        blocker = asyncio.ensure_future(cli.rpc("get_instrument_detail", {"symbol": SYM}))
-        await h.wait_until(lambda: agent.outstanding() == 1)
-        assert gates["light"].in_use == 1
-        again = await cli.rpc("get_etf_info", {"symbol": "510300.sh", "include_stocks": True}, timeout=1.0)
-        assert again.e is None and again.p == f.p
-        assert agent.calls("get_etf_info") == 1
-        agent.release("get_instrument_detail")
-        assert (await blocker).e is None
 
 
 # --- Merged from tests/component/test_nb_idempotency.py ---

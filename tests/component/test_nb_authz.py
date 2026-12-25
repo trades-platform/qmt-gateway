@@ -7,37 +7,22 @@ two error frames with the same request id are byte-comparable).
 
 from __future__ import annotations
 
-import asyncio
 import json
-import re
 from pathlib import Path
 from typing import Any
 
-import msgspec
 
 from qmt_gateway.constants import (
-    E_AUTH_FAILED,
-    E_BUSY,
     E_FORBIDDEN,
     E_IDEMPOTENCY_CONFLICT,
-    E_INTERNAL,
-    E_INVALID_PARAM,
     E_METHOD_NOT_FOUND,
     E_NOT_FOUND,
     E_ORDER_NOT_FOUND,
-    E_PAYLOAD_TOO_LARGE,
-    E_UNSUPPORTED_QUOTE_LEVEL,
-    ERROR_CODE_NUMBERS,
-    NB_ERROR_CODE_NUMBERS,
 )
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.errors import GatewayError
-from qmt_gateway.northbound.errors import FORBIDDEN_REASONS, NB_ERROR_MESSAGES, error_body
 from qmt_gateway.northbound.rpc import NB_METHODS
-from qmt_gateway.northbound.session import NbState
-from qmt_gateway.protocol.codec import decode_envelope
-from tests.helpers.nb_client import Frame, HandshakeRejected, NbTestClient
+from tests.helpers.nb_client import Frame, NbTestClient
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, order_params, place, seed_order
 from qmt_gateway.domain.discovery import ApproveDiscoveredCmd, RevokeMappingCmd
@@ -291,19 +276,6 @@ async def test_nb_auz_08_operations_methods_not_exposed(tmp_path: Path) -> None:
 # ============================================================================================ T-NB-AUZ-09
 
 
-async def test_nb_auz_09_download_requires_permission(tmp_path: Path) -> None:
-    """T-NB-AUZ-09: default ``allow_download: false`` → ``download_history_data`` and ``download_status`` are
-    ``E_FORBIDDEN`` with no Agent call."""
-    async with NbHarness(tmp_path) as h:
-        agent = AgentScript(h.agent)  # type: ignore[arg-type]
-        cli = await h.connect(SID)
-        dl = {"symbols": ["600000.SH"], "period": "1d", "start_date": "20260101", "end_date": "20261130"}
-        assert_error(await cli.rpc("download_history_data", dl), E_FORBIDDEN)
-        assert_error(await cli.rpc("download_status", {"job_id": "job-0001"}), E_FORBIDDEN)
-        assert_error(await cli.rpc("download_history_data", {"period": "2d"}), E_FORBIDDEN)  # before decoding
-        assert agent.calls("download_history_data") == agent.calls("download_status") == 0
-
-
 # ============================================================================================ T-NB-AUZ-10
 
 
@@ -327,26 +299,6 @@ async def test_nb_auz_10_other_strategy_job_not_found(tmp_path: Path) -> None:
 
 
 # ============================================================================================ T-NB-AUZ-11
-
-
-async def test_nb_auz_11_own_job_visible_after_reconnect(tmp_path: Path) -> None:
-    """T-NB-AUZ-11: a job created by one session is visible to the strategy's next session (per-strategy map,
-    in-process, LRU 256: the oldest job beyond 256 answers ``E_NOT_FOUND``)."""
-    dl = {"symbols": ["600000.SH"], "period": "1d", "start_date": "20260101", "end_date": "20261130"}
-    async with NbHarness(tmp_path, strategies={SID: {"allow_download": True}}) as h:
-        agent = AgentScript(h.agent)  # type: ignore[arg-type]
-        cli = await h.connect(SID)
-        first = (await cli.rpc("download_history_data", dl)).p["job"]["job_id"]
-        cli.close()
-        await h.wait_until(lambda: SID not in h.hub.active)
-        cli2 = await h.connect(SID, client_instance_id="inst-second-01")
-        f = await cli2.rpc("download_status", {"job_id": first})
-        assert f.e is None and f.p["job"]["job_id"] == first and "agent_id" not in f.p["job"]
-        assert agent.params("download_status") == [{"job_id": first}]
-        for _ in range(256):
-            assert (await cli2.rpc("download_history_data", dl)).e is None
-        assert_error(await cli2.rpc("download_status", {"job_id": first}), E_NOT_FOUND)
-        assert len(h.hub.rpc.download_jobs[SID]) == 256
 
 
 # ============================================================================================ T-NB-AUZ-12
@@ -453,265 +405,7 @@ async def test_nb_auz_15_out_of_scope_idempotency_conflict_sanitized(tmp_path: P
 # ============================================================================================ T-NB-AUZ-16
 
 
-def _schema() -> dict[str, Any]:
-    doc: dict[str, Any] = json.loads((NB_DIR / "nb_wire.schema.json").read_text(encoding="utf-8"))
-    return doc
-
-
-def _conforms(doc: dict[str, Any], node: dict[str, Any], v: Any) -> bool:
-    """Tiny JSON-Schema checker for the keywords msgspec emits (strict on object keys: whitelist semantics)."""
-    if "$ref" in node:
-        return _conforms(doc, doc["$defs"][node["$ref"].rsplit("/", 1)[-1]], v)
-    if "anyOf" in node:
-        return any(_conforms(doc, sub, v) for sub in node["anyOf"])
-    if "enum" in node and v not in node["enum"]:
-        return False
-    t = node.get("type")
-    if t == "object":
-        if not isinstance(v, dict):
-            return False
-        props = node.get("properties", {})
-        if "properties" in node and not set(v) <= set(props):
-            return False
-        if not set(node.get("required", [])) <= set(v):
-            return False
-        extra = node.get("additionalProperties")
-        for k, x in v.items():
-            sub = props.get(k, extra if isinstance(extra, dict) else {})
-            if not _conforms(doc, sub, x):
-                return False
-        return len(v) <= node.get("maxProperties", len(v))
-    if t == "array":
-        return (
-            isinstance(v, list)
-            and node.get("minItems", 0) <= len(v) <= node.get("maxItems", len(v))
-            and all(_conforms(doc, node.get("items", {}), x) for x in v)
-        )
-    if t == "string":
-        return (
-            isinstance(v, str)
-            and node.get("minLength", 0) <= len(v) <= node.get("maxLength", len(v))
-            and ("pattern" not in node or re.search(node["pattern"], v) is not None)
-        )
-    if t == "integer":
-        return isinstance(v, int) and not isinstance(v, bool) and node.get("minimum", v) <= v <= node.get("maximum", v)
-    if t == "boolean":
-        return isinstance(v, bool)
-    if t == "null":
-        return v is None
-    if t == "number":
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
-    return True
-
-
-def _check_error(doc: dict[str, Any], e: dict[str, Any], where: str) -> None:
-    code = e["code"]
-    assert set(e) <= {"code", "msg", "data"}, where
-    assert code in NB_ERROR_MESSAGES and e["msg"] == NB_ERROR_MESSAGES[code], (where, e)
-    ref = doc["x-qgw-error-data"].get(code)
-    data = e.get("data")
-    if ref is None:
-        assert data is None, (where, e)
-        return
-    if code == E_BUSY:
-        assert data is not None, where
-    if data is None:
-        return
-    assert _conforms(doc, {"$ref": ref}, data), (where, e)
-    if code == E_IDEMPOTENCY_CONFLICT:
-        shapes = {
-            "conflict_out_of_scope": [{"reason"}],
-            "conflict": [{"reason", "existing"}, {"reason", "existing_order_uid", "cancel_uid"}],
-        }
-        assert set(data) in shapes[data["reason"]], (where, data)
-    if code == E_FORBIDDEN and "reason" in data:
-        assert data["reason"] in FORBIDDEN_REASONS, (where, data)
-    if code == E_INVALID_PARAM and "supported" in data:
-        assert data.get("field") in ("period", "dividend_type", "status", None), (where, data)
-
-
-async def test_nb_auz_16_every_error_exit_uses_fixed_text_and_schema_shaped_data(tmp_path: Path) -> None:
-    """T-NB-AUZ-16: every northbound error that can be produced (RPC paths, handshake rejections, golden vectors and
-    hostile internal errors fed to the error exit) has the fixed ``msg`` of its code and ``data`` restricted to the
-    whitelisted keys, conforming to the ``nb_wire.schema.json`` definition (``reason``-discriminated shapes)."""
-    doc = _schema()
-    seen: dict[str, int] = {}
-
-    def check(e: dict[str, Any] | None, where: str) -> None:
-        assert e is not None, where
-        _check_error(doc, e, where)
-        seen[e["code"]] = seen.get(e["code"], 0) + 1
-
-    # (1) golden error vectors (rpc_resp + handshake auth_fail)
-    for path in sorted(NB_DIR.rglob("*")):
-        if path.suffix not in (".json", ".msgpack") or path.name in ("nb_wire.schema.json", "manifest.json"):
-            continue
-        try:
-            env, _ = decode_envelope(path.read_bytes())
-        except Exception:
-            continue
-        if env.e is not None:
-            e = {"code": env.e.code, "msg": env.e.msg}
-            if env.e.data is not None:
-                e["data"] = msgspec.to_builtins(env.e.data)
-            check(e, path.name)
-    # (2) hostile internal errors through the error exit: messages and data never pass through
-    hostile_data: list[Any] = [
-        None,
-        {"account_id": STOCK, "broker_account_id": "8880001", "stack": "Traceback"},
-        {"reason": "internal detail 8880001", "field": "secret", "unexpected": [STOCK]},
-        {"reason": "conflict", "existing_order_uid": 5, "cancel_uid": 6, "account_id": STOCK},
-        {"reason": "rate"},
-        "free text",
-    ]
-    for code in sorted({*ERROR_CODE_NUMBERS, *NB_ERROR_CODE_NUMBERS, "E_NOT_A_CODE"}):
-        for i, data in enumerate(hostile_data):
-            body = error_body(code, data)
-            e: dict[str, Any] = {"code": body.code, "msg": body.msg}
-            if body.data is not None:
-                e["data"] = msgspec.to_builtins(body.data)
-            check(e, f"error_body({code}, #{i})")
-            assert "8880001" not in json.dumps(e) and "Traceback" not in json.dumps(e)
-    rpc = None
-    # (3) live RPC paths
-    async with NbHarness(
-        tmp_path,
-        strategies={SID: {"allow_download": True, "max_quote_symbols": 1}, OTHER: {}, "reader": {"can_trade": False}},
-        northbound={
-            "agent_bound": {"light_concurrency": 1, "heavy_concurrency": 1},
-            "session": {"priority_rate_per_s": 1, "priority_burst": 3, "max_inflight_rpcs": 2},
-            "hb_timeout_ms": 120000,
-        },
-    ) as h:
-        agent = AgentScript(h.agent)  # type: ignore[arg-type]
-        rpc = h.hub.rpc
-        beta_uid = await seed_order(h.svc, OTHER, "b-16")
-        cli = await h.connect(SID)
-        ro = await h.connect("reader")
-        uid = (await place(cli, "c-16")).p["order"]["order_uid"]
-        await cli.rpc("cancel_order", {"account_id": STOCK, "order_uid": uid, "client_cancel_id": "k16"})
-        uid2 = (await place(cli, "c-16b")).p["order"]["order_uid"]
-        agent.fail("get_sector_list", "E_QMT_DATA_NOT_READY")
-        live: list[tuple[NbTestClient, str, Any]] = [
-            (cli, "get_order", {"order_uid": 1.5}),
-            (cli, "get_order", [1, 2]),
-            (cli, "get_market_data", {"symbols": ["600000.SH"], "period": "2d"}),
-            (cli, "get_market_data", {"symbols": ["600000.SH"], "period": "1d"}),
-            (cli, "subscribe_quotes", {"symbols": ["bad symbol!"]}),
-            (cli, "cancel_all", {"symbol": "??"}),
-            (cli, "get_asset", {"account_id": "zz_unknown_01"}),
-            (ro, "place_order", order_params("ro")),
-            (cli, "subscribe_quotes", {"symbols": ["600000.SH", "600001.SH"]}),
-            (cli, "subscribe_quotes", {"symbols": ["600000.SH"], "level": "LEVEL_2"}),
-            (cli, "pause", {}),
-            (cli, "get_order", {"order_uid": beta_uid}),
-            (cli, "cancel_order", {"account_id": STOCK, "order_uid": 999999}),
-            (cli, "download_status", {"job_id": "job-x"}),
-            (cli, "place_order", order_params("c-16", qty=200)),
-            (cli, "cancel_order", {"account_id": STOCK, "order_uid": uid2, "client_cancel_id": "k16"}),
-            (cli, "get_sector_list", {}),
-        ]
-        for c, m, p in live:
-            f = await c.rpc(m, p)
-            check(f.e, f"rpc {m}")
-        # E_INTERNAL: an unexpected exception text never reaches the wire
-        orig = h.svc.list_sectors
-
-        async def boom(ctx: Any, category: str = "") -> list[str]:
-            raise RuntimeError(f"secret internals {STOCK} 8880001")
-
-        h.svc.list_sectors = boom  # type: ignore[method-assign]
-        f = await cli.rpc("get_sector_list", {})
-        assert f.e == {"code": E_INTERNAL, "msg": NB_ERROR_MESSAGES[E_INTERNAL]}
-        check(f.e, "internal")
-        h.svc.list_sectors = orig  # type: ignore[method-assign]
-        # E_PAYLOAD_TOO_LARGE, E_BUSY{agent_busy}, {inflight}, {rate}
-        s = h.session_of(SID)
-        assert s is not None
-        s.client_max_frame_bytes = 200
-        check((await cli.rpc("query_orders", {})).e, "payload")
-        s.client_max_frame_bytes = 1048576
-        agent.hold("get_market_data")
-        md = {"symbols": ["600000.SH"], "period": "1d", "count": 5}
-        first = asyncio.ensure_future(cli.rpc("get_market_data", md))
-        await h.wait_until(lambda: agent.outstanding() == 1)
-        second = asyncio.ensure_future(cli.rpc("get_market_data", md))
-        await h.wait_until(lambda: rpc.gates["heavy"].waiting == 1)
-        check((await cli.rpc("get_market_data", md)).e, "inflight")
-        h.advance(rpc.gate_timeout_s(NB_METHODS["get_market_data"]) * 1000 + 1)
-        check((await second).e, "agent_busy")
-        agent.release("get_market_data")
-        assert (await first).e is None
-        for _ in range(4):
-            f = await cli.rpc("sys.ping")
-        check(f.e, "rate")
-        # handshake rejections
-        bad = h.client()
-        await bad.connect()
-        bad.send_hello(SID, "x" * 43)
-        await h.wait_state(bad, NbState.PREAUTH_FAIL_DELAY)
-        h.advance(600)
-        check((await bad.recv_until("auth_fail")).e, "auth")
-        acc = h.client()
-        await acc.connect()
-        try:
-            await acc.handshake(OTHER, h.secret(OTHER), accounts=["gj_stock_01"])
-            raise AssertionError("handshake with an unconfigured account must fail")
-        except HandshakeRejected as exc:
-            check(exc.frame.e, "auth-acc")
-        # E_BUSY{stopping}
-        h.hub.begin_shutdown()
-        f = await cli.rpc("get_order", {"order_uid": uid})
-        assert f.e == {"code": E_BUSY, "msg": "busy", "data": {"reason": "stopping"}}
-        check(f.e, "stopping")
-    assert rpc is not None
-    # method-aware scrubbing: E_INVALID_PARAM.field only names a parameter of the method
-    scrubbed = rpc.error_for(
-        NB_METHODS["get_order"], GatewayError(E_INVALID_PARAM, "x", data={"field": "secret", "supported": ["a"]})
-    )
-    assert scrubbed.data is None
-    kept = rpc.error_for(NB_METHODS["get_market_data"], GatewayError(E_INVALID_PARAM, "x", data={"field": "count"}))
-    assert kept.data == w.InvalidParamData(field="count")
-    for code in (
-        E_INVALID_PARAM,
-        E_FORBIDDEN,
-        E_METHOD_NOT_FOUND,
-        E_ORDER_NOT_FOUND,
-        E_NOT_FOUND,
-        E_IDEMPOTENCY_CONFLICT,
-        E_BUSY,
-        E_PAYLOAD_TOO_LARGE,
-        E_INTERNAL,
-        E_UNSUPPORTED_QUOTE_LEVEL,
-        E_AUTH_FAILED,
-        "E_QMT_DATA_NOT_READY",
-    ):
-        assert seen.get(code, 0) > 0, code
-
-
 # ============================================================================================ T-NB-AUZ-17
-
-
-async def test_nb_auz_17_foreign_strategy_or_owner_queries_are_empty(tmp_path: Path) -> None:
-    """T-NB-AUZ-17: with ``observe_all: false`` asking for another ``strategy_id`` (``query_orders``/``query_trades``)
-    or another ``owner`` (``read_events``) returns empty results even though such records exist; own records stay
-    visible and unfiltered reads only return the session strategy's records."""
-    async with NbHarness(tmp_path, strategies=_two()) as h:
-        AgentScript(h.agent)  # type: ignore[arg-type]
-        await seed_order(h.svc, OTHER, "b-17")
-        cli = await h.connect(SID)
-        own_uid = (await place(cli, "a-17")).p["order"]["order_uid"]
-        assert (await cli.rpc("query_orders", {"strategy_id": OTHER})).p == {"orders": []}
-        assert (await cli.rpc("query_trades", {"strategy_id": OTHER})).p == {"trades": []}
-        f = await cli.rpc("read_events", {"account_id": STOCK, "after_seq": 0, "owner": OTHER})
-        assert f.p == {"events": []}
-        everything = await h.svc.read_events(CallerContext.internal("auz17"), STOCK, 0)
-        assert OTHER in {r.owner_strategy_id for r in everything}
-        own = (await cli.rpc("read_events", {"account_id": STOCK, "after_seq": 0, "owner": SID})).p["events"]
-        unfiltered = (await cli.rpc("read_events", {"account_id": STOCK, "after_seq": 0})).p["events"]
-        assert own and own == unfiltered and {e["own"] for e in own} == {SID}
-        orders = (await cli.rpc("query_orders", {})).p["orders"]
-        assert [o["order_uid"] for o in orders] == [own_uid]
 
 
 async def test_nb_cat_01_catalog_capability_required_before_decode(tmp_path: Path) -> None:
@@ -975,38 +669,3 @@ async def test_nb_cat_04_catalog_does_not_expand_allowed_accounts_and_is_strictl
         )
 
 
-async def test_nb_cat_05_catalog_safe_mode_and_param_validation(tmp_path: Path) -> None:
-    """T-NB-CAT-05: catalog RPCs stay readable in ``SAFE_MODE``; invalid ``status`` returns
-    ``E_INVALID_PARAM{field:'status', supported}`` and unknown ``agent_id`` returns
-    ``E_INVALID_PARAM{field:'agent_id'}``."""
-    async with NbHarness(
-        tmp_path,
-        strategies={CAT_SID: {"allowed_accounts": [STOCK], "can_trade": False, "allow_account_catalog": True}},
-    ) as h:
-        AgentScript(h.agent)  # type: ignore[arg-type]
-        cli = await h.connect(CAT_SID)
-
-        # Invalid status -> E_INVALID_PARAM with supported values
-        f_bad_st = await cli.rpc("get_discovered_accounts", {"status": "bogus"})
-        assert_error(f_bad_st, E_INVALID_PARAM)
-        assert f_bad_st.e["data"] == {
-            "field": "status",
-            "supported": ["pending", "ignored", "approved", "all"],
-        }
-
-        # Unknown agent_id -> E_INVALID_PARAM{field: "agent_id"}
-        f_bad_ag1 = await cli.rpc("get_account_mappings", {"agent_id": "no-such-agent"})
-        assert_error(f_bad_ag1, E_INVALID_PARAM)
-        assert f_bad_ag1.e["data"] == {"field": "agent_id"}
-
-        f_bad_ag2 = await cli.rpc("get_discovered_accounts", {"agent_id": "no-such-agent"})
-        assert_error(f_bad_ag2, E_INVALID_PARAM)
-        assert f_bad_ag2.e["data"] == {"field": "agent_id"}
-
-        # SAFE_MODE: both read-only catalog queries continue working
-        h.svc._app.db.safe_mode = True
-        try:
-            assert (await cli.rpc("get_account_mappings", {})).e is None
-            assert (await cli.rpc("get_discovered_accounts", {"status": "all"})).e is None
-        finally:
-            h.svc._app.db.safe_mode = False

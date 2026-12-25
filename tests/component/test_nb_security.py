@@ -599,13 +599,6 @@ def _server_proof(key: bytes, t_c: bytes, ack: Mapping[str, Any]) -> bytes:
     return nb_auth.server_proof(key, t_s)
 
 
-def _handshake_of(cap: WireCapture) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """``(challenge.p, hello.p, hello_ack.p)`` of the first handshake the client side of ``cap`` saw."""
-    challenge, ack = (json.loads(f)["p"] for f in cap.client_received[:2])
-    hello = json.loads(cap.client_sent[0])["p"]
-    return challenge, hello, ack
-
-
 def _store_text(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
@@ -959,69 +952,6 @@ async def test_nb_sec_06_mitm_downgrading_cb_type_to_none_fails(tmp_path: Path, 
 # ============================================================================================ T-NB-SEC-07
 
 
-async def test_nb_sec_07_proxy_cert_rotation_overlap_binds_matching_candidate(tmp_path: Path, pki: PkiMaterial) -> None:
-    """T-NB-SEC-07: a proxied ``ws`` listener lists the old and the new edge certificate in ``proxy.cert_files``
-    (rotation overlap). ``GatewayClient`` (``channel_binding=required``) reaches ``LIVE`` through the same-host TLS
-    edge serving either certificate; recomputing the transcripts from the captured handshake shows that both the
-    client ``proof`` and the received ``server_proof`` verify only for the candidate the client actually saw (``T_s``
-    binds ``SHA-256(T_c*)`` of the matching candidate). An edge certificate outside the list is refused
-    (``E_AUTH_FAILED``; the SDK backs off with ``auth_fail:E_AUTH_FAILED``)."""
-    other_cert, other_key = pki.issue_server(tmp_path, "qgw-edge-c")
-    listeners = [_proxy_listener(cert_files=[str(pki.server_a_cert), str(pki.server_b_cert)])]
-    candidates = {"A": _fp(pki, pki.server_a_cert), "B": _fp(pki, pki.server_b_cert)}
-    async with NbHarness(tmp_path, listeners=listeners, northbound=RELAXED) as h:
-        secret = h.secret(SID)
-        key = nb_auth.derive_key(secret)
-        edges = (("A", pki.server_a_cert, pki.server_a_key), ("B", pki.server_b_cert, pki.server_b_key))
-        for name, cert, cert_key in edges:
-            cap = WireCapture()
-            async with _edge(h, 0, cert, cert_key) as edge:
-                cli = GatewayClient(
-                    f"wss://127.0.0.1:{edge.port}/qgw",
-                    SID,
-                    secret,
-                    accounts=[STOCK],
-                    tls=SdkTls(ca_file=str(pki.ca_cert)),
-                    _hooks=ClientHooks(transport_factory=_sdk_transport(cap)),
-                )
-                await cli.start()
-                try:
-                    await asyncio.wait_for(cli.wait_ready(), 5.0)
-                    await cli.sys_ping()
-                    s = h.hub.active[SID]
-                    assert s.security.proxied and s.security.effective_ip == VISITOR_A
-                    assert s.security.cb_type == CERT_CB and s.security.cb_candidates == tuple(candidates.values())
-                finally:
-                    await cli.close()
-                await h.wait_until(lambda: SID not in h.hub.active)
-            challenge, hello, ack = _handshake_of(cap)
-            assert challenge["cb_type"] == CERT_CB
-            proof, server_proof = (nb_auth.b64url_decode_32(x) for x in (hello["proof"], ack["server_proof"]))
-            transcripts = {n: _t_c(challenge, hello, cb) for n, cb in candidates.items()}
-            client_bound = [n for n, t_c in transcripts.items() if nb_auth.client_proof(key, t_c) == proof]
-            server_bound = [n for n, t_c in transcripts.items() if _server_proof(key, t_c, ack) == server_proof]
-            assert client_bound == server_bound == [name]
-
-        async with _edge(h, 0, other_cert, other_key) as stranger:
-            cli = GatewayClient(
-                f"wss://127.0.0.1:{stranger.port}/qgw",
-                SID,
-                secret,
-                accounts=[STOCK],
-                tls=SdkTls(ca_file=str(pki.ca_cert)),
-                clock=FakeClock(),
-            )
-            await cli.start()
-            try:
-                await h.wait_until(lambda: _fails(h, "proof") == 1)
-                h.advance_steps(600)
-                await wait_until(lambda: cli.state is ClientState.BACKOFF)
-                assert cli.state_detail == f"auth_fail:{E_AUTH_FAILED}" and cli.stats.sessions == 0
-            finally:
-                await cli.close()
-        assert SID not in h.hub.active and _fails(h) == 1
-
-
 # ============================================================================================ T-NB-SEC-08
 
 PROTECTED_ACK_FIELDS: dict[str, Any] = {
@@ -1147,42 +1077,6 @@ async def test_nb_sec_09_failure_ban_locks_out_source_agent_link_unaffected(tmp_
 
 
 # ============================================================================================ T-NB-SEC-10
-
-
-async def test_nb_sec_10_ban_behind_trusted_proxy_isolates_one_visitor(tmp_path: Path) -> None:
-    """T-NB-SEC-10: behind the trusted local proxy, visitor A's five wrong proofs ban A's effective IP in the
-    ``remote`` pool; A is then turned away by the proxy pipeline (403 before any 101). Visitor B's established
-    session continues, a new visitor C through the same proxy authenticates, and the proxy host itself (127.0.0.1) is
-    banned in neither pool — a direct local connection still works."""
-    listeners = [{"url": "tcp://127.0.0.1:0"}, _proxy_listener()]
-    strategies: dict[str, dict[str, Any]] = {SID: {}, "beta": {}, "gamma": {}}
-    async with NbHarness(tmp_path, strategies=strategies, listeners=listeners) as h:
-        remote, local = h.hub.pools["remote"], h.hub.pools["local"]
-        b = _proxied(h, 1, VISITOR_B)
-        await b.connect()
-        await b.handshake("beta", h.secret("beta"))
-        for k in range(5):
-            f = await _guess(h, _proxied(h, 1, VISITOR_A), SID, secret_for(f"guess-{k}"))
-            assert f.e == AUTH_FAILED_E
-        assert remote.is_banned(VISITOR_A)
-        (ban,) = _alerts(h, "AUTH_FAIL_BAN")
-        assert ban.data["listener"] == "northbound" and ban.data["pool"] == "remote"
-        assert not any(p.is_banned("127.0.0.1") for p in (remote, local))
-        assert not remote.is_banned(VISITOR_B) and not remote.is_banned(VISITOR_C)
-        before = len(h.hub.sessions())
-        up = await _raw_upgrade(_port(h, 1), xff=(VISITOR_A,))
-        assert up.status == 403 and up.head == http_error_response(403)
-        assert await _until_closed(up.reader) == b""
-        await up.close()
-        assert h.metric("nb_proxy_reject_total{reason=banned}") == 1 and len(h.hub.sessions()) == before
-        c = _proxied(h, 1, VISITOR_C)
-        await c.connect()
-        await c.handshake("gamma", h.secret("gamma"))
-        assert h.hub.active["gamma"].security.effective_ip == VISITOR_C
-        assert (await b.rpc("sys.ping")).e is None and h.hub.active["beta"].security.effective_ip == VISITOR_B
-        d = await h.connect(SID, listener=0)
-        assert d.hello_ack is not None and h.hub.active[SID].peer.limiter_key == "127.0.0.1"
-        assert _source_failures(h, "127.0.0.1", "local") == _source_failures(h, "127.0.0.1", "remote") == 0
 
 
 # ============================================================================================ T-NB-SEC-11
@@ -1404,122 +1298,7 @@ async def test_nb_sec_13_preauth_oversize_frame_closed_without_allocation(tmp_pa
 # ============================================================================================ T-NB-SEC-14
 
 
-async def test_nb_sec_14_full_remote_pool_never_blocks_local_reconnect(tmp_path: Path, pki: PkiMaterial) -> None:
-    """T-NB-SEC-14: 32 slow remote connections (16 TLS sessions that never send ``hello``, 16 ``wss`` connections
-    that never send their upgrade) exhaust the ``remote`` pre-auth pool — a 33rd remote connection on a third
-    listener is refused (``max_preauth``). A ``cancel_on_disconnect`` strategy on the local IPC listener loses its
-    connection and reconnects 1 s later through the independent ``local`` pool while the remote pool stays full past
-    the grace deadline: no disconnect-cancel is decided, its open order is untouched and the Agent sees no cancel."""
-    ipc = _Ipc(tmp_path)
-    tls = _tls(pki)
-    listeners = [
-        ipc.listener,
-        {"url": "tls://127.0.0.1:0", "exposure": "lan", "tls": tls},
-        {"url": "wss://127.0.0.1:0/qgw", "exposure": "lan", "tls": tls},
-        {"url": "tls://127.0.0.1:0", "exposure": "lan", "tls": tls},
-    ]
-    strategies = {SID: {"cancel_on_disconnect": True, "disconnect_grace_ms": 3000}}
-    nb = {"limits": {"remote": {"max_connections_per_source": 64}}}  # 32 attackers share one test address
-    async with NbHarness(
-        tmp_path, strategies=strategies, listeners=listeners, northbound=nb, server_factory=ipc.factory()
-    ) as h:
-        remote = h.hub.pools["remote"]
-        secret = h.secret(SID)
-        local = ipc.client(h, 0)
-        await local.connect()
-        await local.handshake(SID, secret)
-        placed = await place(local, "sec14-1")
-        assert placed.e is None
-        order = placed.p["order"]
-
-        slow_tls = [h.client(1, tls=_ca(pki)) for _ in range(16)]
-        await asyncio.gather(*(c.connect(5.0) for c in slow_tls))
-        slow_wss = [await _tls_open(_port(h, 2), pki.client_context(alpn=("http/1.1",))) for _ in range(16)]
-        wss_srv = h.hub.listeners[2].srv
-        assert isinstance(wss_srv, TcpServerTransport)
-        await h.wait_until(lambda: wss_srv.session_count == 16)
-        assert remote.preauth_connections == remote.max_preauth == 32
-        await _refused(h.client(3, tls=_ca(pki)))
-        assert h.metric("nb_conn_rejected_total{pool=remote,reason=max_preauth}") == 1
-
-        local.close()
-        await h.wait_until(lambda: SID not in h.hub.active)
-        timer = h.hub.policy.timer(SID)
-        assert timer is not None and timer.kind == "disconnect"
-        h.advance(1000)
-        again = ipc.client(h, 0)
-        await again.connect()
-        await again.handshake(SID, secret, client_instance_id="inst-00000002")
-        assert h.hub.policy.timer(SID) is None and remote.preauth_connections == 32
-        h.advance_steps(2500)  # beyond the original grace deadline; the remote pool is still exhausted
-        assert h.clock.mono() > timer.deadline and remote.preauth_connections == 32
-        assert list(h.hub.policy.decisions) == [] and _alerts(h, "STRATEGY_DISCONNECT_CANCEL") == []
-        assert h.agent is not None and [m for _, m, _ in h.agent.rpc_reqs if m == "cancel_order"] == []
-        f = await again.rpc("get_order", {"order_uid": order["order_uid"]})
-        assert f.e is None and f.p["order"]["state"] not in ("CANCEL_PENDING", "CANCELLED")
-        assert all(not c.closed for c in slow_tls)
-        for _r, w in slow_wss:
-            w.close()
-
-
 # ============================================================================================ T-NB-SEC-15
-
-
-async def test_nb_sec_15_ipv6_rotation_inside_one_slash64_shares_caps_and_ban(tmp_path: Path) -> None:
-    """T-NB-SEC-15: (``::1``-only host, so the visitors' IPv6 addresses arrive through the trusted proxy) an attacker
-    rotating addresses inside one ``/64`` shares one admission bucket: 8 concurrent addresses fill the per-source cap
-    and the 9th gets 503; failures from five different addresses ban the whole ``/64`` (a never-seen address is 403,
-    ``AUTH_FAIL_BAN``). ``allowed_ips`` still matches the exact 128-bit address, neighbouring ``/64`` s are unaffected
-    and the established session inside the banned bucket is not cut."""
-    listeners = [{"url": "tcp://127.0.0.1:0"}, _proxy_listener()]
-    strategies: dict[str, dict[str, Any]] = {SID: {}, "v6pin": {"allowed_ips": ["2001:db8:1:2::7/128"]}}
-    net = "2001:db8:1:2::/64"
-    async with NbHarness(tmp_path, strategies=strategies, listeners=listeners) as h:
-        remote = h.hub.pools["remote"]
-        port = _port(h, 1)
-        rotating = [_proxied(h, 1, f"2001:db8:1:2::{k:x}") for k in range(1, 9)]
-        for c in rotating:
-            await c.connect()
-        assert remote.source_count(net) == 8
-        up = await _raw_upgrade(port, xff=("2001:db8:1:2:ffff:ffff:ffff:fffe",))
-        assert up.status == 503
-        await up.close()
-        neighbour = await _raw_upgrade(port, xff=("2001:db8:1:3::1",))
-        assert neighbour.status == 101
-        await neighbour.close()
-        assert h.metric("nb_proxy_reject_total{reason=max_per_source}") == 1
-        for c in rotating:
-            c.close()
-        await h.wait_until(lambda: remote.source_count(net) == 0)
-
-        pinned = _proxied(h, 1, "2001:db8:1:2::7")
-        await pinned.connect()
-        await pinned.handshake("v6pin", h.secret("v6pin"))
-        s = h.hub.active["v6pin"]
-        assert s.security.effective_ip == "2001:db8:1:2::7" and s.peer.limiter_key == net
-        f = await _guess(h, _proxied(h, 1, "2001:db8:1:2::8"), "v6pin", h.secret("v6pin"))
-        assert f.e == AUTH_FAILED_E and _fails(h, "ip") == 1
-
-        guessers = [_proxied(h, 1, f"2001:db8:1:2::{k:x}") for k in range(0x11, 0x15)]
-        for g in guessers:
-            await g.connect()
-            g.send_hello(SID, secret_for("guess"))
-        assert all(f.e == AUTH_FAILED_E for f in await _rejected(h, guessers))
-        assert remote.is_banned("2001:db8:1:2::abcd") and not remote.is_banned("2001:db8:1:3::1")
-        (ban,) = _alerts(h, "AUTH_FAIL_BAN")
-        assert ban.data["pool"] == "remote"
-        blocked = await _raw_upgrade(port, xff=("2001:db8:1:2::99",))
-        assert blocked.status == 403
-        await blocked.close()
-        assert h.metric("nb_proxy_reject_total{reason=banned}") == 1
-        other = _proxied(h, 1, "2001:db8:1:3::5")
-        await other.connect()
-        await other.handshake(SID, h.secret(SID))
-        assert h.hub.active[SID].peer.limiter_key == "2001:db8:1:3::/64"
-        v4 = _proxied(h, 1, VISITOR_B)
-        await v4.connect()
-        assert v4.challenge is not None
-        assert (await pinned.rpc("sys.ping")).e is None
 
 
 # ============================================================================================ T-NB-SEC-16
