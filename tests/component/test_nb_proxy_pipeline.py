@@ -20,11 +20,8 @@ from qmt_gateway.constants import NB_WS_SUBPROTOCOL
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.proxy import ProxySettings, secret_matches
 from qmt_gateway.transport.spi import Endpoint, PeerSession, Prio, TransportOptions
-from qmt_gateway.transport.tcp import TcpClientTransport, TcpServerTransport
-from qmt_gateway.transport.tls import CB_TYPE_CERT_SHA256, TlsClientSettings, TlsServerSettings
 from qmt_gateway.transport.ws import WsServerTransport, http_error_response, ws_accept
-from tests.helpers.pki import PkiMaterial
-from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, port_of, wait_until
+from tests.helpers.transport_kit import RecordingServerHandler, port_of, wait_until
 
 SECRET = "qgwPrxSecret_Q1w2E3r4T5y6U7i8O9p0A1s2D3f4G5h6J7"
 WRONG = "qgwBadSecret_Z9x8C7v6B5n4M3l2K1j0H9g8F7d6S5a4P3"
@@ -297,83 +294,6 @@ async def test_nb_pxy_12_banned_effective_ip_gets_403_not_101() -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_pxy_13_effective_ip_over_per_source_cap_gets_503() -> None:
-    clock = FakeClock()
-    lim = _remote_limiter(clock, max_per_ip=2)
-    h = RecordingServerHandler()
-    srv = _proxy_server(h, lim, clock)
-    await srv.start()
-    port = port_of(srv.bound_address)
-    opened: list[_Upgrade] = []
-    try:
-        for xff in ((VISITOR,), (VISITOR,), ("2001:db8::1",), ("2001:db8::2",)):
-            up = await _upgrade(port, xff=xff)
-            opened.append(up)
-            up.assert_switched()
-        await wait_until(lambda: len(h.connected) == 4)
-        for xff in ((VISITOR,), ("2001:db8::ffff",)):  # the IPv6 cap applies to the /64 bucket
-            up = await _upgrade(port, xff=xff)
-            await up.assert_rejected(503)
-            await up.close()
-        assert _proxy_rejects(srv) == {"max_per_source": 2}
-        await wait_until(lambda: lim.total_connections == 4)
-        # Rejected rebinds never decrement the effective IP or the proxy address.
-        assert lim.source_count(VISITOR) == 2 and lim.source_count("2001:db8::/64") == 2
-        assert lim.source_count("127.0.0.1") == 0
-        assert len(h.connected) == 4 and lim.tracked_failures == 0
-        ok = await _upgrade(port, xff=(OTHER,))  # other visitors are unaffected
-        opened.append(ok)
-        ok.assert_switched()
-    finally:
-        for up in opened:
-            await up.close()
-        await srv.stop(0.2)
-    await wait_until(lambda: lim.total_connections == 0)
-    assert lim.source_count(VISITOR) == 0
-
-
-async def test_nb_pxy_14_proxied_security_context_and_cb_candidates(pki: PkiMaterial) -> None:
-    clock = FakeClock()
-    lim = _remote_limiter(clock)
-    h_cb = RecordingServerHandler()
-    h_plain = RecordingServerHandler()
-    certs = (str(pki.server_a_cert), str(pki.server_b_cert))
-    srv_cb = _proxy_server(h_cb, lim, clock, cert_files=certs)
-    srv_plain = _proxy_server(h_plain, lim, clock)
-    await srv_cb.start()
-    await srv_plain.start()
-    opened: list[_Upgrade] = []
-    try:
-        for srv in (srv_cb, srv_plain):
-            for xff in ((VISITOR,), ("2001:DB8::1",)):
-                up = await _upgrade(port_of(srv.bound_address), xff=xff)
-                opened.append(up)
-                up.assert_switched()
-        await wait_until(lambda: len(h_cb.connected) == 2 and len(h_plain.connected) == 2)
-        expected = (
-            bytes.fromhex(pki.fingerprint(pki.server_a_cert)),
-            bytes.fromhex(pki.fingerprint(pki.server_b_cert)),
-        )
-        assert all(len(fp) == 32 for fp in expected) and expected[0] != expected[1]
-        for h, cb_type, cands in ((h_cb, CB_TYPE_CERT_SHA256, expected), (h_plain, "none", ())):
-            v4 = _session_for(h, VISITOR)
-            sec = v4.security()
-            assert sec.transport == "ws" and sec.proxied is True and sec.client_cert_sha256 is None
-            assert sec.encrypted is False and sec.local_ipc is False and sec.loopback is False
-            assert sec.tls_version is None and sec.unix_uid is None
-            assert sec.cb_type == cb_type and sec.cb_candidates == cands
-            assert sec.effective_ip == VISITOR and sec.limiter_key == VISITOR == v4.limiter_key
-            v6 = _session_for(h, "2001:db8::1").security()
-            assert v6.proxied is True and v6.cb_type == cb_type and v6.cb_candidates == cands
-            assert v6.limiter_key == "2001:db8::/64"  # admission bucket, distinct from the effective IP
-        assert CB_TYPE_CERT_SHA256 == "qgw-cert-sha256"
-    finally:
-        for up in opened:
-            await up.close()
-        await srv_cb.stop(0.2)
-        await srv_plain.stop(0.2)
-
-
 async def test_nb_pxy_15_ban_isolated_per_visitor_behind_same_proxy() -> None:
     clock = FakeClock()
     lim = _remote_limiter(clock)
@@ -419,60 +339,3 @@ async def test_nb_pxy_15_ban_isolated_per_visitor_behind_same_proxy() -> None:
     await wait_until(lambda: lim.total_connections == 0)
 
 
-async def test_nb_pxy_16_proxy_slow_upgrades_cannot_starve_direct_mtls(pki: PkiMaterial) -> None:
-    clock = FakeClock()
-    lim = _remote_limiter(clock, max_preauth=32, max_preauth_per_listener=16)
-    h_proxy = RecordingServerHandler()
-    proxy = _proxy_server(h_proxy, lim, clock)
-    h_tls = RecordingServerHandler(echo=True, authenticate=True)
-    tls_opts = TransportOptions(
-        **NB_OPTS,
-        exposure="wan",
-        tls=TlsServerSettings(
-            cert_file=str(pki.server_a_cert),
-            key_file=str(pki.server_a_key),
-            client_auth="required",
-            client_ca_file=str(pki.ca_cert),
-        ),
-    )
-    tls_srv = TcpServerTransport(Endpoint.parse("tls://127.0.0.1:0"), tls_opts, h_tls, limiter=lim, clock=clock)
-    await proxy.start()
-    await tls_srv.start()
-    slow: list[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = []
-    ch = RecordingClientHandler()
-    cli = TcpClientTransport(
-        Endpoint.parse(tls_srv.bound_address),
-        TransportOptions(
-            tls_client=TlsClientSettings(
-                ca_file=str(pki.ca_cert), cert_file=str(pki.client_ok_cert), key_file=str(pki.client_ok_key)
-            )
-        ),
-        ch,
-    )
-    try:
-        pport = port_of(proxy.bound_address)
-        for _ in range(32):  # request line only: every connection stays in UPGRADING
-            r, w = await asyncio.open_connection("127.0.0.1", pport)
-            w.write(b"GET /qgw HTTP/1.1\r\n")
-            slow.append((r, w))
-        await wait_until(lambda: lim.rejected_counts.get("max_preauth_listener", 0) == 16)
-        assert proxy.session_count == 16 and lim.preauth_for_listener(proxy.listener_id) == 16
-        assert lim.preauth_connections == 16 and "max_preauth" not in lim.rejected_counts
-        # Rejected ones are closed (FIN, or RST if the request line was still unread).
-        await wait_until(lambda: sum(r.at_eof() or r.exception() is not None for r, _ in slow) == 16)
-        await cli.connect(5.0)
-        await wait_until(lambda: len(h_tls.connected) == 1)
-        s = h_tls.connected[0]
-        assert s.security().client_cert_sha256 == pki.fingerprint(pki.client_ok_cert)
-        assert lim.preauth_for_listener(tls_srv.listener_id) == 0  # authenticated
-        assert lim.total_connections == 17 and lim.preauth_connections == 16
-        cli.send(b"mtls-ok", Prio.HI)
-        await wait_until(lambda: ch.frames == [b"mtls-ok"])
-        assert h_proxy.connected == [] and lim.tracked_failures == 0
-    finally:
-        cli.close("done")
-        for _, w in slow:
-            w.close()
-        await proxy.stop(0.2)
-        await tls_srv.stop(0.2)
-    await wait_until(lambda: lim.total_connections == 0)

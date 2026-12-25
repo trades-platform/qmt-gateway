@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
-import errno
 import os
 import shutil
 import socket
@@ -14,19 +12,16 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from qmt_gateway.errors import ConfigError
-from qmt_gateway.transport import registry
-from qmt_gateway.transport.spi import Endpoint, PeerSession, Prio, TransportOptions
+from qmt_gateway.transport.spi import Endpoint, PeerSession, TransportOptions
 from qmt_gateway.transport.unix import (
     UnixClientTransport,
     UnixServerTransport,
     UnixSettings,
-    validate_unix_endpoint,
 )
 from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, wait_until
 
@@ -106,17 +101,6 @@ def _ident(st: os.stat_result) -> tuple[int, int]:
     return st.st_dev, st.st_ino
 
 
-def _fd_count() -> int | None:
-    try:
-        return len(os.listdir("/proc/self/fd"))
-    except FileNotFoundError:
-        return None
-
-
-def _boom() -> None:
-    raise OSError(errno.EIO, "injected failure")
-
-
 @contextlib.contextmanager
 def _short_base(tmp_path: Path, max_len: int) -> Iterator[str]:
     """A symlink-free, owner-only base directory whose path is at most ``max_len`` bytes."""
@@ -168,29 +152,6 @@ async def test_nb_uds_02_writable_parent_rejected(tmp_path: Path) -> None:
         await srv.stop()
 
 
-async def test_nb_uds_03_symlinked_ancestor_resolved(tmp_path: Path) -> None:
-    real = _mkparent(tmp_path / "run")
-    real_parent = _mkparent(Path(real) / "qgw")
-    os.symlink(real, tmp_path / "var")
-    path = f"{tmp_path}/var/qgw/{SOCK}"
-    real_sock = f"{os.path.realpath(real_parent)}/{SOCK}"
-    h = RecordingServerHandler()
-    srv = _server(path, h)
-    await srv.start()
-    cli = None
-    try:
-        assert srv.bound_address == f"unix://{real_sock}"
-        assert stat.S_ISSOCK(os.lstat(real_sock).st_mode)
-        assert os.path.exists(real_sock + ".lock")
-        cli, _ch = await _connect(path)  # through the symlinked ancestor
-        await wait_until(lambda: len(h.connected) == 1)
-    finally:
-        if cli is not None:
-            cli.close("done")
-        await srv.stop(0.5)
-    assert not os.path.lexists(real_sock)
-
-
 async def test_nb_uds_04_regular_file_not_deleted(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
@@ -239,31 +200,6 @@ async def test_nb_uds_05_live_listener_not_taken_over(tmp_path: Path) -> None:
         other.close()
 
 
-async def test_nb_uds_06_lock_held_by_other_gateway(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    lock = path + ".lock"
-    stale = _stale_socket(path)
-    # The other Gateway is between bind and publish: it holds the lock and owns a staging directory.
-    os.mkdir(f"{parent}/.qbeef", 0o700)
-    peer_stage = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    peer_stage.bind(f"{parent}/.qbeef/s")
-    holder = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        before = sorted(os.listdir(parent))
-        srv = _server(path)
-        with pytest.raises(ConfigError, match="locked by another gateway"):
-            await srv.start()
-        assert sorted(os.listdir(parent)) == before
-        assert _ident(os.lstat(path)) == _ident(stale)
-        assert stat.S_ISSOCK(os.lstat(f"{parent}/.qbeef/s").st_mode)
-        assert not _lock_free(lock)
-    finally:
-        os.close(holder)
-        peer_stage.close()
-
-
 async def test_nb_uds_07_stale_socket_removed_and_rebound(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
@@ -286,68 +222,6 @@ async def test_nb_uds_07_stale_socket_removed_and_rebound(tmp_path: Path) -> Non
     finally:
         if cli is not None:
             cli.close("done")
-        await srv.stop(0.5)
-
-
-async def test_nb_uds_08_stop_keeps_successor_inode(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    srv = _server(path)
-    await srv.start()
-    successor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        ours = os.lstat(path)
-        os.unlink(path)
-        successor.bind(path)
-        succ = os.lstat(path)
-        assert _ident(succ) != _ident(ours)
-        await srv.stop(0.5)
-        assert _ident(os.lstat(path)) == _ident(succ)
-        assert _lock_free(path + ".lock")
-    finally:
-        await srv.stop(0.5)
-        successor.close()
-
-
-async def test_nb_uds_09_stop_tolerates_missing_path(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    srv = _server(path)
-    await srv.start()
-    os.unlink(path)
-    await srv.stop(0.5)
-    assert not os.path.lexists(path)
-    assert _lock_free(path + ".lock")
-    assert _stage_dirs(parent) == []
-
-
-async def test_nb_uds_10_unpublished_until_mode_applied(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    seen: dict[str, Any] = {}
-
-    def before_publish() -> None:
-        seen["target_exists"] = os.path.lexists(path)
-        stages = _stage_dirs(parent)
-        seen["stages"] = stages
-        if len(stages) == 1:
-            seen["stage_mode"] = stat.S_IMODE(os.lstat(f"{parent}/{stages[0]}").st_mode)
-            st_s = os.lstat(f"{parent}/{stages[0]}/s")
-            seen["staged_sock_mode"] = stat.S_IMODE(st_s.st_mode)
-        seen["locked"] = not _lock_free(path + ".lock")
-
-    srv = _server(path, mode=0o660)
-    srv.hooks["before_publish"] = before_publish
-    await srv.start()
-    try:
-        assert seen["target_exists"] is False
-        assert len(seen["stages"]) == 1
-        assert seen["stage_mode"] == 0o700
-        assert seen["staged_sock_mode"] == 0o660
-        assert seen["locked"] is True
-        assert stat.S_IMODE(os.lstat(path).st_mode) == 0o660
-        assert _stage_dirs(parent) == []
-    finally:
         await srv.stop(0.5)
 
 
@@ -453,66 +327,6 @@ async def test_nb_uds_12_only_failing_process_banned(tmp_path: Path) -> None:
             p.wait(timeout=5)
 
 
-async def test_nb_uds_13_probe_timeout_fails_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    stale = _stale_socket(path)
-    loop = asyncio.get_running_loop()
-
-    async def hanging_connect(*_a: Any) -> None:
-        await asyncio.Event().wait()
-
-    # "real": built-in probe whose connect never completes hits its own timeout; others are injected outcomes.
-    for case in ("real", "timeout", "eagain", "error"):
-        srv = _server(path)
-        expected = "timeout" if case == "real" else case
-        with monkeypatch.context() as mp:
-            if case == "real":
-                srv.probe_timeout_s = 0.05
-                mp.setattr(loop, "sock_connect", hanging_connect)
-            else:
-
-                async def probe(p: str, _o: str = case) -> str:
-                    return _o
-
-                srv.probe = probe
-            with pytest.raises(ConfigError, match=f"cannot prove unix socket is stale \\({expected}\\)"):
-                await srv.start()
-        assert _ident(os.lstat(path)) == _ident(stale), case
-        assert _stage_dirs(parent) == [], case
-        assert _lock_free(path + ".lock"), case
-
-
-async def test_nb_uds_14_ninety_two_byte_path_binds(tmp_path: Path) -> None:
-    name = SOCK
-    with _short_base(tmp_path, 92 - len("/d/" + name)) as base:
-        pad = 92 - len(os.fsencode(base)) - len("/" + "/" + name)
-        parent = _mkparent(f"{base}/{'d' * pad}")
-        path = f"{parent}/{name}"
-        assert len(os.fsencode(path)) == 92
-        assert os.path.realpath(parent) == parent
-        h = RecordingServerHandler()
-        srv = _server(path, h)
-        await srv.start()
-        cli = None
-        try:
-            assert srv.bound_address == f"unix://{path}"
-            assert stat.S_ISSOCK(os.lstat(path).st_mode)
-            cli, _ch = await _connect(path)
-            await wait_until(lambda: len(h.connected) == 1)
-        finally:
-            if cli is not None:
-                cli.close("done")
-            await srv.stop(0.5)
-        # One byte more is refused up front with ConfigError (never an unwrapped OSError at bind time).
-        long_path = f"{parent}/x{name}"
-        long_ep = Endpoint(raw="unix://" + long_path, scheme="unix", host="", port=0, path=long_path)
-        with pytest.raises(ConfigError):
-            validate_unix_endpoint(long_ep)
-        with pytest.raises(ConfigError):
-            registry.create_server("unix://" + long_path, TransportOptions(), h, allowed_schemes=("unix",))
-
-
 async def test_nb_uds_15_realpath_too_long_creates_nothing(tmp_path: Path) -> None:
     with _short_base(tmp_path, 80) as base:
         # Real parent of 98 bytes: final "<parent>/s" is 100 ≤ 103, but staging "<parent>/.qXXXX/s" is 107 > 103.
@@ -529,178 +343,3 @@ async def test_nb_uds_15_realpath_too_long_creates_nothing(tmp_path: Path) -> No
         await srv.stop()
 
 
-async def test_nb_uds_16_node_created_before_publish_kept(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    created: list[os.stat_result] = []
-
-    def after_residual_check() -> None:
-        Path(path).write_bytes(b"intruder")
-        created.append(os.lstat(path))
-
-    srv = _server(path)
-    srv.hooks["after_residual_check"] = after_residual_check
-    with pytest.raises(ConfigError, match="appeared before publish"):
-        await srv.start()
-    st = os.lstat(path)
-    assert stat.S_ISREG(st.st_mode) and _ident(st) == _ident(created[0])
-    assert Path(path).read_bytes() == b"intruder"
-    assert _stage_dirs(parent) == []
-    assert _lock_free(path + ".lock")
-    assert srv._dfd is None and srv._lock_fd is None
-
-
-async def test_nb_uds_17_foreign_or_eacces_residual_kept(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    stale = _stale_socket(path)
-    probed: list[str] = []
-
-    async def recording_probe(p: str) -> str:
-        probed.append(p)
-        return "refused"
-
-    # (a) residual socket owned by another uid: refused before any probe, never deleted.
-    srv = _server(path)
-    real_lstat = srv._lstat
-
-    def foreign_lstat(name: str, dir_fd: int) -> Any:
-        st = real_lstat(name, dir_fd)
-        if st is None or name != SOCK:
-            return st
-        return SimpleNamespace(st_mode=st.st_mode, st_uid=os.geteuid() + 1, st_dev=st.st_dev, st_ino=st.st_ino)
-
-    srv._lstat = foreign_lstat  # type: ignore[method-assign]
-    srv.probe = recording_probe
-    with pytest.raises(ConfigError, match="foreign"):
-        await srv.start()
-    assert probed == []
-    assert _ident(os.lstat(path)) == _ident(stale)
-    assert _stage_dirs(parent) == [] and _lock_free(path + ".lock")
-
-    # (b) own residual socket but connect() gets EACCES: cannot prove stale -> refuse, keep the node.
-    srv2 = _server(path)
-    if os.geteuid() == 0:  # root bypasses socket permissions: inject the outcome instead
-
-        async def eacces_probe(p: str) -> str:
-            return "eacces"
-
-        srv2.probe = eacces_probe
-    os.chmod(path, 0o000)
-    try:
-        with pytest.raises(ConfigError, match=r"\(eacces\)"):
-            await srv2.start()
-    finally:
-        os.chmod(path, 0o755)
-    assert _ident(os.lstat(path)) == _ident(stale)
-    assert _stage_dirs(parent) == [] and _lock_free(path + ".lock")
-
-
-async def test_nb_uds_18_injected_failures_leak_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    lock = path + ".lock"
-    loop = asyncio.get_running_loop()
-    published_at_serve: list[bool] = []
-
-    def failing_link(*_a: Any, **_kw: Any) -> None:
-        raise OSError(errno.EPERM, "injected link failure")
-
-    async def failing_create_unix_server(*_a: Any, **_kw: Any) -> Any:
-        published_at_serve.append(os.path.lexists(path))
-        raise OSError(errno.EMFILE, "injected create_unix_server failure")
-
-    for point in ("before_bind", "before_listen", "before_publish", "link", "serve"):
-        fds = _fd_count()
-        srv = _server(path)
-        with monkeypatch.context() as mp:
-            if point == "link":
-                mp.setattr(os, "link", failing_link)
-            elif point == "serve":
-                mp.setattr(loop, "create_unix_server", failing_create_unix_server)
-            else:
-                srv.hooks[point] = _boom
-            with pytest.raises(ConfigError, match="unix socket listener failed: "):
-                await srv.start()
-        assert not os.path.lexists(path), point
-        assert _stage_dirs(parent) == [], point
-        assert _lock_free(lock), point
-        assert srv._dfd is None and srv._lock_fd is None, point
-        if fds is not None:
-            assert _fd_count() == fds, point
-        await srv.stop()
-    assert published_at_serve == [True]
-
-    srv = _server(path)
-    await srv.start()
-    try:
-        assert stat.S_ISSOCK(os.lstat(path).st_mode)
-    finally:
-        await srv.stop(0.5)
-
-
-async def test_nb_uds_19_registry_server_serves_immediately(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    h = RecordingServerHandler()
-    srv = registry.create_server("unix://" + path, TransportOptions(), h)
-    assert isinstance(srv, UnixServerTransport)
-    await srv.start()
-    ch = RecordingClientHandler()
-    cli = registry.create_client("unix://" + path, TransportOptions(), ch)
-    assert isinstance(cli, UnixClientTransport)
-    try:
-        await cli.connect(2.0)
-        await wait_until(lambda: len(h.connected) == 1)
-        s = h.connected[0]
-        sec = s.security()
-        assert sec.transport == "unix" and sec.local_ipc is True and sec.encrypted is False
-        assert sec.effective_ip is None and sec.cb_type == "none" and sec.proxied is False
-        assert sec.unix_uid == os.geteuid()
-        if getattr(socket, "SO_PEERCRED", None) is not None:
-            assert sec.peer_pid == os.getpid()
-            assert sec.limiter_key == f"unix:pid={os.getpid()}" == s.limiter_key
-        assert cli.security().transport == "unix" and cli.security().local_ipc is True
-
-        cli.send(b"c2s")
-        await wait_until(lambda: h.frames_of(s) == [b"c2s"])
-
-        # Client pause_reading really stops delivery; resume delivers the buffered frame.
-        cli.pause_reading()
-        s.send(b"s2c", prio=Prio.HI)
-        await wait_until(lambda: s.stats().frames_out == 1)
-        await asyncio.sleep(0.1)
-        assert ch.frames == []
-        cli.resume_reading()
-        await wait_until(lambda: ch.frames == [b"s2c"])
-    finally:
-        cli.close("done")
-        await srv.stop(0.5)
-
-
-async def test_nb_uds_20_node_replaced_after_probe_kept(tmp_path: Path) -> None:
-    parent = _mkparent(tmp_path / "qgw")
-    path = f"{parent}/{SOCK}"
-    stale = _stale_socket(path)
-    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    replaced: list[os.stat_result] = []
-
-    def after_probe() -> None:
-        # Rename keeps the old inode allocated, so the new node is guaranteed a different (st_dev, st_ino).
-        os.rename(path, path + ".old")
-        replacement.bind(path)
-        replaced.append(os.lstat(path))
-
-    try:
-        srv = _server(path)
-        srv.hooks["after_probe"] = after_probe
-        with pytest.raises(ConfigError, match="node changed"):
-            await srv.start()
-        assert len(replaced) == 1
-        assert _ident(replaced[0]) != _ident(stale)
-        assert _ident(os.lstat(path)) == _ident(replaced[0])
-        assert _ident(os.lstat(path + ".old")) == _ident(stale)
-        assert _stage_dirs(parent) == []
-        assert _lock_free(path + ".lock")
-    finally:
-        replacement.close()

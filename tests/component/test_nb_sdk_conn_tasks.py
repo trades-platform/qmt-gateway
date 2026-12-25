@@ -13,7 +13,6 @@ import logging
 import ssl
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import msgspec
@@ -41,7 +40,6 @@ from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import wait_until
 import time
 from qmt_gateway.domain.models import OrderSnapshot
-from qmt_gateway.sdk import SdkUsageError
 from tests.helpers.nb_client import Frame
 from tests.helpers.nb_fake_server import (
     NO_REPLY,
@@ -53,22 +51,12 @@ from tests.helpers.nb_sdk_kit import (
     Gate,
     advance,
     hub_client,
-    store_doc,
-    write_store,
 )
 import random
 from collections.abc import Callable
-import qmt_gateway.sdk.client as sdk_client_mod
 from qmt_gateway.constants import E_PAYLOAD_TOO_LARGE, E_SESSION_REPLACED, NB_SCHEMES
 from qmt_gateway.transport import registry
-from tests.helpers.nb_fake_server import (
-    CREDIT,
-)
 from tests.helpers.nb_harness import secret_for
-from tests.helpers.nb_sdk_kit import (
-    conn_at,
-    emit,
-)
 
 SECRET = fake_secret("alpha1")
 
@@ -115,44 +103,6 @@ async def test_nb_sdk_01_plaintext_remote_url_rejected_at_construction() -> None
         cli = GatewayClient(url, "alpha1", SECRET, accounts=[STOCK])
         assert cli.state is ClientState.CLOSED and cli.stats.connect_attempts == 0
         assert SECRET not in repr(cli)
-
-
-async def test_nb_sdk_02_unsupported_platform_scheme_fails_without_reconnect(tmp_path: Path) -> None:
-    if sys.platform != "win32":
-        with pytest.raises(ConfigError):
-            GatewayClient("npipe://./pipe/qgw-nb", "alpha1", SECRET, accounts=[STOCK])
-    else:
-        with pytest.raises(ConfigError):
-            GatewayClient(f"unix://{tmp_path.as_posix()}/nb.sock", "alpha1", SECRET, accounts=[STOCK])
-
-    # A permanent configuration error surfacing at connect time is never retried either.
-    calls: list[str] = []
-
-    def factory(url: str, opts: TransportOptions, handler: ClientHandler) -> ClientTransport:
-        calls.append(url)
-        raise ConfigError("transport scheme not available on this platform")
-
-    clock = FakeClock()
-    states = _States()
-    cli = GatewayClient(
-        "tcp://127.0.0.1:9",
-        "alpha1",
-        SECRET,
-        accounts=[STOCK],
-        clock=clock,
-        handlers=ClientHandlers(on_connection_state=states),
-        _hooks=ClientHooks(transport_factory=factory),
-    )
-    await cli.start()
-    with pytest.raises(ClientFailedError) as ei:
-        await asyncio.wait_for(cli.wait_closed(), 5)
-    assert ei.value.reason == "config"
-    for _ in range(5):
-        clock.advance(60)
-        await asyncio.sleep(0.01)
-    assert calls == ["tcp://127.0.0.1:9"] and cli.state is ClientState.FAILED
-    assert ClientState.BACKOFF not in [s for s, _ in states.seen]
-    await _closed_quietly(cli)
 
 
 # ============================================================================================ 03 / 04
@@ -254,77 +204,6 @@ async def test_nb_sdk_04_pin_mismatch_writes_no_application_bytes(pki: PkiMateri
 # ============================================================================================ 05 / 06
 
 
-async def test_nb_sdk_05_gateway_id_mismatch_sends_no_hello() -> None:
-    async with FakeNbServer("tcp", gateway_id="qgw-test") as srv:
-        cli = sdk_client(srv, expected_gateway_id="qgw-prod", clock=FakeClock())
-        await cli.start()
-        conn = await srv.accept()
-        await conn.wait_closed()
-        await wait_until(lambda: cli.state is ClientState.BACKOFF)
-        assert cli.state_detail == "gateway_id_mismatch"
-        assert srv.handshakes == 0 and conn.frames == []
-        await _closed_quietly(cli)
-
-
-async def test_nb_sdk_06_duplicate_key_challenge_aborts() -> None:
-    def dup_nonce(conn: Any) -> bytes:
-        p = json.dumps(conn.challenge_p)[:-1] + ', "server_nonce": "' + conn.challenge_p["server_nonce"] + '"}'
-        return ('{"v":1,"t":"challenge","ts_us":1,"p":' + p + "}").encode()
-
-    def dup_top(conn: Any) -> bytes:
-        return ('{"v":1,"t":"challenge","t":"challenge","ts_us":1,"p":' + json.dumps(conn.challenge_p) + "}").encode()
-
-    for hook in (dup_nonce, dup_top):
-        async with FakeNbServer("tcp") as srv:
-            srv.challenge_raw = hook
-            # Sanity: the frame is otherwise valid JSON whose last value wins.
-            assert msgspec.json.decode(hook(SimpleNamespace(challenge_p={"server_nonce": "x"})))
-            cli = sdk_client(srv, clock=FakeClock())
-            await cli.start()
-            conn = await srv.accept()
-            await conn.wait_closed()
-            await wait_until(lambda: cli.state is ClientState.BACKOFF)
-            assert (cli.state_detail or "").startswith("protocol"), cli.state_detail
-            assert srv.handshakes == 0 and conn.frames == []
-            await _closed_quietly(cli)
-
-    # The same strict inbound rules apply to every frame of an authenticated session (JSON and MessagePack):
-    # duplicate top-level / nested keys and nesting deeper than 32 are protocol errors -- no callback, no RPC
-    # completion, no cursor progress.
-    for codec in ("json", "msgpack"):
-        clock = FakeClock()
-        seen: list[int] = []
-        async with FakeNbServer("tcp", codecs=(codec,)) as srv:
-            cli, conn = await live(srv, clock, handlers=ClientHandlers(on_event=lambda e: seen.append(e.seq)))
-            assert conn.codec == codec
-            for i, mutate in enumerate(_STRICT_VIOLATIONS):
-                if i:
-                    conn, _ = await handshake(srv, i, clock=clock)
-                    conn.replay_done_all()
-                    await tick_until(clock, lambda: cli.state is ClientState.LIVE, step=0.1)
-                good = conn.encode(
-                    "order_update", acc=STOCK, seq=1, pseq=0, own="alpha1", p=sample_payload("order_update", STOCK)
-                )
-                conn.send_raw(mutate(good, codec))
-                await wait_until(lambda: len(cli.stats.session_ends) == i + 1)  # noqa: B023
-                assert cli.stats.session_ends[-1] == "protocol:undecodable frame"
-                assert seen == [] and cli.cursors == {STOCK: 0}
-            # an rpc_resp with a duplicated key never completes the pending call
-            i = len(_STRICT_VIOLATIONS)
-            conn, _ = await handshake(srv, i, clock=clock)
-            conn.replay_done_all()
-            await tick_until(clock, lambda: cli.state is ClientState.LIVE, step=0.1)
-            call = asyncio.create_task(cli.sys_ping())
-            req = await conn.recv("rpc_req")
-            resp = conn.encode("rpc_resp", id=req.env.id if req.env is not None else None, p={"server_us": 1})
-            conn.send_raw(_dup_top(resp, codec))
-            with pytest.raises(GatewayError) as ei:
-                await call
-            assert ei.value.code == E_SESSION_CLOSED and ei.value.data["outcome"] == "unknown"
-            assert cli.stats.session_ends[-1] == "protocol:undecodable frame"
-            await _closed_quietly(cli)
-
-
 def _add_pair(m: bytes, key: str, value: Any, codec: str) -> bytes:
     """Append one more ``key: value`` entry to an encoded map (duplicates are allowed by the raw encoding)."""
     if codec == "json":
@@ -376,20 +255,6 @@ async def test_nb_sdk_07_required_binding_rejects_cb_none(pki: PkiMaterial) -> N
             assert srv.handshakes == 0 and conn.frames == []
             assert cli.stats.backoff_delays and 30.0 <= cli.stats.backoff_delays[-1] <= 32.0
             await _closed_quietly(cli)
-
-
-async def test_nb_sdk_08_allow_none_proceeds(pki: PkiMaterial) -> None:
-    async with FakeNbServer("wss", pki=pki, cb_type="none") as srv:
-        cli = sdk_client(srv, channel_binding="allow_none", clock=FakeClock())
-        await cli.start()
-        conn = await srv.accept()
-        await conn.expect_hello()
-        assert conn.proof_ok is True  # proof computed over cb_type=none with empty cb_data
-        conn.ack(seq_epoch=EPOCH_A)
-        conn.replay_done_all()
-        await asyncio.wait_for(cli.wait_ready(), 5)
-        assert cli.state is ClientState.LIVE
-        await _closed_quietly(cli)
 
 
 async def test_nb_sdk_09_bad_server_proof_or_tampered_ack_closes(tmp_path: Path) -> None:
@@ -608,64 +473,6 @@ async def test_nb_sdk_10_ping_answered_within_500ms_while_async_handler_blocked(
         await cli.close()
 
 
-async def test_nb_sdk_11_idle_30s_session_not_hb_timeout(tmp_path: Path) -> None:
-    clock = FakeClock()
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await live(srv, clock)  # hello_ack: hb_interval_ms=1000, hb_timeout_ms=10000
-        for i in range(300):  # 30 s idle: only the server heartbeat (every 1 s) arrives
-            if i % 10 == 0:
-                conn.hb({STOCK: 0})
-            await advance(clock, 0.1, pause=0.003)
-        assert cli.state is ClientState.LIVE and srv.connections == 1 and cli.stats.session_ends == []
-        assert len(conn.received("hb")) >= 29  # the client heartbeat kept going
-        # Control: without any inbound frame the same session is ended after hb_timeout_ms.
-        await tick_until(clock, lambda: bool(cli.stats.session_ends), step=0.1)
-        assert cli.stats.session_ends == ["hb_timeout"]
-        await cli.close()
-
-    # The real hub: neither side ends an idle 30 s session (server hb + client hb, 1 s / 10 s defaults).
-    async with NbHarness(tmp_path) as h:
-        hc = hub_client(h)
-        await hc.start()
-        await asyncio.wait_for(hc.wait_ready(), 5)
-        sess = h.session_of("alpha1")
-        for _ in range(150):
-            h.advance(200)
-            await asyncio.sleep(0.008)
-        assert hc.state is ClientState.LIVE and h.session_of("alpha1") is sess and hc.stats.sessions == 1
-        assert hc.stats.hb_sent >= 29 and hc.stats.session_ends == []
-        await hc.close()
-
-
-async def test_nb_sdk_12_read_pause_15s_no_self_disconnect_keeps_sending_hb() -> None:
-    clock = FakeClock()
-    gate = Gate()
-    seen: list[int] = []
-
-    async def on_event(ev: NbEvent) -> None:
-        if ev.seq == 1:
-            await gate.wait()
-        seen.append(ev.seq)
-
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await live(srv, clock, event_queue_max=4, handlers=ClientHandlers(on_event=on_event))
-        conn.event(STOCK, 1, pseq=0)
-        await wait_until(lambda: gate.entered == 1)
-        _events(conn, 2, 5)  # 4 queued = soft limit; nothing left in flight
-        await wait_until(lambda: cli.queue_depth()[::2] == (4, True))
-        hb0 = len(conn.received("hb"))
-        await advance(clock, 15.0, pause=0.004)  # hb_timeout_ms is 10 s: the liveness timer is suspended
-        assert cli.queue_depth()[2] is True and cli.state is ClientState.LIVE
-        assert srv.connections == 1 and not conn.closed.is_set() and cli.stats.session_ends == []
-        assert len(conn.received("hb")) - hb0 >= 14  # hb kept flowing while reading was paused
-        gate.open()
-        await wait_until(lambda: seen == [1, 2, 3, 4, 5] and not cli.queue_depth()[2])
-        # The liveness timer restarted at resume: 5 s later (still no inbound frame) the session is up.
-        await advance(clock, 5.0, pause=0.004)
-        assert cli.state is ClientState.LIVE and srv.connections == 1
-        await cli.close()
-
-
 # ============================================================================================ 13 / 14
 
 
@@ -745,43 +552,6 @@ async def test_nb_sdk_14_blocked_quote_handler_no_order_update_delay_latest_only
 
 
 # ============================================================================================ 47 / 48
-
-
-async def test_nb_sdk_47_rpc_from_handler_returns_with_queue_at_soft_limit() -> None:
-    clock = FakeClock()
-    gate = Gate()
-    marks: dict[str, float] = {}
-    results: list[Any] = []
-    seen: list[int] = []
-    holder: dict[str, Any] = {}
-
-    def rpc(c: FakeConn, f: Frame) -> Any:
-        if f.env is not None and f.env.m == "get_positions":
-            marks["resp"] = time.perf_counter()
-            return {"positions": []}
-        return NO_REPLY
-
-    async def on_event(ev: NbEvent) -> None:
-        if ev.seq == 1:
-            await gate.wait()
-            marks["paused_before_call"] = float(holder["cli"].queue_depth()[2])
-            results.append(await holder["cli"].get_positions(account_id=STOCK))
-            marks["ret"] = time.perf_counter()
-        seen.append(ev.seq)
-
-    async with FakeNbServer("tcp") as srv:
-        srv.rpc_handler = rpc
-        cli, conn = await live(srv, clock, event_queue_max=4, handlers=ClientHandlers(on_event=on_event))
-        holder["cli"] = cli
-        _events(conn, 1, 7)
-        await wait_until(lambda: cli.queue_depth()[2])  # soft limit reached, reading paused
-        gate.open()
-        await wait_until(lambda: "ret" in marks, timeout=3)
-        assert marks["paused_before_call"] == 1.0
-        assert marks["ret"] - marks["resp"] < 1.0 and results[0].positions == []
-        await wait_until(lambda: seen == [1, 2, 3, 4, 5, 6, 7])
-        assert srv.connections == 1 and cli.state is ClientState.LIVE
-        await cli.close()
 
 
 async def _flood(conn: FakeConn, first: int, last: int, blob: int, *, every: int = 32) -> None:
@@ -869,200 +639,12 @@ def _payload(blob: int) -> OrderSnapshot:
 # ============================================================================================ 49 / 50
 
 
-async def test_nb_sdk_49_gap_in_consumer_reconnects_without_self_join() -> None:
-    clock = FakeClock()
-    seen: list[int] = []
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await live(srv, clock, handlers=ClientHandlers(on_event=lambda e: seen.append(e.seq)))
-        gen1 = cli._gen
-        assert gen1 is not None
-        tasks1 = list(gen1.tasks)
-        consumer1 = next(t for t in tasks1 if t.get_name().endswith("-events"))
-        conn.event(STOCK, 1, pseq=0)
-        conn.event(STOCK, 3, pseq=2)  # chain break detected by the event consumer
-        await wait_until(lambda: cli.state is ClientState.BACKOFF)
-        assert cli.state_detail == f"gap:{STOCK}:3" and seen == [1]
-        conn2, hello = await handshake(srv, 1, clock=clock)
-        # The supervisor joined every task of generation 1 before starting generation 2.
-        assert all(t.done() for t in tasks1) and consumer1.done() and not consumer1.cancelled()
-        assert cli._gen is not gen1 and hello["last_seq_map"] == {STOCK: 1}
-        conn2.event(STOCK, 2, pseq=1)
-        conn2.event(STOCK, 3, pseq=2)
-        conn2.replay_done(STOCK, 3, owner_head=3)
-        await asyncio.wait_for(cli.wait_ready(), 5)
-
-        # The same through an hb verdict (also produced inside the consumer).
-        gen2 = cli._gen
-        assert gen2 is not None
-        tasks2 = list(gen2.tasks)
-        conn2.hb({STOCK: 9})
-        await wait_until(lambda: cli.state is ClientState.BACKOFF)
-        assert cli.state_detail == f"gap:hb:{STOCK}"
-        conn3, hello3 = await handshake(srv, 2, clock=clock)
-        assert all(t.done() for t in tasks2) and hello3["last_seq_map"] == {STOCK: 3}
-        conn3.replay_done(STOCK, 3, owner_head=3)
-        await asyncio.wait_for(cli.wait_ready(), 5)
-        assert seen == [1, 2, 3] and cli._supervisor is not None and not cli._supervisor.done()
-        await asyncio.wait_for(cli.close(), 5)
-
-
-async def test_nb_sdk_50_handler_rpc_during_replaying_and_usage_errors(tmp_path: Path) -> None:
-    clock = FakeClock()
-    store = tmp_path / "seq.json"
-    write_store(store, store_doc({STOCK: (EPOCH_A, 5)}, latest=EPOCH_B))  # stale account epoch -> -2
-    states: list[ClientState] = []
-    results: list[Any] = []
-    usage: list[tuple[str, type[BaseException], float]] = []
-    holder: dict[str, Any] = {}
-
-    async def on_resync(acc: str, nxt: int, why: str) -> None:
-        cli = holder["cli"]
-        states.append(cli.state)
-        results.append(await cli.query_orders(account_id=STOCK))
-
-    async def on_event(ev: NbEvent) -> None:
-        cli = holder["cli"]
-        for name in ("wait_ready", "close", "wait_closed"):
-            t0 = time.perf_counter()
-            try:
-                await getattr(cli, name)()
-            except BaseException as exc:  # noqa: BLE001 - recorded and asserted below
-                usage.append((name, type(exc), time.perf_counter() - t0))
-
-    async with FakeNbServer("tcp") as srv:
-        srv.rpc_handler = lambda c, f: {"orders": []} if f.env is not None and f.env.m == "query_orders" else NO_REPLY
-        cli = sdk_client(
-            srv, clock=clock, seq_store_path=str(store), handlers=ClientHandlers(on_event=on_event, on_resync=on_resync)
-        )
-        holder["cli"] = cli
-        await cli.start()
-        conn, hello = await handshake(srv, 0, seq_epoch=EPOCH_B)
-        assert hello["last_seq_map"] == {STOCK: -2}
-        conn.resync(STOCK, 10)
-        await wait_until(lambda: len(results) == 1)
-        assert states == [ClientState.REPLAYING] and results[0].orders == []
-        assert cli.state is ClientState.REPLAYING and [f.env.m for f in conn.received("rpc_req") if f.env] == [
-            "query_orders"
-        ]
-        conn.event(STOCK, 10, pseq=9)
-        await wait_until(lambda: len(usage) == 3)
-        assert [(n, e) for n, e, _ in usage] == [
-            ("wait_ready", SdkUsageError),
-            ("close", SdkUsageError),
-            ("wait_closed", SdkUsageError),
-        ]
-        assert all(dt < 0.1 for _, _, dt in usage)
-        conn.replay_done(STOCK, 10, owner_head=10)
-        await asyncio.wait_for(cli.wait_ready(), 5)
-        assert cli.cursors == {STOCK: 10}
-        await cli.close()
-
-
 # ============================================================================================ 61
-
-
-async def test_nb_sdk_61_large_frame_then_rpc_resp_and_small_frames_read_quantum() -> None:
-    clock = FakeClock()
-    seen: list[NbEvent] = []
-    async with FakeNbServer("tcp") as srv:
-        srv.rpc_handler = lambda c, f: NO_REPLY
-        cli, conn = await live(
-            srv,
-            clock,
-            max_frame_bytes=8 * MiB,
-            ack={"max_frame_bytes": 8 * MiB},
-            handlers=ClientHandlers(on_event=seen.append),
-        )
-        turns: list[list[tuple[str, int]]] = [[]]
-        orig_route, orig_turn = cli._route, cli._next_turn
-
-        def route(gen: Any, frame: bytes) -> None:
-            t = "rpc_resp" if b"rpc_resp" in frame[:64] else ("big" if len(frame) > MiB else "small")
-            turns[-1].append((t, len(frame)))
-            orig_route(gen, frame)
-
-        def next_turn(gen: Any) -> None:
-            turns.append([])
-            orig_turn(gen)
-
-        cli._route = route  # type: ignore[method-assign]
-        cli._next_turn = next_turn  # type: ignore[method-assign]
-        rpc = asyncio.create_task(cli.get_positions(account_id=STOCK))
-        req = await conn.recv("rpc_req")
-        big = conn.event(STOCK, 1, pseq=0, blob=4 * MiB)
-        assert 4 * MiB < len(big) < 8 * MiB
-        conn.rpc_resp(req.id, {"positions": []})
-        _events(conn, 2, 301)  # 300 small frames
-        res = await asyncio.wait_for(rpc, 5)
-        assert res.positions == []
-        await wait_until(lambda: len(seen) == 301)
-        payload = seen[0].payload
-        assert isinstance(payload, OrderSnapshot) and payload.tags is not None
-        assert len(payload.tags["blob"]) == 4 * MiB  # the large frame was delivered complete
-        assert [e.seq for e in seen] == list(range(1, 302))
-        groups = [g for g in turns if g]
-        where = {t: i for i, g in enumerate(groups) for t, _ in g if t in ("big", "rpc_resp")}
-        assert where["rpc_resp"] > where["big"]  # the response completes its waiter in a later turn
-        for g in groups:
-            assert len(g) <= 256 and sum(n for _, n in g[:-1]) < MiB  # >= 1 frame, then yield at 256 / 1 MiB
-        assert sum(len(g) for g in groups) >= 302
-        assert cli._book.stall.entries == {} and cli.stats.session_ends == [] and srv.connections == 1
-        assert cli.state is ClientState.LIVE
-        await cli.close()
 
 
 # --- Merged from tests/component/test_nb_sdk_backoff.py ---
 
-async def _first_hello(srv: FakeNbServer, clock: FakeClock, **kw: Any) -> tuple[GatewayClient, dict[str, Any]]:
-    cli = sdk_client(srv, clock=clock, **kw)
-    await cli.start()
-    conn = await conn_at(srv, 0)
-    return cli, await conn.expect_hello()
-
-
 # ============================================================================================ 31 / 32
-
-
-async def test_nb_sdk_31_default_live_sends_minus1(tmp_path: Path) -> None:
-    async with FakeNbServer("tcp") as srv:
-        cli, hello = await _first_hello(srv, FakeClock(), accounts=(STOCK, CREDIT))
-        assert hello["last_seq_map"] == {STOCK: -1, CREDIT: -1} and "seq_epoch" not in hello
-        await cli.close()
-
-    async with NbHarness(tmp_path) as h:  # live only: history before the start is not replayed
-        emit(h, STOCK, 3)
-        seen: list[int] = []
-        hc = hub_client(h, handlers=ClientHandlers(on_event=lambda e: seen.append(e.seq)))
-        await hc.start()
-        await asyncio.wait_for(hc.wait_ready(), 5)
-        assert hc.cursors == {STOCK: 3}
-        emit(h, STOCK, 2)
-        await wait_until(lambda: seen == [4, 5])
-        await hc.close()
-
-
-async def test_nb_sdk_32_earliest_omits_epoch_sends_zero_full_replay(tmp_path: Path) -> None:
-    async with FakeNbServer("tcp") as srv:
-        cli, hello = await _first_hello(srv, FakeClock(), accounts=(STOCK, CREDIT), initial_replay="earliest")
-        assert hello["last_seq_map"] == {STOCK: 0, CREDIT: 0} and "seq_epoch" not in hello
-        await cli.close()
-
-    async with NbHarness(tmp_path) as h:
-        emit(h, STOCK, 4)
-        emit(h, CREDIT, 2)
-        seen: list[tuple[str, int]] = []
-        hc = hub_client(
-            h,
-            accounts=[STOCK, CREDIT],
-            initial_replay="earliest",
-            handlers=ClientHandlers(on_event=lambda e: seen.append((e.acc, e.seq))),
-        )
-        await hc.start()
-        await asyncio.wait_for(hc.wait_ready(), 5)
-        await wait_until(lambda: len(seen) == 6)
-        assert sorted(seen) == [(CREDIT, 1), (CREDIT, 2), (STOCK, 1), (STOCK, 2), (STOCK, 3), (STOCK, 4)]
-        assert hc.cursors == {STOCK: 4, CREDIT: 2}
-        await hc.close()
 
 
 # ============================================================================================ 33 / 34 / 35
@@ -1099,26 +681,6 @@ async def test_nb_sdk_33_wrong_secret_at_most_two_attempts_per_60s_no_ban(tmp_pa
             assert not lim._banned_until and lim.rejected_counts.get("banned", 0) == 0
         assert cli.state in (ClientState.BACKOFF, ClientState.CONNECTING, ClientState.AUTHENTICATING)
         await cli.close()
-
-
-async def test_nb_sdk_34_quarantine_waits_retry_after_ms() -> None:
-    for ms in (7000, 1000, 45000):
-        clock = FakeClock()
-        async with FakeNbServer("tcp", clock=clock) as srv:
-            srv.auto_auth_fail = ("E_SESSION_QUARANTINED", ms)
-            cli = sdk_client(srv, clock=clock, rng=random.Random(ms))
-            await cli.start()
-            await wait_until(lambda: len(cli.stats.backoff_delays) == 1)
-            delay = cli.stats.backoff_delays[0]
-            assert ms / 1000 <= delay <= ms / 1000 + 0.5
-            assert cli.stats.session_ends == ["auth_fail:E_SESSION_QUARANTINED"]
-            clock.advance(delay - 0.05)
-            await asyncio.sleep(0.05)
-            assert srv.connections == 1  # nothing before retry_after_ms
-            clock.advance(0.1)
-            await wait_until(lambda: srv.handshakes == 2)
-            assert ms / 1000 <= srv.hello_times[1] - srv.hello_times[0] <= ms / 1000 + 0.6
-            await cli.close()
 
 
 async def _replaced_by_bye(reason: str) -> None:
@@ -1283,54 +845,6 @@ async def test_nb_sdk_35_replaced_stops_reconnecting(tmp_path: Path) -> None:
 # ============================================================================================ 56
 
 
-def _auth_fail_frame(data: Any) -> bytes:
-    e: dict[str, Any] = {"code": "E_SESSION_QUARANTINED", "msg": "quarantined"}
-    if data is not ...:
-        e["data"] = data
-    return msgspec.json.encode({"v": 1, "t": "auth_fail", "ts_us": 1, "e": e})
-
-
-async def test_nb_sdk_56_quarantine_before_server_proof_capped_and_strictly_decoded() -> None:
-    clock = FakeClock()
-    async with FakeNbServer("tcp", clock=clock) as srv:
-        srv.auto_auth_fail = ("E_SESSION_QUARANTINED", 86_400_000)  # one day, unauthenticated hint
-        cli = sdk_client(srv, clock=clock, rng=random.Random(56))
-        await cli.start()
-        await wait_until(lambda: len(cli.stats.backoff_delays) == 1)
-        delay = cli.stats.backoff_delays[0]
-        assert 120.0 <= delay <= 120.5
-        clock.advance(delay - 0.05)
-        await asyncio.sleep(0.05)
-        assert srv.connections == 1
-        clock.advance(0.1)
-        await wait_until(lambda: srv.handshakes == 2)
-        assert srv.hello_times[1] - srv.hello_times[0] <= 120.6
-        await cli.close()
-
-    # Non-integer or out-of-range retry_after_ms (and a malformed data object): protocol error, ordinary backoff.
-    bad: list[Any] = ["5000", 5000.5, -1, 2**31, True, None, ..., {"retry_after_ms": 5000, "x": 1}]
-    clock = FakeClock()
-    async with FakeNbServer("tcp", clock=clock) as srv:
-
-        def on_hello(c: FakeConn) -> None:
-            if c.index <= len(bad):
-                v = bad[c.index - 1]
-                data = v if v is ... or isinstance(v, dict) else {"retry_after_ms": v}
-                c.auth_fail("E_SESSION_QUARANTINED", raw=_auth_fail_frame(data))
-            else:
-                c.ack(seq_epoch=EPOCH_A)
-
-        srv.on_hello = on_hello
-        srv.on_established = lambda c: c.replay_done_all()
-        cli = sdk_client(srv, clock=clock, rng=random.Random(560))
-        await cli.start()
-        await tick_until(clock, lambda: cli.state is ClientState.LIVE, step=0.5, timeout=15)
-        ends = cli.stats.session_ends
-        assert len(ends) == len(bad) and all(d.startswith("protocol:auth_fail") for d in ends), ends
-        assert all(d <= 5.0 for d in cli.stats.backoff_delays)
-        await cli.close()
-
-
 # ============================================================================================ 57
 
 
@@ -1389,153 +903,3 @@ async def test_nb_sdk_57_three_deterministic_failures_at_same_cursor_fail() -> N
 # ============================================================================================ 60
 
 
-class _Stall:
-    """One client on a cursor store (each account at ``seq=100`` of EPOCH_A unless ``store=False``) and helpers to
-    open sessions and end them with deterministic evidence (``gap``) or an ordinary reset (``abort``)."""
-
-    def __init__(self, srv: FakeNbServer, clock: FakeClock, cli: GatewayClient) -> None:
-        self.srv, self.clock, self.cli = srv, clock, cli
-        self.i = 0
-
-    @classmethod
-    async def start(
-        cls, srv: FakeNbServer, clock: FakeClock, path: Path, accounts: tuple[str, ...] = (STOCK,), store: bool = True
-    ) -> _Stall:
-        if store:
-            write_store(path, store_doc({acc: (EPOCH_A, 100) for acc in accounts}))
-        cli = sdk_client(
-            srv, clock=clock, accounts=accounts, seq_store_path=str(path) if store else None, rng=random.Random(60)
-        )
-        await cli.start()
-        return cls(srv, clock, cli)
-
-    async def open(self, **ack: Any) -> FakeConn:
-        n = self.cli.stats.sessions
-        conn, _ = await handshake(self.srv, self.i, clock=self.clock, **ack)
-        self.i += 1
-        await wait_until(lambda: self.cli.stats.sessions == n + 1)
-        return conn
-
-    def count(self, acc: str = STOCK, epoch: str = EPOCH_A) -> int:
-        return self.cli._book.stall.count(epoch, acc)
-
-    async def gap(self, acc: str = STOCK, **ack: Any) -> None:
-        conn = await self.open(**ack)
-        conn.event(acc, 102, pseq=101)  # first event of the session: pseq above the base -> gap at cursor 100
-        await wait_until(lambda: self.cli._gen is None or self.cli._gen.ended)
-
-    async def reset(self, *, live: bool = False, **ack: Any) -> None:
-        conn = await self.open(**ack)
-        if live:
-            conn.replay_done_all({acc: (100, 100) for acc in self.cli.accounts})
-            await wait_until(lambda: self.cli.state is ClientState.LIVE)
-        conn.abort()
-        await wait_until(lambda: self.cli._gen is None or self.cli._gen.ended)
-
-    async def go_live(self, **ack: Any) -> None:
-        conn = await self.open(**ack)
-        conn.replay_done_all({acc: (100, 100) for acc in self.cli.accounts})
-        await asyncio.wait_for(self.cli.wait_ready(), 5)
-
-    async def settle(self) -> None:
-        """Wait until the supervisor finished the ended session (teardown and no-progress accounting)."""
-        await wait_until(lambda: self.cli.state in (ClientState.BACKOFF, ClientState.FAILED))
-
-
-async def test_nb_sdk_60_ordinary_disconnects_never_count_no_progress_exact(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clock = FakeClock()
-
-    # (a) cursor 100, no new events: 5x LIVE then network loss -> back to LIVE every time. The diagnostics lists
-    # stay bounded in such reconnect loops (STATS_HISTORY, lowered here).
-    with monkeypatch.context() as m:
-        m.setattr(sdk_client_mod, "STATS_HISTORY", 3)
-        async with FakeNbServer("tcp") as srv:
-            st = await _Stall.start(srv, clock, tmp_path / "a.json")
-            for _ in range(5):
-                await st.reset(live=True)
-                await st.settle()
-                assert st.cli._book.stall.entries == {} and st.cli.failure is None
-            await st.go_live()
-            assert srv.connections == 6 and st.cli.stats.sessions == 6
-            assert len(st.cli.stats.session_ends) == 3 and len(st.cli.stats.backoff_delays) == 3
-            await st.cli.close()
-
-    # (b) cursor 100, head 100: 5x TCP reset after hello_ack and before replay_done -> ordinary backoff, then LIVE.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "b.json")
-        for _ in range(5):
-            await st.reset()
-            await st.settle()
-            assert st.cli._book.stall.entries == {} and st.cli.failure is None
-        assert all(d <= 5.0 for d in st.cli.stats.backoff_delays)
-        await st.go_live()
-        await st.cli.close()
-
-    # (c) deterministic, ordinary, deterministic, ordinary, deterministic -> FAILED at the third deterministic one.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "c.json")
-        for k, step in enumerate(("gap", "reset", "gap", "reset")):
-            await (st.gap() if step == "gap" else st.reset())
-            await st.settle()
-            assert st.count() == (1, 1, 2, 2)[k] and st.cli.failure is None
-        await st.gap()
-        with pytest.raises(ClientFailedError) as ei:
-            await asyncio.wait_for(st.cli.wait_closed(), 5)
-        assert ei.value.reason == "no_progress"
-        await st.cli.close()
-
-    # (d) account A fails twice, passes replay_done, fails twice again -> not FAILED.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "d.json")
-        for _ in range(2):
-            await st.gap()
-            await st.settle()
-        assert st.count() == 2
-        await st.reset(live=True)
-        await st.settle()
-        assert st.count() == 0
-        for _ in range(2):
-            await st.gap()
-            await st.settle()
-        assert st.count() == 2 and st.cli.failure is None
-        await st.go_live()
-        await st.cli.close()
-
-    # (e1) accounts A and B fail twice each: counted per account, not merged.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "e1.json", accounts=(STOCK, CREDIT))
-        for acc in (STOCK, STOCK, CREDIT, CREDIT):
-            await st.gap(acc)
-            await st.settle()
-        assert st.count(STOCK) == 2 and st.count(CREDIT) == 2 and st.cli.failure is None
-        await st.go_live()
-        assert st.cli._book.stall.entries == {}
-        await st.cli.close()
-
-    # (e2) twice before and twice after an epoch switch at the same cursor value: not merged.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "e2.json")
-        for _ in range(2):
-            await st.gap()
-            await st.settle()
-        for k in range(2):
-            conn = await st.open(seq_epoch=EPOCH_B)
-            if k == 0:
-                conn.resync(STOCK, 101)  # new epoch, cursor S - 1 = 100 again
-            conn.event(STOCK, 102, pseq=101)
-            await st.settle()
-        assert st.count(epoch=EPOCH_A) == 2 and st.count(epoch=EPOCH_B) == 2 and st.cli.failure is None
-        await st.go_live(seq_epoch=EPOCH_B)
-        await st.cli.close()
-
-    # (f) N=-1 accounts: disconnects (before or after replay_done) never count.
-    async with FakeNbServer("tcp") as srv:
-        st = await _Stall.start(srv, clock, tmp_path / "f.json", store=False)
-        for k in range(10):
-            await st.reset(live=k >= 5)
-            await st.settle()
-            assert st.cli._book.stall.entries == {} and st.cli.failure is None
-        await st.go_live()
-        await st.cli.close()

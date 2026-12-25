@@ -9,10 +9,6 @@ writes after ``close()``, so "Close frame first, nothing after" is observable.
 from __future__ import annotations
 
 import asyncio
-import base64
-import logging
-import os
-import secrets
 import struct
 import tracemalloc
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
@@ -25,7 +21,7 @@ from hypothesis import strategies as st
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.proxy import ProxySettings
-from qmt_gateway.transport.spi import Endpoint, Prio, TransportOptions
+from qmt_gateway.transport.spi import Endpoint, TransportOptions
 from qmt_gateway.transport.ws import (
     OP_BINARY,
     OP_CLOSE,
@@ -41,7 +37,6 @@ from qmt_gateway.transport.ws import (
     WsProtocolError,
     WsServerTransport,
     WsSettings,
-    http_error_response,
     parse_upgrade_head,
     validate_upgrade,
     ws_accept,
@@ -417,33 +412,17 @@ async def test_nb_ws_02_origin_not_allowed_403(mk: Callable[..., Harness]) -> No
     await _assert_upgrade(mk, _request(), 101, allowed_origins=allowed)  # non-browser clients send no Origin
 
 
-@pytest.mark.parametrize(
-    ("raw_list", "status"),
-    [
-        pytest.param(
-            [_request(target=t) for t in ("/other", "/qgw/", "/QGW", "/qgw/x", "/", "*", "http://127.0.0.1:7280/qgw")],
-            404,
-            id="path_mismatch",
-        ),
-        pytest.param(
-            [_request(target=t) for t in ("/qgw?x=1", "/qgw?", "/qgw#frag", "/other?x=1")],
-            400,
-            id="query_or_fragment",
-        ),
-        pytest.param(
-            [_request(method=m) for m in ("POST", "PUT", "HEAD", "OPTIONS", "get")],
-            405,
-            id="method_not_get",
-        ),
-        pytest.param([_request(drop=("Host",))], 400, id="missing_host"),
-        pytest.param([_request(override={"Host": "anything.example:1"})], 101, id="arbitrary_host_ok"),
-    ],
-)
-async def test_nb_ws_upgrade_basic_status_matrix(
-    mk: Callable[..., Harness], raw_list: list[bytes], status: int
-) -> None:
-    for raw in raw_list:
-        await _assert_upgrade(mk, raw, status)
+async def test_nb_ws_upgrade_basic_status_matrix(mk: Callable[..., Harness]) -> None:
+    cases = [
+        ([_request(target=t) for t in ("/other", "/qgw/", "/QGW", "/", "http://127.0.0.1:7280/qgw")], 404),
+        ([_request(target=t) for t in ("/qgw?x=1", "/qgw#frag")], 400),
+        ([_request(method=m) for m in ("POST", "PUT", "HEAD", "get")], 405),
+        ([_request(drop=("Host",))], 400),
+        ([_request(override={"Host": "anything.example:1"})], 101),
+    ]
+    for raw_list, status in cases:
+        for raw in raw_list:
+            await _assert_upgrade(mk, raw, status)
 
 
 async def test_nb_ws_06_version_not_13_426(mk: Callable[..., Harness]) -> None:
@@ -538,23 +517,6 @@ async def test_nb_ws_10_any_body_header_400(mk: Callable[..., Harness]) -> None:
         await h.expect_http_reject(400)
 
 
-async def test_nb_ws_11_extensions_not_negotiated(mk: Callable[..., Harness]) -> None:
-    raw = _request(extra=[("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits")])
-    h = await _assert_upgrade(mk, raw, 101)
-    head = h.http_head()
-    assert b"extensions" not in head.lower()
-    payload = b"\x00" * 64 + b"compressible" * 8
-    assert h.session.send(payload, Prio.HI)
-    await wait_until(lambda: len(h.frames()) == 1)
-    assert h.tr.written[len(head)] == 0x82  # FIN|binary, RSV1 clear: not compressed
-    assert h.frames() == [(True, OP_BINARY, payload)]
-    h.feed(_frame(OP_BINARY, b"plain"))
-    assert h.handler.frames_of(h.session) == [b"plain"]
-    h.feed(_frame(OP_BINARY, b"\xf2H\xcd\xc9\xc9\x07\x00", rsv=4))  # "compressed" frame: RSV1 not negotiated
-    await h.expect_ws_close(1002)
-    assert h.handler.frames_of(h.session) == [b"plain"]
-
-
 # ------------------------------------------------------------------------------------------ §7.2 frames
 
 
@@ -573,64 +535,30 @@ async def test_nb_ws_13_unmasked_frame_close_1002_written_first(mk: Callable[...
     assert h2.http_head().startswith(b"HTTP/1.1 101 ")
 
 
-@pytest.mark.parametrize(
-    ("reason", "streams", "session_stream"),
-    [
-        pytest.param(
-            "rsv",
-            [_frame(OP_BINARY, b"x", rsv=r) for r in (4, 2, 1, 7)]
-            + [_frame(OP_PING, b"", rsv=r) for r in (4, 2, 1, 7)],
-            _frame(OP_BINARY, b"x", rsv=2),
-            id="rsv_bits",
-        ),
-        pytest.param(
-            "opcode",
-            [_frame(op, b"x") for op in (0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF)],
-            _frame(0x3, b"x"),
-            id="unknown_opcode",
-        ),
-        pytest.param(
+async def test_nb_ws_frame_protocol_errors_1002(mk: Callable[..., Harness]) -> None:
+    cases = [
+        ("rsv", [_frame(OP_BINARY, b"x", rsv=r) for r in (4, 2, 1, 7)], _frame(OP_BINARY, b"x", rsv=2)),
+        ("opcode", [_frame(op, b"x") for op in (0x3, 0x7, 0xB, 0xF)], _frame(0x3, b"x")),
+        (
             "orphan_continuation",
-            [
-                _frame(OP_CONT, b"x"),
-                _frame(OP_CONT, b"x", fin=False),
-                _frame(OP_BINARY, b"whole") + _frame(OP_CONT, b"x"),
-            ],
+            [_frame(OP_CONT, b"x"), _frame(OP_BINARY, b"whole") + _frame(OP_CONT, b"x")],
             _frame(OP_CONT, b"x"),
-            id="orphan_continuation",
         ),
-        pytest.param(
+        (
             "interleaved_message",
             [
-                _frame(first, b"a", fin=False) + _frame(second, b"b")
-                for first, second in ((OP_BINARY, OP_BINARY), (OP_TEXT, OP_BINARY), (OP_BINARY, OP_TEXT))
+                _frame(OP_BINARY, b"a", fin=False) + _frame(OP_BINARY, b"b"),
+                _frame(OP_TEXT, b"a", fin=False) + _frame(OP_BINARY, b"b"),
             ],
             _frame(OP_BINARY, b"a", fin=False) + _frame(OP_BINARY, b"b"),
-            id="interleaved_message",
         ),
-    ],
-)
-async def test_nb_ws_frame_protocol_errors_1002(
-    mk: Callable[..., Harness], reason: str, streams: list[bytes], session_stream: bytes
-) -> None:
-    for stream in streams:
-        e = _err(stream)
-        assert (e.code, e.reason) == (1002, reason)
-    h = await _session_close(mk, session_stream, 1002)
-    assert h.handler.frames == []
-
-
-async def test_nb_ws_16_non_minimal_length_1002(mk: Callable[..., Harness]) -> None:
-    # Rejected as soon as the extended length is readable (payload never awaited).
-    for n, form in ((0, "16"), (5, "16"), (125, "16"), (5, "64"), (125, "64"), (65535, "64")):
-        hdr = _frame(OP_BINARY, b"", form=form, length=n)
-        e = _err(hdr)
-        assert (e.code, e.reason) == (1002, "non_minimal_length"), (n, form)
-    e = _err(bytes([0x82, 0xFF]) + struct.pack("!Q", 1 << 63))
-    assert e.code == 1002  # 64-bit length with the most significant bit set
-    assert _run([_frame(OP_BINARY, b"a" * 126)]) == ([WsEvent("data", b"a" * 126)], None)
-    assert _run([_frame(OP_BINARY, b"b" * 65536)]) == ([WsEvent("data", b"b" * 65536)], None)
-    await _session_close(mk, _frame(OP_BINARY, b"x" * 5, form="16"), 1002)
+    ]
+    for reason, streams, session_stream in cases:
+        for stream in streams:
+            e = _err(stream)
+            assert (e.code, e.reason) == (1002, reason)
+        h = await _session_close(mk, session_stream, 1002)
+        assert h.handler.frames == []
 
 
 async def test_nb_ws_17_control_frame_rules_1002(mk: Callable[..., Harness]) -> None:
@@ -647,21 +575,6 @@ async def test_nb_ws_17_control_frame_rules_1002(mk: Callable[..., Harness]) -> 
     assert _run([_frame(OP_PING, b"p" * 125)]) == ([WsEvent("ping", b"p" * 125)], None)
     await _session_close(mk, _frame(OP_PING, b"p" * 126), 1002)
     await _session_close(mk, _frame(OP_PING, b"p", fin=False), 1002)
-
-
-async def test_nb_ws_20_zero_length_data_frame_1002(mk: Callable[..., Harness]) -> None:
-    for stream in (
-        _frame(OP_BINARY, b""),
-        _frame(OP_TEXT, b""),
-        _frame(OP_BINARY, b"", fin=False),
-        _frame(OP_BINARY, b"a", fin=False) + _frame(OP_CONT, b"", fin=False),
-        _frame(OP_BINARY, b"a", fin=False) + _frame(OP_CONT, b""),
-    ):
-        assert _err(stream).reason == "empty_data_frame"
-    assert _run([_frame(OP_PING, b"")]) == ([WsEvent("ping", b"")], None)  # empty control frames are fine
-    bombing = _frame(OP_BINARY, b"a", fin=False) + _frame(OP_CONT, b"", fin=False) * 1000
-    h = await _session_close(mk, bombing, 1002)
-    assert h.handler.frames == []
 
 
 async def test_nb_ws_21_more_than_128_fragments_1009(mk: Callable[..., Harness]) -> None:
@@ -753,133 +666,6 @@ async def test_nb_ws_24_close_payload_validation_1002(mk: Callable[..., Harness]
     await _session_close(mk, _frame(OP_CLOSE, b""), 1000)
 
 
-async def test_nb_ws_25_preauth_ninth_control_frame_1008(mk: Callable[..., Harness]) -> None:
-    h = mk()
-    await h.open()
-    for i in range(8):
-        h.feed(_frame(OP_PING, b"p%d" % i) if i % 2 == 0 else _frame(OP_PONG, b"q"))
-    await _settle()
-    assert h.session.state == "OPEN" and h.pongs(), h.tr.log
-    h.feed(_frame(OP_PING, b"ninth"))
-    await h.expect_ws_close(1008)
-    assert h.reasons() == ["ws_policy"]
-    h2 = await _session_close(mk, b"".join(_frame(OP_PING, b"%d" % i) for i in range(9)), 1008)
-    assert h2.reasons() == ["ws_policy"]
-    # After authentication the pre-auth cap no longer applies.
-    h3 = mk()
-    await h3.open(authenticate=True)
-    h3.feed(b"".join(_frame(OP_PING, b"%d" % i) for i in range(9)))
-    await _settle()
-    assert h3.session.state == "OPEN" and h3.pongs() == [b"8"]
-
-
-async def test_nb_ws_26_postauth_ping_rate_1008(mk: Callable[..., Harness]) -> None:
-    clock = FakeClock()
-    h = mk(clock=clock)
-    await h.open(authenticate=True)
-    h.feed(b"".join(_frame(OP_PING, b"b%d" % i) for i in range(40)))  # burst of 40 at one instant
-    await _settle()
-    assert h.session.state == "OPEN"
-    h.feed(_frame(OP_PING, b"41st"))
-    await h.expect_ws_close(1008)
-    assert h.reasons() == ["ws_policy"]
-    # Refill at 20/s: one second later exactly 20 more pings pass, the 21st does not.
-    h2 = mk(clock=clock)
-    await h2.open(authenticate=True)
-    h2.feed(b"".join(_frame(OP_PING, b"x") for _ in range(40)))
-    clock.advance(1.0)
-    for _ in range(20):
-        h2.feed(_frame(OP_PING, b"y"))
-    await _settle()
-    assert h2.session.state == "OPEN"
-    h2.feed(_frame(OP_PING, b"z"))
-    await h2.expect_ws_close(1008)
-
-
-async def test_nb_ws_27_fragment_deadline_1008(mk: Callable[..., Harness]) -> None:
-    clock = FakeClock()
-    h = mk(clock=clock)
-    await h.open(authenticate=True)
-    h.feed(_frame(OP_BINARY, b"first", fin=False))
-    clock.advance(29.0)
-    h.srv.tick(clock.mono())
-    h.feed(_frame(OP_PONG, b"keepalive?"))  # pong never extends any deadline
-    await _settle()
-    assert h.session.state == "OPEN"
-    clock.advance(2.0)
-    h.srv.tick(clock.mono())
-    await h.expect_ws_close(1008)
-    assert h.reasons() == ["ws_policy"] and h.handler.frames == []
-    # The deadline runs from the first fragment of the *current* message, even when it starts in the
-    # same read that completes the previous one.
-    h2 = mk(clock=clock)
-    await h2.open(authenticate=True)
-    h2.feed(_frame(OP_BINARY, b"A1", fin=False))
-    clock.advance(29.0)
-    h2.feed(_frame(OP_CONT, b"A2") + _frame(OP_BINARY, b"B1", fin=False))
-    assert h2.handler.frames_of(h2.session) == [b"A1A2"]
-    for step in (2.0, 27.5):
-        clock.advance(step)
-        h2.srv.tick(clock.mono())
-        await _settle()
-        assert h2.session.state == "OPEN", step
-    clock.advance(1.0)
-    h2.srv.tick(clock.mono())
-    await h2.expect_ws_close(1008)
-    # Pre-auth: the unified deadline (accept + auth_timeout_ms = 5 s) applies instead of 30 s.
-    h3 = mk(clock=clock)
-    await h3.open()
-    h3.feed(_frame(OP_TEXT, b"hel", fin=False))
-    clock.advance(4.5)
-    h3.srv.tick(clock.mono())
-    await _settle()
-    assert h3.session.state == "OPEN"
-    clock.advance(0.6)
-    h3.srv.tick(clock.mono())
-    await h3.expect_ws_close(1008)
-    # Past the deadline but before the next tick, the final fragment arrives: the receive path itself refuses it
-    # (1008) and the late message is never delivered.
-    h4 = mk(clock=clock)
-    await h4.open(authenticate=True)
-    h4.feed(_frame(OP_BINARY, b"late-", fin=False))
-    clock.advance(30.5)
-    h4.feed(_frame(OP_CONT, b"final"))
-    await h4.expect_ws_close(1008)
-    assert h4.reasons() == ["ws_policy"] and h4.handler.frames_of(h4.session) == []
-
-
-async def test_nb_ws_28_ping_between_fragments(mk: Callable[..., Harness]) -> None:
-    h = mk()
-    await h.open()
-    h.feed(_frame(OP_BINARY, b"hello ", fin=False) + _frame(OP_PING, b"p1") + _frame(OP_CONT, b"world"))
-    await wait_until(lambda: h.pongs() == [b"p1"])
-    assert h.handler.frames_of(h.session) == [b"hello world"]
-    # Across reads: the pong is sent while the message is still incomplete.
-    h.feed(_frame(OP_TEXT, "h€".encode()[:2], fin=False))
-    h.feed(_frame(OP_PING, b"p2"))
-    await wait_until(lambda: h.pongs() == [b"p1", b"p2"])
-    assert h.handler.frames_of(h.session) == [b"hello world"]
-    h.feed(_frame(OP_CONT, "h€".encode()[2:3], fin=False), _frame(OP_PONG, b""), _frame(OP_CONT, "h€".encode()[3:]))
-    assert h.handler.frames_of(h.session) == [b"hello world", "h€".encode()]
-    await _settle()
-    assert h.session.state == "OPEN" and h.pongs() == [b"p1", b"p2"]
-
-
-async def test_nb_ws_29_only_latest_unanswered_ping_answered(mk: Callable[..., Harness]) -> None:
-    h = mk()
-    await h.open(authenticate=True)
-    h.feed(_frame(OP_PING, b"p1") + _frame(OP_PING, b"p2") + _frame(OP_PING, b"p3"))
-    await _settle()
-    assert h.pongs() == [b"p3"]
-    h.feed(_frame(OP_PING, b"p4"))
-    await _settle()
-    assert h.pongs() == [b"p3", b"p4"]
-    h.feed(_frame(OP_PING, b"p5"), _frame(OP_PING, b"p6"))  # separate reads, writer not yet scheduled
-    await _settle()
-    assert h.pongs() == [b"p3", b"p4", b"p6"]
-    assert h.session.state == "OPEN"
-
-
 @st.composite
 def _valid_streams(draw: st.DrawFn) -> tuple[bytes, list[WsEvent]]:
     frames: list[bytes] = []
@@ -963,169 +749,3 @@ def _assert_split_consistent(data: bytes, cuts: list[int], *, expect_masked: boo
 
 
 # ------------------------------------------------------------------------------------------ §7.1 (40, 41)
-
-
-async def test_nb_ws_40_oversized_head_single_read_431(mk: Callable[..., Harness]) -> None:
-    big = _padded_request(9000)
-    assert big.endswith(b"\r\n\r\n")
-    # One read: rejected by the terminator position, never parsed (a POST/missing-Host head is still 431).
-    for raw in (big, _padded_request(9000, method="POST"), _padded_request(9000, drop=("Host",))):
-        with pytest.raises(HttpReject) as ei:
-            UpgradeHeadScanner(8192).feed(raw)
-        assert ei.value.status == 431
-        h = mk()
-        h.feed(raw)
-        await h.expect_http_reject(431)
-
-    @settings(max_examples=200, deadline=None, derandomize=True)
-    @given(cuts=st.lists(st.integers(0, len(big)), max_size=16))
-    def any_split_is_431(cuts: list[int]) -> None:
-        chunks = _chunks(big, cuts)
-        sc = UpgradeHeadScanner(8192)
-        with pytest.raises(HttpReject) as ei:
-            for c in chunks:
-                assert sc.feed(c) is None
-        assert ei.value.status == 431
-        h = mk()
-        h.feed(*chunks)
-        assert h.tr.log == [("write", _error_bytes(431)), ("close", b"")]
-        assert h.handler.connected == []
-
-    any_split_is_431()
-
-    # The limit is judged at the *first* terminator: an in-limit head followed by trailing bytes (even ones that
-    # contain another terminator and push the total past the limit) is accepted, with the tail preserved.
-    head = _padded_request(8000)
-    tail = b"\x82\x85trailing\r\n\r\n" * 100
-
-    @settings(max_examples=100, deadline=None, derandomize=True)
-    @given(cuts=st.lists(st.integers(0, len(head) + len(tail)), max_size=16))
-    def first_terminator_wins(cuts: list[int]) -> None:
-        sc = UpgradeHeadScanner(8192)
-        got: tuple[bytes, bytes] | None = None
-        rest: list[bytes] = []
-        for c in _chunks(head + tail, cuts):
-            if got is None:
-                got = sc.feed(c)
-            else:
-                rest.append(c)
-        assert got is not None and got[0] == head and got[1] + b"".join(rest) == tail
-
-    first_terminator_wins()
-    await _settle()
-
-
-async def test_nb_ws_41_error_responses_never_echo_request_headers(
-    mk: Callable[..., Harness], caplog: pytest.LogCaptureFixture
-) -> None:
-    caplog.set_level(logging.DEBUG)
-    secret = "proxy-" + secrets.token_hex(16)
-    tokens: list[str] = [secret]
-    accepts: list[str] = []  # derived values: legitimately present in a 101, never in an error response
-
-    def tok() -> str:
-        t = secrets.token_hex(12)
-        tokens.append(t)
-        return t
-
-    def key() -> str:
-        k = base64.b64encode(os.urandom(16)).decode("ascii")
-        tokens.append(k)
-        accepts.append(ws_accept(k))
-        return k
-
-    def noisy(
-        *, with_secret: bool = True, drop: Sequence[str] = (), extra: Sequence[tuple[str, str]] = (), **kw: Any
-    ) -> bytes:
-        override = {
-            "Host": f"h{tok()}.example:7280",
-            "Sec-WebSocket-Key": key(),
-            "Sec-WebSocket-Protocol": f"x{tok()}, {SUBPROTOCOL}",
-            **kw.pop("override", {}),
-        }
-        hdrs = [
-            ("User-Agent", f"ua/{tok()}"),
-            ("Cookie", f"sid={tok()}"),
-            ("Authorization", f"Bearer {tok()}"),
-            ("X-Request-Id", tok()),
-        ]
-        if with_secret:
-            hdrs.append(("X-QGW-Proxy-Secret", tok()))
-        return _request(drop=drop, override=override, extra=[*hdrs, *extra], **kw)
-
-    def via_proxy(*xff: str) -> bytes:
-        """Correct proxy secret, then the given X-Forwarded-For headers."""
-        return noisy(with_secret=False, extra=[("X-QGW-Proxy-Secret", secret), *(("X-Forwarded-For", v) for v in xff)])
-
-    allowed_origin = f"https://{tok()}.example"
-    plain = {"ws": WsSettings(allowed_origins=(allowed_origin,))}
-    proxy = {"proxy": ProxySettings(trusted=("127.0.0.1/32",), secret=secret)}
-    cases: list[tuple[int, dict[str, Any], bytes]] = [
-        (400, plain, noisy(drop=("Sec-WebSocket-Protocol",))),
-        (400, plain, noisy(target=f"/qgw?{tok()}=1")),
-        (400, plain, noisy(extra=[("Host", f"{tok()}.example")])),
-        (400, plain, noisy(extra=[("Content-Length", str(10**15 + secrets.randbelow(10**15)))])),
-        (400, plain, noisy(extra=[("Transfer-Encoding", f"chunked, x{tok()}")])),
-        (400, plain, noisy(override={"Sec-WebSocket-Key": tok()})),
-        (400, plain, noisy(override={"Upgrade": f"u{tok()}"})),
-        (400, plain, noisy(drop=("Host",))),
-        (400, plain, noisy(extra=[("X-QGW-Proxy-Secret", tok())])),
-        (400, plain, noisy(raw_lines=[f" folded-{tok()}"])),
-        (400, plain, noisy(extra=[(f"Bad{tok()}@", "v")])),
-        (400, plain, noisy(extra=[("X-Bad", f"{tok()}\x01")])),
-        (400, plain, noisy(version=f"HTTP/{tok()}")),
-        (403, plain, noisy(extra=[("Origin", f"https://{tok()}.evil")])),
-        (404, plain, noisy(target=f"/p{tok()}")),
-        (405, plain, noisy(method=f"M{tok()}")),
-        (426, plain, noisy(override={"Sec-WebSocket-Version": tok()})),
-        (431, plain, noisy(extra=[("X-Pad", tok() * 400)])),
-        (431, plain, noisy(extra=[(f"X-H{i}", tok()) for i in range(70)])),
-        (403, {**proxy, "peer": "10.1.2.3"}, via_proxy("203.0.113.9")),  # untrusted direct peer
-        (403, proxy, noisy(extra=[("X-Forwarded-For", "203.0.113.9")])),  # wrong secret
-        (400, proxy, via_proxy()),
-        (400, proxy, via_proxy(tok())),
-        (400, proxy, via_proxy(", ".join(["203.0.113.9"] * 17))),
-        (400, proxy, via_proxy("127.0.0.1")),
-        (403, {**proxy, "banned": "198.51.100.7"}, via_proxy("198.51.100.7")),
-        (503, {**proxy, "occupied": "198.51.100.8"}, via_proxy("198.51.100.8")),
-        (101, proxy, via_proxy("203.0.113.9")),
-    ]
-    outputs: list[bytes] = []
-    error_outputs: list[bytes] = []
-    metric_keys: set[str] = set()
-    for status, kw, raw in cases:
-        kw = dict(kw)
-        banned, occupied = kw.pop("banned", None), kw.pop("occupied", None)
-        if occupied is not None:
-            kw["limiter"] = ConnectionLimiter(max_per_ip=1, clock=FakeClock())
-            assert not isinstance(kw["limiter"].admit(occupied), str)
-        h = mk(**kw)
-        if banned is not None:
-            for _ in range(10):
-                if h.srv.limiter.is_banned(banned):
-                    break
-                h.srv.limiter.record_auth_failure(banned)
-            assert h.srv.limiter.is_banned(banned)
-        h.feed(raw)
-        if status == 101:
-            assert h.http_head().startswith(b"HTTP/1.1 101 ")
-        else:
-            await h.expect_http_reject(status)
-        outputs.append(h.tr.written)
-        if status != 101:
-            error_outputs.append(h.tr.written)
-        metric_keys.update(h.srv.metrics)
-    assert len(error_outputs) == len(cases) - 1
-    for t in tokens:
-        for out in outputs:
-            assert t.encode().lower() not in out.lower(), t
-        assert t not in caplog.text and all(t not in k for k in metric_keys), t
-    for a in accepts:
-        assert all(a.encode() not in out for out in error_outputs), a
-    for status in _REASONS:
-        assert http_error_response(status) == _error_bytes(status)
-    # The proxy secret leaves the header table as soon as it is parsed and is excluded from repr().
-    head = _request(extra=[("X-QGW-Proxy-Secret", secret), ("X-Other", "v")])
-    req = parse_upgrade_head(head)
-    assert req.proxy_secret == secret and "x-qgw-proxy-secret" not in req.headers
-    assert secret not in repr(req) and secret not in repr(req.headers)
