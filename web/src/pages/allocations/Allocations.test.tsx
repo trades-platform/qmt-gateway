@@ -173,6 +173,59 @@ describe("共享账户分账页面与统一弹窗测试", () => {
       expect(html).not.toContain("暂不支持在页面启用共享分账");
       expect(FORBIDDEN_JARGON.test(html)).toBe(false);
     }
+
+    // ENABLING / DISABLING 文案顺口化：启用中 / 停用中 / 取消启用
+    const enablingHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{
+          account_id: "acc_s",
+          account_type: "STOCK",
+          enabled: true,
+          state: "ENABLING",
+          owners: [],
+          unassigned: null,
+          deficits: [],
+          credit: null,
+        }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(enablingHtml).toContain("启用中");
+    expect(enablingHtml).toContain("取消启用");
+    expect(enablingHtml).not.toContain("启用过渡中");
+    expect(enablingHtml).not.toContain("取消启用过渡");
+
+    const disablingHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{
+          account_id: "acc_s",
+          account_type: "STOCK",
+          enabled: true,
+          state: "DISABLING",
+          owners: [],
+          unassigned: null,
+          deficits: [],
+          credit: null,
+        }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(disablingHtml).toContain("停用中");
+    expect(disablingHtml).not.toContain("停用过渡中");
   });
 
   it("统一「启用共享分账」弹窗支持两融最低维持担保比例、核对结果与可用现金+担保比新增融资=合计容量展示", () => {

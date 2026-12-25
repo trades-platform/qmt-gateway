@@ -16,11 +16,13 @@ import msgspec
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import GatewayConfig
 from qmt_gateway.constants import (
+    E_CONFLICT,
     E_DEADLINE_EXCEEDED,
     E_EOD_EXPIRED,
     E_NOT_DELIVERED,
     E_QMT_EXCEPTION,
     E_RECON_NOT_FOUND_EOD,
+    E_SAFE_MODE,
     JOURNAL_DEADLINE,
     JOURNAL_DISPATCHING,
     JOURNAL_DONE_ERR,
@@ -43,6 +45,7 @@ from qmt_gateway.domain.enums import AccountReadiness, CancelState, OrderState, 
 from qmt_gateway.domain.models import ObsKey, Order, order_rem_qty
 from qmt_gateway.domain.state_machine import clean_sysid
 from qmt_gateway.domain.symbols import normalize_exchange
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO, DispatchStatusDTO, DispatchStatusEntryDTO
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
@@ -546,10 +549,11 @@ class Reconciler:
                 },
             )
 
+        cache_refreshed = False
         if full:
             try:
                 await self.cache.refresh(acct, link_epoch=link.link_epoch, instance_id=link.instance_id)
-                self._run_alloc_post_snapshot_checks(acct, today)
+                cache_refreshed = True
             except Exception as exc:
                 log.warning("cache refresh failed during recon for %s: %s", acct.account_id, exc)
 
@@ -567,7 +571,14 @@ class Reconciler:
                 "STALE",
             )
 
+        self._try_complete_enabling_allocation(acct)
+
         if full:
+            if cache_refreshed:
+                try:
+                    self._run_alloc_post_snapshot_checks(acct, today)
+                except Exception as exc:
+                    log.warning("alloc post-snapshot checks failed during recon for %s: %s", acct.account_id, exc)
             self.reconciled_accounts.add(acct.account_id)
 
         if trigger == "register":
@@ -898,6 +909,37 @@ class Reconciler:
 
     # ---- Scheduled Ticker Checks (T2, T3, T4, Rollover, WAL Checkpoint) ----
 
+    def _try_complete_enabling_allocation(self, acct: AccountRef) -> bool:
+        """Advance an ``ENABLING`` shared account to ``ACTIVE`` once all Gateway blocking orders drain."""
+        if self.strategy_registry is None or self.db.safe_mode:
+            return False
+        aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+        if aa is None or aa.state != "ENABLING":
+            return False
+        if self.strategy_registry.has_open_or_unproven_orders(acct.account_id, aa.account_day):
+            return False
+        try:
+            updated = self.strategy_registry.complete_enable_allocation(
+                acct.account_id,
+                expected_members_version=aa.members_version,
+            )
+        except GatewayError as exc:
+            if exc.code in (E_CONFLICT, E_SAFE_MODE):
+                log.debug("skip auto-complete enable for %s (%s): %s", acct.account_id, exc.code, exc)
+                return False
+            log.warning("auto-complete enable failed for %s: %s", acct.account_id, exc)
+            return False
+        except Exception as exc:
+            log.warning("auto-complete enable failed for %s: %s", acct.account_id, exc)
+            return False
+        log.info(
+            "shared account %s transitioned ENABLING -> %s (members_version=%d)",
+            acct.account_id,
+            updated.state,
+            updated.members_version,
+        )
+        return updated.state == "ACTIVE"
+
     def _run_alloc_post_snapshot_checks(
         self,
         acct: AccountRef,
@@ -1116,14 +1158,23 @@ class Reconciler:
                     self._last_grace_mono[acct.account_id] = now_m
                     self._spawn(self._safe_reconcile(acct, "grace"), name=f"t3-grace-{acct.account_id}")
 
-        # Shared-account snapshot refresh & drift confirmation every snapshot_refresh_s (§6.1, B4-01)
+        # Shared-account ENABLING auto-completion & periodic snapshot refresh (§6.1, B4-01)
         if self.allocation is not None and self.strategy_registry is not None:
             alloc_accts = self.strategy_registry.generation.alloc_accounts
             for acct in self.router.all_accounts():
                 aa = alloc_accts.get(acct.account_id)
-                if aa is None or aa.state != "ACTIVE":
+                if aa is None:
                     continue
-                if self.agents.account_state(acct.account_id) is not AccountReadiness.READY:
+                readiness = self.agents.account_state(acct.account_id)
+                if aa.state == "ENABLING":
+                    if readiness in (AccountReadiness.READY, AccountReadiness.DEGRADED) and not self.oms.open_orders(
+                        acct.account_id
+                    ):
+                        self._try_complete_enabling_allocation(acct)
+                    continue
+                if aa.state != "ACTIVE":
+                    continue
+                if readiness is not AccountReadiness.READY:
                     continue
                 if acct.account_id in self._alloc_snap_inflight:
                     continue

@@ -47,8 +47,8 @@ export interface AllocationsViewProps {
 
 function accountStateLabel(state: AccountAllocationsResp["state"]): string {
   if (state === "ACTIVE") return "已启用";
-  if (state === "ENABLING") return "启用过渡中";
-  if (state === "DISABLING") return "停用过渡中";
+  if (state === "ENABLING") return "启用中";
+  if (state === "DISABLING") return "停用中";
   return "未启用";
 }
 
@@ -149,7 +149,7 @@ export function AllocationsView({
           )}
           {data.state === "ENABLING" && (
             <Button size="sm" variant="danger" disabled={safeMode} onClick={() => onOpenAction("cancel_enable")}>
-              取消启用过渡
+              取消启用
             </Button>
           )}
           {data.enabled && (
