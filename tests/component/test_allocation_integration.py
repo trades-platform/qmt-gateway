@@ -37,6 +37,7 @@ from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.ops_journal import OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.core.takeover import TakeoverConfirmRequest
+from qmt_gateway.domain.broker_tag import make_tag
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import ObsKey, Position, StockAsset
@@ -951,6 +952,234 @@ async def test_enable_allocation_ignores_external_manual_orders(tmp_path: Path) 
             actor="op",
         )
         assert aa.state == "ACTIVE"
+    finally:
+        app.db.close()
+
+
+async def test_suspected_lost_gateway_external_orders_block_enable_until_terminal_or_next_day(tmp_path: Path) -> None:
+    """conflict=1 or Gateway-tagged external open orders still gate ENABLING until terminal or D+1."""
+    clock = _clock_at(10, 0, day=22)
+    cfg = load_config_text(_yaml(tmp_path / "ext_suspected.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        link = _attach_ready(app)
+        reg = app.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared", "acc_excl"),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-s1",
+            actor="op",
+            publish=True,
+        )
+        today = clock.trading_day()
+        fs = reg.get_or_create_fee_schedule()
+
+        # Case A: conflict=1 open external order blocks acc_shared into ENABLING until terminal
+        with UnitOfWork(app.db) as uow:
+            app.repo.upsert_external_order(
+                uow,
+                account_id="acc_shared",
+                trading_day=today,
+                exchange="SH",
+                broker_order_id="ext-conflict-1",
+                symbol="600000.SH",
+                remark="manual",
+                status=STATUS_REPORTED,
+                volume=100,
+                traded_volume=0,
+                price_e4=100_000,
+                op_name="buy",
+                conflict=True,
+                last_obs_json="{}",
+                now_us=clock.now_us(),
+            )
+        aa_a = reg.enable_allocation(
+            "acc_shared",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=today,
+            request_id="en-conf",
+            actor="op",
+        )
+        assert aa_a.state == "ENABLING"
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_shared"].state == "ENABLING"
+
+        with UnitOfWork(app.db) as uow:
+            app.repo.upsert_external_order(
+                uow,
+                account_id="acc_shared",
+                trading_day=today,
+                exchange="SH",
+                broker_order_id="ext-conflict-1",
+                symbol="600000.SH",
+                remark="manual",
+                status=STATUS_CANCELED,
+                volume=100,
+                traded_volume=0,
+                price_e4=100_000,
+                op_name="buy",
+                conflict=True,
+                last_obs_json="{}",
+                now_us=clock.now_us(),
+            )
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_shared"].state == "ACTIVE"
+
+        # Case B: external order with valid Gateway broker_tag blocks acc_excl into ENABLING until D+1
+        gw_tag = make_tag(cfg.orders.broker_tag_prefix, cfg.node_id, clock.trading_date(), 999)
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                app.router.get("acc_excl"),
+                BrokerOrderDTO(
+                    broker_account_id="8880002",
+                    order_sys_id="ext-gwtag-1",
+                    exchange="SH",
+                    symbol="600036.SH",
+                    status=STATUS_REPORTED,
+                    volume=100,
+                    traded_volume=0,
+                    remark=gw_tag,
+                    insert_date=today,
+                ),
+                ObsKey(1, 2, 0),
+                "RECON",
+            )
+        aa_b = reg.enable_allocation(
+            "acc_excl",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=today,
+            request_id="en-gwtag",
+            actor="op",
+        )
+        assert aa_b.state == "ENABLING"
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_excl"].state == "ENABLING"
+
+        # Advance to D+1 with fresh snapshot -> suspected lost order from D expires and ENABLING -> ACTIVE
+        clock.advance(86_400.0)
+        app.cache.set_snapshot_direct(
+            "acc_excl",
+            asset=StockAsset(
+                account_id="acc_excl",
+                account_type="STOCK",
+                available_cash_e4=5_000_000_000,
+                frozen_cash_e4=0,
+                obs_us=clock.now_us(),
+            ),
+            positions=[],
+            req_start_us=clock.now_us(),
+            link_epoch=link.link_epoch,
+        )
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_excl"].state == "ACTIVE"
+        assert reg.generation.alloc_accounts["acc_excl"].account_day == "20261223"
+    finally:
+        app.db.close()
+
+
+async def test_alloc_precheck_warns_non_blocking_on_open_manual_external_orders(tmp_path: Path) -> None:
+    """alloc_precheck_web returns non-blocking EXTERNAL_OPEN_ORDERS warning with count and sample symbols."""
+    clock = _clock_at(10, 0, day=22)
+    cfg = load_config_text(_yaml(tmp_path / "ext_precheck.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _attach_ready(app)
+        today = clock.trading_day()
+        gw_tag = make_tag(cfg.orders.broker_tag_prefix, cfg.node_id, clock.trading_date(), 42)
+        with UnitOfWork(app.db) as uow:
+            # 2 open manual external orders -> included in EXTERNAL_OPEN_ORDERS
+            for oid, sym in (("man-1", "600000.SH"), ("man-2", "000001.SZ")):
+                app.repo.upsert_external_order(
+                    uow,
+                    account_id="acc_shared",
+                    trading_day=today,
+                    exchange="SH" if sym.endswith(".SH") else "SZ",
+                    broker_order_id=oid,
+                    symbol=sym,
+                    remark="manual",
+                    status=STATUS_REPORTED,
+                    volume=100,
+                    traded_volume=0,
+                    price_e4=100_000,
+                    op_name="buy",
+                    conflict=False,
+                    last_obs_json="{}",
+                    now_us=clock.now_us(),
+                )
+            # Terminal manual order -> excluded
+            app.repo.upsert_external_order(
+                uow,
+                account_id="acc_shared",
+                trading_day=today,
+                exchange="SH",
+                broker_order_id="man-done",
+                symbol="600036.SH",
+                remark="manual",
+                status=STATUS_CANCELED,
+                volume=100,
+                traded_volume=0,
+                price_e4=100_000,
+                op_name="buy",
+                conflict=False,
+                last_obs_json="{}",
+                now_us=clock.now_us(),
+            )
+            # Suspected lost gateway orders (conflict=1 and gateway tag) -> excluded from manual warning
+            app.repo.upsert_external_order(
+                uow,
+                account_id="acc_shared",
+                trading_day=today,
+                exchange="SH",
+                broker_order_id="lost-conf",
+                symbol="600519.SH",
+                remark="manual",
+                status=STATUS_REPORTED,
+                volume=100,
+                traded_volume=0,
+                price_e4=100_000,
+                op_name="buy",
+                conflict=True,
+                last_obs_json="{}",
+                now_us=clock.now_us(),
+            )
+            app.repo.upsert_external_order(
+                uow,
+                account_id="acc_shared",
+                trading_day=today,
+                exchange="SH",
+                broker_order_id="lost-tag",
+                symbol="601318.SH",
+                remark=gw_tag,
+                status=STATUS_REPORTED,
+                volume=100,
+                traded_volume=0,
+                price_e4=100_000,
+                op_name="buy",
+                conflict=False,
+                last_obs_json="{}",
+                now_us=clock.now_us(),
+            )
+
+        svc = GatewayService(app)
+        resp = svc.alloc_precheck_web("acc_shared", payload={})
+        assert resp["ok"] is True
+        assert "EXTERNAL_OPEN_ORDERS" in resp["warnings"]
+        ext_info = resp["external_open_orders"]
+        assert ext_info["count"] == 2
+        assert ext_info["symbols"] == ["000001.SZ", "600000.SH"]
+        assert "当前存在 2 笔外部手动未成交委托（如 000001.SZ、600000.SH）" in ext_info["message"]
+        assert "不会阻止启用" in ext_info["message"]
     finally:
         app.db.close()
 

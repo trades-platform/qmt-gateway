@@ -2395,11 +2395,28 @@ class GatewayService:
             ex_qty_by_sym[sym_e] = ex_qty_by_sym.get(sym_e, 0) + max(0, ep.total_qty)
             ex_sell_by_sym[sym_e] = ex_sell_by_sym.get(sym_e, 0) + max(0, ep.sellable_qty)
         out = res.to_dict()
+        warnings_list = list(out.get("warnings") or [])
         if account_id not in self._app.strategy_registry.generation.account_fees:
-            warnings_list = list(out.get("warnings") or [])
             if "FEE_DEFAULTED" not in warnings_list:
                 warnings_list.append("FEE_DEFAULTED")
-            out["warnings"] = warnings_list
+        today = self._app.clock.trading_day()
+        ext_manual = self._app.strategy_registry.list_open_manual_external_orders(account_id, today)
+        if ext_manual:
+            if "EXTERNAL_OPEN_ORDERS" not in warnings_list:
+                warnings_list.append("EXTERNAL_OPEN_ORDERS")
+            sample_syms = list(
+                dict.fromkeys(str(r["symbol"]).strip() for r in ext_manual if r.get("symbol"))
+            )[:5]
+            sym_hint = f"（如 {'、'.join(sample_syms)}）" if sample_syms else ""
+            out["external_open_orders"] = {
+                "count": len(ext_manual),
+                "symbols": sample_syms,
+                "message": (
+                    f"当前存在 {len(ext_manual)} 笔外部手动未成交委托{sym_hint}，"
+                    "不会阻止启用，但请注意勿与策略同标的反向成交"
+                ),
+            }
+        out["warnings"] = warnings_list
         out["account_id"] = account_id
         out["broker_positions"] = [
             {

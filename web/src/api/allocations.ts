@@ -209,6 +209,11 @@ export interface AllocPrecheckResp {
   ok: boolean;
   items: AllocPrecheckItemView[];
   warnings: string[];
+  external_open_orders?: {
+    count: number;
+    symbols: string[];
+    message?: string;
+  };
   available_cash_e4: number | null;
   delta_l_max_e4: number | null;
   capacity_e4: number | null;

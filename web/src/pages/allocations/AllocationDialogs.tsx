@@ -566,7 +566,7 @@ export function AllocActionDialog({
                     <div className="banner banner-warn">
                       <ul className="b10-list">
                         {precheckRes.warnings.map((w) => (
-                          <li key={w}>{precheckWarningLabel(w)}</li>
+                          <li key={w}>{precheckWarningLabel(w, precheckRes)}</li>
                         ))}
                       </ul>
                     </div>
