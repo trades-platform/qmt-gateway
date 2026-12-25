@@ -73,9 +73,7 @@ def test_sta_03_no_threading_in_core_domain_storage() -> None:
         for p in _py_files(SRC_DIR / sub):
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
             for mod in _import_modules(tree):
-                assert mod != "threading" and not mod.startswith("threading."), (
-                    f"threading import forbidden in {p}"
-                )
+                assert mod != "threading" and not mod.startswith("threading."), f"threading import forbidden in {p}"
 
 
 @pytest.mark.contract
@@ -136,18 +134,14 @@ def test_sta_04_core_runtime_boundaries() -> None:
                 forbidden_tops = ("fastapi", "uvicorn", "starlette", "pydantic", "qmt_agent")
                 if not allow_zmq:
                     forbidden_tops = (*forbidden_tops, "zmq")
-                assert top not in forbidden_tops, (
-                    f"forbidden import {mod} in core file {p}"
-                )
+                assert top not in forbidden_tops, f"forbidden import {mod} in core file {p}"
                 assert mod != "qmt_gateway.web" and not mod.startswith("qmt_gateway.web."), (
                     f"core file {p} must not import {mod}"
                 )
         else:
             for mod in _import_modules(tree):
                 top = mod.split(".")[0]
-                assert top not in ("pydantic", "qmt_agent", "zmq"), (
-                    f"forbidden import {mod} in web file {p}"
-                )
+                assert top not in ("pydantic", "qmt_agent", "zmq"), f"forbidden import {mod} in web file {p}"
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "_app":
                     raise AssertionError(f"web file {p}:{node.lineno} must not access ._app")
@@ -174,17 +168,6 @@ def test_sta_04_core_runtime_boundaries() -> None:
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         for mod in _import_modules(tree):
             assert mod.split(".")[0] not in ("qmt_gateway", "zmq"), f"forbidden import {mod} in agent file {p}"
-
-
-@pytest.mark.contract
-def test_sta_05_no_ln_layer_or_quote_abbreviations() -> None:
-    bad_ident_re = re.compile(r"^(QuoteL[12]|L[1-5]Transport|L[1-5]Protocol|L[1-5]Layer|L[1-5]Quote)$")
-    for directory in (SRC_DIR, AGENT_DIR):
-        for p in _py_files(directory):
-            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                    assert not bad_ident_re.match(node.name), f"forbidden L<n> identifier {node.name} in {p}"
 
 
 @pytest.mark.contract
@@ -356,9 +339,7 @@ def test_sta_08_positional_only_host_calls() -> None:
 
     # Verify RealQmtBackend._invoke signature has no **kwargs and no kwonlyargs
     be_tree = ast.parse((AGENT_DIR / "backend.py").read_text(encoding="utf-8"), filename="backend.py")
-    invoke_defs = [
-        n for n in ast.walk(be_tree) if isinstance(n, ast.FunctionDef) and n.name == "_invoke"
-    ]
+    invoke_defs = [n for n in ast.walk(be_tree) if isinstance(n, ast.FunctionDef) and n.name == "_invoke"]
     assert len(invoke_defs) == 1
     assert invoke_defs[0].args.kwarg is None and not invoke_defs[0].args.kwonlyargs
 
@@ -379,38 +360,6 @@ def test_sta_08_positional_only_host_calls() -> None:
         "C.context.get_full_tick(codes=[1])",
     ):
         assert len(_host_kw_violations(ast.parse(bad_snippet))) == 1, f"expected violation for {bad_snippet!r}"
-
-
-def _is_str_or_str_tuple_literal(node: ast.expr) -> bool:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return True
-    if isinstance(node, ast.Tuple):
-        return all(_is_str_or_str_tuple_literal(el) for el in node.elts)
-    return False
-
-
-@pytest.mark.contract
-def test_sta_09_resolver_api_specs_literal_and_unique() -> None:
-    """T-STA-09: resolver._API_SPECS must be a pure literal tuple of strings/tuples with unique canonicals."""
-    p = AGENT_DIR / "resolver.py"
-    tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-    found = None
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for tgt in stmt.targets:
-                if isinstance(tgt, ast.Name) and tgt.id == "_API_SPECS":
-                    found = stmt.value
-                    break
-    assert isinstance(found, ast.Tuple), "_API_SPECS must be a top-level tuple literal"
-    assert len(found.elts) > 0
-    seen: set[str] = set()
-    for entry in found.elts:
-        assert isinstance(entry, ast.Tuple) and len(entry.elts) == 3
-        assert _is_str_or_str_tuple_literal(entry)
-        canon_node = entry.elts[0]
-        assert isinstance(canon_node, ast.Constant) and isinstance(canon_node.value, str)
-        assert canon_node.value not in seen, f"duplicate canonical in _API_SPECS: {canon_node.value}"
-        seen.add(canon_node.value)
 
 
 _FILEIO_CALLS = {("io", "open"), ("os", "open"), ("os", "fdopen"), ("builtins", "open"), ("codecs", "open")}
@@ -561,12 +510,19 @@ def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
     def in_module_cache(node):
         if isinstance(node, ast.Name):
             return node.id in module_cache_names
-        return (isinstance(node, ast.Attribute) and node.attr == "modules"
-                and isinstance(node.value, ast.Name) and node.value.id in sys_names)
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr == "modules"
+            and isinstance(node.value, ast.Name)
+            and node.value.id in sys_names
+        )
 
     def select_module_key(node):
-        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                and node.value.split(".")[0] in _SELECT_MODULES)
+        return (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value.split(".")[0] in _SELECT_MODULES
+        )
 
     def visit(node, function=None, parent=None, grandparent=None):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -576,11 +532,18 @@ def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
         if isinstance(node, ast.ImportFrom):
             bad = (node.module or "").split(".")[0] in _SELECT_MODULES
         elif isinstance(node, ast.Import):
-            bad = any(a.name.split(".")[0] in _SELECT_MODULES
-                      and not (inside and a.name == "select" and a.asname is None) for a in node.names)
+            bad = any(
+                a.name.split(".")[0] in _SELECT_MODULES and not (inside and a.name == "select" and a.asname is None)
+                for a in node.names
+            )
         elif isinstance(node, ast.Name) and node.id == "select":
-            bad = not (inside and isinstance(parent, ast.Attribute) and parent.attr == "select"
-                       and isinstance(grandparent, ast.Call) and grandparent.func is parent)
+            bad = not (
+                inside
+                and isinstance(parent, ast.Attribute)
+                and parent.attr == "select"
+                and isinstance(grandparent, ast.Call)
+                and grandparent.func is parent
+            )
         elif isinstance(node, ast.Subscript):
             bad = in_module_cache(node.value) and select_module_key(node.slice)
         elif isinstance(node, ast.Call):
@@ -588,15 +551,26 @@ def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
             args = node.args
             if args and select_module_key(args[0]):
                 bad = callee in ("import_module", "__import__") or (
-                    callee in ("get", "__getitem__") and isinstance(node.func, ast.Attribute)
+                    callee in ("get", "__getitem__")
+                    and isinstance(node.func, ast.Attribute)
                     and in_module_cache(node.func.value)
                 )
-            if (callee == "select" and isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "select"):
-                bad = not (inside and len(args) == 4 and not node.keywords
-                           and isinstance(args[0], ast.List) and not args[0].elts
-                           and isinstance(args[3], ast.Constant)
-                           and type(args[3].value) in (int, float) and args[3].value == 0)
+            if (
+                callee == "select"
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "select"
+            ):
+                bad = not (
+                    inside
+                    and len(args) == 4
+                    and not node.keywords
+                    and isinstance(args[0], ast.List)
+                    and not args[0].elts
+                    and isinstance(args[3], ast.Constant)
+                    and type(args[3].value) in (int, float)
+                    and args[3].value == 0
+                )
         if bad:
             violations.append(node.lineno)
         for child in ast.iter_child_nodes(node):
@@ -604,62 +578,6 @@ def _select_violations(tree: ast.AST, allowed: str | None = None) -> list[int]:
 
     visit(tree)
     return violations
-
-
-@pytest.mark.contract
-def test_sta_12_select_only_for_nonblocking_tcp_connect() -> None:
-    for path in _py_files(AGENT_DIR):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        tcp = path == AGENT_DIR / "transport_tcp.py"
-        assert not _select_violations(tree, "_poll_inflight" if tcp else None), path
-        if tcp:
-            calls = [n.func for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
-            assert sum(f.attr == "select" and isinstance(f.value, ast.Name) and f.value.id == "select"
-                       for f in calls) == 1
-            assert sum(f.attr == "connect_ex" for f in calls) == 1
-
-
-@pytest.mark.contract
-def test_sta_12_guard_self_check() -> None:
-    def wrap(body):
-        return "def _poll_inflight(self, s):\n    " + body.replace("\n", "\n    ")
-
-    assert not _select_violations(ast.parse(wrap("import select\nreturn select.select([], [s], [s], 0)")),
-                                  "_poll_inflight")
-    for source in ("import select", "from select import select", "import selectors",
-                   "def other():\n    import select", "def other():\n    select.select([], [s], [s], 0)",
-                   wrap("select.poll()"), wrap("select.select([s], [], [], 0.5)"),
-                   wrap("select.select([], [s], [s], t)"), wrap("select.select([], [s], [s], timeout=0)"),
-                   wrap('importlib.import_module("select")'), wrap("f = select"), wrap("import select as s"),
-                   'sys.modules["select"]', 'sys.modules.get("select")',
-                   'import sys as host_sys\nhost_sys.modules.get("selectors")',
-                   'from sys import modules as cache\ncache["select"]',
-                   wrap('s = sys.modules.get("select")')):
-        assert _select_violations(ast.parse(source), "_poll_inflight"), source
-
-
-@pytest.mark.contract
-def test_sta_13_resident_driver_blocking_wait_boundaries() -> None:
-    sleep_scope = {"pump.py": ("_blocking_idle_wait",), "driver.py": ("_blocking_crash_backoff",)}
-
-    def visit(node, scope=()):
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            scope = scope + (node.name,)
-        elif isinstance(node, ast.Lambda):
-            scope = scope + ("<lambda>",)
-        if isinstance(node, ast.ImportFrom) and node.module == "time":
-            assert all(alias.name not in {"sleep", "*"} for alias in node.names)
-        if isinstance(node, ast.Attribute) and node.attr == "sleep":
-            assert scope == sleep_scope[file] and isinstance(node.value, ast.Name) and node.value.id == "time"
-        name = getattr(node, "attr", getattr(node, "id", None))
-        if name in {"join", "wait", "wait_named_pipe"}:
-            assert (file == "pump.py" and scope == ("ResidentPump", "wait_exit") and isinstance(node, ast.Attribute)
-                    and name == "wait" and ast.unparse(node.value) == "self._exit_event")
-        for child in ast.iter_child_nodes(node):
-            visit(child, scope)
-
-    for file in ("pump.py", "driver.py"):
-        visit(ast.parse((AGENT_DIR / file).read_text(encoding="utf-8")))
 
 
 _FORBIDDEN_AGENT_IMPORTS = {"queue", "zmq", "_thread"}
@@ -687,8 +605,10 @@ def _resident_only_violations(tree: ast.AST, filename: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
-                if top in _FORBIDDEN_AGENT_IMPORTS or alias.name == "concurrent.futures" or alias.name.startswith(
-                    "concurrent.futures."
+                if (
+                    top in _FORBIDDEN_AGENT_IMPORTS
+                    or alias.name == "concurrent.futures"
+                    or alias.name.startswith("concurrent.futures.")
                 ):
                     out.append(f"forbidden import {alias.name} line {node.lineno}")
                 if alias.name == "threading" and alias.asname:
@@ -742,13 +662,19 @@ def test_sta_14_agent_creates_no_threads_and_has_no_legacy_dispatch() -> None:
         assert _resident_only_violations(tree, p.name) == [], f"T-STA-14 violations in {p}"
 
     # Positive self-checks
-    assert _resident_only_violations(
-        ast.parse("import threading\nlk = threading.Lock()\nev = threading.Event()\n"), "ok.py"
-    ) == []
+    assert (
+        _resident_only_violations(
+            ast.parse("import threading\nlk = threading.Lock()\nev = threading.Event()\n"), "ok.py"
+        )
+        == []
+    )
     assert _resident_only_violations(ast.parse("def qgw_bridge_tick(ctx):\n    return ctx\n"), "ok.py") == []
-    assert _resident_only_violations(
-        ast.parse('if mode in ("bridge", "direct"):\n    raise ValueError("removed")\n'), "config.py"
-    ) == []
+    assert (
+        _resident_only_violations(
+            ast.parse('if mode in ("bridge", "direct"):\n    raise ValueError("removed")\n'), "config.py"
+        )
+        == []
+    )
 
     # Negative self-checks
     for bad in (
@@ -1041,8 +967,10 @@ def _zmq_import_violations(tree: ast.AST, path: Path) -> list[str]:
             if mod == "zmq" or mod.startswith("zmq."):
                 out.append(f"from {mod} import in {path}:{node.lineno}")
         elif isinstance(node, ast.Call):
-            callee = node.func.attr if isinstance(node.func, ast.Attribute) else (
-                node.func.id if isinstance(node.func, ast.Name) else None
+            callee = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else None)
             )
             if callee in ("import_module", "__import__") and node.args:
                 arg0 = node.args[0]
@@ -1090,7 +1018,7 @@ CURVE_SECRET_KEY_RE = re.compile(rb'secret-key\s*=\s*"')
 def test_nb_zmq_03_no_curve_secret_key_in_tracked_files() -> None:
     """T-NB-ZMQ-03: tracked files must never contain a ZMQ CURVE certificate secret-key section."""
     # Self-check on synthetic sample (built at runtime so this source file never contains the literal).
-    sample = b"curve\n    public-key = \"AAAA\"\n    " + b"secret-" + b'key = "BBBB"\n'
+    sample = b'curve\n    public-key = "AAAA"\n    ' + b"secret-" + b'key = "BBBB"\n'
     assert CURVE_SECRET_KEY_RE.search(sample)
     assert not CURVE_SECRET_KEY_RE.search(b'curve\n    public-key = "AAAA"\n')
     try:

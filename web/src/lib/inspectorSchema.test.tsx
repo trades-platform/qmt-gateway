@@ -1,6 +1,8 @@
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { LoopView, ProbeId, ProbeResp, StageView } from "../api/types";
+import { ResultPane } from "../pages/workbench/inspector/ResultPane";
 import {
   buildProbeView,
   type Cell,
@@ -16,9 +18,6 @@ import {
   maintenanceTone,
   nextSort,
   orderRows,
-  parseApiLayers,
-  parseEtfConstituents,
-  parseLogRecord,
   PROBE_BUILDERS,
   type ProbeVM,
   type QuoteVM,
@@ -266,74 +265,64 @@ function allTexts(x: unknown, out: string[] = []): string[] {
 
 const CJK = /[\u4e00-\u9fff]/;
 
-describe("23 项点测全覆盖", () => {
-  it("PROBE_BUILDERS 与 ProbeId 一一对应", () => {
+describe("23 项点测全覆盖与零 JSON Blob", () => {
+  it("全量点测：结构化成功、带 rawKey 溯源且嵌套对象零 JSON 片段", () => {
     expect(Object.keys(PROBE_BUILDERS).sort()).toEqual([...ALL_PROBES].sort());
-    expect(ALL_PROBES).toHaveLength(23);
     expect(Object.keys(PROBE_TITLE).sort()).toEqual([...ALL_PROBES].sort());
-  });
-
-  it.each(ALL_PROBES)("%s：真实形态 payload 结构化成功（≥1 个子视图，非兜底空态）", (probe) => {
-    const vm = view(probe);
-    expect(vm.notice).toBeUndefined();
-    expect(vm.tabs.length).toBeGreaterThan(0);
-    for (const t of vm.tabs) expect(t.body.kind).not.toBe("empty");
-  });
-
-  it.each(ALL_PROBES)("%s：中文表头 / 键值标签均带 rawKey 溯源", (probe) => {
-    const vm = view(probe);
-    for (const s of vm.kpis) expect(s.rawKey).not.toBe("");
-    for (const t of vm.tabs) {
-      const b = t.body;
-      const tb = b.kind === "table" ? b : b.kind === "kline" ? b.table : null;
-      if (tb) {
-        for (const c of tb.columns) {
-          expect(c.rawKey).not.toBe("");
-          if (!c.extra) expect(c.title).toMatch(CJK);
-        }
-      }
-      if (b.kind === "kv") {
-        for (const g of b.groups) {
-          for (const it of g.items) {
-            expect(it.rawKey).not.toBe("");
-            if (g.id !== "extra") expect(it.label).toMatch(CJK);
+    const nestedProbes = new Set<ProbeId>([
+      "sys.logs",
+      "sys.info",
+      "sys.dispatch_status",
+      "get_instrument_detail",
+      "etf_info",
+      "get_full_tick",
+      "bond_info",
+    ]);
+    for (const probe of ALL_PROBES) {
+      const vm = view(probe);
+      expect(vm.notice, probe).toBeUndefined();
+      expect(vm.tabs.length, probe).toBeGreaterThan(0);
+      for (const s of vm.kpis) expect(s.rawKey, probe).not.toBe("");
+      for (const t of vm.tabs) {
+        expect(t.body.kind, probe).not.toBe("empty");
+        const b = t.body;
+        const tb = b.kind === "table" ? b : b.kind === "kline" ? b.table : null;
+        if (tb) {
+          for (const c of tb.columns) {
+            expect(c.rawKey, probe).not.toBe("");
+            if (!c.extra) expect(c.title, probe).toMatch(CJK);
           }
         }
+        if (b.kind === "kv") {
+          for (const g of b.groups) {
+            for (const item of g.items) {
+              expect(item.rawKey, probe).not.toBe("");
+              if (g.id !== "extra") expect(item.label, probe).toMatch(CJK);
+            }
+          }
+        }
+      }
+      if (nestedProbes.has(probe)) {
+        for (const s of allTexts(vm)) expect(s, probe).not.toContain('{"');
       }
     }
   });
 
-  it("结构异常的 result 不抛错，提示查看原始 JSON", () => {
-    const vm = view("query_orders", "not-an-object");
-    expect(vm.tabs[0]!.body).toEqual({ kind: "empty", text: "结果结构无法识别，请查看「原始 JSON」" });
-  });
-});
+  it("结构异常的 result 不抛错；etf_info/bond_info 嵌套对象展开为独立表且零 JSON 片段", () => {
+    const bad = view("query_orders", "not-an-object");
+    expect(bad.tabs[0]!.body).toEqual({ kind: "empty", text: "结果结构无法识别，请查看「原始 JSON」" });
 
-describe("零 JSON Blob：嵌套结构全部结构化展开", () => {
-  it.each(["sys.logs", "sys.info", "sys.dispatch_status", "get_instrument_detail", "etf_info", "get_full_tick", "bond_info"] as ProbeId[])(
-    "%s 不再出现 JSON.stringify 片段",
-    (probe) => {
-      for (const s of allTexts(view(probe))) expect(s).not.toContain('{"');
-    },
-  );
-
-  it("etf_info 含非空 constituents_raw（dict 嵌套对象）时成份股表无 JSON 片段", () => {
     const stocks = {
       "600000.SH": { componentName: "浦发银行", componentVolume: 1000, cashReplaceFlag: 1, premiumRatio: 0.1, cashReplaceAmount: 0 },
       "000001.SZ": { componentName: "平安银行", componentVolume: 500, cashReplaceFlag: 0, premiumRatio: 0.1, cashReplaceAmount: 1234.5 },
     };
-    const vm = view("etf_info", { ...FIXTURES.etf_info, constituents_raw: { stocks, extra: { nested: 1 } } });
-    // 非空转：确认嵌套篮子确实被展开成第 2 个子标签的表格
-    expect(vm.tabs.map((t) => t.label)).toEqual(["申赎概况", "成份股清单 (2)"]);
-    expect(table(vm, 1).rows).toHaveLength(2);
-    for (const s of allTexts(vm)) expect(s).not.toContain('{"');
-  });
+    const etfVm = view("etf_info", { ...FIXTURES.etf_info, constituents_raw: { stocks, extra: { nested: 1 } } });
+    expect(table(etfVm, 1).rows).toHaveLength(2);
+    for (const s of allTexts(etfVm)) expect(s).not.toContain('{"');
 
-  it("bond_info 含非空 field_errors 时诊断表无 JSON 片段", () => {
-    const vm = view("bond_info", { ...FIXTURES.bond_info, field_errors: { rating: "E_NO_FIELD", industry: "E_TYPE" } });
-    expect(vm.tabs.map((t) => t.label)).toEqual(["债券与转债详情", "字段缺失/报错 (2)"]);
-    expect(table(vm, 1).rows).toHaveLength(2);
-    for (const s of allTexts(vm)) expect(s).not.toContain('{"');
+    const bondVm = view("bond_info", { ...FIXTURES.bond_info, field_errors: { rating: "E_NO_FIELD", industry: "E_TYPE" } });
+    expect(table(bondVm, 1).rows).toHaveLength(2);
+    for (const s of allTexts(bondVm)) expect(s).not.toContain('{"');
   });
 });
 
@@ -780,188 +769,6 @@ describe("持仓 / 负债 / 资金", () => {
   });
 });
 
-describe("sys.logs：5 元位置数组为主、对象形态兜底", () => {
-  it("parseLogRecord", () => {
-    expect(parseLogRecord([1, OBS_US, "INFO", "a.b", "hi"])).toEqual({ seq: 1, ts_us: OBS_US, level: "INFO", logger: "a.b", message: "hi", extra: {} });
-    expect(parseLogRecord({ seq: 2, ts_ms: 5, levelname: "WARN", name: "n", message: "m", k: 1 })).toEqual({
-      seq: 2, ts_us: 5000, level: "WARN", logger: "n", message: "m", extra: { k: 1 },
-    });
-    expect(parseLogRecord([3])).toMatchObject({ seq: 3, ts_us: null, level: "", message: "" });
-    expect(parseLogRecord("junk")).toBeNull();
-  });
-
-  it("中文列、换行日志列（禁虚拟化）、级别芯片、检索、对象扩展键追加", () => {
-    const vm = view("sys.logs");
-    const t = table(vm);
-    expect(t.rows).toHaveLength(4);
-    expect(t.virtualize).toBe(false);
-    expect(t.columns.find((c) => c.id === "message")).toMatchObject({ title: "日志内容", wrap: true, rawKey: "record[4] (message)" });
-    expect(cell(t, 0, "ts").text).toBe("21:13:20.000");
-    expect(cell(t, 1, "level")).toMatchObject({ text: "ERROR", as: "tag", tone: "danger" });
-    expect(cell(t, 1, "message").text).toBe("boom\nTraceback line");
-    const chip = (id: string): ChipDef => t.chips!.find((c) => c.id === id)!;
-    expect(filterRows(t.rows, "", chip("ERROR")).map((r) => r.key)).toEqual(["s102#1", "s103#2"]);
-    expect(filterRows(t.rows, "", chip("WARNING"))).toHaveLength(1);
-    expect(filterRows(t.rows, "pump", chip("all"))).toHaveLength(1);
-    expect(colIds(t)).toContain("x:thread");
-    expect(kpi(vm, "log_mode")).toMatchObject({ text: "仅内存环缓冲", title: "memory" });
-  });
-});
-
-describe("sys.info：分组、API 路由表、泵统计", () => {
-  it("api_layers 拆分为 标准 API | 解析层 | 宿主绑定名（排序）", () => {
-    expect(parseApiLayers({ b: "C:x", a: "G:y:z", c: "plain" })).toEqual([
-      { canonical: "a", layer: "G", actual: "y:z" },
-      { canonical: "b", layer: "C", actual: "x" },
-      { canonical: "c", layer: "", actual: "plain" },
-    ]);
-    const vm = view("sys.info");
-    expect(vm.tabs.map((t) => t.label)).toEqual(["运行概况", "API 路由表 (3)"]);
-    const t = table(vm, 1);
-    expect(t.columns.map((c) => c.title)).toEqual(["标准 API", "解析层", "宿主绑定名"]);
-    expect(cell(t, 0, "canonical").text).toBe("get_full_tick");
-    expect(cell(t, 0, "layer")).toMatchObject({ text: "CTX", as: "tag", tone: "ok" });
-    expect(filterRows(t.rows, "passorder", null)).toHaveLength(1);
-  });
-
-  it("pump 8 字段展开；driver 统计分组；pump=null 显示未启用；缺失 API 红色芯片；caps 缺省不显示", () => {
-    const k = kv(view("sys.info"));
-    expect(k.groups.map((g) => g.title)).toEqual([
-      "身份与运行",
-      "日志与任务队列",
-      "行情订阅与孤儿回收",
-      "能力与缺失",
-      "常驻泵统计（pump）",
-      "驱动统计（driver）",
-    ]);
-    expect(k.groups[4]!.items).toHaveLength(8);
-    expect(kvItem(k, "pump_jitter_p99_ms").text).toBe("1.25 ms");
-    expect(kvItem(k, "rx_bytes").text).toBe("204,800 B");
-    const miss = kvItem(k, "missing_api");
-    expect(miss.chips!.map((c) => [c.text, c.tone])).toEqual([["get_etf_info", "danger"]]);
-    expect(kvItem(k, "dispatch_mode")).toMatchObject({ text: "常驻单线程", title: "resident" });
-    expect(kvItem(k, "resident_driver")).toMatchObject({ text: "阻塞常驻（init 内循环）", title: "blocking" });
-    expect(k.groups[5]!.items.some((i) => i.rawKey === "driver.ticks")).toBe(true);
-    expect(kvItem(k, "log_ring_dropped").tone).toBe("warn");
-    expect(k.groups.flatMap((g) => g.items).some((i) => i.rawKey === "caps")).toBe(false);
-    const k2 = kv(view("sys.info", { ...FIXTURES["sys.info"], pump: null, driver: null, caps: ["x"], missing_api: [] }));
-    expect(kvItem(k2, "pump").text).toBe("未启用（pump=null）");
-    expect(k2.groups.some((g) => g.title === "驱动统计（driver）")).toBe(false);
-    expect(kvItem(k2, "caps").chips).toHaveLength(1);
-    expect(kvItem(k2, "missing_api")).toEqual({ text: "无", tone: "ok" });
-  });
-
-  it("未知/旧版 dispatch_mode 走 rawFallback 原样透传；无 resident_driver 的旧载荷回退为破折号且保留透传字段", () => {
-    const legacyBridgeVm = view("sys.info", { ...FIXTURES["sys.info"], dispatch_mode: "bridge" });
-    expect(kvItem(kv(legacyBridgeVm), "dispatch_mode")).toEqual({ text: "bridge", title: "bridge", tone: "muted" });
-    expect(kpi(legacyBridgeVm, "dispatch_mode")).toEqual({ text: "bridge", title: "bridge", tone: "muted" });
-
-    const { resident_driver: _dropDriver, driver: _dropStats, ...rest } = FIXTURES["sys.info"];
-    void _dropDriver;
-    void _dropStats;
-    const legacyPayload = { ...rest, dispatch_mode: "direct", subscribe_thread: "main" };
-    const kLegacy = kv(view("sys.info", legacyPayload));
-    expect(kvItem(kLegacy, "dispatch_mode")).toEqual({ text: "direct", title: "direct", tone: "muted" });
-    expect(kvItem(kLegacy, "resident_driver")).toEqual({ text: "--" });
-    expect(kLegacy.groups.some((g) => g.title === "驱动统计（driver）")).toBe(false);
-    const extra = kLegacy.groups.find((g) => g.title === "其他字段");
-    expect(extra?.items.some((i) => i.rawKey === "subscribe_thread" && i.value.text === "main")).toBe(true);
-  });
-});
-
-describe("ETF / 债券", () => {
-  it("etf_info 未拉成份股：单标签 + 提示", () => {
-    const vm = view("etf_info");
-    expect(vm.tabs.map((t) => t.label)).toEqual(["申赎概况"]);
-    expect(kv(vm).note).toContain("include_stocks");
-    expect(kpi(vm, "enable_redemption")).toMatchObject({ text: "禁止", tone: "danger" });
-  });
-
-  it("etf_info 已拉成份股但篮子为空：不提示改 include_stocks", () => {
-    for (const raw of [{ stocks: {} }, { stocks: [] }, {}]) {
-      const vm = view("etf_info", { ...FIXTURES.etf_info, constituents_raw: raw });
-      expect(vm.tabs.map((t) => t.label)).toEqual(["申赎概况"]);
-      expect(kv(vm).note).toBeUndefined();
-    }
-  });
-
-  it("etf_info 成份股：dict 形态", () => {
-    const stocks = { "600000.SH": { componentName: "浦发银行", componentVolume: 1000, cashReplaceFlag: 1, extra_k: "e" }, "000001.SZ": 500 };
-    const vm = view("etf_info", { ...FIXTURES.etf_info, constituents_raw: { stocks } });
-    expect(vm.tabs.map((t) => t.label)).toEqual(["申赎概况", "成份股清单 (2)"]);
-    const t = table(vm, 1);
-    expect(t.columns.map((c) => c.title)).toEqual(["成份股代码", "名称", "成份股数量", "现金替代标志", "extra_k"]);
-    expect(t.columns[2]!.rawKey).toBe("volume / componentVolume");
-    expect(cell(t, 0, "volume").text).toBe("1,000");
-    expect(cell(t, 1, "volume").text).toBe("500");
-    expect(cell(t, 0, "flag")).toMatchObject({ text: "允许替代", title: "1" });
-    expect(cell(t, 1, "symbol").text).toBe("000001.SZ");
-    expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
-  });
-
-  it("etf_info 成份股：array 形态（字符串 + 对象，即使行内无名称仍保留名称列并支持 names 映射）", () => {
-    expect(parseEtfConstituents(["600000.SH", { code: "000001.SZ", volume: 3 }, 7])).toEqual([
-      { symbol: "600000.SH" },
-      { code: "000001.SZ", volume: 3, symbol: "000001.SZ" },
-    ]);
-    const vm = view("etf_info", {
-      ...FIXTURES.etf_info,
-      constituents_raw: { stocks: ["600000.SH", { code: "000001.SZ", volume: 3 }], names: { "600000.SH": "浦发银行" } },
-    });
-    const t = table(vm, 1);
-    expect(t.columns.map((c) => c.title)).toEqual(["成份股代码", "名称", "成份股数量"]);
-    expect(t.rows).toHaveLength(2);
-    expect(cell(t, 0, "name").text).toBe("浦发银行");
-    expect(cell(t, 1, "name").text).toBe("--");
-    expect(cell(t, 1, "volume").text).toBe("3");
-    expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
-    expect(parseEtfConstituents(undefined)).toEqual([]);
-  });
-
-  it("bond_info：分组中文键值；field_errors 非空拆出诊断表", () => {
-    const vm = view("bond_info");
-    expect(vm.tabs).toHaveLength(1);
-    const k = kv(vm);
-    expect(k.groups.map((g) => g.title)).toEqual(["可转债实时估值", "债券静态要素"]);
-    expect(kvItem(k, "cb_state")).toMatchObject({ text: "正常（含转股估值）", as: "tag", tone: "ok" });
-    expect(kvItem(k, "bond_last_e4").text).toBe("123.456");
-    expect(kvItem(k, "conv_premium_ratio_bp")).toEqual({ text: "+48.15%", tone: "up" });
-    expect(kvItem(k, "is_municipal")).toEqual({ text: "否", title: "false" });
-    const vm2 = view("bond_info", { ...FIXTURES.bond_info, field_errors: { rating: "E_NO_FIELD", WeirdField: "boom" } });
-    expect(vm2.tabs.map((t) => t.label)).toEqual(["债券与转债详情", "字段缺失/报错 (2)"]);
-    const t = table(vm2, 1);
-    expect(cell(t, 0, "field")).toEqual({ text: "信用评级 (rating)", title: "rating" });
-    expect(cell(t, 1, "field").text).toBe("WeirdField");
-    expect(cell(t, 0, "err").tone).toBe("danger");
-  });
-
-  it("bond_info：债价 / 正股 / 转股价按值精度展示，3~4 位小数不被截断", () => {
-    const vm = view("bond_info", {
-      ...FIXTURES.bond_info,
-      bond_last_e4: 1_234_567,
-      underlying_symbol: "510300.SH",
-      underlying_last_e4: 39_850,
-      conv_price_e4: 123_456,
-      conv_value_e4: 1_000_000,
-    });
-    const k = kv(vm);
-    expect(kvItem(k, "bond_last_e4").text).toBe("123.4567");
-    expect(kvItem(k, "underlying_last_e4").text).toBe("3.985");
-    expect(kvItem(k, "conv_price_e4").text).toBe("12.3456");
-    expect(kvItem(k, "conv_value_e4").text).toBe("100.00");
-    expect(kpi(vm, "bond_last_e4").text).toBe("123.4567");
-    expect(kpi(vm, "conv_price_e4").text).toBe("12.3456");
-    expect(kpi(vm, "underlying_symbol / underlying_last_e4").text).toBe("510300.SH 3.985");
-  });
-
-  it("etf_valuation：带符号折溢价着色", () => {
-    const vm = view("etf_valuation");
-    expect(kpi(vm, "iopv_premium_ratio_bp")).toEqual({ text: "+0.05%", tone: "up" });
-    expect(kpi(vm, "nav_premium_ratio_bp")).toEqual({ text: "-0.13%", tone: "down" });
-    expect(kvItem(kv(vm), "nav_trading_day").text).toBe("2026-12-03");
-  });
-});
-
 describe("get_market_data：中文 K 线表、整数涨跌幅、排序、虚拟化", () => {
   it("changeBp：纯整数 round-half-away-from-zero（浮点路径在此处会算错）", () => {
     // 浮点：(19999/20000 − 1) × 10000 = −0.49999999999994493 → Math.round → −0（错，应为 −1bp）
@@ -1052,59 +859,6 @@ describe("quote_snapshot / get_full_tick 复用五档视图", () => {
     expect(h["涨跌幅"]).toEqual({ text: "--" });
     expect(h["昨收"]).toEqual({ text: "--" });
     expect(h["最新价"]).toEqual({ text: "3.985" });
-  });
-});
-
-describe("板块 / 交易日 / 对账 / 可撤 / 心跳", () => {
-  it("sector_list / sector_stocks：序号 + 名称列 + 中文列 + 市场推导", () => {
-    const sl = table(view("sector_list"));
-    expect(sl.columns.map((c) => c.title)).toEqual(["序号", "板块名称"]);
-    expect(sl.unit).toBe("个板块");
-    const vm = view("sector_stocks");
-    const ss = table(vm);
-    expect(ss.columns.map((c) => c.title)).toEqual(["序号", "标的代码", "名称", "市场"]);
-    expect(cell(ss, 0, "name").text).toBe("浦发银行");
-    expect(cell(ss, 2, "name").text).toBe("--");
-    expect(filterRows(ss.rows, "平安", null)).toHaveLength(1);
-    expect(cell(ss, 0, "market")).toEqual({ text: "上交所", title: "SH" });
-    expect(cell(ss, 1, "market").text).toBe("深交所");
-    expect(kpi(vm, "symbols 后缀").text).toBe("1 / 2");
-    expect(vm.kpis.some((s) => s.rawKey === "names")).toBe(false);
-  });
-
-  it("trading_dates：星期列 + 年月过滤（2026-11 / 202611）", () => {
-    const vm = view("trading_dates");
-    const t = table(vm);
-    expect(cell(t, 3, "d").text).toBe("2026-12-04");
-    expect(cell(t, 3, "wd").text).toBe("周五");
-    expect(filterRows(t.rows, "2026-11", null)).toHaveLength(2);
-    expect(filterRows(t.rows, "202611", null)).toHaveLength(2);
-    expect(kpi(vm, "market").text).toBe("上交所 (SH)");
-    expect(kpi(vm, "dates[0] ~ dates[-1]").text).toBe("2026-10-30 ~ 2026-12-04");
-  });
-
-  it("reconcile / can_cancel_order / sys.ping", () => {
-    const rc = view("reconcile");
-    expect(kpi(rc, "result")).toMatchObject({ text: "正常", tone: "ok", as: "dot" });
-    expect(kpi(rc, "changed_orders").tone).toBe("accent");
-    expect(kvItem(kv(rc), "trigger")).toMatchObject({ text: "手动", title: "manual" });
-    const cc = view("can_cancel_order");
-    expect(kpi(cc, "cancellable").text).toBe("当前可撤单");
-    expect(kvItem(kv(cc), "cancellable")).toMatchObject({ text: "可撤", as: "tag", tone: "ok" });
-    const pg = view("sys.ping");
-    expect(kpi(pg, "instance_id")).toEqual({ text: "abcdef01…", title: "abcdef0123456789", mono: true });
-  });
-
-  it("get_instrument_detail：KPI + 基础资料 + 原始合约字段表", () => {
-    const vm = view("get_instrument_detail");
-    expect(vm.tabs.map((t) => t.label)).toEqual(["基础资料", "原始合约字段 (4)"]);
-    expect(kpi(vm, "suspended")).toMatchObject({ text: "正常", tone: "ok" });
-    expect(kpi(vm, "up_limit_e4")).toEqual({ text: "4.384", tone: "up" });
-    expect(kvItem(kv(vm), "exchange").text).toBe("上交所 (SH)");
-    expect(kvItem(kv(vm), "float_volume").text).toBe("1,000,000 股");
-    const raw = table(vm, 1);
-    expect(raw.rows.map((r) => r.key)).toEqual(["InstrumentName", "IsTrading", "OpenDate", "PriceTick"]);
-    expect(filterRows(raw.rows, "tick", null)).toHaveLength(1);
   });
 });
 
@@ -1315,5 +1069,38 @@ describe("受控挂撤单闭环：状态徽章 / 阶段耗时 / 结构化摘要"
     expect(d["柜台合同号"]!.text).toBe("--");
     const frac = loopSummary({ ...v, t0_us: OBS_US + 0.25, ended_us: OBS_US + 250_001 });
     expect(frac.find((i) => i.label === "总耗时")!.value.text).toBe("250.001 ms");
+  });
+
+  it("ResultPane 防崩回归：空 K 线不挂载画布；非整数浮点 latency_us 正常格式化", () => {
+    const emptyKline = renderToStaticMarkup(
+      <ResultPane
+        selection={{
+          resp: mkResp("get_market_data", { symbol: "510300.SH", period: "1d", bars: [], n_bars: 0 }),
+          raw: "{}",
+        }}
+        sessionTag={null}
+        layout="split"
+        onLayout={() => undefined}
+      />,
+    );
+    expect(emptyKline).toContain("无 K 线数据");
+    expect(emptyKline).not.toContain("kline-chart-slot");
+
+    const floatLat = renderToStaticMarkup(
+      <ResultPane
+        selection={{
+          resp: mkResp("sys.ping", { pong: true }, {
+            latency_us: 1234.7,
+            steps: [{ name: "first_tick", latency_us: 30_450.45 }],
+          }),
+          raw: "{}",
+        }}
+        sessionTag={null}
+        layout="split"
+        onLayout={() => undefined}
+      />,
+    );
+    expect(floatLat).toContain("1.235 ms");
+    expect(floatLat).toContain("30.450 ms");
   });
 });

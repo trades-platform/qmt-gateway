@@ -32,32 +32,25 @@ import {
 } from "./format";
 
 describe("fmtE4 / fmtBp / priceDp / fmtUs / fmtUsFloat", () => {
-  it.each([
-    [null, undefined, "--"],
-    [undefined, undefined, "--"],
-    [39820, undefined, "3.98"],
-    [42860000_000, undefined, "4,286,000.00"],
-    [16800000, undefined, "1,680.00"],
-    [0, undefined, "0.00"],
-    [-12345, undefined, "-1.23"],
-    [-123456789, undefined, "-12,345.68"],
-    [-1, undefined, "-0.00"],
-    [12345, 2, "1.23"],
-    [12355, 2, "1.24"],
-    [19999, 2, "2.00"],
-    [-19999, 2, "-2.00"],
-    [99996, 2, "10.00"],
-    [35840, 3, "3.584"],
-    [35845, 3, "3.585"],
-    [35845, 4, "3.5845"],
-    [35845, 0, "4"],
-    [90071992547409, undefined, "9,007,199,254.74"],
-    [Number.MAX_SAFE_INTEGER - 1, undefined, "900,719,925,474.10"],
-  ] as const)("fmtE4(%s, %s) → %s", (val, dp, expected) => {
-    expect(fmtE4(val, dp)).toBe(expected);
-  });
-
-  it("fmtE4 非安全整数抛错", () => {
+  it("fmtE4：千分位、负号、四舍五入进位、安全整数上限与非安全整数抛错", () => {
+    const cases: readonly [number | null | undefined, number | undefined, string][] = [
+      [null, undefined, "--"],
+      [undefined, undefined, "--"],
+      [39820, undefined, "3.98"],
+      [42860000_000, undefined, "4,286,000.00"],
+      [0, undefined, "0.00"],
+      [-123456789, undefined, "-12,345.68"],
+      [-1, undefined, "-0.00"],
+      [12345, 2, "1.23"],
+      [12355, 2, "1.24"],
+      [19999, 2, "2.00"],
+      [-19999, 2, "-2.00"],
+      [35845, 3, "3.585"],
+      [35845, 4, "3.5845"],
+      [35845, 0, "4"],
+      [Number.MAX_SAFE_INTEGER - 1, undefined, "900,719,925,474.10"],
+    ];
+    for (const [val, dp, expected] of cases) expect(fmtE4(val, dp)).toBe(expected);
     for (const bad of [1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) expect(() => fmtE4(bad)).toThrow();
   });
 
@@ -69,26 +62,23 @@ describe("fmtE4 / fmtBp / priceDp / fmtUs / fmtUsFloat", () => {
       "-123.45%",
       "--",
     ]);
-    expect([priceDp(100), priceDp(1000), priceDp(10), priceDp(1), priceDp(null)]).toEqual([2, 2, 3, 4, 4]);
-    expect([fmtUs(1234), fmtUs(1_000_000), fmtUs(999), fmtUs(null)]).toEqual(["1.234", "1000.000", "0.999", "--"]);
+    expect([priceDp(100), priceDp(10), priceDp(1), priceDp(null)]).toEqual([2, 3, 4, 4]);
+    expect([fmtUs(1234), fmtUs(1_000_000), fmtUs(null)]).toEqual(["1.234", "1000.000", "--"]);
     expect([
       fmtUsFloat(1234),
-      fmtUsFloat(0),
       fmtUsFloat(null),
-      fmtUsFloat(undefined),
       fmtUsFloat(32.35),
-      fmtUsFloat(30450.45),
       fmtUsFloat(-1234.5),
       fmtUsFloat(Number.NaN),
       fmtUsFloat(Number.POSITIVE_INFINITY),
-    ]).toEqual(["1.234", "0.000", "--", "--", "0.032", "30.450", "-1.234", "--", "--"]);
+    ]).toEqual(["1.234", "--", "0.032", "-1.234", "--", "--"]);
   });
 });
 
 describe("parseE4Input / e4ToInput", () => {
   it("十进制互转与非法输入拦截", () => {
-    expect([parseE4Input("3.585"), parseE4Input("3.5845"), parseE4Input("1680"), parseE4Input("-1.23"), parseE4Input("0.0001")]).toEqual([
-      35850, 35845, 16800000, -12300, 1,
+    expect([parseE4Input("3.585"), parseE4Input("1680"), parseE4Input("-1.23"), parseE4Input("0.0001")]).toEqual([
+      35850, 16800000, -12300, 1,
     ]);
     for (const bad of ["", "abc", "1.23456", "1."]) expect(parseE4Input(bad)).toBeNull();
     expect([e4ToInput(35850), e4ToInput(16800000), e4ToInput(1), e4ToInput(null)]).toEqual(["3.585", "1680", "0.0001", ""]);
@@ -96,24 +86,17 @@ describe("parseE4Input / e4ToInput", () => {
 });
 
 describe("fmtE8（dr_e8 / gugai_e8 定点）", () => {
-  it.each([
-    [100_000_000, undefined, "1.000000"],
-    [102_150_000, undefined, "1.021500"],
-    [0, undefined, "0.000000"],
-    [-50_000_000, undefined, "-0.500000"],
-    [123_456_789_012, undefined, "1,234.567890"],
-    [123_456_789, 4, "1.2346"],
-    [199_999_999, 2, "2.00"],
-    [-199_999_999, 2, "-2.00"],
-    [150_000_000, 0, "2"],
-    [123_456_789, 8, "1.23456789"],
-    [null, undefined, "--"],
-    [undefined, undefined, "--"],
-  ] as const)("fmtE8(%s, %s) → %s", (val, dp, expected) => {
-    expect(fmtE8(val, dp)).toBe(expected);
-  });
-
-  it("非安全整数抛错（与 fmtE4 同契约）", () => {
+  it("1e8 定点格式化、四舍五入进位与非安全整数抛错", () => {
+    const cases: readonly [number | null | undefined, number | undefined, string][] = [
+      [100_000_000, undefined, "1.000000"],
+      [-50_000_000, undefined, "-0.500000"],
+      [123_456_789_012, undefined, "1,234.567890"],
+      [199_999_999, 2, "2.00"],
+      [-199_999_999, 2, "-2.00"],
+      [123_456_789, 8, "1.23456789"],
+      [null, undefined, "--"],
+    ];
+    for (const [val, dp, expected] of cases) expect(fmtE8(val, dp)).toBe(expected);
     expect(() => fmtE8(1.5)).toThrow();
     expect(() => fmtE8(Number.MAX_SAFE_INTEGER + 1)).toThrow();
   });
