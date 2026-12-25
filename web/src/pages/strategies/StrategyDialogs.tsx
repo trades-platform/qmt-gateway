@@ -1502,12 +1502,15 @@ export function CredentialOnceModal({
     }
   }
 
+  const showingSecret = Boolean(result && !result.already_issued && result.secret);
+
   return (
     <Modal
       title={`外部策略口令签发 · ${sid}`}
       ariaLabel={`外部策略口令签发 · ${sid}`}
       size="md"
       busy={submitting}
+      dismissible={!showingSecret}
       onClose={onClose}
     >
       <div className="modal-body">

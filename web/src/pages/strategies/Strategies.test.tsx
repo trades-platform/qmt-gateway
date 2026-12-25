@@ -28,6 +28,7 @@ import {
 } from "./helpers";
 import { ParamsForm } from "./ParamsForm";
 import { StrategiesView } from "./StrategiesPage";
+import { shouldCloseModalOnBackdrop, shouldCloseModalOnKey } from "../../ui/Modal";
 import { ConfirmActionDialog, CredentialOnceModal, StrategyConfigDialog } from "./StrategyDialogs";
 import { StrategyLogPanelView } from "./StrategyLogPanel";
 
@@ -287,6 +288,10 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(htmlOnce).toContain("仅此一次显示");
     expect(htmlOnce).toContain("ONCE_SECRET_VALUE_999");
+    expect(htmlOnce).not.toContain('aria-label="关闭"');
+    expect(htmlOnce).toContain("我已妥善保存，关闭");
+    expect(shouldCloseModalOnKey("Escape", false, false)).toBe(false);
+    expect(shouldCloseModalOnBackdrop(true, false, false)).toBe(false);
 
     const htmlReplay = renderToStaticMarkup(
       <CredentialOnceModal
@@ -299,6 +304,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(htmlReplay).toContain("already_issued");
     expect(htmlReplay).not.toContain("ONCE_SECRET_VALUE_999");
+    expect(htmlReplay).toContain('aria-label="关闭"');
   });
 
   it("B10-01 & N7: reconcileRestoreSelection 保留取消勾选，列表变化时只移除消失项且仅默认勾选新增项", () => {
