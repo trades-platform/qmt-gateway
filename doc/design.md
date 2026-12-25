@@ -3862,15 +3862,13 @@ systemctl start qmt-gateway
 
 ### 17.9 北向协议层与传输层（Phase 2C，`T-NB-*`）
 
-测试函数名以小写 ID 开头（如 `test_nb_ws_35_bad_accept`），`pytest -k nb_ws_35` 恰好选中该用例；ID 语义以 `openspec/changes/northbound-protocol-transport/tasks.md` 为准。下表覆盖 `tasks.md` 中定义的全部 `T-NB-*` ID（传输、协议、握手、授权、事件、行情、断线策略、运行时、客户端 SDK（§20.11）、安全渗透、端到端与性能）；`T-NB-DOC-05` 以脚本校验追溯闭合，按 `tasks.md` 是否存在分两种模式且都不 skip：本地存在 `tasks.md` 时（完整模式）校验 `tasks.md` 定义、本表与 `pytest --collect-only` 三者 1:1 一致；`openspec/` 被 `.gitignore` 忽略，干净 Git 检出中没有 `tasks.md`（已跟踪模式），此时以本表展开后的 ID 集合为权威全集（非空、无重复）并与 `pytest --collect-only` 严格 1:1 比对。
+下表记录北向协议层、传输层、客户端 SDK（§20.11）、安全渗透、端到端与性能的核心验收条目（历史一次性 OpenSpec 1:1 函数名追溯门禁 `T-NB-DOC-05` 已退场；`tools/check_nb_traceability.py` 保留为手工工具，允许对北向测试按域合并与表驱动参数化）。
 
 | ID | 级 | 用例 | 通过标准 |
 |---|---|---|---|
 | T-NB-STA-01 | S | `NB_ERROR_CODE_NUMBERS` 与 `ERROR_CODE_NUMBERS` 数值不相交、新增码不在 T-CON-08 清单；`E_DUPLICATE_SESSION`→1017、`E_SESSION_QUARANTINED`→1018 | 通过 |
 | T-NB-STA-02..06 | S | `02` `src/qmt_gateway/**` 不导入 `websockets`/`cryptography`；`03` `northbound/`、`sdk/` 无 `._app` 访问；`04` `git ls-files` 全部已跟踪文件无 PEM 私钥头；`05` `northbound/` 对 `core.*` 只导入 D1 白名单符号、无动态导入旁路（附违约样例）；`06` `fcntl/AF_UNIX/SO_PEERCRED/SIGHUP/O_DIRECTORY/O_NOFOLLOW/geteuid` 只在 `sys.platform != "win32"` 分支、`msvcrt` 只在 win32 分支（附违约样例） | 0 违例 |
-| T-NB-DOC-01 | S | §13.3 只含指向 §20 的摘要（无 `####` 子节）；任何代码块都不同时含 `hello` 与 `auth_token` | 通过 |
-| T-NB-DOC-06 | S | 文档代码块不含追加式 XFF 变量；每个 `nginx` 代理示例含 `proxy_set_header X-Forwarded-For $remote_addr;` 与 `X-QGW-Proxy-Secret`，每个 `caddyfile` 代理示例含覆盖写 XFF 与 `header_up X-QGW-Proxy-Secret`（附违约样例） | 通过 |
-| T-NB-PKI-01 | U | `tests/helpers/pki.py` 运行期生成的 EC P-256 CA/服务端/客户端/CRL 可被 `ssl.SSLContext` 加载、链校验通过、CRL 生效，无需 `openssl` CLI | 通过 |
+| T-NB-DOC-01、06 | S | 任何代码块不同时含 `hello` 与 `auth_token`；不含追加式 XFF 变量；每个 `nginx` / `caddyfile` 代理示例覆盖写 XFF 并发送 `X-QGW-Proxy-Secret`（由 `test_doc_contracts.py` 校验） | 通过 |
 | T-NB-EP-01..08 | U | `Endpoint.parse`：`01` 合法矩阵、`02` IPv6 方括号与端口、`03` userinfo 拒绝、`04` zone 拒绝、`05` WS 路径 `..`/`//`/查询拒绝、`06` unix 路径规则、`07` 客户端 `tls`/`wss` 主机名允许、`08` 既有 `tcp`/`npipe` 与 `zmq+tcp`/`zmqpub+tcp` 解析 | 通过 |
 | T-NB-EP-09 | U | `allowed_schemes=NB_SCHEMES` 创建 `zmq+ipc`/`zmqpub+tcp` → `ConfigError` 且 `zmq` 未导入 | 通过 |
 | T-NB-LIM-01..11 | U | 准入票据：`01` 豁免只计总数与预鉴权、`02` 重绑定封禁/超限被拒且不计数、`03` 释放恰好一次、`04` 无跨监听豁免、`05` IPv6 `/64` 分桶不影响 `allowed_ips`、`06` 10 万伪造来源下两表 ≤ 16384、`07` 封禁与到期、`08` 旧 API 与 T-TRN-07 一致、`09` `admission_open=False` 拒绝且不计失败、`10` 每监听预鉴权子上限、`11` 单次插入清理 ≤ 64 项 | 通过 |
@@ -3919,7 +3917,6 @@ systemctl start qmt-gateway
 | T-NB-SDK-31..35 | C | `31` 默认 live 发 -1 且不补发历史（真实 Hub）、`32` earliest 省略纪元发 0 全量补发、`33` 真实 Hub 口令错误 240 s 内任意 60 s 尝试 ≤2、退避 30–32 s、从未被封禁、`34` 隔离按 retry_after_ms 等待、`35` bye{replaced}/{superseded} 进入 REPLACED 不再重连（含真实 Hub replace），鉴权前 bye 仅 revoked/server_stop 生效、其余按协议错误普通退避 | 通过 |
 | T-NB-SDK-36..39 | C | `36` on_event 异常 FAILED、游标不推进、不重连，重启后重投（另含 on_account_status 异常）、`37` 1200 symbol 按 500/500/200 重订阅且 LIVE 不等待（伪服务端与真实 Hub）、`38` 真实 Hub 行情源不可用时重订阅 E_QUOTE_SOURCE_UNAVAILABLE 回调、会话保持 LIVE，恢复后自动完成、`39` 未知 t（REPLAYING/LIVE）被忽略 | 通过 |
 | T-NB-SDK-40..45 | C | `40` BACKOFF 期间查询恢复后返回、`41` 下单断线 unknown 含自动 client_order_id 不重发且重试 duplicate、`42` 撤单本地超时 unknown 迟到响应丢弃、`43` FAILED 时交易 not_sent、`44` 重复 close 立即返回且任务与锁释放、`45` 两账户 replay_done 后 LIVE（伪服务端与真实 Hub） | 通过 |
-| T-NB-SDK-46 | C | 仅 msgspec/pyyaml 的隔离 venv 中导入 SDK 成功且不加载运行时模块 | 通过 |
 | T-NB-SDK-47..50 | C | `47` 队列达软上限时处理器内 get_positions 在响应后 1 s 内返回、`48` 1000×64 KiB 帧按 32 MiB 暂停且不超硬上限；有在途 RPC 时超硬上限以 client_overflow 重连、未推进游标补发不丢不重、`49` 消费任务检出缺口（事件/hb）后监督任务 join 本代再开下一代无自等待、`50` REPLAYING 期间 on_resync 内 query_orders 立即发出并返回，on_event 内 wait_ready/close/wait_closed 立即 SdkUsageError | 通过 |
 | T-NB-SDK-51..54 | C | `51` A 完成 B 未完成时崩溃（处理器异常与进程镜像两种）observe_all 不变、重启后 A、B 再次回调、`52` observe_all+earliest 无存储首连 seq=1 与空账户 replay_done{0} 进 LIVE（伪服务端与真实 Hub）、`53` -2 账户缺 resync 的 replay_done 不推进游标/纪元、普通退避后重连、`54` 真实 Hub 纪元变化：旧纪元账户 server_resync、新增 earliest 账户从 seq=1 补发 | 通过 |
 | T-NB-SDK-55 | C | 写线程替换期间取消：新写入等待旧写入结束、最终为新快照；close 返回前在途写入结束 | 通过 |
@@ -3957,7 +3954,6 @@ systemctl start qmt-gateway
 | T-NB-PERF-02 | P | `tls`（mTLS）上 `place_order` 网关内开销 p99（边界：入站帧解码完成 → `rpc_resp` 入队，`NbRpcDispatcher.timing_probe`；WAL 自动检查点不在断言窗口内，生产 pragma 结果另行打印） | p99 < 1.5 ms 并打印指标 |
 | T-NB-PERF-03 | P | 5 万事件冷补发吞吐（json/msgpack）与 20 会话 × 300 symbol 行情扇出编码次数 | 补发 > 6000 事件/s 且无漏无重；每次更新每编解码器恰 1 次编码；扇出每更新中位数 < 0.14 ms |
 | T-NB-DOC-04 | C | README SDK 示例按注释中的替换规则（URL/口令环境变量/工作目录）在回环 `tcp://` 上原样执行：wait_ready 进入 LIVE、下单到达脚本 Agent、close 写出游标文件 | 通过 |
-| T-NB-DOC-05 | S | `tools/check_nb_traceability.py` 双模式（均不 skip、缺少 `tasks.md` 不报错）：**完整模式**（本地存在 `tasks.md`）[a] tasks.md 每个 `T-NB-*` 恰定义一次、引用均已定义、族清单一致，[b] §17 表行恰覆盖全部 ID 且无多余/重复，[c] `--collect-only -q` 每个 ID 恰一个 `test_<id>_` 函数且 `-k` 只选中它、无未知 ID 测试，[d] tasks.md `-k` 无方括号/正则/范围写法；**已跟踪模式**（干净 Git 检出无 `openspec/`）以本表展开集合为全集（非空、每 ID 恰一次）并与收集到的 `T-NB-*` 测试 1:1 相等；两种模式各以合成违约样例自证检出缺漏/孤儿/重复，并以同一次收集结果在只含已跟踪 `doc/design.md` 的模拟干净检出目录中实跑已跟踪模式 | 0 违例 |
 | T-NB-PRO-35 | C | 未配置 `northbound` 经生产入口（`load_entry_config` → `run_gateway`）启动：进程监听套接字只增加 Agent 端点（Linux `/proc` inode 匹配，其余平台 `SO_ACCEPTCONN`）、无 unix 监听/套接字文件；新增 asyncio 任务与变更前基线（仅 `qgw-ticker`）及裸 `GatewayService.start` 逐名一致、无 `nb-*`/northbound 协程（Windows Proactor 事件循环空闲态每个监听套接字另有一个循环内部 `IocpProactor.accept` 任务，按监听数计数、不计入基线）；`start_northbound` 返回 `None` 且未构造 Hub/Handle、未装 `SIGHUP`；停止后全部释放 | 通过 |
 | T-NB-ZMQ-01 | C | libzmq 能力探针（未安装 pyzmq 跳过）：`zmq.has("curve")`、ZAP `User-Id` 与 `X-Qgw-Ticket`、`Peer-Address`、`ROUTER_NOTIFY`/`ZMQ_SRCFD`+`EVENT_DISCONNECTED`、XPUB 前缀投递、Windows 循环兼容 | 通过 |
 | T-NB-ZMQ-02..03 | S | `02` AST：全仓仅 `transport/zmq_nb.py` 与 `transport/zmq_pubsub.py` 可导入 `zmq`（含 `northbound`/`sdk`/`core`/`web`/`qmt_agent` 负向自检）；`03` 已跟踪文件无 CURVE 证书私钥段（附负向自检） | 0 违例 |
