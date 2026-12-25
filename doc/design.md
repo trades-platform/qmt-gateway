@@ -3682,7 +3682,7 @@ systemctl start qmt-gateway
 | T-STA-12 | S | Agent 仅 TCP `_poll_inflight` 可惰性导入 select；恰好一处零超时 select 与一处 connect_ex | 静态契约 + Linux/Windows 真实回环 |
 | T-STA-13 | S | 仅两个 blocking helper 可 sleep；driver 禁 join/wait/WaitNamedPipe；step 不走同步等待 | 静态契约 |
 | T-STA-14 | S | `qmt_agent/**` 零自建线程（禁 `Thread/Timer/Condition/_thread/concurrent.futures/QueueListener/QueueHandler/queue/zmq/setswitchinterval`）、无 `transport_zmq.py`、非 `config.py` 无 `"bridge"`/`"direct"` 常量、含 `bridge` 标识符仅允许 `qgw_bridge_tick` | 静态契约 + 正反自检 |
-| T-AGT-28（T-23 兼容/拒绝） | U/C | 显式 `dispatch_mode="bridge"\|"direct"` 与 `zmq+tcp://` 启动期 fail-closed；7 个已移除旧键静默忽略并在 `start()` 发单条 WARNING；resident TCP 完整往返（register→ACK→RPC→ev_ack→断链清旧代）；Gateway 兼容旧版标签注册与心跳 | `test_resident_pump.py` / `test_phase1a.py` / `test_protocol_auth.py` |
+| T-AGT-28（T-23 兼容/拒绝） | U/C | 显式 `dispatch_mode="bridge"\|"direct"` 与 `zmq+tcp://` 启动期 fail-closed；7 个已移除旧键静默忽略并在 `start()` 发单条 WARNING；resident TCP 完整往返（register→ACK→RPC→ev_ack→断链清旧代）；Gateway 兼容旧版标签注册与心跳 | `test_resident_pump.py` / `test_agent_orders_and_callbacks.py` / `test_protocol_auth.py` |
 | T-AGT-29（CTXLOCAL） | C | 帧遍历假宿主：变参 timer 无局部基线失败；同类回调包装器、0 参/异类实参回退 boot；冷/缓存 `_invoke` 同帧 `ContextInfo`；run_time 命名入口；engine 不绑定；boot 身份稳定；重入/异常还原；诊断限频 | `tests/agent/test_timer_trade_context.py` |
 | T-PRB-TS | U | `probe_trade_session.py` 矩阵/判定/脱敏/有限截止/幂等收尾 | `tests/agent/test_qmt_probe_trade_session.py` |
 
