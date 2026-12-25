@@ -10,6 +10,7 @@ import {
 import { ApiHttpError } from "../../api/client";
 import { newRequestId } from "../../api/strategies";
 import { Button } from "../../ui/Button";
+import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
@@ -159,18 +160,14 @@ export function AccountFeesDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal b10-modal-wide">
-        <div className="modal-head">
-          <span className="title">
-            账户费率配置 · {accountId}
-            {loadedFees?.configured ? ` (v${loadedFees.rev})` : ""}
-          </span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal
+      title={`账户费率配置 · ${accountId}${loadedFees?.configured ? ` (v${loadedFees.rev})` : ""}`}
+      ariaLabel={`账户费率配置 · ${accountId}`}
+      size="xl"
+      busy={submitting}
+      onClose={onClose}
+    >
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           <div className="b10-hint">
             仅影响保存后的新订单，已有订单按原费率计算。费率用于策略分账记账，不改变券商实际扣费。
           </div>
@@ -207,7 +204,7 @@ export function AccountFeesDialog({
               <Spinner /> 正在加载账户费率…
             </div>
           ) : (
-            <table className="b10-table">
+            <table className="b10-table b10-fee-table">
               <thead>
                 <tr>
                   <th>标的类别</th>
@@ -340,15 +337,14 @@ export function AccountFeesDialog({
           )}
 
           <div className="modal-foot">
-            <Button type="button" onClick={onClose}>
+            <Button type="button" onClick={onClose} disabled={submitting}>
               取消
             </Button>
             <Button type="submit" variant="primary" disabled={!canSubmit}>
               {submitting ? "保存中…" : "保存账户费率"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }

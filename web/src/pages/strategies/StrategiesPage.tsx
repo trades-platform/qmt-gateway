@@ -361,14 +361,23 @@ export function StrategiesPage(): ReactNode {
   const [actionError, setActionError] = useState<string | null>(null);
   const knownRestorableSidsRef = useRef<Set<string> | null>(null);
 
-  const [confirmModal, setConfirmModal] = useState<{ s: StrategySummaryView; action: ConfirmableAction } | null>(null);
-  const [renameTarget, setRenameTarget] = useState<StrategySummaryView | null>(null);
-  const [stopAllOpen, setStopAllOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
-  const [editDetail, setEditDetail] = useState<StrategyConfigDetailResp | null>(null);
-  const [revData, setRevData] = useState<StrategyRevisionsResp | null>(null);
-  const [limitsDetail, setLimitsDetail] = useState<StrategyConfigDetailResp | null>(null);
-  const [credModal, setCredModal] = useState<{ sid: string; version: number | null } | null>(null);
+  type ActiveStrategyModal =
+    | { type: "confirm"; s: StrategySummaryView; action: ConfirmableAction }
+    | { type: "rename"; s: StrategySummaryView }
+    | { type: "stop_all" }
+    | { type: "create" }
+    | { type: "edit"; detail: StrategyConfigDetailResp }
+    | { type: "revisions"; data: StrategyRevisionsResp }
+    | { type: "limits"; detail: StrategyConfigDetailResp }
+    | { type: "credential"; sid: string; version: number | null };
+
+  const [activeModal, setActiveModal] = useState<ActiveStrategyModal | null>(null);
+  const modalReqRef = useRef(0);
+
+  const openModal = useCallback((next: ActiveStrategyModal | null) => {
+    modalReqRef.current += 1;
+    setActiveModal(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -510,88 +519,105 @@ export function StrategiesPage(): ReactNode {
           })
         }
         onRestoreSelected={() => void handleRestoreSelected()}
-        onOpenStopAll={() => setStopAllOpen(true)}
-        onOpenCreate={() => setCreateOpen(true)}
+        onOpenStopAll={() => openModal({ type: "stop_all" })}
+        onOpenCreate={() => openModal({ type: "create" })}
         // N5: open Start dialog with target_rev choice (current / effective / restorable)
-        onStart={(s) => setConfirmModal({ s, action: "start" })}
+        onStart={(s) => openModal({ type: "confirm", s, action: "start" })}
         onResume={(s) => void handleResume(s)}
-        onOpenConfirm={(s, action) => setConfirmModal({ s, action })}
-        onOpenRename={setRenameTarget}
-        onOpenEdit={(s) =>
+        onOpenConfirm={(s, action) => openModal({ type: "confirm", s, action })}
+        onOpenRename={(s) => openModal({ type: "rename", s })}
+        onOpenEdit={(s) => {
+          const seq = ++modalReqRef.current;
           void strategiesApi
             .getConfig(s.sid)
-            .then(setEditDetail)
-            .catch((e) => setActionError(formatStrategyError(e)))
-        }
-        onOpenRevisions={(s) =>
+            .then((detail) => {
+              if (modalReqRef.current === seq) setActiveModal({ type: "edit", detail });
+            })
+            .catch((e) => setActionError(formatStrategyError(e)));
+        }}
+        onOpenRevisions={(s) => {
+          const seq = ++modalReqRef.current;
           void strategiesApi
             .revisions(s.sid)
-            .then(setRevData)
-            .catch((e) => setActionError(formatStrategyError(e)))
-        }
-        onOpenLimits={(s) =>
+            .then((revData) => {
+              if (modalReqRef.current === seq) setActiveModal({ type: "revisions", data: revData });
+            })
+            .catch((e) => setActionError(formatStrategyError(e)));
+        }}
+        onOpenLimits={(s) => {
+          const seq = ++modalReqRef.current;
           void strategiesApi
             .getConfig(s.sid)
-            .then(setLimitsDetail)
-            .catch((e) => setActionError(formatStrategyError(e)))
-        }
-        onOpenCredential={(s) => setCredModal({ sid: s.sid, version: s.credential_version })}
+            .then((detail) => {
+              if (modalReqRef.current === seq) setActiveModal({ type: "limits", detail });
+            })
+            .catch((e) => setActionError(formatStrategyError(e)));
+        }}
+        onOpenCredential={(s) => openModal({ type: "credential", sid: s.sid, version: s.credential_version })}
         // N1: explicit confirm modal for external apply & archive (NEVER silently auto-fill confirm_sid!)
-        onApplyExternal={(s) => setConfirmModal({ s, action: "apply" })}
+        onApplyExternal={(s) => openModal({ type: "confirm", s, action: "apply" })}
         onCancelApply={(s) => void handleCancelApply(s)}
         onArchiveToggle={(s) => {
           if (s.state === "ARCHIVED") {
             void handleUnarchive(s);
           } else {
-            setConfirmModal({ s, action: "archive" });
+            openModal({ type: "confirm", s, action: "archive" });
           }
         }}
       />
-      {confirmModal && (
+      {activeModal?.type === "confirm" && (
         <ConfirmActionDialog
-          strategy={confirmModal.s}
-          action={confirmModal.action}
-          onClose={() => setConfirmModal(null)}
+          strategy={activeModal.s}
+          action={activeModal.action}
+          onClose={() => openModal(null)}
           onDone={() => void refresh()}
         />
       )}
-      {renameTarget && (
+      {activeModal?.type === "rename" && (
         <RenameStrategyDialog
-          strategy={renameTarget}
-          onClose={() => setRenameTarget(null)}
+          strategy={activeModal.s}
+          onClose={() => openModal(null)}
           onDone={() => void refresh()}
         />
       )}
-      {stopAllOpen && <StopAllDialog onClose={() => setStopAllOpen(false)} onDone={() => void refresh()} />}
-      {createOpen && (
+      {activeModal?.type === "stop_all" && (
+        <StopAllDialog onClose={() => openModal(null)} onDone={() => void refresh()} />
+      )}
+      {activeModal?.type === "create" && (
         <StrategyConfigDialog
           mode="create"
           existing={null}
           entries={entries}
           availableAccounts={accounts.map((a) => a.account_id)}
-          onClose={() => setCreateOpen(false)}
+          onClose={() => openModal(null)}
           onDone={() => void refresh()}
         />
       )}
-      {editDetail && (
+      {activeModal?.type === "edit" && (
         <StrategyConfigDialog
           mode="edit"
-          existing={editDetail}
+          existing={activeModal.detail}
           entries={entries}
           availableAccounts={accounts.map((a) => a.account_id)}
-          onClose={() => setEditDetail(null)}
+          onClose={() => openModal(null)}
           onDone={() => void refresh()}
         />
       )}
-      {revData && <RevisionsDialog data={revData} onClose={() => setRevData(null)} onDone={() => void refresh()} />}
-      {limitsDetail && (
-        <LimitsAutoRestoreDialog detail={limitsDetail} onClose={() => setLimitsDetail(null)} onDone={() => void refresh()} />
+      {activeModal?.type === "revisions" && (
+        <RevisionsDialog data={activeModal.data} onClose={() => openModal(null)} onDone={() => void refresh()} />
       )}
-      {credModal && (
+      {activeModal?.type === "limits" && (
+        <LimitsAutoRestoreDialog
+          detail={activeModal.detail}
+          onClose={() => openModal(null)}
+          onDone={() => void refresh()}
+        />
+      )}
+      {activeModal?.type === "credential" && (
         <CredentialOnceModal
-          sid={credModal.sid}
-          currentVersion={credModal.version}
-          onClose={() => setCredModal(null)}
+          sid={activeModal.sid}
+          currentVersion={activeModal.version}
+          onClose={() => openModal(null)}
           onDone={() => void refresh()}
         />
       )}

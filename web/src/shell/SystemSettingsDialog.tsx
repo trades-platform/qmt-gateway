@@ -1,6 +1,7 @@
-import { useEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { Button } from "../ui/Button";
+import { Modal } from "../ui/Modal";
 import { Tag } from "../ui/Tag";
 
 export interface SystemSettingSection {
@@ -32,53 +33,29 @@ export interface SystemSettingsDialogProps {
 
 /** 网站系统级设置弹窗（占位入口，结构按分区预留以便后续扩展）。 */
 export function SystemSettingsDialog({ onClose }: SystemSettingsDialogProps): ReactNode {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
-
   return (
-    <div
-      className="modal-mask"
-      role="dialog"
-      aria-modal="true"
-      aria-label="系统设置"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="modal-card">
-        <div className="modal-head">
-          <h3>系统设置</h3>
-          <Button size="sm" variant="ghost" onClick={onClose}>
+    <Modal title="系统设置" ariaLabel="系统设置" onClose={onClose}>
+      <div className="modal-body">
+        <div className="modal-note muted">
+          此处为网站系统级设置预留入口，后续将统一承载系统变量及其他站点级配置。
+        </div>
+        <div className="settings-section-list">
+          {SYSTEM_SETTING_SECTIONS.map((sec) => (
+            <section key={sec.id} className="settings-section" aria-label={sec.title}>
+              <div className="settings-section-head">
+                <span className="settings-section-title">{sec.title}</span>
+                <Tag tone="default">{sec.status}</Tag>
+              </div>
+              <p className="settings-section-desc">{sec.description}</p>
+            </section>
+          ))}
+        </div>
+        <div className="modal-foot">
+          <Button variant="primary" onClick={onClose}>
             关闭
           </Button>
         </div>
-        <div className="modal-body">
-          <div className="modal-note muted">
-            此处为网站系统级设置预留入口，后续将统一承载系统变量及其他站点级配置。
-          </div>
-          <div className="settings-section-list">
-            {SYSTEM_SETTING_SECTIONS.map((sec) => (
-              <section key={sec.id} className="settings-section" aria-label={sec.title}>
-                <div className="settings-section-head">
-                  <span className="settings-section-title">{sec.title}</span>
-                  <Tag tone="default">{sec.status}</Tag>
-                </div>
-                <p className="settings-section-desc">{sec.description}</p>
-              </section>
-            ))}
-          </div>
-          <div className="modal-foot">
-            <Button variant="primary" onClick={onClose}>
-              关闭
-            </Button>
-          </div>
-        </div>
       </div>
-    </div>
+    </Modal>
   );
 }

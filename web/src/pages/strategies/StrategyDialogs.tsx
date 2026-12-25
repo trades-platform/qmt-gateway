@@ -20,6 +20,7 @@ import {
 } from "../../api/strategies";
 import { fmtInt } from "../../lib/format";
 import { Button } from "../../ui/Button";
+import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
@@ -179,15 +180,8 @@ export function ConfirmActionDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
-        <div className="modal-head">
-          <span className="title">{titleMap[action]}</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal title={titleMap[action]} ariaLabel={titleMap[action]} size="md" busy={submitting} onClose={onClose}>
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           {error && <div className="banner banner-danger">{error}</div>}
           {action === "archive" && (
             <div className="banner banner-warn">
@@ -249,9 +243,8 @@ export function ConfirmActionDialog({
               {submitting ? "提交中..." : "确认执行"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -287,15 +280,14 @@ export function StopAllDialog({ onClose, onDone }: { onClose: () => void; onDone
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
-        <div className="modal-head">
-          <span className="title">一键停止全部托管策略 (STOP-ALL)</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal
+      title="一键停止全部托管策略 (STOP-ALL)"
+      ariaLabel="一键停止全部托管策略 (STOP-ALL)"
+      size="md"
+      busy={submitting}
+      onClose={onClose}
+    >
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           {error && <div className="banner banner-danger">{error}</div>}
           <div className="banner banner-warn">
             该操作将停止全部运行中的托管策略，并同步清理已停止托管策略的期望状态及撤单任务。
@@ -315,14 +307,13 @@ export function StopAllDialog({ onClose, onDone }: { onClose: () => void; onDone
             <input type="text" placeholder="STOP-ALL" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
           </label>
           <div className="modal-foot">
-            <Button onClick={onClose}>取消</Button>
+            <Button onClick={onClose} disabled={submitting}>取消</Button>
             <Button type="submit" variant="danger" disabled={!canSubmit}>
               {submitting ? "执行中..." : "确认全部停止"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -720,18 +711,14 @@ export function StrategyConfigDialog({
     }
   }
 
+  const cfgTitle =
+    mode === "create"
+      ? "新建策略配置"
+      : `编辑策略草稿 · ${existing?.sid} (current_rev=${existing?.current_rev})`;
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal b10-modal-wide">
-        <div className="modal-head">
-          <span className="title">
-            {mode === "create" ? "新建策略配置" : `编辑策略草稿 · ${existing?.sid} (current_rev=${existing?.current_rev})`}
-          </span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal title={cfgTitle} ariaLabel={cfgTitle} size="xl" busy={submitting} onClose={onClose}>
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           {error && <div className="banner banner-danger">{error}</div>}
           <div className="b10-grid-2">
             <label className="b10-field">
@@ -1205,7 +1192,7 @@ export function StrategyConfigDialog({
             </label>
           )}
           <div className="modal-foot">
-            <Button onClick={onClose}>取消</Button>
+            <Button onClick={onClose} disabled={submitting}>取消</Button>
             <Button
               type="submit"
               variant="primary"
@@ -1214,9 +1201,8 @@ export function StrategyConfigDialog({
               {submitting ? "校验并保存..." : mode === "create" ? "创建策略" : "保存草稿版本"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -1254,15 +1240,14 @@ export function RevisionsDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal b10-modal-wide">
-        <div className="modal-head">
-          <span className="title">配置历史与差异 · {data.sid}</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <div className="modal-body">
+    <Modal
+      title={`配置历史与差异 · ${data.sid}`}
+      ariaLabel={`配置历史与差异 · ${data.sid}`}
+      size="xl"
+      busy={busyRev !== null}
+      onClose={onClose}
+    >
+      <div className="modal-body">
           {error && <div className="banner banner-danger">{error}</div>}
           {data.revisions.map((r) => (
             <div key={r.rev} className="b10-rev-card">
@@ -1285,9 +1270,8 @@ export function RevisionsDialog({
               {Object.keys(r.diff).length > 0 && <pre className="b10-diff mono">{JSON.stringify(r.diff, null, 2)}</pre>}
             </div>
           ))}
-        </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -1356,15 +1340,14 @@ export function LimitsAutoRestoreDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
-        <div className="modal-head">
-          <span className="title">限额与自动恢复 · {detail.sid}</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <div className="modal-body">
+    <Modal
+      title={`限额与自动恢复 · ${detail.sid}`}
+      ariaLabel={`限额与自动恢复 · ${detail.sid}`}
+      size="md"
+      busy={submitting}
+      onClose={onClose}
+    >
+      <div className="modal-body">
           {error && <div className="banner banner-danger">{error}</div>}
           <div className="b10-section">
             <div className="b10-section-title">
@@ -1398,9 +1381,8 @@ export function LimitsAutoRestoreDialog({
               保存自动恢复开关
             </Button>
           </div>
-        </div>
       </div>
-    </div>
+    </Modal>
   );
 }
 
@@ -1448,15 +1430,14 @@ export function RenameStrategyDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
-        <div className="modal-head">
-          <span className="title">修改策略显示名称 · {strategy.sid}</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal
+      title={`修改策略显示名称 · ${strategy.sid}`}
+      ariaLabel={`修改策略显示名称 · ${strategy.sid}`}
+      size="md"
+      busy={submitting}
+      onClose={onClose}
+    >
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           {error && <div className="banner banner-danger">{error}</div>}
           <label className="b10-field">
             <span>策略名称（展示用，留空则清除）</span>
@@ -1481,9 +1462,8 @@ export function RenameStrategyDialog({
               {submitting ? "保存中..." : "保存名称"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }
 
@@ -1523,15 +1503,14 @@ export function CredentialOnceModal({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className="modal">
-        <div className="modal-head">
-          <span className="title">外部策略口令签发 · {sid}</span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <div className="modal-body">
+    <Modal
+      title={`外部策略口令签发 · ${sid}`}
+      ariaLabel={`外部策略口令签发 · ${sid}`}
+      size="md"
+      busy={submitting}
+      onClose={onClose}
+    >
+      <div className="modal-body">
           {error && <div className="banner banner-danger">{error}</div>}
           {result ? (
             result.already_issued || !result.secret ? (
@@ -1560,7 +1539,7 @@ export function CredentialOnceModal({
                 当前口令版本：<code className="mono">{currentVersion ?? "未签发"}</code>
               </div>
               <div className="modal-foot">
-                <Button onClick={onClose}>取消</Button>
+                <Button onClick={onClose} disabled={submitting}>取消</Button>
                 <Button variant="primary" disabled={submitting} onClick={() => void handleIssue()}>
                   {submitting ? "签发中..." : currentVersion ? "确认轮换口令" : "签发新口令"}
                 </Button>
@@ -1574,8 +1553,7 @@ export function CredentialOnceModal({
               </Button>
             </div>
           )}
-        </div>
       </div>
-    </div>
+    </Modal>
   );
 }

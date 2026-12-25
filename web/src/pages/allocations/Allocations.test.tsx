@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { AccountAllocationsResp, AccountFeesResp, AllocOwnerView, AllocPrecheckResp } from "../../api/allocations";
+import { shouldCloseModalOnBackdrop, shouldCloseModalOnKey } from "../../ui/Modal";
 import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
@@ -625,10 +626,20 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onDone={NOOP}
       />,
     );
+    expect(dlgHtml).toContain('class="modal-mask"');
+    expect(dlgHtml).toContain('class="modal-card modal-xl"');
+    expect(dlgHtml).toContain('role="dialog" aria-modal="true"');
     expect(dlgHtml).toContain("股票");
     expect(dlgHtml).toContain("基金（ETF / LOF / REIT）");
     expect(dlgHtml).toContain("可转债 / 可交换债");
     expect(dlgHtml).toContain("当前账户未启用共享分账，费率先保存，启用后生效");
+    expect(enHtml).toContain('class="modal-mask"');
+    expect(enHtml).toContain('class="modal-card modal-xl"');
+    expect(shouldCloseModalOnKey("Escape", false)).toBe(true);
+    expect(shouldCloseModalOnKey("Escape", true)).toBe(false);
+    expect(shouldCloseModalOnBackdrop(true, false)).toBe(true);
+    expect(shouldCloseModalOnBackdrop(true, true)).toBe(false);
+    expect(shouldCloseModalOnBackdrop(false, false)).toBe(false);
 
     const form = tiersViewToForm(defaultFees.tiers);
     form.stock = { commWan: "1.5", minCommYuan: "5", stampWan: "5", xferWan: "0.1" };
