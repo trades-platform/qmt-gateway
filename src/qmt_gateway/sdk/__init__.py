@@ -34,16 +34,11 @@ from qmt_gateway.domain.models import (
     TradeReport,
 )
 from qmt_gateway.domain.nb_wire import (
-    AccountMappingDTO,
     AccountStatusDTO,
     CancelAllResultDTO,
     CancelOrderResultDTO,
     ConfirmTakeoverResultDTO,
-    DiscoveredAccountDTO,
-    DiscoveryAgentDTO,
-    GetAccountMappingsResultDTO,
     GetAllocationResultDTO,
-    GetDiscoveredAccountsResultDTO,
     GetSessionPolicyResultDTO,
     PlaceOrderResultDTO,
     SubscribeQuotesResultDTO,
@@ -69,7 +64,6 @@ from qmt_gateway.sdk.types import (
 )
 
 __all__ = [
-    "AccountMappingDTO",
     "AccountReadiness",
     "AccountStatusDTO",
     "AccountType",
@@ -86,14 +80,10 @@ __all__ = [
     "ConfirmTakeoverResultDTO",
     "CreditAsset",
     "CreditDebt",
-    "DiscoveredAccountDTO",
-    "DiscoveryAgentDTO",
     "EndInfo",
     "GatewayClient",
     "GatewayError",
-    "GetAccountMappingsResultDTO",
     "GetAllocationResultDTO",
-    "GetDiscoveredAccountsResultDTO",
     "GetSessionPolicyResultDTO",
     "NbEvent",
     "OrderBiz",

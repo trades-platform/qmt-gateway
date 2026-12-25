@@ -2750,7 +2750,6 @@ class GatewayService:
     async def start(cls, config: GatewayConfig, *, clock: Clock | None = None, allow_account_remap: bool = False,
                     auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
                     run_ticker: bool = True,
-                    account_provenance: AccountProvenance | None = None,
                     lifecycle_lock: DbLifecycleLock | None = None,
                     yaml_import_plan: YamlStrategiesImportPlan | None = None,
                     extra_principal_secrets: Iterable[str] = ()) -> "GatewayService": ...
@@ -2913,19 +2912,6 @@ class GatewayService:
                        account_id: str | None = None, params: dict[str, Any] | None = None,
                        timeout_s: float | None = None) -> DiagRpcResult: ...
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]: ...
-    # 账户声明发现与映射审批（Issue #40，§21）
-    def account_discovery_overview(self, ctx: CallerContext, *, status: str = "pending",
-                                   agent_id: str | None = None) -> DiscoveryOverview: ...
-    def get_discovered_account(self, ctx: CallerContext, discovery_id: int) -> DiscoveredAccountDetail: ...
-    async def approve_discovered_account(self, ctx: CallerContext, cmd: ApproveDiscoveredCmd) -> ApproveResult: ...
-    async def ignore_discovered_account(self, ctx: CallerContext, cmd: DiscoveryDecisionCmd) -> DiscoveredAccountInfo: ...
-    async def unignore_discovered_account(self, ctx: CallerContext,
-                                          cmd: DiscoveryDecisionCmd) -> DiscoveredAccountInfo: ...
-    def list_account_mappings(self, ctx: CallerContext) -> list[AccountMappingInfo]: ...
-    async def modify_account_mapping(self, ctx: CallerContext, cmd: ModifyMappingCmd) -> AccountMappingInfo: ...
-    async def revoke_account_mapping(self, ctx: CallerContext, cmd: RevokeMappingCmd) -> AccountMappingInfo: ...
-    def account_mapping_audit(self, ctx: CallerContext, *, target: str | None = None,
-                              limit: int = 100) -> list[AuditEntry]: ...
     def emit_alert(self, code: str, *, level: str = "WARNING", msg: str = "",
                    data: dict[str, Any] | None = None) -> None: ...
     def health(self) -> Health: ...
@@ -3131,7 +3117,6 @@ strategies:                                # 北向调用方；northbound.listen
     duplicate_session: reject              # reject | replace
     max_quote_symbols: 2000                # [0, 20000]
     allow_download: false
-    allow_account_catalog: false           # 只读账户目录（get_account_mappings / get_discovered_accounts），建议仅授予 can_trade: false 的独立主体
 ```
 
 示例只启用本机 `tcp://127.0.0.1:7201`（无机器相关文件路径，Linux 与 Windows 均可加载并启动）；`tls`/`unix`/`npipe`/`wss`/受信代理 `ws` 以注释给出，启用时按部署替换证书路径与口令环境变量（`unix` 仅 POSIX，`npipe` 仅 Windows）。加载示例需注入 `QGW_AGENT_HTSC01_TOKEN`、`QGW_AGENT_GJ01_TOKEN` 与 `QGW_STRAT_ALPHA1_SECRET`。北向各段语义见 §20.2–§20.7。
@@ -3969,8 +3954,7 @@ systemctl start qmt-gateway
 | T-NB-QCH-20..23 | C | SDK split 行情通道：`20` 会话重连后行情自愈、`21` 仅行情通道中断时主通道不断连并补齐快照、`22` 退订返回后处理器不再收到在途行情、`23` 行情处理器阻塞不延迟事件投递 | 通过 |
 | T-NB-ZMQ-70 | E2E | CURVE `zmq+tcp` 下单/撤单/断线补发/全量重放 + `tls://` 主通道加 CURVE `split` 行情通道端到端 | 通过 |
 | T-NB-QCH-30 | Perf | 1000 个 `split` 会话 × 300 symbol 扇出发布端 CPU ≤ 同规模 `multiplexed` | 通过 |
-| T-NB-CAT-01..06 | C | 北向只读账户目录：`01` 缺 `allow_account_catalog` 解码前 `E_FORBIDDEN`、`02` 全部 7 个管理/写门面方法不在北向表（`E_METHOD_NOT_FOUND`）、`03` 授权会话查映射与发现（掩码/无 PII/`in_scope`/排序/过滤）、`04` `in_scope=false` 账户仍禁交易与查询且只读零变更、`05` `SAFE_MODE` 照常读与非法 `status`/`agent_id` 回 `E_INVALID_PARAM`、`06` SDK 端到端往返与旧服务端 `E_METHOD_NOT_FOUND` | 通过 |
-| T-NB-STR-01..06 | C | 策略托管与分账北向增量（29→32）：`01` `get_session_policy`（含 `with_config` 脱敏投影与只读/paper 会话）、`02` `get_allocation`（自有/`observe_all`/`UNASSIGNED` 纯内存读）、`03` `confirm_takeover`（承载会话强绑定、分批 `unresolved_total`、R3 规则②与 `place_order(takeover_id)`）、`04` `query_orders`（`after_uid` 升序/`client_order_ids`/`include_unproven`/`as_of` 与旧请求逐字节一致）、`05` `get_asset`/`get_positions`（`with_req_start` 与旧请求逐字节一致）、`06` SDK 协商账户模式（`accounts=None`、`session_info`、`last_end` 与移除账户 `last_seq_map` 内部单次静默重试不改 `last_end`） | 通过 |
+| T-NB-STR-01..06 | C | 策略托管与分账北向增量（27→30）：`01` `get_session_policy`（含 `with_config` 脱敏投影与只读/paper 会话）、`02` `get_allocation`（自有/`observe_all`/`UNASSIGNED` 纯内存读）、`03` `confirm_takeover`（承载会话强绑定、分批 `unresolved_total`、R3 规则②与 `place_order(takeover_id)`）、`04` `query_orders`（`after_uid` 升序/`client_order_ids`/`include_unproven`/`as_of` 与旧请求逐字节一致）、`05` `get_asset`/`get_positions`（`with_req_start` 与旧请求逐字节一致）、`06` SDK 协商账户模式（`accounts=None`、`session_info`、`last_end` 与移除账户 `last_seq_map` 内部单次静默重试不改 `last_end`） | 通过 |
 
 ---
 
@@ -4805,13 +4789,11 @@ stateDiagram-v2
 | `get_trading_dates` | `market(^[A-Z]{2,4}$), start_date(YYYYMMDD), end_date(YYYYMMDD)` | quote | ✔ / light | — | `{dates}` |
 | `get_quote_channel` | `{}` | quote | — | — | `{url, server_curve_public_key?, topic_prefix, hb_topic, codec, hb_interval_ms}` |
 | `sys.ping` | `{}` | any·优先 | — | — | `{server_us}` |
-| `get_account_mappings` | `include_revoked=false, agent_id?(1..64)` | catalog | — | — | `{mappings, server_us}` |
-| `get_discovered_accounts` | `status∈{pending,ignored,approved,all}="pending", agent_id?(1..64)` | catalog | — | — | `{agents, items, server_us}` |
 | `get_session_policy` | `with_config=false` | any | — | — | `{cancel_on_disconnect, disconnect_grace_ms, duplicate_session, takeover_required, managed, session_guard, account_modes, daily_actions_limited, effective_calendar, config_rev?, config?}` |
 | `get_allocation` | `account_id, owner?` | read | — | — | `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason?, cash_e4, reserved_cash_e4, free_cash_e4, frozen, unproven, positions, credit?}` |
 | `confirm_takeover` | `session_id(1..64), takeover_id, run_id?(1..64), basis={}, adopt_uids(≤2000)=[], unresolved(≤100)=[], unresolved_total=0, batch_seq(≥1)=1` | trade | — | ✔ | `{accepted, reason?, takeover_id, round, missing_uids, missing_count, intents, collected_unresolved, unresolved_total, replayed}` |
 
-- **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`，`catalog` 需 `allow_account_catalog`——三者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。`catalog` 类严格只读，且仅作用于两个目录方法（`AccountMappingDTO`/`DiscoveredAccountDTO`/`DiscoveryAgentDTO` 允许 `agent_id` 作为目录控制面关联键的唯一窄豁免，资金号一律掩码，不含操作者/IP/UA/备注/他策略 id）；`catalog` 能力不扩大 `allowed_accounts`，对 `in_scope=false` 账户的交易或资金/持仓/事件查询仍返回 `E_FORBIDDEN`。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
+- **权限**（D11）：`trade` 需 `can_trade`，`download` 需 `allow_download`——两者在参数解码与任何查找之前判定（未授权策略即使参数非法也回 `E_FORBIDDEN`，无落库、审计与 Agent 调用）；`read`/`quote` 只需已鉴权。显式 `account_id` 必须属于会话协商账户，否则 `E_FORBIDDEN`——未授权的已配置账户与不存在的账户逐字节相同。下单 owner 恒为会话 `strategy_id`（参数 Struct 无 owner/`strategy_id`/`source`/`agent_id`，携带按未知字段忽略）；`cancel_order` 次序固定为 ① 交易权限 ② 恰给其一 ③ 账户范围 ④ `order_uid` 路径经 `get_order`（不存在/他账户/不可见与账户不符统一 `E_ORDER_NOT_FOUND`，仅可见的他人订单为 `E_FORBIDDEN`），`client_order_id` 路径只在本策略命名空间查找；`cancel_all` 的范围 = 会话账户 ∩ owner=sid，越权账户在扫描与审计之前拒绝。`observe_all` 只扩大读取（订单、成交、事件），`observe_all=false` 时请求他人 `strategy_id`/`owner` 返回空列表。下载作业按策略映射（`job_id → agent_id`，跨会话共享、进程内 LRU 256、重启清空），他人作业、已淘汰与未知作业统一 `E_NOT_FOUND`，结果不含 `agent_id`。
 - **字符串参数**：`account_id` 匹配逻辑账户正则 `^[a-z0-9_]{1,32}$`，`strategy_id`/`owner` 匹配策略正则，`symbol` 1–32 字符；越界一律 `E_INVALID_PARAM{field}`。
 - **数值契约与例外**：请求中的价格、金额、数量为 int64（`*_e4`），浮点、十进制字符串、布尔或超出 int64 → `E_INVALID_PARAM{field}`，不落库。例外仅限：`get_market_data` 返回的 QMT **原始行情表**（`columns/index/rows`，单元为有限 float64，NaN/Inf 一律输出 `null`，与 `Broker*` DTO 同属原始表例外，整数化 K 线由 `bar` 引入）；查询用日期时间字符串 `trading_day/start_time/end_time/start_date/end_date`；嵌套复用领域类型按原定义输出的字段；QMT 原拼写的 `period`、`dividend_type`。
 - **查询值域（冻结）**：`PERIODS = {tick, 1m, 5m, 15m, 30m, 60m, 1d, 1w, 1mon, 1q, 1hy, 1y}`、`DIVIDEND_TYPES = {none, front, back, front_ratio, back_ratio}`（`Literal` 值域，QMT 原拼写），值域外 → `E_INVALID_PARAM{field, supported}`。`get_market_data` 的 `count=0` → `{field:"count"}`；`count=-1` 时 `start_time` 必填（缺失 → `{field:"start_time"}`），且区间按**自然日闭区间计数** `(end_date − start_date).days + 1`（取两端的日期部分；`end_time=""` 以 Gateway 时区的当日计）不超过 `tick` 1 日、`1m/5m/15m/30m/60m` 31 日、其余周期 3660 日，越界 → `E_INVALID_PARAM{field:"start_time"}`；`count=-1` 时日期/时间不成立（如 `20261340`、`25` 时）→ 对应 `{field}`；起止颠倒不视为越界（不报错，结果为空由 Agent 决定）。以上全部在 Hub 内判定，零 Agent 调用；`count ≥ 1` 不受区间上限约束（行数天然 ≤ `count × len(symbols)`）。
@@ -5031,7 +5013,7 @@ class ClientHandlers:
 | `state`、`state_detail`、`failure`、`cursors`、`desired_symbols`、`client_instance_id`、`url`、`strategy_id`、`accounts` | 只读；`cursors` 为当前/最近会话已处理完成的游标（无游标的账户不出现） |
 | `stats`（`ClientStats`）、`queue_depth()` | 诊断：连接/握手尝试、会话数与每次结束原因、退避时长、读暂停次数、发出的 `hb`、应答的服务端 `sys.ping`、迟到响应、未知帧、已交付事件、重订阅批次；`queue_depth() = (条数, 帧字节, 是否暂停读)` |
 | `new_client_order_id()`、`new_client_cancel_id()` | `uuid4().hex` |
-| `29 个类型化 RPC` | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`get_quote_channel`、`sys_ping()`（即 `sys.ping`）、`get_account_mappings`、`get_discovered_accounts`（15 s） |
+| `类型化 RPC` | 与 D17 方法表一一对应的仅关键字异步方法，返回 `nb_wire` 结果 DTO，均接受 `timeout=`（秒）覆盖默认值：交易类 `place_order`、`cancel_order`、`cancel_all`、`confirm_takeover`（5 s）；慢类 `get_market_data`、`download_history_data`、`download_status`（35 s）；其余查询类 `get_order`、`query_orders`、`query_trades`、`get_asset`、`get_positions`、`get_debts`、`get_account_status`、`read_events`、`subscribe_quotes(symbols, *, level)`、`unsubscribe_quotes(symbols, *, level)`、`get_snapshot`、`get_instrument_detail`、`get_etf_info`、`get_etf_valuation`、`get_bond_info`、`get_sector_list`、`get_sector_stocks`、`get_divid_factors`、`get_trading_dates`、`get_quote_channel`、`sys_ping()`（即 `sys.ping`）、`get_session_policy`、`get_allocation`（15 s） |
 
 `wait_ready()`、`close()`、`wait_closed()` 在处理器中调用 → 立即 `SdkUsageError`（它们需要当前回调先返回）。错误类型：`GatewayError`（服务端 `rpc_resp.e` 与本地生成的 RPC 结果）、`ConfigError`、`SdkUsageError`、`SeqStoreError`、`ClientFailedError`、`SeqStoreFailedError`（`ClientFailedError` 与 `SeqStoreError` 的共同子类），全部从 `qmt_gateway.sdk` 导出。
 
@@ -5144,35 +5126,6 @@ CLOSED(not_started) --start()--> CONNECTING --hello 已发送--> AUTHENTICATING 
 
 ---
 
-## 21. 账户声明发现与映射审批（Issue #40）
+## 21. 账户映射策略（已回归静态配置）
 
-### 21.1 零大 QMT 探测与事实来源
-
-- **不探测大 QMT，Agent 零改动，无新增线协议字段**：`qmt_agent/` 与 `protocol/dto.py` 保持 v1 冻结不变；不扫描大 QMT 面板全局、不旁路回调、不调用任何 QMT 查询接口。
-- **唯一事实来源**：Agent 在既有 `register.p.accounts` 中声明的 `agent.json`/`INLINE_CONFIG` 账户列表。
-- **鉴权门有界摄取**：仅当握手通过口令认证（#1）与 `agent_id`/`provider` 校验（#2）后、在 §4.4.3 精确集合校验（#3）发现 `unexpected` 账户时，于发送不变的 `auth_fail(E_FORBIDDEN, {missing, unexpected})` 之前通过 `on_declared_accounts` 同步记录为 `discovered_accounts`（标记 `trust = "UNVERIFIED"`）。#1/#2 失败绝不触发入库；同一 Agent 未变化的 `unexpected` 集合 60 秒内节流写库至多一次；单 Agent 上限 `MAX_DISCOVERED_PER_AGENT = 64`。成功注册时仅更新内存 `last_register = "ACCEPTED"`，不写库。
-
-### 21.2 持久化覆盖层、来源不可变性与历史身份（DDL v2）
-
-- **Schema v2（`PRAGMA user_version = 2`）**：新增 `discovered_accounts`、`account_mappings` 及 `ix_audit_target` / `ix_discovered_status` / `ux_mappings_active_id` / `ux_mappings_active_phys` 索引。`storage/migrate.py` 提供事务化幂等 `1 → 2` 增量迁移，不重置 `meta.db_uuid` 与 `seq_guard`。
-- **不回写 `gateway.yaml`**：人工审批通过后在同一 `UnitOfWork` 事务中写入 `account_mappings(state='ACTIVE')`、更新 `discovered_accounts.status='APPROVED'` 并写入 `audit_log`。
-- **配置合并与不可变 `AccountProvenance`（D11）**：CLI 入口（`qmt-gateway` / `qmt-gateway-web`）在 `validate_config` 之前通过 `storage/overlay.py` 只读加载 `ACTIVE` 覆盖层并与 YAML `accounts` 合并，一次性生成不可变 `AccountProvenance(yaml_accounts, overlay_merged_ids, overlay_redundant_ids, overlay_rows)` 并显式透传至 `GatewayService.start(..., account_provenance=)` → `GatewayApp` → `AccountDiscoveryService`。YAML 与覆盖层完全一致视为已固化（`overlay_redundant_ids`）；不一致或悬空则 `ConfigError` 拒启（fail-closed），可用离线工具 `tools/account_mappings.py` 解围。
-- **物理账户历史身份约束（D12）**：因 `accounts` 表含无条件 `UNIQUE(provider, broker_account_id, account_type)`（覆盖 `enabled=0` 行），审批/改类型前强校验：`account_id` 历史四元组不符返回 `409 account_id_history_conflict`；物理键已被另一历史 `account_id` 占用返回 `409 physical_history_conflict`（须复用原 `account_id`）；跨 Agent 占用同一物理键返回 `409 physical_taken`。
-
-### 21.3 四条安全不变量与重启生效流程
-
-1. **未映射账户 fail-closed 语义不变**：§4.4.3 校验与 `auth_fail` 原样不变；发现表不参与 `AccountRouter`、`AccountCache`、`OMS`、`Reconciler`、`GET /api/v1/accounts` 或北向路径；审批后**不热改**运行期拓扑，须重启 Gateway 后生效。
-2. **账户类型不得默认信任上报值**：`approve` 接口强制要求必填无默认的 `account_type` 与 `confirm_account_type` 且两者一致；与 `reported_types` 不同须显式传 `ack_type_mismatch=true`。
-3. **审批/忽略/修改/撤销全量落审计**：均在同一 `UnitOfWork` 中写入 `audit_log`（`actor = web:workbench:<operator>`，含 `client_ip`、`user_agent`、前后值与 `type_override`）；`db.safe_mode` 时一律返回 `503 E_SAFE_MODE` 拒绝变更。
-4. **北向 `allowed_accounts` 正交**：无任何 API 修改 `strategies.*`；新增 9 个门面方法均拒绝 `caller_kind == "strategy"`（`E_FORBIDDEN`）。（v3 变更，R7.4 已实施 B1：策略配置仅 Web 门面可修改，北向仍不可；账户审批仍不自动授权任何策略，第 1 条的账户映射重启约束不变。）
-
-### 21.4 运维窗口说明（R11）
-
-- 标准流程：① 在 `agent.json` 新增账户并重建/重跑策略（此时该 Agent 会因集合不匹配被网关拒绝并离线，**建议盘后操作**）→ ② Workbench「账户发现与映射」人工核对并双重确认类型后批准 → ③ 重启 Gateway，Agent 自动重连成功；如需回退可随时从 `agent.json` 移除该账户。
-- 单文件预检：`tools/verify_singlefile.py` 支持可选 `--gateway-db <gateway.db>` 只读并入 `ACTIVE` 覆盖层映射校验。
-
-### 21.5 北向只读账户目录（`allow_account_catalog` + SDK v0.2.0）
-
-- 为配合跨仓平台侧（`trades-platform/quant-platform#12`）展示「网关已映射但平台未托管」与待映射声明账户，北向协议新增两个严格只读方法 `get_account_mappings` 与 `get_discovered_accounts`（类别 `catalog`，挂在 `sys.ping` 之后，方法总数 27 → 29，不改 `hello`/`hello_ack`/`T_s`）。
-- **双层门控**：策略配置须显式开启 `strategies.<id>.allow_account_catalog: true`（默认 `false`；建议仅授予 `can_trade: false` 的独立只读主体），由 `NbRpcDispatcher.permit()`（解码前）与 `GatewayService._require_catalog_reader()` 双重拦截。5 个变更方法、明文详情与审计接口绝不暴露到北向。
-- **数据最小化**：仅返回掩码资金号（`****1234`）、`in_scope`（仅反映本会话协商账户）、`source`/`effective`/`pending_restart`/`readiness`/`risk_configured` 与 `trust="UNVERIFIED"` 声明事实；不泄露完整资金号、操作者名、IP、UA、备注或他策略 id；`SAFE_MODE` 下保持可读；新 SDK 对旧服务端调用返回 `GatewayError("E_METHOD_NOT_FOUND")` 不断链。
+账户发现与动态审批覆盖层（原 Issue #40）已移除；网关回归静态 `gateway.yaml` + `agent.json` 账户映射模式。Agent 握手注册时若上报的物理资金账号集合与 `gateway.yaml` 配置不一致，仍按 §4.4.3 fail-closed 拒绝并返回 `auth_fail(E_FORBIDDEN, {missing, unexpected})`。

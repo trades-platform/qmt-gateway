@@ -23,7 +23,7 @@ from qmt_gateway.__main__ import (
     install_shutdown_signals,
     load_entry_config,
 )
-from qmt_gateway.config import AccountProvenance, GatewayConfig, YamlStrategiesImportPlan
+from qmt_gateway.config import GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.errors import ConfigError
 from typing import Any
 
@@ -67,7 +67,6 @@ async def _run(
     token: str,
     static_dir: Path | None,
     guard: StartupGuard | None = None,
-    account_provenance: AccountProvenance | None = None,
     yaml_import_plan: YamlStrategiesImportPlan | None = None,
     lifecycle_lock: Any = None,
 ) -> None:
@@ -100,7 +99,6 @@ async def _run(
             lock_handed_off = True
             svc = await GatewayService.start(
                 cfg,
-                account_provenance=account_provenance,
                 lifecycle_lock=lifecycle_lock,
                 yaml_import_plan=yaml_import_plan,
                 extra_principal_secrets=(token,),
@@ -225,7 +223,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 token=token,
                 static_dir=static_dir,
                 guard=guard,
-                account_provenance=loaded.provenance,
                 yaml_import_plan=loaded.yaml_import_plan,
                 lifecycle_lock=loaded.lifecycle_lock,
             )

@@ -252,87 +252,8 @@ async def _check_offline_lifecycle() -> list[str]:
     return states
 
 
-def _check_catalog_sdk_surface() -> None:
-    import inspect  # noqa: PLC0415
-    import msgspec  # noqa: PLC0415
+def _check_sdk_shim_seams() -> None:
     import qmt_gateway.sdk as sdk  # noqa: PLC0415
-    from qmt_gateway.sdk.rpc import SDK_METHODS  # noqa: PLC0415
-
-    for method_name in ("get_account_mappings", "get_discovered_accounts"):
-        if method_name not in SDK_METHODS:
-            raise AssertionError(f"missing {method_name!r} in qmt_gateway.sdk.rpc.SDK_METHODS")
-        fn = getattr(sdk.GatewayClient, method_name, None)
-        if not inspect.iscoroutinefunction(fn):
-            raise AssertionError(f"GatewayClient.{method_name} must be an async method")
-        sig = inspect.signature(fn)
-        for pname, param in list(sig.parameters.items())[1:]:
-            if param.kind is not inspect.Parameter.KEYWORD_ONLY:
-                raise AssertionError(f"GatewayClient.{method_name} parameter {pname!r} must be keyword-only")
-
-    for export_name in (
-        "AccountMappingDTO",
-        "DiscoveredAccountDTO",
-        "DiscoveryAgentDTO",
-        "GetAccountMappingsResultDTO",
-        "GetDiscoveredAccountsResultDTO",
-    ):
-        if not hasattr(sdk, export_name):
-            raise AssertionError(f"qmt_gateway.sdk missing export {export_name!r}")
-
-    sample_map = sdk.GetAccountMappingsResultDTO(
-        mappings=[
-            sdk.AccountMappingDTO(
-                account_id="htsc_stock_01",
-                account_type=sdk.AccountType.STOCK,
-                provider="htsc",
-                agent_id="htsc-01",
-                broker_account_mask="****0001",
-                source="CONFIG",
-                effective=True,
-                pending_restart=False,
-                risk_configured=True,
-                in_scope=True,
-            )
-        ],
-        server_us=1,
-    )
-    decoded_map = msgspec.json.decode(msgspec.json.encode(sample_map), type=sdk.GetAccountMappingsResultDTO)
-    if decoded_map != sample_map:
-        raise AssertionError("GetAccountMappingsResultDTO JSON roundtrip mismatch")
-
-    sample_disc = sdk.GetDiscoveredAccountsResultDTO(
-        agents=[
-            sdk.DiscoveryAgentDTO(
-                agent_id="htsc-01",
-                provider="htsc",
-                connected=True,
-                register_state="ACCEPTED",
-                missing=0,
-                unexpected=0,
-            )
-        ],
-        items=[
-            sdk.DiscoveredAccountDTO(
-                discovery_id=1,
-                agent_id="htsc-01",
-                provider="htsc",
-                broker_account_mask="****0003",
-                trust="UNVERIFIED",
-                declared_account_types=[sdk.AccountType.CREDIT],
-                present=True,
-                stale=False,
-                first_seen_us=1,
-                last_reported_us=1,
-                status="PENDING",
-                effective_status="PENDING",
-                type_report_mismatch=False,
-            )
-        ],
-        server_us=1,
-    )
-    decoded_disc = msgspec.json.decode(msgspec.json.encode(sample_disc), type=sdk.GetDiscoveredAccountsResultDTO)
-    if decoded_disc != sample_disc:
-        raise AssertionError("GetDiscoveredAccountsResultDTO JSON roundtrip mismatch")
 
     # Downstream quant-platform _sdk_shim.py structural sentinel: preserve private seams on GatewayClient.
     probe_cli = sdk.GatewayClient("tcp://127.0.0.1:7201", "smoke1", "s" * 43, accounts=["htsc_stock_01"])
@@ -368,8 +289,8 @@ def main(argv: list[str] | None = None) -> int:
 
     _check_module_delta(before, "after_sdk_import")
 
-    _check_catalog_sdk_surface()
-    _check_module_delta(before, "after_catalog_surface")
+    _check_sdk_shim_seams()
+    _check_module_delta(before, "after_shim_seams")
 
     schemes = _check_transports()
     _check_module_delta(before, "after_registry_init")

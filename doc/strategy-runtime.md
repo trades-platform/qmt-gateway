@@ -446,7 +446,7 @@ deploy/linux/qgw-strategy@.service             # 可选外部模式（仅 Linux�
 
 YAML 仍需保留的原因：数据库路径本身无法存进数据库；监听端点、Agent 口令等在打开数据库之前或建立信任之前就要用到。
 
-- 运行时统一经 `core/strategy_registry.py` 的 `StrategyRegistry` 读取不可变快照（§9.5）。现有直接读取 `cfg.strategies` 的位置全部改用它：`northbound/{handshake,policy,hub,fanout,quote_channel}.py`、`core/account_discovery.py`、`redaction.py`。
+- 运行时统一经 `core/strategy_registry.py` 的 `StrategyRegistry` 读取不可变快照（§9.5）。现有直接读取 `cfg.strategies` 的位置全部改用它：`northbound/{handshake,policy,hub,fanout,quote_channel}.py`、`redaction.py`。
 - `northbound.listeners` 非空时不再要求至少有一个策略（`config.py:990-991`），否则空库无法启动并创建第一个策略。
 - **INV-20**：策略与分账配置的唯一来源是数据库，只有 Web 门面可以修改；北向 RPC 与策略进程不能修改任何配置。**唯一例外**是 §9.10 的一次性 YAML 导入。
 - **版本 JSON 格式**：顶层含整数 `schema`；UTF-8、键按字节序排序、无多余空白；金额 `*_e4`、时长 `*_ms`/`*_s` 均为整数，浮点数只允许出现在 `params` 内；保存时把全部默认值展开写入，以后调整默认值不影响旧版本。

@@ -412,30 +412,6 @@ class RpcMethods:
         )
         return res
 
-    # ------------------------------------------------------------------ account catalog (read-only)
-
-    async def get_account_mappings(
-        self,
-        *,
-        include_revoked: bool = False,
-        agent_id: str | None = None,
-        timeout: float | None = None,
-    ) -> w.GetAccountMappingsResultDTO:
-        params = w.GetAccountMappingsParams(include_revoked=include_revoked, agent_id=agent_id)
-        res: w.GetAccountMappingsResultDTO = await self._call("get_account_mappings", params, timeout=timeout)
-        return res
-
-    async def get_discovered_accounts(
-        self,
-        *,
-        status: Literal["pending", "ignored", "approved", "all"] = "pending",
-        agent_id: str | None = None,
-        timeout: float | None = None,
-    ) -> w.GetDiscoveredAccountsResultDTO:
-        params = w.GetDiscoveredAccountsParams(status=status, agent_id=agent_id)
-        res: w.GetDiscoveredAccountsResultDTO = await self._call("get_discovered_accounts", params, timeout=timeout)
-        return res
-
     # ------------------------------------------------------------------ strategy runtime & allocation (v3, B6)
 
     async def get_session_policy(

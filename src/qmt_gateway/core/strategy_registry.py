@@ -153,7 +153,6 @@ class StrategyRevConfig:
     duplicate_session: str = "reject"
     max_quote_symbols: int = 2000
     allow_download: bool = False
-    allow_account_catalog: bool = False
     takeover_required: bool = False
     exclusive_accounts: bool = False
     entry: str | None = None
@@ -180,7 +179,6 @@ class StrategyRevConfig:
             duplicate_session=st.duplicate_session,
             max_quote_symbols=st.max_quote_symbols,
             allow_download=st.allow_download,
-            allow_account_catalog=st.allow_account_catalog,
             takeover_required=False,
             exclusive_accounts=False,
             entry=None,
@@ -207,7 +205,6 @@ class StrategyRevConfig:
             "duplicate_session": self.duplicate_session,
             "max_quote_symbols": self.max_quote_symbols,
             "allow_download": self.allow_download,
-            "allow_account_catalog": self.allow_account_catalog,
             "takeover_required": self.takeover_required,
             "exclusive_accounts": self.exclusive_accounts,
             "entry": self.entry,
@@ -267,7 +264,6 @@ class StrategyRevConfig:
             duplicate_session=str(obj.get("duplicate_session", "reject")),
             max_quote_symbols=int(obj.get("max_quote_symbols", 2000)),
             allow_download=bool(obj.get("allow_download", False)),
-            allow_account_catalog=bool(obj.get("allow_account_catalog", False)),
             takeover_required=bool(obj.get("takeover_required", False)),
             exclusive_accounts=bool(obj.get("exclusive_accounts", False)),
             entry=obj.get("entry") if isinstance(obj.get("entry"), str) else None,
@@ -603,10 +599,6 @@ class PublishedStrategy:
     @property
     def allow_download(self) -> bool:
         return self.config.allow_download
-
-    @property
-    def allow_account_catalog(self) -> bool:
-        return self.config.allow_account_catalog
 
     @property
     def takeover_required(self) -> bool:
@@ -1242,7 +1234,7 @@ class StrategyRegistry:
                 cfg_acc = self.config.accounts.get(acc_id)
                 if cfg_acc is None:
                     raise ConfigError(
-                        f"shared account {acc_id} (state={a_state}) is missing from gateway.yaml and account overlay"
+                        f"shared account {acc_id} (state={a_state}) is missing from gateway.yaml"
                     )
                 if (
                     cfg_acc.agent_id != str(r["agent_id"])

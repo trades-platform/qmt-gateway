@@ -24,9 +24,8 @@ from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.northbound.runtime import start_northbound
 from qmt_gateway.service import GatewayService
-from qmt_gateway.storage.db import Database, UnitOfWork
+from qmt_gateway.storage.db import Database, UnitOfWork, read_yaml_strategies_digest
 from qmt_gateway.storage.migrate import migrate
-from qmt_gateway.storage.overlay import read_yaml_strategies_digest
 from tests.helpers.nb_harness import NbTestClient
 
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
@@ -72,7 +71,6 @@ async def test_empty_db_boots_with_northbound_listener(tmp_path: Path) -> None:
         loaded.config,
         clock=clock,
         run_ticker=False,
-        account_provenance=loaded.provenance,
         yaml_import_plan=loaded.yaml_import_plan,
         lifecycle_lock=loaded.lifecycle_lock,
     )
@@ -128,7 +126,6 @@ async def test_yaml_import_all_6_states_missing_env_and_legacy_sdk_login(
         loaded.config,
         clock=clock,
         run_ticker=False,
-        account_provenance=loaded.provenance,
         yaml_import_plan=loaded.yaml_import_plan,
         lifecycle_lock=loaded.lifecycle_lock,
     )
@@ -166,7 +163,6 @@ async def test_yaml_import_all_6_states_missing_env_and_legacy_sdk_login(
     app5 = GatewayApp(
         loaded5.config,
         clock=clock,
-        account_provenance=loaded5.provenance,
         yaml_import_plan=loaded5.yaml_import_plan,
         lifecycle_lock=loaded5.lifecycle_lock,
     )
@@ -257,7 +253,6 @@ def test_interrupted_import_retry_windows_collision_and_overlay_risk_account(tmp
     app = GatewayApp(
         loaded.config,
         clock=clock,
-        account_provenance=loaded.provenance,
         yaml_import_plan=loaded.yaml_import_plan,
         lifecycle_lock=loaded.lifecycle_lock,
     )
@@ -293,45 +288,6 @@ def test_interrupted_import_retry_windows_collision_and_overlay_risk_account(tmp
     assert "Windows reserved device name" in msg
     assert not db_col.exists()  # DB completely untouched!
 
-    # 3c. YAML risk.accounts referencing an overlay-only account boots cleanly!
-    db_ov = tmp_path / "ov_risk.db"
-    ov_db = Database(db_ov)
-    try:
-        migrate(ov_db, node_id="1")
-        now = clock.now_us()
-        ov_db.conn.execute(
-            "INSERT INTO account_mappings("
-            "account_id, agent_id, broker_account_id, account_type, direct_repay_symbol, "
-            "state, version, created_us, created_by, updated_us, updated_by"
-            ") VALUES('acc_overlay_only', 'htsc-01', '8889999', 'STOCK', '', 'ACTIVE', 1, ?, 'op', ?, 'op')",
-            (now, now),
-        )
-    finally:
-        ov_db.close()
-
-    risk_block = (
-        "risk:\n"
-        "  accounts:\n"
-        "    acc_overlay_only:\n"
-        "      max_daily_actions: 5000\n"
-    )
-    ov_strat_block = (
-        "strategies:\n"
-        "  ov_s1:\n"
-        f'    secret: "{STRAT_SECRET}"\n'
-        "    allowed_accounts: [acc_overlay_only]\n"
-        "    can_trade: false\n"
-    )
-    yml_ov = _write_yaml(
-        tmp_path / "ov.yaml", db_ov, strategies_block=ov_strat_block, risk_block=risk_block
-    )
-    loaded_ov = load_entry_config(str(yml_ov))
-    assert loaded_ov is not None
-    assert "acc_overlay_only" in loaded_ov.config.accounts
-    assert loaded_ov.yaml_import_plan is not None and loaded_ov.yaml_import_plan.action == "import"
-    if loaded_ov.lifecycle_lock is not None:
-        loaded_ov.lifecycle_lock.release()
-
 
 # ---- 4. Live ConfigGeneration swap, session revocation, shared identity binding, SAFE_MODE rebuild ----
 
@@ -347,7 +303,6 @@ async def test_live_generation_swap_and_safe_mode_rebuild(tmp_path: Path) -> Non
         loaded.config,
         clock=clock,
         run_ticker=False,
-        account_provenance=loaded.provenance,
         yaml_import_plan=loaded.yaml_import_plan,
         lifecycle_lock=loaded.lifecycle_lock,
     )

@@ -110,7 +110,7 @@ describe("SideNav 渲染与交互结构", () => {
 
   it("展开状态：底部同时渲染设置按钮与收起按钮，移除收起态 title 提示", () => {
     const html = renderToStaticMarkup(
-      <StaticRouter location="/accounts">
+      <StaticRouter location="/strategies">
         <SideNav initialExpanded={true} />
       </StaticRouter>,
     );
@@ -122,7 +122,7 @@ describe("SideNav 渲染与交互结构", () => {
     expect(html).toContain('aria-label="系统设置"');
     expect(html).toContain(">设置<");
     expect(html).toContain('class="sidenav-item active"');
-    expect(html).not.toContain('title="账户发现与映射"');
+    expect(html).not.toContain('title="策略控制与配置"');
   });
 
   it("系统设置弹窗：渲染网站系统级设置占位分区（含系统变量）", () => {

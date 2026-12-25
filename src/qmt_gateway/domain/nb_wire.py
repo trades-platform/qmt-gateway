@@ -9,8 +9,7 @@ Pure data ``msgspec.Struct`` types, zero I/O. Rules:
   closes that gap and is a no-op in ECMA-262 (JSON Schema) regexes.
 * Nested domain types (``OrderSnapshot``, ``TradeReport``, ``AckPayload``, ``QuoteSnapshot`` ...) are reused, never
   copied; northbound result DTOs omit internal/raw fields (``agent_id``, ``raw``, ``constituents_raw``,
-  ``source_agent_id``), with the explicit narrow exception of ``agent_id`` on the three ``catalog`` read-only DTOs
-  (``AccountMappingDTO``, ``DiscoveredAccountDTO``, ``DiscoveryAgentDTO``, guarded by ``allow_account_catalog``).
+  ``source_agent_id``).
 * ``nb_wire_schema_json()`` freezes every top-level type as a language-neutral JSON Schema
   (``tests/fixtures/wire_golden/northbound/nb_wire.schema.json``).
 """
@@ -535,90 +534,6 @@ class SysPingResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     server_us: Int64
 
 
-# ------------------------------------------------------------------------------------- RPC: account catalog
-
-DISCOVERY_STATUS_FILTERS: tuple[str, ...] = ("pending", "ignored", "approved", "all")
-CatalogSource = Literal["CONFIG", "APPROVED"]
-MappingStateLit = Literal["ACTIVE", "REVOKED"]
-DiscoveryStatusLit = Literal["PENDING", "IGNORED", "APPROVED"]
-EffectiveDiscoveryStatusLit = Literal[
-    "PENDING",
-    "IGNORED",
-    "CONFIGURED",
-    "APPROVED_PENDING_RESTART",
-    "APPROVED_ACTIVE",
-]
-RegisterStateLit = Literal["ACCEPTED", "REJECTED_ACCOUNT_MISMATCH", "NONE"]
-AgentId = Annotated[str, Meta(min_length=1, max_length=64)]
-MaskedBrokerAccount = Annotated[str, Meta(pattern=r"^\*\*\*\*[A-Za-z0-9_.-]{1,4}$(?!\n)")]
-
-
-class GetAccountMappingsParams(msgspec.Struct, kw_only=True, omit_defaults=True):
-    include_revoked: bool = False
-    agent_id: AgentId | None = None
-
-
-class AccountMappingDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    account_id: AccountId
-    account_type: AccountType
-    provider: str
-    agent_id: str
-    broker_account_mask: MaskedBrokerAccount
-    source: CatalogSource
-    state: MappingStateLit | None = None
-    effective: bool
-    pending_restart: bool
-    readiness: AccountReadiness | None = None
-    risk_configured: bool
-    in_scope: bool
-    updated_us: Int64 | None = None
-
-
-class GetAccountMappingsResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    mappings: list[AccountMappingDTO]
-    server_us: Int64
-
-
-class GetDiscoveredAccountsParams(msgspec.Struct, kw_only=True, omit_defaults=True):
-    status: Literal["pending", "ignored", "approved", "all"] = "pending"
-    agent_id: AgentId | None = None
-
-
-class DiscoveredAccountDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    discovery_id: NonNegInt64
-    agent_id: str
-    provider: str
-    broker_account_mask: MaskedBrokerAccount
-    trust: Literal["UNVERIFIED"]
-    declared_account_types: list[AccountType]
-    present: bool
-    stale: bool
-    first_seen_us: Int64
-    last_reported_us: Int64
-    status: DiscoveryStatusLit
-    effective_status: EffectiveDiscoveryStatusLit
-    mapped_account_id: AccountId | None = None
-    mapped_account_type: AccountType | None = None
-    mapping_source: CatalogSource | None = None
-    type_report_mismatch: bool
-
-
-class DiscoveryAgentDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    agent_id: str
-    provider: str
-    connected: bool
-    register_state: RegisterStateLit
-    last_register_us: Int64 | None = None
-    missing: NonNegInt64
-    unexpected: NonNegInt64
-
-
-class GetDiscoveredAccountsResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
-    agents: list[DiscoveryAgentDTO]
-    items: list[DiscoveredAccountDTO]
-    server_us: Int64
-
-
 # ------------------------------------------------------------------------------------- RPC: quotes & reference data
 
 Symbols500 = Annotated[list[Symbol], Meta(min_length=1, max_length=500)]
@@ -944,8 +859,6 @@ RPC_TYPES: Mapping[str, tuple[type[msgspec.Struct], type[msgspec.Struct]]] = Map
         "get_trading_dates": (GetTradingDatesParams, GetTradingDatesResultDTO),
         "get_quote_channel": (GetQuoteChannelParams, GetQuoteChannelResultDTO),
         "sys.ping": (SysPingParams, SysPingResultDTO),
-        "get_account_mappings": (GetAccountMappingsParams, GetAccountMappingsResultDTO),
-        "get_discovered_accounts": (GetDiscoveredAccountsParams, GetDiscoveredAccountsResultDTO),
         "get_session_policy": (GetSessionPolicyParams, GetSessionPolicyResultDTO),
         "get_allocation": (GetAllocationParams, GetAllocationResultDTO),
         "confirm_takeover": (ConfirmTakeoverParams, ConfirmTakeoverResultDTO),

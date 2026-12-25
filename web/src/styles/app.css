@@ -1879,74 +1879,6 @@ button:disabled {
   color: var(--down);
 }
 
-/* ---------- 账户发现与映射审批页面（Issue #40） ---------- */
-
-.acct-page {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  min-height: 0;
-}
-.acct-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.acct-head h2 {
-  margin: 0 0 2px;
-  font-size: 16px;
-  font-weight: 600;
-}
-.acct-head p {
-  margin: 0;
-  font-size: 12px;
-}
-.acct-notice {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px 10px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  font-size: 12px;
-  color: var(--fg2);
-}
-.acct-notice strong {
-  color: var(--fg);
-}
-.acct-agent-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.acct-agent-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  font-size: 12px;
-}
-.acct-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  padding: 10px;
-}
-.acct-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
 .cell-tags,
 .cell-actions {
   display: inline-flex;
@@ -2027,54 +1959,6 @@ button:disabled {
 }
 .modal-note {
   font-size: 12px;
-}
-.acct-fact-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-}
-.acct-fact-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 12px;
-}
-.acct-hist-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 6px;
-}
-.acct-hist-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px;
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  background: var(--bg);
-}
-.acct-steps {
-  padding: 8px 10px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-}
-.acct-steps-title {
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-.acct-steps ol {
-  margin: 4px 0 0;
-  padding-left: 18px;
-}
-.acct-steps li {
-  margin-bottom: 4px;
 }
 .form-field {
   display: flex;

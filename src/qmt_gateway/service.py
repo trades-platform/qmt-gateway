@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import Clock
-from qmt_gateway.config import AccountProvenance, GatewayConfig, YamlStrategiesImportPlan
+from qmt_gateway.config import GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.core.strategy_registry import (
     AllocConfig,
     ConfigGeneration as ConfigGeneration,
@@ -87,18 +87,6 @@ from qmt_gateway.core.quotes import (
 from qmt_gateway.core.reconciler import ReconResult as ReconResult
 from qmt_gateway.core.risk import RiskContrib
 from qmt_gateway.domain import nb_wire as nb_w
-from qmt_gateway.domain.discovery import (
-    AccountMappingInfo,
-    ApproveDiscoveredCmd,
-    ApproveResult,
-    AuditEntry,
-    DiscoveredAccountDetail,
-    DiscoveredAccountInfo,
-    DiscoveryDecisionCmd,
-    DiscoveryOverview,
-    ModifyMappingCmd,
-    RevokeMappingCmd,
-)
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderState, QuoteLevel
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import (
@@ -220,7 +208,6 @@ class GatewayService:
         allow_account_remap: bool = False,
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
         run_ticker: bool = True,
-        account_provenance: AccountProvenance | None = None,
         lifecycle_lock: DbLifecycleLock | None = None,
         yaml_import_plan: YamlStrategiesImportPlan | None = None,
         extra_principal_secrets: Iterable[str] = (),
@@ -230,7 +217,6 @@ class GatewayService:
             clock=clock,
             allow_account_remap=allow_account_remap,
             auth_fail_delay_range=auth_fail_delay_range,
-            account_provenance=account_provenance,
             lifecycle_lock=lifecycle_lock,
             yaml_import_plan=yaml_import_plan,
             extra_principal_secrets=extra_principal_secrets,
@@ -3612,68 +3598,6 @@ class GatewayService:
 
     def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]:
         return self._app.agents.account_status_changes()
-
-    # ---- Account Discovery & Mapping Approval (Issue #40) ----
-
-    @staticmethod
-    def _require_admin_caller(ctx: CallerContext) -> None:
-        if ctx.caller_kind == "strategy":
-            raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} is not allowed to access account discovery")
-
-    @staticmethod
-    def _require_catalog_reader(ctx: CallerContext) -> None:
-        if ctx.caller_kind == "strategy" and not ctx.can_read_account_catalog:
-            raise GatewayError(E_FORBIDDEN, f"caller {ctx.caller_id} is not allowed to read account catalog")
-
-    def account_discovery_overview(
-        self,
-        ctx: CallerContext,
-        *,
-        status: str = "pending",
-        agent_id: str | None = None,
-    ) -> DiscoveryOverview:
-        self._require_catalog_reader(ctx)
-        return self._app.account_discovery.overview(status=status, agent_id=agent_id)
-
-    def get_discovered_account(self, ctx: CallerContext, discovery_id: int) -> DiscoveredAccountDetail:
-        self._require_admin_caller(ctx)
-        return self._app.account_discovery.detail(discovery_id)
-
-    async def approve_discovered_account(self, ctx: CallerContext, cmd: ApproveDiscoveredCmd) -> ApproveResult:
-        self._require_admin_caller(ctx)
-        return await self._app.account_discovery.approve(ctx, cmd)
-
-    async def ignore_discovered_account(self, ctx: CallerContext, cmd: DiscoveryDecisionCmd) -> DiscoveredAccountInfo:
-        self._require_admin_caller(ctx)
-        return await self._app.account_discovery.ignore(ctx, cmd)
-
-    async def unignore_discovered_account(
-        self, ctx: CallerContext, cmd: DiscoveryDecisionCmd
-    ) -> DiscoveredAccountInfo:
-        self._require_admin_caller(ctx)
-        return await self._app.account_discovery.unignore(ctx, cmd)
-
-    def list_account_mappings(self, ctx: CallerContext) -> list[AccountMappingInfo]:
-        self._require_catalog_reader(ctx)
-        return self._app.account_discovery.mappings()
-
-    async def modify_account_mapping(self, ctx: CallerContext, cmd: ModifyMappingCmd) -> AccountMappingInfo:
-        self._require_admin_caller(ctx)
-        return await self._app.account_discovery.modify(ctx, cmd)
-
-    async def revoke_account_mapping(self, ctx: CallerContext, cmd: RevokeMappingCmd) -> AccountMappingInfo:
-        self._require_admin_caller(ctx)
-        return await self._app.account_discovery.revoke(ctx, cmd)
-
-    def account_mapping_audit(
-        self,
-        ctx: CallerContext,
-        *,
-        target: str | None = None,
-        limit: int = 100,
-    ) -> list[AuditEntry]:
-        self._require_admin_caller(ctx)
-        return self._app.account_discovery.audit(target=target, limit=limit)
 
     def emit_alert(
         self,

@@ -822,7 +822,6 @@ class NorthboundHub:
         s.can_trade = cfg.can_trade
         s.observe_all = cfg.observe_all
         s.allow_download = cfg.allow_download
-        s.allow_account_catalog = cfg.allow_account_catalog
         s.client_max_frame_bytes = ok.client_max_frame_bytes
         s.channel_mode = ok.channel_mode
         s.last_seq_map = dict(ok.last_seq_map)
@@ -834,7 +833,6 @@ class NorthboundHub:
             allowed_owners=frozenset({sid}),
             can_trade=cfg.can_trade,
             observe_all=cfg.observe_all,
-            can_read_account_catalog=cfg.allow_account_catalog,
         )
         s.peer.mark_authenticated()
         s.peer.set_max_frame_bytes(nb.max_frame_bytes)

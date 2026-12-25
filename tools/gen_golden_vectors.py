@@ -967,15 +967,6 @@ def generate_sample_db(snap: OrderSnapshot, trade: TradeReport, ack: AckPayload)
             target="sample.db",
             detail={"version": PROTOCOL_VERSION},
         )
-        repo.upsert_discovered_account(
-            uow,
-            agent_id="htsc-01",
-            provider="htsc",
-            broker_account_id="8880003",
-            reported_types="CREDIT",
-            instance_id="5f0c1e8a9b0123456789abcdef012345",
-            now_us=TS_US + 4000,
-        )
 
     db.checkpoint("TRUNCATE")
     db.close()
@@ -1775,66 +1766,6 @@ def _nb_rpc_examples(sm: dict[str, Any]) -> dict[str, tuple[msgspec.Struct, msgs
             ),
         ),
         "sys.ping": (nbw.SysPingParams(), nbw.SysPingResultDTO(server_us=NB_TS_US + 5)),
-        "get_account_mappings": (
-            nbw.GetAccountMappingsParams(include_revoked=False, agent_id="htsc-01"),
-            nbw.GetAccountMappingsResultDTO(
-                mappings=[
-                    nbw.AccountMappingDTO(
-                        account_id="htsc_stock_01",
-                        account_type=AccountType.STOCK,
-                        provider="htsc",
-                        agent_id="htsc-01",
-                        broker_account_mask="****0001",
-                        source="CONFIG",
-                        state=None,
-                        effective=True,
-                        pending_restart=False,
-                        readiness=AccountReadiness.READY,
-                        risk_configured=True,
-                        in_scope=True,
-                        updated_us=None,
-                    ),
-                ],
-                server_us=NB_TS_US + 6,
-            ),
-        ),
-        "get_discovered_accounts": (
-            nbw.GetDiscoveredAccountsParams(status="pending", agent_id="htsc-01"),
-            nbw.GetDiscoveredAccountsResultDTO(
-                agents=[
-                    nbw.DiscoveryAgentDTO(
-                        agent_id="htsc-01",
-                        provider="htsc",
-                        connected=False,
-                        register_state="REJECTED_ACCOUNT_MISMATCH",
-                        last_register_us=NB_TS_US,
-                        missing=0,
-                        unexpected=1,
-                    ),
-                ],
-                items=[
-                    nbw.DiscoveredAccountDTO(
-                        discovery_id=1,
-                        agent_id="htsc-01",
-                        provider="htsc",
-                        broker_account_mask="****0003",
-                        trust="UNVERIFIED",
-                        declared_account_types=[AccountType.CREDIT],
-                        present=True,
-                        stale=False,
-                        first_seen_us=NB_TS_US,
-                        last_reported_us=NB_TS_US,
-                        status="PENDING",
-                        effective_status="PENDING",
-                        mapped_account_id=None,
-                        mapped_account_type=None,
-                        mapping_source=None,
-                        type_report_mismatch=False,
-                    ),
-                ],
-                server_us=NB_TS_US + 7,
-            ),
-        ),
         "get_session_policy": (
             nbw.GetSessionPolicyParams(with_config=False),
             nbw.GetSessionPolicyResultDTO(
