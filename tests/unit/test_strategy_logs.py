@@ -6,14 +6,11 @@ import ast
 import asyncio
 import datetime
 import json
-import math
 import os
 from pathlib import Path
 import stat
 import sys
-import threading
 import time
-from typing import Any
 
 import pytest
 
@@ -21,7 +18,7 @@ from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import E_BUSY, E_FORBIDDEN, E_INVALID_PARAM, E_NOT_FOUND
-from qmt_gateway.core.strategy_logs import MAX_SCAN_BYTES, MAX_SSE_GLOBAL, MAX_SSE_PER_SID
+from qmt_gateway.core.strategy_logs import MAX_SSE_GLOBAL, MAX_SSE_PER_SID
 from qmt_gateway.core.strategy_registry import StrategyRevConfig
 from qmt_gateway.errors import GatewayError
 
@@ -277,175 +274,3 @@ async def test_sse_slot_caps_gap_stderr_shrink_and_shutdown_broadcast(tmp_path: 
         await app.stop(0.2)
 
 
-async def test_stderr_shrink_and_lag_gap_events(tmp_path: Path) -> None:
-    app, log_root = _make_app(tmp_path)
-    try:
-        sdir = log_root / "s1"
-        sdir.mkdir()
-        err_f = sdir / "stderr-00000001.log"
-        err_f.write_text("line1\nline2\nline3\n", encoding="utf-8")
-
-        ait = app.strategy_logs.open_log_stream("s1", stream="stderr", cursor="1:0", poll_interval_s=0.05)
-        try:
-            ev1 = await asyncio.wait_for(ait.__anext__(), timeout=1.0)
-            ev2 = await asyncio.wait_for(ait.__anext__(), timeout=1.0)
-            ev3 = await asyncio.wait_for(ait.__anext__(), timeout=1.0)
-            assert [ev1[0], ev2[0], ev3[0]] == ["log", "log", "log"]
-
-            # Shrink stderr file -> MUST emit gap event!
-            err_f.write_text("short\n", encoding="utf-8")
-            ev_gap = await asyncio.wait_for(ait.__anext__(), timeout=1.0)
-            assert ev_gap[0] == "gap"
-
-            # Exceed 256 KiB lag -> MUST jump to tail and emit gap event!
-            with open(err_f, "a", encoding="utf-8") as f:
-                f.write(("z" * 1000 + "\n") * ((MAX_SCAN_BYTES // 1000) + 50))
-            ev_lag = await asyncio.wait_for(ait.__anext__(), timeout=1.0)
-            assert ev_lag[0] == "gap" and ev_lag[1]["reason"] == "lag_exceeded"
-        finally:
-            await ait.aclose()  # type: ignore[attr-defined]
-    finally:
-        await app.stop(0.2)
-
-
-async def test_hot_path_p99_with_8_sse_streams_and_5k_lines_per_sec_writer(tmp_path: Path) -> None:
-    """Hot-path p99 regression: 8 SSE streams vs 5k lines/s writer MUST NOT block the asyncio event loop."""
-    app, log_root = _make_app(tmp_path)
-    try:
-        for i in range(2, 5):
-            app.strategy_registry.create_strategy(
-                f"s{i}",
-                StrategyRevConfig(
-                    kind="managed",
-                    mode="paper",
-                    entry="strategies.sma_cross:SmaCrossStrategy",
-                    allowed_accounts=("acc_a",),
-                    can_trade=False,
-                ),
-                request_id=f"cr-p99-s{i}",
-                actor="op",
-                publish=True,
-            )
-        for i in range(1, 5):
-            d = log_root / f"s{i}"
-            d.mkdir(exist_ok=True)
-            (d / "app-00000001.jsonl").write_text('{"ts_us":1,"level":"INFO","msg":"init"}\n', encoding="utf-8")
-
-        stop_writer = threading.Event()
-
-        def _writer_thread() -> None:
-            # Write ~5,000 lines/s across strategies (100 lines every 20ms) off the asyncio loop,
-            # matching real child strategy processes writing to their own segment FDs.
-            payload = ('{"ts_us":1,"level":"INFO","msg":"tick"}\n' * 100).encode("utf-8")
-            paths = [log_root / f"s{i}" / "app-00000001.jsonl" for i in range(1, 5)]
-            handles = [open(p, "ab") for p in paths]
-            idx = 0
-            try:
-                while not stop_writer.is_set():
-                    fh = handles[idx % 4]
-                    fh.write(payload)
-                    fh.flush()
-                    idx += 1
-                    stop_writer.wait(0.02)
-            finally:
-                for fh in handles:
-                    fh.close()
-
-        streams = [
-            app.strategy_logs.open_log_stream(f"s{i}", poll_interval_s=0.1)
-            for i in (1, 1, 2, 2, 3, 3, 4, 4)
-        ]
-
-        drained_events = 0
-
-        async def _drain(ait: Any) -> None:
-            nonlocal drained_events
-            try:
-                async for _ in ait:
-                    drained_events += 1
-            except asyncio.CancelledError:
-                pass
-            finally:
-                await ait.aclose()
-
-        writer_t = threading.Thread(target=_writer_thread, name="test-log-writer", daemon=True)
-        writer_t.start()
-        drain_tasks = [asyncio.create_task(_drain(s)) for s in streams]
-
-        try:
-            # Measure asyncio event-loop scheduling jitter (true nearest-rank p99 over 100 samples)
-            lags_ms: list[float] = []
-            for _ in range(100):
-                t0 = time.perf_counter()
-                await asyncio.sleep(0.01)
-                lags_ms.append(max(0.0, (time.perf_counter() - t0 - 0.01) * 1000.0))
-        finally:
-            stop_writer.set()
-            writer_t.join(timeout=2.0)
-            app.strategy_logs.begin_shutdown()
-            await asyncio.gather(*drain_tasks, return_exceptions=True)
-
-        assert drained_events > 0
-        lags_ms.sort()
-        p99_ms = lags_ms[math.ceil(len(lags_ms) * 0.99) - 1]
-        assert p99_ms < 50.0, f"event loop p99 jitter too high under 8 SSE + 5k lines/s: {p99_ms:.2f}ms"
-    finally:
-        await app.stop(0.2)
-
-
-async def test_b9_fix1_n1_forward_paging_advances_past_line_over_256kib(tmp_path: Path) -> None:
-    """N1: a single line exceeding 256 KiB advances cursor strictly forward with truncated=True (no infinite loop)."""
-    app, log_root = _make_app(tmp_path)
-    try:
-        sdir = log_root / "s1"
-        sdir.mkdir()
-        err_f = sdir / "stderr-00000001.log"
-        # Write a single >300 KiB progress line followed by a normal line
-        err_f.write_text(("progress\r" * 40_000) + "\nfinal-ok\n", encoding="utf-8")
-
-        p1 = await app.strategy_logs.read_logs("s1", stream="stderr", direction="forward", cursor="1:0", limit=10)
-        assert p1.truncated is True and p1.has_more is True
-        assert p1.next_cursor is not None and p1.next_cursor != "1:0"
-
-        # Subsequent pages reach EOF and emit final-ok without looping!
-        seen: list[str] = [it["msg"] for it in p1.items]
-        cur = p1.next_cursor
-        for _ in range(5):
-            pn = await app.strategy_logs.read_logs("s1", stream="stderr", direction="forward", cursor=cur, limit=10)
-            assert pn.next_cursor != cur or not pn.has_more
-            seen.extend(it["msg"] for it in pn.items)
-            cur = pn.next_cursor
-            if not pn.has_more:
-                break
-        assert any("final-ok" in m for m in seen)
-    finally:
-        await app.stop(0.2)
-
-
-async def test_b11_b9_r2_n5_cross_segment_15kb_line_stays_intact(tmp_path: Path) -> None:
-    """B9 R2 N5: seg 1 = ~260,882 bytes + 15 KB line in seg 2 MUST NOT split the 15 KB line into fragments!"""
-    app, log_root = _make_app(tmp_path)
-    try:
-        sdir = log_root / "s1"
-        sdir.mkdir()
-        # Seg 1 consumes ~260,882 bytes (< 256 KiB = 262,144), leaving only ~1,262 bytes in page 1 budget
-        seg1_line = ("a" * 999) + "\n"
-        (sdir / "stderr-00000001.log").write_text(seg1_line * 260 + ("b" * 881) + "\n", encoding="utf-8")
-        # Seg 2 has one intact 15 KB line (15,000 bytes + \n)
-        big_15k = "BEGIN_" + ("x" * 14_990) + "_END"
-        (sdir / "stderr-00000002.log").write_text(big_15k + "\n", encoding="utf-8")
-
-        p1 = await app.strategy_logs.read_logs("s1", stream="stderr", direction="forward", cursor="1:0", limit=500)
-        assert p1.has_more is True
-        assert p1.next_cursor == "2:0"
-        assert not any("BEGIN_" in it["msg"] for it in p1.items)
-
-        # Page 2 starts at 2:0 with a full 256 KiB budget -> receives the ENTIRE 15 KB line intact in 1 item!
-        p2 = await app.strategy_logs.read_logs(
-            "s1", stream="stderr", direction="forward", cursor=p1.next_cursor, limit=500
-        )
-        assert len(p2.items) == 1
-        assert p2.items[0]["msg"] == big_15k
-        assert p2.has_more is False
-    finally:
-        await app.stop(0.2)

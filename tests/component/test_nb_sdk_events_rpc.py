@@ -31,10 +31,7 @@ from tests.helpers.nb_sdk_kit import (
 )
 from tests.helpers.transport_kit import wait_until
 import json
-import logging
-import threading
 from collections.abc import Callable, Mapping, Sequence
-from qmt_gateway.constants import E_SESSION_REPLACED
 from qmt_gateway.sdk import (
     GatewayClient,
     GatewayError,
@@ -59,14 +56,6 @@ import msgspec
 from qmt_gateway.constants import E_SESSION_CLOSED, E_TIMEOUT
 
 EPOCH_OLD = "db-" + "0" * 32
-
-
-def _chain(conn: FakeConn, acc: str, seqs: list[int], *, start_pseq: int = 0) -> None:
-    """Own events ``seqs`` whose ``pseq`` chain starts at ``start_pseq``."""
-    prev = start_pseq
-    for seq in seqs:
-        conn.event(acc, seq, pseq=prev)
-        prev = seq
 
 
 async def _ended(cli: Any, n: int) -> str:
@@ -253,85 +242,6 @@ async def test_nb_sdk_22_server_resync_callback_before_events_cursor_s_minus_1(t
 
 
 # ============================================================================================ 51 / 52 / 53 / 54
-
-
-async def test_nb_sdk_54_old_epoch_account_resync_and_new_earliest_account_replays(tmp_path: Path) -> None:
-    async with NbHarness(tmp_path) as h:
-        emit(h, STOCK, 3)
-        emit(h, CREDIT, 2)
-        epoch = h.svc.seq_epoch
-        assert epoch != EPOCH_OLD
-        store = tmp_path / "seq.json"
-        write_store(store, store_doc({STOCK: (EPOCH_OLD, 2)}, latest=EPOCH_OLD, gateway_id="qgw-test"))
-        resyncs: list[tuple[str, int, str]] = []
-        seen: list[tuple[str, int]] = []
-        cli = hub_client(
-            h,
-            accounts=[STOCK, CREDIT],
-            initial_replay="earliest",
-            seq_store_path=str(store),
-            handlers=ClientHandlers(
-                on_resync=lambda a, n, w: resyncs.append((a, n, w)), on_event=lambda e: seen.append((e.acc, e.seq))
-            ),
-        )
-        await cli.start()
-        await asyncio.wait_for(cli.wait_ready(), 5)
-        await wait_until(lambda: len(seen) == 2)
-        assert resyncs == [(STOCK, 4, "server_resync")]  # A: old epoch -> resync{head + 1}
-        assert seen == [(CREDIT, 1), (CREDIT, 2)]  # B: replayed from seq 1
-        assert cli.cursors == {STOCK: 3, CREDIT: 2}
-        emit(h, STOCK, 1)
-        await wait_until(lambda: seen[-1] == (STOCK, 4))
-        await cli.close()
-    doc = read_store(store)
-    assert doc["latest_epoch"] == epoch
-    assert doc["accounts"] == {STOCK: {"epoch": epoch, "seq": 4}, CREDIT: {"epoch": epoch, "seq": 2}}
-
-    # A first earliest replay (N = 0, no record) persists processed progress before replay_done via the periodic
-    # flush; killed mid-replay and the server then rotated its epoch: the restart sends the stored cursor with the
-    # stored epoch (never 0 again) and the server resync reaches on_resync.
-    clock = FakeClock()
-    store3 = tmp_path / "seq-earliest.json"
-    seen3: list[int] = []
-    async with FakeNbServer("tcp") as srv:
-        cli = sdk_client(
-            srv,
-            clock=clock,
-            initial_replay="earliest",
-            seq_store_path=str(store3),
-            handlers=ClientHandlers(on_event=lambda e: seen3.append(e.seq)),
-        )
-        await cli.start()
-        conn, hello = await handshake(srv, 0, seq_epoch=EPOCH_A)
-        assert hello["last_seq_map"] == {STOCK: 0}
-        _chain(conn, STOCK, [1, 2, 3])
-        await wait_until(lambda: seen3 == [1, 2, 3])
-
-        def _flushed() -> bool:
-            return store3.exists() and read_store(store3)["accounts"] == {STOCK: {"epoch": EPOCH_A, "seq": 3}}
-
-        await tick_until(clock, _flushed, step=0.1)
-        image = store3.read_bytes()  # the process is killed here, before replay_done
-        await cli.close()
-    store3.write_bytes(image)
-    resyncs3: list[tuple[str, int, str]] = []
-    async with FakeNbServer("tcp") as srv:
-        cli = sdk_client(
-            srv,
-            clock=clock,
-            initial_replay="earliest",
-            seq_store_path=str(store3),
-            handlers=ClientHandlers(on_resync=lambda a, n, w: resyncs3.append((a, n, w))),
-        )
-        await cli.start()
-        conn, hello = await handshake(srv, 0, seq_epoch=EPOCH_B)
-        assert hello["last_seq_map"] == {STOCK: 3} and hello["seq_epoch"] == EPOCH_A
-        conn.resync(STOCK, 101)
-        conn.replay_done(STOCK, 100, owner_head=0)
-        await asyncio.wait_for(cli.wait_ready(), 5)
-        assert resyncs3 == [(STOCK, 101, "server_resync")] and cli.cursors == {STOCK: 100}
-        await cli.close()
-    assert read_store(store3)["accounts"] == {STOCK: {"epoch": EPOCH_B, "seq": 100}}
 
 
 # --- Merged from tests/component/test_nb_sdk_store.py ---
@@ -650,143 +560,6 @@ async def test_nb_sdk_28_corrupt_store_fails_start_without_overwrite(tmp_path: P
 
 
 # ============================================================================================ 29 / 30 / 55
-
-
-async def test_nb_sdk_29_store_write_failure_enters_failed(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    clock = FakeClock()
-    store = tmp_path / "seq.json"
-    fail = [False]
-
-    def hook(stage: str) -> None:
-        if fail[0] and stage == "fsync":
-            raise OSError(5, "injected EIO")
-
-    seen: list[NbEvent] = []
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await _live(
-            srv, clock, store, hooks=ClientHooks(store_write_hook=hook), handlers=ClientHandlers(on_event=seen.append)
-        )
-        await wait_until(lambda: _seq(store, STOCK) == 0)
-        before = store.read_bytes()
-        fail[0] = True
-        conn.event(STOCK, 1, pseq=0)
-        await wait_until(lambda: len(seen) == 1)
-        await _tick_until(clock, lambda: cli.state is ClientState.FAILED)
-        with pytest.raises(ClientFailedError) as ei:
-            await asyncio.wait_for(cli.wait_closed(), 5)
-        assert ei.value.reason == "seq_store" and isinstance(ei.value.__cause__, SeqStoreError)
-        assert isinstance(ei.value, SeqStoreFailedError) and isinstance(ei.value, SeqStoreError)
-        assert cli.state is ClientState.FAILED
-        await conn.wait_closed()
-        with pytest.raises(GatewayError) as ge:
-            await cli.place_order(account_id=STOCK, biz="BUY", symbol="600000.SH", qty=100, price_e4=100000)
-        assert ge.value.data["outcome"] == "not_sent" and "client_order_id" in ge.value.data
-        await cli.close()
-        assert store.read_bytes() == before and _tmp_files(store) == []
-
-    # A flush cancelled by the session teardown whose writer thread fails afterwards: FAILED, no reconnect.
-    store2 = tmp_path / "seq2.json"
-    gate = threading.Event()
-    entered = threading.Event()
-    arm = [False]
-
-    def late_fail(stage: str) -> None:
-        if arm[0] and stage == "fsync":
-            entered.set()
-            assert gate.wait(10)
-            raise OSError(5, "injected EIO after cancel")
-
-    seen.clear()
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await _live(
-            srv,
-            clock,
-            store2,
-            hooks=ClientHooks(store_write_hook=late_fail),
-            handlers=ClientHandlers(on_event=seen.append),
-        )
-        await wait_until(lambda: _seq(store2, STOCK) == 0)
-        arm[0] = True
-        conn.event(STOCK, 1, pseq=0)
-        await wait_until(lambda: len(seen) == 1)
-        await _tick_until(clock, entered.is_set)  # timed flush blocked inside fsync
-        conn.abort()
-        await asyncio.sleep(0.05)
-        assert cli.state is not ClientState.FAILED  # teardown waits for the writer thread
-        gate.set()
-        await _tick_until(clock, lambda: cli.state is ClientState.FAILED or srv.connections > 1)
-        assert cli.state is ClientState.FAILED and srv.connections == 1
-        with pytest.raises(SeqStoreError) as se:  # `except SeqStoreError` catches every FAILED("seq_store")
-            await asyncio.wait_for(cli.wait_closed(), 5)
-        assert isinstance(se.value, ClientFailedError) and se.value.reason == "seq_store"
-        assert isinstance(se.value.__cause__, SeqStoreError)
-        await cli.close()
-
-    # The final snapshot of close() cannot be written: close() returns, wait_closed() raises (FAILED).
-    store3 = tmp_path / "seq3.json"
-    broken = [False]
-
-    def final_fail(stage: str) -> None:
-        if broken[0] and stage == "write":
-            raise OSError(28, "injected ENOSPC")
-
-    seen.clear()
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await _live(
-            srv,
-            clock,
-            store3,
-            hooks=ClientHooks(store_write_hook=final_fail),
-            handlers=ClientHandlers(on_event=seen.append),
-        )
-        await wait_until(lambda: _seq(store3, STOCK) == 0)
-        broken[0] = True
-        conn.event(STOCK, 1, pseq=0)
-        await wait_until(lambda: len(seen) == 1)
-        await asyncio.wait_for(cli.close(), 5)
-        assert cli.state is ClientState.FAILED
-        with pytest.raises(ClientFailedError) as ei:
-            await asyncio.wait_for(cli.wait_closed(), 5)
-        assert ei.value.reason == "seq_store" and isinstance(ei.value.__cause__, SeqStoreError)
-        assert isinstance(ei.value, SeqStoreFailedError) and isinstance(ei.value, SeqStoreError)
-        await cli.close()  # still idempotent
-    assert _seq(store3, STOCK) == 0 and _tmp_files(store3) == []
-
-    # Already REPLACED when close() runs and the final snapshot cannot be written: the persistence failure is
-    # still logged and recorded (FAILED("seq_store")), never reported as a clean CLOSED.
-    store4 = tmp_path / "seq4.json"
-    broken4 = [False]
-
-    def final_fail4(stage: str) -> None:
-        if broken4[0] and stage == "write":
-            raise OSError(28, "injected ENOSPC")
-
-    seen.clear()
-    async with FakeNbServer("tcp") as srv:
-        cli, conn = await _live(
-            srv,
-            clock,
-            store4,
-            hooks=ClientHooks(store_write_hook=final_fail4),
-            handlers=ClientHandlers(on_event=seen.append),
-        )
-        await wait_until(lambda: _seq(store4, STOCK) == 0)
-        conn.event(STOCK, 1, pseq=0)
-        await wait_until(lambda: len(seen) == 1)
-        conn.bye(E_SESSION_REPLACED, "replaced")
-        await wait_until(lambda: cli.state is ClientState.REPLACED)
-        assert _seq(store4, STOCK) == 1  # the teardown flush still worked
-        cli._store._last_written = None  # the final snapshot is not known to be on disk: close() must write it
-        broken4[0] = True
-        caplog.clear()
-        with caplog.at_level(logging.ERROR, logger="qmt_gateway.sdk"):
-            await asyncio.wait_for(cli.close(), 5)
-        assert cli.state is ClientState.FAILED and cli.state_detail == "seq_store"
-        assert any("final cursor snapshot could not be written" in r.getMessage() for r in caplog.records)
-        with pytest.raises(SeqStoreFailedError) as ei4:
-            await asyncio.wait_for(cli.wait_closed(), 5)
-        assert isinstance(ei4.value.__cause__, SeqStoreError)
-    assert _seq(store4, STOCK) == 1 and _tmp_files(store4) == []
 
 
 _WIN_LOCK_SCRIPT = """

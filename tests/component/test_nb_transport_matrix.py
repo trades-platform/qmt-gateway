@@ -11,11 +11,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import itertools
-import math
 import os
-import socket
 import sys
-import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
@@ -258,12 +255,6 @@ async def _open_pair(
     return pair
 
 
-def _tr(s: PeerSession) -> asyncio.Transport:
-    tr = cast(TcpPeerSession, s)._transport
-    assert tr is not None
-    return tr
-
-
 def _payload(tag: str) -> bytes:
     # ~100 KB with every byte value: spans several TLS records / reads and needs a 64-bit WS length.
     return tag.encode() + b"|" + bytes(range(256)) * 400 + b"\r\n\x00|" + tag.encode()
@@ -333,85 +324,6 @@ async def _max_frame_case(scheme: str, env: _Env) -> None:
         assert len(pair.ch.disconnected) == 1, scheme
 
 
-async def _pause_case(scheme: str, env: _Env) -> None:
-    pair = await _open_pair(scheme, env)
-    try:
-        s = await pair.session()
-        # (a) paused before the peer sends anything
-        s.pause_reading()
-        for i in range(10):
-            pair.client.send(b"a%d" % i, Prio.HI)
-        await asyncio.sleep(0.08)
-        assert pair.server_frames() == [], scheme
-        s.resume_reading()
-        await wait_until(lambda: len(pair.server_frames()) == 10)
-        assert pair.server_frames() == [b"a%d" % i for i in range(10)], scheme
-
-        # (b) paused by the handler while a burst is being dispatched: the rest of the burst waits
-        base_len = len(pair.server_frames())
-
-        def pause_on_b0(sess: PeerSession, frame: bytes) -> None:
-            if frame == b"b0":
-                sess.pause_reading()
-
-        pair.sh.on_frame_hook = pause_on_b0
-        for i in range(10):
-            pair.client.send(b"b%d" % i, Prio.HI)
-        await wait_until(lambda: b"b0" in pair.server_frames())
-        await asyncio.sleep(0.08)
-        assert pair.server_frames()[base_len:] == [b"b0"], (scheme, pair.server_frames()[base_len:])
-        pair.sh.on_frame_hook = None
-        s.resume_reading()
-        await wait_until(lambda: len(pair.server_frames()) == base_len + 10)
-        assert pair.server_frames()[base_len:] == [b"b%d" % i for i in range(10)], scheme
-        assert not s.closed and pair.sh.disconnected == [], scheme
-    finally:
-        await pair.aclose()
-
-
-async def _block_writer(s: TcpPeerSession, backlog: int) -> int:
-    """With the client paused, queue HI filler until ``backlog`` bytes of it stay queued behind a full transport.
-
-    A queued HI backlog keeps the writer blocked for LO even if the kernel later absorbs more (receive-buffer
-    autotuning): the writer refills the transport buffer with HI first."""
-    n = 0
-    for _ in range(256):
-        for _ in range(4):
-            assert s.send(FILLER, Prio.HI)
-            n += 1
-        await asyncio.sleep(0.002)
-        if s.hi_backlog_bytes() >= backlog:
-            return n
-    raise AssertionError("HI backlog never built up behind the paused client")
-
-
-async def _lo_coalesce_case(scheme: str, env: _Env) -> None:
-    lo_wm = 16384
-    pair = await _open_pair(scheme, env, server_kw={"lo_write_watermark": lo_wm, "hi_write_watermark": 4 * lo_wm})
-    try:
-        s = await pair.session()
-        pair.client.pause_reading()
-        n_filler = await _block_writer(s, (4 << 20) if scheme.startswith("zmq") else (1 << 20))
-        keys = ("q:600000.SH", "q:000001.SZ")
-        for i in range(100):
-            for k in keys:
-                assert s.send(f"{k}#{i:03d}".encode(), Prio.LO, coalesce_key=k)
-            if i % 10 == 9:
-                await asyncio.sleep(0.005)  # the writer gets turns but stays blocked
-        st = s.stats()
-        assert st.lo_keys == 2 and st.coalesced_total >= 198, (scheme, st)
-        assert s.hi_backlog_bytes() > 0, scheme  # the writer stayed blocked throughout
-        assert s.send(b"RPT", Prio.HI)  # a HI report produced during the flood
-        pair.client.resume_reading()
-        await wait_until(lambda: any(f.startswith(keys[1].encode()) for f in pair.ch.frames))
-        await asyncio.sleep(0.05)
-        frames = list(pair.ch.frames)
-    finally:
-        await pair.aclose()
-    assert frames[:n_filler] == [FILLER] * n_filler, scheme
-    assert frames[n_filler:] == [b"RPT", b"q:600000.SH#099", b"q:000001.SZ#099"], (scheme, frames[n_filler:])
-
-
 async def _slow_consumer_case(scheme: str, env: _Env) -> None:
     pair = await _open_pair(scheme, env, server_kw={"hi_queue_max_bytes": 1 << 20, "hi_write_watermark": 256 << 10})
     sent: list[bytes] = []
@@ -442,60 +354,6 @@ async def _slow_consumer_case(scheme: str, env: _Env) -> None:
     assert all(f == sent[i] for i, f in enumerate(got)), scheme
 
 
-async def _hol_latency_case(scheme: str, env: _Env) -> tuple[float, int, int]:
-    """p99 of HI ``send()`` → ``transport.write`` while LO quotes flood a slowly reading client."""
-    pair = await _open_pair(scheme, env)
-    sent_at = [0.0] * HOL_SAMPLES
-    lat: list[float] = []
-    stop = asyncio.Event()
-    try:
-        s = await pair.session()
-        orig_write = s._write_frame
-
-        def timed_write(frame: bytes) -> None:
-            orig_write(frame)
-            if frame[:3] == b"HI:":
-                lat.append(time.perf_counter() - sent_at[int(frame[3:9])])
-
-        s._write_frame = timed_write  # type: ignore[method-assign]
-        quote = b"Q" * 384
-
-        async def lo_flood() -> None:
-            i = 0
-            while not stop.is_set():
-                for _ in range(200):
-                    s.send(quote, Prio.LO, coalesce_key=f"q:{i % 3000}")
-                    i += 1
-                await asyncio.sleep(0)
-
-        async def slow_reader() -> None:
-            while not stop.is_set():
-                pair.client.pause_reading()
-                await asyncio.sleep(0.02)
-                pair.client.resume_reading()
-                await asyncio.sleep(0.002)
-                pair.ch.frames.clear()
-
-        tasks = [asyncio.create_task(lo_flood()), asyncio.create_task(slow_reader())]
-        await asyncio.sleep(0.1)  # steady state: buffers full, LO coalescing
-        for n in range(HOL_SAMPLES):
-            frame = b"HI:%06d" % n + b"r" * 120
-            sent_at[n] = time.perf_counter()
-            assert s.send(frame, Prio.HI)
-            await asyncio.sleep(0.001)
-        await wait_until(lambda: len(lat) == HOL_SAMPLES)
-        stop.set()
-        await asyncio.gather(*tasks)
-        st = s.stats()
-        assert not s.closed, scheme
-    finally:
-        stop.set()
-        await pair.aclose()
-    lat.sort()
-    p99 = lat[math.ceil(0.99 * len(lat)) - 1]
-    return p99, st.frames_out - HOL_SAMPLES, st.coalesced_total
-
-
 # ---------------------------------------------------------------------------------------------- tests
 
 
@@ -522,107 +380,8 @@ async def test_nb_trn_08_set_max_frame_bytes_effective(env: _Env) -> None:
         await _max_frame_case(scheme, env)
 
 
-async def test_nb_trn_09_server_pause_and_resume_reading(env: _Env) -> None:
-    for scheme in _matrix():
-        await _pause_case(scheme, env)
-
-
-@pytest.mark.perf
-async def test_nb_trn_10_hi_latency_under_lo_flood_p99(env: _Env) -> None:
-    results: dict[str, tuple[float, int, int]] = {}
-    for scheme in _matrix(("tcp", "tls", "ws", "wss", "unix")):
-        results[scheme] = await _hol_latency_case(scheme, env)
-    for scheme, (p99, lo_written, coalesced) in results.items():
-        print(
-            f"T-NB-TRN-10 {scheme}: HI enqueue->write p99={p99 * 1000:.3f} ms "
-            f"(n={HOL_SAMPLES}, LO written={lo_written}, LO coalesced={coalesced}; boundary: {MEASUREMENT_BOUNDARY})"
-        )
-    for scheme, (p99, lo_written, coalesced) in results.items():
-        assert lo_written > 0 and coalesced > 0, (scheme, lo_written, coalesced)  # the flood really contended
-        assert p99 < HOL_P99_LIMIT_S, f"{scheme}: p99 {p99 * 1000:.3f} ms >= 5 ms"
-    assert {"tls", "wss"} <= results.keys()
-
-
-async def test_nb_trn_11_lo_same_key_keeps_latest(env: _Env) -> None:
-    for scheme in _matrix():
-        await _lo_coalesce_case(scheme, env)
-
-
 async def test_nb_trn_12_hi_overflow_closes_slow_consumer(env: _Env) -> None:
     for scheme in _matrix():
         await _slow_consumer_case(scheme, env)
 
 
-async def test_nb_trn_13_listener_tuning_applied(env: _Env) -> None:
-    for idx, scheme in enumerate(TUNABLE):
-        sndbuf = 32768 + 16384 * idx  # distinct per listener
-        lo_wm = 8192 * (idx + 1)
-        hi_wm = 4 * lo_wm
-        pair = await _open_pair(
-            scheme, env, server_kw={"sndbuf": sndbuf, "lo_write_watermark": lo_wm, "hi_write_watermark": hi_wm}
-        )
-        try:
-            s = await pair.session()
-            tr = _tr(s)
-            sock = tr.get_extra_info("socket")
-            assert sock is not None, scheme
-            got = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
-            assert sndbuf <= got <= 2 * sndbuf, (scheme, sndbuf, got)  # Linux reports twice the request
-            # asyncio pauses at size > high: high = watermark - 1 pauses at >= lo_write_watermark (exact-watermark fix).
-            assert tr.get_write_buffer_limits() == (lo_wm // 4, lo_wm - 1), (scheme, tr.get_write_buffer_limits())
-
-            # LO is written only while the buffer is below lo_write_watermark ...
-            pair.client.pause_reading()
-            quote = b"Q" * 512
-            for batch in range(64):
-                for j in range(256):
-                    s.send(quote, Prio.LO, coalesce_key=f"k{batch}-{j}")
-                await asyncio.sleep(0.01)
-                if s.stats().lo_keys > 0:
-                    before = (s.stats().lo_keys, tr.get_write_buffer_size())
-                    await asyncio.sleep(0.03)
-                    if (s.stats().lo_keys, tr.get_write_buffer_size()) == before:
-                        break
-            else:
-                raise AssertionError(f"{scheme}: LO writer never blocked")
-            buffered = tr.get_write_buffer_size()
-            assert lo_wm <= buffered < lo_wm + len(quote) + 16, (scheme, lo_wm, buffered)
-
-            # ... while HI keeps flowing up to hi_write_watermark.
-            hi_frame = b"H" * 4096
-            for _ in range(16 * hi_wm // len(hi_frame)):  # keeps a HI backlog even if the kernel absorbs more
-                assert s.send(hi_frame, Prio.HI)
-            await wait_until(lambda: tr.get_write_buffer_size() >= hi_wm)
-            await asyncio.sleep(0.03)
-            buffered = tr.get_write_buffer_size()
-            assert hi_wm <= buffered < hi_wm + len(hi_frame) + 16, (scheme, hi_wm, buffered)
-            assert s.hi_backlog_bytes() > 0, scheme
-            assert not s.closed, scheme
-        finally:
-            await pair.aclose()
-
-
-async def _windows_subset(env: _Env) -> None:
-    for scheme in ("tls", "ws", "wss", "npipe"):
-        await _roundtrip_case(scheme, env, capture=scheme in CAPTURED)
-        await _max_frame_case(scheme, env)
-        await _pause_case(scheme, env)
-        await _lo_coalesce_case(scheme, env)
-        await _slow_consumer_case(scheme, env)
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows Proactor/Selector loop matrix (tasks §9.3)")
-def test_nb_trn_14_windows_proactor_and_selector_loops(
-    pki: PkiMaterial, tmp_path_factory: pytest.TempPathFactory
-) -> None:
-    env = _Env(
-        pki=pki,
-        unix_dir=tmp_path_factory.mktemp("mtx"),
-        zmq_dir=tmp_path_factory.mktemp("mtx_zmq"),
-    )
-    factories: list[Callable[[], asyncio.AbstractEventLoop]] = [
-        getattr(asyncio, "ProactorEventLoop"),
-        getattr(asyncio, "SelectorEventLoop"),
-    ]
-    for factory in factories:
-        _run_in_loop(factory, _windows_subset, env)

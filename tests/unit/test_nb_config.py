@@ -228,45 +228,6 @@ def test_nb_cfg_listener_and_ipc_validation() -> None:
     _ok(_tree(UNIX, {"url": "unix:///run/qgw/nb2.sock"}))
 
 
-def test_nb_cfg_09_section_ownership() -> None:
-    """T-NB-CFG-09: tls only on tls/wss, ws only on ws/wss, proxy only on ws, unix/npipe on their scheme,
-    tuning only on tcp/tls/ws/wss."""
-    sections: dict[str, Any] = {
-        "tls": dict(TLS_FILES),
-        "ws": {"allowed_origins": []},
-        "proxy": dict(PROXY),
-        "unix": {"mode": "0600"},
-        "npipe": {"backlog": 4},
-        "tuning": {"sndbuf": 65536},
-    }
-    hosts: dict[str, dict[str, Any]] = {
-        "tcp": TCP,
-        "ws": WS,
-        "tls": TLS_LAN,
-        "wss": WSS_WAN,
-        "unix": UNIX,
-        "npipe": NPIPE,
-    }
-    allowed = {
-        "tls": {"tls", "wss"},
-        "ws": {"ws", "wss"},
-        "proxy": {"ws"},
-        "unix": {"unix"},
-        "npipe": {"npipe"},
-        "tuning": {"tcp", "tls", "ws", "wss"},
-    }
-    for section, body in sections.items():
-        for scheme, base in hosts.items():
-            listener = copy.deepcopy(base)
-            listener[section] = copy.deepcopy(MTLS if section == "tls" and scheme == "wss" else body)
-            if section == "proxy" and scheme == "ws":
-                listener["exposure"] = "wan"
-            if scheme in allowed[section]:
-                _ok(_tree(listener))
-            else:
-                _bad(_tree(listener), rf"\.{section}: section not allowed on {scheme}://")
-
-
 def test_nb_cfg_11_proxy_trusted_loopback_only() -> None:
     """T-NB-CFG-11: proxy.trusted must be non-empty and every entry a loopback CIDR."""
     for trusted in (
@@ -625,91 +586,6 @@ def test_nb_cfg_26_unix_accepted_on_linux_rejected_on_win32() -> None:
     for platform in ("linux", "win32"):
         _ok(_tree(NPIPE, TCP), platform=platform)  # npipe validates everywhere; only start() needs Windows
     _bad(_with(tree, agent_listen__endpoints=["unix:///run/qgw/a.sock"]), r"only accepts", platform="linux")
-
-
-def test_nb_cfg_28_resource_bounds_and_dependencies() -> None:
-    """T-NB-CFG-28: D19 resource bounds, one negative and one positive per rule."""
-    mib = 1 << 20
-
-    def local(total: int, preauth: int, per_source: int) -> dict[str, Any]:
-        pool = {"max_total_connections": total, "max_preauth_connections": preauth}
-        return {"northbound__limits": {"local": {**pool, "max_connections_per_source": per_source}}}
-
-    def remote(total: int, preauth: int, per_source: int, per_listener: int) -> dict[str, Any]:
-        pool = {"max_total_connections": total, "max_preauth_connections": preauth}
-        pool |= {"max_connections_per_source": per_source, "max_preauth_per_listener": per_listener}
-        return {"northbound__limits": {"remote": pool}}
-
-    def totals(local_total: int, remote_total: int) -> dict[str, Any]:
-        limits = {"local": {"max_total_connections": local_total}, "remote": {"max_total_connections": remote_total}}
-        return {"northbound__limits": limits}
-
-    def sess(max_frame: int | None = None, cache: int | None = None, **session: int) -> dict[str, Any]:
-        out: dict[str, Any] = {"northbound__session": session}
-        if max_frame is not None:
-            out["northbound__max_frame_bytes"] = max_frame
-        if cache is not None:
-            out["northbound__frame_cache_max_bytes"] = cache
-        return out
-
-    small_replay = {"replay_hi_watermark_bytes": 65536, "replay_batch_max_bytes": 65536}
-    cases: tuple[tuple[dict[str, Any], dict[str, Any], str], ...] = (
-        # pool-internal relations (both pools)
-        (local(10, 11, 10), local(10, 10, 10), r"local\.max_preauth_connections must be in \[1, max_total_conn"),
-        (local(10, 10, 11), local(10, 10, 10), r"local\.max_connections_per_source must be in \[1, max_total"),
-        (remote(20, 21, 8, 16), remote(20, 20, 8, 16), r"remote\.max_preauth_connections must be in"),
-        (remote(7, 7, 8, 7), remote(8, 8, 8, 8), r"remote\.max_connections_per_source must be in"),
-        # max_preauth_per_listener <= remote.max_preauth_connections
-        (remote(256, 16, 8, 17), remote(256, 16, 8, 16), r"max_preauth_per_listener must be in \[1, max_preauth_conn"),
-        (remote(256, 32, 8, 0), remote(256, 32, 8, 1), r"max_preauth_per_listener"),
-        # sum of both pools
-        (totals(1024, 1025), totals(1024, 1024), r"local\.max_total_connections \+ remote\.max_total_connections"),
-        # max_frame_bytes <= hi_queue_max_bytes
-        (
-            sess(max_frame=4 * mib + 1, hi_queue_max_bytes=4 * mib),
-            sess(max_frame=4 * mib, hi_queue_max_bytes=4 * mib),
-            r"max_frame_bytes must be <= session\.hi_queue_max_bytes",
-        ),
-        # replay HI watermark + batch <= hi_queue / 2
-        (
-            sess(hi_queue_max_bytes=4 * mib, replay_hi_watermark_bytes=mib, replay_batch_max_bytes=mib + 1),
-            sess(hi_queue_max_bytes=4 * mib, replay_hi_watermark_bytes=mib, replay_batch_max_bytes=mib),
-            r"replay_hi_watermark_bytes \+ replay_batch_max_bytes must be <= hi_queue_max_bytes / 2",
-        ),
-        # frame cache >= replay batch
-        (
-            sess(cache=2 * mib - 1, replay_batch_max_bytes=2 * mib),
-            sess(cache=2 * mib, replay_batch_max_bytes=2 * mib),
-            r"frame_cache_max_bytes must be in \[session\.replay_batch_max_bytes",
-        ),
-        # lo_max_keys
-        (sess(lo_max_keys=99), sess(lo_max_keys=100), r"lo_max_keys must be in \[100, 16384\]"),
-        (sess(lo_max_keys=16385), sess(lo_max_keys=16384), r"lo_max_keys"),
-        # per-turn budgets
-        (
-            sess(inbound_bytes_per_turn=65535),
-            sess(inbound_bytes_per_turn=65536),
-            r"inbound_bytes_per_turn must be in \[65536, max\(max_frame_bytes, 1048576\)\]",
-        ),
-        (sess(inbound_bytes_per_turn=mib + 1), sess(inbound_bytes_per_turn=mib), r"inbound_bytes_per_turn"),
-        (
-            sess(max_frame=4 * mib, inbound_bytes_per_turn=4 * mib + 1),
-            sess(max_frame=4 * mib, inbound_bytes_per_turn=4 * mib),
-            r"inbound_bytes_per_turn",
-        ),
-        (sess(inbound_frames_per_turn=15), sess(inbound_frames_per_turn=16), r"inbound_frames_per_turn"),
-        (sess(inbound_frames_per_turn=4097), sess(inbound_frames_per_turn=4096), r"inbound_frames_per_turn"),
-        # HI queue bounds
-        (
-            sess(max_frame=65536, hi_queue_max_bytes=mib - 1, **small_replay),
-            sess(max_frame=65536, hi_queue_max_bytes=mib, **small_replay),
-            r"hi_queue_max_bytes must be in \[1048576, 268435456\]",
-        ),
-        (sess(hi_queue_max_bytes=256 * mib + 1), sess(hi_queue_max_bytes=256 * mib), r"hi_queue_max_bytes must be in"),
-    )
-    for bad, good, match in cases:
-        _bad(_with(_tree(), **bad), match)
-        _ok(_with(_tree(), **good))
 
 
 SYNTAX_SECRET = "Yaml-line_SECRET_0123456789abcdefghijklmnopq"

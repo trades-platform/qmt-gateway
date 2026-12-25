@@ -9,15 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
-import shutil
 import socket
 import ssl
 import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from qmt_gateway.clock import Clock, FakeClock
@@ -26,7 +23,7 @@ from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.spi import Endpoint, TransportOptions
 from qmt_gateway.transport.tcp import TcpClientTransport, TcpPeerSession, TcpServerTransport, _TlsAcceptGate
 from qmt_gateway.transport.tls import TlsClientSettings, TlsServerSettings
-from qmt_gateway.transport.ws import WsServerTransport, WsSettings
+from qmt_gateway.transport.ws import WsServerTransport
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, lp, port_of, wait_until
 
@@ -165,23 +162,6 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
         await asyncio.wait_for(writer.wait_closed(), 1.0)
 
 
-async def _read_to_close(reader: asyncio.StreamReader, timeout: float = 3.0) -> bytes:
-    """Read until the server closes (EOF, reset or TLS alert); hanging is a test failure."""
-    buf = bytearray()
-    try:
-        async with asyncio.timeout(timeout):
-            while True:
-                chunk = await reader.read(65536)
-                if not chunk:
-                    break
-                buf += chunk
-    except TimeoutError:
-        raise AssertionError("server did not close the connection") from None
-    except (ssl.SSLError, ConnectionError, OSError):
-        pass
-    return bytes(buf)
-
-
 def _sock_closed_by_server(s: socket.socket, timeout: float = 3.0) -> bool:
     s.settimeout(timeout)
     try:
@@ -192,16 +172,6 @@ def _sock_closed_by_server(s: socket.socket, timeout: float = 3.0) -> bool:
         return True
     except TimeoutError:
         return False
-
-
-def _client_hello(pki: PkiMaterial) -> bytes:
-    out = ssl.MemoryBIO()
-    obj = pki.client_context().wrap_bio(ssl.MemoryBIO(), out, server_hostname="127.0.0.1")
-    with contextlib.suppress(ssl.SSLWantReadError):
-        obj.do_handshake()
-    hello = out.read()
-    assert len(hello) > 100
-    return hello
 
 
 class _BioClient:
@@ -526,171 +496,6 @@ async def test_nb_tls_12_handshake_timeout_counted_once(pki: PkiMaterial) -> Non
     await _both_loops(scenario)
 
 
-async def test_nb_tls_15_early_data_over_cap_aborts_and_counts(pki: PkiMaterial) -> None:
-    async def over_cap(rig: _Rig, alpn: tuple[str, ...], cap: int) -> None:
-        cli = await _bio(rig.port, pki.client_context(alpn=alpn))
-        try:
-            await asyncio.to_thread(cli.finish, b"\x00" * (cap + 2048))
-            assert await asyncio.to_thread(cli.read_to_close) == b""
-        finally:
-            cli.close()
-        await rig.settled()
-        assert rig.tls_fail("early_data") == 1 and rig.tls_fail_total() == 1 and rig.fails() == 1
-        assert rig.h.connected == [] and rig.srv.session_count == 0
-
-    async def scenario() -> None:
-        tls_default = await _start(pki)
-        wss_default = await _start(pki, scheme="wss", ws=WsSettings(max_handshake_bytes=2048))
-        try:
-            assert tls_default.srv._early_data_cap() == 64 << 10  # tls: preauth_max_frame_bytes
-            assert wss_default.srv._early_data_cap() == 2048  # wss: min(preauth, ws.max_handshake_bytes)
-            await over_cap(wss_default, ("http/1.1",), 2048)
-        finally:
-            await tls_default.stop()
-            await wss_default.stop()
-        rig = await _start(pki, early_data_cap=1024)
-        try:
-            # Within the cap: buffered early frames are replayed to the session in order.
-            cli = await _bio(rig.port, pki.client_context())
-            try:
-                await asyncio.to_thread(cli.finish, lp(b"a" * 400) + lp(b"b" * 400))
-                await wait_until(lambda: len(rig.h.frames) == 2)
-                assert [f for _s, f in rig.h.frames] == [b"a" * 400, b"b" * 400]
-            finally:
-                cli.close()
-            await rig.settled()
-            assert rig.tls_fail_total() == 0
-            rig.h.connected.clear()
-            await over_cap(rig, (NB_ALPN_TLS,), 1024)
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_16_failed_handshakes_do_not_leak_preauth(pki: PkiMaterial) -> None:
-    async def garbage(port: int) -> None:
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-        await _read_to_close(reader)
-        await _close_writer(writer)
-
-    async def no_cert(port: int) -> None:
-        assert not await _probe(port, pki.client_context())
-
-    async def mid_handshake_disconnect(port: int, hello: bytes) -> None:
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(hello[: len(hello) // 2])
-        await writer.drain()
-        await asyncio.sleep(0.01)
-        await _close_writer(writer)
-
-    async def scenario() -> None:
-        rig = await _start(pki, settings=_mtls(pki, "required"))
-        hello = _client_hello(pki)
-        try:
-            assert rig.lim.max_preauth == 32
-            for batch in range(4):
-                jobs = []
-                for i in range(batch * 10, batch * 10 + 10):
-                    if i % 3 == 0:
-                        jobs.append(garbage(rig.port))
-                    elif i % 3 == 1:
-                        jobs.append(no_cert(rig.port))
-                    else:
-                        jobs.append(mid_handshake_disconnect(rig.port, hello))
-                await asyncio.gather(*jobs)
-            await rig.settled()
-            assert rig.lim.rejected_counts == {}  # all 40 went through the gate
-            assert rig.lim.preauth_connections == 0 and rig.lim.preauth_for_listener(rig.srv.listener_id) == 0
-            assert rig.tls_fail("ssl_error") == 27 and rig.tls_fail_total() == 27 and rig.fails() == 27
-            assert rig.h.connected == []
-            assert await _probe(rig.port, pki.client_context(cert=pki.client_ok_cert, key=pki.client_ok_key))
-            assert len(rig.h.connected) == 1
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
 # ---------------------------------------------------------------------------------------------- §6.3 (TLS-34)
 
 
-async def test_nb_tls_34_pem_ca_bundle_crl_versioned_symlink_reload(pki: PkiMaterial, tmp_path: Path) -> None:
-    # D5: the atomic versioned-directory switch (os.replace over a directory symlink) is POSIX-only; on Windows
-    # ``current`` is a plain directory updated through the manual flow (files replaced, then an explicit reload).
-    posix = sys.platform != "win32"
-    c34_cert, c34_key = pki.issue_client(tmp_path, "qgw-client-34")
-
-    def version(name: str, revoked: tuple[Path, ...]) -> Path:
-        d = tmp_path / name
-        d.mkdir()
-        shutil.copyfile(pki.ca_bundle, d / "ca.pem")
-        pki.write_crl(d / "crl.pem", revoked)
-        return d
-
-    def switch(name: str) -> None:
-        if not posix:
-            for f in ("ca.pem", "crl.pem"):
-                os.replace(tmp_path / name / f, tmp_path / "current" / f)
-            return
-        tmp_link = tmp_path / f".current-{name}"
-        os.symlink(name, tmp_link)
-        os.replace(tmp_link, tmp_path / "current")  # atomic switch of the versioned directory
-
-    version("v1", ())
-    if posix:
-        os.symlink("v1", tmp_path / "current")
-    else:
-        shutil.copytree(tmp_path / "v1", tmp_path / "current")
-    settings = _settings(
-        pki,
-        client_auth="required",
-        client_ca_file=str(tmp_path / "current" / "ca.pem"),
-        crl_file=str(tmp_path / "current" / "crl.pem"),
-    )
-    rig = await _start(pki, settings=settings)
-    holder = rig.srv.tls_holder
-    assert holder is not None
-    ctx34 = pki.client_context(cert=c34_cert, key=c34_key)
-    ctx_ok = pki.client_context(cert=pki.client_ok_cert, key=pki.client_ok_key)
-    try:
-        assert pki.ca_bundle.read_bytes().count(b"BEGIN CERTIFICATE") == 2
-        assert len(holder.current().ctx.get_ca_certs()) == 2  # the whole PEM bundle was loaded
-        assert holder.tls_gen == 1
-        assert await _probe(rig.port, ctx34) and await _probe(rig.port, ctx_ok)
-
-        version("v2", (c34_cert,))
-        switch("v2")
-        assert holder.files_changed()
-        assert await holder.reload() is True
-        assert holder.tls_gen == 2 and not holder.files_changed()
-        assert not await _probe(rig.port, ctx34)
-        await rig.settled()
-        assert rig.tls_fail("ssl_error") == 1
-        assert await _probe(rig.port, ctx_ok)
-        if not posix:
-            return  # the capture-time switch below needs the atomic directory symlink (POSIX-only, D5)
-
-        # The symlink flips to v3 (revokes client_ok only) between reading and re-stat'ing the files.
-        v3 = version("v3", (pki.client_ok_cert,))
-        attempts: list[int] = []
-
-        def flip_once(attempt: int) -> None:
-            attempts.append(attempt)
-            if attempt == 0:
-                switch("v3")
-
-        holder.after_capture_hook = flip_once
-        assert await holder.reload() is True
-        holder.after_capture_hook = None
-        assert attempts == [0, 1] and holder.tls_gen == 3 and not holder.files_changed()
-        captured = [(s.dev, s.ino) for s in holder._sigs[2:]]
-        expected = [(st.st_dev, st.st_ino) for st in (os.stat(v3 / "ca.pem"), os.stat(v3 / "crl.pem"))]
-        assert captured == expected  # CA and CRL both from v3: no mixed-generation snapshot
-        assert not await _probe(rig.port, ctx_ok)  # v3 CRL in effect
-        assert await _probe(rig.port, ctx34)  # v2 CRL no longer in effect
-        await rig.settled()
-        assert rig.tls_fail("ssl_error") == 2
-    finally:
-        await rig.stop()

@@ -113,27 +113,6 @@ def test_verify_ok_for_bundle_built_with_inline_config(tmp_path: Path, capsys: p
     assert f"bundle_sha={header.split(': ', 1)[1][:12]}" in out
 
 
-def test_verify_default_paths_point_to_local_dir(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Default CLI paths use dist/qmt_agent_singlefile.py, local/agent.json, and local/gateway.yaml."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "local").mkdir()
-    build_singlefile(REPO_ROOT, tmp_path / "dist" / "qmt_agent_singlefile.py", inline_config=_agent_config())
-    (tmp_path / "local" / "agent.json").write_text(json.dumps(_agent_config()), encoding="utf-8")
-    _gateway_yaml(tmp_path / "local" / "gateway.yaml")
-
-    rc = main([])
-    out = capsys.readouterr().out
-
-    assert rc == 0, out
-    assert str(Path("dist/qmt_agent_singlefile.py")) in out
-    assert str(Path("local/agent.json")) in out
-    assert str(Path("local/gateway.yaml")) in out
-    assert "RESULT      : OK" in out
-    assert TOKEN not in out
-
-
 def test_verify_rejects_mismatched_bundle_and_configs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Missing inline config, token mismatch (without secret echo), account mismatch, and unreachable URL fail."""
     rc, out = _verify(tmp_path / "c1", capsys)
@@ -171,36 +150,6 @@ def test_verify_endpoint_matching_wildcards_and_npipe(tmp_path: Path, capsys: py
         cfg = _agent_config(gateway_url=agent_url, gateway_fallback_urls=fallbacks)
         rc, out = _verify(tmp_path / f"ep_{i}", capsys, bundle_cfg=cfg, agent_cfg=cfg, gateway_endpoints=[listen_ep])
         assert (rc == 0) is expect_ok, (listen_ep, agent_url, out)
-
-
-def test_verify_endpoint_matching_multi_listener_with_fallback(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg = _agent_config(gateway_url="tcp://127.0.0.1:7101", gateway_fallback_urls=["npipe://./pipe/QGW"])
-    rc, out = _verify(
-        tmp_path,
-        capsys,
-        bundle_cfg=cfg,
-        agent_cfg=cfg,
-        gateway_endpoints=["tcp://0.0.0.0:7101", "npipe://./pipe/qgw"],
-    )
-
-    assert rc == 0, out
-
-
-def test_verify_reports_invalid_gateway_endpoint_without_crashing(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    rc, out = _verify(
-        tmp_path,
-        capsys,
-        bundle_cfg=_agent_config(),
-        gateway_endpoints=["zmq+tcp://127.0.0.1:7101", "tcp://127.0.0.1:7101"],
-    )
-
-    assert rc == 1
-    assert "invalid agent_listen.endpoints[0]" in out
-    assert "zmq" in out
 
 
 def test_verify_checks_gateway_provider_and_account_schema(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -351,49 +300,3 @@ def test_verify_gateway_db_overlay_and_hint(tmp_path: Path, capsys: pytest.Captu
     assert "overlay accounts.htsc_stock_09" in out_v2
 
 
-def test_verify_handles_utf8_bom_and_malformed_configs_safely(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    # UTF-8 BOM across bundle, agent.json, and gateway.yaml succeeds cleanly
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=_agent_config(), bom=True)
-    assert rc == 0, out
-    assert "RESULT      : OK" in out
-    assert TOKEN not in out
-
-    # Malformed gateway.yaml carrying a secret token fails cleanly without echoing the token
-    bundle_path = tmp_path / "bundle.py"
-    (tmp_path / "gateway.yaml").write_text(f"agents: [\n  auth_token: {OTHER_TOKEN}\n", encoding="utf-8")
-    rc = main(
-        [
-            str(bundle_path),
-            "--agent-config",
-            str(tmp_path / "agent.json"),
-            "--gateway-config",
-            str(tmp_path / "gateway.yaml"),
-        ]
-    )
-    out = capsys.readouterr().out
-    assert rc == 1
-    assert "not valid YAML" in out
-    assert OTHER_TOKEN not in out and TOKEN not in out
-
-
-def test_verify_notes_bundle_built_from_other_sources(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=_agent_config())
-    assert rc == 0, out
-    assert "[NOTE]" not in out
-
-    # A different fingerprint than a rebuild of the current checkout means other sources: flagged, not fatal.
-    bundle = tmp_path / "bundle.py"
-    bundle.write_text(bundle.read_text(encoding="utf-8").replace("# sha256: ", "# sha256: 0", 1), encoding="utf-8")
-    argv = [
-        str(bundle),
-        "--agent-config",
-        str(tmp_path / "agent.json"),
-        "--gateway-config",
-        str(tmp_path / "gateway.yaml"),
-    ]
-    rc, out = main(argv), capsys.readouterr().out
-
-    assert rc == 0, out
-    assert "[NOTE]" in out

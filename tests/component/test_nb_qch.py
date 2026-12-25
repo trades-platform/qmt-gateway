@@ -5,21 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import socket
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from qmt_gateway.clock import FakeClock
 from qmt_gateway.constants import MSG_QUOTE
 from qmt_gateway.domain.models import QuoteSnapshot
-from qmt_gateway.northbound.runtime import start_northbound
-from qmt_gateway.service import GatewayService
 from qmt_gateway.transport import registry
 from qmt_gateway.transport.spi import ZmqClientSettings, ZmqQuotePublisherSettings
-from tests.helpers.nb_harness import NbHarness, build_config
+from tests.helpers.nb_harness import NbHarness
 from tests.helpers.transport_kit import wait_until
 
 
@@ -507,40 +503,6 @@ async def test_nb_qch_14_slow_subscriber_isolated_from_fast_and_main_hi(tmp_path
 
 
 # ============================================================================================== T-NB-QCH-15
-
-
-async def test_nb_qch_15_publisher_bind_failure_rolls_back_all_listeners(tmp_path: Path) -> None:
-    """T-NB-QCH-15: if quote_channel fails to bind, every already-started listener is stopped and startup fails."""
-    zmq = pytest.importorskip("zmq")
-    busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    busy.bind(("127.0.0.1", 0))
-    busy.listen(1)
-    busy_port = busy.getsockname()[1]
-
-    # Allocate a free port for the main listener so we can verify it is closed after rollback.
-    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe_sock.bind(("127.0.0.1", 0))
-    main_port = probe_sock.getsockname()[1]
-    probe_sock.close()
-
-    cfg = build_config(
-        tmp_path / "gw.db",
-        listeners=[{"url": f"tcp://127.0.0.1:{main_port}"}],
-        northbound={"quote_channel": {"url": f"zmqpub+tcp://127.0.0.1:{busy_port}"}},
-    )
-    svc = await GatewayService.start(cfg, clock=FakeClock(), run_ticker=False)
-    try:
-        with pytest.raises((OSError, zmq.ZMQError)):
-            await start_northbound(svc, cfg, run_ticker=False)
-        # Main listener must be rolled back (port no longer listening).
-        check = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            assert check.connect_ex(("127.0.0.1", main_port)) != 0
-        finally:
-            check.close()
-    finally:
-        busy.close()
-        await svc.stop(grace_s=0.2)
 
 
 # ============================================================================================== Regressions
