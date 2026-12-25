@@ -10,24 +10,21 @@ export function parseSidenavExpanded(raw: string | null): boolean {
   return raw === "1" || raw === "true";
 }
 
-export function readSidenavExpanded(
-  storage: Pick<Storage, "getItem"> | null = typeof localStorage !== "undefined" ? localStorage : null,
-): boolean {
-  if (!storage) return false;
+export function readSidenavExpanded(storage?: Pick<Storage, "getItem"> | null): boolean {
   try {
-    return parseSidenavExpanded(storage.getItem(SIDENAV_EXPANDED_KEY));
+    const s = storage === undefined ? globalThis.localStorage : storage;
+    if (!s) return false;
+    return parseSidenavExpanded(s.getItem(SIDENAV_EXPANDED_KEY));
   } catch {
     return false;
   }
 }
 
-export function writeSidenavExpanded(
-  expanded: boolean,
-  storage: Pick<Storage, "setItem"> | null = typeof localStorage !== "undefined" ? localStorage : null,
-): void {
-  if (!storage) return;
+export function writeSidenavExpanded(expanded: boolean, storage?: Pick<Storage, "setItem"> | null): void {
   try {
-    storage.setItem(SIDENAV_EXPANDED_KEY, expanded ? "1" : "0");
+    const s = storage === undefined ? globalThis.localStorage : storage;
+    if (!s) return;
+    s.setItem(SIDENAV_EXPANDED_KEY, expanded ? "1" : "0");
   } catch {
     /* 存储不可用：仅本会话有效 */
   }
