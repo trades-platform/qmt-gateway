@@ -20,7 +20,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
 import sys
 import tempfile
 from typing import Any
@@ -207,44 +206,12 @@ def _check_gateway_agent(cfg: AgentConfig, gw: dict[str, Any], gateway_yaml: Pat
     return checks
 
 
-def _read_gateway_db_overlay(
-    gateway_db: Path,
-    agent_id: str,
-) -> tuple[list[tuple[str, str, str]], list[Check]]:
-    """Read ACTIVE overlay account_mappings for ``agent_id`` from gateway.db (stdlib sqlite3, read-only)."""
-    if not gateway_db.is_file():
-        return [], [("FAIL", f"{gateway_db} not found (--gateway-db)")]
-    conn: sqlite3.Connection | None = None
-    try:
-        conn = sqlite3.connect(f"{gateway_db.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        ver_row = conn.execute("PRAGMA user_version").fetchone()
-        tbl = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_mappings'"
-        ).fetchone()
-        if ver_row is None or int(ver_row[0]) < 1 or tbl is None:
-            return [], [("PASS", f"{gateway_db} has no account_mappings table (no overlay rows)")]
-        rows = conn.execute(
-            "SELECT account_id, broker_account_id, account_type FROM account_mappings "
-            "WHERE state = 'ACTIVE' AND agent_id = ? ORDER BY account_id ASC",
-            (agent_id,),
-        ).fetchall()
-        return [(str(r["account_id"]), str(r["broker_account_id"]), str(r["account_type"])) for r in rows], []
-    except sqlite3.Error as exc:
-        return [], [("FAIL", f"cannot read overlay from {gateway_db}: {exc}")]
-    finally:
-        if conn is not None:
-            conn.close()
-
-
 def _check_gateway_accounts(
     cfg: AgentConfig,
     gw: dict[str, Any],
     gateway_yaml: Path,
-    gateway_db: Path | None = None,
 ) -> list[Check]:
-    """Validate accounts assigned to cfg.agent_id against gateway config (+ optional DB overlay) and register rules."""
+    """Validate accounts assigned to cfg.agent_id against gateway config and register rules."""
     accounts_map = gw.get("accounts")
     if accounts_map is None:
         accounts_map = {}
@@ -304,46 +271,19 @@ def _check_gateway_accounts(
         expected.add((baid, atype))
         yaml_by_id[str(acc_id)] = (baid, atype)
 
-    if gateway_db is not None:
-        overlay_rows, ov_checks = _read_gateway_db_overlay(gateway_db, cfg.agent_id)
-        checks.extend(ov_checks)
-        for acc_id, baid, atype in overlay_rows:
-            if acc_id in yaml_by_id and yaml_by_id[acc_id] == (baid, atype):
-                continue
-            prev = seen_baids.get(baid)
-            if prev is not None and prev != acc_id:
-                checks.append(
-                    (
-                        "FAIL",
-                        f"{gateway_db}: overlay accounts.{acc_id} conflicts with accounts.{prev} "
-                        f"inside agent {cfg.agent_id}",
-                    )
-                )
-                schema_failed = True
-                continue
-            seen_baids[baid] = acc_id
-            expected.add((baid, atype))
-            checks.append(("PASS", f"overlay accounts.{acc_id} ({atype}) merged from {gateway_db}"))
-
     reported = {(a["broker_account_id"], a["account_type"]) for a in cfg.accounts}
     if not schema_failed and reported == expected:
-        src_desc = f"{gateway_yaml} + {gateway_db}" if gateway_db is not None else str(gateway_yaml)
         checks.append(
-            ("PASS", f"account set equals the {len(expected)} account(s) {src_desc} assigns to {cfg.agent_id}")
+            ("PASS", f"account set equals the {len(expected)} account(s) {gateway_yaml} assigns to {cfg.agent_id}")
         )
     elif reported != expected:
         unexpected_cnt = len(reported - expected)
-        hint = (
-            " (if these accounts were approved in Workbench, pass --gateway-db <gateway.db>)"
-            if gateway_db is None and unexpected_cnt > 0
-            else ""
-        )
         checks.append(
             (
                 "FAIL",
                 f"account set differs for {cfg.agent_id}: bundle reports {len(reported)}, gateway expects "
                 f"{len(expected)} ({len(expected - reported)} missing, {unexpected_cnt} unexpected) "
-                f"-> E_FORBIDDEN 'reported account set does not match configuration'{hint}",
+                f"-> E_FORBIDDEN 'reported account set does not match configuration'",
             )
         )
     return checks
@@ -383,7 +323,7 @@ def _check_gateway_endpoints(cfg: AgentConfig, gw: dict[str, Any], gateway_yaml:
     return checks
 
 
-def _gateway_checks(cfg: AgentConfig, gateway_yaml: Path, gateway_db: Path | None = None) -> list[Check]:
+def _gateway_checks(cfg: AgentConfig, gateway_yaml: Path) -> list[Check]:
     """Replay the admission rules the gateway applies when the agent registers (core/agent_manager.py)."""
     if not gateway_yaml.is_file():
         return [("SKIP", f"{gateway_yaml} not found; skipped gateway-side checks")]
@@ -409,7 +349,7 @@ def _gateway_checks(cfg: AgentConfig, gateway_yaml: Path, gateway_db: Path | Non
 
     checks: list[Check] = []
     checks.extend(_check_gateway_agent(cfg, gw, gateway_yaml))
-    checks.extend(_check_gateway_accounts(cfg, gw, gateway_yaml, gateway_db=gateway_db))
+    checks.extend(_check_gateway_accounts(cfg, gw, gateway_yaml))
     checks.extend(_check_gateway_endpoints(cfg, gw, gateway_yaml))
     return checks
 
@@ -488,11 +428,6 @@ def main(argv: list[str] | None = None) -> int:
         default="local/gateway.yaml",
         help="gateway YAML the agent will register with (default: %(default)s)",
     )
-    parser.add_argument(
-        "--gateway-db",
-        default=None,
-        help="optional gateway.db path to include ACTIVE Workbench overlay account_mappings (read-only)",
-    )
     args = parser.parse_args(argv)
 
     bundle = Path(args.bundle)
@@ -539,8 +474,7 @@ def main(argv: list[str] | None = None) -> int:
                     ("NOTE", f"INLINE_CONFIG contains deprecated ignored key(s): {', '.join(cfg.ignored_keys)}")
                 )
             checks.extend(_source_config_checks(raw, Path(args.agent_config)))
-            gw_db = Path(args.gateway_db) if args.gateway_db else None
-            checks.extend(_gateway_checks(cfg, Path(args.gateway_config), gateway_db=gw_db))
+            checks.extend(_gateway_checks(cfg, Path(args.gateway_config)))
 
     if bundle_sha != "?":
         checks.append(_drift(bundle_sha))

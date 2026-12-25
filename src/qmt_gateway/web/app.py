@@ -14,7 +14,6 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
 
 from qmt_gateway.service import GatewayService
-from qmt_gateway.web.api_accounts import build_accounts_router
 from qmt_gateway.web.api_allocations import build_allocations_router
 from qmt_gateway.web.api_bench import build_bench_router
 from qmt_gateway.web.api_order_loop import build_order_loop_router
@@ -107,7 +106,6 @@ def create_app_runtime(
     register_error_handlers(app, static_root=static_root)
 
     app.include_router(build_shell_router(svc, pinger, order_loops, benches))
-    app.include_router(build_accounts_router(svc))
     app.include_router(build_probe_router(svc, order_loops))
     app.include_router(build_order_loop_router(order_loops))
     app.include_router(build_bench_router(benches))

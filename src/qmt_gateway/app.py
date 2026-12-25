@@ -15,12 +15,10 @@ from typing import Any
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import (
-    AccountProvenance,
     GatewayConfig,
     YamlStrategiesImportPlan,
 )
 from qmt_gateway.core.account_cache import AccountCache
-from qmt_gateway.core.account_discovery import AccountDiscoveryService
 from qmt_gateway.core.agent_manager import AgentManager
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.allocation import AllocationEngine
@@ -110,7 +108,6 @@ class GatewayApp:
         clock: Clock | None = None,
         allow_account_remap: bool = False,
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
-        account_provenance: AccountProvenance | None = None,
         lifecycle_lock: DbLifecycleLock | None = None,
         yaml_import_plan: YamlStrategiesImportPlan | None = None,
         extra_principal_secrets: Iterable[str] = (),
@@ -118,9 +115,6 @@ class GatewayApp:
         self.config = config
         self.clock = clock or SystemClock(config.timezone)
         self.allow_account_remap = allow_account_remap
-        self.account_provenance = (
-            account_provenance if account_provenance is not None else AccountProvenance.yaml_only(config)
-        )
 
         extra_sec_tuple = tuple(s for s in extra_principal_secrets if s)
         import_secrets = (
@@ -203,21 +197,6 @@ class GatewayApp:
             if self.ops_journal is not None:
                 self.strategy_registry.bind_ops_journal(self.ops_journal)
             self.allocation = AllocationEngine(self.db, self.repo, clock=self.clock, alerts=self.alerts)
-
-            db_active_pairs = {
-                (r.mapping_id, r.version) for r in self.repo.list_account_mappings(state="ACTIVE")
-            }
-            loaded_pairs = {(r.mapping_id, r.version) for r in self.account_provenance.overlay_rows}
-            if db_active_pairs != loaded_pairs:
-                self.alerts.emit(
-                    "ACCOUNT_MAPPING_NOT_LOADED",
-                    level="ERROR",
-                    msg=(
-                        f"gateway.db ACTIVE account_mappings ({len(db_active_pairs)}) differ from "
-                        f"startup overlay ({len(loaded_pairs)}); restart via CLI entry to synchronize"
-                    ),
-                    data={"db_active_count": len(db_active_pairs), "loaded_count": len(loaded_pairs)},
-                )
 
             self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
             self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
@@ -311,25 +290,12 @@ class GatewayApp:
                 spawn=self.reconciler._spawn,
                 should_enforce=self._is_calendar_enforced,
             )
-            self.account_discovery = AccountDiscoveryService(
-                config,
-                self.account_provenance,
-                self.router,
-                self.db,
-                self.repo,
-                self.alerts,
-                clock=self.clock,
-                link_lookup=self.agents.current_link,
-                readiness_lookup=self.agents.account_state,
-                strategy_registry=self.strategy_registry,
-            )
             self.agents.bind_handlers(
                 on_reliable_event=self.oms.on_agent_event,
                 on_registered=self.reconciler.on_agent_registered,
                 on_late_rpc=self.oms.on_late_rpc_response,
                 on_account_ready=lambda acct: self.oms.flush_deferred_cancels_for_account(acct.account_id),
                 on_need_recon=self.reconciler.request_agent_recon,
-                on_declared_accounts=self.account_discovery.on_declared_accounts,
             )
             self.oms.bind_reconciler_hooks(
                 on_need_recon=self.reconciler.request_agent_recon,

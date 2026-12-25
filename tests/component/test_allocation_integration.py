@@ -37,8 +37,7 @@ from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.ops_journal import OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.core.takeover import TakeoverConfirmRequest
-from qmt_gateway.domain.discovery import ApproveDiscoveredCmd
-from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderBiz, OrderState, PriceType
+from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import ObsKey, Position, StockAsset
 from qmt_gateway.errors import GatewayError
@@ -429,29 +428,6 @@ async def test_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_path
 
         v3 = reg.retire_alloc_owner("acc_shared", "s2", expected_members_version=v2)
         assert v3 == 3
-
-        # AccountDiscovery refuses approving a different physical account under acc_shared!
-        app1.account_discovery.on_declared_accounts(
-            "htsc-01", "htsc", "inst-1",
-            [("9999999", "STOCK")],
-            [("9999999", "STOCK")],
-            False,
-        )
-        disc_row = app1.repo.list_discovered(agent_id="htsc-01")[0]
-        with pytest.raises(GatewayError) as e_bind:
-            await app1.account_discovery.approve(
-                CallerContext.internal("admin"),
-                ApproveDiscoveredCmd(
-                    discovery_id=disc_row.discovery_id,
-                    account_id="acc_shared",
-                    account_type=AccountType.STOCK,
-                    confirm_account_type=AccountType.STOCK,
-                    expected_version=disc_row.version,
-                    operator="admin",
-                    note="rebind attempt",
-                ),
-            )
-        assert e_bind.value.code == E_CONFLICT
     finally:
         app1.db.close()
 

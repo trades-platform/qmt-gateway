@@ -12,10 +12,8 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
 from qmt_gateway.config import (
-    AccountProvenance,
     GatewayConfig,
     YamlStrategiesImportPlan,
-    merge_account_overlay,
     parse_host_config_text,
     plan_yaml_strategies_import,
     read_config_file,
@@ -24,12 +22,11 @@ from qmt_gateway.config import (
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.redaction import install_process_log_redaction
 from qmt_gateway.service import GatewayService
-from qmt_gateway.storage.db import DbLifecycleLock, acquire_db_lifecycle_lock
+from qmt_gateway.storage.db import DbLifecycleLock, acquire_db_lifecycle_lock, read_yaml_strategies_digest
 
 
 class LoadedEntryConfig(NamedTuple):
     config: GatewayConfig
-    provenance: AccountProvenance
     yaml_import_plan: YamlStrategiesImportPlan | None = None
     lifecycle_lock: DbLifecycleLock | None = None
 
@@ -126,25 +123,20 @@ def configure_event_loop_policy(cfg: GatewayConfig | None = None) -> None:
 
 
 def load_entry_config(path: str, *, extra_secrets: Iterable[str] = ()) -> LoadedEntryConfig | None:
-    """Load the config of a process entry following R§9.10 exact order (D20/D22/Issue #40/B1).
+    """Load the config of a process entry following R§9.10 exact order (D20/D22/B1).
 
     1. Read YAML and separate raw ``strategies:`` BEFORE env expansion; expand & structurally parse host only.
     2. Acquire the DB lifecycle lock (handed off to ``GatewayApp`` on success; released on any failure).
-    3. Under the lock, read ``account_mappings`` overlay and ``meta.yaml_strategies_digest`` read-only.
-    4. Merge overlay, then cross-validate host config (overlay-only accounts referenced by ``risk.accounts`` pass).
-    5. Evaluate the 6-row R§9.10 import matrix (only expanding/validating ``strategies:`` if importing).
+    3. Under the lock, read ``meta.yaml_strategies_digest`` read-only and cross-validate host config.
+    4. Evaluate the 6-row R§9.10 import matrix (only expanding/validating ``strategies:`` if importing).
     """
-    from qmt_gateway.storage.overlay import read_account_overlay, read_yaml_strategies_digest
-
     lock: DbLifecycleLock | None = None
     try:
         text = read_config_file(path)
         host_cfg, raw_strats = parse_host_config_text(text)
         lock = acquire_db_lifecycle_lock(host_cfg.database.path)
-        overlay = read_account_overlay(host_cfg.database.path)
         db_digest = read_yaml_strategies_digest(host_cfg.database.path)
-        merged, prov = merge_account_overlay(host_cfg, overlay)
-        cfg = validate_config(merged)
+        cfg = validate_config(host_cfg)
         plan = plan_yaml_strategies_import(cfg, raw_strats, db_digest)
     except ConfigError as exc:
         if lock is not None:
@@ -162,7 +154,7 @@ def load_entry_config(path: str, *, extra_secrets: Iterable[str] = ()) -> Loaded
         else ()
     )
     install_process_log_redaction(cfg, extra_secrets=extra_secrets, extra_strategy_secrets=import_secrets)
-    return LoadedEntryConfig(config=cfg, provenance=prov, yaml_import_plan=plan, lifecycle_lock=lock)
+    return LoadedEntryConfig(config=cfg, yaml_import_plan=plan, lifecycle_lock=lock)
 
 
 async def run_gateway(
@@ -170,7 +162,6 @@ async def run_gateway(
     *,
     allow_account_remap: bool = False,
     guard: StartupGuard | None = None,
-    account_provenance: AccountProvenance | None = None,
     yaml_import_plan: YamlStrategiesImportPlan | None = None,
     lifecycle_lock: DbLifecycleLock | None = None,
 ) -> None:
@@ -189,7 +180,6 @@ async def run_gateway(
         service = await GatewayService.start(
             cfg,
             allow_account_remap=allow_account_remap,
-            account_provenance=account_provenance,
             lifecycle_lock=lifecycle_lock,
             yaml_import_plan=yaml_import_plan,
         )
@@ -275,7 +265,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 loaded.config,
                 allow_account_remap=args.allow_account_remap,
                 guard=guard,
-                account_provenance=loaded.provenance,
                 yaml_import_plan=loaded.yaml_import_plan,
                 lifecycle_lock=loaded.lifecycle_lock,
             )

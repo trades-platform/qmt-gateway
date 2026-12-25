@@ -230,43 +230,6 @@ CREATE TABLE audit_log (
 );
 CREATE INDEX ix_audit_target ON audit_log(target, id);
 
-CREATE TABLE discovered_accounts (
-  discovery_id      INTEGER PRIMARY KEY AUTOINCREMENT,
-  agent_id          TEXT NOT NULL,
-  provider          TEXT NOT NULL,
-  broker_account_id TEXT NOT NULL,
-  reported_types    TEXT NOT NULL DEFAULT '',
-  status            TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','IGNORED','APPROVED')),
-  version           INTEGER NOT NULL DEFAULT 1,
-  first_seen_us     INTEGER NOT NULL,
-  last_reported_us  INTEGER NOT NULL,
-  report_count      INTEGER NOT NULL DEFAULT 1,
-  last_instance_id  TEXT,
-  decided_us        INTEGER,
-  decided_by        TEXT,
-  decision_note     TEXT,
-  UNIQUE (agent_id, broker_account_id)
-);
-CREATE INDEX ix_discovered_status ON discovered_accounts(status, agent_id);
-
-CREATE TABLE account_mappings (
-  mapping_id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  account_id          TEXT NOT NULL,
-  agent_id            TEXT NOT NULL,
-  broker_account_id   TEXT NOT NULL,
-  account_type        TEXT NOT NULL CHECK (account_type IN ('STOCK','CREDIT')),
-  direct_repay_symbol TEXT NOT NULL DEFAULT '',
-  state               TEXT NOT NULL CHECK (state IN ('ACTIVE','REVOKED')),
-  version             INTEGER NOT NULL DEFAULT 1,
-  discovery_id        INTEGER REFERENCES discovered_accounts(discovery_id),
-  created_us          INTEGER NOT NULL,
-  created_by          TEXT NOT NULL,
-  updated_us          INTEGER NOT NULL,
-  updated_by          TEXT NOT NULL
-);
-CREATE UNIQUE INDEX ux_mappings_active_id   ON account_mappings(account_id) WHERE state = 'ACTIVE';
-CREATE UNIQUE INDEX ux_mappings_active_phys ON account_mappings(agent_id, broker_account_id) WHERE state = 'ACTIVE';
-
 CREATE TABLE alloc_fee_schedules (
   fee_ver    INTEGER PRIMARY KEY AUTOINCREMENT,
   params_json TEXT NOT NULL UNIQUE,

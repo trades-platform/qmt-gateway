@@ -385,7 +385,6 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       max_quote_symbols: 50,
       observe_all: true,
       allow_download: true,
-      allow_account_catalog: true,
       env_passthrough: ["TICKFLOW_TOKEN"],
       params: { account: "acc_a", symbol: "600519.SH" },
     };
