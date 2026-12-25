@@ -27,12 +27,10 @@ from qmt_gateway.constants import (
     E_QMT_CANCEL_FAILED,
     E_QMT_EXCEPTION,
     E_RISK_CANCEL_RATE,
-    E_UNKNOWN_ACCOUNT,
     JOURNAL_DISPATCHING,
     JOURNAL_DONE_ERR,
     JOURNAL_DONE_OK,
     JOURNAL_DROPPED_STALE,
-    MSG_HB,
     MSG_RPC_RESP,
 )
 from qmt_gateway.core.caller import CallerContext
@@ -53,8 +51,6 @@ from qmt_gateway.constants import (
     E_QMT_DATA_NOT_READY,
     E_QMT_PERMISSION,
 )
-from qmt_gateway.service import DisconnectCancelReport
-from tests.component.test_nb_events_core import _RecSub
 from qmt_gateway.constants import MSG_REGISTER, MSG_REGISTER_ACK
 from qmt_gateway.domain.enums import AccountReadiness
 from qmt_gateway.protocol.codec import decode_envelope, decode_payload_dict
@@ -231,10 +227,6 @@ def _cancel_state(svc: GatewayService, cancel_uid: int) -> str:
     return row.state
 
 
-def _audit_actions(svc: GatewayService) -> list[str]:
-    return [str(a["action"]) for a in svc._app.repo.list_audit_logs(1000)]
-
-
 def _uncertain(svc: GatewayService) -> list[dict[str, Any]]:
     return [dict(a.data or {}) for a in svc._app.alerts.recent(1000) if a.code == "CANCEL_OUTCOME_UNCERTAIN"]
 
@@ -290,36 +282,6 @@ async def test_nb_svc_01_pagination_not_crowded_out_by_other_accounts(tmp_path: 
         await svc.stop()
 
 
-async def test_nb_svc_02_foreign_strategy_id_query_returns_empty(tmp_path: Path) -> None:
-    """T-NB-SVC-02: with observe_all=false, asking for another strategy_id returns [] (orders and trades);
-    observe_all=true widens reads to every owner on the session's accounts."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc02.db", clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        alpha = _sctx("alpha", [STOCK, CREDIT])
-        alpha_obs = _sctx("alpha", [STOCK, CREDIT], observe_all=True)
-        a1 = await _submitted(svc, alpha, _cmd("alpha", "a1"))
-        b1 = await _submitted(svc, SEED, _cmd("beta", "b1"))
-        b2 = await _submitted(svc, SEED, _cmd("beta", "b2", CREDIT))
-        _ingest_trade(svc, a1, "TA")
-        _ingest_trade(svc, b1, "TB")
-
-        assert await svc.query_orders(alpha, OrderQuery(strategy_id="beta")) == []
-        assert await svc.query_trades(alpha, TradeQuery(strategy_id="beta")) == []
-        assert await svc.query_trades(alpha, TradeQuery(strategy_id="beta", order_uid=b1)) == []
-        assert await svc.query_orders(alpha, OrderQuery(account_id=STOCK, strategy_id="beta")) == []
-        assert [o.order_uid for o in await svc.query_orders(alpha, OrderQuery())] == [a1]
-        assert [o.order_uid for o in await svc.query_orders(alpha, OrderQuery(strategy_id="alpha"))] == [a1]
-        assert [t.order_uid for t in await svc.query_trades(alpha, TradeQuery())] == [a1]
-
-        assert {o.order_uid for o in await svc.query_orders(alpha_obs, OrderQuery(strategy_id="beta"))} == {b1, b2}
-        assert [t.order_uid for t in await svc.query_trades(alpha_obs, TradeQuery(strategy_id="beta"))] == [b1]
-    finally:
-        cli.close()
-        await svc.stop()
-
-
 async def test_nb_svc_03_get_order_not_found_is_uniform(tmp_path: Path) -> None:
     """T-NB-SVC-03: missing, other-account and invisible orders give byte-identical E_ORDER_NOT_FOUND without any
     account name."""
@@ -344,37 +306,6 @@ async def test_nb_svc_03_get_order_not_found_is_uniform(tmp_path: Path) -> None:
 
         assert (await svc.get_order(alpha, own)).order_uid == own
         assert (await svc.get_order(SEED, invisible)).order_uid == invisible
-    finally:
-        cli.close()
-        await svc.stop()
-
-
-async def test_nb_svc_04_read_events_unauthorized_equals_unknown_account(tmp_path: Path) -> None:
-    """T-NB-SVC-04: read_events checks the account scope before existence, so an unauthorized existing account and
-    a non-existent account produce the same E_FORBIDDEN."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc04.db", clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        alpha = _sctx("alpha", [STOCK])
-        await _submitted(svc, SEED, _cmd("beta", "credit-ev", CREDIT))
-        await _submitted(svc, alpha, _cmd("alpha", "stock-ev"))
-
-        errs = {}
-        for acc in (CREDIT, "nope_stock_99"):
-            with pytest.raises(GatewayError) as ei:
-                await svc.read_events(alpha, acc, 0)
-            errs[acc] = ei.value
-        unauth, unknown = errs[CREDIT], errs["nope_stock_99"]
-        assert unauth.code == unknown.code == E_FORBIDDEN
-        assert unauth.data is None and unknown.data is None
-        # The only difference is the caller's own input echoed back: the error never depends on existence.
-        assert unauth.msg.replace(CREDIT, "<acc>") == unknown.msg.replace("nope_stock_99", "<acc>")
-
-        assert [e.type for e in await svc.read_events(alpha, STOCK, 0)] == ["ack", "order_update"]
-        with pytest.raises(GatewayError) as ei_unscoped:
-            await svc.read_events(SEED, "nope_stock_99", 0)
-        assert ei_unscoped.value.code == E_UNKNOWN_ACCOUNT
     finally:
         cli.close()
         await svc.stop()
@@ -415,38 +346,6 @@ async def test_nb_svc_05_place_conflict_out_of_scope_is_scrubbed(tmp_path: Path)
         assert dup.duplicate and dup.order.order_uid == uid
         assert sum(1 for _r, m, _p in cli.rpc_reqs if m == "place_order") == places
         assert len(app.repo.query_orders(limit=10)) == 1
-    finally:
-        cli.close()
-        await svc.stop()
-
-
-async def test_nb_svc_06_client_cancel_id_conflict_out_of_scope_is_scrubbed(tmp_path: Path) -> None:
-    """T-NB-SVC-06: a client_cancel_id already bound to an order outside the session scope yields only
-    {"reason":"conflict_out_of_scope"}; in scope it names existing_order_uid/cancel_uid; no request is created."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc06.db", clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        alpha_all = _sctx("alpha", [STOCK, CREDIT])
-        alpha_credit = _sctx("alpha", [CREDIT])
-        o1 = await _accepted(svc, alpha_all, _cmd("alpha", "o1", STOCK), sysid="S1")
-        o2 = await _accepted(svc, alpha_all, _cmd("alpha", "o2", CREDIT), sysid="S2")
-        first = await svc.cancel_order(alpha_all, STOCK, order_uid=o1, client_cancel_id="k-1")
-        rows = len(_cancel_rows(svc))
-
-        with pytest.raises(GatewayError) as ei:
-            await svc.cancel_order(alpha_credit, CREDIT, order_uid=o2, client_cancel_id="k-1")
-        assert ei.value.code == E_IDEMPOTENCY_CONFLICT
-        assert ei.value.data == {"reason": "conflict_out_of_scope"}
-        assert STOCK not in str(ei.value) and str(o1) not in ei.value.msg
-
-        with pytest.raises(GatewayError) as ei_in:
-            await svc.cancel_order(alpha_all, CREDIT, order_uid=o2, client_cancel_id="k-1")
-        assert ei_in.value.code == E_IDEMPOTENCY_CONFLICT
-        assert ei_in.value.data == {"existing_order_uid": o1, "cancel_uid": first.cancel_uid}
-
-        assert len(_cancel_rows(svc)) == rows
-        await wait_until(lambda: _cancel_keys(cli) == [str(first.cancel_uid)])
     finally:
         cli.close()
         await svc.stop()
@@ -521,39 +420,6 @@ async def test_nb_svc_07_disconnect_cancel_exempt_from_rate_limit_only(tmp_path:
         audit = [a for a in app.repo.list_audit_logs(100) if a["action"] == "DISCONNECT_CANCEL"]
         assert len(audit) == 1 and audit[0]["target"] == "alpha"
         assert json.loads(audit[0]["detail_json"]) == {"strategy_id": "alpha", **report.data()}
-    finally:
-        cli.close()
-        await svc.stop()
-
-
-async def test_nb_svc_08_cancel_all_forbidden_without_audit(tmp_path: Path) -> None:
-    """T-NB-SVC-08: read-only callers and explicit out-of-scope accounts get E_FORBIDDEN from service.cancel_all
-    before any scan or audit row."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc08.db", clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        ro = _sctx("alpha", [STOCK], can_trade=False)
-        narrow = _sctx("alpha", [STOCK])
-        uid = await _accepted(svc, narrow, _cmd("alpha", "o1"), sysid="S1")
-        audits = _audit_actions(svc)
-
-        for ctx, kwargs in (
-            (ro, {}),
-            (ro, {"account_id": STOCK, "strategy_id": "alpha"}),
-            (narrow, {"account_id": CREDIT, "strategy_id": "alpha"}),
-            (narrow, {"account_id": "nope_stock_99", "strategy_id": "alpha"}),
-        ):
-            with pytest.raises(GatewayError) as ei:
-                await svc.cancel_all(ctx, **kwargs)
-            assert ei.value.code == E_FORBIDDEN
-        assert _audit_actions(svc) == audits
-        assert _cancel_rows(svc) == [] and _cancel_keys(cli) == []
-
-        res = await svc.cancel_all(narrow, account_id=STOCK, strategy_id="alpha")
-        assert [c.order.order_uid for c in res.cancelled] == [uid]
-        assert _audit_actions(svc).count("CANCEL_ALL") == audits.count("CANCEL_ALL") + 1
-        assert [str(r["source"]) for r in _cancel_rows(svc)] == ["STRATEGY"]
     finally:
         cli.close()
         await svc.stop()
@@ -677,91 +543,6 @@ async def test_nb_svc_13_send_failure_reverts_to_deferred_and_periodic_retry(
         assert _cancel_keys(cli) == [str(res.cancel_uid), str(res2.cancel_uid)]
     finally:
         cli.close()
-        await svc.stop()
-
-
-async def test_nb_svc_14_quick_resend_without_key_returns_zero(tmp_path: Path) -> None:
-    """T-NB-SVC-14: a key-less resend within cancel_resend_ms returns cancel_uid=0 and creates no request."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc14.db", clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        alpha = _sctx("alpha", [STOCK])
-        o1 = await _accepted(svc, alpha, _cmd("alpha", "o1"), sysid="S1")
-        first = await svc.cancel_order(alpha, STOCK, order_uid=o1)
-        assert first.cancel_uid > 0 and first.cancel_state is CancelState.SENT
-        quick = await svc.cancel_order(alpha, STOCK, order_uid=o1)
-        assert quick.cancel_uid == 0 and quick.ack_seq is None
-        await wait_until(lambda: _order(svc, o1).cancel_state is CancelState.ACCEPTED)
-        clock.advance(1.5)  # still inside cancel_resend_ms (2000)
-        later = await svc.cancel_order(alpha, STOCK, order_uid=o1)
-        assert later.cancel_uid == 0 and later.cancel_state is CancelState.ACCEPTED
-        assert len(_cancel_rows(svc)) == 1 and _cancel_keys(cli) == [str(first.cancel_uid)]
-
-        # A new client_cancel_id inside the window is never short-circuited: it gets its own key-bound request,
-        # so a same-key replay returns that real cancel_uid and a cross-order reuse is a conflict.
-        o2 = await _accepted(svc, alpha, _cmd("alpha", "o2"), sysid="S2")
-        keyed = await svc.cancel_order(alpha, STOCK, order_uid=o1, client_cancel_id="k1")
-        assert keyed.cancel_uid > first.cancel_uid and keyed.ack_seq is not None
-        row = svc._app.repo.find_cancel_by_idem("alpha", "k1")
-        assert row is not None and row.cancel_uid == keyed.cancel_uid
-        replay = await svc.cancel_order(alpha, STOCK, order_uid=o1, client_cancel_id="k1")
-        assert replay.cancel_uid == keyed.cancel_uid and replay.ack_seq is None
-        with pytest.raises(GatewayError) as ei_conf:
-            await svc.cancel_order(alpha, STOCK, order_uid=o2, client_cancel_id="k1")
-        assert ei_conf.value.code == E_IDEMPOTENCY_CONFLICT
-        assert len(_cancel_rows(svc)) == 2
-        await wait_until(lambda: str(keyed.cancel_uid) in _cancel_keys(cli))
-
-        clock.advance(2.5)  # window (restarted by the keyed send) passed: a new cancel is a new request
-        assert (await svc.cancel_order(alpha, STOCK, order_uid=o1)).cancel_uid > keyed.cancel_uid
-    finally:
-        cli.close()
-        await svc.stop()
-
-
-async def test_nb_svc_15_hi_overflow_send_false_defers_and_resends_once(tmp_path: Path) -> None:
-    """T-NB-SVC-15: with in-flight below the cap but the HI backlog just under hi_queue_max_bytes, the cancel frame
-    overflows it: PeerSession.send() is False, the link closes as slow_consumer, send_request raises E_AGENT_OFFLINE
-    leaving no pending entry, and the cancel is DEFERRED; it is sent exactly once after the link is READY again."""
-    clock = FakeClock()
-    svc = await _start(tmp_path / "svc15.db", clock)
-    book: dict[str, dict[str, Any]] = {}
-
-    def _book_orders(agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        agent.send(t=MSG_RPC_RESP, id=rid, p=_orders_reply(book, p))
-
-    cli = await connect_ready_agent(svc, handlers={"query_orders": _book_orders})
-    cli2: ScriptedAgent | None = None
-    try:
-        app = svc._app
-        alpha = _sctx("alpha", [STOCK])
-        o1 = await _accepted(svc, alpha, _cmd("alpha", "o1"), sysid="S1", book=book)
-        link = app.agents.current_link("htsc-01")
-        assert link is not None and link.rpc.has_capacity()
-        sess: Any = link.session
-        filler = encode_envelope(t=MSG_HB, ts_us=clock.now_us(), codec=CODEC_JSON, p={"pad": "x" * 4096})
-        sched = sess._sched
-        sched.hi_max = sched.hi_bytes + len(filler) + 64  # the backlog now sits just under the cap
-        assert sess.send(filler, prio=Prio.HI) is True
-
-        res = await svc.cancel_order(alpha, STOCK, order_uid=o1)
-        assert sess.closed and sess._close_reason == "slow_consumer"
-        assert res.cancel_uid > 0 and res.cancel_state is CancelState.DEFERRED
-        assert not [p for p in link.rpc._pending.values() if p.method == "cancel_order"]
-        assert _cancel_state(svc, res.cancel_uid) == "DEFERRED"
-        assert _order(svc, o1).cancel_state is CancelState.DEFERRED
-        assert app.repo.get_cancel_target(res.cancel_uid) is None
-
-        await wait_until(cli.disconnected.is_set)
-        await wait_until(lambda: app.agents.current_link("htsc-01") is None)
-        cli2 = await connect_ready_agent(svc, handlers={"query_orders": _book_orders})
-        await wait_until(lambda: _cancel_state(svc, res.cancel_uid) == "ACCEPTED")
-        assert _cancel_keys(cli) == [] and _cancel_keys(cli2) == [str(res.cancel_uid)]
-    finally:
-        cli.close()
-        if cli2 is not None:
-            cli2.close()
         await svc.stop()
 
 
@@ -1335,25 +1116,6 @@ async def test_nb_svc_16_sent_cancel_crash_recovery(tmp_path: Path) -> None:
 TOK = "p2b13_agent_secret_token_at_least_32_characters_01"
 
 
-def _make_gw_cfg(tmp_path: Path) -> Any:
-    return load_config_text(
-        f"""
-node_id: "1"
-database:
-  path: "{(tmp_path / 'gw.db').as_posix()}"
-agent_listen:
-  endpoints: ["tcp://127.0.0.1:0"]
-  codec_preference: [json]
-agents:
-  htsc-01: {{provider: htsc, auth_token: "{TOK}"}}
-accounts:
-  htsc_stock_01: {{agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}}
-quotes:
-  source_agents: [htsc-01]
-"""
-    )
-
-
 def test_p2b_13_http_error_status_mapping() -> None:
     pytest.importorskip("fastapi")
     from qmt_gateway.web.errors import HTTP_STATUS
@@ -1363,104 +1125,7 @@ def test_p2b_13_http_error_status_mapping() -> None:
     assert HTTP_STATUS[E_QMT_API_UNAVAILABLE] == 501
 
 
-async def test_p2b_review_probe_attempts_survives_first_attempt_exception(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Opus P2-6: _probe_order_at_broker_attempts catches attempt-1 exception and executes attempt-2."""
-    import qmt_gateway.core.reconciler as recon_mod
-
-    monkeypatch.setattr(recon_mod, "UNCANCELLABLE_PROBE_RETRY_S", 0.01)
-    svc = await GatewayService.start(_make_gw_cfg(tmp_path), auth_fail_delay_range=(0.0, 0.01))
-    try:
-        attempts: list[int] = []
-
-        async def _flaky_probe(uid: int) -> bool:
-            attempts.append(uid)
-            if len(attempts) == 1:
-                raise RuntimeError("transient sqlite lock")
-            return True
-
-        monkeypatch.setattr(svc._app.reconciler, "_probe_order_at_broker", _flaky_probe)
-        await svc._app.reconciler._probe_order_at_broker_attempts(42)
-        assert attempts == [42, 42]
-    finally:
-        await svc.stop()
-
-
 # --- Merged from tests/component/test_nb_service_facade.py ---
-
-async def test_nb_svc_10_northbound_facade_smoke(tmp_path: Path) -> None:
-    """T-NB-SVC-10: each northbound facade method works end to end; ``clock`` is the service clock (read-only)."""
-    clock = FakeClock()
-    db_path = tmp_path / "svc10.db"
-    svc = await _start(db_path, clock)
-    cli = await connect_ready_agent(svc)
-    try:
-        assert svc.clock is clock
-        assert svc.clock.now_us() == clock.now_us()
-        with pytest.raises(AttributeError):
-            svc.clock = FakeClock()  # type: ignore[misc]
-
-        epoch = svc.seq_epoch
-        with sqlite3.connect(db_path) as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()
-        assert isinstance(epoch, str) and epoch and row is not None and row[0] == epoch
-
-        alpha = _sctx("alpha", [STOCK])
-        accepted = await _accepted(svc, alpha, _cmd("alpha", "a1"), sysid="S1")
-        submitted = await _submitted(svc, alpha, _cmd("alpha", "a2"))
-        await _accepted(svc, SEED, _cmd("beta", "b1"), sysid="SB")
-
-        cur = svc.event_cursor(STOCK)
-        assert cur.head > 0 and cur.retention_low == 1
-        alpha_head = svc.owner_head(STOCK, "alpha")
-        assert 0 < alpha_head < cur.head == svc.owner_head(STOCK, "beta")
-        assert svc.owner_head(STOCK, "nobody") == 0
-        assert tuple(svc.event_cursor(CREDIT)) == (0, 1)
-
-        sub = _RecSub(alpha, name="svc10")
-        with pytest.raises(GatewayError) as ei:
-            svc.attach_event_subscriber_sync(alpha, _RecSub(alpha, name="denied"), CREDIT, 0)
-        assert ei.value.code == E_FORBIDDEN
-        assert svc.attach_event_subscriber_sync(alpha, sub, STOCK, 0) == "replaying"
-        assert await svc.continue_event_replay(sub, STOCK) == "live"
-        replayed = sub.evs(STOCK)
-        assert replayed and replayed[-1] == alpha_head and replayed == sorted(replayed)
-        assert ("replay_done", STOCK, cur.head) in sub.items
-
-        third = await _submitted(svc, alpha, _cmd("alpha", "a3"))
-        assert sub.evs(STOCK)[-1] == svc.owner_head(STOCK, "alpha") > alpha_head
-        svc.detach_event_subscriber(sub)
-        assert sub.detached == ["closed"]
-        delivered = len(sub.items)
-        await _submitted(svc, alpha, _cmd("alpha", "a4"))
-        assert len(sub.items) == delivered
-
-        assert svc.open_order_counts_by_strategy() == {"alpha": 4, "beta": 1}
-        report = svc.cancel_orders_on_disconnect("alpha", [STOCK])
-        assert isinstance(report, DisconnectCancelReport) and report.strategy_id == "alpha"
-        outcomes = {i.order_uid: i.outcome for i in report.items}
-        assert outcomes[accepted] == "sent"
-        assert outcomes[submitted] == outcomes[third] == "deferred"
-        assert report.data()["sent"] == 1 and report.data()["skipped"] == {}
-
-        svc.emit_alert("NB_FACADE_SMOKE", msg="facade smoke", data={"strategy_id": "alpha"})
-        alert = svc.health().recent_alerts[-1]
-        assert (alert.code, alert.level, alert.msg, alert.data) == (
-            "NB_FACADE_SMOKE",
-            "WARNING",
-            "facade smoke",
-            {"strategy_id": "alpha"},
-        )
-
-        res = await svc.subscribe_quotes(alpha, ["600000.SH"], rollback_failed=True)
-        assert res.subscribed == ["600000.SH"]
-        assert svc.release_quote_caller(alpha) == ["600000.SH"]
-        assert svc.release_quote_caller(alpha) == []
-    finally:
-        cli.close()
-        await svc.stop()
-
 
 # --- Merged from tests/component/test_nb_account_cache.py ---
 

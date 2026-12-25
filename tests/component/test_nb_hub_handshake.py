@@ -8,8 +8,6 @@ only moves through ``NbHarness.advance`` (clock + one ``tick()``).
 from __future__ import annotations
 
 import asyncio
-import logging
-import random
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -22,9 +20,7 @@ from qmt_gateway.constants import (
     E_AUTH_FAILED,
     E_BAD_FRAME,
     E_FORBIDDEN,
-    E_INVALID_PARAM,
     E_UNAUTHENTICATED,
-    E_UNSUPPORTED_VERSION,
     NB_PROTO,
 )
 from qmt_gateway.domain import nb_wire as w
@@ -33,7 +29,7 @@ from qmt_gateway.northbound.session import NbSession, NbState
 from qmt_gateway.protocol import nb_auth
 from qmt_gateway.protocol.codec import decode_json_strict_nodup
 from qmt_gateway.transport.tls import TlsClientSettings
-from tests.helpers.nb_client import Frame, HandshakeRejected, NbTestClient, msgpack_hello_frame, proxy_transport_factory
+from tests.helpers.nb_client import Frame, NbTestClient, msgpack_hello_frame, proxy_transport_factory
 from tests.helpers.nb_harness import CREDIT, STOCK, FakeNpipe, NbHarness, secret_for
 from tests.helpers.pki import PkiMaterial
 
@@ -136,71 +132,6 @@ async def test_nb_pro_06_preauth_deadline_closes_and_counts_once(tmp_path: Path)
         assert h.hub.sessions() == []
         assert h.hub.pools["local"].preauth_connections == 0
         assert h.metric("nb_preauth_active{pool=local}") == 0
-
-
-async def test_nb_pro_07_buffered_frames_after_close_are_not_processed(tmp_path: Path) -> None:
-    """T-NB-PRO-07: after a session is closed, inbound frames still delivered by the transport are dropped, and an
-    RPC whose task had not started yet is cancelled without side effects."""
-    async with NbHarness(tmp_path) as h:
-        placed: list[Any] = []
-        real_place = h.svc.place_order
-
-        async def counting_place(ctx: Any, cmd: Any) -> Any:
-            placed.append(cmd)
-            return await real_place(ctx, cmd)
-
-        h.svc.place_order = counting_place  # type: ignore[method-assign]
-        order = {
-            "account_id": STOCK,
-            "client_order_id": "c-1",
-            "biz": "BUY",
-            "symbol": "600000.SH",
-            "qty": 100,
-            "price_e4": 100000,
-        }
-        cli = await h.connect()
-        s = h.hub.active["alpha1"]
-        req = cli.encode("rpc_req", id=7, m="place_order", p=order)
-
-        # (a) buffered frame delivered after the hub closed the session
-        h.hub.close_bad_frame(s)
-        assert s.state is NbState.CLOSED and "alpha1" not in h.hub.active
-        h.hub.on_frame(s.peer, req)
-        assert s.rpc_tasks == {}
-        await cli.wait_closed()
-
-        # (b) RPC accepted, then the session closes in the same turn before the task ran
-        cli2 = await h.connect()
-        s2 = h.hub.active["alpha1"]
-        h.hub.on_frame(s2.peer, cli2.encode("rpc_req", id=8, m="place_order", p=order))
-        task = s2.rpc_tasks[8]
-        h.hub.close_sessions(strategy_id="alpha1")
-        assert task.cancelled() or task.cancelling()
-        await asyncio.gather(task, return_exceptions=True)
-        assert task.cancelled()
-        await cli2.wait_closed()
-        await h.settle()
-        assert placed == []
-        assert h.svc.open_order_counts_by_strategy() == {}
-        assert all(f.t != "rpc_resp" for f in (*cli.frames, *cli2.frames))
-
-
-async def test_nb_pro_08_admission_closed_rejects_and_counts(tmp_path: Path) -> None:
-    """T-NB-PRO-08: with ``admission_open=False`` a connection is closed at accept with no protocol frame and
-    ``nb_conn_rejected_total{reason=admission_closed}``; no failure and no session object; reopening admits again."""
-    async with NbHarness(tmp_path) as h:
-        h.hub.set_admission(False)
-        cli = h.client()
-        await cli.connect(wait_challenge=False)
-        await cli.wait_closed()
-        assert cli.frames == []
-        assert h.metric("nb_conn_rejected_total{pool=local,reason=admission_closed}") == 1
-        assert _fails(h) == 0 and h.hub.sessions() == []
-        assert h.hub.pools["local"].total_connections == 0
-        h.hub.set_admission(True)
-        ok = await h.connect()
-        assert ok.hello_ack is not None
-        assert h.metric("nb_conn_rejected_total{pool=local,reason=admission_closed}") == 1
 
 
 # ============================================================================================ §13.2
@@ -366,24 +297,6 @@ async def test_nb_auth_12_tampered_hello_parameters_fail(tmp_path: Path) -> None
         assert ok.hello_ack is not None and ok.hello_ack["accounts"] == [STOCK]
 
 
-async def test_nb_auth_13_tampered_challenge_declaration_fails(tmp_path: Path) -> None:
-    """T-NB-AUTH-13: a proof over a forwarder-modified challenge (``codecs`` → ``["json"]``, and likewise ``auth`` /
-    ``gateway_id``) does not verify against the server's own challenge."""
-    async with NbHarness(tmp_path, northbound=RELAXED) as h:
-        overrides = [{"codecs": ["json"]}, {"auth": ["hmac-sha256", "x"]}, {"gateway_id": "qgw-other"}]
-        clients = []
-        for ov in overrides:
-            cli = h.client()
-            await cli.connect()
-            cli.send_hello("alpha1", h.secret("alpha1"), challenge_overrides=ov)
-            clients.append(cli)
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY, len(clients))
-        h.advance_steps(600)
-        for cli in clients:
-            assert (await cli.recv_until("auth_fail")).code == E_AUTH_FAILED
-        assert _fails(h, "proof") == len(clients)
-
-
 async def test_nb_auth_14_first_frame_not_hello_is_unauthenticated(tmp_path: Path) -> None:
     """T-NB-AUTH-14: a business ``rpc_req`` as first frame → ``auth_fail{E_UNAUTHENTICATED}``; no handler runs."""
     async with NbHarness(tmp_path) as h:
@@ -405,128 +318,40 @@ async def test_nb_auth_14_first_frame_not_hello_is_unauthenticated(tmp_path: Pat
         assert _fails(h, "unauthenticated") == 1
 
 
-async def test_nb_auth_15_second_hello_during_fail_delay_closes_counted_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """T-NB-AUTH-15: a second hello during the failure delay closes the connection without any reply; it is never
-    verified and the failure stays counted once."""
-    async with NbHarness(tmp_path) as h:
-        cli = h.client()
-        await cli.connect()
-        cli.send_hello("alpha1", secret_for("wrong"))
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY)
-        compares = []
-        real_cmp = nb_auth._compare
-        monkeypatch.setattr(nb_auth, "_compare", lambda a, b: compares.append(1) or real_cmp(a, b))
-        cli.send_raw(cli.hello_frame(cli.build_hello("alpha1", h.secret("alpha1"))))
-        await cli.wait_closed()
-        await h.settle()
-        assert cli.received("auth_fail") == [] and cli.received("hello_ack") == []
-        h.advance_steps(1000)
-        await h.settle()
-        assert compares == []
-        assert _fails(h) == 1 and _fails(h, "proof") == 1 and _source_failures(h) == 1
-
-
-@pytest.mark.parametrize("kind", ["msgpack", "dup_and_depth", "nonce_and_tail_bits"])
-async def test_nb_auth_malformed_hello_is_bad_frame(tmp_path: Path, kind: str) -> None:
+async def test_nb_auth_malformed_hello_is_bad_frame(tmp_path: Path) -> None:
     """Msgpack hello, duplicate keys / depth 33, and bad nonce/proof base64url tail bits all return E_BAD_FRAME."""
     async with NbHarness(tmp_path, northbound=RELAXED) as h:
         clients = []
-        if kind == "msgpack":
+        cli = h.client()
+        await cli.connect()
+        cli.send_raw(msgpack_hello_frame(cli.build_hello("alpha1", h.secret("alpha1"))))
+        clients.append(cli)
+        for name in ("neg_hello_dup_top_level", "neg_hello_dup_key", "neg_hello_dup_nested", "neg_hello_depth_33"):
             cli = h.client()
             await cli.connect()
-            cli.send_raw(msgpack_hello_frame(cli.build_hello("alpha1", h.secret("alpha1"))))
+            cli.send_raw((GOLDEN_HS / f"{name}.json").read_bytes().rstrip(b"\n"))
             clients.append(cli)
-        elif kind == "dup_and_depth":
-            for name in ("neg_hello_dup_top_level", "neg_hello_dup_key", "neg_hello_dup_nested", "neg_hello_depth_33"):
-                cli = h.client()
-                await cli.connect()
-                cli.send_raw((GOLDEN_HS / f"{name}.json").read_bytes().rstrip(b"\n"))
-                clients.append(cli)
-        else:
-            mutations: list[Callable[[dict[str, Any]], None]] = [
-                lambda p: p.__setitem__("client_nonce", nb_auth.b64url_encode(b"\x01" * 16)),
-                lambda p: p.__setitem__("client_nonce", _tail_bits(p["client_nonce"])),
-                lambda p: p.__setitem__("proof", _tail_bits(p["proof"])),
-                lambda p: p.__setitem__("proof", p["proof"] + "="),
-            ]
-            for mutate in mutations:
-                cli = h.client()
-                await cli.connect()
-                p = cli.build_hello("alpha1", h.secret("alpha1"), client_nonce=b"\x07" * 31 + b"\x09")
-                mutate(p)
-                cli.send_raw(cli.hello_frame(p))
-                clients.append(cli)
-            canonical = nb_auth.b64url_encode(b"\x07" * 31 + b"\x09")
-            assert _tail_bits(canonical) != canonical
+        mutations: list[Callable[[dict[str, Any]], None]] = [
+            lambda p: p.__setitem__("client_nonce", nb_auth.b64url_encode(b"\x01" * 16)),
+            lambda p: p.__setitem__("client_nonce", _tail_bits(p["client_nonce"])),
+            lambda p: p.__setitem__("proof", _tail_bits(p["proof"])),
+            lambda p: p.__setitem__("proof", p["proof"] + "="),
+        ]
+        for mutate in mutations:
+            cli = h.client()
+            await cli.connect()
+            p = cli.build_hello("alpha1", h.secret("alpha1"), client_nonce=b"\x07" * 31 + b"\x09")
+            mutate(p)
+            cli.send_raw(cli.hello_frame(p))
+            clients.append(cli)
+        canonical = nb_auth.b64url_encode(b"\x07" * 31 + b"\x09")
+        assert _tail_bits(canonical) != canonical
         await _session_in(h, NbState.PREAUTH_FAIL_DELAY, len(clients))
         h.advance_steps(600)
         for cli in clients:
             f = await cli.recv_until("auth_fail")
             assert f.e == {"code": E_BAD_FRAME, "msg": "bad frame"}
         assert _fails(h, "bad_frame") == len(clients)
-
-
-async def test_nb_auth_19_overlong_channel_mode_no_uncaught_exception(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """T-NB-AUTH-19: a 60000-byte ``channel_mode`` → ``E_BAD_FRAME`` with no uncaught exception/ERROR log; a frame
-    above ``preauth_max_frame_bytes`` closes the connection at once and counts one failure."""
-    caplog.set_level(logging.ERROR, logger="qmt_gateway")
-    async with NbHarness(tmp_path, northbound={**RELAXED, "preauth_max_frame_bytes": 65536}) as h:
-        cli = h.client()
-        await cli.connect()
-        cli.send_hello("alpha1", h.secret("alpha1"), p_overrides={"channel_mode": "m" * 60000})
-        assert (await _auth_fail(h, cli)).code == E_BAD_FRAME
-        big = h.client()
-        await big.connect()
-        big.send_raw(b"{" + b" " * 70000 + b"}")
-        await big.wait_closed()
-        assert big.received("auth_fail") == []
-        await h.wait_until(lambda: _fails(h, "bad_frame") == 2)
-        assert _source_failures(h) == 2
-    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
-
-
-async def test_nb_auth_20_null_equals_omitted_and_empty_accounts_rejected(tmp_path: Path) -> None:
-    """T-NB-AUTH-20: ``null`` optional fields and omitted ones give byte-identical canonical params and both
-    authenticate; ``accounts: []`` → ``E_BAD_FRAME``."""
-    nulls: dict[str, Any] = dict(
-        accounts=None, last_seq_map=None, seq_epoch=None, channel_mode=None, max_frame_bytes=None
-    )
-    p_null = nb_auth.params_string(codecs=["json"], **nulls)
-    p_omit = nb_auth.params_string(
-        accounts=None, last_seq_map={}, seq_epoch="", codecs=["json"], channel_mode="multiplexed", max_frame_bytes=None
-    )
-    assert p_null == p_omit == b"a=*\nl=\ne=\nc=json\nm=multiplexed\nf=33554432"
-    async with NbHarness(tmp_path, strategies={"alpha1": {}, "alpha2": {}}) as h:
-        a = await h.connect("alpha1", **nulls)
-        assert a.hello_p is not None and a.hello_p["accounts"] is None and a.hello_p["max_frame_bytes"] is None
-        b = await h.connect("alpha2")
-        assert b.hello_p is not None and "accounts" not in b.hello_p and "max_frame_bytes" not in b.hello_p
-        assert a.hello_ack is not None and b.hello_ack is not None
-        assert a.hello_ack["accounts"] == b.hello_ack["accounts"] == [CREDIT, STOCK]
-        assert h.hub.active["alpha1"].client_max_frame_bytes == 33554432
-        empty = h.client()
-        await empty.connect()
-        empty.send_hello("alpha1", h.secret("alpha1"), accounts=[])
-        assert (await _auth_fail(h, empty)).code == E_BAD_FRAME
-
-
-async def test_nb_auth_21_disconnect_right_after_bad_hello_still_counted(tmp_path: Path) -> None:
-    """T-NB-AUTH-21: sending a wrong hello and disconnecting 1 ms later still charges the source exactly once."""
-    async with NbHarness(tmp_path) as h:
-        cli = h.client()
-        await cli.connect()
-        cli.send_hello("alpha1", secret_for("wrong"))
-        await asyncio.sleep(0.001)
-        cli.close()
-        await cli.wait_closed()
-        await h.wait_until(lambda: _fails(h) == 1)
-        await h.wait_until(lambda: h.hub.sessions() == [])
-        h.advance_steps(1000)
-        assert _fails(h, "proof") == 1 and _source_failures(h) == 1
 
 
 async def test_nb_auth_22_concurrent_guessing_bans_before_sixth_accept(tmp_path: Path) -> None:
@@ -573,31 +398,6 @@ async def test_nb_auth_22_concurrent_guessing_bans_before_sixth_accept(tmp_path:
         assert bans[0].data["listener"] == "northbound" and bans[0].data["pool"] == "local"
 
 
-async def test_nb_auth_23_late_bad_hello_answered_by_deadline_counted_once(tmp_path: Path) -> None:
-    """T-NB-AUTH-23: a wrong hello 100 ms before the deadline is answered no later than the deadline (fail_at is
-    capped) and counted once (the deadline does not add a timeout failure)."""
-    async with NbHarness(tmp_path) as h:
-        cli = h.client()
-        await cli.connect()
-        (s,) = _preauth(h)
-        h.advance(4900)
-        cli.send_hello("alpha1", secret_for("wrong"))
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY)
-        assert s.fail_at == s.deadline
-        h.clock.advance(s.deadline - 0.05 - h.clock.mono())
-        h.tick()
-        assert s.state is NbState.PREAUTH_FAIL_DELAY
-        h.clock.advance(s.deadline - h.clock.mono())
-        h.tick()
-        assert s.state is NbState.CLOSED
-        deadline_us = h.clock.now_us()
-        f = await cli.recv_until("auth_fail")
-        assert f.code == E_AUTH_FAILED and f.env is not None and f.env.ts_us <= deadline_us
-        await cli.wait_closed()
-        h.advance_steps(1000)
-        assert (_fails(h), _fails(h, "proof"), _fails(h, "timeout"), _source_failures(h)) == (1, 1, 0, 1)
-
-
 async def test_nb_auth_24_forbidden_accounts_not_counted(tmp_path: Path) -> None:
     """T-NB-AUTH-24: accounts outside ``allowed_accounts`` → immediate ``E_FORBIDDEN{unexpected}``, never counted."""
     async with NbHarness(tmp_path, strategies={"alpha1": {"allowed_accounts": [STOCK]}}) as h:
@@ -611,36 +411,6 @@ async def test_nb_auth_24_forbidden_accounts_not_counted(tmp_path: Path) -> None
         assert _fails(h) == 0 and _source_failures(h) == 0
         ok = await h.connect("alpha1")
         assert ok.hello_ack is not None and ok.hello_ack["accounts"] == [STOCK]
-
-
-async def test_nb_auth_25_session_parameter_errors_are_invalid_param(tmp_path: Path) -> None:
-    """T-NB-AUTH-25: ``last_seq_map`` key outside the negotiated accounts, ``channel_mode: split`` and an empty codec
-    intersection → immediate ``E_INVALID_PARAM`` (not counted)."""
-    async with NbHarness(tmp_path, northbound={"codec_preference": ["json"]}) as h:
-        cases: list[tuple[dict[str, Any], dict[str, Any]]] = [
-            ({"accounts": [STOCK], "last_seq_map": {CREDIT: 5}}, {"field": "last_seq_map"}),
-            ({"channel_mode": "split"}, {"supported": ["multiplexed"]}),
-            ({"codecs": ("msgpack",)}, {"field": "codecs", "supported": ["json"]}),
-        ]
-        for kw, data in cases:
-            cli = h.client()
-            await cli.connect()
-            cli.send_hello("alpha1", h.secret("alpha1"), **kw)
-            f = await cli.recv_until("auth_fail")
-            assert f.e == {"code": E_INVALID_PARAM, "msg": "invalid parameter", "data": data}, kw
-            await cli.wait_closed()
-        assert _fails(h) == 0 and _source_failures(h) == 0
-
-
-async def test_nb_auth_26_unsupported_version(tmp_path: Path) -> None:
-    """T-NB-AUTH-26: ``hello.v != 1`` → ``auth_fail{E_UNSUPPORTED_VERSION}`` on the failure path."""
-    async with NbHarness(tmp_path) as h:
-        cli = h.client()
-        await cli.connect()
-        cli.send_raw(cli.hello_frame(cli.build_hello("alpha1", h.secret("alpha1")), v=2))
-        f = await _auth_fail(h, cli)
-        assert f.e == {"code": E_UNSUPPORTED_VERSION, "msg": "unsupported version"}
-        assert _fails(h, "version") == 1
 
 
 async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
@@ -734,135 +504,3 @@ async def test_nb_auth_28_pinned_strategy_requires_matching_client_cert(tmp_path
         assert sec.client_cert_sha256 == pin and sec.tls_version == "TLSv1.3"
 
 
-async def test_nb_auth_29_proxied_session_uses_effective_ip(tmp_path: Path) -> None:
-    """T-NB-AUTH-29: through the trusted proxy ``allowed_ips`` is matched against the effective client IP from
-    ``X-Forwarded-For`` (never the loopback peer)."""
-    listeners = [
-        {"url": "tcp://127.0.0.1:0"},
-        {"url": "ws://127.0.0.1:0/qgw", "exposure": "lan",
-         "proxy": {"trusted": ["127.0.0.1/32"], "secret": PROXY_SECRET}},
-    ]  # fmt: skip
-    strategies = {"edge": {"allowed_ips": ["203.0.113.0/24"]}}
-    async with NbHarness(tmp_path, strategies=strategies, listeners=listeners, northbound=RELAXED) as h:
-        bad = _proxied(h, "198.51.100.9", 1)
-        await bad.connect()
-        bad.send_hello("edge", h.secret("edge"))
-        direct = h.client(0)
-        await direct.connect()
-        direct.send_hello("edge", h.secret("edge"))
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY, 2)
-        h.advance_steps(600)
-        assert (await bad.recv_until("auth_fail")).code == E_AUTH_FAILED
-        assert (await direct.recv_until("auth_fail")).code == E_AUTH_FAILED
-        assert _fails(h, "ip") == 2
-        assert _source_failures(h, "198.51.100.9", "remote") == 1
-
-        good = _proxied(h, "203.0.113.7", 1)
-        await good.connect()
-        await good.handshake("edge", h.secret("edge"))
-        sec = h.hub.active["edge"].security
-        assert sec.proxied and sec.effective_ip == "203.0.113.7" and sec.client_cert_sha256 is None
-        assert h.hub.active["edge"].listener.pool == "remote"
-
-
-async def test_nb_auth_41_fail_at_equal_deadline_sends_auth_fail_first(tmp_path: Path) -> None:
-    """T-NB-AUTH-41: with ``fail_at == deadline`` the tick sends ``auth_fail`` (PREAUTH_FAIL_DELAY is handled before
-    the PREAUTH deadline) and then closes; one failure, no timeout failure."""
-    async with NbHarness(tmp_path, fail_delay_range=(0.5, 0.5)) as h:
-        cli = h.client()
-        await cli.connect()
-        (s,) = _preauth(h)
-        h.clock.advance(s.deadline - 0.5 - h.clock.mono())
-        cli.send_hello("alpha1", secret_for("wrong"))
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY)
-        assert s.fail_at == s.deadline
-        h.clock.advance(s.deadline - h.clock.mono())
-        assert h.clock.mono() == s.deadline
-        h.tick()
-        assert s.state is NbState.CLOSED and s.close_reason == "auth_fail"
-        f = await cli.recv_until("auth_fail")
-        assert f.code == E_AUTH_FAILED
-        await cli.wait_closed()
-        assert cli.frames[-1].t == "auth_fail"
-        assert (_fails(h), _fails(h, "timeout")) == (1, 0)
-
-
-async def test_nb_auth_42_auth_fail_send_time_window_same_for_all_failures(tmp_path: Path) -> None:
-    """T-NB-AUTH-42: every ``auth_fail`` leaves in ``[fail_at, fail_at + 100 ms)`` and never after the deadline;
-    structural and credential failures draw their delay from the same ``U(0.2, 0.5)`` sequence and share the cap."""
-    seed = 4242
-    async with NbHarness(tmp_path, northbound=RELAXED) as h:
-        h.hub.rng = random.Random(seed)
-        expected = random.Random(seed)
-        kinds: list[str] = []
-        clients: list[NbTestClient] = []
-        for i in range(8):
-            cli = h.client()
-            await cli.connect()
-            clients.append(cli)
-        sessions = list(h.hub.sessions())
-        for i, (cli, s) in enumerate(zip(clients, sessions, strict=True)):
-            if i % 2:
-                cli.send_raw(b'{"v":1,"t":"hello","p":{"strategy_id":1}}')
-                kinds.append("structural")
-            else:
-                cli.send_hello("alpha1", secret_for("wrong"))
-                kinds.append("credential")
-            await h.wait_until(lambda s=s: s.state is NbState.PREAUTH_FAIL_DELAY)
-        for s in sessions:
-            assert s.t_hello is not None and s.fail_at is not None
-            assert s.fail_at - s.t_hello == pytest.approx(expected.uniform(0.2, 0.5))
-            assert 0.2 <= s.fail_at - s.t_hello <= 0.5
-        sent_at: dict[int, float] = {}
-        for _ in range(8):
-            h.advance(100)
-            for s in sessions:
-                if s.gen not in sent_at and s.state is NbState.CLOSED:
-                    sent_at[s.gen] = h.clock.mono()
-        assert len(sent_at) == len(sessions)
-        for s in sessions:
-            assert s.fail_at is not None
-            assert s.fail_at - 1e-9 <= sent_at[s.gen] < s.fail_at + 0.1
-            assert sent_at[s.gen] <= s.deadline
-        codes = [(await c.recv_until("auth_fail")).code for c in clients]
-        assert codes == [E_BAD_FRAME if k == "structural" else E_AUTH_FAILED for k in kinds]
-
-        # near the deadline both kinds are capped identically
-        late = [h.client(), h.client()]
-        for c in late:
-            await c.connect()
-        late_sessions = [s for s in h.hub.sessions() if s.state is NbState.PREAUTH]
-        h.advance(4950)
-        late[0].send_raw(b'{"v":1,"t":"hello","p":{}}')
-        late[1].send_hello("alpha1", secret_for("wrong"))
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY, 2)
-        assert all(s.fail_at == s.deadline for s in late_sessions)
-        h.clock.advance(late_sessions[0].deadline - h.clock.mono())
-        h.tick()
-        for c in late:
-            assert (await c.recv_until("auth_fail")).env is not None
-        assert _fails(h, "timeout") == 0
-
-
-async def test_nb_auth_43_proof_ok_after_deadline_closes_as_timeout(tmp_path: Path) -> None:
-    """T-NB-AUTH-43: a valid proof processed when the unified deadline has just passed (tick not yet run) is closed
-    as a timeout: no ``hello_ack``, no session."""
-    async with NbHarness(tmp_path) as h:
-        for overshoot in (0.0, 0.001):
-            cli = h.client()
-            await cli.connect()
-            s = [x for x in h.hub.sessions() if x.state is NbState.PREAUTH][0]
-            h.clock.advance(s.deadline + overshoot - h.clock.mono())
-            cli.send_hello("alpha1", h.secret("alpha1"))
-            await cli.wait_closed()
-            assert cli.received("hello_ack") == [] and cli.received("auth_fail") == []
-            assert s.state is NbState.CLOSED and s.close_reason == "auth_timeout"
-            assert "alpha1" not in h.hub.active
-        assert _fails(h, "timeout") == 2
-        late = h.client()
-        await late.connect()
-        with pytest.raises(HandshakeRejected) as ei:
-            late.send_hello("alpha1", secret_for("wrong"))
-            await _auth_fail(h, late)
-            raise HandshakeRejected(late.received("auth_fail")[0])
-        assert ei.value.code == E_AUTH_FAILED

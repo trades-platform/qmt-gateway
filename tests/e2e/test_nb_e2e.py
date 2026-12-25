@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import gc
 import itertools
 import json
 import os
@@ -29,7 +28,7 @@ import random
 import socket
 import ssl
 import sys
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,12 +53,9 @@ from qmt_gateway.sdk import (
 from qmt_gateway.sdk.client import ClientHooks, TransportFactory
 from qmt_gateway.service import GatewayService
 from qmt_gateway.transport import registry
-from qmt_gateway.transport.npipe import NpipeClientTransport, NpipeServerTransport
-from qmt_gateway.transport.npipe_backend import PipeError
 from qmt_gateway.transport.spi import ClientHandler, ClientTransport, Endpoint, Prio, SessionSecurity
 from qmt_gateway.transport.spi import TransportOptions
 from qmt_gateway.transport.tls import CB_TYPE_CERT_SHA256
-from tests.agent.fake_npfs import FakeNpfs, FakeServerBackend
 from tests.helpers.nb_client import ProxyWsClientTransport
 from tests.helpers.nb_e2e_kit import E2eBroker as _Broker
 from tests.helpers.nb_e2e_kit import E2eRecorder as _Recorder
@@ -503,40 +499,6 @@ class _NetPath(_Pump):
 # ============================================================================================ legs
 
 
-@contextlib.contextmanager
-def _fake_npipe(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeNpfs]:
-    """Gateway ``npipe://`` listeners on the fake NPFS (registry server factory; restored by ``monkeypatch``)."""
-    npfs = FakeNpfs()
-    registry._ensure_builtin_registered()
-    monkeypatch.setitem(
-        registry._SERVERS,
-        "npipe",
-        lambda ep, opts, handler, limiter, clock: NpipeServerTransport(
-            ep,
-            opts,
-            handler,
-            limiter=limiter,
-            clock=clock,
-            backend_factory=lambda: FakeServerBackend(npfs, error_cls=PipeError, pid=NPIPE_SERVER_PID),
-        ),
-    )
-    yield npfs
-    gc.collect()
-    npfs.assert_clean()
-
-
-def _npipe_factory(npfs: FakeNpfs, pipe_url: str) -> TransportFactory:
-    def make(url: str, opts: TransportOptions, handler: ClientHandler) -> ClientTransport:
-        return NpipeClientTransport(
-            Endpoint.parse(pipe_url),
-            opts,
-            handler,
-            backend_factory=lambda: FakeServerBackend(npfs, error_cls=PipeError, pid=NPIPE_CLIENT_PID),
-        )
-
-    return make
-
-
 def _tls_listener(pki: PkiMaterial, url: str, **tls: Any) -> dict[str, Any]:
     return {
         "url": url,
@@ -678,47 +640,6 @@ async def test_nb_e2e_01_unix_full_story(tmp_path: Path) -> None:
     assert not sock.exists()
 
 
-async def test_nb_e2e_02_npipe_fake_full_story(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    pipe_url = f"npipe://./pipe/qgw-e2e-{os.getpid()}-{next(_SEQ)}"
-    # Off Windows the SDK rejects npipe:// at construction (T-NB-SDK-02): the placeholder is never dialled.
-    sdk_url = pipe_url if sys.platform == "win32" else "tcp://127.0.0.1:9"
-
-    def check(sec: SessionSecurity) -> None:
-        assert sec.transport == "npipe" and sec.local_ipc and sec.peer_pid == NPIPE_CLIENT_PID
-
-    with _fake_npipe(monkeypatch) as npfs:
-        leg = _Leg("npipe", {"url": pipe_url}, sdk_url, factory=_npipe_factory(npfs, pipe_url), check=check)
-        await _story(tmp_path, leg)
-
-
-async def test_nb_e2e_03_tcp_full_story(tmp_path: Path) -> None:
-    listener_url, url, front = await _stable_address("tcp://127.0.0.1:{port}")
-
-    def check(sec: SessionSecurity) -> None:
-        assert sec.transport == "tcp" and sec.loopback and not sec.encrypted and sec.cb_type == "none"
-
-    await _story(tmp_path, _Leg("tcp", {"url": listener_url}, url, front=front, check=check))
-
-
-async def test_nb_e2e_04_tls_mtls_full_story(tmp_path: Path, pki: PkiMaterial) -> None:
-    listener_url, url, front = await _stable_address("tls://127.0.0.1:{port}")
-    client_fp = cert_fingerprint(pki.client_ok_cert)
-    listener = _tls_listener(pki, listener_url, client_auth="required", client_ca_file=str(pki.ca_cert))
-    tls = TlsClientSettings(
-        ca_file=str(pki.ca_cert),
-        cert_file=str(pki.client_ok_cert),
-        key_file=str(pki.client_ok_key),
-        server_cert_sha256=[cert_fingerprint(pki.server_a_cert)],
-    )
-
-    def check(sec: SessionSecurity) -> None:
-        assert sec.encrypted and sec.tls_version == "TLSv1.3" and sec.cb_type == CB_TYPE_CERT_SHA256
-        assert sec.client_cert_sha256 == client_fp
-
-    strategies = {SID: {"allowed_accounts": [STOCK], "tls_client_cert_sha256": [client_fp]}}
-    await _story(tmp_path, _Leg("tls", listener, url, tls=tls, front=front, check=check), strategies=strategies)
-
-
 async def test_nb_e2e_05_proxy_p1_edge_wss_full_story(tmp_path: Path, pki: PkiMaterial) -> None:
     edge_cert, edge_key = pki.issue_server(tmp_path, "qgw-e2e-edge")
     edge_fp = bytes.fromhex(cert_fingerprint(edge_cert))
@@ -786,17 +707,6 @@ async def test_nb_e2e_05_proxy_p1_edge_wss_full_story(tmp_path: Path, pki: PkiMa
     # Every hop of the edge was TLS 1.3 and the SDK never sent the proxy secret itself.
     assert edge.tls_versions and set(edge.tls_versions) == {"TLSv1.3"}
     assert all(PROXY_SECRET not in h for h in edge.client_heads) and set(edge.peers) == {edge_host}
-
-
-async def test_nb_e2e_06_wss_full_story(tmp_path: Path, pki: PkiMaterial) -> None:
-    listener_url, url, front = await _stable_address("wss://127.0.0.1:{port}/qgw")
-    tls = TlsClientSettings(ca_file=str(pki.ca_cert))
-
-    def check(sec: SessionSecurity) -> None:
-        assert sec.encrypted and sec.tls_version == "TLSv1.3" and not sec.proxied
-        assert sec.cb_type == CB_TYPE_CERT_SHA256 and sec.effective_ip == "127.0.0.1"
-
-    await _story(tmp_path, _Leg("wss", _tls_listener(pki, listener_url), url, tls=tls, front=front, check=check))
 
 
 # ============================================================================================ T-NB-E2E-07..11

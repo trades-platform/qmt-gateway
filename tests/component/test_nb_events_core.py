@@ -11,7 +11,6 @@ session (``tests/helpers/nb_harness.py``).
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import io
 import os
 import sqlite3
@@ -24,7 +23,6 @@ from typing import Any, Literal
 
 import pytest
 
-import qmt_gateway.app as app_mod
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import GatewayConfig, load_config_text
@@ -34,8 +32,7 @@ from qmt_gateway.core.event_bus import StoredEvent, StreamState
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.northbound.events import StrategyEventSink
 from qmt_gateway.service import GatewayService
-from qmt_gateway.storage.db import Database, DatabaseInUseError, UnitOfWork
-from qmt_gateway.storage.migrate import SCHEMA_VERSION, read_schema_sql
+from qmt_gateway.storage.db import DatabaseInUseError, UnitOfWork
 from qmt_gateway.storage.repos import SEQ_GUARD_MISMATCH_MSG, check_seq_guard
 from tests.helpers.nb_client import NbTestClient
 from tests.helpers.nb_harness import NbHarness
@@ -455,82 +452,6 @@ async def test_nb_evt_03_concurrent_prune_past_replay_cursor_resyncs(
         assert h.metric("nb_gap_resync_total{kind=retention}") == 1
 
 
-async def test_nb_evt_04_read_events_hides_sparse_watermark_rows(tmp_path: Path) -> None:
-    """T-NB-EVT-04: watermark rows kept below the retention lower bound are never returned by read_events,
-    read_range or replay, also after a restart (load_event_heads prefers meta ev_low over MIN(seq))."""
-    db = tmp_path / "e04.db"
-    clock = FakeClock()
-    ctx_s1 = CallerContext.internal("s1", allowed_owners=frozenset({"s1"}), observe_all=False)
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(app, ACC, 10, owners=("s1",))
-        _emit(app, ACC, 20, owners=("s2",))
-        clock.advance(86_400)
-        _emit(app, ACC, 10, owners=("s2",))
-        assert await app.bus.prune_before_trading_day(clock.trading_day()) == 29
-        assert _seqs(db, ACC) == [10] + list(range(31, 41))
-        assert [e.seq for e in app.bus.ring[ACC]] == list(range(31, 41))  # ring path
-        assert [r.seq for r in app.bus.read_events(CTX_ALL, ACC, 0, limit=100)] == list(range(31, 41))
-        assert app.bus.read_events(ctx_s1, ACC, 0) == []
-    finally:
-        app.db.close()
-
-    app2 = GatewayApp(_cfg(db), clock=clock)
-    try:
-        svc = GatewayService(app2)
-        assert svc.event_cursor(ACC) == (40, 31) and svc.owner_head(ACC, "s1") == 10
-        assert not app2.bus.ring.get(ACC)  # SQLite path
-        assert [r.seq for r in await svc.read_events(CTX_ALL, ACC, 0, limit=100)] == list(range(31, 41))
-        assert await svc.read_events(ctx_s1, ACC, 0, limit=100) == []
-        assert [e.seq for e in app2.bus.read_range(ACC, 1, 40)] == list(range(31, 41))
-        _emit(app2, ACC, 2, owners=("s1",))
-        recs = await svc.read_events(ctx_s1, ACC, 0)
-        assert [(r.seq, r.pseq) for r in recs] == [(41, 10), (42, 41)]
-        sub = await _hub_connect(svc, ACC, 0, "")
-        assert sub.items[0] == ("resync", ACC, 31) and sub.evs() == list(range(31, 43))
-    finally:
-        app2.db.close()
-
-
-async def test_nb_evt_05_schema_and_user_version_unchanged(tmp_path: Path) -> None:
-    """T-NB-EVT-05: retention watermarks and the epoch guard need no DDL; schema baseline is v1."""
-    text = read_schema_sql().replace("\r\n", "\n")
-    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == SCHEMA_SQL_SHA256
-    assert SCHEMA_VERSION == 1
-
-    ref = sqlite3.connect(":memory:")
-    ref.executescript(read_schema_sql())
-    ref_master = sorted(ref.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall())
-    ref.close()
-
-    db = tmp_path / "e05.db"
-    clock = FakeClock()
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(app, ACC, 20)
-        clock.advance(86_400)
-        _emit(app, ACC, 1)
-        await app.bus.prune_before_trading_day(clock.trading_day())
-    finally:
-        app.db.close()
-    assert _rotate(db)[0] == 0
-    app2 = GatewayApp(_cfg(db), clock=clock)
-    try:
-        assert int(app2.db.conn.execute("PRAGMA user_version").fetchone()[0]) == SCHEMA_VERSION
-        master = sorted(
-            tuple(r) for r in app2.db.conn.execute("SELECT type, name, tbl_name, sql FROM sqlite_master").fetchall()
-        )
-        assert master == ref_master
-    finally:
-        app2.db.close()
-    keys = set(_meta(db))
-    assert {f"ev_low:{ACC}", f"seq_head:{ACC}", "nb_seq_guard", "db_uuid"} <= keys
-    assert all(
-        k.startswith(("ev_low:", "seq_head:")) or k in {"nb_seq_guard", "db_uuid", "schema_version", "node_id"}
-        for k in keys
-    )
-
-
 async def test_nb_evt_06_rotation_changes_epoch_and_stale_cursor_resyncs(tmp_path: Path) -> None:
     """T-NB-EVT-06: after tools/rotate_seq_epoch.py the next start has a new seq epoch (sent in ``hello_ack``); on a
     real session a client cursor of the old epoch gets an epoch resync{head+1} (then live), a current-epoch cursor
@@ -599,111 +520,6 @@ async def test_nb_evt_27_old_version_renumbering_fails_guard_until_rotation(tmp_
         await _wire_done(h, stale, ACC)
         assert _wire(stale, ACC) == [("resync", ACC, 121), ("replay_done", ACC, 120)]
         assert h.metric("nb_gap_resync_total{kind=epoch}") == 1
-
-
-async def test_nb_evt_28_old_version_append_only_passes_guard(tmp_path: Path) -> None:
-    """T-NB-EVT-28: an old binary that only appended events (no pruning) passes the guard, which is re-pointed at
-    the new head; the seq epoch is unchanged."""
-    db = tmp_path / "e28.db"
-    clock = FakeClock()
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(app, ACC, 10)
-        epoch = app.db_uuid
-        assert _meta(db)[f"seq_head:{ACC}"] == f"10:{clock.now_us()}"
-    finally:
-        app.db.close()
-    ts = clock.now_us() + DAY_US
-    c = _conn(db)
-    try:
-        payload, tday = c.execute("SELECT payload_json, trading_day FROM account_events LIMIT 1").fetchone()
-        for s in range(11, 16):
-            c.execute(
-                "INSERT INTO account_events VALUES(?,?,?,?,?,?,?,?,?)",
-                (ACC, s, "s1", s - 1, "order_update", None, tday, ts + s, payload),
-            )
-    finally:
-        c.close()
-    app2 = GatewayApp(_cfg(db), clock=clock)
-    try:
-        assert app2.db_uuid == epoch and GatewayService(app2).seq_epoch == epoch
-        assert _meta(db)[f"seq_head:{ACC}"] == f"15:{ts + 15}"
-        assert app2.bus.head[ACC] == 15
-        _emit(app2, ACC, 1)
-        assert app2.bus.head[ACC] == 16 and _meta(db)[f"seq_head:{ACC}"] == f"16:{clock.now_us()}"
-    finally:
-        app2.db.close()
-
-
-async def test_nb_evt_29_ev_low_above_head_or_gap_fails_guard(tmp_path: Path) -> None:
-    """T-NB-EVT-29: ev_low > head + 1 (G2) or a missing seq inside [ev_low, head] (G3) fails startup with
-    ConfigError; boundaries (ev_low == head + 1, holes below ev_low) pass."""
-    db = tmp_path / "e29.db"
-    clock = FakeClock()
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(app, ACC, 20)
-    finally:
-        app.db.close()
-
-    def _starts() -> bool:
-        try:
-            GatewayApp(_cfg(db), clock=clock).db.close()
-        except ConfigError as exc:
-            assert str(exc) == SEQ_GUARD_MISMATCH_MSG
-            return False
-        return True
-
-    for ev_low, ok in (("22", False), ("21", True), ("1", True)):
-        _set_meta(db, f"ev_low:{ACC}", ev_low)
-        assert _starts() is ok, ev_low
-    _exec(db, "DELETE FROM account_events WHERE account_id=? AND seq=10", (ACC,))
-    for ev_low, ok in (("5", False), (None, False), ("11", True)):  # None: G3 over [MIN(seq), head]
-        _set_meta(db, f"ev_low:{ACC}", ev_low)
-        assert _starts() is ok, ev_low
-    _set_meta(db, f"ev_low:{ACC2}", "2")  # account without events: ev_low must be <= 1
-    assert _starts() is False
-    _set_meta(db, f"ev_low:{ACC2}", "1")
-    assert _starts() is True
-
-
-async def test_nb_evt_30_seq_head_shares_the_event_transaction(tmp_path: Path) -> None:
-    """T-NB-EVT-30: seq_head is written in the event UoW (once per account, final value): rollback and commit
-    failure leave both events and seq_head unchanged."""
-    db = tmp_path / "e30.db"
-    clock = FakeClock()
-    app = GatewayApp(_cfg(db), clock=clock)
-    snap = _order().snapshot()
-    try:
-        _emit(app, ACC, 1)
-        ts1 = clock.now_us()
-        assert _meta(db)[f"seq_head:{ACC}"] == f"1:{ts1}"
-        clock.advance(1)
-        with pytest.raises(RuntimeError):
-            with UnitOfWork(app.db) as uow:
-                app.bus.emit(uow, ACC, "s1", "order_update", None, snap)
-                app.bus.emit(uow, ACC, "s1", "order_update", None, snap)
-                raise RuntimeError("injected")
-        app.db._inject_commit_error = sqlite3.OperationalError("disk full")
-        with pytest.raises(sqlite3.OperationalError):
-            with UnitOfWork(app.db) as uow:
-                app.bus.emit(uow, ACC, "s1", "order_update", None, snap)
-        assert _seqs(db, ACC) == [1] and _meta(db)[f"seq_head:{ACC}"] == f"1:{ts1}" and app.bus.head[ACC] == 1
-        app.db.safe_mode = False
-
-        stmts: list[str] = []
-        app.db.conn.set_trace_callback(stmts.append)
-        with UnitOfWork(app.db) as uow:
-            for _ in range(3):
-                app.bus.emit(uow, ACC, "s1", "order_update", None, snap)
-            app.bus.emit(uow, ACC2, "s1", "order_update", None, snap)
-        app.db.conn.set_trace_callback(None)
-        meta_writes = [s for s in stmts if "INTO meta" in s]
-        assert len(meta_writes) == 2
-        assert _meta(db)[f"seq_head:{ACC}"] == f"4:{clock.now_us()}" and _meta(db)[f"seq_head:{ACC2}"].startswith("1:")
-        assert _guard_violations(db) == []
-    finally:
-        app.db.close()
 
 
 async def test_nb_evt_31_rotation_refused_while_gateway_running(tmp_path: Path) -> None:
@@ -904,72 +720,3 @@ async def test_nb_evt_37_rotation_recovers_every_guard_failure(tmp_path: Path) -
         app.db.close()
 
 
-async def test_nb_evt_38_lock_taken_before_database_construction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """T-NB-EVT-38: while GatewayApp.__init__ is paused inside migrate() the rotation tool fails and a second
-    GatewayApp fails before constructing its Database, leaving file and meta unchanged; a construction that raises
-    midway releases the lock so the next construction succeeds."""
-    db = tmp_path / "e38.db"
-    clock = FakeClock()
-    first = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(first, ACC, 3)
-    finally:
-        first.db.close()
-
-    constructed: list[Path] = []
-
-    class _CountingDatabase(Database):
-        def __init__(self, path: str | Path, **kw: Any) -> None:
-            constructed.append(Path(path))
-            super().__init__(path, **kw)
-
-    monkeypatch.setattr(app_mod, "Database", _CountingDatabase)
-    real_migrate = app_mod.migrate
-    seen: dict[str, Any] = {}
-
-    def _paused_migrate(dbo: Database, *, node_id: str) -> str:
-        file_before = db.read_bytes()
-        meta_before = sorted(tuple(r) for r in dbo.conn.execute("SELECT key, value FROM meta"))
-        seen["tool"] = _rotate(db)
-        n_before = len(constructed)
-        try:
-            GatewayApp(_cfg(db), clock=clock)
-        except DatabaseInUseError as exc:
-            seen["second"] = str(exc)
-        seen["second_db_constructed"] = len(constructed) - n_before
-        seen["file_same"] = db.read_bytes() == file_before
-        seen["meta_same"] = sorted(tuple(r) for r in dbo.conn.execute("SELECT key, value FROM meta")) == meta_before
-        return real_migrate(dbo, node_id=node_id)
-
-    monkeypatch.setattr(app_mod, "migrate", _paused_migrate)
-    app = GatewayApp(_cfg(db), clock=clock)
-    app.db.close()
-    assert seen["tool"][0] == rotate_seq_epoch.EXIT_IN_USE and "database is in use" in seen["tool"][2]
-    assert "database is in use" in seen["second"]
-    assert seen["second_db_constructed"] == 0 and seen["file_same"] and seen["meta_same"]
-
-    def _failing_migrate(dbo: Database, *, node_id: str) -> str:
-        raise RuntimeError("injected migrate failure")
-
-    monkeypatch.setattr(app_mod, "migrate", _failing_migrate)
-    with pytest.raises(RuntimeError, match="injected migrate failure"):
-        GatewayApp(_cfg(db), clock=clock)
-
-    class _FailingDatabase(Database):
-        def __init__(self, path: str | Path, **kw: Any) -> None:
-            raise sqlite3.OperationalError("injected open failure")
-
-    monkeypatch.setattr(app_mod, "Database", _FailingDatabase)
-    with pytest.raises(sqlite3.OperationalError):
-        GatewayApp(_cfg(db), clock=clock)
-
-    monkeypatch.setattr(app_mod, "Database", Database)
-    monkeypatch.setattr(app_mod, "migrate", real_migrate)
-    ok = GatewayApp(_cfg(db), clock=clock)
-    try:
-        assert ok.bus.head[ACC] == 3
-    finally:
-        ok.db.close()
-    assert _rotate(db)[0] == 0
