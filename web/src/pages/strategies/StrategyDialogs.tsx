@@ -1028,7 +1028,7 @@ export function StrategyConfigDialog({
                             <div className="banner banner-warn">
                               <ul className="b10-list">
                                 {pc.warnings.map((w) => (
-                                  <li key={w}>{precheckWarningLabel(w)}</li>
+                                  <li key={w}>{precheckWarningLabel(w, pc)}</li>
                                 ))}
                               </ul>
                             </div>

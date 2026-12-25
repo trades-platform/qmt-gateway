@@ -39,6 +39,7 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barrier_reason
 from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP, compute_credit_capacity_e4
+from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import FeeClass, OrderBiz
 from qmt_gateway.domain.symbols import fee_class
 from qmt_gateway.errors import ConfigError, GatewayError
@@ -3454,9 +3455,30 @@ class StrategyRegistry:
                             "cancel_on_disconnect=true, takeover_required=true, duplicate_session=reject",
                         )
 
+    def is_suspected_gateway_external_order(self, *, conflict: Any, remark: str | None) -> bool:
+        """True if a ``broker_orders_external`` row is conflicted or parses as a Gateway broker_tag."""
+        if int(conflict or 0) != 0:
+            return True
+        return parse_tag(remark, self.config.orders.broker_tag_prefix) is not None
+
+    def list_open_manual_external_orders(self, account_id: str, account_day: str) -> list[dict[str, Any]]:
+        """Return open manual external orders on/after ``account_day`` (excluding suspected lost Gateway orders)."""
+        rows = self.db.conn.execute(
+            "SELECT broker_order_id, symbol, remark, status, volume, traded_volume, op_name, conflict "
+            "FROM broker_orders_external WHERE account_id = ? AND trading_day >= ? "
+            "AND (status IS NULL OR status NOT IN (53, 54, 56, 57)) "
+            "ORDER BY symbol ASC, broker_order_id ASC",
+            (account_id, account_day),
+        ).fetchall()
+        return [
+            dict(r)
+            for r in rows
+            if not self.is_suspected_gateway_external_order(conflict=r["conflict"], remark=r["remark"])
+        ]
+
     def _count_blocking_orders(self, conn: Any, account_id: str, account_day: str) -> int:
         placeholders = ",".join("?" for _ in _TERMINAL_STATES)
-        return int(
+        open_cnt = int(
             conn.execute(
                 f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
                 f"AND (state NOT IN ({placeholders}) "
@@ -3464,14 +3486,27 @@ class StrategyRegistry:
                 (account_id, *_TERMINAL_STATES, account_day),
             ).fetchone()[0]
         )
+        if open_cnt > 0:
+            return open_cnt
+        ext_rows = conn.execute(
+            "SELECT conflict, remark FROM broker_orders_external WHERE account_id = ? AND trading_day >= ? "
+            "AND (status IS NULL OR status NOT IN (53, 54, 56, 57))",
+            (account_id, account_day),
+        ).fetchall()
+        return sum(
+            1
+            for r in ext_rows
+            if self.is_suspected_gateway_external_order(conflict=r["conflict"], remark=r["remark"])
+        )
 
     def _has_open_or_unproven_orders_in_uow(self, uow: UnitOfWork, account_id: str, account_day: str) -> bool:
-        """True if ``account_id`` has any non-terminal or unproven gateway order (§2).
+        """True if ``account_id`` has blocking Gateway orders or suspected lost Gateway external orders (§2).
 
-        External/manual broker orders (``broker_orders_external``) are ignored so manual orders
-        never block enabling a shared account. Prior-day exclusive orders
-        (``fee_ver IS NULL AND trading_day < account_day``) are ignored for ``unproven_qty`` since
-        §4.2 does not carry them overnight (B4 R2 carry-over).
+        Ordinary manual external orders in ``broker_orders_external`` are ignored so manual trading
+        never blocks enabling a shared account, whereas conflicted rows (``conflict = 1``) or rows
+        whose ``remark`` parses as a Gateway broker_tag still gate ``ENABLING`` until terminal or
+        next trading day. Prior-day exclusive orders (``fee_ver IS NULL AND trading_day < account_day``)
+        are ignored for ``unproven_qty`` since §4.2 does not carry them overnight (B4 R2 carry-over).
         """
         return self._count_blocking_orders(uow, account_id, account_day) > 0
 

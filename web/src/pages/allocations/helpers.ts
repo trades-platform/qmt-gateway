@@ -5,6 +5,7 @@ import type {
   AccountFeeTiersView,
   AllocCreditSummaryView,
   AllocOwnerView,
+  AllocPrecheckResp,
   AllocUnassignedPosView,
   CreditDeviationAlertView,
   CreditThresholdsView,
@@ -123,11 +124,23 @@ export function precheckItemLabel(code: string): string {
 }
 
 /** 预检告警代码 → 纯中文提示。 */
-export function precheckWarningLabel(code: string): string {
+export function precheckWarningLabel(
+  code: string,
+  precheck?: Pick<AllocPrecheckResp, "external_open_orders"> | null,
+): string {
   if (code === "SLO_PRESENT") return "账户当前存在融券负债（仅作提醒；共享分账仅支持融资与担保品交易，融券类委托将被拒绝）";
   if (code === "FIN_QUOTA_UNKNOWN") return "券商未返回剩余可融额度，可新增融资金额已按 0 保守计算";
   if (code === "MAINT_BELOW_R_MIN") return "账户当前维持担保比例已低于所设最低值，启用后将暂停买入、继续放行卖出与还款";
   if (code === "FEE_DEFAULTED") return "该账户尚未核对费率，启用后将按系统默认分档费率记账，建议先核对账户费率";
+  if (code === "EXTERNAL_OPEN_ORDERS") {
+    const info = precheck?.external_open_orders;
+    if (info?.message) return info.message;
+    if (info && info.count > 0) {
+      const symPart = info.symbols.length > 0 ? `（如 ${info.symbols.slice(0, 5).join("、")}）` : "";
+      return `当前存在 ${info.count} 笔外部手动未成交委托${symPart}，不会阻止启用，但请注意勿与策略同标的反向成交`;
+    }
+    return "当前存在外部手动未成交委托，不会阻止启用，但请注意勿与策略同标的反向成交";
+  }
   return code;
 }
 

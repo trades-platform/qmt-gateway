@@ -259,7 +259,12 @@ describe("共享账户分账页面与统一弹窗测试", () => {
           detail: "ok",
         },
       ],
-      warnings: ["SLO_PRESENT"],
+      warnings: ["SLO_PRESENT", "EXTERNAL_OPEN_ORDERS"],
+      external_open_orders: {
+        count: 2,
+        symbols: ["600000.SH", "000001.SZ"],
+        message: "当前存在 2 笔外部手动未成交委托（如 600000.SH、000001.SZ），不会阻止启用，但请注意勿与策略同标的反向成交",
+      },
       available_cash_e4: 1_000_000_000,
       delta_l_max_e4: 20_000_000_000,
       capacity_e4: 21_000_000_000,
@@ -339,6 +344,9 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(html).toContain("可分配资金容量");
     expect(html).toContain("持仓总量校验（600519.SH）");
     expect(html).toContain("融券负债");
+    expect(html).toContain("核对通过，可以启用");
+    expect(html).toContain("当前存在 2 笔外部手动未成交委托（如 600000.SH、000001.SZ），不会阻止启用");
+    expect(precheckWarningLabel("EXTERNAL_OPEN_ORDERS")).toContain("不会阻止启用");
     expect(FORBIDDEN_JARGON.test(html)).toBe(false);
 
     // 普通股票账户 0 成员启用弹窗（不传任何策略）也应干净渲染且无内部术语
