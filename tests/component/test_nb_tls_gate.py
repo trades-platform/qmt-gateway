@@ -21,12 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from qmt_gateway.clock import Clock, FakeClock
-from qmt_gateway.constants import NB_ALPN_TLS, NB_WS_SUBPROTOCOL
+from qmt_gateway.constants import NB_ALPN_TLS
 from qmt_gateway.transport.limits import AdmissionTicket, ConnectionLimiter
 from qmt_gateway.transport.spi import Endpoint, TransportOptions
 from qmt_gateway.transport.tcp import TcpClientTransport, TcpPeerSession, TcpServerTransport, _TlsAcceptGate
 from qmt_gateway.transport.tls import TlsClientSettings, TlsServerSettings
 from qmt_gateway.transport.ws import OP_BINARY, WsServerTransport, WsSettings, encode_ws_frame
+from tests.helpers.nb_tls_kit import ws_upgrade_request
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, lp, port_of, wait_until
 
@@ -246,15 +247,7 @@ def _client_hello(pki: PkiMaterial) -> bytes:
 
 
 def _upgrade_request(port: int) -> bytes:
-    return (
-        "GET /qgw HTTP/1.1\r\n"
-        f"Host: 127.0.0.1:{port}\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Protocol: {NB_WS_SUBPROTOCOL}\r\n\r\n"
-    ).encode("ascii")
+    return ws_upgrade_request(port, key="dGhlIHNhbXBsZSBub25jZQ==")
 
 
 class _BioClient:

@@ -29,6 +29,11 @@ from qmt_gateway.transport.tls import ProxyCertHolder, TlsClientSettings, TlsCon
 from qmt_gateway.transport.ws import WsServerTransport
 from tests.helpers.nb_client import NbTestClient, proxy_transport_factory
 from tests.helpers.nb_harness import NbHarness, secret_for
+from tests.helpers.nb_tls_kit import (
+    auth_fails as _fails,
+    cert_fp as _fp,
+    harness_alerts as _alerts,
+)
 from tests.helpers.pki import PkiMaterial
 
 PROXY_SECRET = secret_for("edge-proxy")
@@ -59,10 +64,6 @@ def _swap(dst: Path, src: Path | bytes) -> None:
     os.replace(tmp, dst)
 
 
-def _fp(pki: PkiMaterial, cert: Path) -> bytes:
-    return bytes.fromhex(pki.fingerprint(cert))
-
-
 def _mtls(pki: PkiMaterial, cert: Path | None = None, key: Path | None = None) -> TlsClientSettings:
     return TlsClientSettings(
         ca_file=str(pki.ca_cert), cert_file=str(cert) if cert else None, key_file=str(key) if key else None
@@ -73,14 +74,6 @@ def _tls_srv(h: NbHarness, i: int) -> tuple[TcpServerTransport, TlsContextHolder
     srv = h.hub.listeners[i].srv
     assert isinstance(srv, TcpServerTransport) and srv.tls_holder is not None
     return srv, srv.tls_holder
-
-
-def _fails(h: NbHarness) -> float:
-    return sum(v for k, v in h.metrics().items() if k.startswith("nb_auth_fail_total{"))
-
-
-def _alerts(h: NbHarness, code: str) -> list[Any]:
-    return [a for a in h.svc.health().recent_alerts if a.code == code]
 
 
 def _policy_calls(h: NbHarness) -> list[NbSession]:

@@ -36,6 +36,7 @@ from qmt_gateway.transport.ws import (
     encode_ws_frame,
     ws_accept,
 )
+from tests.helpers.nb_tls_kit import ws_upgrade_request
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import (
     RecordingClientHandler,
@@ -63,16 +64,7 @@ def _key() -> str:
 
 
 def _upgrade_request(key: str, *, path: str = "/qgw") -> bytes:
-    return (
-        f"GET {path} HTTP/1.1\r\n"
-        "Host: 127.0.0.1\r\n"
-        "Upgrade: websocket\r\n"
-        "Connection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {key}\r\n"
-        "Sec-WebSocket-Version: 13\r\n"
-        f"Sec-WebSocket-Protocol: {NB_WS_SUBPROTOCOL}\r\n"
-        "\r\n"
-    ).encode("ascii")
+    return ws_upgrade_request(path=path, key=key)
 
 
 def _masked(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:

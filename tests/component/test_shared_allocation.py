@@ -16,7 +16,6 @@ Covers:
 
 from __future__ import annotations
 
-import datetime
 import json
 from pathlib import Path
 from typing import Any
@@ -55,6 +54,8 @@ from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.web.app import create_app
+from tests.helpers.b_series_kit import FakeLink
+from tests.helpers.b_series_kit import clock_at as _b_clock_at
 
 AGENT_TOKEN = "shared_v2_agent_token_0123456789_abcdef_012345"
 WEB_TOKEN = "shared_v2_web_token_0123456789_abcdef_01234567"
@@ -63,16 +64,6 @@ WEB_TOKEN = "shared_v2_web_token_0123456789_abcdef_01234567"
 class _DummyFuture:
     def add_done_callback(self, _cb: Any) -> None:
         return None
-
-
-class _FakeSession:
-    closed: bool = False
-
-    def send(self, *_args: Any, **_kwargs: Any) -> bool:
-        return True
-
-    def close(self, *_args: Any, **_kwargs: Any) -> None:
-        self.closed = True
 
 
 class _ScriptedRpc:
@@ -107,25 +98,12 @@ class _ScriptedRpc:
         return None
 
 
-class _FakeLink:
-    def __init__(self, *, agent_id: str = "htsc-01", link_epoch: int = 1) -> None:
-        self.agent_id = agent_id
-        self.instance_id = "inst-v2"
-        self.instance_gen = 1
-        self.link_epoch = link_epoch
-        self.codec = "json"
-        self.session = _FakeSession()
-        self.rpc = _ScriptedRpc()
-
-    def p_acc(self, acct: Any) -> dict[str, Any]:
-        return {"broker_account_id": acct.broker_account_id, "account_type": acct.account_type.value}
+def _FakeLink(*, agent_id: str = "htsc-01", link_epoch: int = 1) -> FakeLink:
+    return FakeLink(agent_id=agent_id, link_epoch=link_epoch, instance_id="inst-v2", rpc=_ScriptedRpc())
 
 
 def _clock_at(day: int = 21, hour: int = 10, minute: int = 0) -> FakeClock:
-    dt = datetime.datetime(
-        2026, 12, day, hour, minute, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))
-    )
-    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+    return _b_clock_at(hour=hour, minute=minute, day=day)
 
 
 def _headers() -> dict[str, str]:

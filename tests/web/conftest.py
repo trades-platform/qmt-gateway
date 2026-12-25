@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+import datetime
 from pathlib import Path
 import time
 from typing import Any
@@ -17,12 +18,30 @@ import pytest
 pytest.importorskip("fastapi")
 import httpx  # noqa: E402
 
+from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 
 WEB_TOKEN = "workbench_test_bearer_token_at_least_32_chars_long"
 AGENT_TOKEN = "workbench_agent_htsc01_token_at_least_32_characters"
+
+
+def web_clock_at(hour: int = 10, minute: int = 0, day: int = 22) -> FakeClock:
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    dt = datetime.datetime(2026, 12, day, hour, minute, tzinfo=tz)
+    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+
+
+def web_headers(token: str = WEB_TOKEN, extra: dict[str, str] | None = None) -> dict[str, str]:
+    base = {
+        "Authorization": f"Bearer {token}",
+        "Origin": "http://test",
+        "Content-Type": "application/json",
+    }
+    if extra:
+        base.update(extra)
+    return base
 
 
 def make_web_gw_cfg(db_path: Path) -> Any:

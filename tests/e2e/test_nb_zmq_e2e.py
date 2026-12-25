@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import itertools
 import json
 import os
 import random
 import sys
-from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -18,21 +16,12 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import (
     E_SESSION_CLOSED,
-    MSG_RPC_RESP,
-    STATUS_CANCELED,
-    STATUS_PART_CANCEL,
-    STATUS_PART_SUCC,
-    STATUS_REPORTED,
-    STATUS_SUCCEEDED,
 )
 from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.northbound.session import NbSession, NbState
 from qmt_gateway.sdk import (
-    ClientHandlers,
     ClientState,
     GatewayClient,
-    NbEvent,
-    QuoteSnapshot,
     TlsClientSettings,
     ZmqClientSettings,
 )
@@ -40,7 +29,7 @@ from qmt_gateway.service import GatewayService
 from qmt_gateway.transport.tls import CB_TYPE_CERT_SHA256
 from tests.helpers.nb_harness import STOCK, config_yaml, secret_for
 from tests.helpers.pki import PkiMaterial, cert_fingerprint
-from tests.helpers.scripted_agent import ScriptedAgent, connect_ready_agent, wait_until
+from tests.helpers.scripted_agent import connect_ready_agent, wait_until
 
 pytestmark = [pytest.mark.e2e]
 
@@ -61,143 +50,16 @@ def _write_curve_files(directory: Path, name: str, pub: bytes, sec: bytes) -> tu
     return pub_p, sec_p
 
 
-async def _tick_until(clock: FakeClock, pred: Callable[[], bool], step: float = 0.25, timeout: float = 10.0) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not pred():
-        assert loop.time() < deadline, "condition not met"
-        clock.advance(step)
-        await asyncio.sleep(0.01)
+from tests.helpers.nb_e2e_kit import E2eBroker, E2eRecorder  # noqa: E402
+from tests.helpers.nb_e2e_kit import tick_until as _tick_until  # noqa: E402
 
 
-class _Broker:
-    """Minimal scripted counter matching tests/e2e/test_nb_e2e.py for place/cancel/fill/query."""
-
-    def __init__(self) -> None:
-        self.book: dict[str, dict[str, Any]] = {}
-        self.trades: list[dict[str, Any]] = []
-        self.places: list[dict[str, Any]] = []
-        self.cancels: list[dict[str, Any]] = []
-        self.aseq = 0
-        self.agent: ScriptedAgent | None = None
-        self.svc: GatewayService | None = None
-        self._ids = itertools.count(1)
-
-    def handlers(self) -> dict[str, Any]:
-        return {
-            "place_order": self._place,
-            "cancel_order": self._cancel,
-            "query_orders": self._query_orders,
-            "query_trades": self._query_trades,
-        }
-
-    def _day(self) -> str:
-        assert self.svc is not None
-        return self.svc.clock.trading_day()
-
-    def _push(self, t: str, p: Mapping[str, Any]) -> None:
-        assert self.agent is not None
-        self.aseq += 1
-        self.agent.send(t=t, aseq=self.aseq, p=dict(p))
-
-    def _place(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        self.places.append(p)
-        sysid = f"ZE2E{next(self._ids):06d}"
-        row = {
-            "broker_account_id": p["broker_account_id"],
-            "account_type": p["account_type"],
-            "order_sys_id": sysid,
-            "exchange": "SH",
-            "instrument": "600000",
-            "symbol": p["symbol"],
-            "status": STATUS_REPORTED,
-            "price": p["price"],
-            "volume": p["volume"],
-            "traded_volume": 0,
-            "remark": p["broker_tag"],
-            "insert_date": self._day(),
-        }
-        self.book[sysid] = row
-        agent.send(t=MSG_RPC_RESP, id=rid, p={"dispatched": True, "broker_tag": p["broker_tag"], "aseq_at": self.aseq})
-        self._push("order_update", row)
-
-    def _cancel(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        self.cancels.append(p)
-        agent.send(t=MSG_RPC_RESP, id=rid, p={"accepted": True, "aseq_at": self.aseq})
-        row = self.book[p["broker_order_id"]]
-        row["status"] = STATUS_PART_CANCEL if row["traded_volume"] else STATUS_CANCELED
-        self._push("order_update", row)
-
-    def fill(self, sysid: str, qty: int) -> None:
-        row = self.book[sysid]
-        row["traded_volume"] += qty
-        row["status"] = STATUS_SUCCEEDED if row["traded_volume"] == row["volume"] else STATUS_PART_SUCC
-        trade = {
-            "broker_account_id": row["broker_account_id"],
-            "account_type": row["account_type"],
-            "trade_id": f"ZT{next(self._ids):06d}",
-            "order_sys_id": sysid,
-            "exchange": "SH",
-            "instrument": "600000",
-            "symbol": row["symbol"],
-            "price": row["price"],
-            "volume": qty,
-            "amount": row["price"] * qty,
-            "trade_date": self._day(),
-            "remark": row["remark"],
-        }
-        self.trades.append(trade)
-        self._push("trade", trade)
-        self._push("order_update", row)
-
-    def _query_orders(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        rows = [dict(r) for r in self.book.values() if r["broker_account_id"] == p["broker_account_id"]]
-        agent.send(
-            t=MSG_RPC_RESP,
-            id=rid,
-            p={"orders": rows, "count": len(rows), "total_seen": len(rows), "aseq_at": self.aseq},
-        )
-
-    def _query_trades(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        rows = [dict(t) for t in self.trades if t["broker_account_id"] == p["broker_account_id"]]
-        agent.send(
-            t=MSG_RPC_RESP,
-            id=rid,
-            p={"trades": rows, "count": len(rows), "total_seen": len(rows), "aseq_at": self.aseq},
-        )
+def _Broker() -> E2eBroker:
+    return E2eBroker(sysid_prefix="ZE2E", trade_prefix="ZT")
 
 
-def _uid(e: NbEvent) -> int:
-    p = e.payload
-    order = getattr(p, "order", None)
-    return int(getattr(order if order is not None else p, "order_uid"))
-
-
-class _Recorder:
-    def __init__(self) -> None:
-        self.events: list[NbEvent] = []
-        self.quotes: list[QuoteSnapshot] = []
-
-    def handlers(self) -> ClientHandlers:
-        return ClientHandlers(on_event=self.events.append, on_quote=self.quotes.append)
-
-    def seqs(self, acc: str = STOCK) -> list[int]:
-        return [e.seq for e in self.events if e.acc == acc]
-
-    def last(self) -> int:
-        seqs = self.seqs()
-        return seqs[-1] if seqs else 0
-
-    def state_of(self, uid: int) -> str | None:
-        snaps = [e.payload for e in self.events if e.type == "order_update" and _uid(e) == uid]
-        return str(getattr(snaps[-1], "state")) if snaps else None
-
-    def acks(self, uid: int, kind: str) -> list[Any]:
-        return [
-            e.payload
-            for e in self.events
-            if e.type == "ack" and _uid(e) == uid and getattr(e.payload, "kind", None) == kind
-        ]
+def _Recorder() -> E2eRecorder:
+    return E2eRecorder(record_quotes=True)
 
 
 def _stored(store: Path, acc: str = STOCK) -> int | None:

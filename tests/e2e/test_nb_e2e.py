@@ -39,24 +39,16 @@ import pytest
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import (
-    MSG_RPC_RESP,
     NB_SCHEMES,
-    STATUS_CANCELED,
-    STATUS_PART_CANCEL,
-    STATUS_PART_SUCC,
-    STATUS_REPORTED,
-    STATUS_SUCCEEDED,
 )
 from qmt_gateway.domain.models import Order
 from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.northbound.session import NbSession, NbState
 from qmt_gateway.protocol.codec import decode_envelope
 from qmt_gateway.sdk import (
-    ClientHandlers,
     ClientState,
     GatewayClient,
     GatewayError,
-    NbEvent,
     TlsClientSettings,
 )
 from qmt_gateway.sdk.client import ClientHooks, TransportFactory
@@ -69,6 +61,9 @@ from qmt_gateway.transport.spi import TransportOptions
 from qmt_gateway.transport.tls import CB_TYPE_CERT_SHA256
 from tests.agent.fake_npfs import FakeNpfs, FakeServerBackend
 from tests.helpers.nb_client import ProxyWsClientTransport
+from tests.helpers.nb_e2e_kit import E2eBroker as _Broker
+from tests.helpers.nb_e2e_kit import E2eRecorder as _Recorder
+from tests.helpers.nb_e2e_kit import tick_until as _tick_until
 from tests.helpers.nb_harness import STOCK, config_yaml, secret_for
 from tests.helpers.pki import PkiMaterial, cert_fingerprint
 from tests.helpers.scripted_agent import ScriptedAgent, connect_ready_agent, wait_until
@@ -110,136 +105,6 @@ def _ipv6_loopback() -> bool:
         return False
     finally:
         s.close()
-
-
-async def _tick_until(clock: FakeClock, pred: Callable[[], bool], step: float = 0.25, timeout: float = 10.0) -> None:
-    """Advance an SDK FakeClock in ``step`` increments (letting its timers run) until ``pred()`` holds."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    while not pred():
-        assert loop.time() < deadline, "condition not met"
-        clock.advance(step)
-        await asyncio.sleep(0.01)
-
-
-# ============================================================================================ scripted broker
-
-
-class _Broker:
-    """Counter behind the ScriptedAgent. Survives Gateway restarts (same agent ``instance_id``, ``aseq`` continues):
-    ``place_order`` → dispatched + ``order_update{50}`` under a new contract number; :meth:`fill` → ``trade`` +
-    ``order_update{55|56}``; ``cancel_order`` → accepted + ``order_update{53|54}`` (with ``hold_cancels`` only
-    accepted until :meth:`release_cancels`); ``query_orders/query_trades`` answer from the book (reconciliation after a
-    re-register)."""
-
-    def __init__(self) -> None:
-        self.book: dict[str, dict[str, Any]] = {}
-        self.trades: list[dict[str, Any]] = []
-        self.places: list[dict[str, Any]] = []
-        self.cancels: list[dict[str, Any]] = []
-        self.aseq = 0
-        self.hold_cancels = False
-        self.held: list[str] = []
-        self.agent: ScriptedAgent | None = None
-        self.svc: GatewayService | None = None
-        self._ids = itertools.count(1)
-
-    def handlers(self) -> dict[str, Any]:
-        return {
-            "place_order": self._place,
-            "cancel_order": self._cancel,
-            "query_orders": self._query_orders,
-            "query_trades": self._query_trades,
-        }
-
-    def _day(self) -> str:
-        assert self.svc is not None
-        return self.svc.clock.trading_day()
-
-    def _push(self, t: str, p: Mapping[str, Any]) -> None:
-        assert self.agent is not None
-        self.aseq += 1
-        self.agent.send(t=t, aseq=self.aseq, p=dict(p))
-
-    def _place(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        self.places.append(p)
-        sysid = f"E2E{next(self._ids):06d}"
-        row = {
-            "broker_account_id": p["broker_account_id"],
-            "account_type": p["account_type"],
-            "order_sys_id": sysid,
-            "exchange": "SH",
-            "instrument": "600000",
-            "symbol": p["symbol"],
-            "status": STATUS_REPORTED,
-            "price": p["price"],
-            "volume": p["volume"],
-            "traded_volume": 0,
-            "remark": p["broker_tag"],
-            "insert_date": self._day(),
-        }
-        self.book[sysid] = row
-        agent.send(t=MSG_RPC_RESP, id=rid, p={"dispatched": True, "broker_tag": p["broker_tag"], "aseq_at": self.aseq})
-        self._push("order_update", row)
-
-    def _cancel(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        self.cancels.append(p)
-        agent.send(t=MSG_RPC_RESP, id=rid, p={"accepted": True, "aseq_at": self.aseq})
-        if self.hold_cancels:
-            self.held.append(p["broker_order_id"])
-        else:
-            self._cancelled(p["broker_order_id"])
-
-    def _cancelled(self, sysid: str) -> None:
-        row = self.book[sysid]
-        row["status"] = STATUS_PART_CANCEL if row["traded_volume"] else STATUS_CANCELED
-        self._push("order_update", row)
-
-    def release_cancels(self) -> None:
-        held, self.held = self.held, []
-        for sysid in held:
-            self._cancelled(sysid)
-
-    def fill(self, sysid: str, qty: int) -> None:
-        row = self.book[sysid]
-        row["traded_volume"] += qty
-        row["status"] = STATUS_SUCCEEDED if row["traded_volume"] == row["volume"] else STATUS_PART_SUCC
-        trade = {
-            "broker_account_id": row["broker_account_id"],
-            "account_type": row["account_type"],
-            "trade_id": f"T{next(self._ids):06d}",
-            "order_sys_id": sysid,
-            "exchange": "SH",
-            "instrument": "600000",
-            "symbol": row["symbol"],
-            "price": row["price"],
-            "volume": qty,
-            "amount": row["price"] * qty,
-            "trade_date": self._day(),
-            "remark": row["remark"],
-        }
-        self.trades.append(trade)
-        self._push("trade", trade)
-        self._push("order_update", row)
-
-    def cancels_of(self, sysid: str) -> list[dict[str, Any]]:
-        return [c for c in self.cancels if c["broker_order_id"] == sysid]
-
-    def _query_orders(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        rows = [dict(r) for r in self.book.values() if r["broker_account_id"] == p["broker_account_id"]]
-        agent.send(
-            t=MSG_RPC_RESP,
-            id=rid,
-            p={"orders": rows, "count": len(rows), "total_seen": len(rows), "aseq_at": self.aseq},
-        )
-
-    def _query_trades(self, agent: ScriptedAgent, rid: int, p: dict[str, Any]) -> None:
-        rows = [dict(t) for t in self.trades if t["broker_account_id"] == p["broker_account_id"]]
-        agent.send(
-            t=MSG_RPC_RESP,
-            id=rid,
-            p={"trades": rows, "count": len(rows), "total_seen": len(rows), "aseq_at": self.aseq},
-        )
 
 
 # ============================================================================================ gateway process
@@ -354,45 +219,6 @@ class _Gateway:
 
 
 # ============================================================================================ SDK side
-
-
-class _Recorder:
-    """Everything one SDK client instance delivered to its handlers."""
-
-    def __init__(self) -> None:
-        self.events: list[NbEvent] = []
-        self.resyncs: list[tuple[str, int, str]] = []
-        self.states: list[tuple[ClientState, str | None]] = []
-
-    def handlers(self) -> ClientHandlers:
-        return ClientHandlers(
-            on_event=self.events.append,
-            on_resync=lambda acc, seq, reason: self.resyncs.append((acc, seq, reason)),
-            on_connection_state=lambda st, detail: self.states.append((st, detail)),
-        )
-
-    def seqs(self, acc: str = STOCK) -> list[int]:
-        return [e.seq for e in self.events if e.acc == acc]
-
-    def last(self) -> int:
-        seqs = self.seqs()
-        return seqs[-1] if seqs else 0
-
-    def of(self, uid: int, typ: str | None = None) -> list[NbEvent]:
-        return [e for e in self.events if _uid(e) == uid and (typ is None or e.type == typ)]
-
-    def state_of(self, uid: int) -> str | None:
-        snaps = [e.payload for e in self.of(uid, "order_update")]
-        return str(getattr(snaps[-1], "state")) if snaps else None
-
-    def acks(self, uid: int, kind: str) -> list[Any]:
-        return [e.payload for e in self.of(uid, "ack") if getattr(e.payload, "kind") == kind]
-
-
-def _uid(e: NbEvent) -> int:
-    p = e.payload
-    order = getattr(p, "order", None)
-    return int(getattr(order if order is not None else p, "order_uid"))
 
 
 @dataclass

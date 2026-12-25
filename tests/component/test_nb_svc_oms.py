@@ -48,6 +48,17 @@ from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.transport.spi import Prio
 from tests.helpers.scripted_agent import TOK_A, RpcHandler, ScriptedAgent, connect_ready_agent, wait_until
+from qmt_gateway.constants import (
+    E_QMT_API_UNAVAILABLE,
+    E_QMT_DATA_NOT_READY,
+    E_QMT_PERMISSION,
+)
+from qmt_gateway.service import DisconnectCancelReport
+from tests.component.test_nb_events_core import _RecSub
+from qmt_gateway.constants import MSG_REGISTER, MSG_REGISTER_ACK
+from qmt_gateway.domain.enums import AccountReadiness
+from qmt_gateway.protocol.codec import decode_envelope, decode_payload_dict
+from tests.helpers.scripted_agent import reg_payload
 
 STOCK = "htsc_stock_01"
 CREDIT = "htsc_credit_01"
@@ -1316,4 +1327,251 @@ async def test_nb_svc_16_sent_cancel_crash_recovery(tmp_path: Path) -> None:
             assert _cancel_state(svc, cuid) == expect and svc._app.repo.get_cancel_target(cuid) is None
         assert svc._app.oms._cancel_verify == {}
     finally:
+        await svc.stop()
+
+
+# --- Merged from tests/component/test_p2b_cancel_probe.py ---
+
+TOK = "p2b13_agent_secret_token_at_least_32_characters_01"
+
+
+def _make_gw_cfg(tmp_path: Path) -> Any:
+    return load_config_text(
+        f"""
+node_id: "1"
+database:
+  path: "{(tmp_path / 'gw.db').as_posix()}"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:0"]
+  codec_preference: [json]
+agents:
+  htsc-01: {{provider: htsc, auth_token: "{TOK}"}}
+accounts:
+  htsc_stock_01: {{agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}}
+quotes:
+  source_agents: [htsc-01]
+"""
+    )
+
+
+def test_p2b_13_http_error_status_mapping() -> None:
+    pytest.importorskip("fastapi")
+    from qmt_gateway.web.errors import HTTP_STATUS
+
+    assert HTTP_STATUS[E_QMT_PERMISSION] == 403
+    assert HTTP_STATUS[E_QMT_DATA_NOT_READY] == 503
+    assert HTTP_STATUS[E_QMT_API_UNAVAILABLE] == 501
+
+
+async def test_p2b_review_probe_attempts_survives_first_attempt_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opus P2-6: _probe_order_at_broker_attempts catches attempt-1 exception and executes attempt-2."""
+    import qmt_gateway.core.reconciler as recon_mod
+
+    monkeypatch.setattr(recon_mod, "UNCANCELLABLE_PROBE_RETRY_S", 0.01)
+    svc = await GatewayService.start(_make_gw_cfg(tmp_path), auth_fail_delay_range=(0.0, 0.01))
+    try:
+        attempts: list[int] = []
+
+        async def _flaky_probe(uid: int) -> bool:
+            attempts.append(uid)
+            if len(attempts) == 1:
+                raise RuntimeError("transient sqlite lock")
+            return True
+
+        monkeypatch.setattr(svc._app.reconciler, "_probe_order_at_broker", _flaky_probe)
+        await svc._app.reconciler._probe_order_at_broker_attempts(42)
+        assert attempts == [42, 42]
+    finally:
+        await svc.stop()
+
+
+# --- Merged from tests/component/test_nb_service_facade.py ---
+
+async def test_nb_svc_10_northbound_facade_smoke(tmp_path: Path) -> None:
+    """T-NB-SVC-10: each northbound facade method works end to end; ``clock`` is the service clock (read-only)."""
+    clock = FakeClock()
+    db_path = tmp_path / "svc10.db"
+    svc = await _start(db_path, clock)
+    cli = await connect_ready_agent(svc)
+    try:
+        assert svc.clock is clock
+        assert svc.clock.now_us() == clock.now_us()
+        with pytest.raises(AttributeError):
+            svc.clock = FakeClock()  # type: ignore[misc]
+
+        epoch = svc.seq_epoch
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()
+        assert isinstance(epoch, str) and epoch and row is not None and row[0] == epoch
+
+        alpha = _sctx("alpha", [STOCK])
+        accepted = await _accepted(svc, alpha, _cmd("alpha", "a1"), sysid="S1")
+        submitted = await _submitted(svc, alpha, _cmd("alpha", "a2"))
+        await _accepted(svc, SEED, _cmd("beta", "b1"), sysid="SB")
+
+        cur = svc.event_cursor(STOCK)
+        assert cur.head > 0 and cur.retention_low == 1
+        alpha_head = svc.owner_head(STOCK, "alpha")
+        assert 0 < alpha_head < cur.head == svc.owner_head(STOCK, "beta")
+        assert svc.owner_head(STOCK, "nobody") == 0
+        assert tuple(svc.event_cursor(CREDIT)) == (0, 1)
+
+        sub = _RecSub(alpha, name="svc10")
+        with pytest.raises(GatewayError) as ei:
+            svc.attach_event_subscriber_sync(alpha, _RecSub(alpha, name="denied"), CREDIT, 0)
+        assert ei.value.code == E_FORBIDDEN
+        assert svc.attach_event_subscriber_sync(alpha, sub, STOCK, 0) == "replaying"
+        assert await svc.continue_event_replay(sub, STOCK) == "live"
+        replayed = sub.evs(STOCK)
+        assert replayed and replayed[-1] == alpha_head and replayed == sorted(replayed)
+        assert ("replay_done", STOCK, cur.head) in sub.items
+
+        third = await _submitted(svc, alpha, _cmd("alpha", "a3"))
+        assert sub.evs(STOCK)[-1] == svc.owner_head(STOCK, "alpha") > alpha_head
+        svc.detach_event_subscriber(sub)
+        assert sub.detached == ["closed"]
+        delivered = len(sub.items)
+        await _submitted(svc, alpha, _cmd("alpha", "a4"))
+        assert len(sub.items) == delivered
+
+        assert svc.open_order_counts_by_strategy() == {"alpha": 4, "beta": 1}
+        report = svc.cancel_orders_on_disconnect("alpha", [STOCK])
+        assert isinstance(report, DisconnectCancelReport) and report.strategy_id == "alpha"
+        outcomes = {i.order_uid: i.outcome for i in report.items}
+        assert outcomes[accepted] == "sent"
+        assert outcomes[submitted] == outcomes[third] == "deferred"
+        assert report.data()["sent"] == 1 and report.data()["skipped"] == {}
+
+        svc.emit_alert("NB_FACADE_SMOKE", msg="facade smoke", data={"strategy_id": "alpha"})
+        alert = svc.health().recent_alerts[-1]
+        assert (alert.code, alert.level, alert.msg, alert.data) == (
+            "NB_FACADE_SMOKE",
+            "WARNING",
+            "facade smoke",
+            {"strategy_id": "alpha"},
+        )
+
+        res = await svc.subscribe_quotes(alpha, ["600000.SH"], rollback_failed=True)
+        assert res.subscribed == ["600000.SH"]
+        assert svc.release_quote_caller(alpha) == ["600000.SH"]
+        assert svc.release_quote_caller(alpha) == []
+    finally:
+        cli.close()
+        await svc.stop()
+
+
+# --- Merged from tests/component/test_nb_account_cache.py ---
+
+ACCOUNT = "htsc_stock_01"
+CACHE_TOK_A = "htsc01_nb_cache_test_token_at_least_32_characters"
+
+
+def _cache_cfg(db_path: Path) -> Any:
+    return load_config_text(
+        f"""
+node_id: "1"
+timezone: Asia/Shanghai
+database:
+  path: "{db_path.as_posix()}"
+agent_listen:
+  endpoints: ["tcp://127.0.0.1:0"]
+  hb_interval_ms: 1000
+  hb_timeout_ms: 5000
+  auth_timeout_ms: 2000
+agents:
+  htsc-01: {{provider: htsc, auth_token: "{CACHE_TOK_A}"}}
+accounts:
+  {ACCOUNT}: {{agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}}
+quotes:
+  source_agents: [htsc-01]
+"""
+    )
+
+
+class _GatedPositionsAgent(ScriptedAgent):
+    """Scripted Agent that holds ``query_positions`` replies while ``gated`` until ``release_positions()``."""
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url)
+        self.gated = False
+        self.positions_reqs: list[int] = []
+        self.held_ids: list[int] = []
+
+    def on_frame(self, frame: bytes) -> None:
+        env, c = decode_envelope(frame)
+        if env.m == "query_positions" and env.id is not None:
+            self.positions_reqs.append(env.id)
+            if self.gated:
+                self.rpc_reqs.append((env.id, env.m, decode_payload_dict(env.p, c)))
+                self.held_ids.append(env.id)
+                return
+        super().on_frame(frame)
+
+    def release_positions(self, positions: list[dict[str, Any]]) -> None:
+        for rid in self.held_ids:
+            self.send(t=MSG_RPC_RESP, id=rid, p={"positions": positions, "aseq_at": 0})
+        self.held_ids.clear()
+
+
+async def test_nb_svc_09_concurrent_position_refreshes_share_one_agent_request(tmp_path: Path) -> None:
+    """T-NB-SVC-09: 8 concurrent get_positions(max_age_ms=0) trigger one Agent request; cancelling one caller
+    neither cancels that request nor deprives the other callers of its result."""
+    clock = FakeClock()
+    svc = await GatewayService.start(
+        _cache_cfg(tmp_path / "svc09.db"), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
+    cli = _GatedPositionsAgent(svc.bound_addresses[0])
+    try:
+        await cli.connect()
+        cli.send(
+            t=MSG_REGISTER,
+            id=1,
+            p=reg_payload("htsc-01", "htsc", CACHE_TOK_A, [{"broker_account_id": "8880001", "account_type": "STOCK"}]),
+        )
+        await cli.recv_type(MSG_REGISTER_ACK, timeout=5.0)
+        await wait_until(lambda: svc._app.agents.account_state(ACCOUNT) is AccountReadiness.READY)
+        link = svc._app.agents.current_link("htsc-01")
+        assert link is not None
+        ctx = CallerContext.internal("svc09")
+
+        clock.advance_ms(5)  # the recovery snapshot is now older than max_age_ms=0
+        cli.gated = True
+        baseline = len(cli.positions_reqs)
+        callers = [asyncio.create_task(svc.get_positions(ctx, ACCOUNT, max_age_ms=0)) for _ in range(8)]
+        await wait_until(lambda: len(cli.held_ids) == 1)
+        await asyncio.sleep(0.05)  # any extra (uncoalesced) request would have reached the Agent by now
+        assert len(cli.positions_reqs) == baseline + 1
+
+        callers[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await callers[0]
+        await asyncio.sleep(0.01)
+        shared = svc._app.cache._inflight[(ACCOUNT, "positions")]
+        assert not shared.done() and link.rpc.inflight_count >= 1  # the Agent request is still in flight
+
+        row = {
+            "broker_account_id": "8880001",
+            "exchange": "SH",
+            "instrument": "600000",
+            "symbol": "600000.SH",
+            "volume": 300,
+            "can_use_volume": 200,
+        }
+        cli.release_positions([row])
+        results = await asyncio.wait_for(asyncio.gather(*callers[1:]), timeout=5.0)
+        for res in results:
+            assert [(p.symbol, p.total_qty, p.available_qty) for p in res] == [("600000.SH", 300, 200)]
+        assert len({id(res) for res in results}) == 7  # each caller gets its own list
+        assert len(cli.positions_reqs) == baseline + 1
+        assert (ACCOUNT, "positions") not in svc._app.cache._inflight and not shared.cancelled()
+
+        # The flight ends with the request: a later forced refresh issues a new Agent request
+        cli.gated = False
+        clock.advance_ms(5)
+        again = await svc.get_positions(ctx, ACCOUNT, max_age_ms=0)
+        assert again == [] and len(cli.positions_reqs) == baseline + 2
+    finally:
+        cli.close()
         await svc.stop()

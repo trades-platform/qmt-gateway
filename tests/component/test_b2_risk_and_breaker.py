@@ -7,14 +7,11 @@ and persistent account_daily_actions (including KILL/DISCONNECT cancels).
 
 from __future__ import annotations
 
-import datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from qmt_gateway.app import GatewayApp
-from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import (
     E_AGENT_OFFLINE,
@@ -41,55 +38,10 @@ from qmt_gateway.domain.models import ObsKey
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerOrderErrorDTO
 from qmt_gateway.storage.db import UnitOfWork
+from tests.helpers.b_series_kit import FakeLink as _FakeLink
+from tests.helpers.b_series_kit import clock_at as _clock_at
 
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
-
-
-class _FakeRpc:
-    def __init__(self) -> None:
-        self._next_id = 1
-        self.sent: list[tuple[str, dict[str, Any]]] = []
-
-    def has_capacity(self) -> bool:
-        return True
-
-    def reserve_req_id(self) -> int:
-        rid = self._next_id
-        self._next_id += 1
-        return rid
-
-    def send_request(
-        self,
-        method: str,
-        params: dict[str, Any],
-        *,
-        timeout_s: float,
-        req_id: int | None = None,
-        deliver_late: bool = False,
-    ) -> tuple[int, Any]:
-        import asyncio
-
-        rid = req_id if req_id is not None else self.reserve_req_id()
-        self.sent.append((method, params))
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        return rid, fut
-
-
-class _FakeSession:
-    closed: bool = False
-
-
-class _FakeLink:
-    def __init__(self, agent_id: str = "htsc-01") -> None:
-        self.agent_id = agent_id
-        self.instance_id = "inst-1"
-        self.instance_gen = 1
-        self.link_epoch = 1
-        self.session = _FakeSession()
-        self.rpc = _FakeRpc()
-
-    def p_acc(self, acct: Any) -> dict[str, Any]:
-        return {"broker_account_id": acct.broker_account_id, "account_type": acct.account_type.value}
 
 
 def _cmd(
@@ -146,12 +98,6 @@ def _ctx(sid: str, *accounts: str) -> CallerContext:
         can_trade=True,
         observe_all=False,
     )
-
-
-def _clock_at(hour: int, minute: int = 0) -> FakeClock:
-    tz = datetime.timezone(datetime.timedelta(hours=8))
-    dt = datetime.datetime(2026, 12, 22, hour, minute, tzinfo=tz)
-    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
 
 
 # ---- 1. Rule 0 session guard (E_MARKET_CLOSED 4017) & cancels never blocked ----

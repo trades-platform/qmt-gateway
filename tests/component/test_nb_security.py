@@ -35,7 +35,7 @@ import pytest
 import qmt_gateway.__main__ as gw_main
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import GatewayConfig, load_config_text
-from qmt_gateway.constants import E_AUTH_FAILED, NB_ALPN_TLS, NB_SCHEMES, NB_WS_SUBPROTOCOL
+from qmt_gateway.constants import E_AUTH_FAILED, NB_ALPN_TLS, NB_SCHEMES
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.northbound.errors import NB_ERROR_MESSAGES
 from qmt_gateway.northbound.hub import NorthboundHub, ServerFactory
@@ -55,6 +55,13 @@ from tests.helpers.nb_client import Frame, NbTestClient, proxy_transport_factory
 from tests.helpers.nb_fake_server import EPOCH_A, FakeConn, FakeNbServer, fake_secret, sdk_client
 from tests.helpers.nb_harness import CREDIT, STOCK, FakeNpipe, NbHarness, config_yaml, run_python, secret_for
 from tests.helpers.nb_rpc_kit import AgentScript, place
+from tests.helpers.nb_tls_kit import (
+    assert_refused as _refused,
+    auth_fails as _fails,
+    cert_fp as _fp,
+    harness_alerts as _alerts,
+    ws_upgrade_request as _upgrade_request,
+)
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.scripted_agent import connect_ready_agent
 from tests.helpers.transport_kit import port_of, wait_until
@@ -80,19 +87,8 @@ TCP_LISTENER: dict[str, Any] = {"url": "tcp://127.0.0.1:0"}
 # ============================================================================================ hub state helpers
 
 
-def _fails(h: NbHarness, reason: str | None = None) -> float:
-    prefix = "nb_auth_fail_total{reason="
-    return sum(
-        v for k, v in h.metrics().items() if k.startswith(prefix) and (reason is None or k == f"{prefix}{reason}}}")
-    )
-
-
 def _source_failures(h: NbHarness, key: str, pool: str) -> int:
     return len(h.hub.pools[pool]._failures.get(key, ()))
-
-
-def _alerts(h: NbHarness, code: str) -> list[Any]:
-    return [a for a in h.svc.health().recent_alerts if a.code == code]
 
 
 def _sessions_in(h: NbHarness, state: NbState) -> list[NbSession]:
@@ -107,10 +103,6 @@ def _ca(pki: PkiMaterial, cert: Path | None = None, key: Path | None = None) -> 
     return TlsClientSettings(
         ca_file=str(pki.ca_cert), cert_file=str(cert) if cert else "", key_file=str(key) if key else ""
     )
-
-
-def _fp(pki: PkiMaterial, cert: Path) -> bytes:
-    return bytes.fromhex(pki.fingerprint(cert))
 
 
 def _proxy_listener(**proxy: Any) -> dict[str, Any]:
@@ -156,16 +148,6 @@ def _without_ts(raw: bytes) -> dict[str, Any]:
     return obj
 
 
-async def _refused(cli: NbTestClient) -> None:
-    """The connection never reaches the hub (refused at accept or during TLS): no ``challenge`` ever arrives."""
-    try:
-        await cli.connect(timeout=3.0, wait_challenge=False)
-    except OSError:
-        return
-    await cli.wait_closed()
-    assert cli.received("challenge") == []
-
-
 # ============================================================================================ raw wire helpers
 
 
@@ -203,21 +185,6 @@ async def _read_ws_frame(reader: asyncio.StreamReader) -> tuple[bytes, bytes]:
         n = int.from_bytes(ext, "big")
     payload = await reader.readexactly(n)
     return payload, wire + payload
-
-
-def _upgrade_request(port: int, headers: Sequence[tuple[str, str]] = ()) -> bytes:
-    key = base64.b64encode(os.urandom(16)).decode("ascii")
-    lines = [
-        "GET /qgw HTTP/1.1",
-        f"Host: 127.0.0.1:{port}",
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        f"Sec-WebSocket-Key: {key}",
-        "Sec-WebSocket-Version: 13",
-        f"Sec-WebSocket-Protocol: {NB_WS_SUBPROTOCOL}",
-        *(f"{n}: {v}" for n, v in headers),
-    ]
-    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
 
 
 def _ws_header(claimed: int) -> bytes:
