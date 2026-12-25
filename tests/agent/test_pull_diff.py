@@ -188,34 +188,25 @@ class TestPullDiffOrders(_PullTestBase):
         self.assertEqual(orders[0]["traded_amount"], 970.0)
 
     def test_remark_to_sysid_migration_keeps_one_slot(self):
-        pull = self.make()
-        pull.seed_all()
-        self.be.set(A1, "ORDER", [_order("", "Q11YE00002A", 48)])
-        self.pull_all()
-        self.be.set(A1, "ORDER", [_order("136482", "Q11YE00002A", 50)])
-        self.pull_all()
-        orders = self.events(MSG_ORDER_UPDATE)
-        self.assertEqual([(o["order_sys_id"], o["status"]) for o in orders], [(None, 48), ("136482", 50)])
-        st = pull._accts[A1]
-        self.assertEqual(list(st.orders), [(DAY, "SH", "136482")])
-        self.assertEqual(pull.migrations, 1)
-        self.pull_all()
-        self.assertEqual(len(self.events(MSG_ORDER_UPDATE)), 2)
-
-    def test_same_state_sysid_fill_in_is_emitted(self):
-        pull = self.make()
-        pull.seed_all()
-        self.be.set(A1, "ORDER", [_order("", "Q11YE00007W", 50)])
-        self.pull_all()
-        # The counter fills in the contract number without any other change: it must still reach the gateway
-        self.be.set(A1, "ORDER", [_order("136483", "Q11YE00007W", 50)])
-        self.pull_all()
-        orders = self.events(MSG_ORDER_UPDATE)
-        self.assertEqual([(o["order_sys_id"], o["status"]) for o in orders], [(None, 50), ("136483", 50)])
-        self.assertEqual(list(pull._accts[A1].orders), [(DAY, "SH", "136483")])
-        self.assertEqual(pull.migrations, 1)
-        self.pull_all()
-        self.assertEqual(len(self.events(MSG_ORDER_UPDATE)), 2)
+        cases = [
+            ("status_change_48_to_50", "Q11YE00002A", "136482", 48, 50),
+            ("same_state_50_to_50", "Q11YE00007W", "136483", 50, 50),
+        ]
+        for label, tag, sysid, st0, st1 in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                pull = self.make()
+                pull.seed_all()
+                self.be.set(A1, "ORDER", [_order("", tag, st0)])
+                self.pull_all()
+                self.be.set(A1, "ORDER", [_order(sysid, tag, st1)])
+                self.pull_all()
+                orders = self.events(MSG_ORDER_UPDATE)
+                self.assertEqual([(o["order_sys_id"], o["status"]) for o in orders], [(None, st0), (sysid, st1)])
+                self.assertEqual(list(pull._accts[A1].orders), [(DAY, "SH", sysid)])
+                self.assertEqual(pull.migrations, 1)
+                self.pull_all()
+                self.assertEqual(len(self.events(MSG_ORDER_UPDATE)), 2)
 
     def test_junk_without_sysid_is_emitted_by_remark(self):
         pull = self.make()

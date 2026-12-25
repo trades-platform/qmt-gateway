@@ -417,19 +417,33 @@ async def test_nb_ws_02_origin_not_allowed_403(mk: Callable[..., Harness]) -> No
     await _assert_upgrade(mk, _request(), 101, allowed_origins=allowed)  # non-browser clients send no Origin
 
 
-async def test_nb_ws_03_path_mismatch_404(mk: Callable[..., Harness]) -> None:
-    for target in ("/other", "/qgw/", "/QGW", "/qgw/x", "/", "*", "http://127.0.0.1:7280/qgw"):
-        await _assert_upgrade(mk, _request(target=target), 404)
-
-
-async def test_nb_ws_04_query_or_fragment_400(mk: Callable[..., Harness]) -> None:
-    for target in ("/qgw?x=1", "/qgw?", "/qgw#frag", "/other?x=1"):
-        await _assert_upgrade(mk, _request(target=target), 400)
-
-
-async def test_nb_ws_05_method_not_get_405(mk: Callable[..., Harness]) -> None:
-    for method in ("POST", "PUT", "HEAD", "OPTIONS", "get"):
-        await _assert_upgrade(mk, _request(method=method), 405)
+@pytest.mark.parametrize(
+    ("raw_list", "status"),
+    [
+        pytest.param(
+            [_request(target=t) for t in ("/other", "/qgw/", "/QGW", "/qgw/x", "/", "*", "http://127.0.0.1:7280/qgw")],
+            404,
+            id="path_mismatch",
+        ),
+        pytest.param(
+            [_request(target=t) for t in ("/qgw?x=1", "/qgw?", "/qgw#frag", "/other?x=1")],
+            400,
+            id="query_or_fragment",
+        ),
+        pytest.param(
+            [_request(method=m) for m in ("POST", "PUT", "HEAD", "OPTIONS", "get")],
+            405,
+            id="method_not_get",
+        ),
+        pytest.param([_request(drop=("Host",))], 400, id="missing_host"),
+        pytest.param([_request(override={"Host": "anything.example:1"})], 101, id="arbitrary_host_ok"),
+    ],
+)
+async def test_nb_ws_upgrade_basic_status_matrix(
+    mk: Callable[..., Harness], raw_list: list[bytes], status: int
+) -> None:
+    for raw in raw_list:
+        await _assert_upgrade(mk, raw, status)
 
 
 async def test_nb_ws_06_version_not_13_426(mk: Callable[..., Harness]) -> None:
@@ -541,11 +555,6 @@ async def test_nb_ws_11_extensions_not_negotiated(mk: Callable[..., Harness]) ->
     assert h.handler.frames_of(h.session) == [b"plain"]
 
 
-async def test_nb_ws_12_missing_host_400(mk: Callable[..., Harness]) -> None:
-    await _assert_upgrade(mk, _request(drop=("Host",)), 400)
-    await _assert_upgrade(mk, _request(override={"Host": "anything.example:1"}), 101)  # value not checked
-
-
 # ------------------------------------------------------------------------------------------ §7.2 frames
 
 
@@ -564,18 +573,51 @@ async def test_nb_ws_13_unmasked_frame_close_1002_written_first(mk: Callable[...
     assert h2.http_head().startswith(b"HTTP/1.1 101 ")
 
 
-async def test_nb_ws_14_rsv_bits_1002(mk: Callable[..., Harness]) -> None:
-    for rsv in (4, 2, 1, 7):
-        assert _err(_frame(OP_BINARY, b"x", rsv=rsv)).reason == "rsv"
-        assert _err(_frame(OP_PING, b"", rsv=rsv)).code == 1002
-    await _session_close(mk, _frame(OP_BINARY, b"x", rsv=2), 1002)
-
-
-async def test_nb_ws_15_unknown_opcode_1002(mk: Callable[..., Harness]) -> None:
-    for op in (0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF):
-        e = _err(_frame(op, b"x"))
-        assert (e.code, e.reason) == (1002, "opcode"), hex(op)
-    await _session_close(mk, _frame(0x3, b"x"), 1002)
+@pytest.mark.parametrize(
+    ("reason", "streams", "session_stream"),
+    [
+        pytest.param(
+            "rsv",
+            [_frame(OP_BINARY, b"x", rsv=r) for r in (4, 2, 1, 7)]
+            + [_frame(OP_PING, b"", rsv=r) for r in (4, 2, 1, 7)],
+            _frame(OP_BINARY, b"x", rsv=2),
+            id="rsv_bits",
+        ),
+        pytest.param(
+            "opcode",
+            [_frame(op, b"x") for op in (0x3, 0x4, 0x5, 0x6, 0x7, 0xB, 0xC, 0xD, 0xE, 0xF)],
+            _frame(0x3, b"x"),
+            id="unknown_opcode",
+        ),
+        pytest.param(
+            "orphan_continuation",
+            [
+                _frame(OP_CONT, b"x"),
+                _frame(OP_CONT, b"x", fin=False),
+                _frame(OP_BINARY, b"whole") + _frame(OP_CONT, b"x"),
+            ],
+            _frame(OP_CONT, b"x"),
+            id="orphan_continuation",
+        ),
+        pytest.param(
+            "interleaved_message",
+            [
+                _frame(first, b"a", fin=False) + _frame(second, b"b")
+                for first, second in ((OP_BINARY, OP_BINARY), (OP_TEXT, OP_BINARY), (OP_BINARY, OP_TEXT))
+            ],
+            _frame(OP_BINARY, b"a", fin=False) + _frame(OP_BINARY, b"b"),
+            id="interleaved_message",
+        ),
+    ],
+)
+async def test_nb_ws_frame_protocol_errors_1002(
+    mk: Callable[..., Harness], reason: str, streams: list[bytes], session_stream: bytes
+) -> None:
+    for stream in streams:
+        e = _err(stream)
+        assert (e.code, e.reason) == (1002, reason)
+    h = await _session_close(mk, session_stream, 1002)
+    assert h.handler.frames == []
 
 
 async def test_nb_ws_16_non_minimal_length_1002(mk: Callable[..., Harness]) -> None:
@@ -605,24 +647,6 @@ async def test_nb_ws_17_control_frame_rules_1002(mk: Callable[..., Harness]) -> 
     assert _run([_frame(OP_PING, b"p" * 125)]) == ([WsEvent("ping", b"p" * 125)], None)
     await _session_close(mk, _frame(OP_PING, b"p" * 126), 1002)
     await _session_close(mk, _frame(OP_PING, b"p", fin=False), 1002)
-
-
-async def test_nb_ws_18_orphan_continuation_1002(mk: Callable[..., Harness]) -> None:
-    for stream in (
-        _frame(OP_CONT, b"x"),
-        _frame(OP_CONT, b"x", fin=False),
-        _frame(OP_BINARY, b"whole") + _frame(OP_CONT, b"x"),
-    ):
-        assert _err(stream).reason == "orphan_continuation"
-    await _session_close(mk, _frame(OP_CONT, b"x"), 1002)
-
-
-async def test_nb_ws_19_new_message_inside_fragmented_message_1002(mk: Callable[..., Harness]) -> None:
-    for first, second in ((OP_BINARY, OP_BINARY), (OP_TEXT, OP_BINARY), (OP_BINARY, OP_TEXT)):
-        stream = _frame(first, b"a", fin=False) + _frame(second, b"b")
-        assert _err(stream).reason == "interleaved_message"
-    h = await _session_close(mk, _frame(OP_BINARY, b"a", fin=False) + _frame(OP_BINARY, b"b"), 1002)
-    assert h.handler.frames == []
 
 
 async def test_nb_ws_20_zero_length_data_frame_1002(mk: Callable[..., Harness]) -> None:

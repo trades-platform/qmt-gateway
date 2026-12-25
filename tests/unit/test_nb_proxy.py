@@ -43,21 +43,32 @@ def test_nb_pxy_01_rightmost_untrusted_item_wins() -> None:
     assert effective_client_ip(["198.51.100.1, 127.0.0.5, 127.9.9.9"], wide) == "198.51.100.1"
 
 
-def test_nb_pxy_02_missing_header_is_an_error() -> None:
-    for headers in ([], [""], ["   "], ["\t"], ["", " "]):
-        assert _xff_reason(headers) == "xff_missing", headers
-
-
-def test_nb_pxy_03_empty_item_is_an_error() -> None:
-    for headers in (
-        ["1.2.3.4,,5.6.7.8"],
-        ["1.2.3.4, "],
-        [", 1.2.3.4"],
-        [" , "],
-        ["1.2.3.4", ""],  # an empty second header adds an empty item after concatenation
-        ["", "1.2.3.4"],
-    ):
-        assert _xff_reason(headers) == "xff_invalid", headers
+@pytest.mark.parametrize(
+    ("expected_reason", "header_cases"),
+    [
+        pytest.param("xff_missing", ([], [""], ["   "], ["\t"], ["", " "]), id="missing"),
+        pytest.param(
+            "xff_invalid",
+            (
+                ["1.2.3.4,,5.6.7.8"],
+                ["1.2.3.4, "],
+                [", 1.2.3.4"],
+                [" , "],
+                ["1.2.3.4", ""],  # an empty second header adds an empty item after concatenation
+                ["", "1.2.3.4"],
+            ),
+            id="empty_item",
+        ),
+        pytest.param(
+            "xff_all_trusted",
+            (["127.0.0.1, ::1"], ["127.0.0.1"], ["::ffff:127.0.0.1"], ["::1", "127.0.0.1"]),
+            id="all_trusted",
+        ),
+    ],
+)
+def test_xff_header_rejections(expected_reason: str, header_cases: tuple[list[str], ...]) -> None:
+    for headers in header_cases:
+        assert _xff_reason(headers) == expected_reason, headers
 
 
 def test_nb_pxy_04_more_than_16_items_is_an_error() -> None:
@@ -66,11 +77,6 @@ def test_nb_pxy_04_more_than_16_items_is_an_error() -> None:
     assert _xff_reason([_ips(17)]) == "xff_too_many"
     assert _xff_reason([_ips(9), _ips(8)]) == "xff_too_many"  # counted across headers
     assert _xff_reason([_ips(16) + ", 127.0.0.1"]) == "xff_too_many"  # trusted items count too
-
-
-def test_nb_pxy_05_all_trusted_chain_is_an_error() -> None:
-    for headers in (["127.0.0.1, ::1"], ["127.0.0.1"], ["::ffff:127.0.0.1"], ["::1", "127.0.0.1"]):
-        assert _xff_reason(headers) == "xff_all_trusted", headers
 
 
 def test_nb_pxy_06_invalid_literals_are_rejected() -> None:

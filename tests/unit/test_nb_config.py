@@ -200,22 +200,67 @@ def test_nb_cfg_06_wan_requires_mtls_and_tls13() -> None:
     _bad(_tree(_with(TLS_LAN, tls__client_auth="maybe")), r"client_auth must be one of")
 
 
-def test_nb_cfg_07_client_auth_requires_ca() -> None:
-    """T-NB-CFG-07: client_auth optional/required without client_ca_file is rejected."""
+@pytest.mark.parametrize(
+    ("tree", "match"),
+    [
+        pytest.param(_tree(_with(TLS_LAN, tls__client_auth="optional")), r"client_ca_file is required", id="opt_no_ca"),
+        pytest.param(
+            _tree(_with(TLS_LAN, tls__client_auth="optional", tls__client_ca_file="")),
+            r"client_ca_file is required",
+            id="opt_empty_ca",
+        ),
+        pytest.param(_tree(_with(TLS_LAN, tls__client_auth="required")), r"client_ca_file is required", id="req_no_ca"),
+        pytest.param(
+            _tree(_with(TLS_LAN, tls__client_auth="required", tls__client_ca_file="")),
+            r"client_ca_file is required",
+            id="req_empty_ca",
+        ),
+        pytest.param(_tree(_with(TLS_LAN, tls__cert_file="")), r"cert_file and key_file are required", id="no_cert"),
+        pytest.param(_tree({"url": "tls://0.0.0.0:7443", "exposure": "lan"}), r"tls section is required", id="no_tls"),
+        pytest.param(
+            _tree(_with(TLS_LAN, tls__crl_file="/etc/qgw/crl.pem")), r"crl_file requires client_auth", id="crl"
+        ),
+        pytest.param(_tree(_with(TLS_LAN, proxy=dict(PROXY))), r"proxy: section not allowed", id="proxy_on_tls"),
+        pytest.param(_tree(_with(WSS_WAN, proxy=dict(PROXY))), r"proxy: section not allowed", id="proxy_on_wss"),
+        pytest.param(_tree(_with(TCP, proxy=dict(PROXY))), r"proxy: section not allowed", id="proxy_on_tcp"),
+        pytest.param(
+            _with(
+                _tree({"url": "npipe://./pipe/QGW"}),
+                agent_listen__endpoints=["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"],
+            ),
+            r"npipe name conflicts",
+            id="npipe_agent_ci_conflict",
+        ),
+        pytest.param(
+            _tree(NPIPE, {"url": "npipe://./pipe/QGW-NB"}), r"npipe name conflicts", id="npipe_nb_ci_conflict"
+        ),
+        pytest.param(_tree(UNIX, UNIX), r"unix socket path duplicates", id="unix_dup"),
+        pytest.param(
+            _tree({"url": "unix:///run/qgw/" + "s" * 90}), r"unix socket path exceeds 92 bytes", id="unix_len"
+        ),
+        pytest.param(_tree({"url": "unix://run/qgw/nb.sock"}), r"invalid endpoint URL", id="unix_bad_url"),
+    ],
+)
+def test_nb_cfg_listener_rejections(tree: dict[str, Any], match: str) -> None:
+    _bad(tree, match)
+
+
+def test_nb_cfg_listener_valid_tls_proxy_and_ipc_combinations() -> None:
     for mode in ("optional", "required"):
-        _bad(_tree(_with(TLS_LAN, tls__client_auth=mode)), r"client_ca_file is required")
-        _bad(_tree(_with(TLS_LAN, tls__client_auth=mode, tls__client_ca_file="")), r"client_ca_file is required")
         _ok(_tree(_with(TLS_LAN, tls__client_auth=mode, tls__client_ca_file="/etc/qgw/ca.crt")))
-    _bad(_tree(_with(TLS_LAN, tls__cert_file="")), r"cert_file and key_file are required")
-    _bad(_tree({"url": "tls://0.0.0.0:7443", "exposure": "lan"}), r"tls section is required")
-
-
-def test_nb_cfg_08_crl_requires_client_auth() -> None:
-    """T-NB-CFG-08: a non-empty crl_file requires client_auth != none."""
-    _bad(_tree(_with(TLS_LAN, tls__crl_file="/etc/qgw/crl.pem")), r"crl_file requires client_auth")
-    for mode in ("optional", "required"):
         _ok(_tree(_with(TLS_LAN, tls__client_auth=mode, tls__client_ca_file="/etc/qgw/ca.crt", tls__crl_file="/c")))
     _ok(_tree(_with(TLS_LAN, tls__crl_file="")))
+    cfg = _ok(_tree(WS_PROXY))
+    assert cfg.northbound is not None
+    proxy = cfg.northbound.listeners[0].proxy
+    assert proxy is not None and proxy.to_settings().trusted == ("127.0.0.1/32", "::1/128")
+    _ok(
+        _with(
+            _tree(NPIPE, {"url": "npipe://./pipe/qgw-nb2"}),
+            agent_listen__endpoints=["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"],
+        )
+    )
+    _ok(_tree(UNIX, {"url": "unix:///run/qgw/nb2.sock"}))
 
 
 def test_nb_cfg_09_section_ownership() -> None:
@@ -255,16 +300,6 @@ def test_nb_cfg_09_section_ownership() -> None:
                 _ok(_tree(listener))
             else:
                 _bad(_tree(listener), rf"\.{section}: section not allowed on {scheme}://")
-
-
-def test_nb_cfg_10_proxy_only_on_loopback_ws() -> None:
-    """T-NB-CFG-10: proxy on tls/wss/tcp listeners is rejected; loopback ws accepts it."""
-    for base in (TLS_LAN, WSS_WAN, TCP):
-        _bad(_tree(_with(base, proxy=dict(PROXY))), r"proxy: section not allowed")
-    cfg = _ok(_tree(WS_PROXY))
-    assert cfg.northbound is not None
-    proxy = cfg.northbound.listeners[0].proxy
-    assert proxy is not None and proxy.to_settings().trusted == ("127.0.0.1/32", "::1/128")
 
 
 def test_nb_cfg_11_proxy_trusted_loopback_only() -> None:
@@ -334,22 +369,6 @@ def test_nb_cfg_14_endpoint_conflicts() -> None:
     )
     for agent_eps, listeners in no_conflicts:
         _ok(_with(_tree(*listeners), agent_listen__endpoints=agent_eps))
-
-
-def test_nb_cfg_15_npipe_name_case_insensitive_conflict() -> None:
-    """T-NB-CFG-15: npipe names are unique case-insensitively across the Agent link and northbound."""
-    agent_pipe = ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]
-    _bad(_with(_tree({"url": "npipe://./pipe/QGW"}), agent_listen__endpoints=agent_pipe), r"npipe name conflicts")
-    _bad(_tree(NPIPE, {"url": "npipe://./pipe/QGW-NB"}), r"npipe name conflicts")
-    _ok(_with(_tree(NPIPE, {"url": "npipe://./pipe/qgw-nb2"}), agent_listen__endpoints=agent_pipe))
-
-
-def test_nb_cfg_16_unix_path_unique() -> None:
-    """T-NB-CFG-16: unix socket paths are unique and within the URL length budget."""
-    _bad(_tree(UNIX, UNIX), r"unix socket path duplicates")
-    _ok(_tree(UNIX, {"url": "unix:///run/qgw/nb2.sock"}))
-    _bad(_tree({"url": "unix:///run/qgw/" + "s" * 90}), r"unix socket path exceeds 92 bytes")
-    _bad(_tree({"url": "unix://run/qgw/nb.sock"}), r"invalid endpoint URL")
 
 
 def test_nb_cfg_17_listeners_require_strategies() -> None:
@@ -548,43 +567,116 @@ def test_nb_zmq_10_scheme_matrix() -> None:
     _bad(_tree(TCP, quote_channel={"url": "zmq+tcp://127.0.0.1:7311"}), r"only zmqpub\+tcp is allowed")
 
 
-def test_nb_zmq_11_plaintext_loopback_and_no_path() -> None:
-    """T-NB-ZMQ-11: plaintext ZMQ endpoints allow canonical loopback only and never carry a path."""
-    for bad_url in (
-        "zmq+tcp://127.0.0.1:7211/x",
-        "zmq+tcp://localhost:7211",
-        "zmq+tcp://127.1:7211",
-        "zmq+tcp://[::ffff:127.0.0.1]:7211",
-    ):
-        _bad(_tree({"url": bad_url}))
-    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311/q"}))
-    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://localhost:7311"}))
+@pytest.mark.parametrize(
+    ("tree", "match"),
+    [
+        pytest.param(_tree({"url": "zmq+tcp://127.0.0.1:7211/x"}), None, id="zmq_path"),
+        pytest.param(_tree({"url": "zmq+tcp://localhost:7211"}), None, id="zmq_localhost"),
+        pytest.param(_tree({"url": "zmq+tcp://127.1:7211"}), None, id="zmq_short_ip"),
+        pytest.param(_tree({"url": "zmq+tcp://[::ffff:127.0.0.1]:7211"}), None, id="zmq_v4mapped"),
+        pytest.param(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311/q"}), None, id="qch_path"),
+        pytest.param(_tree(TCP, quote_channel={"url": "zmqpub+tcp://localhost:7311"}), None, id="qch_localhost"),
+        pytest.param(
+            _tree({"url": "zmq+tcp://0.0.0.0:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}),
+            r"exposure is required",
+            id="zmq_no_exp",
+        ),
+        pytest.param(_tree({"url": "zmq+tcp://127.0.0.1:7211", "exposure": "lan"}), r"always local", id="zmq_lo_lan"),
+        pytest.param(
+            _tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "curve": ZMQ_CURVE_FILES}),
+            r"exposure is required",
+            id="qch_no_exp",
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311", "exposure": "wan"}),
+            r"always local",
+            id="qch_lo_wan",
+        ),
+        pytest.param(
+            _tree({"url": "zmq+tcp://0.0.0.0:7211", "exposure": "lan"}), r"curve is required", id="zmq_no_curve"
+        ),
+        pytest.param(
+            _tree({"url": "zmq+tcp://10.8.0.5:7211", "exposure": "wan", "zmq": {}}),
+            r"curve is required",
+            id="zmq_empty_curve",
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "exposure": "lan"}),
+            r"curve is required",
+            id="qch_no_curve",
+        ),
+        pytest.param(_tree(_with(TCP, zmq={})), r"zmq: section not allowed", id="zmq_sec_on_tcp"),
+        pytest.param(_tree(_with(WS, zmq={})), r"zmq: section not allowed", id="zmq_sec_on_ws"),
+        pytest.param(_tree(_with(UNIX, zmq={})), r"zmq: section not allowed", id="zmq_sec_on_unix"),
+        pytest.param(_tree(_with(TLS_LAN, zmq={})), r"zmq: section not allowed", id="zmq_sec_on_tls"),
+        pytest.param(_tree(_with(ZMQ_LOOPBACK, tuning={})), r"tuning: section not allowed", id="tuning_on_zmq"),
+        pytest.param(_tree(TCP, {"url": "zmq+tcp://127.0.0.1:7201"}), r"conflicts with", id="conflict_tcp_zmq"),
+        pytest.param(
+            _tree(ZMQ_LOOPBACK, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7211"}),
+            r"conflicts with",
+            id="conflict_zmq_qch",
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7101"}),
+            r"conflicts with",
+            id="conflict_agent_qch",
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "hb_interval_ms": 199}), r"hb_interval_ms", id="qch_hb_lo"
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "hb_interval_ms": 10001}), r"hb_interval_ms", id="qch_hb_hi"
+        ),
+        pytest.param(_tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "sndhwm": 999}), r"sndhwm", id="qch_hwm_lo"),
+        pytest.param(_tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "sndhwm": 1000001}), r"sndhwm", id="qch_hwm_hi"),
+        pytest.param(
+            _tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "max_subscribers": 0}), r"max_subscribers", id="qch_sub_lo"
+        ),
+        pytest.param(
+            _tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, "max_subscribers": 2049}), r"max_subscribers", id="qch_sub_hi"
+        ),
+        pytest.param(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"sndhwm": 0}}), r"sndhwm", id="zmq_sndhwm"),
+        pytest.param(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"rcvhwm": 0}}), r"rcvhwm", id="zmq_rcvhwm"),
+        pytest.param(
+            _tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"heartbeat_ivl_ms": 99}}),
+            r"heartbeat_ivl_ms",
+            id="zmq_hb_ivl",
+        ),
+        pytest.param(
+            _tree(
+                {
+                    "url": "zmq+tcp://127.0.0.1:7211",
+                    "zmq": {"curve": {"public_key_file": "", "secret_key_file": "/etc/qgw/k"}},
+                }
+            ),
+            r"required",
+            id="zmq_curve_empty",
+        ),
+        pytest.param(
+            _tree(
+                {
+                    "url": "zmq+tcp://127.0.0.1:7211",
+                    "zmq": {"curve": {"public_key_file": "/etc/qgw/..", "secret_key_file": "/etc/qgw/k"}},
+                }
+            ),
+            r"public_key_file",
+            id="zmq_curve_dotdot",
+        ),
+    ],
+)
+def test_nb_zmq_config_rejections(tree: dict[str, Any], match: str | None) -> None:
+    _bad(tree, match)
+
+
+def test_nb_zmq_valid_loopback_and_lan_exposure() -> None:
     _ok(_tree({"url": "zmq+tcp://[::1]:7211"}, quote_channel={"url": "zmqpub+tcp://[::1]:7312"}))
-
-
-def test_nb_zmq_12_exposure_rules() -> None:
-    """T-NB-ZMQ-12: non-loopback ZMQ requires lan|wan; loopback ZMQ rejects lan|wan."""
-    _bad(_tree({"url": "zmq+tcp://0.0.0.0:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}), r"exposure is required")
-    _bad(_tree({"url": "zmq+tcp://127.0.0.1:7211", "exposure": "lan"}), r"always local")
-    _bad(
-        _tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "curve": ZMQ_CURVE_FILES}),
-        r"exposure is required",
-    )
-    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7311", "exposure": "wan"}), r"always local")
+    _ok(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}))
     cfg = _ok(_tree(ZMQ_LAN, quote_channel=ZMQ_PUB_LAN))
     assert cfg.northbound is not None
     assert cfg.northbound.listeners[0].pool() == "remote"
     assert cfg.northbound.listeners[0].effective_exposure() == "lan"
     assert cfg.northbound.quote_channel is not None
     assert cfg.northbound.quote_channel.pool() == "remote"
-
-
-def test_nb_zmq_13_non_loopback_requires_curve() -> None:
-    """T-NB-ZMQ-13: non-loopback zmq+tcp and quote_channel require CURVE keypair."""
-    _bad(_tree({"url": "zmq+tcp://0.0.0.0:7211", "exposure": "lan"}), r"curve is required")
-    _bad(_tree({"url": "zmq+tcp://10.8.0.5:7211", "exposure": "wan", "zmq": {}}), r"curve is required")
-    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://0.0.0.0:7311", "exposure": "lan"}), r"curve is required")
-    _ok(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": {"curve": ZMQ_CURVE_FILES}}))
 
 
 def test_nb_zmq_14_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> None:
@@ -618,45 +710,6 @@ def test_nb_zmq_14_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> No
         )
     )
     assert cfg.strategies["alpha1"].zmq_curve_public_keys == [Z85_PUB_A]
-
-
-def test_nb_zmq_15_zmq_section_only_on_zmq_tcp() -> None:
-    """T-NB-ZMQ-15: zmq section is allowed exclusively on zmq+tcp listeners."""
-    for listener in (TCP, WS, UNIX, TLS_LAN):
-        _bad(_tree(_with(listener, zmq={})), r"zmq: section not allowed")
-    _bad(_tree(_with(ZMQ_LOOPBACK, tuning={})), r"tuning: section not allowed")
-
-
-def test_nb_zmq_16_endpoint_conflicts_include_zmq_and_quote_channel() -> None:
-    """T-NB-ZMQ-16: port/host conflict detection covers zmq+tcp and zmqpub+tcp."""
-    _bad(_tree(TCP, {"url": "zmq+tcp://127.0.0.1:7201"}), r"conflicts with")
-    _bad(_tree(ZMQ_LOOPBACK, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7211"}), r"conflicts with")
-    _bad(_tree(TCP, quote_channel={"url": "zmqpub+tcp://127.0.0.1:7101"}), r"conflicts with")
-
-
-def test_nb_zmq_17_quote_channel_numeric_bounds() -> None:
-    """T-NB-ZMQ-17: quote_channel validates hb_interval_ms, sndhwm, and max_subscribers ranges."""
-    for bad_qc, match in (
-        ({"hb_interval_ms": 199}, r"hb_interval_ms"),
-        ({"hb_interval_ms": 10001}, r"hb_interval_ms"),
-        ({"sndhwm": 999}, r"sndhwm"),
-        ({"sndhwm": 1000001}, r"sndhwm"),
-        ({"max_subscribers": 0}, r"max_subscribers"),
-        ({"max_subscribers": 2049}, r"max_subscribers"),
-    ):
-        _bad(_tree(TCP, quote_channel={**ZMQ_PUB_LOOPBACK, **bad_qc}), match)
-
-
-def test_nb_zmq_18_zmq_listener_numeric_and_curve_paths() -> None:
-    """T-NB-ZMQ-18: zmq listener validates sndhwm, rcvhwm, heartbeat_ivl_ms, and CURVE file paths."""
-    for bad_zmq, match in (
-        ({"sndhwm": 0}, r"sndhwm"),
-        ({"rcvhwm": 0}, r"rcvhwm"),
-        ({"heartbeat_ivl_ms": 99}, r"heartbeat_ivl_ms"),
-        ({"curve": {"public_key_file": "", "secret_key_file": "/etc/qgw/k"}}, r"required"),
-        ({"curve": {"public_key_file": "/etc/qgw/..", "secret_key_file": "/etc/qgw/k"}}, r"public_key_file"),
-    ):
-        _bad(_tree({"url": "zmq+tcp://127.0.0.1:7211", "zmq": bad_zmq}), match)
 
 
 def test_nb_zmq_19_missing_pyzmq_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
