@@ -428,57 +428,43 @@ async def test_nb_auth_15_second_hello_during_fail_delay_closes_counted_once(
         assert _fails(h) == 1 and _fails(h, "proof") == 1 and _source_failures(h) == 1
 
 
-async def test_nb_auth_16_msgpack_hello_is_bad_frame(tmp_path: Path) -> None:
-    """T-NB-AUTH-16: a MessagePack-encoded hello → ``auth_fail{E_BAD_FRAME}`` (handshake frames are JSON only)."""
-    async with NbHarness(tmp_path) as h:
-        cli = h.client()
-        await cli.connect()
-        cli.send_raw(msgpack_hello_frame(cli.build_hello("alpha1", h.secret("alpha1"))))
-        f = await _auth_fail(h, cli)
-        assert f.e == {"code": E_BAD_FRAME, "msg": "bad frame"}
-        assert _fails(h, "bad_frame") == 1
-
-
-async def test_nb_auth_17_duplicate_keys_are_bad_frame(tmp_path: Path) -> None:
-    """T-NB-AUTH-17: duplicate keys at the top level, inside ``p`` and nested, and depth 33 → ``E_BAD_FRAME``."""
-    names = ("neg_hello_dup_top_level", "neg_hello_dup_key", "neg_hello_dup_nested", "neg_hello_depth_33")
+@pytest.mark.parametrize("kind", ["msgpack", "dup_and_depth", "nonce_and_tail_bits"])
+async def test_nb_auth_malformed_hello_is_bad_frame(tmp_path: Path, kind: str) -> None:
+    """Msgpack hello, duplicate keys / depth 33, and bad nonce/proof base64url tail bits all return E_BAD_FRAME."""
     async with NbHarness(tmp_path, northbound=RELAXED) as h:
         clients = []
-        for name in names:
+        if kind == "msgpack":
             cli = h.client()
             await cli.connect()
-            cli.send_raw((GOLDEN_HS / f"{name}.json").read_bytes().rstrip(b"\n"))
+            cli.send_raw(msgpack_hello_frame(cli.build_hello("alpha1", h.secret("alpha1"))))
             clients.append(cli)
-        await _session_in(h, NbState.PREAUTH_FAIL_DELAY, len(names))
-        h.advance_steps(600)
-        for cli in clients:
-            assert (await cli.recv_until("auth_fail")).code == E_BAD_FRAME
-        assert _fails(h, "bad_frame") == len(names)
-
-
-async def test_nb_auth_18_nonce_length_and_tail_bits_are_bad_frame(tmp_path: Path) -> None:
-    """T-NB-AUTH-18: a 16-byte nonce, non-zero base64url tail bits (nonce or proof) and padding → ``E_BAD_FRAME``."""
-    async with NbHarness(tmp_path, northbound=RELAXED) as h:
-        clients = []
-        mutations: list[Callable[[dict[str, Any]], None]] = [
-            lambda p: p.__setitem__("client_nonce", nb_auth.b64url_encode(b"\x01" * 16)),
-            lambda p: p.__setitem__("client_nonce", _tail_bits(p["client_nonce"])),
-            lambda p: p.__setitem__("proof", _tail_bits(p["proof"])),
-            lambda p: p.__setitem__("proof", p["proof"] + "="),
-        ]
-        for mutate in mutations:
-            cli = h.client()
-            await cli.connect()
-            p = cli.build_hello("alpha1", h.secret("alpha1"), client_nonce=b"\x07" * 31 + b"\x09")
-            mutate(p)
-            cli.send_raw(cli.hello_frame(p))
-            clients.append(cli)
-        canonical = nb_auth.b64url_encode(b"\x07" * 31 + b"\x09")
-        assert _tail_bits(canonical) != canonical
+        elif kind == "dup_and_depth":
+            for name in ("neg_hello_dup_top_level", "neg_hello_dup_key", "neg_hello_dup_nested", "neg_hello_depth_33"):
+                cli = h.client()
+                await cli.connect()
+                cli.send_raw((GOLDEN_HS / f"{name}.json").read_bytes().rstrip(b"\n"))
+                clients.append(cli)
+        else:
+            mutations: list[Callable[[dict[str, Any]], None]] = [
+                lambda p: p.__setitem__("client_nonce", nb_auth.b64url_encode(b"\x01" * 16)),
+                lambda p: p.__setitem__("client_nonce", _tail_bits(p["client_nonce"])),
+                lambda p: p.__setitem__("proof", _tail_bits(p["proof"])),
+                lambda p: p.__setitem__("proof", p["proof"] + "="),
+            ]
+            for mutate in mutations:
+                cli = h.client()
+                await cli.connect()
+                p = cli.build_hello("alpha1", h.secret("alpha1"), client_nonce=b"\x07" * 31 + b"\x09")
+                mutate(p)
+                cli.send_raw(cli.hello_frame(p))
+                clients.append(cli)
+            canonical = nb_auth.b64url_encode(b"\x07" * 31 + b"\x09")
+            assert _tail_bits(canonical) != canonical
         await _session_in(h, NbState.PREAUTH_FAIL_DELAY, len(clients))
         h.advance_steps(600)
         for cli in clients:
-            assert (await cli.recv_until("auth_fail")).code == E_BAD_FRAME
+            f = await cli.recv_until("auth_fail")
+            assert f.e == {"code": E_BAD_FRAME, "msg": "bad frame"}
         assert _fails(h, "bad_frame") == len(clients)
 
 
