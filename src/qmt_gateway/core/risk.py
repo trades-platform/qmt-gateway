@@ -802,7 +802,7 @@ class RiskEngine:
                         side=Side.NONE,
                         qty=0,
                         ref_price_e4=0,
-                        fee_ver=aa_pre.fee_ver,
+                        fee_ver=aa_pre.resolve_order_fee_ver(norm.biz, norm.symbol),
                         biz=norm.biz,
                         amount_e4=norm.amount_e4,
                     )
@@ -912,7 +912,7 @@ class RiskEngine:
                     side=norm.side,
                     qty=norm.qty,
                     ref_price_e4=ref_px,
-                    fee_ver=aa.fee_ver,
+                    fee_ver=aa.resolve_order_fee_ver(norm.biz, norm.symbol),
                     phys_total_qty=phys_qty,
                     biz=norm.biz,
                     amount_e4=norm.amount_e4,

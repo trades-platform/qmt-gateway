@@ -21,8 +21,30 @@ class _AllocConfigUpdateReq(msgspec.Struct, forbid_unknown_fields=True):
     confirm_account_id: str
     request_id: str
     expected_alloc_config_rev: int
-    fee_ver: int
     config: dict[str, Any]
+    fee_ver: int | None = None
+    actor: str = "web:operator"
+    note: str | None = None
+
+
+class _FeeTierReq(msgspec.Struct, forbid_unknown_fields=True):
+    commission_ppm: int
+    min_commission_e4: int
+    stamp_duty_ppm: int
+    transfer_fee_ppm: int
+
+
+class _FeeTiersReq(msgspec.Struct, forbid_unknown_fields=True):
+    stock: _FeeTierReq
+    fund: _FeeTierReq
+    bond: _FeeTierReq
+
+
+class _UpdateAccountFeesReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    request_id: str
+    expected_rev: int
+    tiers: _FeeTiersReq
     actor: str = "web:operator"
     note: str | None = None
 
@@ -138,6 +160,24 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
 
     async def get_allocations(_request: Request, acc: str) -> Response:
         return json_response(svc.get_account_allocations_web(acc), status_code=200, headers=NO_STORE)
+
+    async def get_account_fees(_request: Request, acc: str) -> Response:
+        return json_response(svc.get_account_fees_web(acc), status_code=200, headers=NO_STORE)
+
+    async def update_account_fees(request: Request, acc: str) -> Response:
+        if (bad := check_write_headers(request)) is not None:
+            return bad
+        req = await read_body(request, _UpdateAccountFeesReq)
+        _require_confirm_acc(acc, req.confirm_account_id)
+        body = svc.update_account_fees_web(
+            acc,
+            tiers=msgspec.to_builtins(req.tiers),
+            expected_rev=req.expected_rev,
+            request_id=req.request_id,
+            actor=req.actor,
+            note=req.note,
+        )
+        return json_response(body, status_code=200, headers=NO_STORE)
 
     async def precheck_alloc(request: Request, acc: str) -> Response:
         if request.method == "POST":
@@ -290,6 +330,8 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
         return json_response(body, status_code=200, headers=NO_STORE)
 
     base = "/api/v1/accounts/{acc}/allocations"
+    router.add_api_route("/api/v1/accounts/{acc}/fees", get_account_fees, methods=["GET"], response_model=None)
+    router.add_api_route("/api/v1/accounts/{acc}/fees", update_account_fees, methods=["PUT"], response_model=None)
     router.add_api_route(base, get_allocations, methods=["GET"], response_model=None)
     router.add_api_route(f"{base}/precheck", precheck_alloc, methods=["GET", "POST"], response_model=None)
     router.add_api_route(f"{base}/config/revisions", list_config_revisions, methods=["GET"], response_model=None)

@@ -80,11 +80,11 @@ calendar:
 | `drift_confirm_runs`、`cash_drift_tolerance_e4` | `alloc_config_revs` | 2、500000（¥50） | `config_rev` |
 | `snapshot_refresh_s`、`snapshot_max_age_s` | `alloc_config_revs` | 60、180 | `config_rev` |
 | `workbench` | `alloc_config_revs` | `forbid`（MVP 唯一取值） | `config_rev` |
-| 费率（佣金、最低佣金、印花税、过户费） | `alloc_fee_schedules`，由 `alloc_config_revs.fee_ver` 绑定 | 250 ppm、¥5、500 ppm（仅卖方）、10 ppm（双向） | `config_rev` |
+| 账户分档费率（`STOCK`/`FUND`/`BOND` 三档，各含佣金、最低佣金、印花税、过户费） | `account_fee_revs` + `alloc_fee_schedules`（按账户独立配置，未启用共享亦可预配） | STOCK: 250 ppm / ¥5 / 500 ppm(卖) / 10 ppm；FUND & BOND: 250 ppm / ¥5 / 0 / 0 | `account_fee_revs.rev` |
 | 每策略限额 | `strategy_limits` | 不限；新建 `managed` 策略 `max_consecutive_rejects=10` | `strategy_limits.version` |
 
 **参数与费率的生效**（保存后立即生效，不必重启）：
-- **费率**：保存新费率 = 新增一个 `alloc_config_revs` 版本并绑定新的 `fee_ver`。已有订单始终按自己的 `fee_ver` 计费，包括之后的部分成交、隔夜占用与人工核销；只有切换后的新订单使用新费率。历史费率不可修改或删除。订单引用的费率无法读取时进入 `SAFE_MODE`，**不得改用当前费率**。
+- **费率**：账户费率独立于共享分账启停，通过 `account_fee_revs` 按账户维护 `STOCK`/`FUND`/`BOND` 三档（每档指向 `alloc_fee_schedules` 不可变行；`alloc_config_revs.fee_ver` 仅保留当时的 `stock_fee_ver` 作审计，运行时不用于计费）。共享账户下单时按纯函数 `fee_class(symbol)`（`DIRECT_REPAY` 固定取 `stock_fee_ver`）解析档位并固化至 `orders.fee_ver`；独占账户订单 `orders.fee_ver` 始终为 `NULL`。已有订单始终按自己的 `fee_ver` 计费，包括之后的部分成交、隔夜占用与人工核销；只有保存后的新订单使用新费率。历史费率不可修改或删除；订单引用的费率无法读取时进入 `SAFE_MODE`，**不得改用当前费率**。若 YAML 更换同一 `account_id` 的物理身份，旧 `account_fee_revs` 自动失效，绝不跨券商账户沿用。
 - **自成交收紧**（如 `reject_crossable` → `reject_any`）：允许切换，不撤已有挂单；响应列出已冲突的反向挂单，在它们终态前，相应方向的新单由 6a 拒绝。`control_groups` 仍须改 YAML 并重启。
 - **漂移与快照参数**：从下一次完整快照开始按新值重新累计连续次数；已写入的冻结**不会自动解除**，仍按 §7.1 人工逐因解冻。
 
@@ -112,7 +112,7 @@ calendar:
 - 启动时 `ACTIVE`、`ENABLING`、`DISABLING` 账户若已从 YAML 与映射覆盖层中消失，或物理身份不一致，**拒绝启动 Gateway**。此判定优先于把单个策略标为 `INVALID`。
 
 **启用、退役与停用**（都经 `doc/strategy-runtime.md` §9.4 的切换屏障）
-- **启用共享**：请求给出成员、参数与费率 → 写入 `state=ENABLING`，该账户的新单（含 Workbench）返回 `E_ACCOUNT_NOT_READY{reason:"alloc_enable_pending"}` → 满足以下条件后在一个事务中转 `ACTIVE`，并断开相关会话使其重新接管：
+- **启用共享**：请求给出成员与分账参数（`fee_ver` 已废弃为可选兼容项；若账户已有有效 `account_fee_revs` 则直接沿用，未配置且未传 `fee_ver` 则在同一 UoW 内写入三档默认值 `source=DEFAULT`，未配置且显式传 `fee_ver` 则三档同写 `source=LEGACY`；已配置且传入不同 `fee_ver` 返回 `409 fee_ver_deprecated`）→ 写入 `state=ENABLING`，该账户的新单（含 Workbench）返回 `E_ACCOUNT_NOT_READY{reason:"alloc_enable_pending"}` → 满足以下条件后在一个事务中转 `ACTIVE`，并断开相关会话使其重新接管：
   - 账户内没有任何非终态订单（含外部单），没有未决占用，且已取得完整快照；
   - 启用前 `T(X)` 中的策略都在成员名单中，否则列出 `unlisted_traders`；其中外部策略随时可能连接，其 `effective_rev` 还须已满足上述 owner 要求。
 - **退役 owner（`RETIRED`）**：停策略 → Web 划回全部资金持仓至 `UNASSIGNED` → 确认零余额/零挂单/零未决 → 执行退役。退役在同一事务中置 `state=RETIRED`、`trade_suspended=1` 并发布新一代，立即移出 `T(X)`；`effective_rev` 不变，也不要求先发布新版本。此后新单返回 `E_ACCOUNT_NOT_READY{reason:"owner_retired"}`，且不能再发布对该账户的交易授权：只有 X 一个账户的策略可直接归档，多账户策略须保存不含 X 的版本后才能再启动；退役后的迟到成交仍记归该 owner 并计入 Σ，不阻止启动但会阻止停用分账。
@@ -146,17 +146,27 @@ CREATE TRIGGER tr_orders_fee_ver_immutable BEFORE UPDATE OF fee_ver ON orders
   BEGIN SELECT RAISE(ABORT, 'orders.fee_ver is immutable'); END;
 ```
 
-### 3.2 9 张分账表（`alloc_*`）
+### 3.2 分账与账户费率表（`alloc_*`、`account_fee_revs`）
 
 ```sql
 CREATE TABLE alloc_fee_schedules (          -- 只追加，不可改删；params_json 为规范化 JSON
-  fee_ver INTEGER PRIMARY KEY AUTOINCREMENT, params_json TEXT NOT NULL UNIQUE, created_us INTEGER NOT NULL);
+  fee_ver INTEGER PRIMARY KEY AUTOINCREMENT, params_json TEXT NOT NULL UNIQUE, name TEXT, created_us INTEGER NOT NULL);
+
+CREATE TABLE account_fee_revs (             -- 只追加，不可改删；按账户维护 STOCK/FUND/BOND 三档费率，不外键 alloc_accounts
+  account_id TEXT NOT NULL, rev INTEGER NOT NULL CHECK (rev >= 1),
+  agent_id TEXT NOT NULL, broker_account_id TEXT NOT NULL, account_type TEXT NOT NULL CHECK (account_type IN ('STOCK','CREDIT')),
+  stock_fee_ver INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  fund_fee_ver  INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  bond_fee_ver  INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  source TEXT NOT NULL CHECK (source IN ('OPERATOR','DEFAULT','LEGACY')),
+  request_id TEXT NOT NULL, actor TEXT NOT NULL, note TEXT, created_us INTEGER NOT NULL,
+  PRIMARY KEY (account_id, rev)) WITHOUT ROWID;
 
 CREATE TABLE alloc_accounts (
   account_id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL, broker_account_id TEXT NOT NULL, account_type TEXT NOT NULL,
   state TEXT NOT NULL CHECK (state IN ('ENABLING','ACTIVE','DISABLING','DISABLED')),
-  config_rev INTEGER NOT NULL,              -- 生效的分账参数版本，同时决定新订单的 fee_ver；CAS 键
+  config_rev INTEGER NOT NULL,              -- 生效的分账参数版本；CAS 键
   members_version INTEGER NOT NULL DEFAULT 1,  -- 成员增减、退役、启停共享时 +1；CAS 键
   account_day TEXT NOT NULL,
   last_post_us INTEGER NOT NULL DEFAULT 0,
@@ -164,7 +174,7 @@ CREATE TABLE alloc_accounts (
   FOREIGN KEY (account_id, config_rev) REFERENCES alloc_config_revs(account_id, rev)
     DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID;
 
-CREATE TABLE alloc_config_revs (            -- 只追加，不可改删；分账参数与费率绑定的版本历史
+CREATE TABLE alloc_config_revs (            -- 只追加，不可改删；fee_ver 保留当时的 stock_fee_ver 仅供审计
   account_id TEXT NOT NULL REFERENCES alloc_accounts(account_id) DEFERRABLE INITIALLY DEFERRED,
   rev INTEGER NOT NULL CHECK (rev >= 1),
   fee_ver INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),

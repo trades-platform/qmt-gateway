@@ -20,7 +20,7 @@ from qmt_gateway.constants import (
     ORDER_TYPE_VOLUME,
 )
 from qmt_gateway.domain.accounts import AccountRef
-from qmt_gateway.domain.enums import AccountType, InstrumentClass, OrderBiz, PriceType, RiskClass, Side
+from qmt_gateway.domain.enums import AccountType, FeeClass, InstrumentClass, OrderBiz, PriceType, RiskClass, Side
 from qmt_gateway.domain.mapping import (
     OrderValidationPolicy,
     PlaceOrderCmd,
@@ -28,7 +28,7 @@ from qmt_gateway.domain.mapping import (
     resolve_biz,
     resolve_direct_repay_params,
 )
-from qmt_gateway.domain.symbols import classify_symbol, sanitize_limit_prices
+from qmt_gateway.domain.symbols import classify_symbol, fee_class, match_fee_class, sanitize_limit_prices
 from qmt_gateway.errors import GatewayError
 
 STOCK_ACC = AccountRef("htsc_stock_01", "htsc", "htsc-01", "8880001", AccountType.STOCK)
@@ -279,3 +279,37 @@ def test_map_05_new_stock_limit_price_sanity() -> None:
     assert sanitize_limit_prices(90000, 10**12) == (None, None)
     assert sanitize_limit_prices(110000, 90000) == (None, None)
     assert sanitize_limit_prices(90000, 110000) == (90000, 110000)
+
+
+def test_fee_class_exchange_prefixes_fallback_and_classify_symbol_invariance() -> None:
+    cases = [
+        ("600519.SH", FeeClass.STOCK),
+        ("688001.SH", FeeClass.STOCK),
+        ("000001.SZ", FeeClass.STOCK),
+        ("300750.SZ", FeeClass.STOCK),
+        ("302001.SZ", FeeClass.STOCK),
+        ("501018.SH", FeeClass.FUND),
+        ("508001.SH", FeeClass.FUND),
+        ("510300.SH", FeeClass.FUND),
+        ("511880.SH", FeeClass.FUND),
+        ("520990.SH", FeeClass.FUND),
+        ("588000.SH", FeeClass.FUND),
+        ("159915.SZ", FeeClass.FUND),
+        ("161005.SZ", FeeClass.FUND),
+        ("180101.SZ", FeeClass.FUND),
+        ("113050.SH", FeeClass.BOND),
+        ("132018.SH", FeeClass.BOND),
+        ("120003.SZ", FeeClass.BOND),
+        ("123001.SZ", FeeClass.BOND),
+    ]
+    for sym, expected in cases:
+        assert match_fee_class(sym) is expected, sym
+        assert fee_class(sym) is expected, sym
+
+    # Exchange-scoped prefixes must NOT cross-match; unknown falls back to STOCK
+    for unknown_sym in ("120001.SH", "132001.SZ", "900901.SH", "204001.SH"):
+        assert match_fee_class(unknown_sym) is None, unknown_sym
+        assert fee_class(unknown_sym) is FeeClass.STOCK, unknown_sym
+
+    # classify_symbol (lot/tick rules) remains untouched
+    assert classify_symbol("520990.SH") is InstrumentClass.MAIN

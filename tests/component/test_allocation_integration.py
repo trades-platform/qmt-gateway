@@ -963,3 +963,309 @@ async def test_backfill_missing_auto_pause_journal_on_next_boot(
     finally:
         app3.db.close()
 
+
+async def test_shared_tiered_fees_stock_etf_cb_rate_change_and_restart_audit(tmp_path: Path) -> None:
+    """Shared orders pick tier fee_ver by symbol, apply stock ¥76 vs ETF ¥25, isolate old orders, and pass restart."""
+    clock = _clock_at(10, 0)
+    db_path = tmp_path / "fee_tiers.db"
+    bkp_dir = tmp_path / "bkp_ft"
+    cfg = load_config_text(_yaml(db_path, bkp_dir))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        reg = app.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+                duplicate_session="reject",
+            ),
+            request_id="cr-s1",
+            actor="op",
+            publish=True,
+        )
+        # Enable WITHOUT fee_ver -> seeds DEFAULT 3 tiers (stock 250/50k/500/10, fund & bond 250/50k/0/0)
+        aa = reg.enable_allocation(
+            "acc_shared",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            account_day=clock.trading_day(),
+            request_id="en-ft",
+            actor="op",
+        )
+        assert aa.fees is not None and aa.fees.source == "DEFAULT"
+        old_stock_fv, old_fund_fv, old_bond_fv = aa.fees.stock_fee_ver, aa.fees.fund_fee_ver, aa.fees.bond_fee_ver
+        assert old_stock_fv != old_fund_fv
+
+        app.takeover.on_session_active("s1", "sess-s1")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest("sess-s1", "s1", "sess-s1", "tk-s1")
+        ).accepted is True
+        _attach_ready(
+            app,
+            cash_e4=10_000_000_000,
+            positions=[
+                Position(
+                    account_id="acc_shared",
+                    symbol="600519.SH",
+                    total_qty=20000,
+                    available_qty=20000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                ),
+                Position(
+                    account_id="acc_shared",
+                    symbol="510300.SH",
+                    total_qty=20000,
+                    available_qty=20000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                ),
+                Position(
+                    account_id="acc_shared",
+                    symbol="113050.SH",
+                    total_qty=20000,
+                    available_qty=20000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                ),
+            ],
+        )
+        phys = app.cache.build_physical_snapshot("acc_shared")
+        assert phys is not None
+        app.allocation.transfer_cash(
+            "acc_shared",
+            from_owner="UNASSIGNED",
+            to_owner="s1",
+            amount_e4=5_000_000_000,
+            request_id="fund-s1",
+            actor="op",
+            snap=phys,
+            has_orphans=False,
+            has_unproven_cash=False,
+        )
+        for sym in ("600519.SH", "510300.SH", "113050.SH"):
+            app.allocation.transfer_position(
+                "acc_shared",
+                symbol=sym,
+                from_owner="UNASSIGNED",
+                to_owner="s1",
+                sellable_qty=10000,
+                locked_qty=0,
+                request_id=f"pos-{sym}",
+                actor="op",
+                snap=phys,
+                has_open_orders=False,
+            )
+
+        # Place SELL ¥100,000 (10,000 @ ¥10 = 1_000_000_000 e4) across stock / ETF / CB
+        r_stk = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "sell-stk", "acc_shared", "600519.SH", OrderBiz.SELL, 100_000, 10000)
+        )
+        r_etf = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "sell-etf", "acc_shared", "510300.SH", OrderBiz.SELL, 100_000, 10000)
+        )
+        r_cb = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "sell-cb", "acc_shared", "113050.SH", OrderBiz.SELL, 100_000, 10000)
+        )
+        assert app.oms.orders[r_stk.order.order_uid].fee_ver == old_stock_fv
+        assert app.oms.orders[r_etf.order.order_uid].fee_ver == old_fund_fv
+        assert app.oms.orders[r_cb.order.order_uid].fee_ver == old_bond_fv
+
+        acct = app.router.get("acc_shared")
+        for idx, (res, sym) in enumerate([(r_stk, "600519.SH"), (r_etf, "510300.SH"), (r_cb, "113050.SH")], start=1):
+            with UnitOfWork(app.db) as uow:
+                app.oms.ingest_order(
+                    uow,
+                    acct,
+                    BrokerOrderDTO(
+                        broker_account_id="8880001",
+                        order_sys_id=f"sys-{idx}",
+                        exchange="SH",
+                        symbol=sym,
+                        status=56,
+                        volume=10000,
+                        traded_volume=10000,
+                        traded_price=10.0,
+                        remark=res.order.broker_tag,
+                        insert_date=clock.trading_day(),
+                    ),
+                    ObsKey(1, idx, 0),
+                    "CALLBACK",
+                )
+        fee_stk = int(
+            app.db.conn.execute(
+                "SELECT fee_e4 FROM alloc_order_posted WHERE order_uid = ?", (r_stk.order.order_uid,)
+            ).fetchone()[0]
+        )
+        fee_etf = int(
+            app.db.conn.execute(
+                "SELECT fee_e4 FROM alloc_order_posted WHERE order_uid = ?", (r_etf.order.order_uid,)
+            ).fetchone()[0]
+        )
+        fee_cb = int(
+            app.db.conn.execute(
+                "SELECT fee_e4 FROM alloc_order_posted WHERE order_uid = ?", (r_cb.order.order_uid,)
+            ).fetchone()[0]
+        )
+        assert fee_stk == 760_000  # ¥76.00 (25 comm + 50 stamp + 1 xfer)
+        assert fee_etf == 250_000  # ¥25.00 (25 comm, 0 stamp, 0 xfer)
+        assert fee_cb == 250_000   # ¥25.00
+
+        # Place an open ETF BUY under old fee_ver, then update account fees to lower ETF rate (50 ppm, min 0)
+        r_old_buy = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "buy-etf-old", "acc_shared", "510300.SH", OrderBiz.BUY, 100_000, 1000)
+        )
+        assert app.oms.orders[r_old_buy.order.order_uid].fee_ver == old_fund_fv
+
+        new_snap = reg.update_account_fees(
+            "acc_shared",
+            tiers={
+                "stock": {
+                    "commission_ppm": 100,
+                    "min_commission_e4": 50_000,
+                    "stamp_duty_ppm": 500,
+                    "transfer_fee_ppm": 10,
+                },
+                "fund": {"commission_ppm": 50, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+                "bond": {"commission_ppm": 50, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+            },
+            expected_rev=1,
+            request_id="upd-ft-2",
+            actor="op",
+        )
+        assert new_snap.fund_fee_ver != old_fund_fv
+
+        # New ETF BUY gets new fund_fee_ver; keep one open order across restart
+        r_new_buy = app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "buy-etf-new", "acc_shared", "510300.SH", OrderBiz.BUY, 100_000, 1000)
+        )
+        assert app.oms.orders[r_new_buy.order.order_uid].fee_ver == new_snap.fund_fee_ver
+
+        # Fill old order after fee update -> still billed at old rate (min ¥5 = 50_000 e4 on ¥10k, NOT ¥0.50!)
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                acct,
+                BrokerOrderDTO(
+                    broker_account_id="8880001",
+                    order_sys_id="sys-old-buy",
+                    exchange="SH",
+                    symbol="510300.SH",
+                    status=56,
+                    volume=1000,
+                    traded_volume=1000,
+                    traded_price=10.0,
+                    remark=r_old_buy.order.broker_tag,
+                    insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 10, 0),
+                "CALLBACK",
+            )
+        fee_old_buy = int(
+            app.db.conn.execute(
+                "SELECT fee_e4 FROM alloc_order_posted WHERE order_uid = ?", (r_old_buy.order.order_uid,)
+            ).fetchone()[0]
+        )
+        assert fee_old_buy == 50_000  # old min ¥5 preserved
+        res_before_restart = app.allocation.reserved_cash_e4("acc_shared", "s1")
+        assert res_before_restart == 100_000 * 1000 + 5_000  # ¥10,000 + ¥0.50 new ETF fee
+    finally:
+        app.db.close()
+
+    # Restart GatewayApp on same DB -> reservation identical & self-audit passes
+    app_r = GatewayApp(cfg, clock=clock)
+    try:
+        assert app_r.allocation.reserved_cash_e4("acc_shared", "s1") == res_before_restart
+        assert app_r.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app_r.db.close()
+
+
+async def test_exclusive_configured_fees_keep_null_fee_ver_and_unknown_prefix_alert_once(tmp_path: Path) -> None:
+    """Exclusive orders keep fee_ver=NULL even when fees are configured; shared unknown prefix alerts once."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "excl_unk.db", tmp_path / "bkp_eu"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        reg = app.strategy_registry
+        tiers = {
+            "stock": {
+                "commission_ppm": 120,
+                "min_commission_e4": 50_000,
+                "stamp_duty_ppm": 500,
+                "transfer_fee_ppm": 10,
+            },
+            "fund": {"commission_ppm": 50, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+            "bond": {"commission_ppm": 50, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+        }
+        # Pre-configure fees on exclusive account acc_excl
+        reg.update_account_fees("acc_excl", tiers=tiers, expected_rev=0, request_id="excl-fee-1", actor="op")
+        reg.create_strategy(
+            "s_ex",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_excl",),
+                can_trade=True,
+                exclusive_accounts=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-sex",
+            actor="op",
+            publish=True,
+        )
+        _setup_shared_two_owners(app)
+        app.takeover.on_session_active("s_ex", "sess-sex")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest("sess-sex", "s_ex", "sess-sex", "tk-s_ex")
+        ).accepted is True
+        _attach_ready(app, cash_e4=5_000_000_000)
+
+        # Exclusive order MUST have fee_ver=NULL and NO alloc_order_posted row
+        r_ex = app.oms.place_order(
+            _ctx("s_ex", "acc_excl"), _cmd("s_ex", "ex-1", "acc_excl", "600519.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        assert r_ex.order.reject_code is None
+        assert app.oms.orders[r_ex.order.order_uid].fee_ver is None
+        assert (
+            app.db.conn.execute(
+                "SELECT 1 FROM alloc_order_posted WHERE order_uid = ?", (r_ex.order.order_uid,)
+            ).fetchone()
+            is None
+        )
+
+        # Shared account unknown prefix (120001.SH): succeeds twice, uses STOCK fee_ver, emits throttled alert ONCE
+        phys = app.cache.build_physical_snapshot("acc_shared")
+        assert phys is not None
+        app.allocation.transfer_cash(
+            "acc_shared",
+            from_owner="UNASSIGNED",
+            to_owner="s1",
+            amount_e4=1_000_000_000,
+            request_id="fund-unk",
+            actor="op",
+            snap=phys,
+            has_orphans=False,
+            has_unproven_cash=False,
+        )
+        aa = reg.generation.alloc_accounts["acc_shared"]
+        assert aa.fees is not None
+        for i in (1, 2):
+            r_unk = app.oms.place_order(
+                _ctx("s1", "acc_shared"),
+                _cmd("s1", f"unk-{i}", "acc_shared", "120001.SH", OrderBiz.BUY, 100_000, 100),
+            )
+            assert r_unk.order.reject_code is None
+            assert app.oms.orders[r_unk.order.order_uid].fee_ver == aa.fees.stock_fee_ver
+
+        unk_alerts = [a for a in app.alerts.recent(50) if a.code == "ALLOC_FEE_CLASS_UNKNOWN"]
+        assert len(unk_alerts) == 1
+        assert unk_alerts[0].level == "WARNING"
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+

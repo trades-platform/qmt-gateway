@@ -409,3 +409,101 @@ async def test_get_allocations_returns_account_type_for_disabled_credit_and_stoc
             assert r_en_c.json()["error"]["code"] == "E_CONFLICT"
     finally:
         await svc.stop(0.2)
+
+
+async def test_account_fees_http_get_put_replay_cas_and_validation(tmp_path: Path) -> None:
+    """GET unconfigured (no DB write) -> PUT -> GET -> idempotent replay -> stale 409 -> invalid payloads rejected."""
+    clock = _clock_at(10, 0, day=22)
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=clock, run_ticker=False)
+    try:
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                g0 = await client.get("/api/v1/accounts/acc_s/fees", headers=_headers())
+                assert g0.status_code == 200
+                b0 = g0.json()
+                assert b0["configured"] is False and b0["rev"] == 0 and b0["source"] == "DEFAULT"
+                assert b0["tiers"]["stock"]["fee_ver"] is None and b0["tiers"]["fund"]["stamp_duty_ppm"] == 0
+                assert (
+                    int(svc._app.db.conn.execute("SELECT COUNT(*) FROM account_fee_revs").fetchone()[0]) == 0
+                )
+
+                good_tiers = {
+                    "stock": {
+                        "commission_ppm": 150,
+                        "min_commission_e4": 50_000,
+                        "stamp_duty_ppm": 500,
+                        "transfer_fee_ppm": 10,
+                    },
+                    "fund": {
+                        "commission_ppm": 50,
+                        "min_commission_e4": 0,
+                        "stamp_duty_ppm": 0,
+                        "transfer_fee_ppm": 0,
+                    },
+                    "bond": {
+                        "commission_ppm": 50,
+                        "min_commission_e4": 1_000,
+                        "stamp_duty_ppm": 0,
+                        "transfer_fee_ppm": 0,
+                    },
+                }
+                put_body = {
+                    "confirm_account_id": "acc_s",
+                    "request_id": "web-fees-1",
+                    "expected_rev": 0,
+                    "tiers": good_tiers,
+                    "note": "broker contract",
+                }
+                p1 = await client.put("/api/v1/accounts/acc_s/fees", headers=_headers(), json=put_body)
+                assert p1.status_code == 200
+                bp1 = p1.json()
+                assert bp1["configured"] is True and bp1["rev"] == 1 and bp1["source"] == "OPERATOR"
+
+                g1 = await client.get("/api/v1/accounts/acc_s/fees", headers=_headers())
+                assert g1.status_code == 200
+                bg1 = g1.json()
+                assert bg1["configured"] is True and bg1["rev"] == 1 and len(bg1["history"]) == 1
+
+                # Idempotent replay with same request_id returns exact original result
+                p1_rep = await client.put("/api/v1/accounts/acc_s/fees", headers=_headers(), json=put_body)
+                assert p1_rep.status_code == 200 and p1_rep.json() == bp1
+
+                # Stale expected_rev=0 with new request_id -> 409 stale_rev
+                p_stale = await client.put(
+                    "/api/v1/accounts/acc_s/fees",
+                    headers=_headers(),
+                    json={**put_body, "request_id": "web-fees-stale"},
+                )
+                assert p_stale.status_code == 409
+                err_data = p_stale.json()["error"]["data"]
+                assert err_data["reason"] == "stale_rev" and err_data["current_rev"] == 1
+
+                # Invalid payloads rejected and leave DB untouched
+                bad_payloads = [
+                    {
+                        **put_body,
+                        "request_id": "bad-1",
+                        "expected_rev": 1,
+                        "tiers": {"stock": good_tiers["stock"], "fund": good_tiers["fund"]},
+                    },
+                    {
+                        **put_body,
+                        "request_id": "bad-2",
+                        "expected_rev": 1,
+                        "tiers": {**good_tiers, "stock": {**good_tiers["stock"], "commission_ppm": -1}},
+                    },
+                    {
+                        **put_body,
+                        "request_id": "bad-3",
+                        "expected_rev": 1,
+                        "tiers": {**good_tiers, "extra": good_tiers["bond"]},
+                    },
+                ]
+                for bp in bad_payloads:
+                    r_bad = await client.put("/api/v1/accounts/acc_s/fees", headers=_headers(), json=bp)
+                    assert r_bad.status_code == 422, bp["request_id"]
+
+                assert int(svc._app.db.conn.execute("SELECT MAX(rev) FROM account_fee_revs").fetchone()[0]) == 1
+    finally:
+        await svc.stop(0.2)

@@ -237,6 +237,23 @@ CREATE TABLE alloc_fee_schedules (
   created_us INTEGER NOT NULL
 );
 
+CREATE TABLE account_fee_revs (
+  account_id        TEXT NOT NULL,
+  rev               INTEGER NOT NULL CHECK (rev >= 1),
+  agent_id          TEXT NOT NULL,
+  broker_account_id TEXT NOT NULL,
+  account_type      TEXT NOT NULL CHECK (account_type IN ('STOCK','CREDIT')),
+  stock_fee_ver     INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  fund_fee_ver      INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  bond_fee_ver      INTEGER NOT NULL REFERENCES alloc_fee_schedules(fee_ver),
+  source            TEXT NOT NULL CHECK (source IN ('OPERATOR','DEFAULT','LEGACY')),
+  request_id        TEXT NOT NULL,
+  actor             TEXT NOT NULL,
+  note              TEXT,
+  created_us        INTEGER NOT NULL,
+  PRIMARY KEY (account_id, rev)
+) WITHOUT ROWID;
+
 CREATE TABLE alloc_accounts (
   account_id        TEXT PRIMARY KEY,
   agent_id          TEXT NOT NULL,
@@ -340,6 +357,10 @@ CREATE TRIGGER tr_fee_no_update BEFORE UPDATE ON alloc_fee_schedules
   BEGIN SELECT RAISE(ABORT, 'alloc_fee_schedules is append-only'); END;
 CREATE TRIGGER tr_fee_no_delete BEFORE DELETE ON alloc_fee_schedules
   BEGIN SELECT RAISE(ABORT, 'alloc_fee_schedules is append-only'); END;
+CREATE TRIGGER tr_account_fee_revs_no_update BEFORE UPDATE ON account_fee_revs
+  BEGIN SELECT RAISE(ABORT, 'account_fee_revs is append-only'); END;
+CREATE TRIGGER tr_account_fee_revs_no_delete BEFORE DELETE ON account_fee_revs
+  BEGIN SELECT RAISE(ABORT, 'account_fee_revs is append-only'); END;
 CREATE TRIGGER tr_alloc_revs_no_update BEFORE UPDATE ON alloc_config_revs
   BEGIN SELECT RAISE(ABORT, 'alloc_config_revs is append-only'); END;
 CREATE TRIGGER tr_alloc_revs_no_delete BEFORE DELETE ON alloc_config_revs

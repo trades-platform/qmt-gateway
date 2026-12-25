@@ -126,13 +126,60 @@ export interface AccountAllocationsResp {
   account_day?: string;
   config_rev?: number;
   members_version?: number;
-  fee_ver?: number;
+  fee_ver?: number | null;
   config?: Record<string, unknown>;
   owners: AllocOwnerView[];
   unassigned: AllocUnassignedView | null;
   deficits: AllocDeficitView[];
   credit?: AllocCreditSummaryView | null;
   default_confirm_traders?: string[];
+}
+
+export type FeeSource = "OPERATOR" | "DEFAULT" | "LEGACY";
+
+export interface FeeTierParamsInput {
+  commission_ppm: number;
+  min_commission_e4: number;
+  stamp_duty_ppm: number;
+  transfer_fee_ppm: number;
+}
+
+export interface FeeTierView extends FeeTierParamsInput {
+  fee_ver: number | null;
+}
+
+export interface AccountFeeTiersInput {
+  stock: FeeTierParamsInput;
+  fund: FeeTierParamsInput;
+  bond: FeeTierParamsInput;
+}
+
+export interface AccountFeeTiersView {
+  stock: FeeTierView;
+  fund: FeeTierView;
+  bond: FeeTierView;
+}
+
+export interface AccountFeeHistoryItemView {
+  rev: number;
+  source: FeeSource;
+  tiers: AccountFeeTiersView;
+  actor: string;
+  note: string | null;
+  created_us: number;
+}
+
+export interface AccountFeesResp {
+  account_id: string;
+  account_type: "STOCK" | "CREDIT";
+  configured: boolean;
+  rev: number;
+  source: FeeSource;
+  tiers: AccountFeeTiersView;
+  actor: string | null;
+  note: string | null;
+  created_us: number | null;
+  history?: AccountFeeHistoryItemView[];
 }
 
 export interface AllocEnableHoldingInput {
@@ -195,6 +242,22 @@ export const allocationsApi = {
     request<AccountAllocationsResp>("GET", `/accounts/${encodeURIComponent(acc)}/allocations`, undefined, signal).then(
       (r) => r.data,
     ),
+
+  getFees: (acc: string, signal?: AbortSignal) =>
+    request<AccountFeesResp>("GET", `/accounts/${encodeURIComponent(acc)}/fees`, undefined, signal).then((r) => r.data),
+
+  updateFees: (
+    acc: string,
+    body: {
+      confirm_account_id: string;
+      request_id: string;
+      expected_rev: number;
+      tiers: AccountFeeTiersInput;
+      actor: string;
+      note?: string | null;
+    },
+  ) =>
+    request<AccountFeesResp>("PUT", `/accounts/${encodeURIComponent(acc)}/fees`, body).then((r) => r.data),
 
   precheck: (
     acc: string,
@@ -381,7 +444,7 @@ export const allocationsApi = {
       confirm_account_id: string;
       request_id: string;
       expected_alloc_config_rev: number;
-      fee_ver: number;
+      fee_ver?: number | null;
       config: Record<string, unknown>;
       actor: string;
       note?: string | null;

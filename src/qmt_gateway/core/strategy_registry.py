@@ -39,6 +39,8 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barrier_reason
 from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP, compute_credit_capacity_e4
+from qmt_gateway.domain.enums import FeeClass, OrderBiz
+from qmt_gateway.domain.symbols import fee_class
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database, UnitOfWork
@@ -50,6 +52,7 @@ StrategyKind = Literal["managed", "external_host", "unmanaged_sdk"]
 StrategyState = Literal["ACTIVE", "ARCHIVED"]
 AllocAccountState = Literal["ENABLING", "ACTIVE", "DISABLING", "DISABLED"]
 AllocOwnerState = Literal["ACTIVE", "RETIRED"]
+FeeSource = Literal["OPERATOR", "DEFAULT", "LEGACY"]
 DesiredState = Literal["running", "stopped"]
 DesiredAction = Literal["none", "start", "stop", "restart", "restart_wait", "switch_wait", "apply"]
 
@@ -314,6 +317,140 @@ class FeeSchedule:
 
 
 @dataclass(frozen=True, slots=True)
+class FeeTierParams:
+    """Validated 4-field integer fee parameters for one instrument tier."""
+
+    commission_ppm: int
+    min_commission_e4: int
+    stamp_duty_ppm: int
+    transfer_fee_ppm: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "commission_ppm": self.commission_ppm,
+            "min_commission_e4": self.min_commission_e4,
+            "stamp_duty_ppm": self.stamp_duty_ppm,
+            "transfer_fee_ppm": self.transfer_fee_ppm,
+        }
+
+
+DEFAULT_FEE_TIERS: Mapping[FeeClass, FeeTierParams] = MappingProxyType(
+    {
+        FeeClass.STOCK: FeeTierParams(
+            commission_ppm=250,
+            min_commission_e4=50_000,
+            stamp_duty_ppm=500,
+            transfer_fee_ppm=10,
+        ),
+        FeeClass.FUND: FeeTierParams(
+            commission_ppm=250,
+            min_commission_e4=50_000,
+            stamp_duty_ppm=0,
+            transfer_fee_ppm=0,
+        ),
+        FeeClass.BOND: FeeTierParams(
+            commission_ppm=250,
+            min_commission_e4=50_000,
+            stamp_duty_ppm=0,
+            transfer_fee_ppm=0,
+        ),
+    }
+)
+
+_REQUIRED_TIER_KEYS = ("stock", "fund", "bond")
+_REQUIRED_TIER_FIELDS = ("commission_ppm", "min_commission_e4", "stamp_duty_ppm", "transfer_fee_ppm")
+
+
+def normalize_fee_tiers(raw_tiers: Mapping[str, Any]) -> dict[str, FeeTierParams]:
+    """Validate and normalize ``{stock, fund, bond}`` tier parameters strictly (all required, no unknowns)."""
+    if not isinstance(raw_tiers, Mapping):
+        raise GatewayError(E_INVALID_PARAM, "tiers must be an object with stock/fund/bond", data={"field": "tiers"})
+    keys = set(raw_tiers.keys())
+    expected = set(_REQUIRED_TIER_KEYS)
+    missing = sorted(expected - keys)
+    extra = sorted(keys - expected)
+    if missing or extra:
+        raise GatewayError(
+            E_INVALID_PARAM,
+            f"tiers must have exact keys stock/fund/bond (missing={missing}, extra={extra})",
+            data={"field": "tiers"},
+        )
+    out: dict[str, FeeTierParams] = {}
+    for tk in _REQUIRED_TIER_KEYS:
+        item = raw_tiers[tk]
+        if isinstance(item, FeeTierParams):
+            validate_fee_params(
+                commission_ppm=item.commission_ppm,
+                min_commission_e4=item.min_commission_e4,
+                stamp_duty_ppm=item.stamp_duty_ppm,
+                transfer_fee_ppm=item.transfer_fee_ppm,
+            )
+            out[tk] = item
+            continue
+        if not isinstance(item, Mapping):
+            raise GatewayError(E_INVALID_PARAM, f"tiers.{tk} must be an object", data={"field": f"tiers.{tk}"})
+        fkeys = set(item.keys())
+        fexp = set(_REQUIRED_TIER_FIELDS)
+        fmiss = sorted(fexp - fkeys)
+        fext = sorted(fkeys - fexp)
+        if fmiss or fext:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"tiers.{tk} must have exact fee fields (missing={fmiss}, extra={fext})",
+                data={"field": f"tiers.{tk}"},
+            )
+        comm = item["commission_ppm"]
+        min_c = item["min_commission_e4"]
+        stamp = item["stamp_duty_ppm"]
+        xfer = item["transfer_fee_ppm"]
+        validate_fee_params(
+            commission_ppm=comm,
+            min_commission_e4=min_c,
+            stamp_duty_ppm=stamp,
+            transfer_fee_ppm=xfer,
+        )
+        out[tk] = FeeTierParams(
+            commission_ppm=comm,
+            min_commission_e4=min_c,
+            stamp_duty_ppm=stamp,
+            transfer_fee_ppm=xfer,
+        )
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class AccountFeeSnapshot:
+    """Immutable per-account 3-tier fee revision from ``account_fee_revs``."""
+
+    account_id: str
+    rev: int
+    agent_id: str
+    broker_account_id: str
+    account_type: str
+    stock_fee_ver: int
+    fund_fee_ver: int
+    bond_fee_ver: int
+    source: FeeSource
+    actor: str
+    note: str | None
+    created_us: int
+
+    def fee_ver_for(self, cls: FeeClass) -> int:
+        if cls is FeeClass.FUND:
+            return self.fund_fee_ver
+        if cls is FeeClass.BOND:
+            return self.bond_fee_ver
+        return self.stock_fee_ver
+
+    def identity_matches(self, *, agent_id: str, broker_account_id: str, account_type: str) -> bool:
+        return (
+            self.agent_id == agent_id
+            and self.broker_account_id == broker_account_id
+            and self.account_type == account_type
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CreditAllocThresholds:
     """Per-account CREDIT maintenance thresholds stored under ``AllocConfig.credit`` (Shared-Account v2)."""
 
@@ -503,10 +640,17 @@ class AllocAccountSnapshot:
     account_day: str
     last_post_us: int
     enabled_us: int
-    fee_ver: int
-    fee_schedule: FeeSchedule
+    fees: AccountFeeSnapshot | None
     config: AllocConfig
     owners: Mapping[str, AllocOwnerSnapshot]
+
+    def resolve_order_fee_ver(self, biz: OrderBiz, symbol: str) -> int:
+        """Resolve immutable ``fee_ver`` for one shared-account order at placement time."""
+        if self.fees is None:
+            raise GatewayError(E_SAFE_MODE, f"shared account {self.account_id} has no active fee configuration")
+        if biz is OrderBiz.DIRECT_REPAY:
+            return self.fees.stock_fee_ver
+        return self.fees.fee_ver_for(fee_class(symbol))
 
 
 @dataclass(frozen=True, slots=True)
@@ -640,6 +784,7 @@ class ConfigGeneration:
     strategies: Mapping[str, StrategySnapshot]
     published_strategies: Mapping[str, PublishedStrategy]
     alloc_accounts: Mapping[str, AllocAccountSnapshot]
+    account_fees: Mapping[str, AccountFeeSnapshot]
     fee_schedules: Mapping[int, FeeSchedule]
     tradable_by_account: Mapping[str, frozenset[str]]
 
@@ -650,6 +795,7 @@ class ConfigGeneration:
             strategies=MappingProxyType({}),
             published_strategies=MappingProxyType({}),
             alloc_accounts=MappingProxyType({}),
+            account_fees=MappingProxyType({}),
             fee_schedules=MappingProxyType({}),
             tradable_by_account=MappingProxyType({}),
         )
@@ -699,6 +845,7 @@ class ConfigGeneration:
             strategies=MappingProxyType(snaps),
             published_strategies=MappingProxyType(pub),
             alloc_accounts=MappingProxyType({}),
+            account_fees=MappingProxyType({}),
             fee_schedules=MappingProxyType({}),
             tradable_by_account=MappingProxyType({k: frozenset(v) for k, v in tradable.items()}),
         )
@@ -1118,6 +1265,47 @@ class StrategyRegistry:
         if missing_order_fv is not None:
             return _graph_mismatch(f"orders.fee_ver={missing_order_fv[0]} missing from alloc_fee_schedules")
 
+        # 1b. Load account_fee_revs (verify every tier fee_ver exists; keep latest rev per account)
+        latest_fees_by_acc: dict[str, AccountFeeSnapshot] = {}
+        for r in conn.execute(
+            "SELECT account_id, rev, agent_id, broker_account_id, account_type, "
+            "stock_fee_ver, fund_fee_ver, bond_fee_ver, source, actor, note, created_us "
+            "FROM account_fee_revs ORDER BY account_id ASC, rev ASC"
+        ):
+            acc_id = str(r["account_id"])
+            frev = int(r["rev"])
+            sfv = int(r["stock_fee_ver"])
+            ffv = int(r["fund_fee_ver"])
+            bfv = int(r["bond_fee_ver"])
+            for col_name, fv_val in (("stock_fee_ver", sfv), ("fund_fee_ver", ffv), ("bond_fee_ver", bfv)):
+                if fv_val not in fee_schedules:
+                    return _graph_mismatch(f"account_fee_revs({acc_id}, {frev}).{col_name}={fv_val} missing")
+            latest_fees_by_acc[acc_id] = AccountFeeSnapshot(
+                account_id=acc_id,
+                rev=frev,
+                agent_id=str(r["agent_id"]),
+                broker_account_id=str(r["broker_account_id"]),
+                account_type=str(r["account_type"]),
+                stock_fee_ver=sfv,
+                fund_fee_ver=ffv,
+                bond_fee_ver=bfv,
+                source=str(r["source"]),  # type: ignore[arg-type]
+                actor=str(r["actor"]),
+                note=str(r["note"]) if r["note"] is not None else None,
+                created_us=int(r["created_us"]),
+            )
+
+        # Effective fees: only latest rev whose physical identity matches config.accounts[acc]
+        account_fees: dict[str, AccountFeeSnapshot] = {}
+        for acc_id, fee_snap in latest_fees_by_acc.items():
+            cfg_acc = self.config.accounts.get(acc_id)
+            if cfg_acc is not None and fee_snap.identity_matches(
+                agent_id=cfg_acc.agent_id,
+                broker_account_id=cfg_acc.broker_account_id,
+                account_type=cfg_acc.account_type,
+            ):
+                account_fees[acc_id] = fee_snap
+
         # 2. Load strategy tables
         cfg_rows = conn.execute(
             "SELECT sid, sid_norm, display_name, state, current_rev, effective_rev, restorable_rev, "
@@ -1247,19 +1435,46 @@ class StrategyRegistry:
                 if cfg_acc.account_type not in ("STOCK", "CREDIT"):
                     raise ConfigError(f"shared account {acc_id} has unsupported account_type={cfg_acc.account_type}")
 
+            aa_agent = str(r["agent_id"])
+            aa_broker = str(r["broker_account_id"])
+            aa_type = str(r["account_type"])
+            latest_fee = latest_fees_by_acc.get(acc_id)
+            aa_fees: AccountFeeSnapshot | None
+            if a_state in ("ENABLING", "ACTIVE", "DISABLING"):
+                if latest_fee is None:
+                    return _graph_mismatch(f"alloc_accounts[{acc_id}] (state={a_state}) missing account_fee_revs")
+                if not latest_fee.identity_matches(
+                    agent_id=aa_agent, broker_account_id=aa_broker, account_type=aa_type
+                ):
+                    return _graph_mismatch(
+                        f"alloc_accounts[{acc_id}] account_fee_revs identity mismatch with alloc_accounts"
+                    )
+                aa_fees = latest_fee
+            else:
+                eff_fee = account_fees.get(acc_id)
+                aa_fees = (
+                    eff_fee
+                    if (
+                        eff_fee is not None
+                        and eff_fee.identity_matches(
+                            agent_id=aa_agent, broker_account_id=aa_broker, account_type=aa_type
+                        )
+                    )
+                    else None
+                )
+
             alloc_accounts[acc_id] = AllocAccountSnapshot(
                 account_id=acc_id,
-                agent_id=str(r["agent_id"]),
-                broker_account_id=str(r["broker_account_id"]),
-                account_type=str(r["account_type"]),
+                agent_id=aa_agent,
+                broker_account_id=aa_broker,
+                account_type=aa_type,
                 state=a_state,  # type: ignore[arg-type]
                 config_rev=crev,
                 members_version=int(r["members_version"]),
                 account_day=str(r["account_day"]),
                 last_post_us=int(r["last_post_us"]),
                 enabled_us=int(r["enabled_us"]),
-                fee_ver=fv,
-                fee_schedule=fsched,
+                fees=aa_fees,
                 config=acfg,
                 owners=MappingProxyType(owners_by_acc.get(acc_id, {})),
             )
@@ -1401,6 +1616,7 @@ class StrategyRegistry:
             strategies=MappingProxyType(strategies),
             published_strategies=MappingProxyType(published),
             alloc_accounts=MappingProxyType(alloc_accounts),
+            account_fees=MappingProxyType(account_fees),
             fee_schedules=MappingProxyType(fee_schedules),
             tradable_by_account=MappingProxyType({k: frozenset(v) for k, v in tradable_sets.items()}),
         )
@@ -2895,7 +3111,48 @@ class StrategyRegistry:
             self.stage_publish(uow)
         return expected_credential_version + 1
 
-    # Resource 6: Allocation config & fee schedules (CAS on alloc_accounts.config_rev)
+    # Resource 6: Allocation config & fee schedules (CAS on alloc_accounts.config_rev / account_fee_revs.rev)
+
+    def _upsert_fee_schedule_in_uow(
+        self,
+        uow: UnitOfWork,
+        *,
+        commission_ppm: int,
+        min_commission_e4: int,
+        stamp_duty_ppm: int,
+        transfer_fee_ppm: int,
+        name: str | None = None,
+        now_us: int,
+    ) -> tuple[int, str | None, dict[str, int]]:
+        validate_fee_params(
+            commission_ppm=commission_ppm,
+            min_commission_e4=min_commission_e4,
+            stamp_duty_ppm=stamp_duty_ppm,
+            transfer_fee_ppm=transfer_fee_ppm,
+        )
+        clean_name = name.strip() if isinstance(name, str) else None
+        if clean_name == "":
+            clean_name = None
+        if clean_name is not None and len(clean_name) > 64:
+            raise GatewayError(E_INVALID_PARAM, "fee schedule name must be <= 64 characters")
+        fs_proto = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm, clean_name)
+        pjson = fs_proto.params_json()
+        pdict = fs_proto.params_dict()
+        row = uow.execute(
+            "SELECT fee_ver, name FROM alloc_fee_schedules WHERE params_json = ?", (pjson,)
+        ).fetchone()
+        if row is not None:
+            fv = int(row["fee_ver"])
+            stored_name = str(row["name"]) if row["name"] is not None else None
+        else:
+            cur = uow.execute(
+                "INSERT INTO alloc_fee_schedules(params_json, name, created_us) VALUES(?, ?, ?)",
+                (pjson, clean_name, now_us),
+            )
+            assert cur.lastrowid is not None
+            fv = int(cur.lastrowid)
+            stored_name = clean_name
+        return fv, stored_name, pdict
 
     def get_or_create_fee_schedule(
         self,
@@ -2910,19 +3167,9 @@ class StrategyRegistry:
     ) -> FeeSchedule:
         """Return existing or newly inserted immutable ``FeeSchedule`` (append-only, never replaces)."""
         self._require_writable()
-        validate_fee_params(
-            commission_ppm=commission_ppm,
-            min_commission_e4=min_commission_e4,
-            stamp_duty_ppm=stamp_duty_ppm,
-            transfer_fee_ppm=transfer_fee_ppm,
-        )
         clean_name = name.strip() if isinstance(name, str) else None
         if clean_name == "":
             clean_name = None
-        if clean_name is not None and len(clean_name) > 64:
-            raise GatewayError(E_INVALID_PARAM, "fee schedule name must be <= 64 characters")
-        fs_proto = FeeSchedule(0, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm, clean_name)
-        pjson = fs_proto.params_json()
         # N5: exclude 'schema' metadata from alloc_requests digest so create_fee_schedule_web retries replay cleanly!
         req_params: dict[str, Any] = {
             "commission_ppm": commission_ppm,
@@ -2932,23 +3179,17 @@ class StrategyRegistry:
         }
         if clean_name is not None:
             req_params["name"] = clean_name
-        pdict = fs_proto.params_dict()
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
-            row = uow.execute(
-                "SELECT fee_ver, name FROM alloc_fee_schedules WHERE params_json = ?", (pjson,)
-            ).fetchone()
-            if row is not None:
-                fv = int(row["fee_ver"])
-                stored_name = str(row["name"]) if row["name"] is not None else None
-            else:
-                cur = uow.execute(
-                    "INSERT INTO alloc_fee_schedules(params_json, name, created_us) VALUES(?, ?, ?)",
-                    (pjson, clean_name, now_us),
-                )
-                assert cur.lastrowid is not None
-                fv = int(cur.lastrowid)
-                stored_name = clean_name
+            fv, stored_name, pdict = self._upsert_fee_schedule_in_uow(
+                uow,
+                commission_ppm=commission_ppm,
+                min_commission_e4=min_commission_e4,
+                stamp_duty_ppm=stamp_duty_ppm,
+                transfer_fee_ppm=transfer_fee_ppm,
+                name=clean_name,
+                now_us=now_us,
+            )
             if request_id is not None:
                 self.record_alloc_request_in_uow(
                     uow,
@@ -2962,12 +3203,125 @@ class StrategyRegistry:
             self.stage_publish(uow)
         return FeeSchedule(fv, commission_ppm, min_commission_e4, stamp_duty_ppm, transfer_fee_ppm, stored_name)
 
+    def update_account_fees(
+        self,
+        account_id: str,
+        *,
+        tiers: Mapping[str, Any],
+        expected_rev: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> AccountFeeSnapshot:
+        """Append a new 3-tier ``account_fee_revs`` revision with CAS on ``MAX(rev)``."""
+        self._require_writable()
+        if not isinstance(expected_rev, int) or isinstance(expected_rev, bool) or expected_rev < 0:
+            raise GatewayError(
+                E_INVALID_PARAM, "expected_rev must be a non-negative integer", data={"field": "expected_rev"}
+            )
+        cfg_acc = self.config.accounts.get(account_id)
+        if cfg_acc is None:
+            raise GatewayError(E_NOT_FOUND, f"unknown logical account: {account_id}")
+        if cfg_acc.account_type not in ("STOCK", "CREDIT"):
+            raise GatewayError(
+                E_INVALID_PARAM, f"account {account_id} has unsupported type {cfg_acc.account_type}"
+            )
+        norm = normalize_fee_tiers(tiers)
+        now_us = self.clock.now_us()
+        with UnitOfWork(self.db) as uow:
+            row = uow.execute(
+                "SELECT MAX(rev) FROM account_fee_revs WHERE account_id = ?", (account_id,)
+            ).fetchone()
+            current_rev = int(row[0]) if (row is not None and row[0] is not None) else 0
+            if current_rev != expected_rev:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale account fee revision",
+                    data={"reason": "stale_rev", "resource": "account_fees", "current_rev": current_rev},
+                )
+            stock_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                uow,
+                commission_ppm=norm["stock"].commission_ppm,
+                min_commission_e4=norm["stock"].min_commission_e4,
+                stamp_duty_ppm=norm["stock"].stamp_duty_ppm,
+                transfer_fee_ppm=norm["stock"].transfer_fee_ppm,
+                now_us=now_us,
+            )
+            fund_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                uow,
+                commission_ppm=norm["fund"].commission_ppm,
+                min_commission_e4=norm["fund"].min_commission_e4,
+                stamp_duty_ppm=norm["fund"].stamp_duty_ppm,
+                transfer_fee_ppm=norm["fund"].transfer_fee_ppm,
+                now_us=now_us,
+            )
+            bond_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                uow,
+                commission_ppm=norm["bond"].commission_ppm,
+                min_commission_e4=norm["bond"].min_commission_e4,
+                stamp_duty_ppm=norm["bond"].stamp_duty_ppm,
+                transfer_fee_ppm=norm["bond"].transfer_fee_ppm,
+                now_us=now_us,
+            )
+            new_rev = current_rev + 1
+            uow.execute(
+                "INSERT INTO account_fee_revs("
+                "account_id, rev, agent_id, broker_account_id, account_type, "
+                "stock_fee_ver, fund_fee_ver, bond_fee_ver, source, request_id, actor, note, created_us) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'OPERATOR', ?, ?, ?, ?)",
+                (
+                    account_id,
+                    new_rev,
+                    cfg_acc.agent_id,
+                    cfg_acc.broker_account_id,
+                    cfg_acc.account_type,
+                    stock_fv,
+                    fund_fv,
+                    bond_fv,
+                    request_id,
+                    actor,
+                    note,
+                    now_us,
+                ),
+            )
+            req_tiers = {k: norm[k].to_dict() for k in _REQUIRED_TIER_KEYS}
+            result_dict: dict[str, Any] = {
+                "account_id": account_id,
+                "account_type": cfg_acc.account_type,
+                "configured": True,
+                "rev": new_rev,
+                "source": "OPERATOR",
+                "tiers": {
+                    "stock": {"fee_ver": stock_fv, **req_tiers["stock"]},
+                    "fund": {"fee_ver": fund_fv, **req_tiers["fund"]},
+                    "bond": {"fee_ver": bond_fv, **req_tiers["bond"]},
+                },
+                "actor": actor,
+                "note": note,
+                "created_us": now_us,
+            }
+            self.record_alloc_request_in_uow(
+                uow,
+                request_id=request_id,
+                op="update_account_fees",
+                params={
+                    "account_id": account_id,
+                    "expected_rev": expected_rev,
+                    "tiers": req_tiers,
+                },
+                result=result_dict,
+                actor=actor,
+                now_us=now_us,
+            )
+            self.stage_publish(uow)
+        return self._gen.account_fees[account_id]
+
     def update_alloc_config(
         self,
         account_id: str,
         alloc_cfg: AllocConfig,
         *,
-        fee_ver: int,
+        fee_ver: int | None = None,
         expected_alloc_config_rev: int,
         request_id: str,
         actor: str,
@@ -2979,11 +3333,49 @@ class StrategyRegistry:
         now_us = self.clock.now_us()
         new_rev = expected_alloc_config_rev + 1
         with UnitOfWork(self.db) as uow:
-            fv_row = uow.execute(
-                "SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)
+            if fee_ver is not None:
+                fv_row = uow.execute(
+                    "SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)
+                ).fetchone()
+                if fv_row is None:
+                    raise GatewayError(E_NOT_FOUND, f"dangling fee_ver={fee_ver}")
+            aa_row = uow.execute(
+                "SELECT agent_id, broker_account_id, account_type, config_rev "
+                "FROM alloc_accounts WHERE account_id = ?",
+                (account_id,),
             ).fetchone()
-            if fv_row is None:
-                raise GatewayError(E_NOT_FOUND, f"dangling fee_ver={fee_ver}")
+            if aa_row is None or int(aa_row["config_rev"]) != expected_alloc_config_rev:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "stale alloc config revision",
+                    data={"reason": "stale_rev", "resource": "alloc_config"},
+                )
+            fee_row = uow.execute(
+                "SELECT agent_id, broker_account_id, account_type, stock_fee_ver "
+                "FROM account_fee_revs WHERE account_id = ? ORDER BY rev DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            if fee_row is None or (
+                str(fee_row["agent_id"]),
+                str(fee_row["broker_account_id"]),
+                str(fee_row["account_type"]),
+            ) != (
+                str(aa_row["agent_id"]),
+                str(aa_row["broker_account_id"]),
+                str(aa_row["account_type"]),
+            ):
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"account {account_id} has no effective fee revision",
+                    data={"reason": "missing_account_fees"},
+                )
+            audit_fee_ver = int(fee_row["stock_fee_ver"])
+            if fee_ver is not None and fee_ver != audit_fee_ver:
+                raise GatewayError(
+                    E_CONFLICT,
+                    "fee_ver is deprecated on update_alloc_config; use PUT /api/v1/accounts/{acc}/fees",
+                    data={"reason": "fee_ver_deprecated"},
+                )
             cur = uow.execute(
                 "UPDATE alloc_accounts SET config_rev = config_rev + 1 "
                 "WHERE account_id = ? AND config_rev = ?",
@@ -2999,22 +3391,24 @@ class StrategyRegistry:
                 "INSERT INTO alloc_config_revs("
                 "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
                 "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                (account_id, new_rev, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                (account_id, new_rev, audit_fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
             )
+            req_params: dict[str, Any] = {
+                "account_id": account_id,
+                "alloc_cfg": alloc_cfg.to_dict(),
+                "expected_alloc_config_rev": expected_alloc_config_rev,
+            }
+            if fee_ver is not None:
+                req_params["fee_ver"] = fee_ver
             self.record_alloc_request_in_uow(
                 uow,
                 request_id=request_id,
                 op="update_alloc_config",
-                params={
-                    "account_id": account_id,
-                    "alloc_cfg": alloc_cfg.to_dict(),
-                    "fee_ver": fee_ver,
-                    "expected_alloc_config_rev": expected_alloc_config_rev,
-                },
+                params=req_params,
                 result={
                     "account_id": account_id,
                     "config_rev": new_rev,
-                    "fee_ver": fee_ver,
+                    "fee_ver": audit_fee_ver,
                     "config": alloc_cfg.to_dict(),
                 },
                 actor=actor,
@@ -3092,7 +3486,7 @@ class StrategyRegistry:
         *,
         owners: Iterable[str],
         alloc_cfg: AllocConfig,
-        fee_ver: int,
+        fee_ver: int | None = None,
         account_day: str,
         request_id: str,
         actor: str,
@@ -3125,7 +3519,10 @@ class StrategyRegistry:
         owner_list = list(dict.fromkeys([*owners, *init_sids]))
         now_us = self.clock.now_us()
         with UnitOfWork(self.db) as uow:
-            if uow.execute("SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone() is None:
+            if (
+                fee_ver is not None
+                and uow.execute("SELECT 1 FROM alloc_fee_schedules WHERE fee_ver = ?", (fee_ver,)).fetchone() is None
+            ):
                 raise GatewayError(E_NOT_FOUND, f"dangling fee_ver={fee_ver}")
             existing = uow.execute(
                 "SELECT state, config_rev, members_version, agent_id, broker_account_id, account_type "
@@ -3170,6 +3567,114 @@ class StrategyRegistry:
             for sid in owner_list:
                 self._validate_owner_candidate_in_uow(uow, account_id, sid)
 
+            fee_row = uow.execute(
+                "SELECT rev, agent_id, broker_account_id, account_type, "
+                "stock_fee_ver, fund_fee_ver, bond_fee_ver, source "
+                "FROM account_fee_revs WHERE account_id = ? ORDER BY rev DESC LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            max_fee_rev = int(fee_row["rev"]) if fee_row is not None else 0
+            has_effective_fee = fee_row is not None and (
+                str(fee_row["agent_id"]) == cfg_acc.agent_id
+                and str(fee_row["broker_account_id"]) == cfg_acc.broker_account_id
+                and str(fee_row["account_type"]) == cfg_acc.account_type
+            )
+            if fee_ver is None:
+                if has_effective_fee:
+                    assert fee_row is not None
+                    audit_fee_ver = int(fee_row["stock_fee_ver"])
+                    eff_fee_rev = max_fee_rev
+                    eff_fee_source = str(fee_row["source"])
+                else:
+                    s_def = DEFAULT_FEE_TIERS[FeeClass.STOCK]
+                    f_def = DEFAULT_FEE_TIERS[FeeClass.FUND]
+                    b_def = DEFAULT_FEE_TIERS[FeeClass.BOND]
+                    s_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                        uow,
+                        commission_ppm=s_def.commission_ppm,
+                        min_commission_e4=s_def.min_commission_e4,
+                        stamp_duty_ppm=s_def.stamp_duty_ppm,
+                        transfer_fee_ppm=s_def.transfer_fee_ppm,
+                        now_us=now_us,
+                    )
+                    f_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                        uow,
+                        commission_ppm=f_def.commission_ppm,
+                        min_commission_e4=f_def.min_commission_e4,
+                        stamp_duty_ppm=f_def.stamp_duty_ppm,
+                        transfer_fee_ppm=f_def.transfer_fee_ppm,
+                        now_us=now_us,
+                    )
+                    b_fv, _, _ = self._upsert_fee_schedule_in_uow(
+                        uow,
+                        commission_ppm=b_def.commission_ppm,
+                        min_commission_e4=b_def.min_commission_e4,
+                        stamp_duty_ppm=b_def.stamp_duty_ppm,
+                        transfer_fee_ppm=b_def.transfer_fee_ppm,
+                        now_us=now_us,
+                    )
+                    eff_fee_rev = max_fee_rev + 1
+                    eff_fee_source = "DEFAULT"
+                    audit_fee_ver = s_fv
+                    uow.execute(
+                        "INSERT INTO account_fee_revs("
+                        "account_id, rev, agent_id, broker_account_id, account_type, "
+                        "stock_fee_ver, fund_fee_ver, bond_fee_ver, source, request_id, actor, note, created_us) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'DEFAULT', ?, ?, ?, ?)",
+                        (
+                            account_id,
+                            eff_fee_rev,
+                            cfg_acc.agent_id,
+                            cfg_acc.broker_account_id,
+                            cfg_acc.account_type,
+                            s_fv,
+                            f_fv,
+                            b_fv,
+                            request_id,
+                            actor,
+                            note,
+                            now_us,
+                        ),
+                    )
+            else:
+                if has_effective_fee:
+                    assert fee_row is not None
+                    cur_stock_fv = int(fee_row["stock_fee_ver"])
+                    if fee_ver != cur_stock_fv:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            "fee_ver is deprecated when account fees are already configured; "
+                            "use PUT /api/v1/accounts/{acc}/fees",
+                            data={"reason": "fee_ver_deprecated"},
+                        )
+                    audit_fee_ver = cur_stock_fv
+                    eff_fee_rev = max_fee_rev
+                    eff_fee_source = str(fee_row["source"])
+                else:
+                    eff_fee_rev = max_fee_rev + 1
+                    eff_fee_source = "LEGACY"
+                    audit_fee_ver = fee_ver
+                    uow.execute(
+                        "INSERT INTO account_fee_revs("
+                        "account_id, rev, agent_id, broker_account_id, account_type, "
+                        "stock_fee_ver, fund_fee_ver, bond_fee_ver, source, request_id, actor, note, created_us) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'LEGACY', ?, ?, ?, ?)",
+                        (
+                            account_id,
+                            eff_fee_rev,
+                            cfg_acc.agent_id,
+                            cfg_acc.broker_account_id,
+                            cfg_acc.account_type,
+                            fee_ver,
+                            fee_ver,
+                            fee_ver,
+                            request_id,
+                            actor,
+                            note,
+                            now_us,
+                        ),
+                    )
+
             has_blockers = self._has_open_or_unproven_orders_in_uow(uow, account_id, account_day)
             target_state: AllocAccountState = "ENABLING" if (state == "ACTIVE" and has_blockers) else state
 
@@ -3211,7 +3716,7 @@ class StrategyRegistry:
                     "INSERT INTO alloc_config_revs("
                     "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
                     "VALUES(?, 1, ?, ?, ?, ?, ?, ?)",
-                    (account_id, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                    (account_id, audit_fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
                 )
                 for sid in owner_list:
                     uow.execute(
@@ -3227,7 +3732,7 @@ class StrategyRegistry:
                     "INSERT INTO alloc_config_revs("
                     "account_id, rev, fee_ver, config_json, request_id, actor, note, created_us) "
                     "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                    (account_id, new_cfg_rev, fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
+                    (account_id, new_cfg_rev, audit_fee_ver, alloc_cfg.to_json(), request_id, actor, note, now_us),
                 )
                 uow.execute(
                     "UPDATE alloc_accounts "
@@ -3321,23 +3826,27 @@ class StrategyRegistry:
 
             final_cfg_rev = 1 if existing is None else int(existing["config_rev"]) + 1
             final_mv = 1 if existing is None else int(existing["members_version"]) + 1
+            en_req_params: dict[str, Any] = {
+                "account_id": account_id,
+                "owners": owner_list,
+                "config": alloc_cfg.to_dict(),
+                "account_day": account_day,
+            }
+            if fee_ver is not None:
+                en_req_params["fee_ver"] = fee_ver
             self.record_alloc_request_in_uow(
                 uow,
                 request_id=request_id,
                 op="alloc_enable",
-                params={
-                    "account_id": account_id,
-                    "owners": owner_list,
-                    "config": alloc_cfg.to_dict(),
-                    "fee_ver": fee_ver,
-                    "account_day": account_day,
-                },
+                params=en_req_params,
                 result={
                     "account_id": account_id,
+                    "account_type": cfg_acc.account_type,
                     "state": target_state,
                     "config_rev": final_cfg_rev,
                     "members_version": final_mv,
-                    "fee_ver": fee_ver,
+                    "fee_ver": audit_fee_ver,
+                    "fees": {"rev": eff_fee_rev, "source": eff_fee_source},
                 },
                 actor=actor,
                 now_us=now_us,

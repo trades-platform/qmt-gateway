@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
-import { allocationsApi, type AccountAllocationsResp } from "../../api/allocations";
-import { strategiesApi, type FeeScheduleView, type StrategySummaryView } from "../../api/strategies";
+import { allocationsApi, type AccountAllocationsResp, type AccountFeesResp } from "../../api/allocations";
+import { strategiesApi, type StrategySummaryView } from "../../api/strategies";
 import { fmtE4, fmtInt, inferE4Dp } from "../../lib/format";
 import { useShell } from "../../shell/context";
 import { Button } from "../../ui/Button";
@@ -11,6 +11,7 @@ import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 
 import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
+import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
 import {
   bpToPctLabel,
@@ -34,12 +35,14 @@ export interface AllocationsViewProps {
   selectedAcc: string;
   onSelectAcc: (acc: string) => void;
   data: AccountAllocationsResp | null;
-  feeSchedules: FeeScheduleView[];
+  accountFees?: AccountFeesResp | null;
+  feesError?: string | null;
   safeMode: boolean;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
   onOpenAction: (kind: AllocDialogKind, preset?: AllocActionPreset) => void;
+  onOpenFees?: () => void;
 }
 
 function accountStateLabel(state: AccountAllocationsResp["state"]): string {
@@ -54,12 +57,14 @@ export function AllocationsView({
   selectedAcc,
   onSelectAcc,
   data,
-  feeSchedules,
+  accountFees = null,
+  feesError = null,
   safeMode,
   loading,
   error,
   onRefresh,
   onOpenAction,
+  onOpenFees,
 }: AllocationsViewProps): ReactNode {
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
   const ownerNameBySid = new Map((data?.owners ?? []).map((o) => [o.owner, o.display_name ?? null]));
@@ -73,8 +78,6 @@ export function AllocationsView({
     2,
   );
   const [unassignedPosExpanded, setUnassignedPosExpanded] = useState(true);
-  const currentFeeSchedule =
-    data?.fee_ver !== undefined ? feeSchedules.find((fs) => fs.fee_ver === data.fee_ver) : undefined;
 
   return (
     <div className="b10-page">
@@ -96,19 +99,23 @@ export function AllocationsView({
               <Tag tone="default">{data.account_type === "CREDIT" ? "两融账户" : "普通股票账户"}</Tag>
             )}
             {data.account_day && <span className="muted mono">账日 {data.account_day}</span>}
-            {data.fee_ver !== undefined && (
-              <span className="muted mono">
-                费率模板{" "}
-                {currentFeeSchedule?.name?.trim()
-                  ? `${currentFeeSchedule.name.trim()} (#${data.fee_ver})`
-                  : data.fee_ver}
-              </span>
-            )}
           </>
         )}
+        {feesError ? (
+          <Tag tone="warn">费率读取失败</Tag>
+        ) : accountFees ? (
+          accountFees.configured && accountFees.source === "OPERATOR" ? (
+            <span className="muted mono">费率 v{accountFees.rev}</span>
+          ) : (
+            <>
+              {accountFees.configured && <span className="muted mono">费率 v{accountFees.rev}</span>}
+              <Tag tone="warn">默认费率 · 待核对</Tag>
+            </>
+          )
+        ) : null}
         <span className="spacer" />
-        <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("fee_schedule")}>
-          + 费率模板 ({feeSchedules.length})
+        <Button size="sm" disabled={safeMode || !selectedAcc} onClick={() => onOpenFees?.()}>
+          账户费率
         </Button>
         <Button size="sm" disabled={safeMode || !selectedAcc} onClick={() => onOpenAction("reconcile")}>
           全量对账
@@ -120,6 +127,18 @@ export function AllocationsView({
 
       {safeMode && <div className="banner banner-danger">当前处于安全保护模式，分账写操作已禁用。</div>}
       {error && <div className="banner banner-danger">{error}</div>}
+      {data && data.enabled && accountFees && accountFees.source !== "OPERATOR" && (
+        <div className="banner banner-warn">
+          <span>
+            {accountFees.source === "LEGACY"
+              ? "当前使用旧版统一费率，基金和债券也按股票收税费，请按券商协议核对。"
+              : "当前使用默认费率，请按券商协议核对。"}
+          </span>{" "}
+          <Button size="sm" disabled={safeMode} onClick={() => onOpenFees?.()}>
+            核对账户费率
+          </Button>
+        </div>
+      )}
 
       {data && (
         <div className="b10-actions">
@@ -565,7 +584,8 @@ export function AllocationsPage(): ReactNode {
   const allAccounts = accounts.map((a) => a.account_id);
   const [selectedAcc, setSelectedAcc] = useState<string>(accountId ?? allAccounts[0] ?? "");
   const [data, setData] = useState<AccountAllocationsResp | null>(null);
-  const [feeSchedules, setFeeSchedules] = useState<FeeScheduleView[]>([]);
+  const [accountFees, setAccountFees] = useState<AccountFeesResp | null>(null);
+  const [feesError, setFeesError] = useState<string | null>(null);
   const [strategies, setStrategies] = useState<StrategySummaryView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -573,6 +593,7 @@ export function AllocationsPage(): ReactNode {
     kind: AllocDialogKind;
     preset?: AllocActionPreset;
   } | null>(null);
+  const [feesDialogOpen, setFeesDialogOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
@@ -593,15 +614,25 @@ export function AllocationsPage(): ReactNode {
       const mySeq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
+      setFeesError(null);
       try {
-        const [allocRes, feeRes, stratRes] = await Promise.all([
+        const [allocRes, feesOutcome, stratRes] = await Promise.all([
           allocationsApi.get(targetAcc, ac.signal),
-          strategiesApi.listFeeSchedules(ac.signal),
+          allocationsApi
+            .getFees(targetAcc, ac.signal)
+            .then((v) => ({ ok: true as const, data: v }))
+            .catch((e: unknown) => ({ ok: false as const, err: e })),
           strategiesApi.list(ac.signal).catch(() => ({ items: [] as StrategySummaryView[] })),
         ]);
         if (ac.signal.aborted || reqSeqRef.current !== mySeq) return;
         setData(allocRes);
-        setFeeSchedules(feeRes.items);
+        if (feesOutcome.ok) {
+          setAccountFees(feesOutcome.data);
+          setFeesError(null);
+        } else {
+          setAccountFees(null);
+          setFeesError(formatStrategyError(feesOutcome.err));
+        }
         setStrategies(stratRes.items);
       } catch (err) {
         if (ac.signal.aborted || reqSeqRef.current !== mySeq) return;
@@ -619,8 +650,11 @@ export function AllocationsPage(): ReactNode {
   const handleSelectAcc = useCallback((nextAcc: string) => {
     abortRef.current?.abort();
     setData(null);
+    setAccountFees(null);
+    setFeesError(null);
     setError(null);
     setDialog(null);
+    setFeesDialogOpen(false);
     setSelectedAcc(nextAcc);
   }, []);
 
@@ -638,22 +672,33 @@ export function AllocationsPage(): ReactNode {
         selectedAcc={selectedAcc}
         onSelectAcc={handleSelectAcc}
         data={data}
-        feeSchedules={feeSchedules}
+        accountFees={accountFees}
+        feesError={feesError}
         safeMode={safeMode}
         loading={loading}
         error={error}
         onRefresh={() => void refresh()}
         onOpenAction={(kind, preset) => setDialog({ kind, preset })}
+        onOpenFees={() => setFeesDialogOpen(true)}
       />
       {dialog && (
         <AllocActionDialog
           accountId={selectedAcc}
           kind={dialog.kind}
           alloc={data}
-          feeSchedules={feeSchedules}
           strategies={strategies}
           preset={dialog.preset}
           onClose={() => setDialog(null)}
+          onDone={() => void refresh()}
+        />
+      )}
+      {feesDialogOpen && selectedAcc && (
+        <AccountFeesDialog
+          accountId={selectedAcc}
+          fees={accountFees}
+          feesError={feesError}
+          allocEnabled={Boolean(data?.enabled)}
+          onClose={() => setFeesDialogOpen(false)}
           onDone={() => void refresh()}
         />
       )}

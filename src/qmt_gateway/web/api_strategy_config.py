@@ -351,9 +351,11 @@ def build_strategy_config_router(
         return json_response(body, status_code=200, headers=NO_STORE)
 
     async def list_fee_schedules(_request: Request) -> Response:
+        """Deprecated: kept for backward compatibility; use GET /api/v1/accounts/{acc}/fees."""
         return json_response({"items": svc.list_fee_schedules_web()}, status_code=200, headers=NO_STORE)
 
     async def create_fee_schedule(request: Request) -> Response:
+        """Deprecated: kept for backward compatibility and restore replay; use PUT /api/v1/accounts/{acc}/fees."""
         if (bad := check_write_headers(request)) is not None:
             return bad
         req = await read_body(request, _CreateFeeScheduleReq)

@@ -399,10 +399,34 @@ def test_historical_fee_rates_f1_preserved_after_f2_active(tmp_path: Path) -> No
             repo.insert_order(uow, o_f1)
             eng.init_order_posted_in_uow(uow, o_f1.order_uid)
 
-        # Activate F2 on acc_s!
-        reg.update_alloc_config(
-            "acc_s", AllocConfig(), fee_ver=f2.fee_ver, expected_alloc_config_rev=1, request_id="u-f2", actor="op"
+        # Activate F2 on acc_s via per-account tiered fee update!
+        snap_f2 = reg.update_account_fees(
+            "acc_s",
+            tiers={
+                "stock": {
+                    "commission_ppm": f2.commission_ppm,
+                    "min_commission_e4": f2.min_commission_e4,
+                    "stamp_duty_ppm": f2.stamp_duty_ppm,
+                    "transfer_fee_ppm": f2.transfer_fee_ppm,
+                },
+                "fund": {
+                    "commission_ppm": f2.commission_ppm,
+                    "min_commission_e4": f2.min_commission_e4,
+                    "stamp_duty_ppm": 0,
+                    "transfer_fee_ppm": 0,
+                },
+                "bond": {
+                    "commission_ppm": f2.commission_ppm,
+                    "min_commission_e4": f2.min_commission_e4,
+                    "stamp_duty_ppm": 0,
+                    "transfer_fee_ppm": 0,
+                },
+            },
+            expected_rev=1,
+            request_id="u-f2",
+            actor="op",
         )
+        assert snap_f2.stock_fee_ver == f2.fee_ver
 
         # Partial fill on o_f1 (5000 @ ¥10 = 500_000_000 e4) MUST use F1 (250+10 ppm = 130_000 e4), NOT F2 (55_000)!
         o_f1_p = apply_trade(

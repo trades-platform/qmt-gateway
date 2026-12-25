@@ -15,8 +15,10 @@ from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.core.strategy_registry import (
+    DEFAULT_FEE_TIERS,
     AllocConfig,
     ConfigGeneration as ConfigGeneration,
+    FeeSchedule,
     PublishedStrategy as PublishedStrategy,
     StrategyInitialAllocation,
     StrategyInitialHolding,
@@ -24,6 +26,7 @@ from qmt_gateway.core.strategy_registry import (
     StrategyRevConfig,
     canonical_json,
     normalize_display_name,
+    normalize_fee_tiers,
 )
 from qmt_gateway.storage.db import DbLifecycleLock, UnitOfWork
 from qmt_gateway.constants import (
@@ -87,7 +90,7 @@ from qmt_gateway.core.quotes import (
 from qmt_gateway.core.reconciler import ReconResult as ReconResult
 from qmt_gateway.core.risk import RiskContrib
 from qmt_gateway.domain import nb_wire as nb_w
-from qmt_gateway.domain.enums import AccountReadiness, AccountType, OrderState, QuoteLevel
+from qmt_gateway.domain.enums import AccountReadiness, AccountType, FeeClass, OrderState, QuoteLevel
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import (
     BondDetail,
@@ -1490,6 +1493,160 @@ class GatewayService:
         )
         return res
 
+    # ---- Per-account 3-tier fee configuration (account-fee-tiers) ----
+
+    @staticmethod
+    def _fee_tier_view(fv: int, sched: FeeSchedule) -> dict[str, Any]:
+        return {
+            "fee_ver": fv,
+            "commission_ppm": sched.commission_ppm,
+            "min_commission_e4": sched.min_commission_e4,
+            "stamp_duty_ppm": sched.stamp_duty_ppm,
+            "transfer_fee_ppm": sched.transfer_fee_ppm,
+        }
+
+    def get_account_fees_web(self, account_id: str) -> dict[str, Any]:
+        acct = self._app.router.get(account_id)
+        gen = self._app.strategy_registry.generation
+        eff = gen.account_fees.get(account_id)
+        max_row = self._app.db.conn.execute(
+            "SELECT MAX(rev) FROM account_fee_revs WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        max_rev = int(max_row[0]) if (max_row is not None and max_row[0] is not None) else 0
+        hist_rows = self._app.db.conn.execute(
+            "SELECT rev, stock_fee_ver, fund_fee_ver, bond_fee_ver, source, actor, note, created_us "
+            "FROM account_fee_revs "
+            "WHERE account_id = ? AND agent_id = ? AND broker_account_id = ? AND account_type = ? "
+            "ORDER BY rev DESC LIMIT 20",
+            (account_id, acct.agent_id, acct.broker_account_id, acct.account_type.value),
+        ).fetchall()
+        history: list[dict[str, Any]] = []
+        for r in hist_rows:
+            sfv, ffv, bfv = int(r[1]), int(r[2]), int(r[3])
+            history.append(
+                {
+                    "rev": int(r[0]),
+                    "source": str(r[4]),
+                    "tiers": {
+                        "stock": self._fee_tier_view(sfv, gen.fee_schedules[sfv]),
+                        "fund": self._fee_tier_view(ffv, gen.fee_schedules[ffv]),
+                        "bond": self._fee_tier_view(bfv, gen.fee_schedules[bfv]),
+                    },
+                    "actor": str(r[5]),
+                    "note": str(r[6]) if r[6] is not None else None,
+                    "created_us": int(r[7]),
+                }
+            )
+        if eff is not None:
+            return {
+                "account_id": account_id,
+                "account_type": acct.account_type.value,
+                "configured": True,
+                "rev": eff.rev,
+                "source": eff.source,
+                "tiers": {
+                    "stock": self._fee_tier_view(eff.stock_fee_ver, gen.fee_schedules[eff.stock_fee_ver]),
+                    "fund": self._fee_tier_view(eff.fund_fee_ver, gen.fee_schedules[eff.fund_fee_ver]),
+                    "bond": self._fee_tier_view(eff.bond_fee_ver, gen.fee_schedules[eff.bond_fee_ver]),
+                },
+                "actor": eff.actor,
+                "note": eff.note,
+                "created_us": eff.created_us,
+                "history": history,
+            }
+        return {
+            "account_id": account_id,
+            "account_type": acct.account_type.value,
+            "configured": False,
+            "rev": max_rev,
+            "source": "DEFAULT",
+            "tiers": {
+                "stock": {"fee_ver": None, **DEFAULT_FEE_TIERS[FeeClass.STOCK].to_dict()},
+                "fund": {"fee_ver": None, **DEFAULT_FEE_TIERS[FeeClass.FUND].to_dict()},
+                "bond": {"fee_ver": None, **DEFAULT_FEE_TIERS[FeeClass.BOND].to_dict()},
+            },
+            "actor": None,
+            "note": None,
+            "created_us": None,
+            "history": history,
+        }
+
+    def update_account_fees_web(
+        self,
+        account_id: str,
+        *,
+        tiers: Mapping[str, Any],
+        expected_rev: int,
+        request_id: str,
+        actor: str,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        acct = self._app.router.get(account_id)
+        if not isinstance(expected_rev, int) or isinstance(expected_rev, bool) or expected_rev < 0:
+            raise GatewayError(
+                E_INVALID_PARAM, "expected_rev must be a non-negative integer", data={"field": "expected_rev"}
+            )
+        norm = normalize_fee_tiers(tiers)
+        req_tiers = {k: norm[k].to_dict() for k in ("stock", "fund", "bond")}
+        j_params: dict[str, Any] = {
+            "account_id": account_id,
+            "expected_rev": expected_rev,
+            "tiers": req_tiers,
+        }
+        if (replay := self._lookup_alloc_request_replay(request_id, "update_account_fees", j_params)) is not None:
+            return replay
+        self._journal_intent(request_id=request_id, op="update_account_fees", actor=actor, params=j_params)
+        try:
+            snap = self._app.strategy_registry.update_account_fees(
+                account_id,
+                tiers=req_tiers,
+                expected_rev=expected_rev,
+                request_id=request_id,
+                actor=actor,
+                note=note,
+            )
+            with UnitOfWork(self._app.db) as uow:
+                self._app.repo.insert_audit(
+                    uow,
+                    now_us=self._app.clock.now_us(),
+                    actor=actor,
+                    action="ACCOUNT_FEES_UPDATE",
+                    target=account_id,
+                    detail={
+                        "rev": snap.rev,
+                        "source": snap.source,
+                        "stock_fee_ver": snap.stock_fee_ver,
+                        "fund_fee_ver": snap.fund_fee_ver,
+                        "bond_fee_ver": snap.bond_fee_ver,
+                        "tiers": req_tiers,
+                    },
+                )
+        except Exception as exc:
+            self._journal_outcome(
+                request_id=request_id, op="update_account_fees", phase="aborted", actor=actor, error=str(exc)
+            )
+            raise
+        res: dict[str, Any] = {
+            "account_id": account_id,
+            "account_type": acct.account_type.value,
+            "configured": True,
+            "rev": snap.rev,
+            "source": snap.source,
+            "tiers": {
+                "stock": {"fee_ver": snap.stock_fee_ver, **req_tiers["stock"]},
+                "fund": {"fee_ver": snap.fund_fee_ver, **req_tiers["fund"]},
+                "bond": {"fee_ver": snap.bond_fee_ver, **req_tiers["bond"]},
+            },
+            "actor": snap.actor,
+            "note": snap.note,
+            "created_us": snap.created_us,
+        }
+        self._journal_outcome(
+            request_id=request_id, op="update_account_fees", phase="committed", actor=actor, result=res
+        )
+        return res
+
     # ---- B9: Allocations Web 5-step flow & unrealized PnL view (§8.1) ----
 
     def _quote_price_for_pnl(self, symbol: str) -> tuple[int | None, bool]:
@@ -1627,7 +1784,7 @@ class GatewayService:
             "account_day": aa.account_day,
             "config_rev": aa.config_rev,
             "members_version": aa.members_version,
-            "fee_ver": aa.fee_ver,
+            "fee_ver": aa.fees.stock_fee_ver if aa.fees is not None else None,
             "config": aa.config.to_dict(),
             "owners": owners_out,
             "unassigned": unassigned_out,
@@ -1787,19 +1944,20 @@ class GatewayService:
         account_id: str,
         *,
         alloc_cfg: dict[str, Any],
-        fee_ver: int,
+        fee_ver: int | None = None,
         expected_alloc_config_rev: int,
         request_id: str,
         actor: str,
         note: str | None = None,
     ) -> dict[str, Any]:
         cfg_obj = self._parse_alloc_cfg(alloc_cfg)
-        j_params = {
+        j_params: dict[str, Any] = {
             "account_id": account_id,
             "alloc_cfg": cfg_obj.to_dict(),
-            "fee_ver": fee_ver,
             "expected_alloc_config_rev": expected_alloc_config_rev,
         }
+        if fee_ver is not None:
+            j_params["fee_ver"] = fee_ver
         if (replay := self._lookup_alloc_request_replay(request_id, "update_alloc_config", j_params)) is not None:
             return replay
         self._journal_intent(request_id=request_id, op="update_alloc_config", actor=actor, params=j_params)
@@ -1813,6 +1971,12 @@ class GatewayService:
                 actor=actor,
                 note=note,
             )
+            aa_after = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+            audit_fee_ver = (
+                aa_after.fees.stock_fee_ver
+                if (aa_after is not None and aa_after.fees is not None)
+                else fee_ver
+            )
             with UnitOfWork(self._app.db) as uow:
                 self._app.repo.insert_audit(
                     uow,
@@ -1820,14 +1984,19 @@ class GatewayService:
                     actor=actor,
                     action="ALLOC_CONFIG_UPDATE",
                     target=account_id,
-                    detail={"config_rev": new_rev, "fee_ver": fee_ver},
+                    detail={"config_rev": new_rev, "fee_ver": audit_fee_ver},
                 )
         except Exception as exc:
             self._journal_outcome(
                 request_id=request_id, op="update_alloc_config", phase="aborted", actor=actor, error=str(exc)
             )
             raise
-        res = {"account_id": account_id, "config_rev": new_rev, "fee_ver": fee_ver, "config": cfg_obj.to_dict()}
+        res = {
+            "account_id": account_id,
+            "config_rev": new_rev,
+            "fee_ver": audit_fee_ver,
+            "config": cfg_obj.to_dict(),
+        }
         self._journal_outcome(
             request_id=request_id, op="update_alloc_config", phase="committed", actor=actor, result=res
         )
@@ -2226,6 +2395,11 @@ class GatewayService:
             ex_qty_by_sym[sym_e] = ex_qty_by_sym.get(sym_e, 0) + max(0, ep.total_qty)
             ex_sell_by_sym[sym_e] = ex_sell_by_sym.get(sym_e, 0) + max(0, ep.sellable_qty)
         out = res.to_dict()
+        if account_id not in self._app.strategy_registry.generation.account_fees:
+            warnings_list = list(out.get("warnings") or [])
+            if "FEE_DEFAULTED" not in warnings_list:
+                warnings_list.append("FEE_DEFAULTED")
+            out["warnings"] = warnings_list
         out["account_id"] = account_id
         out["broker_positions"] = [
             {
@@ -2275,11 +2449,7 @@ class GatewayService:
         if op == "enable":
             raw_cfg = payload.get("config") or {}
             alloc_cfg = self._parse_alloc_cfg(raw_cfg)
-            fee_ver = (
-                int(payload["fee_ver"])
-                if payload.get("fee_ver") is not None
-                else int(self.create_fee_schedule_web(actor=actor)["fee_ver"])
-            )
+            req_fee_ver: int | None = int(payload["fee_ver"]) if payload.get("fee_ver") is not None else None
             member_inits = self._parse_alloc_member_inits(payload.get("members"))
             owners = list(
                 dict.fromkeys([*(str(s) for s in (payload.get("owners") or [])), *(m.sid for m in member_inits)])
@@ -2289,9 +2459,10 @@ class GatewayService:
                 "account_id": account_id,
                 "owners": owners,
                 "config": alloc_cfg.to_dict(),
-                "fee_ver": fee_ver,
                 "account_day": account_day,
             }
+            if req_fee_ver is not None:
+                j_params["fee_ver"] = req_fee_ver
         elif op == "cancel_enable":
             j_params = {
                 "account_id": account_id,
@@ -2340,7 +2511,7 @@ class GatewayService:
                     account_id,
                     owners=j_params["owners"],
                     alloc_cfg=alloc_cfg_e,
-                    fee_ver=int(j_params["fee_ver"]),
+                    fee_ver=int(j_params["fee_ver"]) if "fee_ver" in j_params else None,
                     account_day=str(j_params["account_day"]),
                     request_id=req_id,
                     actor=actor,
@@ -2348,13 +2519,15 @@ class GatewayService:
                     member_inits=member_inits,
                     phys_positions=phys_positions,
                 )
+                assert aa.fees is not None
                 res: dict[str, Any] = {
                     "account_id": account_id,
                     "account_type": aa.account_type,
                     "state": aa.state,
                     "config_rev": aa.config_rev,
                     "members_version": aa.members_version,
-                    "fee_ver": aa.fee_ver,
+                    "fee_ver": aa.fees.stock_fee_ver,
+                    "fees": {"rev": aa.fees.rev, "source": aa.fees.source},
                 }
                 if precheck_out is not None:
                     res["precheck"] = precheck_out

@@ -227,19 +227,38 @@ async def test_e2e_shared_account_full_lifecycle(tmp_path: Path) -> None:
                     )
                 ).status_code == 200
 
-                # ---- Step 4: Fee schedule + alloc config + strategy limits hot update ----
-                r_fs = await client.post(
-                    "/api/v1/fee-schedules",
+                # ---- Step 4: Per-account 3-tier fees + alloc config (no fee_ver) + strategy limits hot update ----
+                cur_fees = (await client.get("/api/v1/accounts/acc_shared/fees", headers=_headers())).json()
+                r_fees = await client.put(
+                    "/api/v1/accounts/acc_shared/fees",
                     headers=_headers(),
                     json={
-                        "commission_ppm": 200,
-                        "min_commission_e4": 50000,
-                        "stamp_duty_ppm": 500,
-                        "transfer_fee_ppm": 10,
+                        "confirm_account_id": "acc_shared",
+                        "request_id": "e2e-fees-2",
+                        "expected_rev": cur_fees["rev"],
+                        "tiers": {
+                            "stock": {
+                                "commission_ppm": 200,
+                                "min_commission_e4": 50000,
+                                "stamp_duty_ppm": 500,
+                                "transfer_fee_ppm": 10,
+                            },
+                            "fund": {
+                                "commission_ppm": 100,
+                                "min_commission_e4": 0,
+                                "stamp_duty_ppm": 0,
+                                "transfer_fee_ppm": 0,
+                            },
+                            "bond": {
+                                "commission_ppm": 50,
+                                "min_commission_e4": 1000,
+                                "stamp_duty_ppm": 0,
+                                "transfer_fee_ppm": 0,
+                            },
+                        },
                     },
                 )
-                assert r_fs.status_code == 201
-                new_fv = r_fs.json()["fee_ver"]
+                assert r_fees.status_code == 200 and r_fees.json()["source"] == "OPERATOR"
                 r_ac = await client.put(
                     "/api/v1/accounts/acc_shared/allocations/config",
                     headers=_headers(),
@@ -247,7 +266,6 @@ async def test_e2e_shared_account_full_lifecycle(tmp_path: Path) -> None:
                         "confirm_account_id": "acc_shared",
                         "request_id": "e2e-ac-2",
                         "expected_alloc_config_rev": 1,
-                        "fee_ver": new_fv,
                         "config": {"self_trade": "reject_any"},
                     },
                 )

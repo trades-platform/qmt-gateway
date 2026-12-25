@@ -259,7 +259,6 @@ def test_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> None:
         reg.load_from_db()
 
         fs1 = reg.get_or_create_fee_schedule(commission_ppm=250)
-        fs2 = reg.get_or_create_fee_schedule(commission_ppm=300)
         rev1 = StrategyRevConfig(kind="unmanaged_sdk", allowed_accounts=("acc_stock",), can_trade=False)
         reg.create_strategy("s1", rev1, request_id="c1", actor="op", publish=True)
         reg.create_strategy("s2", rev1, request_id="c2", actor="op", publish=True)
@@ -336,12 +335,11 @@ def test_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> None:
             lambda: reg.revoke_credential("s1", expected_credential_version=1, actor="op"),
         ) == [1, 0]
 
-        # 6. alloc_config (config_rev=1)
+        # 6. alloc_config (config_rev=1; fee changes now live on account_fee_revs)
         assert _cas_pair(
             lambda: reg.update_alloc_config(
                 "acc_stock",
                 AllocConfig(self_trade="reject_crossable"),
-                fee_ver=fs2.fee_ver,
                 expected_alloc_config_rev=1,
                 request_id="ac1",
                 actor="op",
@@ -349,7 +347,6 @@ def test_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> None:
             lambda: reg.update_alloc_config(
                 "acc_stock",
                 AllocConfig(self_trade="reject_any"),
-                fee_ver=fs1.fee_ver,
                 expected_alloc_config_rev=1,
                 request_id="ac2",
                 actor="op",
@@ -743,3 +740,80 @@ def test_backup_pruning_preserves_other_db_and_manual_files(tmp_path: Path) -> N
     assert all(of.is_file() for of in other_db_files)
     surviving_ours = [p for p in created if p.is_file()]
     assert len(surviving_ours) == 30
+
+
+def test_account_fees_preconfig_cas_append_only_and_identity_invalidation(tmp_path: Path) -> None:
+    """Pre-shared account fee config, CAS conflict, append-only triggers, and YAML identity invalidation."""
+    db_path = tmp_path / "acct_fees.db"
+    db = Database(db_path)
+    try:
+        migrate(db, node_id="1")
+        cfg = load_config_text(_minimal_yaml())
+        clock = FakeClock()
+        reg = StrategyRegistry(db, cfg, AlertSink(clock=clock), clock=clock)
+        reg.load_from_db()
+
+        tiers_v1 = {
+            "stock": {
+                "commission_ppm": 150,
+                "min_commission_e4": 50_000,
+                "stamp_duty_ppm": 500,
+                "transfer_fee_ppm": 10,
+            },
+            "fund": {"commission_ppm": 50, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+            "bond": {"commission_ppm": 50, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+        }
+        # Pre-configure on a non-shared account (no alloc_accounts row yet)
+        snap1 = reg.update_account_fees(
+            "acc_stock", tiers=tiers_v1, expected_rev=0, request_id="af-1", actor="op", note="initial"
+        )
+        assert snap1.rev == 1 and snap1.source == "OPERATOR"
+        assert reg.generation.account_fees["acc_stock"] == snap1
+
+        # Same expected_rev=1 twice -> first wins (rev=2), second fails CAS with stale_rev + current_rev=2
+        snap2 = reg.update_account_fees(
+            "acc_stock", tiers=tiers_v1, expected_rev=1, request_id="af-2a", actor="op"
+        )
+        assert snap2.rev == 2
+        with pytest.raises(GatewayError) as e_cas:
+            reg.update_account_fees(
+                "acc_stock", tiers=tiers_v1, expected_rev=1, request_id="af-2b", actor="op"
+            )
+        assert e_cas.value.code == gw_const.E_CONFLICT
+        assert e_cas.value.data == {"reason": "stale_rev", "resource": "account_fees", "current_rev": 2}
+
+        # Append-only triggers block UPDATE, DELETE, and INSERT OR REPLACE
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.conn.execute("UPDATE account_fee_revs SET note = 'tamper' WHERE account_id = 'acc_stock' AND rev = 1")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.conn.execute("DELETE FROM account_fee_revs WHERE account_id = 'acc_stock' AND rev = 1")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.conn.execute(
+                "INSERT OR REPLACE INTO account_fee_revs("
+                "account_id, rev, agent_id, broker_account_id, account_type, "
+                "stock_fee_ver, fund_fee_ver, bond_fee_ver, source, request_id, actor, note, created_us) "
+                "VALUES('acc_stock', 1, 'htsc-01', '8880001', 'STOCK', ?, ?, ?, 'OPERATOR', 'r-rep', 'op', NULL, 1)",
+                (snap1.stock_fee_ver, snap1.fund_fee_ver, snap1.bond_fee_ver),
+            )
+
+        # Changing YAML broker_account_id invalidates old effective fees; rev still advances from max (2 -> 3)
+        cfg_changed = load_config_text(_minimal_yaml().replace('"8880001"', '"8889999"'))
+        reg2 = StrategyRegistry(db, cfg_changed, AlertSink(clock=clock), clock=clock)
+        reg2.load_from_db()
+        assert "acc_stock" not in reg2.generation.account_fees
+        snap3 = reg2.update_account_fees(
+            "acc_stock", tiers=tiers_v1, expected_rev=2, request_id="af-3", actor="op"
+        )
+        assert snap3.rev == 3 and snap3.broker_account_id == "8889999"
+        assert reg2.generation.account_fees["acc_stock"] == snap3
+    finally:
+        db.close()
+
+    # Legacy v1 DB missing account_fee_revs is rejected loudly on migrate()
+    old_db = Database(tmp_path / "old_v1_missing_fees.db")
+    try:
+        old_db.conn.execute("PRAGMA user_version = 1")
+        with pytest.raises(RuntimeError, match="account_fee_revs"):
+            migrate(old_db, node_id="1")
+    finally:
+        old_db.close()

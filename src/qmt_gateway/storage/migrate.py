@@ -48,6 +48,14 @@ def migrate(
             f"database schema user_version={current_version} does not match supported schema v{SCHEMA_VERSION}; "
             "please recreate gateway.db"
         )
+    else:
+        fee_tbl = db.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='account_fee_revs'"
+        ).fetchone()
+        if fee_tbl is None:
+            raise RuntimeError(
+                f"database schema v{SCHEMA_VERSION} is missing account_fee_revs; please recreate gateway.db"
+            )
 
     db_uuid_row = db.conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()
     if db_uuid_row is None:
