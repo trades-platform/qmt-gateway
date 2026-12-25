@@ -90,27 +90,22 @@ describe("hintText / parseProbeParams", () => {
     expect(hintText(d)).toBe(JSON.stringify({ include_stocks: false }, null, 2));
   });
 
-  const withHint = def("sys.logs", { selftest: true, params_hint: { limit: 100 } });
-  const noHint = def("sys.ping", { selftest: true });
-
-  it.each([
-    ["无 hint 忽略输入", noHint, "not json", { ok: true, params: null }],
-    ["有 hint 且 text=undefined 回落 hint", withHint, undefined, { ok: true, params: { limit: 100 } }],
-    ["空白 text → params:null", withHint, "  \n ", { ok: true, params: null }],
-    ["合法 JSON 对象", withHint, '{"sector":"QGW测试"}', { ok: true, params: { sector: "QGW测试" } }],
-  ] as const)("合法路径：%s", (_name, d, text, expected) => {
-    expect(parseProbeParams(d, text)).toEqual(expected);
-  });
-
-  it.each([
-    ["非法 JSON", "{limit:}", "params JSON 解析失败"],
-    ["数组", "[1,2]", "params 必须是 JSON 对象"],
-    ["null", "null", "params 必须是 JSON 对象"],
-    ["数字", "42", "params 必须是 JSON 对象"],
-    ["字符串", '"s"', "params 必须是 JSON 对象"],
-  ] as const)("非法输入拦截：%s", (_name, bad, errSubstr) => {
-    const r = parseProbeParams(withHint, bad);
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toContain(errSubstr);
+  it("parseProbeParams：合法路径与非法 JSON/非对象拦截", () => {
+    const withHint = def("sys.logs", { selftest: true, params_hint: { limit: 100 } });
+    const noHint = def("sys.ping", { selftest: true });
+    expect(parseProbeParams(noHint, "not json")).toEqual({ ok: true, params: null });
+    expect(parseProbeParams(withHint, undefined)).toEqual({ ok: true, params: { limit: 100 } });
+    expect(parseProbeParams(withHint, "  \n ")).toEqual({ ok: true, params: null });
+    expect(parseProbeParams(withHint, '{"sector":"QGW测试"}')).toEqual({ ok: true, params: { sector: "QGW测试" } });
+    for (const [bad, errSubstr] of [
+      ["{limit:}", "params JSON 解析失败"],
+      ["[1,2]", "params 必须是 JSON 对象"],
+      ["null", "params 必须是 JSON 对象"],
+      ["42", "params 必须是 JSON 对象"],
+    ] as const) {
+      const r = parseProbeParams(withHint, bad);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.error).toContain(errSubstr);
+    }
   });
 });

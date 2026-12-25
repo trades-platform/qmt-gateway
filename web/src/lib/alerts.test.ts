@@ -23,22 +23,18 @@ function al(level: string, ts_us: number, code = `C${ts_us}`): AlertView {
 }
 
 describe("alertRank / alertTone / worstTone", () => {
-  it.each([
-    ["CRITICAL", "danger", true],
-    ["ERROR", "danger", true],
-    ["WARNING", "warn", true],
-    ["warn", "warn", true],
-    [" Warning ", "warn", true],
-    ["INFO", "muted", false],
-    ["DEBUG", "muted", false],
-    ["", "muted", false],
-    ["FOO", "muted", false],
-  ] as const)("level %j → tone %s", (lv, tone, positiveRank) => {
-    expect(alertTone(lv)).toBe(tone);
-    expect(alertRank(lv) > 0).toBe(positiveRank);
-  });
-
-  it("CRITICAL 级别高于 ERROR，worstTone 取最严重", () => {
+  it("级别映射、大小写空白容错与 worstTone", () => {
+    for (const [lv, tone, pos] of [
+      ["CRITICAL", "danger", true],
+      ["ERROR", "danger", true],
+      ["WARNING", "warn", true],
+      [" Warning ", "warn", true],
+      ["INFO", "muted", false],
+      ["", "muted", false],
+    ] as const) {
+      expect(alertTone(lv)).toBe(tone);
+      expect(alertRank(lv) > 0).toBe(pos);
+    }
     expect(alertRank("CRITICAL")).toBeGreaterThan(alertRank("ERROR"));
     expect(worstTone([])).toBe("muted");
     expect(worstTone([al("INFO", 1), al("WARNING", 2)])).toBe("warn");

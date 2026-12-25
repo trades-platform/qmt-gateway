@@ -53,9 +53,7 @@ def _gateway_yaml(
                 "agents": agents,
                 "accounts": {f"acct_{i}": {"agent_id": "htsc-01", **a} for i, a in enumerate(accts)},
                 "agent_listen": {
-                    "endpoints": endpoints
-                    if endpoints is not None
-                    else ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]
+                    "endpoints": endpoints if endpoints is not None else ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]
                 },
             }
         ),
@@ -136,75 +134,43 @@ def test_verify_default_paths_point_to_local_dir(
     assert TOKEN not in out
 
 
-def test_verify_rejects_bundle_built_without_inline_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """The build succeeds, but QMT would abort at init() on the placeholder token."""
-    rc, out = _verify(tmp_path, capsys)
+def test_verify_rejects_mismatched_bundle_and_configs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Missing inline config, token mismatch (without secret echo), account mismatch, and unreachable URL fail."""
+    rc, out = _verify(tmp_path / "c1", capsys)
+    assert rc == 1 and "AgentConfigError: auth_token must be at least 32 characters" in out and "--inline-config" in out
 
-    assert rc == 1
-    assert "AgentConfigError: auth_token must be at least 32 characters" in out
-    assert "--inline-config" in out
+    rc, out = _verify(
+        tmp_path / "c2", capsys, bundle_cfg=_agent_config(), agent_cfg=_agent_config(auth_token=OTHER_TOKEN)
+    )
+    assert rc == 1 and "E_AUTH_FAILED" in out and TOKEN not in out and OTHER_TOKEN not in out
 
+    rc, out = _verify(tmp_path / "c3", capsys, bundle_cfg=_agent_config(), gateway_accounts=ACCOUNTS[:1])
+    assert rc == 1 and "reported account set does not match configuration" in out
 
-def test_verify_rejects_token_mismatch_with_agent_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=_agent_config(), agent_cfg=_agent_config(auth_token=OTHER_TOKEN))
-
-    assert rc == 1
-    assert "E_AUTH_FAILED" in out
-    assert TOKEN not in out and OTHER_TOKEN not in out
-
-
-def test_verify_rejects_account_set_mismatch_with_gateway(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Registration requires the exact physical account set the gateway assigns to the agent."""
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=_agent_config(), gateway_accounts=ACCOUNTS[:1])
-
-    assert rc == 1
-    assert "reported account set does not match configuration" in out
+    bad_url_cfg = _agent_config(gateway_url="tcp://127.0.0.1:7999")
+    rc, out = _verify(tmp_path / "c4", capsys, bundle_cfg=bad_url_cfg, agent_cfg=bad_url_cfg)
+    assert rc == 1 and "tcp://127.0.0.1:7999" in out
 
 
-def test_verify_rejects_gateway_url_nobody_listens_on(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    cfg = _agent_config(gateway_url="tcp://127.0.0.1:7999")
-
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=cfg, agent_cfg=cfg)
-
-    assert rc == 1
-    assert "tcp://127.0.0.1:7999" in out
-
-
-@pytest.mark.parametrize(
-    ("listen_ep", "agent_url", "fallbacks", "expect_ok"),
-    [
-        # Wildcard IPv4 listener matches loopback, LAN IPv4, and localhost on the same port
+def test_verify_endpoint_matching_wildcards_and_npipe(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cases = [
         ("tcp://0.0.0.0:7101", "tcp://127.0.0.1:7101", [], True),
         ("tcp://0.0.0.0:7101", "tcp://10.0.0.5:7101", [], True),
         ("tcp://0.0.0.0:7101", "tcp://localhost:7101", [], True),
-        # Wildcard IPv4 must NOT match wrong port or IPv6
         ("tcp://0.0.0.0:7101", "tcp://127.0.0.1:7102", [], False),
         ("tcp://0.0.0.0:7101", "tcp://[::1]:7101", [], False),
-        # Wildcard IPv6 matches IPv6 loopback, not IPv4
         ("tcp://[::]:7101", "tcp://[::1]:7101", [], True),
         ("tcp://[::]:7101", "tcp://127.0.0.1:7101", [], False),
-        # Loopback listener accepts localhost but rejects LAN IP
         ("tcp://127.0.0.1:7101", "tcp://localhost:7101", [], True),
         ("tcp://127.0.0.1:7101", "tcp://10.0.0.5:7101", [], False),
-        # Windows named pipe names are case-insensitive
         ("npipe://./pipe/qgw", "npipe://./pipe/QGW", [], True),
         ("npipe://./pipe/qgw", "npipe://./pipe/other", [], False),
-        # Primary + fallback both validated
         ("tcp://0.0.0.0:7101", "tcp://127.0.0.1:7101", ["npipe://./pipe/QGW"], False),
-    ],
-)
-def test_verify_endpoint_matching_wildcards_and_npipe(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    listen_ep: str,
-    agent_url: str,
-    fallbacks: list[str],
-    expect_ok: bool,
-) -> None:
-    cfg = _agent_config(gateway_url=agent_url, gateway_fallback_urls=fallbacks)
-    rc, out = _verify(tmp_path, capsys, bundle_cfg=cfg, agent_cfg=cfg, gateway_endpoints=[listen_ep])
-
-    assert (rc == 0) is expect_ok, out
+    ]
+    for i, (listen_ep, agent_url, fallbacks, expect_ok) in enumerate(cases):
+        cfg = _agent_config(gateway_url=agent_url, gateway_fallback_urls=fallbacks)
+        rc, out = _verify(tmp_path / f"ep_{i}", capsys, bundle_cfg=cfg, agent_cfg=cfg, gateway_endpoints=[listen_ep])
+        assert (rc == 0) is expect_ok, (listen_ep, agent_url, out)
 
 
 def test_verify_endpoint_matching_multi_listener_with_fallback(
