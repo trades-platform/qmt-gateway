@@ -3870,7 +3870,8 @@ class StrategyRegistry:
                 raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
             if str(row["state"]) != "ENABLING":
                 raise GatewayError(E_CONFLICT, f"account {account_id} is not ENABLING (state={row['state']})")
-            if self._has_open_or_unproven_orders_in_uow(uow, account_id, str(row["account_day"])):
+            effective_day = max(str(row["account_day"]), self.clock.trading_day())
+            if self._has_open_or_unproven_orders_in_uow(uow, account_id, effective_day):
                 raise GatewayError(
                     E_CONFLICT,
                     f"account {account_id} still has open or unproven pre-share orders",

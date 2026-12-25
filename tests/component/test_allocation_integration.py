@@ -1094,6 +1094,103 @@ async def test_reconcile_and_tick_auto_complete_enabling_allocation(tmp_path: Pa
         app.db.close()
 
 
+async def test_enabling_auto_completes_across_trading_day_with_prior_unproven_order(tmp_path: Path) -> None:
+    """F1: Prior-day exclusive terminal order with unproven_qty>0 must not trap ENABLING on D+1."""
+    clock = _clock_at(10, 0, day=22)
+    cfg = load_config_text(_yaml(tmp_path / "cross_day_enabling.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        link = _attach_ready(app)
+        reg = app.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-s1",
+            actor="op",
+            publish=True,
+        )
+        app.takeover.on_session_active("s1", "sess-s1")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id="sess-s1",
+                strategy_id="s1",
+                session_id="sess-s1",
+                takeover_id="tk-s1",
+            )
+        ).accepted is True
+
+        pre = app.oms.place_order(
+            _ctx("s1", "acc_shared"),
+            _cmd("s1", "c-unproven", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100),
+        )
+        fs = reg.get_or_create_fee_schedule()
+        aa = reg.enable_allocation(
+            "acc_shared",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(),
+            request_id="en-d0",
+            actor="op",
+        )
+        assert aa.state == "ENABLING" and aa.account_day == "20261222"
+
+        # Terminal CANCELLED without traded_volume leaves unproven_qty=100 on D=20261222
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001",
+                    order_sys_id="brk-unp-1",
+                    exchange="SH",
+                    symbol="600000.SH",
+                    status=STATUS_CANCELED,
+                    volume=100,
+                    traded_volume=None,
+                    remark=pre.order.broker_tag,
+                    insert_date="20261222",
+                ),
+                ObsKey(1, 2, 0),
+                "CALLBACK",
+            )
+        assert app.oms.orders[pre.order.order_uid].is_terminal
+        assert app.oms.orders[pre.order.order_uid].unproven_qty == 100
+
+        # Same trading day D: must remain ENABLING because exclusive unproven_qty blocks within D
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_shared"].state == "ENABLING"
+
+        # Advance to D+1 (20261223) with fresh D+1 broker snapshot: tick() advances ENABLING -> ACTIVE & rolls day
+        clock.advance(86_400.0)
+        assert clock.trading_day() == "20261223"
+        app.cache.set_snapshot_direct(
+            "acc_shared",
+            asset=StockAsset(
+                account_id="acc_shared",
+                account_type="STOCK",
+                available_cash_e4=5_000_000_000,
+                frozen_cash_e4=0,
+                obs_us=clock.now_us(),
+            ),
+            positions=[],
+            req_start_us=clock.now_us(),
+            link_epoch=link.link_epoch,
+        )
+        app.reconciler.tick()
+        aa_d1 = reg.generation.alloc_accounts["acc_shared"]
+        assert aa_d1.state == "ACTIVE"
+        assert aa_d1.account_day == "20261223"
+    finally:
+        app.db.close()
+
+
 async def test_backfill_missing_auto_pause_journal_on_next_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

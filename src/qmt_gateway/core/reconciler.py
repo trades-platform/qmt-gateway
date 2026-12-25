@@ -916,7 +916,9 @@ class Reconciler:
         aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
         if aa is None or aa.state != "ENABLING":
             return False
-        if self.strategy_registry.has_open_or_unproven_orders(acct.account_id, aa.account_day):
+        today = self._clock.trading_day()
+        effective_day = max(aa.account_day, today)
+        if self.strategy_registry.has_open_or_unproven_orders(acct.account_id, effective_day):
             return False
         try:
             updated = self.strategy_registry.complete_enable_allocation(
@@ -938,6 +940,24 @@ class Reconciler:
             updated.state,
             updated.members_version,
         )
+        if updated.state == "ACTIVE" and updated.account_day < today:
+            max_age_us = updated.config.snapshot_max_age_s * 1_000_000
+            if (
+                self.allocation is not None
+                and self.calendar is not None
+                and self.calendar.is_trading_day(today) is True
+                and self.cache.has_complete_snapshot(acct.account_id, max_age_us=max_age_us)
+            ):
+                phys_snap = self.cache.build_physical_snapshot(acct.account_id)
+                if phys_snap is not None:
+                    try:
+                        self.allocation.rollover_account_day(acct.account_id, new_day=today, snap=phys_snap)
+                        self.strategy_registry.load_from_db(raise_on_shared_mismatch=False)
+                    except Exception as exc:
+                        log.warning("allocation rollover after enable failed for %s: %s", acct.account_id, exc)
+                        self._last_alloc_snap_mono.pop(acct.account_id, None)
+            else:
+                self._last_alloc_snap_mono.pop(acct.account_id, None)
         return updated.state == "ACTIVE"
 
     def _run_alloc_post_snapshot_checks(
@@ -1170,8 +1190,14 @@ class Reconciler:
                     if readiness in (AccountReadiness.READY, AccountReadiness.DEGRADED) and not self.oms.open_orders(
                         acct.account_id
                     ):
-                        self._try_complete_enabling_allocation(acct)
-                    continue
+                        if self._try_complete_enabling_allocation(acct):
+                            aa = self.strategy_registry.generation.alloc_accounts.get(acct.account_id)
+                            if aa is None:
+                                continue
+                        else:
+                            continue
+                    else:
+                        continue
                 if aa.state != "ACTIVE":
                     continue
                 if readiness is not AccountReadiness.READY:
