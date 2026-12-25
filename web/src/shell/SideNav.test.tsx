@@ -59,6 +59,35 @@ describe("SideNav 折叠状态持久化", () => {
     expect(() => writeSidenavExpanded(true, broken)).not.toThrow();
     expect(readSidenavExpanded(null)).toBe(false);
   });
+
+  it("全局 localStorage getter 抛 SecurityError 时安全降级且不阻断 SideNav 渲染", () => {
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        const err = new Error("denied");
+        err.name = "SecurityError";
+        throw err;
+      },
+    });
+    try {
+      expect(() => readSidenavExpanded()).not.toThrow();
+      expect(readSidenavExpanded()).toBe(false);
+      expect(() => writeSidenavExpanded(true)).not.toThrow();
+      const html = renderToStaticMarkup(
+        <StaticRouter location="/workbench">
+          <SideNav />
+        </StaticRouter>,
+      );
+      expect(html).toContain('data-expanded="false"');
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "localStorage", origDesc);
+      } else {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      }
+    }
+  });
 });
 
 describe("SideNav 渲染与交互结构", () => {
