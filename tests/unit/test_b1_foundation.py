@@ -67,7 +67,7 @@ def _minimal_yaml(extra: str = "") -> str:
 # ---- 1. Error codes 4013-4019 parity ----
 
 
-def test_b1_error_codes_4013_4019_parity_and_http_mapping() -> None:
+def test_error_codes_4013_4019_parity_and_http_mapping() -> None:
     expected = {
         "E_ALLOC_CASH": 4013,
         "E_ALLOC_QTY": 4014,
@@ -91,7 +91,7 @@ def test_b1_error_codes_4013_4019_parity_and_http_mapping() -> None:
 # ---- 2. Schema v1 bootstrap, version mismatch rejection, FK/integrity & locked backup GLOBAL pause ----
 
 
-def test_b1_schema_v1_bootstrap_version_mismatch_and_locked_backup_global_pause(tmp_path: Path) -> None:
+def test_schema_v1_bootstrap_version_mismatch_and_locked_backup_global_pause(tmp_path: Path) -> None:
     db_path = tmp_path / "gateway.db"
     db = Database(db_path)
     try:
@@ -147,7 +147,7 @@ def test_b1_schema_v1_bootstrap_version_mismatch_and_locked_backup_global_pause(
 # ---- 3. recursive_triggers=ON + INSERT OR REPLACE rejected on all 3 append-only tables + immutable fee_ver ----
 
 
-def test_b1_recursive_triggers_append_only_and_immutable_fee_ver(tmp_path: Path) -> None:
+def test_recursive_triggers_append_only_and_immutable_fee_ver(tmp_path: Path) -> None:
     db = Database(tmp_path / "append_only.db")
     try:
         migrate(db, node_id="1")
@@ -249,7 +249,7 @@ def test_b1_recursive_triggers_append_only_and_immutable_fee_ver(tmp_path: Path)
 # ---- 4. 7-resource independent CAS [1, 0] + dangling-ref rejection ----
 
 
-def test_b1_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> None:
+def test_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> None:
     db = Database(tmp_path / "cas.db")
     try:
         migrate(db, node_id="1")
@@ -395,7 +395,7 @@ def test_b1_seven_resource_cas_and_dangling_ref_rejection(tmp_path: Path) -> Non
 # ---- 5. Published backup byte-scan contains ZERO K credentials + offline restore_admin CLI ----
 
 
-def test_b1_backup_contains_zero_k_bytes_and_offline_restore_admin(tmp_path: Path) -> None:
+def test_backup_contains_zero_k_bytes_and_offline_restore_admin(tmp_path: Path) -> None:
     db_path = tmp_path / "live_v3.db"
     db = Database(db_path)
     try:
@@ -483,7 +483,7 @@ def test_b1_backup_contains_zero_k_bytes_and_offline_restore_admin(tmp_path: Pat
 # ---- 6. Host-level YAML full fixture validation + POSIX permissions ----
 
 
-def test_b1_host_level_yaml_full_fixture_and_strict_checks(tmp_path: Path) -> None:
+def test_host_level_yaml_full_fixture_and_strict_checks(tmp_path: Path) -> None:
     full_yaml = _minimal_yaml(
         f"""
 database:
@@ -554,7 +554,7 @@ northbound:
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")
-def test_b1_posix_permissions_tightening_and_dir_warning(tmp_path: Path) -> None:
+def test_posix_permissions_tightening_and_dir_warning(tmp_path: Path) -> None:
     wide_dir = tmp_path / "wide"
     wide_dir.mkdir(mode=0o755)
     os.chmod(wide_dir, 0o755)
@@ -579,7 +579,7 @@ def test_b1_posix_permissions_tightening_and_dir_warning(tmp_path: Path) -> None
 # ---- 7. R1 review fix regressions (B1-01, B1-02, #4, #5, #6) ----
 
 
-def test_b1_r1_06_archived_start_rejected_and_enable_allocation_validates_owner(tmp_path: Path) -> None:
+def test_archived_start_rejected_and_enable_allocation_validates_owner(tmp_path: Path) -> None:
     """Finding #6: archived strategy rejects start; enable_allocation rejects tradable owner lacking safety flags."""
     db = Database(tmp_path / "guards.db")
     try:
@@ -667,7 +667,7 @@ def test_b1_r1_06_archived_start_rejected_and_enable_allocation_validates_owner(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses fcntl F_GETFL to simulate Win32 write-handle check")
-def test_b1_01_backup_fsync_opens_writable_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backup_fsync_opens_writable_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """B1-01: _fsync_file must open with O_RDWR so Windows FlushFileBuffers does not raise EBADF."""
     import errno
     import fcntl
@@ -698,7 +698,7 @@ def test_b1_01_backup_fsync_opens_writable_fd(tmp_path: Path, monkeypatch: pytes
     assert file_fsync_count >= 1
 
 
-def test_b1_02_backup_pruning_scope_and_same_dir_rejection(tmp_path: Path) -> None:
+def test_backup_pruning_preserves_other_db_and_manual_files(tmp_path: Path) -> None:
     """B1-02: pruning only removes gateway-created backups for this DB; backup_dir == db_dir is rejected."""
     db_dir = tmp_path / "data"
     db_dir.mkdir()
