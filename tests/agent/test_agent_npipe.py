@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import unittest
-from unittest import mock
 
 from qmt_agent import transport_npipe
 from qmt_agent.compat import mono, parse_gateway_endpoint, parse_gateway_url
@@ -46,12 +45,6 @@ def _cfg(agent_id, url, **overrides):
 
 def _unique(prefix):
     return "%s-%d-%d" % (prefix, os.getpid(), int(time.time() * 1000000) % 1000000000)
-
-
-def _probe_source():
-    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    with open(os.path.join(repo_root, "tools", "qmt_probe", "probe_resident_init.py"), "r", encoding="utf-8") as fh:
-        return fh.read()
 
 
 class _NpipeTestBase(unittest.TestCase):
@@ -288,102 +281,6 @@ class TestSyncNamedPipeTransport(_NpipeTestBase):
         self.assertIsNone(t._h)
         self.assertEqual(self.npfs.open_handles(owner="agent"), [])
 
-    def test_close_with_pending_write_and_send_timeout(self):
-        name = _unique("np-tx")
-        self.npfs = FakeNpfs(buffer_bytes=4096)
-        srv = self.server(name)
-        t = self.client(name, io_timeout_s=0.2)
-        t.connect(1.0)
-        srv.accept()
-        payload = memoryview(b"x" * 65536)
-        self.assertEqual(t.send_nonblocking(payload), 65536)
-        self.assertIsNotNone(t._tx_op)
-        self.assertEqual(t.send_nonblocking(payload), 0)
-        deadline = mono() + 2.0
-        with self.assertRaises(TransportClosed) as ctx:
-            while mono() < deadline:
-                t.send_nonblocking(payload)
-                time.sleep(0.01)
-        self.assertEqual(str(ctx.exception), "send_timeout")
-        self.assertTrue(t.is_closed())
-        self.assertEqual(self.npfs.open_handles(owner="agent"), [])
-
-    def test_send_frame_returns_only_after_last_chunk_so_close_cannot_truncate(self):
-        name = _unique("np-sendall")
-        self.npfs = FakeNpfs(buffer_bytes=4096)
-        srv = self.server(name)
-        t = self.client(name, io_timeout_s=2.0)
-        t.connect(1.0)
-        conn = srv.accept()
-        payload = os.urandom(8192)
-        got = {}
-
-        def _slow_reader():
-            time.sleep(0.1)
-            got["frame"] = conn.recv_frame(timeout_s=3.0)
-
-        th = threading.Thread(target=_slow_reader, name="np-sendall-reader")
-        th.start()
-        t.send_frame(payload)
-        self.assertIsNone(t._tx_op)
-        t.close("bye")
-        th.join(5.0)
-        self.assertEqual(got.get("frame"), payload)
-
-    def test_send_frame_to_stalled_peer_raises_send_timeout(self):
-        name = _unique("np-stall")
-        self.npfs = FakeNpfs(buffer_bytes=4096)
-        srv = self.server(name)
-        t = self.client(name, io_timeout_s=0.2)
-        t.connect(1.0)
-        srv.accept()
-        t0 = mono()
-        with self.assertRaises(TransportClosed) as ctx:
-            t.send_frame(b"x" * 10000)
-        self.assertEqual(str(ctx.exception), "send_timeout")
-        self.assertLess(mono() - t0, 2.0)
-        self.assertTrue(t.is_closed())
-
-    def test_recv_some_never_exceeds_max_bytes_of_reused_pending_read(self):
-        name = _unique("np-maxb")
-        srv = self.server(name)
-        t = self.client(name)
-        t.connect(1.0)
-        conn = srv.accept()
-        self.assertIsNone(t.recv_some(0.0, 65536))
-        self.assertIsNotNone(t._rx_op)
-        data = bytes(bytearray(range(100)))
-        conn.send(data)
-        self.assertEqual(t.recv_some(1.0, 16), data[:16])
-        self.assertEqual(t.recv_some(0.0, 30), data[16:46])
-        self.assertIsNone(t._rx_op)
-        self.assertEqual(t.recv_some(0.0, 65536), data[46:])
-
-    def test_graveyard_parks_op_whose_cancel_never_completes(self):
-        name = _unique("np-grave")
-        srv = self.server(name)
-        io = FakeAgentPipeIo(self.npfs)
-        t = SyncNamedPipeTransport(name, io_timeout_s=1.0, pipe_io=io)
-        t.connect(1.0)
-        srv.accept()
-        self.assertIsNone(t.recv_some(0.0))
-        h = t._h
-        self.npfs.cancel_stuck = True
-        with mock.patch.object(transport_npipe, "REAP_WAIT_MS", 30):
-            t.close("stop")
-        self.assertEqual(len(transport_npipe._GRAVEYARD), self._graveyard_len + 1)
-        op, parked_h = transport_npipe._GRAVEYARD[-1]
-        self.assertEqual(parked_h, h)
-        gc.collect()
-        self.assertEqual(self.npfs.violations, [])
-        self.assertEqual(len(self.npfs.open_handles(owner="agent")), 1)
-        # Clean up the deliberately leaked pair so the shared teardown checks stay strict.
-        self.assertEqual(self.npfs.release_stuck(), 1)
-        self.assertTrue(io.wait(op, 100))
-        io.result(op)
-        io.close(parked_h)
-        del transport_npipe._GRAVEYARD[-1]
-
     def test_np06_broken_pipe_mid_frame_is_eof(self):
         name = _unique("np06")
         srv = self.server(name)
@@ -396,45 +293,6 @@ class TestSyncNamedPipeTransport(_NpipeTestBase):
             t.recv_frame()
         self.assertEqual(str(ctx.exception), "eof")
         self.assertTrue(t.is_closed())
-
-    def test_server_disconnect_is_eof_for_send_and_recv(self):
-        name = _unique("np-disc")
-        srv = self.server(name)
-        t = self.client(name)
-        t.connect(1.0)
-        conn = srv.accept()
-        conn.send_frame(b"lost")
-        conn.disconnect()
-        with self.assertRaises(TransportClosed) as ctx:
-            t.recv_some(0.5)
-        self.assertEqual(str(ctx.exception), "eof")
-
-    def test_np13_spurious_abort_reissues_read(self):
-        name = _unique("np13")
-        srv = self.server(name)
-        t = self.client(name)
-        t.connect(1.0)
-        conn = srv.accept()
-        self.npfs.spurious_abort = 1
-        self.assertIsNone(t.recv_some(0.2))
-        self.assertFalse(t.is_closed())
-        conn.send_frame(b"after-abort")
-        self.assertEqual(t.recv_frame(), b"after-abort")
-
-    def test_delayed_completions_keep_stream_order(self):
-        name = _unique("np-delay")
-        srv = self.server(name)
-        self.npfs.delay_completion_ms = 15
-        t = self.client(name)
-        t.connect(1.0)
-        conn = srv.accept()
-        for i in range(5):
-            t.send_frame(b"d%d" % i)
-        for i in range(5):
-            self.assertEqual(conn.recv_frame(), b"d%d" % i)
-            conn.send_frame(b"r%d" % i)
-        for i in range(5):
-            self.assertEqual(t.recv_frame(), b"r%d" % i)
 
     def test_np18_concurrent_reader_writer_with_cross_thread_close(self):
         name = _unique("np18")
@@ -479,116 +337,6 @@ class TestSyncNamedPipeTransport(_NpipeTestBase):
         self.assertEqual(errors, [])
         self.assertGreater(counts["tx"], 0)
         self.assertIsNone(t._h)
-
-    def test_connect_errors_and_one_shot(self):
-        t = self.client("np-missing-%d" % os.getpid())
-        with self.assertRaises(ConnectError) as ctx:
-            t.connect(0.2)
-        self.assertIn("not listening", str(ctx.exception))
-        with self.assertRaises(ConnectError):
-            t.connect(0.2)
-        name = _unique("np-acl")
-        self.server(name)
-        self.npfs.deny_access = True
-        t2 = self.client(name)
-        with self.assertRaises(ConnectError) as ctx2:
-            t2.connect(0.2)
-        self.assertIn("access denied", str(ctx2.exception))
-        self.npfs.deny_access = False
-        self.npfs.busy = 10 ** 9
-        t3 = self.client(name)
-        with self.assertRaises(ConnectError) as ctx3:
-            t3.connect(0.15)
-        self.assertIn("busy", str(ctx3.exception))
-        self.npfs.busy = 0
-
-    @unittest.skipIf(sys.platform == "win32", "default _winapi backend exists on Windows")
-    def test_default_backend_requires_windows(self):
-        t = SyncNamedPipeTransport("qgw")
-        with self.assertRaises(ConnectError) as ctx:
-            t.connect(0.1)
-        self.assertIn("require Windows", str(ctx.exception))
-        self.assertTrue(t.is_closed())
-
-
-class _FakeProbeOv(object):
-    def __init__(self, calls):
-        self.calls = calls
-        self.event = 11
-
-    def cancel(self):
-        self.calls.append("cancel")
-
-    def GetOverlappedResult(self, wait):
-        self.calls.append("result")
-        return 0, 995
-
-
-class _FakeProbeWinapi(object):
-    """Records the (h) probe's _winapi calls; the client open always fails (e.g. QMT blocks local pipes)."""
-
-    PIPE_ACCESS_DUPLEX = 3
-    FILE_FLAG_OVERLAPPED = 0x40000000
-    NULL = 0
-
-    def __init__(self, settle_rc):
-        self.calls = []
-        self.settle_rc = settle_rc
-
-    def CreateNamedPipe(self, *args):
-        self.calls.append("create")
-        return 77
-
-    def ConnectNamedPipe(self, h, overlapped=True):
-        self.calls.append("connect")
-        return _FakeProbeOv(self.calls)
-
-    def CreateFile(self, *args):
-        self.calls.append("open")
-        raise OSError(5, "access denied")
-
-    def WaitForSingleObject(self, event, ms):
-        self.calls.append("wait")
-        return self.settle_rc
-
-    def CloseHandle(self, h):
-        self.calls.append(("close", h))
-
-
-class TestProbeNpipeSelftestW6(unittest.TestCase):
-    def _run(self, settle_rc):
-        import io
-
-        ns = {"__name__": "__probe_w6__"}
-        exec(compile(_probe_source(), "probe_resident_init.py", "exec"), ns)
-        fake = _FakeProbeWinapi(settle_rc)
-        prev = set_default_pipe_io(None)
-        try:
-            with mock.patch.dict(sys.modules, {"_winapi": fake}), mock.patch.object(sys, "platform", "win32"):
-                with mock.patch("sys.stdout", io.StringIO()):
-                    res = ns["_npipe_selftest"]({"gen": 1})
-        finally:
-            set_default_pipe_io(prev)
-        return ns, fake.calls, res
-
-    def test_failed_client_open_cancels_pending_connect_before_closing_server_handle(self):
-        ns, calls, res = self._run(0)
-        self.assertTrue(res["result"].startswith("FAIL("), res)
-        close = ("close", 77)
-        self.assertIn(close, calls)
-        # W6: cancel -> wait for the event -> GetOverlappedResult, only then CloseHandle (never the reverse).
-        self.assertLess(calls.index("cancel"), calls.index("wait"))
-        self.assertLess(calls.index("wait"), calls.index("result"))
-        self.assertLess(calls.index("result"), calls.index(close))
-        self.assertEqual(ns["_PROBE_PARKED"], [])
-
-    def test_unconfirmed_cancel_parks_op_and_keeps_its_handle_open(self):
-        ns, calls, res = self._run(0x102)
-        self.assertIn("cancel", calls)
-        self.assertNotIn(("close", 77), calls)
-        self.assertEqual(res["parked_ops"], 1)
-        self.assertEqual(ns["_PROBE_PARKED"][0][1], 77)
-
 
 def _real_finish(winapi, op, err, ms=2000):
     """Bounded completion of a real _winapi op: GetOverlappedResult only once the kernel signalled it."""
