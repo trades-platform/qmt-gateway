@@ -135,7 +135,7 @@ def _assert_owned_are_confirmed(hub: QuoteHub, *callers: CallerContext) -> None:
         assert _owned_by(hub, ctx) <= hub._confirmed_upstream, (ctx.caller_id, _owned_by(hub, ctx))
 
 
-async def test_nb_qte_01_rollback_failed_leaves_no_owner_after_timeout_cancel_or_partial_failure() -> None:
+async def test_rollback_failed_leaves_no_owner_after_timeout_cancel_or_partial_failure() -> None:
     """T-NB-QTE-01: with rollback_failed=True an upstream timeout, a cancelled caller and a per-symbol failure all
     leave no residual owner of the newly added symbols."""
     up = _Upstream("s1")
@@ -178,7 +178,7 @@ async def test_nb_qte_01_rollback_failed_leaves_no_owner_after_timeout_cancel_or
         await hub.shutdown()
 
 
-async def test_nb_qte_02_release_caller_releases_subscribed_and_inflight_synchronously() -> None:
+async def test_release_caller_releases_subscribed_and_inflight_synchronously() -> None:
     """T-NB-QTE-02: release_caller synchronously drops every symbol of the caller, subscribed and in flight."""
     up = _Upstream("s1")
     hub, _clock, _alerts = _hub(up)
@@ -214,7 +214,7 @@ async def test_nb_qte_02_release_caller_releases_subscribed_and_inflight_synchro
         await hub.shutdown()
 
 
-async def test_nb_qte_03_unsubscribe_succeeds_while_upstream_offline_and_tick_retries() -> None:
+async def test_unsubscribe_succeeds_while_upstream_offline_and_tick_retries() -> None:
     """T-NB-QTE-03: unsubscribe / release_caller are local; the expiry unsubscribe runs (and is retried) in tick()."""
     for linger_s in (5.0, 0.0):
         up = _Upstream("s1")

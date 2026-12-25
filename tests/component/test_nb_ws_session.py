@@ -282,7 +282,7 @@ class _TlsCaptureServer:
 # ------------------------------------------------------------------------------------------ §7.3 server
 
 
-async def test_nb_ws_31_wss_upgrade_through_tls_gate(pki: PkiMaterial) -> None:
+async def test_wss_upgrade_through_tls_gate(pki: PkiMaterial) -> None:
     h = RecordingServerHandler(echo=True)
     srv = _ws_server("wss", h, pki=pki)
     await srv.start()
@@ -342,7 +342,7 @@ async def test_nb_ws_31_wss_upgrade_through_tls_gate(pki: PkiMaterial) -> None:
         await srv.stop(0.5)
 
 
-async def test_nb_ws_33_slow_upgrades_closed_at_deadline() -> None:
+async def test_slow_upgrades_closed_at_deadline() -> None:
     clock = FakeClock()
     lim = ConnectionLimiter(max_preauth=32, max_per_ip=64, ban_max_failures=1000, clock=clock)
     failures = _count_failures(lim)
@@ -396,7 +396,7 @@ async def test_nb_ws_33_slow_upgrades_closed_at_deadline() -> None:
 # ------------------------------------------------------------------------------------------ §7.4 client
 
 
-async def test_nb_ws_35_bad_accept_closes_client() -> None:
+async def test_bad_accept_closes_client() -> None:
     fake = _FakeWsServer(lambda key: b"")
     port = await fake.start("127.0.0.1")
     wrong_accept = ws_accept(_key())
@@ -427,7 +427,7 @@ async def test_nb_ws_35_bad_accept_closes_client() -> None:
         await fake.stop()
 
 
-async def test_nb_ws_38_wrong_pin_writes_no_application_bytes(pki: PkiMaterial) -> None:
+async def test_wrong_pin_writes_no_application_bytes(pki: PkiMaterial) -> None:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(pki.server_a_cert), str(pki.server_a_key))
     ctx.set_alpn_protocols(["http/1.1"])
@@ -477,7 +477,7 @@ async def test_nb_ws_38_wrong_pin_writes_no_application_bytes(pki: PkiMaterial) 
         await tls_srv.stop()
 
 
-async def test_nb_ws_39_interop_with_websockets_library() -> None:
+async def test_interop_with_websockets_library() -> None:
     big = os.urandom(1 << 20)
     parts = [b"frag-1|" * 100, b"frag-2|" * 100, b"frag-3"]
     joined = b"".join(parts)

@@ -211,7 +211,7 @@ async def _clog(h: NbHarness, cli: NbTestClient, s: NbSession, syms: list[str], 
 # ---------------------------------------------------------------------------------------------- §17.1 fan-out
 
 
-async def test_nb_qte_04_one_encode_per_codec_for_many_sessions(
+async def test_one_encode_per_codec_for_many_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-QTE-04: four sessions (2 JSON, 2 MessagePack) on one symbol → each quote update is encoded exactly once
@@ -262,7 +262,7 @@ async def test_nb_qte_04_one_encode_per_codec_for_many_sessions(
         assert len(encoded) == 6
 
 
-async def test_nb_qte_05_only_subscribed_symbols_are_pushed_lo_with_quote_key(
+async def test_only_subscribed_symbols_are_pushed_lo_with_quote_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-QTE-05: only subscribed symbols reach the session, as LO frames merged under ``q:<symbol>`` with a
@@ -306,7 +306,7 @@ async def test_nb_qte_05_only_subscribed_symbols_are_pushed_lo_with_quote_key(
 # ---------------------------------------------------------------------------------------------- §17.2 lifecycle
 
 
-async def test_nb_qte_06_unsubscribe_drops_pending_lo_frames_before_response(
+async def test_unsubscribe_drops_pending_lo_frames_before_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-QTE-06: a slow reader has ``q:600000.SH`` pending in its LO queue; ``unsubscribe_quotes`` removes the
@@ -359,7 +359,7 @@ async def test_nb_qte_06_unsubscribe_drops_pending_lo_frames_before_response(
         assert not s.closed
 
 
-async def test_nb_qte_08_disconnect_releases_and_linger_expiry_unsubscribes_upstream(tmp_path: Path) -> None:
+async def test_disconnect_releases_and_linger_expiry_unsubscribes_upstream(tmp_path: Path) -> None:
     """T-NB-QTE-08: disconnect releases the session's owner (debounced); a re-subscribe within the debounce hits the
     confirmed subscription; at linger expiry the key leaves ``_confirmed_upstream`` synchronously, before the upstream
     unsubscribe, so later subscribes (unsubscribe in flight or completed) really reach the Agent again."""
@@ -417,7 +417,7 @@ async def test_nb_qte_08_disconnect_releases_and_linger_expiry_unsubscribes_upst
         await _wait_quote(a2, X, ts2)
 
 
-async def test_nb_qte_13_level2_and_quota_rejected_without_agent_calls(tmp_path: Path) -> None:
+async def test_level2_and_quota_rejected_without_agent_calls(tmp_path: Path) -> None:
     """T-NB-QTE-13: ``LEVEL_2`` → ``E_UNSUPPORTED_QUOTE_LEVEL`` with zero Agent calls and no state change; the third
     symbol of ``max_quote_symbols: 2`` → ``E_FORBIDDEN{reason}`` with existing subscriptions unchanged; a pending
     subscribe's reservation counts against the quota until it completes."""
@@ -460,7 +460,7 @@ async def test_nb_qte_13_level2_and_quota_rejected_without_agent_calls(tmp_path:
 # ---------------------------------------------------------------------------------------------- §17.3 status
 
 
-async def test_nb_qte_14_readiness_change_is_pushed_hi_with_larger_state_ver(
+async def test_readiness_change_is_pushed_hi_with_larger_state_ver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-QTE-14: initial ``account_status`` per account after ``hello_ack``; a readiness change is pushed (HI) on

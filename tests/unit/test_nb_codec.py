@@ -85,7 +85,7 @@ def _nested_msgpack(depth: int) -> bytes:
     return _mp_env(b"\x91" * (inner - 1) + b"\x90")
 
 
-def test_nb_pro_01_own_roundtrip_and_omission() -> None:
+def test_own_roundtrip_and_omission() -> None:
     """T-NB-PRO-01: `own` round-trips when given; when omitted the encoding has no `own` key (JSON and msgpack)."""
     for codec in (CODEC_JSON, CODEC_MSGPACK):
         with_own = encode_envelope(
@@ -106,7 +106,7 @@ def test_nb_pro_01_own_roundtrip_and_omission() -> None:
     assert encode_envelope(t="hb", ts_us=1, p={"ack_aseq": 3}) == b'{"v":1,"t":"hb","ts_us":1,"p":{"ack_aseq":3}}'
 
 
-def test_nb_pro_02_trusted_raw_payload_encodes_like_reencoding() -> None:
+def test_trusted_raw_payload_encodes_like_reencoding() -> None:
     """T-NB-PRO-02: a trusted JSON `msgspec.Raw` payload (top-level or nested) encodes like the decoded value."""
     snap = _snapshot()
     ack = AckPayload(kind="PLACE", accepted=True, order=snap)
@@ -133,7 +133,7 @@ def test_nb_pro_02_trusted_raw_payload_encodes_like_reencoding() -> None:
         raise AssertionError(f"accepted invalid payload {bad!r}")
 
 
-def test_nb_pro_03_strict_negotiation_returns_none_without_intersection() -> None:
+def test_strict_negotiation_returns_none_without_intersection() -> None:
     """T-NB-PRO-03: `negotiate_codec_strict` returns None for an empty intersection; legacy negotiation unchanged."""
     assert negotiate_codec_strict(["msgpack"], ["json"]) is None
     assert negotiate_codec_strict(["msgpack", "json"], []) is None
@@ -147,7 +147,7 @@ def test_nb_pro_03_strict_negotiation_returns_none_without_intersection() -> Non
     assert negotiate_codec(["msgpack", "json"], ["json", "msgpack"]) == "msgpack"
 
 
-def test_nb_pro_04_duplicate_keys_detected_at_any_depth() -> None:
+def test_duplicate_keys_detected_at_any_depth() -> None:
     """T-NB-PRO-04: duplicate keys are rejected at every nesting depth up to the limit (JSON and msgpack, strict)."""
     for depth in range(1, STRICT_MAX_DEPTH + 1):
         # JSON: a map with a duplicate key placed so that it is at `depth` (top-level envelope map = 1).
@@ -190,7 +190,7 @@ def test_nb_pro_04_duplicate_keys_detected_at_any_depth() -> None:
     decode_envelope(_mp_env(_mp([{"a": 1}, {"a": 2}]), (_mp("q"), _mp({"a": 1}))), strict_inbound=True)
 
 
-def test_nb_pro_36_deep_nesting_never_raises_recursion_error() -> None:
+def test_deep_nesting_never_raises_recursion_error() -> None:
     """T-NB-PRO-36: ~1.5 KB 1500-level msgpack and JSON frames give BadFrameError or decode, never RecursionError,
     in strict and default mode; strict mode rejects 33 levels and accepts 32."""
     mp_1500 = _nested_msgpack(1500)
@@ -225,7 +225,7 @@ def test_nb_pro_36_deep_nesting_never_raises_recursion_error() -> None:
         raise AssertionError("33-level map nesting accepted")
 
 
-def test_nb_pro_37_strict_duplicate_keys_rejected_default_mode_unchanged() -> None:
+def test_strict_duplicate_keys_rejected_default_mode_unchanged() -> None:
     """T-NB-PRO-37: strict mode rejects duplicate keys at top level, inside `p` and in nested maps (JSON and msgpack);
     default mode keeps last-value-wins."""
     json_cases = {
@@ -257,7 +257,7 @@ def test_nb_pro_37_strict_duplicate_keys_rejected_default_mode_unchanged() -> No
                 assert p == {"tags": {"k": "y"}}
 
 
-def test_nb_pro_38_handshake_strict_decoder_rejects_10000_levels() -> None:
+def test_handshake_strict_decoder_rejects_10000_levels() -> None:
     """T-NB-PRO-38: the handshake strict JSON decoder answers 10,000-level nesting with E_BAD_FRAME, no uncaught
     exception (arrays, objects, and nesting hidden inside strings is not counted)."""
     deep_arrays = b'{"v":1,"t":"hello","ts_us":1,"p":' + b"[" * 10000 + b"]" * 10000 + b"}"

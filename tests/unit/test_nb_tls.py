@@ -113,7 +113,7 @@ class _Alerts:
 # ---------------------------------------------------------------------------------------------- tests
 
 
-async def test_nb_tls_01_context_parameters_and_no_session_tickets(pki: PkiMaterial) -> None:
+async def test_context_parameters_and_no_session_tickets(pki: PkiMaterial) -> None:
     cert, key = str(pki.server_a_cert), str(pki.server_a_key)
     required_bits = ssl.OP_NO_COMPRESSION | ssl.OP_NO_RENEGOTIATION | ssl.OP_CIPHER_SERVER_PREFERENCE
 
@@ -209,7 +209,7 @@ async def test_nb_tls_01_context_parameters_and_no_session_tickets(pki: PkiMater
         build_client_context(TlsClientSettings(min_version="TLSv1_1"), alpn=ALPN)
 
 
-async def test_nb_tls_02_fingerprint_is_sha256_of_leaf_der(pki: PkiMaterial, tmp_path: Path) -> None:
+async def test_fingerprint_is_sha256_of_leaf_der(pki: PkiMaterial, tmp_path: Path) -> None:
     expected_hex = pki.fingerprint(pki.server_a_cert)
     holder = TlsContextHolder(TlsServerSettings(cert_file=str(pki.server_a_cert), key_file=str(pki.server_a_key)))
     await holder.load_initial()
@@ -250,7 +250,7 @@ async def test_nb_tls_02_fingerprint_is_sha256_of_leaf_der(pki: PkiMaterial, tmp
         await TlsContextHolder(TlsServerSettings(cert_file=str(garbage), key_file=str(pki.server_a_key))).load_initial()
 
 
-async def test_nb_tls_03_private_key_permissions(pki: PkiMaterial, tmp_path: Path) -> None:
+async def test_private_key_permissions(pki: PkiMaterial, tmp_path: Path) -> None:
     def sig(mode: int, uid: int) -> FileSig:
         return FileSig(dev=1, ino=1, mtime_ns=0, size=1, uid=uid, mode=stat.S_IFREG | mode)
 
@@ -306,7 +306,7 @@ async def test_nb_tls_03_private_key_permissions(pki: PkiMaterial, tmp_path: Pat
     holder.stop()
 
 
-async def test_nb_tls_04_reload_failure_keeps_snapshot_and_rate_limits_alert(
+async def test_reload_failure_keeps_snapshot_and_rate_limits_alert(
     pki: PkiMaterial, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("ERROR", logger="qmt_gateway.transport.tls")

@@ -79,7 +79,7 @@ async def _closed_quietly(cli: GatewayClient) -> None:
 # ============================================================================================ 01 / 02
 
 
-async def test_nb_sdk_01_plaintext_remote_url_rejected_at_construction() -> None:
+async def test_plaintext_remote_url_rejected_at_construction() -> None:
     for url in (
         "ws://203.0.113.7:7280/qgw",
         "tcp://203.0.113.7:7201",
@@ -108,7 +108,7 @@ async def test_nb_sdk_01_plaintext_remote_url_rejected_at_construction() -> None
 # ============================================================================================ 03 / 04
 
 
-async def test_nb_sdk_03_default_rejects_tls12_only_server(pki: PkiMaterial) -> None:
+async def test_default_rejects_tls12_only_server(pki: PkiMaterial) -> None:
     raw = await RawTlsServer(pki.server_a_cert, pki.server_a_key, max_version=ssl.TLSVersion.TLSv1_2).start()
     try:
         states = _States()
@@ -149,7 +149,7 @@ async def test_nb_sdk_03_default_rejects_tls12_only_server(pki: PkiMaterial) -> 
         await raw.stop()
 
 
-async def test_nb_sdk_04_pin_mismatch_writes_no_application_bytes(pki: PkiMaterial) -> None:
+async def test_pin_mismatch_writes_no_application_bytes(pki: PkiMaterial) -> None:
     good_pin = pki.fingerprint(pki.server_a_cert)
     bad_pin = "00" * 32
     for scheme, alpn in (("tls", "qgw-nb/1"), ("wss", "http/1.1")):
@@ -243,7 +243,7 @@ _STRICT_VIOLATIONS = (_dup_top, _dup_nested, _deep)
 # ============================================================================================ 07 / 08 / 09
 
 
-async def test_nb_sdk_07_required_binding_rejects_cb_none(pki: PkiMaterial) -> None:
+async def test_required_binding_rejects_cb_none(pki: PkiMaterial) -> None:
     for scheme in ("wss", "tls"):
         async with FakeNbServer(scheme, pki=pki, cb_type="none") as srv:
             cli = sdk_client(srv, clock=FakeClock())
@@ -257,7 +257,7 @@ async def test_nb_sdk_07_required_binding_rejects_cb_none(pki: PkiMaterial) -> N
             await _closed_quietly(cli)
 
 
-async def test_nb_sdk_09_bad_server_proof_or_tampered_ack_closes(tmp_path: Path) -> None:
+async def test_bad_server_proof_or_tampered_ack_closes(tmp_path: Path) -> None:
     stored = {
         "v": 1,
         "strategy_id": "alpha1",
@@ -336,7 +336,7 @@ _BAD_WS_HEADERS: list[Any] = [
 ]
 
 
-async def test_nb_sdk_62_ws_headers_public_parameter(pki: PkiMaterial, caplog: pytest.LogCaptureFixture) -> None:
+async def test_ws_headers_public_parameter(pki: PkiMaterial, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger="qmt_gateway")
     good = [("CF-Access-Client-Id", "id.access"), ("Authorization", "Bearer\tabc 123")]
     # Non-WebSocket URLs refuse non-empty ws_headers at construction (permanent: nothing is ever started).
@@ -448,7 +448,7 @@ async def _ping_rtt(conn: FakeConn, rid: int) -> float:
     return time.perf_counter() - t0
 
 
-async def test_nb_sdk_10_ping_answered_within_500ms_while_async_handler_blocked() -> None:
+async def test_ping_answered_within_500ms_while_async_handler_blocked() -> None:
     clock = FakeClock()
     gate = Gate()
 
@@ -506,7 +506,7 @@ async def _pause_case(clock: FakeClock, total: int, blob: int, *, hbs: int = 0, 
     return items, nbytes
 
 
-async def test_nb_sdk_13_full_event_queue_pauses_reading_without_loss() -> None:
+async def test_full_event_queue_pauses_reading_without_loss() -> None:
     clock = FakeClock()
     items, _ = await _pause_case(clock, 600, 0, event_queue_max=16)  # count bound
     assert items == 16
@@ -518,7 +518,7 @@ async def test_nb_sdk_13_full_event_queue_pauses_reading_without_loss() -> None:
     assert items == 300
 
 
-async def test_nb_sdk_14_blocked_quote_handler_no_order_update_delay_latest_only() -> None:
+async def test_blocked_quote_handler_no_order_update_delay_latest_only() -> None:
     clock = FakeClock()
     gate = Gate()
     quotes: list[tuple[str, int]] = []
@@ -561,7 +561,7 @@ async def _flood(conn: FakeConn, first: int, last: int, blob: int, *, every: int
             await asyncio.sleep(0.002)  # keep the fake server's HI queue below its 64 MiB limit
 
 
-async def test_nb_sdk_48_byte_bound_pause_and_overflow_reconnect_without_loss() -> None:
+async def test_byte_bound_pause_and_overflow_reconnect_without_loss() -> None:
     clock = FakeClock()
     blob = (64 << 10) - 640  # ~64 KiB event frames
 
@@ -650,7 +650,7 @@ def _payload(blob: int) -> OrderSnapshot:
 # ============================================================================================ 33 / 34 / 35
 
 
-async def test_nb_sdk_33_wrong_secret_at_most_two_attempts_per_60s_no_ban(tmp_path: Path) -> None:
+async def test_wrong_secret_at_most_two_attempts_per_60s_no_ban(tmp_path: Path) -> None:
     async with NbHarness(tmp_path) as h:
         attempts: list[float] = []
 
@@ -787,7 +787,7 @@ async def _terminal_bye_while_reading_paused(scheme: str) -> None:
         await cli.close()
 
 
-async def test_nb_sdk_35_replaced_stops_reconnecting(tmp_path: Path) -> None:
+async def test_replaced_stops_reconnecting(tmp_path: Path) -> None:
     await _replaced_by_bye("replaced")
     await _replaced_by_bye("superseded")
     await _terminal_bye_coalesced_with_hello_ack()
@@ -871,7 +871,7 @@ async def _no_progress_case(scheme: str, inject: Callable[[FakeConn, int], None]
         await cli.close()
 
 
-async def test_nb_sdk_57_three_deterministic_failures_at_same_cursor_fail() -> None:
+async def test_three_deterministic_failures_at_same_cursor_fail() -> None:
     # Length prefix beyond hello.max_frame_bytes (client parser).
     await _no_progress_case("tcp", lambda c, i: c.oversize_prefix(64 * MiB), "transport:bad_frame")
     # WebSocket: an oversized frame header (client parser) and server closes with 1002/1009.

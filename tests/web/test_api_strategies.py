@@ -693,7 +693,7 @@ async def test_web_sse_server_stop_broadcast_and_under_1s_shutdown(tmp_path: Pat
         await svc.stop(0.2)
 
 
-async def test_b9_fix1_b905_immediate_disconnect_never_leaks_sse_slots(tmp_path: Path) -> None:
+async def test_immediate_disconnect_never_leaks_sse_slots(tmp_path: Path) -> None:
     """B9-05: 8 immediate client disconnects BEFORE first event MUST release all slots so 9th succeeds!"""
     cfg, log_root = _make_logs_cfg(tmp_path)
     svc = await GatewayService.start(cfg, run_ticker=False)  # type: ignore[arg-type]

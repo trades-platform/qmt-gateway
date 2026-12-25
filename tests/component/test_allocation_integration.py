@@ -162,7 +162,7 @@ def _setup_shared_two_owners(app: GatewayApp) -> int:
 # ---- 1. Dual-owner same-symbol trading, self-trade, fills, orphan claim, synchronous=FULL, read-only paper ----
 
 
-async def test_b4_dual_owner_same_symbol_isolation_fills_and_paper_coexistence(tmp_path: Path) -> None:
+async def test_dual_owner_same_symbol_isolation_fills_and_paper_coexistence(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "dual.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -282,7 +282,7 @@ async def test_b4_dual_owner_same_symbol_isolation_fills_and_paper_coexistence(t
 # ---- 2. Pre-RPC req_start_us gating drift check & frozen_cash_e4=None handling ----
 
 
-async def test_b4_pre_rpc_req_start_us_gates_drift_and_none_frozen_cash(tmp_path: Path) -> None:
+async def test_pre_rpc_req_start_us_gates_drift_and_none_frozen_cash(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "drift.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -325,7 +325,7 @@ async def test_b4_pre_rpc_req_start_us_gates_drift_and_none_frozen_cash(tmp_path
 # ---- 3. Workbench order_loop rejected on shared account (preflight AND mid-preflight race!) ----
 
 
-async def test_b4_workbench_order_loop_blocked_preflight_and_race(tmp_path: Path) -> None:
+async def test_workbench_order_loop_blocked_preflight_and_race(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "wb.db", tmp_path / "bkp"))
     svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
@@ -367,7 +367,7 @@ async def test_b4_workbench_order_loop_blocked_preflight_and_race(tmp_path: Path
 # ---- 4. Member lifecycle (add_alloc_owner weak check, retire, restart, archive/disable, late fill, discovery) ----
 
 
-async def test_b4_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_path: Path) -> None:
+async def test_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "life.db"
     cfg = load_config_text(_yaml(db_path, tmp_path / "bkp"))
@@ -506,7 +506,7 @@ async def test_b4_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_p
 # ---- 5. Startup 5-check SAFE_MODE + OpsJournal intent/outcome/0600 + 2 remaining carry-overs + p99 sanity ----
 
 
-async def test_b4_startup_audit_safe_mode_ops_journal_carryovers_and_p99_sanity(tmp_path: Path) -> None:
+async def test_startup_audit_safe_mode_ops_journal_carryovers_and_p99_sanity(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "misc.db"
     bkp_dir = tmp_path / "backups"
@@ -627,7 +627,7 @@ async def test_b4_startup_audit_safe_mode_ops_journal_carryovers_and_p99_sanity(
 # ---- B4 R1 fix regression tests (B4-01 .. B4-04, #5, #6) ----
 
 
-async def test_b4_r1_01_tick_refreshes_shared_snapshot_20min_zero_stale_rejects(tmp_path: Path) -> None:
+async def test_tick_refreshes_shared_snapshot_20min_zero_stale_rejects(tmp_path: Path) -> None:
     """B4-01: 20 minutes of reconciler.tick() refreshes ACTIVE shared snapshots every 60s -> 0 snapshot_stale."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_01.db", tmp_path / "bkp"))
@@ -694,7 +694,7 @@ async def test_b4_r1_01_tick_refreshes_shared_snapshot_20min_zero_stale_rejects(
         app.db.close()
 
 
-async def test_b4_r1_02_torn_ops_journal_tail_boots_alerts_and_appends_on_newline(tmp_path: Path) -> None:
+async def test_torn_ops_journal_tail_boots_alerts_and_appends_on_newline(tmp_path: Path) -> None:
     """B4-02: Valid line + truncated tail without newline must NOT abort boot; alerts and appends on new line."""
     clock = _clock_at(10, 0)
     bkp_dir = tmp_path / "bkp"
@@ -724,7 +724,7 @@ async def test_b4_r1_02_torn_ops_journal_tail_boots_alerts_and_appends_on_newlin
         app.db.close()
 
 
-async def test_b4_r1_03_settle_order_syncs_oms_and_rebuild_reserves_zero(tmp_path: Path) -> None:
+async def test_settle_order_syncs_oms_and_rebuild_reserves_zero(tmp_path: Path) -> None:
     """B4-03: settle_order updates OMS.orders so subsequent broker events & reserve rebuilds stay consistent."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_03.db", tmp_path / "bkp"))
@@ -788,7 +788,7 @@ async def test_b4_r1_03_settle_order_syncs_oms_and_rebuild_reserves_zero(tmp_pat
         app.db.close()
 
 
-async def test_b4_r1_04_explicit_zero_final_volume_after_writeoff_raises_settle_conflict(tmp_path: Path) -> None:
+async def test_explicit_zero_final_volume_after_writeoff_raises_settle_conflict(tmp_path: Path) -> None:
     """B4-04: Explicit terminal volume=0 after manual write-off=100 emits ALLOC_SETTLE_CONFLICT alert (no freeze)."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_04.db", tmp_path / "bkp"))
@@ -838,7 +838,7 @@ async def test_b4_r1_04_explicit_zero_final_volume_after_writeoff_raises_settle_
         app.db.close()
 
 
-async def test_b4_r1_05_enable_allocation_enabling_on_open_order_and_reenable_disabled(tmp_path: Path) -> None:
+async def test_enable_allocation_enabling_on_open_order_and_reenable_disabled(tmp_path: Path) -> None:
     """#5: Pre-share open order routes enable_allocation to ENABLING; DISABLED account can be re-enabled per §2."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_05.db", tmp_path / "bkp"))
@@ -922,7 +922,7 @@ async def test_b4_r1_05_enable_allocation_enabling_on_open_order_and_reenable_di
         app.db.close()
 
 
-async def test_b4_r1_06_backfill_missing_auto_pause_journal_on_next_boot(
+async def test_backfill_missing_auto_pause_journal_on_next_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#6: Failed auto-pause ops-journal write is backfilled from DB on next normal boot (and idempotent)."""

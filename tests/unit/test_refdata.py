@@ -13,7 +13,7 @@ from qmt_gateway.core.refdata import RefDataHub, _opt_int
 from qmt_gateway.domain.money import conv_value_e4, float_to_e8, ratio_bp
 
 
-def test_p2b_11_money_ratio_bp_float_to_e8_and_conv_value_e4() -> None:
+def test_money_ratio_bp_float_to_e8_and_conv_value_e4() -> None:
     # ratio_bp: sign, half-away-from-zero rounding, zero/negative base -> None
     assert ratio_bp(100, 0) is None
     assert ratio_bp(100, -10) is None
@@ -44,7 +44,7 @@ def test_p2b_11_money_ratio_bp_float_to_e8_and_conv_value_e4() -> None:
     assert conv_value_e4(1_000_000, 90_000, 85_000) == 1_058_824
 
 
-async def test_p2b_11_refdata_etf_zero_n_plus_1_divid_dr_none_and_bond_guard() -> None:
+async def test_refdata_etf_zero_n_plus_1_divid_dr_none_and_bond_guard() -> None:
     clock = FakeClock()
     clock.set_dt(datetime(2026, 12, 2, 10, 0, 0))
     alerts = AlertSink(clock=clock)

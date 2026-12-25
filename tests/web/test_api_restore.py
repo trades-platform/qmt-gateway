@@ -98,7 +98,7 @@ async def _create_backup_db(
         await svc.stop(0.2)
 
 
-async def test_r3_rule1_positive_backup_unpaused_later_global_pause_redo_stays_paused_after_unlock(
+async def test_positive_backup_unpaused_later_global_pause_redo_stays_paused_after_unlock(
     tmp_path: Path,
 ) -> None:
     """R3 Rule ① (Positive): backup was unpaused, journal has later GLOBAL pause -> REDO -> unlock MUST stay paused!"""
@@ -194,7 +194,7 @@ async def test_r3_rule1_positive_backup_unpaused_later_global_pause_redo_stays_p
         await svc2.stop(0.2)
 
 
-async def test_r3_rule1_reverse_backup_paused_later_global_resume_redo_resumes_after_unlock(
+async def test_reverse_backup_paused_later_global_resume_redo_resumes_after_unlock(
     tmp_path: Path,
 ) -> None:
     """R3 Rule ① (Reverse): backup was paused, journal has later GLOBAL resume -> REDO -> unlock MUST resume!"""
@@ -338,7 +338,7 @@ async def test_restore_ordering_credential_reissue_deferred_and_intent_checks(tm
         await svc.stop(0.2)
 
 
-async def test_b9_fix1_b901_real_svc_pause_global_restore_redo_stays_paused(tmp_path: Path) -> None:
+async def test_real_svc_pause_global_restore_redo_stays_paused(tmp_path: Path) -> None:
     """B9-01: real svc.pause(GLOBAL) writes ops-journal + alloc_requests -> restore -> REDO -> unlock stays paused!"""
     src_db = tmp_path / "src_b901.db"
     bkp_dir = tmp_path / "bkp_b901"
@@ -384,7 +384,7 @@ async def test_b9_fix1_b901_real_svc_pause_global_restore_redo_stays_paused(tmp_
         await svc2.stop(0.2)
 
 
-async def test_b9_fix1_b902_b903_backup_after_ops_zero_missing_and_replay_aborted_safety(tmp_path: Path) -> None:
+async def test_backup_after_ops_zero_missing_and_replay_aborted_safety(tmp_path: Path) -> None:
     """B9-02/03: pre-backup ops have 0 missing items; replay returns committed result; aborted never hides committed."""
     src_db = tmp_path / "src_b902.db"
     bkp_dir = tmp_path / "bkp_b902"
@@ -466,7 +466,7 @@ async def test_b9_fix1_b902_b903_backup_after_ops_zero_missing_and_replay_aborte
         await svc2.stop(0.2)
 
 
-async def test_b9_fix1_b904_unlock_requires_reconciled_accounts_and_zero_orphans(tmp_path: Path) -> None:
+async def test_unlock_requires_reconciled_accounts_and_zero_orphans(tmp_path: Path) -> None:
     """B9-04: unlock MUST fail when any configured account is unreconciled since boot OR any ORPHAN trade exists."""
     bkp_db, bkp_dir, batch_id = await _create_backup_db(tmp_path, initial_global_paused=False)
     svc = await GatewayService.start(_make_cfg(bkp_db, bkp_dir), clock=_clock_at(), run_ticker=False)
@@ -519,7 +519,7 @@ async def test_b9_fix1_b904_unlock_requires_reconciled_accounts_and_zero_orphans
         await svc.stop(0.2)
 
 
-async def test_b9_fix1_n2_redo_adjust_and_rollback(tmp_path: Path) -> None:
+async def test_redo_adjust_and_rollback(tmp_path: Path) -> None:
     """N2: REDO supports rollback_revision and ADJUST directly without manual skip."""
     src_db = tmp_path / "src_n2.db"
     bkp_dir = tmp_path / "bkp_n2"

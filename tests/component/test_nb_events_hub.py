@@ -228,7 +228,7 @@ def _stored_from_golden(raw: bytes) -> StoredEvent:
 # ============================================================================================ §16.1 frames
 
 
-async def test_nb_evt_08_event_frames_match_golden_vectors(tmp_path: Path) -> None:
+async def test_event_frames_match_golden_vectors(tmp_path: Path) -> None:
     """T-NB-EVT-08: the frame cache encodes the persisted events of the golden samples to the golden JSON bytes and
     to MessagePack frames equal to the golden ones (structural comparison, README); frames of events committed
     through the bus have the golden shape in both codecs (``own`` omitted for owner-less events)."""
@@ -271,7 +271,7 @@ async def test_nb_evt_08_event_frames_match_golden_vectors(tmp_path: Path) -> No
                 prev_own = ev.seq
 
 
-async def test_nb_evt_10_event_too_large_bye_and_sdk_failed(tmp_path: Path) -> None:
+async def test_event_too_large_bye_and_sdk_failed(tmp_path: Path) -> None:
     """T-NB-EVT-10: an event frame longer than the client's ``hello.max_frame_bytes`` closes the session with
     ``bye{E_PAYLOAD_TOO_LARGE, event_too_large, data={acc, seq}}`` as the last frame — live and during replay, JSON
     and MessagePack, WebSocket close code 1009 — never skipping the event; a frame of exactly the limit is delivered.
@@ -395,7 +395,7 @@ async def test_nb_evt_10_event_too_large_bye_and_sdk_failed(tmp_path: Path) -> N
 # ============================================================================================ §16.2 epoch table
 
 
-async def test_nb_evt_11_replay_then_live_seamless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_replay_then_live_seamless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """T-NB-EVT-11: resuming at ``N=1203`` while new events are committed during the replay yields every visible
     event ``1204..head`` exactly once in order, ``replay_done{head}``, then live events; a live-only account of the
     same session keeps receiving its events in between."""
@@ -426,7 +426,7 @@ async def test_nb_evt_11_replay_then_live_seamless(tmp_path: Path, monkeypatch: 
         assert [e[3] for e in replayed] == list(range(1204, 2008))  # in-replay commits came from the replay
 
 
-async def test_nb_evt_14_epoch_change_resyncs_head_plus_one(tmp_path: Path) -> None:
+async def test_epoch_change_resyncs_head_plus_one(tmp_path: Path) -> None:
     """T-NB-EVT-14: ``N > 0`` with a different or empty ``seq_epoch`` → ``resync{head+1}`` first, then
     ``replay_done{head}`` and only new events (``nb_gap_resync_total{kind=epoch}``); the current epoch resumes."""
     async with NbHarness(tmp_path) as h:
@@ -449,7 +449,7 @@ async def test_nb_evt_14_epoch_change_resyncs_head_plus_one(tmp_path: Path) -> N
         assert h.metric("nb_gap_resync_total{kind=epoch}") == 3
 
 
-async def test_nb_evt_18_cursor_below_retention_resyncs_to_low(tmp_path: Path) -> None:
+async def test_cursor_below_retention_resyncs_to_low(tmp_path: Path) -> None:
     """T-NB-EVT-18: a cursor below the retention lower bound (``10`` vs ``800``) first gets ``resync{800}`` and the
     replay continues from 800 (``kind=retention``)."""
     async with NbHarness(tmp_path) as h:
@@ -469,7 +469,7 @@ async def test_nb_evt_18_cursor_below_retention_resyncs_to_low(tmp_path: Path) -
 # ============================================================================================ §16.3 flow control
 
 
-async def test_nb_evt_21_live_overflow_slow_consumer_then_cursor_reconnect(tmp_path: Path) -> None:
+async def test_live_overflow_slow_consumer_then_cursor_reconnect(tmp_path: Path) -> None:
     """T-NB-EVT-21: a live session that stops reading overflows ``hi_queue_max_bytes`` and is closed as
     ``slow_consumer`` (no ``bye``, counted once, no event silently dropped); reconnecting with its cursor replays
     the rest without gap or duplicate."""
@@ -527,7 +527,7 @@ async def test_nb_evt_21_live_overflow_slow_consumer_then_cursor_reconnect(tmp_p
         assert h.metric("nb_slow_consumer_total") == 2 and h.metric("nb_event_too_large_total") == 0
 
 
-async def test_nb_evt_23_observe_all_false_hides_foreign_events(tmp_path: Path) -> None:
+async def test_observe_all_false_hides_foreign_events(tmp_path: Path) -> None:
     """T-NB-EVT-23: an ``observe_all=false`` session sees only its own events — in the replay and live — with an
     unbroken ``pseq`` chain, ``owner_head`` = its own last seq and no ``account_heads``; an observer sees all."""
     async with NbHarness(tmp_path, strategies={"alpha1": {}, "obs1": {"observe_all": True}}) as h:
@@ -581,7 +581,7 @@ def _barrier_scenario(draw: st.DrawFn) -> dict[str, Any]:
     }
 
 
-async def test_nb_evt_26_hi_barrier_property(tmp_path: Path) -> None:
+async def test_hi_barrier_property(tmp_path: Path) -> None:
     """T-NB-EVT-26 (hypothesis, derandomized): under random interleavings of commits (own/foreign/owner-less, both
     accounts), heartbeats and loop turns during the replay of random cursors, whenever ``hb`` or ``replay_done``
     carries a head ``H`` for an account, every event visible to the session with ``baseline < seq <= H`` was queued

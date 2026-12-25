@@ -52,7 +52,7 @@ async def _orders_in_db(h: NbHarness) -> int:
 # ============================================================================================ T-NB-PRO-14
 
 
-async def test_nb_pro_14_responses_may_arrive_out_of_order(tmp_path: Path) -> None:
+async def test_responses_may_arrive_out_of_order(tmp_path: Path) -> None:
     """T-NB-PRO-14: a slow ``get_market_data`` (id=1) and a ``sys.ping`` (id=2): id=2 is answered first, id=1 after
     the Agent replies; both carry their own ids and exactly one of ``p``/``e``."""
     async with NbHarness(tmp_path) as h:
@@ -76,7 +76,7 @@ async def test_nb_pro_14_responses_may_arrive_out_of_order(tmp_path: Path) -> No
 # ============================================================================================ T-NB-PRO-15
 
 
-async def test_nb_pro_15_duplicate_inflight_id_closes_bad_frame_without_reply(tmp_path: Path) -> None:
+async def test_duplicate_inflight_id_closes_bad_frame_without_reply(tmp_path: Path) -> None:
     """T-NB-PRO-15: ``id=7`` reused while the first ``id=7`` is still in flight → the session is closed with
     ``bad_frame`` and the client never receives any ``rpc_resp`` for ``id=7`` (not even after the Agent answers);
     reusing an id after its reply is legal."""
@@ -104,7 +104,7 @@ async def test_nb_pro_15_duplicate_inflight_id_closes_bad_frame_without_reply(tm
 # ============================================================================================ T-NB-PRO-16
 
 
-async def test_nb_pro_16_float_and_out_of_int64_params_rejected(tmp_path: Path) -> None:
+async def test_float_and_out_of_int64_params_rejected(tmp_path: Path) -> None:
     """T-NB-PRO-16: float / decimal-string / bool prices and quantities and integers beyond int64 →
     ``E_INVALID_PARAM{field}`` in JSON and MessagePack; nothing persisted, no Agent ``place_order``."""
     async with NbHarness(tmp_path) as h:
@@ -155,7 +155,7 @@ async def test_nb_pro_16_float_and_out_of_int64_params_rejected(tmp_path: Path) 
 # ============================================================================================ T-NB-PRO-20
 
 
-async def test_nb_pro_20_read_only_result_too_large(tmp_path: Path) -> None:
+async def test_read_only_result_too_large(tmp_path: Path) -> None:
     """T-NB-PRO-20: read-only results whose encoded frame exceeds the client's ``hello.max_frame_bytes`` →
     ``E_PAYLOAD_TOO_LARGE`` (session kept); side-effect results are never answered with it."""
     async with NbHarness(tmp_path) as h:
@@ -192,7 +192,7 @@ def _resp_len(codec: str, rid: int, ts_us: int, p: w.CancelAllResultDTO) -> int:
     return len(encode_envelope(t="rpc_resp", ts_us=ts_us, codec=codec, id=rid, p=p))
 
 
-async def test_nb_pro_21_cancel_all_truncates_to_longest_ascending_prefix(tmp_path: Path) -> None:
+async def test_cancel_all_truncates_to_longest_ascending_prefix(tmp_path: Path) -> None:
     """T-NB-PRO-21: ``cancel_all`` whose result exceeds the client limit still succeeds: ``cancelled`` is the longest
     ``order_uid``-ascending prefix that fits (possibly ``[]``), ``cancelled_count`` is exact, ``truncated=true`` and
     the frame stays within the limit (JSON and MessagePack); untruncated results keep ``truncated=false``.
@@ -244,7 +244,7 @@ async def test_nb_pro_21_cancel_all_truncates_to_longest_ascending_prefix(tmp_pa
 # ============================================================================================ T-NB-PRO-22
 
 
-async def test_nb_pro_22_methods_outside_catalog_not_found(tmp_path: Path) -> None:
+async def test_methods_outside_catalog_not_found(tmp_path: Path) -> None:
     """T-NB-PRO-22: ``fetch_ticks`` (a facade method that is not in the northbound catalog) and other unknown names
     → ``E_METHOD_NOT_FOUND`` with the fixed text and no ``data``; the session stays usable."""
     async with NbHarness(tmp_path) as h:
@@ -276,7 +276,7 @@ def _acks(cli: NbTestClient, uid: int) -> list[int]:
     ]
 
 
-async def test_nb_pro_23_retry_after_lost_response_is_duplicate(tmp_path: Path) -> None:
+async def test_retry_after_lost_response_is_duplicate(tmp_path: Path) -> None:
     """T-NB-PRO-23: ``place_order`` executed but its response never read (connection dropped); after reconnecting
     the retry with the same ``client_order_id`` and parameters returns the same order with ``duplicate=true`` and
     the original ``ack_seq`` (the ``seq`` of the PLACE ``ack`` the first connection received) — also while the
@@ -310,7 +310,7 @@ async def test_nb_pro_23_retry_after_lost_response_is_duplicate(tmp_path: Path) 
         assert len(repo.query_orders(limit=10, offset=0)) == 1
 
 
-async def test_nb_pro_24_same_client_order_id_different_params_conflicts(tmp_path: Path) -> None:
+async def test_same_client_order_id_different_params_conflicts(tmp_path: Path) -> None:
     """T-NB-PRO-24: same ``client_order_id`` with different parameters → ``E_IDEMPOTENCY_CONFLICT`` with
     ``data={reason:"conflict", existing:<original snapshot>}`` (in scope); no second order reaches the counter."""
     async with NbHarness(tmp_path) as h:
@@ -329,7 +329,7 @@ async def test_nb_pro_24_same_client_order_id_different_params_conflicts(tmp_pat
         assert len(h.svc._app.repo.query_orders(limit=10, offset=0)) == 1
 
 
-async def test_nb_pro_25_ack_precedes_place_order_response_on_live_account(tmp_path: Path) -> None:
+async def test_ack_precedes_place_order_response_on_live_account(tmp_path: Path) -> None:
     """T-NB-PRO-25: on a LIVE account (live-only attach, and after a completed replay) the new order's ``ack`` event
     frame reaches the client before the ``place_order`` ``rpc_resp``; ``ack_seq`` equals the frame's ``seq``."""
     async with NbHarness(tmp_path) as h:
@@ -352,7 +352,7 @@ async def test_nb_pro_25_ack_precedes_place_order_response_on_live_account(tmp_p
         assert cli2.frames[acks2[0]].seq == f2.p["ack_seq"]
 
 
-async def test_nb_pro_26_idempotent_hit_produces_no_new_ack(tmp_path: Path) -> None:
+async def test_idempotent_hit_produces_no_new_ack(tmp_path: Path) -> None:
     """T-NB-PRO-26: on a LIVE account the repeated ``place_order`` (same key and parameters) answers
     ``duplicate=true`` and no new ``ack`` frame is sent — neither before the response nor afterwards."""
     async with NbHarness(tmp_path) as h:

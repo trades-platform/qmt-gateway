@@ -103,7 +103,7 @@ def _ctx(sid: str, *accounts: str) -> CallerContext:
 # ---- 1. Rule 0 session guard (E_MARKET_CLOSED 4017) & cancels never blocked ----
 
 
-async def test_b2_rule0_session_guard_blocks_place_never_blocks_cancel(tmp_path: Path) -> None:
+async def test_session_guard_blocks_place_never_blocks_cancel(tmp_path: Path) -> None:
     # Tuesday 10:00 -> advance to 12:00 (lunch break -> outside order_windows)
     clock = _clock_at(10, 0)
     cfg = load_config_text(
@@ -163,7 +163,7 @@ async def test_b2_rule0_session_guard_blocks_place_never_blocks_cancel(tmp_path:
 # ---- 2. Rule 6a control_groups cross-account self-trade (reject_any vs reject_crossable) ----
 
 
-async def test_b2_rule6a_control_groups_self_trade_reject_any_and_crossable(tmp_path: Path) -> None:
+async def test_rule6a_control_groups_self_trade_reject_any_and_crossable(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
 
     # 2a. reject_any with explicit control_groups: [acc_1, acc_2] together; acc_3 isolated!
@@ -238,7 +238,7 @@ async def test_b2_rule6a_control_groups_self_trade_reject_any_and_crossable(tmp_
 # ---- 3. Rule 7 conservative daily-buy under missing-price window (2nd owner cannot reuse quota!) ----
 
 
-async def test_b2_rule7_conservative_daily_buy_blocks_second_owner_during_missing_price(tmp_path: Path) -> None:
+async def test_conservative_daily_buy_blocks_second_owner_during_missing_price(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(
         _base_yaml(
@@ -292,7 +292,7 @@ async def test_b2_rule7_conservative_daily_buy_blocks_second_owner_during_missin
 # ---- 4. Hot strategy_limits update preserving usage & breaker counters ----
 
 
-async def test_b2_hot_strategy_limits_preserve_usage_and_trip_breaker_when_lowered(tmp_path: Path) -> None:
+async def test_hot_strategy_limits_preserve_usage_and_trip_breaker_when_lowered(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(
         _base_yaml(
@@ -373,7 +373,7 @@ async def test_b2_hot_strategy_limits_preserve_usage_and_trip_breaker_when_lower
 # ---- 5. strategy_breaker: out-of-order reject + restart persistence + 9 more rejects -> auto-pause + PAUSE job ----
 
 
-async def test_b2_strategy_breaker_out_of_order_restart_persistence_and_auto_pause(tmp_path: Path) -> None:
+async def test_strategy_breaker_out_of_order_restart_persistence_and_auto_pause(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "breaker.db"
     cfg = load_config_text(
@@ -519,7 +519,7 @@ async def test_b2_strategy_breaker_out_of_order_restart_persistence_and_auto_pau
 # ---- 6. Persistent daily_action_counts across restart + KILL/DISCONNECT included + cancels never blocked ----
 
 
-async def test_b2_daily_action_counts_persist_across_restart_and_include_kill_disconnect(tmp_path: Path) -> None:
+async def test_daily_action_counts_persist_across_restart_and_include_kill_disconnect(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "actions.db"
     cfg = load_config_text(
@@ -615,7 +615,7 @@ async def test_b2_daily_action_counts_persist_across_restart_and_include_kill_di
 # ---- 7. B2 R1 regressions (B2-02 infra rejects excluded; #3 CANCELLED with broker_order_id clears breaker) ----
 
 
-async def test_b2_02_and_r1_03_infra_rejects_excluded_and_cancelled_with_sysid_clears_breaker(
+async def test_infra_rejects_excluded_and_cancelled_with_sysid_clears_breaker(
     tmp_path: Path,
 ) -> None:
     """B2-02: E_NOT_DELIVERED, E_BUSY, E_MANUAL_RESOLVED never trip breaker;

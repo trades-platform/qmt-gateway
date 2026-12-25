@@ -55,7 +55,7 @@ def _snap(symbol: str = "600000.SH", last_e4: int = 102300) -> QuoteSnapshot:
 # ============================================================================================== T-NB-QCH-01..04
 
 
-async def test_nb_qch_02_loopback_publisher_publishes_and_rejects_non_loopback() -> None:
+async def test_loopback_publisher_publishes_and_rejects_non_loopback() -> None:
     """T-NB-QCH-02: loopback plaintext publisher works on loopback, rejects non-loopback via ZAP & counts matched."""
     pytest.importorskip("zmq")
     pub = registry.create_quote_publisher("zmqpub+tcp://127.0.0.1:0", ZmqQuotePublisherSettings())
@@ -88,7 +88,7 @@ async def test_nb_qch_02_loopback_publisher_publishes_and_rejects_non_loopback()
         await pub.stop(0.2)
 
 
-async def test_nb_qch_03_unknown_pubkey_subscriber_rejected(tmp_path: Path) -> None:
+async def test_unknown_pubkey_subscriber_rejected(tmp_path: Path) -> None:
     """T-NB-QCH-03: CURVE XPUB rejects unknown subscriber public key in ZAP and counts rejection."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -131,7 +131,7 @@ async def test_nb_qch_03_unknown_pubkey_subscriber_rejected(tmp_path: Path) -> N
 # ============================================================================================== T-NB-QCH-05..13
 
 
-async def test_nb_qch_05_split_main_channel_carries_no_quotes(tmp_path: Path) -> None:
+async def test_split_main_channel_carries_no_quotes(tmp_path: Path) -> None:
     """T-NB-QCH-05: split session main channel receives zero quote frames."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -160,7 +160,7 @@ async def test_nb_qch_05_split_main_channel_carries_no_quotes(tmp_path: Path) ->
             cli.close()
 
 
-async def test_nb_qch_06_payload_byte_identical_to_multiplexed_msgpack(tmp_path: Path) -> None:
+async def test_payload_byte_identical_to_multiplexed_msgpack(tmp_path: Path) -> None:
     """T-NB-QCH-06: split quote channel frame 2 is byte-identical to msgpack multiplexed quote frame."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -192,7 +192,7 @@ async def test_nb_qch_06_payload_byte_identical_to_multiplexed_msgpack(tmp_path:
             cli_m.close()
 
 
-async def test_nb_qch_07_no_cross_session_quote_leakage(tmp_path: Path) -> None:
+async def test_no_cross_session_quote_leakage(tmp_path: Path) -> None:
     """T-NB-QCH-07: unsubscribed session B and broad/wildcard SUB ('', 'q.', 'h.', partial token) receive nothing;
     under CURVE, strategy B's key cannot subscribe strategy A's active token either."""
     zmq = pytest.importorskip("zmq")
@@ -296,7 +296,7 @@ async def test_nb_qch_07_no_cross_session_quote_leakage(tmp_path: Path) -> None:
             cli_a2.close()
 
 
-async def test_nb_qch_08_unsubscribe_stops_publishing(tmp_path: Path) -> None:
+async def test_unsubscribe_stops_publishing(tmp_path: Path) -> None:
     """T-NB-QCH-08: after unsubscribe_quotes returns, publisher emits no further quotes for that symbol."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -328,7 +328,7 @@ async def test_nb_qch_08_unsubscribe_stops_publishing(tmp_path: Path) -> None:
             cli.close()
 
 
-async def test_nb_qch_09_revoked_session_stops_quotes_and_heartbeats(tmp_path: Path) -> None:
+async def test_revoked_session_stops_quotes_and_heartbeats(tmp_path: Path) -> None:
     """T-NB-QCH-09: revoking a split session stops both quote publishing and quote heartbeats immediately."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -366,7 +366,7 @@ async def test_nb_qch_09_revoked_session_stops_quotes_and_heartbeats(tmp_path: P
             cli.close()
 
 
-async def test_nb_qch_10_tokens_never_appear_in_logs_or_metrics(
+async def test_tokens_never_appear_in_logs_or_metrics(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """T-NB-QCH-10: session quote channel tokens never appear in DEBUG logs or metric names/labels."""
@@ -390,7 +390,7 @@ async def test_nb_qch_10_tokens_never_appear_in_logs_or_metrics(
         cli.close()
 
 
-async def test_nb_qch_11_split_gets_params_and_rotates_token_on_reconnect(tmp_path: Path) -> None:
+async def test_split_gets_params_and_rotates_token_on_reconnect(tmp_path: Path) -> None:
     """T-NB-QCH-11: split session fetches parameters via get_quote_channel; reconnect receives fresh token."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -414,7 +414,7 @@ async def test_nb_qch_11_split_gets_params_and_rotates_token_on_reconnect(tmp_pa
         cli2.close()
 
 
-async def test_nb_qch_14_slow_subscriber_isolated_from_fast_and_main_hi(tmp_path: Path) -> None:
+async def test_slow_subscriber_isolated_from_fast_and_main_hi(tmp_path: Path) -> None:
     """T-NB-QCH-14: slow subscriber hitting SNDHWM increments nb_qch_dropped_total; fast sub & main HI unaffected."""
     zmq = pytest.importorskip("zmq")
     zmq_asyncio = pytest.importorskip("zmq.asyncio")

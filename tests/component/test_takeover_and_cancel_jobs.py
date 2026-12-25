@@ -135,7 +135,7 @@ def _cmd(
 # ---- 1. R3 sign-off rule ②: invalid/stale confirm NEVER revokes valid confirmation ----
 
 
-async def test_b5_r3_rule2_stale_confirm_never_revokes_valid_confirmation(tmp_path: Path) -> None:
+async def test_stale_confirm_never_revokes_valid_confirmation(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r3.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -271,7 +271,7 @@ async def test_b5_r3_rule2_stale_confirm_never_revokes_valid_confirmation(tmp_pa
 # ---- 2. Multi-batch unresolved cid confirm + basis / missing_orders / idempotency ----
 
 
-async def test_b5_multibatch_unresolved_cids_basis_and_idempotent_replay(tmp_path: Path) -> None:
+async def test_multibatch_unresolved_cids_basis_and_idempotent_replay(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "mb.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -436,7 +436,7 @@ async def test_b5_multibatch_unresolved_cids_basis_and_idempotent_replay(tmp_pat
 # ---- 3. Reconnect storm NEVER resets/extends absolute t0 deadline; timeout -> TAKEOVER job blocks late confirm ----
 
 
-async def test_b5_reconnect_storm_never_extends_t0_and_timeout_blocks_late_confirm(tmp_path: Path) -> None:
+async def test_reconnect_storm_never_extends_t0_and_timeout_blocks_late_confirm(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "storm.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -514,7 +514,7 @@ async def test_b5_reconnect_storm_never_extends_t0_and_timeout_blocks_late_confi
 # ---- 4. Unified no_cancel_windows (09:21) + WAITING_BROKER + restart + FAILED retry -> DONE ----
 
 
-async def test_b5_no_cancel_window_waiting_broker_restart_and_failed_retry(tmp_path: Path) -> None:
+async def test_no_cancel_window_waiting_broker_restart_and_failed_retry(tmp_path: Path) -> None:
     # Start at 09:21 (inside 09:20-09:25 no_cancel_windows!) with session_guard=enforce
     clock = _clock_at(9, 21)
     db_path = tmp_path / "ncw.db"
@@ -630,7 +630,7 @@ async def test_b5_no_cancel_window_waiting_broker_restart_and_failed_retry(tmp_p
 # ---- 5. safe_to_shutdown 4 conditions + stop-all scans already-stopped sids ----
 
 
-async def test_b5_safe_to_shutdown_all_4_conditions_and_stop_all_scans_stopped_sids(tmp_path: Path) -> None:
+async def test_safe_to_shutdown_all_4_conditions_and_stop_all_scans_stopped_sids(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "shut.db", tmp_path / "bkp"))
     svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
@@ -712,7 +712,7 @@ async def test_b5_safe_to_shutdown_all_4_conditions_and_stop_all_scans_stopped_s
 # ---- 6. Config-switch barrier (R§9.4): blocks new orders, cleans OLD scope, survives restart ----
 
 
-async def test_b5_config_switch_barrier_old_scope_cleanup_and_restart_survival(tmp_path: Path) -> None:
+async def test_config_switch_barrier_old_scope_cleanup_and_restart_survival(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "sw.db"
     bkp_dir = tmp_path / "bkp"
@@ -847,7 +847,7 @@ async def test_b5_config_switch_barrier_old_scope_cleanup_and_restart_survival(t
 # ---- 7. Same-UoW auto-breaker PAUSE job (from B2) picked up & completed by B5 executor ----
 
 
-async def test_b5_auto_breaker_pause_job_executed_to_done(tmp_path: Path) -> None:
+async def test_auto_breaker_pause_job_executed_to_done(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     bl_extra = 'risk:\n  global:\n    blacklist: ["600999.SH"]\n'
     cfg = load_config_text(_yaml(tmp_path / "brk.db", tmp_path / "bkp", extra=bl_extra))
@@ -917,7 +917,7 @@ async def test_b5_auto_breaker_pause_job_executed_to_done(tmp_path: Path) -> Non
 # ---- 8. B4 R2 carry-overs: prior-day exclusive unproven ignored; cancel_enable restores trading state ----
 
 
-async def test_b5_b4_r2_carryovers_prior_day_unproven_and_cancel_enable_restore(tmp_path: Path) -> None:
+async def test_carryovers_prior_day_unproven_and_cancel_enable_restore(tmp_path: Path) -> None:
     clock = _clock_at(10, 0, day=22)
     cfg = load_config_text(_yaml(tmp_path / "co.db", tmp_path / "bkp"))
     app = GatewayApp(cfg, clock=clock)
@@ -986,7 +986,7 @@ async def test_b5_b4_r2_carryovers_prior_day_unproven_and_cancel_enable_restore(
 # ---- B5 R1 fix regression tests (B5-01 .. B5-03, #4, #5, #6) ----
 
 
-async def test_b5_r1_01_basis_owner_seq_and_seq_epoch_against_real_tables(tmp_path: Path) -> None:
+async def test_basis_owner_seq_and_seq_epoch_against_real_tables(tmp_path: Path) -> None:
     """B5-01: owner_seq reads account_events.owner_strategy_id and seq_epoch reads meta.db_uuid."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_01.db", tmp_path / "bkp"))
@@ -1080,7 +1080,7 @@ async def test_b5_r1_01_basis_owner_seq_and_seq_epoch_against_real_tables(tmp_pa
         await svc.stop(0.2)
 
 
-async def test_b5_r1_02_superseded_reconnect_arms_t0_and_closed_session_confirm_rejected(tmp_path: Path) -> None:
+async def test_superseded_reconnect_arms_t0_and_closed_session_confirm_rejected(tmp_path: Path) -> None:
     """B5-02: Superseded/replaced session with open orders arms t0; late confirm from closed session is rejected."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_02.db", tmp_path / "bkp"))
@@ -1140,7 +1140,7 @@ async def test_b5_r1_02_superseded_reconnect_arms_t0_and_closed_session_confirm_
         app.db.close()
 
 
-async def test_b5_r1_03_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_path: Path) -> None:
+async def test_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_path: Path) -> None:
     """B5-03: Refused cancel stays OPEN during backoff & blocks confirm_takeover; WAITING_BROKER only without sysid."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_03.db", tmp_path / "bkp"))
@@ -1254,7 +1254,7 @@ async def test_b5_r1_03_refused_cancel_blocks_confirm_no_adopt_cancel_race(tmp_p
         app.db.close()
 
 
-async def test_b5_r1_04_stop_or_restart_action_revokes_confirmation_immediately(tmp_path: Path) -> None:
+async def test_stop_or_restart_action_revokes_confirmation_immediately(tmp_path: Path) -> None:
     """#4: Recording action=stop or action=restart immediately revokes active takeover confirmation."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_04.db", tmp_path / "bkp"))
@@ -1322,7 +1322,7 @@ async def test_b5_r1_04_stop_or_restart_action_revokes_confirmation_immediately(
         app.db.close()
 
 
-async def test_b5_r1_05_startup_normalizes_restricted_start_action_to_switch_wait(tmp_path: Path) -> None:
+async def test_startup_normalizes_restricted_start_action_to_switch_wait(tmp_path: Path) -> None:
     """#5: Restricted switch persisted with action='start' is normalized to switch_wait on Gateway boot."""
     clock = _clock_at(10, 0)
     db_path = tmp_path / "r1_05.db"
@@ -1380,7 +1380,7 @@ async def test_b5_r1_05_startup_normalizes_restricted_start_action_to_switch_wai
         app2.db.close()
 
 
-async def test_b5_r1_06_publish_revision_blocked_and_barrier_stop_only_cancels_removed_account(tmp_path: Path) -> None:
+async def test_publish_revision_blocked_and_barrier_stop_only_cancels_removed_account(tmp_path: Path) -> None:
     """#6: publish_revision refuses bypassing switch barrier; barrier STOP job only cancels removed accounts."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "r1_06.db", tmp_path / "bkp"))

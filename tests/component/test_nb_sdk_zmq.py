@@ -59,14 +59,14 @@ def _snap(symbol: str = "600000.SH", last_e4: int = 105500) -> QuoteSnapshot:
 # ============================================================================================== T-NB-ZMQ-60..63
 
 
-def test_nb_zmq_60_plaintext_remote_rejected_at_construction() -> None:
+def test_nb_zmq_plaintext_remote_rejected_at_construction() -> None:
     """T-NB-ZMQ-60: plaintext zmq+tcp:// to a non-loopback address fails at GatewayClient construction."""
     for url in ("zmq+tcp://10.8.0.5:7211", "zmq+tcp://203.0.113.7:7211", "zmq+tcp://gw.example.com:7211"):
         with pytest.raises(ConfigError, match="loopback"):
             GatewayClient(url, "alpha1", secret_for("alpha1"), accounts=[STOCK])
 
 
-def test_nb_zmq_61_missing_pyzmq_permanent_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nb_zmq_missing_pyzmq_permanent_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """T-NB-ZMQ-61: missing pyzmq fails zmq+tcp and channel_mode='split' with ConfigError mentioning nb-zmq."""
     real_find_spec = importlib.util.find_spec
 
@@ -82,7 +82,7 @@ def test_nb_zmq_61_missing_pyzmq_permanent_config_error(monkeypatch: pytest.Monk
         GatewayClient("tcp://127.0.0.1:7201", "alpha1", secret_for("alpha1"), accounts=[STOCK], channel_mode="split")
 
 
-async def test_nb_zmq_62_curve_session_rejects_cert_sha256_binding() -> None:
+async def test_nb_zmq_curve_session_rejects_cert_sha256_binding() -> None:
     """T-NB-ZMQ-62: CURVE zmq+tcp client receiving challenge cb_type='qgw-cert-sha256' aborts without hello."""
     zmq = pytest.importorskip("zmq")
     z85 = pytest.importorskip("zmq.utils.z85")
@@ -155,7 +155,7 @@ async def test_nb_zmq_62_curve_session_rejects_cert_sha256_binding() -> None:
         await client.close()
 
 
-async def test_nb_zmq_63_curve_rpc_roundtrip_and_reconnect(tmp_path: Path) -> None:
+async def test_nb_zmq_curve_rpc_roundtrip_and_reconnect(tmp_path: Path) -> None:
     """T-NB-ZMQ-63: full RPC roundtrip and disconnect/reconnect over CURVE zmq+tcp."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -226,7 +226,7 @@ async def test_nb_zmq_63_curve_rpc_roundtrip_and_reconnect(tmp_path: Path) -> No
 # ============================================================================================== T-NB-QCH-20..23
 
 
-async def test_nb_qch_20_split_session_reconnect_heals_quotes(tmp_path: Path) -> None:
+async def test_split_session_reconnect_heals_quotes(tmp_path: Path) -> None:
     """T-NB-QCH-20: after main session disconnects and reconnects, split SDK heals quotes via snapshot."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -278,7 +278,7 @@ async def test_nb_qch_20_split_session_reconnect_heals_quotes(tmp_path: Path) ->
             await client.close()
 
 
-async def test_nb_qch_21_quote_channel_only_drop_rebuilds_without_main_reconnect(tmp_path: Path) -> None:
+async def test_quote_channel_only_drop_rebuilds_without_main_reconnect(tmp_path: Path) -> None:
     """T-NB-QCH-21: quote channel silence > 3*hb_interval_ms rebuilds SUB and snapshots without main reconnect."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -346,7 +346,7 @@ async def test_nb_qch_21_quote_channel_only_drop_rebuilds_without_main_reconnect
             await client.close()
 
 
-async def test_nb_qch_22_unsubscribe_drops_inflight_quotes(tmp_path: Path) -> None:
+async def test_unsubscribe_drops_inflight_quotes(tmp_path: Path) -> None:
     """T-NB-QCH-22: after unsubscribe_quotes returns, handler receives zero real or late in-flight quotes."""
     pytest.importorskip("zmq")
     async with NbHarness(
@@ -393,7 +393,7 @@ async def test_nb_qch_22_unsubscribe_drops_inflight_quotes(tmp_path: Path) -> No
             await client.close()
 
 
-async def test_nb_qch_23_blocking_quote_handler_does_not_delay_events(tmp_path: Path) -> None:
+async def test_blocking_quote_handler_does_not_delay_events(tmp_path: Path) -> None:
     """T-NB-QCH-23: blocking on_quote handler in split mode does not delay on_event delivery."""
     pytest.importorskip("zmq")
     async with NbHarness(

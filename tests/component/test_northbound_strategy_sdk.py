@@ -171,7 +171,7 @@ async def _start_stack(tmp_path: Path) -> tuple[GatewayService, NorthboundHandle
 # ---- T-NB-STR-01: get_session_policy (with_config + observe/paper session) ----
 
 
-async def test_nb_str_01_get_session_policy_with_config_and_observe_session(tmp_path: Path) -> None:
+async def test_get_session_policy_with_config_and_observe_session(tmp_path: Path) -> None:
     svc, handle, url, _clock = await _start_stack(tmp_path)
     c_trade = GatewayClient(url, "s1", SEC_S1, accounts=["acc_shared", "acc_excl"])
     c_obs = GatewayClient(url, "s_obs", SEC_OBS, accounts=["acc_shared"])
@@ -214,7 +214,7 @@ async def test_nb_str_01_get_session_policy_with_config_and_observe_session(tmp_
 # ---- T-NB-STR-02: get_allocation (own, observe_all other owner & UNASSIGNED, forbidden) ----
 
 
-async def test_nb_str_02_get_allocation_own_observe_all_and_unassigned(tmp_path: Path) -> None:
+async def test_get_allocation_own_observe_all_and_unassigned(tmp_path: Path) -> None:
     svc, handle, url, _clock = await _start_stack(tmp_path)
     c_trade = GatewayClient(url, "s1", SEC_S1, accounts=["acc_shared"])
     c_obs = GatewayClient(url, "s_obs", SEC_OBS, accounts=["acc_shared"])
@@ -251,7 +251,7 @@ async def test_nb_str_02_get_allocation_own_observe_all_and_unassigned(tmp_path:
 # ---- T-NB-STR-03: confirm_takeover over wire (carrying session, R3 rule ②, multi-batch, place_order gate) ----
 
 
-async def test_nb_str_03_confirm_takeover_carrying_session_multibatch_and_r3_rule2(tmp_path: Path) -> None:
+async def test_confirm_takeover_carrying_session_multibatch_and_r3_rule2(tmp_path: Path) -> None:
     assert SDK_METHODS["confirm_takeover"].kind == "trade"
     svc, handle, url, _clock = await _start_stack(tmp_path)
     c1 = GatewayClient(url, "s1", SEC_S1, accounts=["acc_shared"])
@@ -331,7 +331,7 @@ async def test_nb_str_03_confirm_takeover_carrying_session_multibatch_and_r3_rul
 # ---- T-NB-STR-04: query_orders (after_uid ascending, client_order_ids, include_unproven, byte-identical legacy) ----
 
 
-async def test_nb_str_04_query_orders_after_uid_client_order_ids_unproven_and_legacy_bytes(tmp_path: Path) -> None:
+async def test_query_orders_after_uid_client_order_ids_unproven_and_legacy_bytes(tmp_path: Path) -> None:
     svc, handle, url, _clock = await _start_stack(tmp_path)
     c1 = GatewayClient(url, "s1", SEC_S1, accounts=["acc_shared"])
     try:
@@ -406,7 +406,7 @@ async def test_nb_str_04_query_orders_after_uid_client_order_ids_unproven_and_le
 # ---- T-NB-STR-05: get_asset & get_positions (with_req_start + byte-identical legacy) ----
 
 
-async def test_nb_str_05_get_asset_positions_with_req_start_and_legacy_bytes(tmp_path: Path) -> None:
+async def test_get_asset_positions_with_req_start_and_legacy_bytes(tmp_path: Path) -> None:
     svc, handle, url, _clock = await _start_stack(tmp_path)
     c1 = GatewayClient(url, "s1", SEC_S1, accounts=["acc_shared"])
     try:
@@ -441,7 +441,7 @@ async def test_nb_str_05_get_asset_positions_with_req_start_and_legacy_bytes(tmp
 # ---- T-NB-STR-06: SDK negotiated accounts, single silent retry on removed-account last_seq_map, last_end ----
 
 
-async def test_nb_str_06_sdk_negotiated_accounts_single_retry_without_last_end_and_session_info(
+async def test_sdk_negotiated_accounts_single_retry_without_last_end_and_session_info(
     tmp_path: Path,
 ) -> None:
     svc, handle, url, _clock = await _start_stack(tmp_path)

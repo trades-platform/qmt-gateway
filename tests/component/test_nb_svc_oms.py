@@ -240,7 +240,7 @@ def _err(exc: GatewayError) -> tuple[str, str, Any, str]:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-async def test_nb_svc_01_pagination_not_crowded_out_by_other_accounts(tmp_path: Path) -> None:
+async def test_pagination_not_crowded_out_by_other_accounts(tmp_path: Path) -> None:
     """T-NB-SVC-01: account/owner scope is pushed into SQL before LIMIT/OFFSET, so 100 newer orders on another
     account (and another owner's orders) never crowd the caller's own orders off the page."""
     clock = FakeClock()
@@ -282,7 +282,7 @@ async def test_nb_svc_01_pagination_not_crowded_out_by_other_accounts(tmp_path: 
         await svc.stop()
 
 
-async def test_nb_svc_03_get_order_not_found_is_uniform(tmp_path: Path) -> None:
+async def test_get_order_not_found_is_uniform(tmp_path: Path) -> None:
     """T-NB-SVC-03: missing, other-account and invisible orders give byte-identical E_ORDER_NOT_FOUND without any
     account name."""
     clock = FakeClock()
@@ -316,7 +316,7 @@ async def test_nb_svc_03_get_order_not_found_is_uniform(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------------------------------------------
 
 
-async def test_nb_svc_05_place_conflict_out_of_scope_is_scrubbed(tmp_path: Path) -> None:
+async def test_place_conflict_out_of_scope_is_scrubbed(tmp_path: Path) -> None:
     """T-NB-SVC-05: a place_order conflict against an order outside the session scope carries only
     {"reason":"conflict_out_of_scope"}; an in-scope conflict keeps the snapshot; no new broker order either way."""
     clock = FakeClock()
@@ -351,7 +351,7 @@ async def test_nb_svc_05_place_conflict_out_of_scope_is_scrubbed(tmp_path: Path)
         await svc.stop()
 
 
-async def test_nb_svc_07_disconnect_cancel_exempt_from_rate_limit_only(tmp_path: Path) -> None:
+async def test_disconnect_cancel_exempt_from_rate_limit_only(tmp_path: Path) -> None:
     """T-NB-SVC-07: DISCONNECT cancels still go out once the cancel rate limit is exhausted, the restricted
     context's check_trade still runs, and CALLER/STRATEGY cancels stay rate limited; the facade classifies each
     order and audits DISCONNECT_CANCEL."""
@@ -425,7 +425,7 @@ async def test_nb_svc_07_disconnect_cancel_exempt_from_rate_limit_only(tmp_path:
         await svc.stop()
 
 
-async def test_nb_svc_12_client_cancel_id_retry_before_rate_and_terminal(tmp_path: Path) -> None:
+async def test_client_cancel_id_retry_before_rate_and_terminal(tmp_path: Path) -> None:
     """T-NB-SVC-12: a client_cancel_id retry returns the first cancel_uid while the cancel rate limit is exhausted
     and after that cancel made the order terminal; no new request, no E_RISK_CANCEL_RATE / E_ORDER_TERMINAL."""
     clock = FakeClock()
@@ -466,7 +466,7 @@ async def test_nb_svc_12_client_cancel_id_retry_before_rate_and_terminal(tmp_pat
         await svc.stop()
 
 
-async def test_nb_svc_13_send_failure_reverts_to_deferred_and_periodic_retry(
+async def test_send_failure_reverts_to_deferred_and_periodic_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-SVC-13: when send_request fails (in-flight cap) the request and order go back to DEFERRED with an
@@ -750,7 +750,7 @@ async def _periods(svc: GatewayService, clock: FakeClock, n: int) -> None:
         await wait_until(lambda: not svc._app.oms._cancel_status_inflight)
 
 
-async def test_nb_svc_16_sent_cancel_crash_recovery(tmp_path: Path) -> None:
+async def test_sent_cancel_crash_recovery(tmp_path: Path) -> None:
     """T-NB-SVC-16: real crash points + Gateway rebuilt on the same DB; the scripted Agent's sys.dispatch_status
     replies follow the real DispatchStatusDTO contract. Cases A-F and one-shot suppression of uncertain cancels."""
     clock = FakeClock()
@@ -1116,7 +1116,7 @@ async def test_nb_svc_16_sent_cancel_crash_recovery(tmp_path: Path) -> None:
 TOK = "p2b13_agent_secret_token_at_least_32_characters_01"
 
 
-def test_p2b_13_http_error_status_mapping() -> None:
+def test_http_error_status_mapping() -> None:
     pytest.importorskip("fastapi")
     from qmt_gateway.web.errors import HTTP_STATUS
 
@@ -1180,7 +1180,7 @@ class _GatedPositionsAgent(ScriptedAgent):
         self.held_ids.clear()
 
 
-async def test_nb_svc_09_concurrent_position_refreshes_share_one_agent_request(tmp_path: Path) -> None:
+async def test_concurrent_position_refreshes_share_one_agent_request(tmp_path: Path) -> None:
     """T-NB-SVC-09: 8 concurrent get_positions(max_age_ms=0) trigger one Agent request; cancelling one caller
     neither cancels that request nor deprives the other callers of its result."""
     clock = FakeClock()

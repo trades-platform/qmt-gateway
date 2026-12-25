@@ -384,7 +384,7 @@ async def _session_close(mk: Callable[..., Harness], data: bytes, code: int, **o
 # ------------------------------------------------------------------------------------------ §7.1 upgrade
 
 
-async def test_nb_ws_01_missing_subprotocol_400(mk: Callable[..., Harness]) -> None:
+async def test_missing_subprotocol_400(mk: Callable[..., Harness]) -> None:
     await _assert_upgrade(mk, _request(drop=("Sec-WebSocket-Protocol",)), 400)
     await _assert_upgrade(mk, _request(override={"Sec-WebSocket-Protocol": "qgw.nb.v2, chat"}), 400)
     await _assert_upgrade(mk, _request(override={"Sec-WebSocket-Protocol": ""}), 400)
@@ -392,7 +392,7 @@ async def test_nb_ws_01_missing_subprotocol_400(mk: Callable[..., Harness]) -> N
     assert f"Sec-WebSocket-Protocol: {SUBPROTOCOL}\r\n".encode() in h.http_head()
 
 
-async def test_nb_ws_02_origin_not_allowed_403(mk: Callable[..., Harness]) -> None:
+async def test_origin_not_allowed_403(mk: Callable[..., Harness]) -> None:
     evil = _request(extra=[("Origin", "https://evil.example")])
     h = await _assert_upgrade(mk, evil, 403)
     # Not an authentication failure (a hostile page must not be able to get loopback banned).
@@ -417,7 +417,7 @@ async def test_nb_ws_upgrade_basic_status_matrix(mk: Callable[..., Harness]) -> 
             await _assert_upgrade(mk, raw, status)
 
 
-async def test_nb_ws_06_version_not_13_426(mk: Callable[..., Harness]) -> None:
+async def test_version_not_13_426(mk: Callable[..., Harness]) -> None:
     for raw in (
         _request(override={"Sec-WebSocket-Version": "8"}),
         _request(override={"Sec-WebSocket-Version": "13, 8"}),
@@ -427,7 +427,7 @@ async def test_nb_ws_06_version_not_13_426(mk: Callable[..., Harness]) -> None:
         assert b"\r\nSec-WebSocket-Version: 13\r\n" in h.tr.written
 
 
-async def test_nb_ws_07_head_too_large_431(mk: Callable[..., Harness]) -> None:
+async def test_head_too_large_431(mk: Callable[..., Harness]) -> None:
     # Limit is inclusive: an 8192-byte head is accepted, 8193 is not.
     assert _pure_status(_padded_request(8192)) == 101
     assert _pure_status(_padded_request(8193)) == 431
@@ -455,7 +455,7 @@ async def test_nb_ws_07_head_too_large_431(mk: Callable[..., Harness]) -> None:
     await _assert_upgrade(mk, _request(target="/" + "a" * 2035), 400)
 
 
-async def test_nb_ws_08_rfc6455_accept_vector(mk: Callable[..., Harness]) -> None:
+async def test_rfc6455_accept_vector(mk: Callable[..., Harness]) -> None:
     assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     h = mk()
     log_len_at_connect: list[int] = []
@@ -477,7 +477,7 @@ async def test_nb_ws_08_rfc6455_accept_vector(mk: Callable[..., Harness]) -> Non
 # ------------------------------------------------------------------------------------------ §7.2 frames
 
 
-async def test_nb_ws_13_unmasked_frame_close_1002_written_first(mk: Callable[..., Harness]) -> None:
+async def test_unmasked_frame_close_1002_written_first(mk: Callable[..., Harness]) -> None:
     e = _err(_frame(OP_BINARY, b"hi", mask=None))
     assert (e.code, e.reason) == (1002, "mask")
     with pytest.raises(WsProtocolError) as ei:  # client side: masked server frames are equally fatal
@@ -518,7 +518,7 @@ async def test_nb_ws_frame_protocol_errors_1002(mk: Callable[..., Harness]) -> N
         assert h.handler.frames == []
 
 
-async def test_nb_ws_17_control_frame_rules_1002(mk: Callable[..., Harness]) -> None:
+async def test_control_frame_rules_1002(mk: Callable[..., Harness]) -> None:
     for frame in (
         _frame(OP_PING, b"p" * 126),
         _frame(OP_PONG, b"p" * 200),
@@ -534,7 +534,7 @@ async def test_nb_ws_17_control_frame_rules_1002(mk: Callable[..., Harness]) -> 
     await _session_close(mk, _frame(OP_PING, b"p", fin=False), 1002)
 
 
-async def test_nb_ws_21_more_than_128_fragments_1009(mk: Callable[..., Harness]) -> None:
+async def test_more_than_128_fragments_1009(mk: Callable[..., Harness]) -> None:
     ok = _fragments(OP_BINARY, [b"a"] * 128)
     assert _run([ok + ok]) == ([WsEvent("data", b"a" * 128)] * 2, None)  # counter resets per message
     e = _err(_fragments(OP_BINARY, [b"a"] * 129))
@@ -548,7 +548,7 @@ async def test_nb_ws_21_more_than_128_fragments_1009(mk: Callable[..., Harness])
     assert h.handler.frames == []
 
 
-async def test_nb_ws_22_size_checked_before_allocation_1009(mk: Callable[..., Harness]) -> None:
+async def test_size_checked_before_allocation_1009(mk: Callable[..., Harness]) -> None:
     claim_100mib = bytes([0x82, 0xFF]) + struct.pack("!Q", 100 << 20) + MASK + b"\x00" * 4096
     p = _srv_parser(1 << 20)
     tracemalloc.start()
@@ -587,7 +587,7 @@ async def test_nb_ws_22_size_checked_before_allocation_1009(mk: Callable[..., Ha
     await h2.expect_ws_close(1009)
 
 
-async def test_nb_ws_23_invalid_utf8_text_1007(mk: Callable[..., Harness]) -> None:
+async def test_invalid_utf8_text_1007(mk: Callable[..., Harness]) -> None:
     for bad in (b"\xff", b"abc\xc0\xaf", b"\xed\xa0\x80", b"\xe2\x82"):
         e = _err(_frame(OP_TEXT, bad))
         assert (e.code, e.reason) == (1007, "invalid_utf8"), bad

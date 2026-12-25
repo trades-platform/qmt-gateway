@@ -298,7 +298,7 @@ def _seed_stock_snapshot(
 # ---- 1. Pure ΔL_max & precheck edge vectors ----
 
 
-def test_v2_precheck_delta_l_vectors_and_bounds() -> None:
+def test_precheck_delta_l_vectors_and_bounds() -> None:
     phys = PhysicalSnapshot(
         account_id="acc_credit",
         req_start_us=100,
@@ -385,7 +385,7 @@ def test_v2_precheck_delta_l_vectors_and_bounds() -> None:
 
 
 @pytest.mark.asyncio
-async def test_v2_enable_with_68_manual_compacts_and_concurrent_multi_strategy_debt(tmp_path: Path) -> None:
+async def test_enable_with_68_manual_compacts_and_concurrent_multi_strategy_debt(tmp_path: Path) -> None:
     app, clock, svc = _make_v2_env(tmp_path)
     try:
         web_app = create_app(svc, token=WEB_TOKEN)
@@ -810,7 +810,7 @@ async def test_v2_enable_with_68_manual_compacts_and_concurrent_multi_strategy_d
 
 
 @pytest.mark.asyncio
-async def test_v2_maint_buy_only_guard_live_config_update_alerts_and_disable_anytime(tmp_path: Path) -> None:
+async def test_maint_buy_only_guard_live_config_update_alerts_and_disable_anytime(tmp_path: Path) -> None:
     app, clock, svc = _make_v2_env(tmp_path)
     try:
         # Seed CREDIT snapshot with A=2.0M, L=1.0M (maint=200%), 1000 sh 600519.SH

@@ -44,7 +44,7 @@ def _write_curve_files(directory: Path, name: str, pub: bytes, sec: bytes) -> tu
 # ============================================================================================== T-NB-ZMQ-21
 
 
-def test_nb_zmq_21_non_zmq_runtime_never_loads_zmq(tmp_path: Path) -> None:
+def test_non_zmq_runtime_never_loads_zmq(tmp_path: Path) -> None:
     """T-NB-ZMQ-21: Gateway configured without ZMQ endpoints runs a full session without importing zmq."""
     script = f"""
 import asyncio, sys
@@ -92,7 +92,7 @@ print("OK")
 # ============================================================================================== T-NB-ZMQ-22..26
 
 
-async def test_nb_zmq_22_zap_unknown_pubkey(tmp_path: Path) -> None:
+async def test_zap_unknown_pubkey(tmp_path: Path) -> None:
     """T-NB-ZMQ-22: ZAP rejects unknown client CURVE public keys and increments nb_zmq_zap_denied_total."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -138,7 +138,7 @@ async def test_nb_zmq_22_zap_unknown_pubkey(tmp_path: Path) -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_23_zap_known_pubkey_sets_user_id(tmp_path: Path) -> None:
+async def test_zap_known_pubkey_sets_user_id(tmp_path: Path) -> None:
     """T-NB-ZMQ-23: ZAP admits registered CURVE pubkey and propagates User-Id as curve_strategy_id."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -182,7 +182,7 @@ async def test_nb_zmq_23_zap_known_pubkey_sets_user_id(tmp_path: Path) -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_24_zap_banned_source_rejected(tmp_path: Path) -> None:
+async def test_zap_banned_source_rejected(tmp_path: Path) -> None:
     """T-NB-ZMQ-24: ZAP rejects connections from banned source IPs."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -232,7 +232,7 @@ async def test_nb_zmq_24_zap_banned_source_rejected(tmp_path: Path) -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_25_zap_per_source_limit_shared_with_tls_remote_pool(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_zap_per_source_limit_shared_with_tls_remote_pool(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-ZMQ-25: per-source limit is shared between TLS and CURVE ZMQ in the same remote pool."""
     zmq = pytest.importorskip("zmq")
     from qmt_gateway.transport.tls import TlsClientSettings, TlsServerSettings
@@ -304,7 +304,7 @@ async def test_nb_zmq_25_zap_per_source_limit_shared_with_tls_remote_pool(tmp_pa
         await tls_srv.stop(0.2)
 
 
-async def test_nb_zmq_26_loopback_plaintext_rejects_non_loopback() -> None:
+async def test_loopback_plaintext_rejects_non_loopback() -> None:
     """T-NB-ZMQ-26: plaintext NULL ZAP policy rejects non-loopback source addresses."""
     pytest.importorskip("zmq")
     limiter = ConnectionLimiter(max_total=16, max_preauth=8, max_per_ip=8)
@@ -328,7 +328,7 @@ async def test_nb_zmq_26_loopback_plaintext_rejects_non_loopback() -> None:
 # ============================================================================================== T-NB-ZMQ-30..34
 
 
-async def test_nb_zmq_30_single_frame_roundtrip() -> None:
+async def test_single_frame_roundtrip() -> None:
     """T-NB-ZMQ-30: single-frame message roundtrip matches payload byte-for-byte without length prefix."""
     pytest.importorskip("zmq")
     sh = RecordingServerHandler(echo=True)
@@ -350,7 +350,7 @@ async def test_nb_zmq_30_single_frame_roundtrip() -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_31_multipart_and_empty_frame_rejected() -> None:
+async def test_multipart_and_empty_frame_rejected() -> None:
     """T-NB-ZMQ-31: authenticated multipart or empty inbound message closes session as bad_frame."""
     zmq = pytest.importorskip("zmq")
     zmq_asyncio = pytest.importorskip("zmq.asyncio")
@@ -380,7 +380,7 @@ async def test_nb_zmq_31_multipart_and_empty_frame_rejected() -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_32_preauth_oversized_frame_auth_fail(tmp_path: Path) -> None:
+async def test_preauth_oversized_frame_auth_fail(tmp_path: Path) -> None:
     """T-NB-ZMQ-32: unauthenticated frame > preauth_max_frame_bytes yields auth_fail{E_BAD_FRAME} & counts failure."""
     zmq = pytest.importorskip("zmq")
     zmq_asyncio = pytest.importorskip("zmq.asyncio")
@@ -421,7 +421,7 @@ async def test_nb_zmq_32_preauth_oversized_frame_auth_fail(tmp_path: Path) -> No
         await svc.stop(grace_s=0.2)
 
 
-async def test_nb_zmq_33_curve_session_security_context(tmp_path: Path) -> None:
+async def test_curve_session_security_context(tmp_path: Path) -> None:
     """T-NB-ZMQ-33: CURVE ZMQ session reports encrypted, cb_type=qgw-curve-server-key, client key & strategy."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -477,7 +477,7 @@ async def test_nb_zmq_33_curve_session_security_context(tmp_path: Path) -> None:
 # ============================================================================================== T-NB-ZMQ-40..42
 
 
-async def test_nb_zmq_40_slow_reader_hi_zero_loss() -> None:
+async def test_slow_reader_hi_zero_loss() -> None:
     """T-NB-ZMQ-40: slow reader pausing client reads receives all 100 HI order_update frames in order."""
     pytest.importorskip("zmq")
     sh = RecordingServerHandler()
@@ -518,7 +518,7 @@ async def test_nb_zmq_40_slow_reader_hi_zero_loss() -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_zmq_41_hi_backlog_overflow_slow_consumer() -> None:
+async def test_hi_backlog_overflow_slow_consumer() -> None:
     """T-NB-ZMQ-41: HI queue exceeding hi_queue_max_bytes closes session with slow_consumer."""
     pytest.importorskip("zmq")
     sh = RecordingServerHandler()
@@ -564,7 +564,7 @@ async def test_nb_zmq_41_hi_backlog_overflow_slow_consumer() -> None:
 # ============================================================================================== T-NB-ZMQ-43..46
 
 
-async def test_nb_zmq_46_dealer_wrong_server_key_fails_handshake_without_sending(tmp_path: Path) -> None:
+async def test_dealer_wrong_server_key_fails_handshake_without_sending(tmp_path: Path) -> None:
     """T-NB-ZMQ-46: DEALER configured with wrong server CURVE key fails handshake and sends 0 northbound frames."""
     zmq = pytest.importorskip("zmq")
     srv_pub, srv_sec = zmq.curve_keypair()
@@ -672,7 +672,7 @@ async def _zmq_nb_handshake(
     return resp_env.t, p_dict, resp_env.e
 
 
-async def test_nb_zmq_50_curve_mitm_rejected(tmp_path: Path) -> None:
+async def test_curve_mitm_rejected(tmp_path: Path) -> None:
     """T-NB-ZMQ-50: MITM terminating CURVE with another keypair and forwarding frames fails server proof."""
     zmq = pytest.importorskip("zmq")
     from qmt_gateway.constants import E_AUTH_FAILED, MSG_HELLO_ACK
@@ -845,7 +845,7 @@ async def test_nb_zmq_50_curve_mitm_rejected(tmp_path: Path) -> None:
         await svc.stop(grace_s=0.2)
 
 
-async def test_nb_zmq_51_borrowed_curve_key_rejected(tmp_path: Path) -> None:
+async def test_borrowed_curve_key_rejected(tmp_path: Path) -> None:
     """T-NB-ZMQ-51: client holding alpha1's CURVE key cannot authenticate as beta2 even with beta2's secret."""
     zmq = pytest.importorskip("zmq")
     from qmt_gateway.constants import E_AUTH_FAILED

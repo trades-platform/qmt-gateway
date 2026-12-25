@@ -31,7 +31,7 @@ def _sample_f1_row(sym: str, last: float = 10.50) -> list[Any]:
     ]
 
 
-async def test_p2b_12_full_tick_fallback_prefill_and_caps_gating() -> None:
+async def test_full_tick_fallback_prefill_and_caps_gating() -> None:
     clock = FakeClock()
     alerts = AlertSink(clock=clock)
     calls: list[tuple[str, str, dict[str, Any]]] = []
@@ -127,7 +127,7 @@ async def test_p2b_12_full_tick_fallback_prefill_and_caps_gating() -> None:
     await hub_w.shutdown()
 
 
-async def test_p2b_review_lvc_monotonic_guard_and_stale_refresh() -> None:
+async def test_lvc_monotonic_guard_and_stale_refresh() -> None:
     """Opus P1-1 + Carbon P1-3: pulled snapshots never regress LVC; stale entries refresh without sink fan-out."""
     from qmt_gateway.core.quotes import LatestValueQueue
 

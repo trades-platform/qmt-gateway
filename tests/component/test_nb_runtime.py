@@ -127,7 +127,7 @@ def _alerts(svc: GatewayService, *codes: str) -> list[Any]:
 # ============================================================================================== start (atomic)
 
 
-async def test_nb_pro_28_second_bind_failure_closes_first_listener(tmp_path: Path, spy_hub: type[SpyHub]) -> None:
+async def test_second_bind_failure_closes_first_listener(tmp_path: Path, spy_hub: type[SpyHub]) -> None:
     """T-NB-PRO-28: the second listener's port is taken → start fails with the bind error; the first listener (which
     did start, and whose kernel backlog already held a connection) is closed again and never accepted a session;
     admission never opened; ``python -m qmt_gateway`` with that configuration exits non-zero with one sanitized
@@ -227,7 +227,7 @@ print("alive")
 """
 
 
-async def test_nb_pro_29_stop_order_bye_tasks_awaited_no_disconnect_cancel(tmp_path: Path) -> None:
+async def test_stop_order_bye_tasks_awaited_no_disconnect_cancel(tmp_path: Path) -> None:
     """T-NB-PRO-29: ``stop()`` with ACTIVE sessions (one holding a southbound RPC at the Agent and a quote owner,
     one being probed by a duplicate candidate), a PREAUTH and a PREAUTH_FAIL_DELAY connection and a
     ``cancel_on_disconnect`` client that disconnected after the fence: every hub task (RPC, southbound permit holder,
@@ -396,7 +396,7 @@ def _cancel_rows(svc: GatewayService) -> int:
     return int(svc._app.db.conn.execute("SELECT COUNT(*) FROM cancel_requests").fetchone()[0])
 
 
-async def test_nb_pro_42_begin_shutdown_busy_rpcs_disarmed_timers_no_offline(tmp_path: Path) -> None:
+async def test_begin_shutdown_busy_rpcs_disarmed_timers_no_offline(tmp_path: Path) -> None:
     """T-NB-PRO-42: after ``begin_shutdown()`` (idempotent) every new ``rpc_req`` — trading, priority, query and
     unknown methods alike — gets ``E_BUSY{stopping}`` and is not executed (no order, no cancel, no Agent request);
     an RPC already executing completes normally; new connections are refused ``admission_closed``; the grace timer

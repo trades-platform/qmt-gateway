@@ -349,7 +349,7 @@ async def test_allocations_5step_transfer_adjust_unfreeze_corp_action_lifecycle_
         await svc.stop(0.2)
 
 
-async def test_issue46_get_allocations_returns_account_type_for_disabled_credit_and_stock(
+async def test_get_allocations_returns_account_type_for_disabled_credit_and_stock(
     tmp_path: Path,
 ) -> None:
     """Issue #46: GET /allocations returns account_type even when alloc_accounts row is absent (aa is None)."""

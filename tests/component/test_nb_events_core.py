@@ -209,7 +209,7 @@ async def _wire_close(h: NbHarness, cli: NbTestClient, sid: str = "obs1") -> Non
     await h.wait_until(lambda: sid not in h.hub.active)
 
 
-async def test_nb_evt_01_begin_attach_registers_synchronously(tmp_path: Path) -> None:
+async def test_begin_attach_registers_synchronously(tmp_path: Path) -> None:
     """T-NB-EVT-01: begin_attach registers the subscriber before returning; events committed in the same loop
     turn are delivered live (or by the replay for REPLAYING accounts) without gaps or duplicates; read_range
     pushes visibility + LIMIT into SQL."""
@@ -301,7 +301,7 @@ async def test_nb_evt_01_begin_attach_registers_synchronously(tmp_path: Path) ->
         app.db.close()
 
 
-async def test_nb_evt_02_full_prune_restart_continues_seq(tmp_path: Path) -> None:
+async def test_full_prune_restart_continues_seq(tmp_path: Path) -> None:
     """T-NB-EVT-02: after pruning every event older than the cutoff and restarting, the next event continues at
     head + 1 with an unbroken pseq chain and the same db_uuid."""
     db = tmp_path / "e02.db"
@@ -334,7 +334,7 @@ async def test_nb_evt_02_full_prune_restart_continues_seq(tmp_path: Path) -> Non
         app2.db.close()
 
 
-async def test_nb_evt_03_concurrent_prune_past_replay_cursor_resyncs(
+async def test_concurrent_prune_past_replay_cursor_resyncs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-EVT-03: a prune committed while the replay waits for capacity and passing its cursor yields
@@ -403,7 +403,7 @@ async def test_nb_evt_03_concurrent_prune_past_replay_cursor_resyncs(
         assert h.metric("nb_gap_resync_total{kind=retention}") == 1
 
 
-async def test_nb_evt_06_rotation_changes_epoch_and_stale_cursor_resyncs(tmp_path: Path) -> None:
+async def test_rotation_changes_epoch_and_stale_cursor_resyncs(tmp_path: Path) -> None:
     """T-NB-EVT-06: after tools/rotate_seq_epoch.py the next start has a new seq epoch (sent in ``hello_ack``); on a
     real session a client cursor of the old epoch gets an epoch resync{head+1} (then live), a current-epoch cursor
     resumes normally."""
@@ -437,7 +437,7 @@ async def test_nb_evt_06_rotation_changes_epoch_and_stale_cursor_resyncs(tmp_pat
         assert h.metric("nb_gap_resync_total{kind=epoch}") == 1
 
 
-async def test_nb_evt_31_rotation_refused_while_gateway_running(tmp_path: Path) -> None:
+async def test_rotation_refused_while_gateway_running(tmp_path: Path) -> None:
     """T-NB-EVT-31: running the rotation tool against a running Gateway whose WAL writer is idle fails
     deterministically on the lifecycle lock and leaves the database unchanged."""
     db = tmp_path / "e31.db"
@@ -473,7 +473,7 @@ async def test_nb_evt_31_rotation_refused_while_gateway_running(tmp_path: Path) 
     assert _rotate(db)[0] == 0
 
 
-async def test_nb_evt_36_second_gateway_app_fails_db_in_use(tmp_path: Path) -> None:
+async def test_second_gateway_app_fails_db_in_use(tmp_path: Path) -> None:
     """T-NB-EVT-36: constructing a second GatewayApp on the same database file fails with "database is in use"
     and changes nothing; once the first one is closed the next construction succeeds."""
     db = tmp_path / "e36.db"

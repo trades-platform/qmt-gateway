@@ -81,7 +81,7 @@ async def _wait_for(pred: Any, *, timeout_s: float = 5.0) -> None:
     assert pred(), "condition not met within timeout"
 
 
-def test_b11a_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: Path) -> None:
+def test_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: Path) -> None:
     clock = _clock_at(8, 59, day=22)
     sink = AlertSink(clock=clock)
     sent: list[tuple[str, dict[str, Any]]] = []
@@ -139,7 +139,7 @@ def test_b11a_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: P
         notifier.close(wait=True)
 
 
-async def test_b11a_eod_backup_skipped_under_restore_lock_and_caught_up_on_unlock(tmp_path: Path) -> None:
+async def test_eod_backup_skipped_under_restore_lock_and_caught_up_on_unlock(tmp_path: Path) -> None:
     src_db = tmp_path / "eod_src.db"
     bkp_dir = tmp_path / "eod_bkp"
     clock = _clock_at(15, 10, day=22)
@@ -181,7 +181,7 @@ async def test_b11a_eod_backup_skipped_under_restore_lock_and_caught_up_on_unloc
         await svc2.stop(0.2)
 
 
-async def test_b11b_full_restore_e2e_publish_vs_ready_n4_orphan_ack_and_n6_fee_schedule_redo(tmp_path: Path) -> None:
+async def test_full_restore_e2e_publish_vs_ready_n4_orphan_ack_and_n6_fee_schedule_redo(tmp_path: Path) -> None:
     """End-to-end restore covering (8,7) vs (8,8) publish/ready separation, B9 R2 N4 ORPHAN ack, and N6 fee REDO."""
     src_db = tmp_path / "full_src.db"
     bkp_dir = tmp_path / "full_bkp"
@@ -347,7 +347,7 @@ async def test_b11b_full_restore_e2e_publish_vs_ready_n4_orphan_ack_and_n6_fee_s
         await svc2.stop(0.2)
 
 
-async def test_b11_fix1_b1101_default_session_guard_off_weekday_selfcheck_and_sunday_skip(tmp_path: Path) -> None:
+async def test_default_session_guard_off_weekday_selfcheck_and_sunday_skip(tmp_path: Path) -> None:
     """B11-01: default session_guard='off' with webhook still refreshes calendar & fires Tue 09:00; Sunday -> 0!"""
     # Tuesday 2026-12-22 09:01 with NO open_days preconfigured and session_guard='off' (default)
     tue_clock = _clock_at(9, 1, day=22)

@@ -128,7 +128,7 @@ def _proxy_rejects(srv: WsServerTransport) -> dict[str, int]:
     return {k[len(prefix) : -1]: v for k, v in srv.metrics.items() if k.startswith(prefix)}
 
 
-async def test_nb_pxy_09_untrusted_peer_403_without_parsing_xff(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_untrusted_peer_403_without_parsing_xff(monkeypatch: pytest.MonkeyPatch) -> None:
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         probe.bind(("127.0.0.2", 0))
@@ -172,7 +172,7 @@ async def test_nb_pxy_09_untrusted_peer_403_without_parsing_xff(monkeypatch: pyt
         await srv.stop(0.2)
 
 
-async def test_nb_pxy_10_secret_missing_or_wrong_403_alert_throttled(caplog: pytest.LogCaptureFixture) -> None:
+async def test_secret_missing_or_wrong_403_alert_throttled(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG)
     assert secret_matches(SECRET, SECRET)
     for provided in (None, "", WRONG, SECRET[:-1], SECRET + "x", SECRET.upper()):
@@ -222,7 +222,7 @@ async def test_nb_pxy_10_secret_missing_or_wrong_403_alert_throttled(caplog: pyt
         assert SECRET not in text and WRONG not in text
 
 
-async def test_nb_pxy_11_valid_chain_yields_effective_ip() -> None:
+async def test_valid_chain_yields_effective_ip() -> None:
     clock = FakeClock()
     lim = _remote_limiter(clock)
     h = RecordingServerHandler()
@@ -271,7 +271,7 @@ async def test_nb_pxy_11_valid_chain_yields_effective_ip() -> None:
     await wait_until(lambda: lim.total_connections == 0)
 
 
-async def test_nb_pxy_12_banned_effective_ip_gets_403_not_101() -> None:
+async def test_banned_effective_ip_gets_403_not_101() -> None:
     clock = FakeClock()
     lim = _remote_limiter(clock)
     for _ in range(5):
@@ -294,7 +294,7 @@ async def test_nb_pxy_12_banned_effective_ip_gets_403_not_101() -> None:
         await srv.stop(0.2)
 
 
-async def test_nb_pxy_15_ban_isolated_per_visitor_behind_same_proxy() -> None:
+async def test_ban_isolated_per_visitor_behind_same_proxy() -> None:
     clock = FakeClock()
     lim = _remote_limiter(clock)
     h = RecordingServerHandler()

@@ -30,7 +30,7 @@ def test_tools_package_agent(tmp_path: Path) -> None:
     assert "agent.example.json" in names
 
 
-def test_p2b_16_singlefile_reproducible_py36_and_clean(tmp_path: Path) -> None:
+def test_singlefile_reproducible_py36_and_clean(tmp_path: Path) -> None:
     out1 = tmp_path / "b1.py"
     out2 = tmp_path / "b2.py"
     build_singlefile(REPO_ROOT, out1)
@@ -70,7 +70,7 @@ def test_p2b_16_singlefile_reproducible_py36_and_clean(tmp_path: Path) -> None:
 
 
 @pytest.mark.contract
-def test_p2b_16_finder_dedup_in_subprocess(tmp_path: Path) -> None:
+def test_finder_dedup_in_subprocess(tmp_path: Path) -> None:
     """D-24 / P1-3: repeated exec of same or updated single-file bundle leaves exactly one _QgwFinder."""
     bundle_a = tmp_path / "bundle_a.py"
     build_singlefile(REPO_ROOT, bundle_a)

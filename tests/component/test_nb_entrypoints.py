@@ -69,7 +69,7 @@ def _fake_web_module(serve_web: Callable[..., Any]) -> types.ModuleType:
 # ============================================================================================== T-NB-PRO-33
 
 
-def test_nb_pro_33_web_token_equal_to_a_secret_exits_2_without_listener(
+def test_web_token_equal_to_a_secret_exits_2_without_listener(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-PRO-33: ``QGW_WEB_TOKEN`` equal to a strategy secret, the proxy secret or an Agent token → exit code 2
@@ -121,7 +121,7 @@ def test_nb_pro_33_web_token_equal_to_a_secret_exits_2_without_listener(
 # ============================================================================================== T-NB-ZMQ-20
 
 
-def test_nb_zmq_20_windows_event_loop_policy_selection(
+def test_nb_zmq_windows_event_loop_policy_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-ZMQ-20: on win32, ZMQ endpoints select Selector policy while non-ZMQ keeps default; Linux uses uvloop."""

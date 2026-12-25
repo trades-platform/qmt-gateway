@@ -95,7 +95,7 @@ def _emit_secret_records(lg: logging.Logger) -> None:
         lg.exception("auth path failed for %s", AGENT_TOKEN)
 
 
-async def test_nb_sec_01_final_text_redaction_on_stderr_and_json_file(
+async def test_final_text_redaction_on_stderr_and_json_file(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-SEC-01: no `logging.dir`, DEBUG, dict args and an exception chain → stderr and file carry neither
@@ -156,7 +156,7 @@ class _SecretHolder:
         return f"holder({STRAT_SECRET})"
 
 
-async def test_nb_sec_02_alert_msg_and_data_redacted_for_sink_and_workbench(
+async def test_alert_msg_and_data_redacted_for_sink_and_workbench(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """T-NB-SEC-02: alert `msg`/`data` containing secrets are stored redacted, so AlertSink, hooks, logs,
@@ -212,7 +212,7 @@ async def test_nb_sec_02_alert_msg_and_data_redacted_for_sink_and_workbench(
         await svc.stop()
 
 
-def test_nb_sec_25_malformed_yaml_entry_prints_only_line_and_column(tmp_path: Path) -> None:
+def test_malformed_yaml_entry_prints_only_line_and_column(tmp_path: Path) -> None:
     """T-NB-SEC-25: `qmt-gateway` with a YAML syntax error on a secret line exits non-zero; stderr holds only the
     line/column with fixed text — no traceback, no secret, no source-line fragment."""
     cfg_path = tmp_path / "bad.yaml"

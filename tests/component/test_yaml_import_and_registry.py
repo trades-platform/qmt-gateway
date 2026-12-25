@@ -58,7 +58,7 @@ def _write_yaml(path: Path, db_path: Path, *, strategies_block: str = "", risk_b
 # ---- 1. Empty DB boot with northbound listener + creating first strategy ----
 
 
-async def test_b1_empty_db_boots_with_northbound_listener(tmp_path: Path) -> None:
+async def test_empty_db_boots_with_northbound_listener(tmp_path: Path) -> None:
     db_path = tmp_path / "empty.db"
     yml = _write_yaml(tmp_path / "gw.yaml", db_path)
     loaded = load_entry_config(str(yml))
@@ -101,7 +101,7 @@ async def test_b1_empty_db_boots_with_northbound_listener(tmp_path: Path) -> Non
 # ---- 2. R§9.10 all 6 state rows + missing old env vars + legacy SDK login ----
 
 
-async def test_b1_yaml_import_all_6_states_missing_env_and_legacy_sdk_login(
+async def test_yaml_import_all_6_states_missing_env_and_legacy_sdk_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "import6.db"
@@ -231,7 +231,7 @@ async def test_b1_yaml_import_all_6_states_missing_env_and_legacy_sdk_login(
 # ---- 3. Interrupted import retry, Windows normalized collision, overlay-only risk account ----
 
 
-def test_b1_interrupted_import_retry_windows_collision_and_overlay_risk_account(tmp_path: Path) -> None:
+def test_interrupted_import_retry_windows_collision_and_overlay_risk_account(tmp_path: Path) -> None:
     clock = FakeClock()
 
     # 3a. Interrupted import retry: DB migrated to v3, NO yaml_strategies_digest yet -> next boot imports cleanly!
@@ -336,7 +336,7 @@ def test_b1_interrupted_import_retry_windows_collision_and_overlay_risk_account(
 # ---- 4. Live ConfigGeneration swap, session revocation, shared identity binding, SAFE_MODE rebuild ----
 
 
-async def test_b1_live_generation_swap_and_safe_mode_rebuild(tmp_path: Path) -> None:
+async def test_live_generation_swap_and_safe_mode_rebuild(tmp_path: Path) -> None:
     db_path = tmp_path / "swap.db"
     yml = _write_yaml(tmp_path / "swap.yaml", db_path)
     loaded = load_entry_config(str(yml))
@@ -432,7 +432,7 @@ async def test_b1_live_generation_swap_and_safe_mode_rebuild(tmp_path: Path) -> 
         await svc.stop(0.2)
 
 
-def test_b1_shared_account_identity_mismatch_refuses_boot_vs_single_strategy_invalid(tmp_path: Path) -> None:
+def test_shared_account_identity_mismatch_refuses_boot_vs_single_strategy_invalid(tmp_path: Path) -> None:
     db_path = tmp_path / "bind.db"
     yml = _write_yaml(tmp_path / "bind.yaml", db_path)
     host_cfg, _ = parse_host_config_text(yml.read_text())

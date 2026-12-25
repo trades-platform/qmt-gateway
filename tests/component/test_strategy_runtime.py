@@ -293,7 +293,7 @@ def _sub_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 # ---- 1. AST boundary: ONLY qgw_strategy.live imports qmt_gateway ----
 
 
-def test_b7_only_live_module_imports_qmt_gateway() -> None:
+def test_only_live_module_imports_qmt_gateway() -> None:
     pkg_dir = REPO_ROOT / "src" / "qgw_strategy"
     offenders: list[str] = []
     for py in sorted(pkg_dir.glob("*.py")):
@@ -315,7 +315,7 @@ def test_b7_only_live_module_imports_qmt_gateway() -> None:
 # ---- 2. Step-0 redaction, segmented JSONL (max_seg+1, 16KiB, drops), status.json 0o640 ----
 
 
-def test_b7_logsink_step0_redaction_segments_truncation_drops_and_status_perms(tmp_path: Path) -> None:
+def test_logsink_step0_redaction_segments_truncation_drops_and_status_perms(tmp_path: Path) -> None:
     env = {
         "QGW_STRATEGY_SECRET": SEC_LIVE,
         "QGW_REDACT_ENV_KEYS": "MY_FEED_TOKEN",
@@ -369,7 +369,7 @@ def test_b7_logsink_step0_redaction_segments_truncation_drops_and_status_perms(t
 # ---- 3. CLI describe & check (ref-only Params without needing secret values!) ----
 
 
-def test_b7_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
+def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     p_desc = subprocess.run(
         [sys.executable, "-m", "qgw_strategy", "describe"],
         cwd=REPO_ROOT,
@@ -459,7 +459,7 @@ def test_b7_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
 # ---- 4. Subprocess exit codes 2 / 3 / 4 / 5 + run.lock non-interference ----
 
 
-async def test_b7_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Path) -> None:
+async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Path) -> None:
     svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
     state_root = tmp_path / "state"
     log_root = tmp_path / "logs"
@@ -654,7 +654,7 @@ async def test_b7_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path:
 # ---- 5. mode: paper live L1 simulated fill (ZERO real orders in Gateway DB!) + kill -9 disconnect cancel ----
 
 
-async def test_b7_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Path) -> None:
+async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Path) -> None:
     svc, handle, nb_url, clock = await _start_gateway(tmp_path)
     state_root = tmp_path / "state_p"
     log_root = tmp_path / "logs_p"
@@ -747,7 +747,7 @@ async def test_b7_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: 
 # ---- 6. Generation binding, after_uid pagination, multi-batch takeover, shared adapter, and N6 ----
 
 
-async def test_b7_generation_binding_multibatch_pagination_shared_adapter_and_n6(tmp_path: Path) -> None:
+async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tmp_path: Path) -> None:
     svc, handle, nb_url, clock = await _start_gateway(tmp_path)
     intent_log = IntentLog(tmp_path / "intents.jsonl")
     # Pre-seed 2 intents from a PRIOR seq_epoch -> reconcile_and_confirm_takeover reports them as unresolved!

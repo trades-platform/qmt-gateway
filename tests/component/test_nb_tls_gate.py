@@ -288,7 +288,7 @@ def _spy_gate_bytes(gates: list[_TlsAcceptGate], seen: list[tuple[bool, int]]) -
 # ---------------------------------------------------------------------------------------------- §6.2
 
 
-async def test_nb_tls_06_default_listener_rejects_tls12_client(pki: PkiMaterial) -> None:
+async def test_default_listener_rejects_tls12_client(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki)
         try:
@@ -308,7 +308,7 @@ async def test_nb_tls_06_default_listener_rejects_tls12_client(pki: PkiMaterial)
     await _both_loops(scenario)
 
 
-async def test_nb_tls_07_lan_min_version_tls12_allows_tls12(pki: PkiMaterial) -> None:
+async def test_lan_min_version_tls12_allows_tls12(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki, settings=_settings(pki, min_version="TLSv1_2"), exposure="lan")
         try:
@@ -332,7 +332,7 @@ async def test_nb_tls_07_lan_min_version_tls12_allows_tls12(pki: PkiMaterial) ->
     await _both_loops(scenario)
 
 
-async def test_nb_tls_08_missing_alpn_closes_without_processing_early_bytes(pki: PkiMaterial) -> None:
+async def test_missing_alpn_closes_without_processing_early_bytes(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki)
         gates: list[_TlsAcceptGate] = []
@@ -362,7 +362,7 @@ async def test_nb_tls_08_missing_alpn_closes_without_processing_early_bytes(pki:
     await _both_loops(scenario)
 
 
-async def test_nb_tls_09_mtls_required_without_valid_client_cert_fails(pki: PkiMaterial) -> None:
+async def test_mtls_required_without_valid_client_cert_fails(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki, settings=_mtls(pki, "required"))
         try:
@@ -383,7 +383,7 @@ async def test_nb_tls_09_mtls_required_without_valid_client_cert_fails(pki: PkiM
     await _both_loops(scenario)
 
 
-async def test_nb_tls_10_mtls_optional_cert_fingerprint(pki: PkiMaterial) -> None:
+async def test_mtls_optional_cert_fingerprint(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki, settings=_mtls(pki, "optional"))
         server_fp = bytes.fromhex(pki.fingerprint(pki.server_a_cert))
@@ -422,7 +422,7 @@ async def test_nb_tls_10_mtls_optional_cert_fingerprint(pki: PkiMaterial) -> Non
     await _both_loops(scenario)
 
 
-async def test_nb_tls_11_crl_revoked_client_fails(pki: PkiMaterial) -> None:
+async def test_crl_revoked_client_fails(pki: PkiMaterial) -> None:
     async def scenario() -> None:
         rig = await _start(pki, settings=_mtls(pki, "required", crl_file=str(pki.crl)))
         try:
@@ -442,7 +442,7 @@ async def test_nb_tls_11_crl_revoked_client_fails(pki: PkiMaterial) -> None:
     await _both_loops(scenario)
 
 
-async def test_nb_tls_12_handshake_timeout_counted_once(pki: PkiMaterial) -> None:
+async def test_handshake_timeout_counted_once(pki: PkiMaterial) -> None:
     async def tick_first() -> None:
         clock = FakeClock()
         rig = await _start(pki, clock=clock)

@@ -27,7 +27,7 @@ def _ips(n: int) -> str:
     return ", ".join(f"198.51.100.{i + 1}" for i in range(n))
 
 
-def test_nb_pxy_01_rightmost_untrusted_item_wins() -> None:
+def test_rightmost_untrusted_item_wins() -> None:
     cases = [
         (["1.2.3.4, 203.0.113.7, 127.0.0.1"], "203.0.113.7"),
         (["203.0.113.7"], "203.0.113.7"),
@@ -57,7 +57,7 @@ def test_xff_header_rejections() -> None:
             assert _xff_reason(headers) == expected_reason, headers
 
 
-def test_nb_pxy_04_more_than_16_items_is_an_error() -> None:
+def test_more_than_16_items_is_an_error() -> None:
     assert MAX_XFF_ITEMS == 16
     assert effective_client_ip([_ips(16)], TRUSTED) == "198.51.100.16"
     assert _xff_reason([_ips(17)]) == "xff_too_many"
@@ -65,7 +65,7 @@ def test_nb_pxy_04_more_than_16_items_is_an_error() -> None:
     assert _xff_reason([_ips(16) + ", 127.0.0.1"]) == "xff_too_many"  # trusted items count too
 
 
-def test_nb_pxy_06_invalid_literals_are_rejected() -> None:
+def test_invalid_literals_are_rejected() -> None:
     bad = [
         "not-an-ip",
         "localhost",
@@ -97,7 +97,7 @@ def test_nb_pxy_06_invalid_literals_are_rejected() -> None:
         assert _xff_reason([header]) == "xff_invalid", header
 
 
-def test_nb_pxy_07_mapped_and_uppercase_literals_are_normalized() -> None:
+def test_mapped_and_uppercase_literals_are_normalized() -> None:
     cases = {
         "::ffff:203.0.113.7": "203.0.113.7",
         "::FFFF:203.0.113.7": "203.0.113.7",
@@ -113,7 +113,7 @@ def test_nb_pxy_07_mapped_and_uppercase_literals_are_normalized() -> None:
     assert effective_client_ip(["203.0.113.7, ::FFFF:127.0.0.1"], TRUSTED) == "203.0.113.7"
 
 
-def test_nb_pxy_08_repeated_headers_concatenate_in_order() -> None:
+def test_repeated_headers_concatenate_in_order() -> None:
     assert effective_client_ip(["203.0.113.7", "198.51.100.9, 127.0.0.1"], TRUSTED) == "198.51.100.9"
     assert effective_client_ip(["198.51.100.9", "203.0.113.7, 127.0.0.1"], TRUSTED) == "203.0.113.7"
     assert effective_client_ip(["203.0.113.7, 198.51.100.9", "127.0.0.1"], TRUSTED) == "198.51.100.9"

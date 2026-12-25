@@ -661,7 +661,7 @@ def _assert_leg(name: str, cap: WireCapture, marks: list[int], sent: set[str], r
     assert any(sniff_codec(f) == "msgpack" for f in cr), name
 
 
-async def test_nb_sec_03_wire_frames_never_carry_secret_or_key(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_wire_frames_never_carry_secret_or_key(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-03: ``WireCapture`` hooks both protocol layers (server ``PeerSession.send``/``on_frame``, client
     ``ClientTransport.send``/``on_frame``) on ``unix`` (fake-NPFS ``npipe`` on Windows), ``tls`` and ``wss``. Each
     leg runs a full handshake (msgpack negotiated), a trading/query RPC sequence and heartbeats, once with the raw
@@ -765,7 +765,7 @@ def _fake_t_c(conn: FakeConn) -> bytes:
     return _t_c(ch, conn.hello or {}, cb)
 
 
-async def test_nb_sec_04_reflected_or_forged_server_proof_rejected(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_reflected_or_forged_server_proof_rejected(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-04: a malicious gateway (``FakeNbServer`` on real ``tls`` and ``tcp`` transports) answers the SDK's
     ``hello`` with an otherwise well-formed ``hello_ack`` whose ``server_proof`` is the client's own ``proof``
     reflected back, or a proof over the right ``T_s`` under a key derived from another secret (an impostor without the
@@ -843,7 +843,7 @@ async def test_nb_sec_04_reflected_or_forged_server_proof_rejected(tmp_path: Pat
 # ============================================================================================ T-NB-SEC-05
 
 
-async def test_nb_sec_05_rogue_ca_mitm_relay_fails_channel_binding(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_rogue_ca_mitm_relay_fails_channel_binding(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-05: an attacker whose certificate (rogue CA) the victim was induced to trust terminates the victim's
     ``tls``/``wss`` session and relays every application byte to the real listener. The victim binds its proof to the
     rogue leaf, the server to its own leaf → ``E_AUTH_FAILED`` (counted as ``proof``), no session. The relay saw the
@@ -893,7 +893,7 @@ async def test_nb_sec_05_rogue_ca_mitm_relay_fails_channel_binding(tmp_path: Pat
 # ============================================================================================ T-NB-SEC-06
 
 
-async def test_nb_sec_06_mitm_downgrading_cb_type_to_none_fails(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_mitm_downgrading_cb_type_to_none_fails(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-06: a man in the middle terminating the victim's TLS with its own certificate rewrites
     ``challenge.cb_type`` to ``none`` — in front of a direct ``tls`` and ``wss`` listener and in front of the trusted
     TLS edge of a proxied ``ws`` listener whose ``proxy.cert_files`` list two edge certificates. The victim (an
@@ -969,7 +969,7 @@ PROTECTED_ACK_FIELDS: dict[str, Any] = {
 }
 
 
-async def test_nb_sec_08_allow_none_tampered_hello_ack_rejected_by_sdk(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_allow_none_tampered_hello_ack_rejected_by_sdk(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-08: behind an edge whose certificate cannot be bound (proxied ``ws`` listener without
     ``proxy.cert_files`` → ``cb_type=none``; SDK ``channel_binding=allow_none``), a forwarder after the TLS termination
     point rewrites one protected ``hello_ack`` field per attempt — ``session_id``, ``codec``, ``gateway_id``,
@@ -1026,7 +1026,7 @@ async def test_nb_sec_08_allow_none_tampered_hello_ack_rejected_by_sdk(tmp_path:
 # ============================================================================================ T-NB-SEC-09
 
 
-async def test_nb_sec_09_failure_ban_locks_out_source_agent_link_unaffected(tmp_path: Path) -> None:
+async def test_failure_ban_locks_out_source_agent_link_unaffected(tmp_path: Path) -> None:
     """T-NB-SEC-09: five consecutive wrong proofs from 127.0.0.1 ban that source in the northbound ``local`` pool
     (``AUTH_FAIL_BAN{listener: northbound, pool: local}``): even the right secret is then closed at accept, until
     ``ban_s`` has elapsed. The Agent link on the same host is unaffected: it stays up and keeps serving the requests
@@ -1082,7 +1082,7 @@ async def test_nb_sec_09_failure_ban_locks_out_source_agent_link_unaffected(tmp_
 # ============================================================================================ T-NB-SEC-11
 
 
-async def test_nb_sec_11_leaked_secret_without_pinned_cert_fails_on_every_path(
+async def test_leaked_secret_without_pinned_cert_fails_on_every_path(
     tmp_path: Path, pki: PkiMaterial
 ) -> None:
     """T-NB-SEC-11: an attacker holding the secret of a strategy pinned to a client certificate tries one-way TLS, an
@@ -1139,7 +1139,7 @@ async def test_nb_sec_11_leaked_secret_without_pinned_cert_fails_on_every_path(
 # ============================================================================================ T-NB-SEC-12
 
 
-async def test_nb_sec_12_slow_tls_upgrade_and_hello_closed_at_unified_deadline(
+async def test_slow_tls_upgrade_and_hello_closed_at_unified_deadline(
     tmp_path: Path, pki: PkiMaterial
 ) -> None:
     """T-NB-SEC-12: three slow-loris connections accepted at the same instant — a TLS handshake trickling its
@@ -1248,7 +1248,7 @@ async def _peak_growth(action: Callable[[], Awaitable[None]]) -> int:
     return peak - base
 
 
-async def test_nb_sec_13_preauth_oversize_frame_closed_without_allocation(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_preauth_oversize_frame_closed_without_allocation(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-SEC-13: before authentication a frame announcing more than ``preauth_max_frame_bytes`` (cap + 1, the
     post-auth ``max_frame_bytes``, 4 GiB−1 / 2^40) on ``tcp``, ``unix``, ``tls``, ``ws`` and ``wss`` is refused on the
     header alone: the connection closes at once (FakeClock never moves) without ``auth_fail`` (WS: Close 1009), the
@@ -1304,7 +1304,7 @@ async def test_nb_sec_13_preauth_oversize_frame_closed_without_allocation(tmp_pa
 # ============================================================================================ T-NB-SEC-16
 
 
-async def test_nb_sec_16_same_host_xff_forgery_without_proxy_secret_is_403(tmp_path: Path) -> None:
+async def test_same_host_xff_forgery_without_proxy_secret_is_403(tmp_path: Path) -> None:
     """T-NB-SEC-16: a same-host process (peer 127.0.0.1, inside ``proxy.trusted``) forges ``X-Forwarded-For`` to pose
     as an allowed visitor — without the proxy secret, with a guessed one, with the leaked *strategy* secret, or via
     ``Forwarded``/``X-Real-IP``: every upgrade is a fixed-shape 403 (never echoing a header), no hub session or
@@ -1346,7 +1346,7 @@ async def test_nb_sec_16_same_host_xff_forgery_without_proxy_secret_is_403(tmp_p
 # ============================================================================================ T-NB-SEC-17
 
 
-def test_nb_sec_17_plaintext_non_loopback_listener_refused_before_bind(
+def test_plaintext_non_loopback_listener_refused_before_bind(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-SEC-17: a plaintext ``tcp``/``ws`` listener on ``0.0.0.0``, ``::``, a LAN or global address, ``localhost``,
@@ -1419,7 +1419,7 @@ async def _embedded_plaintext_refusals(db: Path) -> None:
 # ============================================================================================ T-NB-SEC-18
 
 
-async def test_nb_sec_18_wan_without_mtls_or_tls13_refused(
+async def test_wan_without_mtls_or_tls13_refused(
     tmp_path: Path, pki: PkiMaterial, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-SEC-18: a ``wan`` ``tls``/``wss`` listener without mandatory client certificates (``none``/``optional``)
@@ -1470,7 +1470,7 @@ async def test_nb_sec_18_wan_without_mtls_or_tls13_refused(
 # ============================================================================================ T-NB-SEC-19
 
 
-def test_nb_sec_19_weak_or_reused_secrets_refused_without_echo(
+def test_weak_or_reused_secrets_refused_without_echo(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-SEC-19: strategy secrets that are too short (42), too long (257), contain a space / ``+`` ``/`` ``=``,
@@ -1520,7 +1520,7 @@ def test_nb_sec_19_weak_or_reused_secrets_refused_without_echo(
 # ============================================================================================ T-NB-SEC-20
 
 
-async def test_nb_sec_20_proxy_section_only_on_loopback_ws(
+async def test_proxy_section_only_on_loopback_ws(
     tmp_path: Path, pki: PkiMaterial, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """T-NB-SEC-20: a ``proxy`` section on a ``tls`` or ``wss`` listener (``lan`` or ``wan``), on ``tcp``, on a
@@ -1612,10 +1612,10 @@ _FRESH_CHECKOUT = textwrap.dedent(
     print("TLS_OK")
 
     import pytest
-    from tests.contract.test_static_boundaries import test_nb_sta_04_no_private_key_in_tracked_files
+    from tests.contract.test_static_boundaries import test_no_private_key_in_tracked_files
 
     try:
-        test_nb_sta_04_no_private_key_in_tracked_files()
+        test_no_private_key_in_tracked_files()
     except pytest.skip.Exception:
         print("STA04_SKIPPED")
     else:
@@ -1624,7 +1624,7 @@ _FRESH_CHECKOUT = textwrap.dedent(
 )
 
 
-async def test_nb_sec_21_fresh_checkout_umask_0022_runtime_pki_only(tmp_path: Path) -> None:
+async def test_fresh_checkout_umask_0022_runtime_pki_only(tmp_path: Path) -> None:
     """T-NB-SEC-21: a fresh process with the default ``umask 0022`` (a fresh checkout's environment) generates the
     test PKI at runtime — private keys still ``0600`` (certificates ``0644``) — runs an mTLS component flow (hub,
     handshake, RPC, channel binding) only on that material, sees the deliberately over-permissive key refused, and

@@ -627,7 +627,7 @@ async def _story(tmp_path: Path, leg: _Leg, *, strategies: Mapping[str, Mapping[
 # ============================================================================================ T-NB-E2E-01..06
 
 
-async def test_nb_e2e_01_unix_full_story(tmp_path: Path) -> None:
+async def test_unix_full_story(tmp_path: Path) -> None:
     if sys.platform == "win32":
         pytest.skip("unix:// is POSIX-only (Windows uses npipe://, T-NB-E2E-02)")
     sock = tmp_path / "nb.sock"
@@ -640,7 +640,7 @@ async def test_nb_e2e_01_unix_full_story(tmp_path: Path) -> None:
     assert not sock.exists()
 
 
-async def test_nb_e2e_05_proxy_p1_edge_wss_full_story(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_proxy_p1_edge_wss_full_story(tmp_path: Path, pki: PkiMaterial) -> None:
     edge_cert, edge_key = pki.issue_server(tmp_path, "qgw-e2e-edge")
     edge_fp = bytes.fromhex(cert_fingerprint(edge_cert))
     gw_port = 0 if _RELAY_RESTARTS else _free_port()  # the edge is re-pointed after each Gateway start anyway
@@ -724,7 +724,7 @@ def _alerts(gw: _Gateway, code: str) -> list[dict[str, Any]]:
     return [dict(a.data or {}) for a in gw.svc._app.alerts.recent(1000) if a.code == code]
 
 
-async def test_nb_e2e_07_cancel_on_disconnect_wss_cut_grace_cancel_replayed(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_cancel_on_disconnect_wss_cut_grace_cancel_replayed(tmp_path: Path, pki: PkiMaterial) -> None:
     grace_ms = 2000
     broker = _Broker()
     strategies = {COD: {"allowed_accounts": [STOCK], "cancel_on_disconnect": True, "disconnect_grace_ms": grace_ms}}
@@ -772,7 +772,7 @@ async def test_nb_e2e_07_cancel_on_disconnect_wss_cut_grace_cancel_replayed(tmp_
         await net.close()
 
 
-async def test_nb_e2e_08_gateway_restart_startup_grace_cancel(tmp_path: Path) -> None:
+async def test_gateway_restart_startup_grace_cancel(tmp_path: Path) -> None:
     startup_grace_s = 5
     broker = _Broker()
     listener_url, url, front = await _stable_address("tcp://127.0.0.1:{port}")
@@ -819,7 +819,7 @@ async def test_nb_e2e_08_gateway_restart_startup_grace_cancel(tmp_path: Path) ->
             await front.close()
 
 
-async def test_nb_e2e_09_full_prune_restart_sdk_continues_seq(tmp_path: Path) -> None:
+async def test_full_prune_restart_sdk_continues_seq(tmp_path: Path) -> None:
     broker = _Broker()
     listener_url, url, front = await _stable_address("tcp://127.0.0.1:{port}")
     gw = _Gateway(tmp_path, broker, listeners=[{"url": listener_url}], fronts=[(0, front)] if front is not None else [])
@@ -875,7 +875,7 @@ async def test_nb_e2e_09_full_prune_restart_sdk_continues_seq(tmp_path: Path) ->
             await front.close()
 
 
-async def test_nb_e2e_10_cancel_all_response_lost_unknown_not_resent(tmp_path: Path) -> None:
+async def test_cancel_all_response_lost_unknown_not_resent(tmp_path: Path) -> None:
     broker = _Broker()
     gw = _Gateway(tmp_path, broker, listeners=[{"url": "tcp://127.0.0.1:0"}])
     tap = _Tap()
@@ -922,7 +922,7 @@ async def test_nb_e2e_10_cancel_all_response_lost_unknown_not_resent(tmp_path: P
         await gw.stop()
 
 
-async def test_nb_e2e_11_cancel_order_retry_same_key_returns_first_cancel_uid(tmp_path: Path) -> None:
+async def test_cancel_order_retry_same_key_returns_first_cancel_uid(tmp_path: Path) -> None:
     broker = _Broker()
     gw = _Gateway(tmp_path, broker, listeners=[{"url": "tcp://127.0.0.1:0"}])
     tap = _Tap()
