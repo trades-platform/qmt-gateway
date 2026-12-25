@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import asyncio
-import datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,71 +38,16 @@ from qmt_gateway.sdk import (
 from qmt_gateway.sdk.rpc import SDK_METHODS
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
+from tests.helpers.b_series_kit import FakeLink
+from tests.helpers.b_series_kit import clock_at as _clock_at
 
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 SEC_S1 = "s1_secret_0123456789_abcdef_0123456789"
 SEC_OBS = "obs_secret_0123456789_abcdef_0123456789"
 
 
-class _FakeSession:
-    closed: bool = False
-
-    def send(self, *_args: Any, **_kwargs: Any) -> bool:
-        return True
-
-    def close(self, *_args: Any, **_kwargs: Any) -> None:
-        self.closed = True
-
-
-class _FakeRpc:
-    def __init__(self) -> None:
-        self._next_id = 1
-        self.sent: list[tuple[str, dict[str, Any]]] = []
-
-    def has_capacity(self) -> bool:
-        return True
-
-    def reserve_req_id(self) -> int:
-        rid = self._next_id
-        self._next_id += 1
-        return rid
-
-    def send_request(
-        self,
-        method: str,
-        params: dict[str, Any],
-        *,
-        timeout_s: float,
-        req_id: int | None = None,
-        deliver_late: bool = False,
-    ) -> tuple[int, Any]:
-        rid = req_id if req_id is not None else self.reserve_req_id()
-        self.sent.append((method, params))
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        return rid, fut
-
-    def fail_all(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
-
-
-class _FakeLink:
-    def __init__(self, agent_id: str = "htsc-01", link_epoch: int = 7) -> None:
-        self.agent_id = agent_id
-        self.instance_id = "inst-1"
-        self.instance_gen = 1
-        self.link_epoch = link_epoch
-        self.codec = "json"
-        self.session = _FakeSession()
-        self.rpc = _FakeRpc()
-
-    def p_acc(self, acct: Any) -> dict[str, Any]:
-        return {"broker_account_id": acct.broker_account_id, "account_type": acct.account_type.value}
-
-
-def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
-    tz = datetime.timezone(datetime.timedelta(hours=8))
-    dt = datetime.datetime(2026, 12, 22, hour, minute, tzinfo=tz)
-    return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
+def _FakeLink(agent_id: str = "htsc-01", link_epoch: int = 7) -> FakeLink:
+    return FakeLink(agent_id=agent_id, link_epoch=link_epoch)
 
 
 def _yaml(db_path: Path, backup_dir: Path) -> str:
