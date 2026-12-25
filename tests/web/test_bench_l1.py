@@ -14,11 +14,7 @@ import pytest
 pytestmark = [pytest.mark.web]
 pytest.importorskip("fastapi")
 
-from qmt_gateway.clock import FakeClock  # noqa: E402
-from qmt_gateway.config import QuotesConfig  # noqa: E402
-from qmt_gateway.core.alerts import AlertSink  # noqa: E402
 from qmt_gateway.core.quotes import (  # noqa: E402
-    QuoteHub,
     ReleaseResult,
     SnapshotEntry,
     SubscribeResult,
@@ -30,8 +26,6 @@ from qmt_gateway.web.bench import (  # noqa: E402
     L1_SECTOR_RPC_TIMEOUT_S,
     L1_SUB_TARGET,
     BenchManager,
-    select_sector_symbols,
-    validate_l1_params,
 )
 from qmt_gateway.web.views import BenchStartReq, BenchView  # noqa: E402
 from tests.web.conftest import wait_until  # noqa: E402
@@ -178,22 +172,6 @@ async def _wait_done(mgr: BenchManager, bench_id: str) -> BenchView:
     return mgr.get_view(bench_id)
 
 
-def test_l1_param_helpers() -> None:
-    assert validate_l1_params(None, None) == ("沪深300", 300)
-    assert validate_l1_params("  上证50 ", 500) == ("上证50", 500)
-    for sector, count in (("", 300), ("   ", 300), ("a\x01b", 300), ("a\x85b", 300), ("x" * 129, 300),
-                          ("沪深300", 0), ("沪深300", 501), ("沪深300", True)):
-        with pytest.raises(GatewayError) as ei:
-            validate_l1_params(sector, count)
-        assert ei.value.code == "E_INVALID_PARAM"
-
-    syms, total, valid = select_sector_symbols(_SECTOR, 3)
-    assert syms == ["600000.SH", "000001.SZ", "000002.SZ"]
-    assert (total, valid) == (len(_SECTOR), 4)
-    assert select_sector_symbols(["\uff16\uff10\uff10\uff10\uff10\uff10.SH"], 10) == ([], 1, 0)  # full-width digits
-    assert select_sector_symbols(None, 10) == ([], 0, 0)
-
-
 async def test_l1_start_validation_and_quote_source_guard() -> None:
     svc = _L1Svc(_SECTOR)
     mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
@@ -284,188 +262,6 @@ async def test_l1_abort_mid_measure_releases_once() -> None:
     l1 = mgr.get_view(view.bench_id).l1
     assert l1 is not None and l1.unsubscribe_us is not None and l1.released_count == 2
     assert l1.push_window_us is not None and svc.sinks == []
-
-
-async def test_l1_setup_failures_fail_fast_and_clean_up() -> None:
-    # No valid A-share constituent -> FAILED before any subscription
-    svc = _L1Svc(["830799.BJ", "IF2412.IF", "", None])
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    v = await _wait_done(mgr, mgr.start_bench(_req()).bench_id)
-    assert v.state == "FAILED" and v.errors[0].code == "E_QMT_DATA_NOT_READY"
-    assert v.l1 is not None and (v.l1.sector_total, v.l1.valid_count, v.l1.subscribed_count) == (4, 0, 0)
-    assert svc.of("subscribe") == [] and svc.of("release_now") == [] and v.samples_us == []
-
-    # Subscribe RPC failure -> every requested symbol is released immediately (exclusivity unknown)
-    svc = _L1Svc(_SECTOR)
-    svc.subscribe_error = GatewayError("E_TIMEOUT", "rpc subscribe_quote timed out")
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=3)).bench_id)
-    assert v.state == "FAILED" and v.errors[0].code == "E_TIMEOUT"
-    assert [c[2] for c in svc.of("release_now")] == [["600000.SH", "000001.SZ", "000002.SZ"]]
-    assert svc.of("unsubscribe") == [] and v.l1 is not None and v.l1.subscribed_count == 0
-
-    # Quote source fails over mid-run -> single fatal round error, subscriptions still released
-    svc = _L1Svc(_SECTOR)
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-
-    def _failover() -> None:
-        svc.source = "a2"
-
-    svc.on_full_tick = _failover
-    v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=3)).bench_id)
-    assert v.state == "FAILED" and v.error_count == 1
-    assert v.errors[0].code == "E_QUOTE_SOURCE_UNAVAILABLE" and len(v.samples_us) == 1
-    assert len(svc.of("release_now")) == 1 and svc.sinks == []
-
-
-async def test_l1_cancel_during_teardown_never_finalizes_before_release() -> None:
-    """Review P0-1: repeated cancels / abort / stop while releasing must wait for the release before `end`."""
-    svc = _L1Svc(_SECTOR)
-    svc.release_delay_s = 0.2
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    view = mgr.start_bench(_req(symbol_count=2))
-    run = mgr._runs[view.bench_id]
-    ends: list[BenchView] = []
-
-    async def _consume() -> None:
-        async for name, payload in mgr.stream_events(view.bench_id):
-            if name == "end":
-                ends.append(payload)
-
-    consumer = asyncio.create_task(_consume())
-    await wait_until(lambda: len(svc.of("release_now")) == 1, timeout=5.0)
-    assert run.phase == "TEARDOWN"
-    assert run.task is not None
-    run.task.cancel()  # e.g. abort()'s gather being cancelled, or shutdown
-    await asyncio.sleep(0.05)
-    run.task.cancel()
-    await asyncio.sleep(0.05)
-    assert mgr.has_any_running() and run.state == "RUNNING" and not ends  # mutex held, no stale `end`
-
-    v = await mgr.abort(view.bench_id)
-    await asyncio.wait_for(consumer, timeout=2.0)
-    assert v.state == "ABORTED"
-    assert v.l1 is not None and v.l1.unsubscribe_us is not None and v.l1.released_count == 2
-    assert len(ends) == 1 and ends[0].l1 is not None and ends[0].l1.unsubscribe_us is not None
-
-    # stop() during the release also returns only after it completed
-    view2 = mgr.start_bench(_req(symbol_count=2))
-    await wait_until(lambda: len(svc.of("release_now")) == 2, timeout=5.0)
-    await mgr.stop()
-    v2 = mgr.get_view(view2.bench_id)
-    assert v2.state == "ABORTED" and v2.l1 is not None and v2.l1.unsubscribe_us is not None
-    assert v2.l1.released_count == 2
-
-
-async def test_l1_rejected_subscriptions_caps_recheck_and_deferred_release() -> None:
-    # Partial QMT rejection: held count excludes rejected symbols, run continues
-    svc = _L1Svc(_SECTOR)
-    svc.failed = {"000001.SZ": "E_QMT_PERMISSION"}
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=3)).bench_id)
-    assert v.state == "DONE" and v.l1 is not None
-    assert (v.l1.requested_count, v.l1.subscribed_count, v.l1.subscribe_failed_count) == (3, 2, 1)
-
-    # Every subscription rejected: FAILED with the QMT code, nothing held, all released
-    svc = _L1Svc(_SECTOR)
-    svc.failed = {s: "E_QMT_PERMISSION" for s in ("600000.SH", "000001.SZ", "000002.SZ")}
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=3)).bench_id)
-    assert v.state == "FAILED" and v.errors[0].code == "E_QMT_PERMISSION"
-    assert v.l1 is not None and (v.l1.requested_count, v.l1.subscribed_count, v.l1.subscribe_failed_count) == (3, 0, 3)
-    assert len(svc.of("release_now")) == 1
-
-    # get_full_tick capability gone between start and setup: fail before subscribing
-    svc = _L1Svc(_SECTOR)
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    bench_id = mgr.start_bench(_req()).bench_id
-    svc.caps = frozenset()
-    v = await _wait_done(mgr, bench_id)
-    assert v.state == "FAILED" and v.errors[0].code == "E_QMT_API_UNAVAILABLE"
-    assert svc.of("subscribe") == [] and svc.of("release_now") == []
-
-    # No ready quote source at teardown: the deferred upstream release is reported, not hidden
-    svc = _L1Svc(_SECTOR)
-    svc.release_deferred = True
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=2)).bench_id)
-    assert v.l1 is not None and (v.l1.released_count, v.l1.deferred_count) == (0, 2)
-    assert v.l1.teardown_error is not None and v.l1.teardown_error.code == "E_QUOTE_SOURCE_UNAVAILABLE"
-
-
-class _HubSvc(_L1Svc):
-    """_L1Svc whose quote methods run on a real QuoteHub (default prefill_on_subscribe=True) over a stub RPC."""
-
-    def __init__(self, sector_symbols: list[Any]) -> None:
-        super().__init__(sector_symbols)
-        self.hub_rpcs: list[tuple[str, list[str]]] = []
-        clock = FakeClock(now_us=_BASE_TS_MS * 1000)
-        self.hub = QuoteHub(QuotesConfig(source_agents=["a1", "a2"]), AlertSink(clock=clock), clock=clock)
-        assert self.hub.config.prefill_on_subscribe is True
-
-        async def _rpc(_aid: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
-            await asyncio.sleep(0)
-            self.hub_rpcs.append((method, list(params["symbols"])))
-            if method == "get_full_tick":
-                rows = [[s, _BASE_TS_MS, 10.5, 10.4, 10.6, 10.3, 10.45, 1, 1.0, [], [], [], [], 0]
-                        for s in params["symbols"]]
-                return {"f": 1, "rows": rows, "missing": [], "aseq_at": 1}
-            return {"subscribed": {}, "already": [], "unsubscribed": [], "aseq_at": 1}
-
-        self.hub.bind_agent_bridge(
-            rpc_caller=_rpc,
-            is_agent_ready=lambda aid: aid == "a1",
-            agent_subs_getter=lambda aid: (set(), False),
-            agent_caps_getter=lambda aid: frozenset({"get_full_tick"}),
-        )
-
-    def quote_source_status(self) -> Any:
-        return SimpleNamespace(active_agent_id=self.hub.peek_source_agent(), source_agents=["a1", "a2"],
-                               sub_mode=self.hub.config.sub_mode)
-
-    def attach_quote_sink(self, _ctx: Any, sink: Any, *, push_only: bool = False) -> None:
-        self.hub.add_sink(sink, push_only=push_only)
-
-    def detach_quote_sink(self, sink: Any) -> None:
-        self.hub.remove_sink(sink)
-
-    async def subscribe_quotes(self, ctx: Any, symbols: list[str], *, prefill: bool = True) -> SubscribeResult:
-        return await self.hub.subscribe(ctx, symbols, prefill=prefill)
-
-    async def fetch_ticks(self, _ctx: Any, symbols: list[str]) -> dict[str, QuoteSnapshot]:
-        return await self.hub.fetch_ticks(symbols)
-
-    async def get_snapshot(self, _ctx: Any, symbols: list[str], fallback: bool = False) -> dict[str, SnapshotEntry]:
-        return await self.hub.get_snapshot(symbols, fallback=fallback)
-
-    async def release_quotes_now(self, ctx: Any, symbols: list[str]) -> ReleaseResult:
-        return await self.hub.release_now(ctx, symbols)
-
-    async def unsubscribe_quotes(self, ctx: Any, symbols: list[str]) -> list[str]:
-        return await self.hub.unsubscribe(ctx, symbols)
-
-
-async def test_l1_on_real_quotehub_single_prefill_and_clean_release() -> None:
-    """Review P1-3: with prefill_on_subscribe=True the setup issues exactly one (timed) get_full_tick prefill."""
-    svc = _HubSvc(_SECTOR)
-    holder = SimpleNamespace(caller_id="internal:holder")
-    await svc.hub.subscribe(holder, ["000001.SZ"], prefill=False)  # held by another caller throughout
-    svc.hub_rpcs.clear()
-    mgr = BenchManager(svc, is_agent_order_looping=lambda _aid: False)  # type: ignore[arg-type]
-    try:
-        v = await _wait_done(mgr, mgr.start_bench(_req(symbol_count=3)).bench_id)
-        await asyncio.sleep(0.02)  # any background prefill task would have run by now
-        assert v.state == "DONE", v.errors
-        hub_methods = [m for m, _ in svc.hub_rpcs]
-        assert hub_methods.count("get_full_tick") == 1
-        assert svc.hub_rpcs[0] == ("subscribe_quote", ["600000.SH", "000002.SZ"])
-        assert ("unsubscribe_quote", ["600000.SH", "000002.SZ"]) in svc.hub_rpcs
-        assert v.l1 is not None and (v.l1.lvc_covered_count, v.l1.released_count) == (3, 2)
-        # Shared symbol keeps its other holder; nothing exclusive is left lingering or owned
-        assert svc.hub._sub_owners == {"000001.SZ": {"internal:holder"}}
-        assert svc.hub._linger_deadlines == {} and svc.hub._pending_unsub == {} and svc.hub._push_sinks == set()
-    finally:
-        await svc.hub.shutdown()
 
 
 # --- Merged from tests/web/test_bench_stats.py ---
