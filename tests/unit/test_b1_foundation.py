@@ -24,6 +24,7 @@ from qmt_gateway.config import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.backup import (
+    BackupError,
     RESTORE_CONFIRM_PHRASE,
     create_locked_backup,
     inspect_restore_status,
@@ -663,3 +664,82 @@ def test_b1_r1_06_archived_start_rejected_and_enable_allocation_validates_owner(
         assert aa.state == "ACTIVE" and "s_safe" in reg.generation.tradable_by_account["acc_stock"]
     finally:
         db.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses fcntl F_GETFL to simulate Win32 write-handle check")
+def test_b1_01_backup_fsync_opens_writable_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """B1-01: _fsync_file must open with O_RDWR so Windows FlushFileBuffers does not raise EBADF."""
+    import errno
+    import fcntl
+
+    db_path = tmp_path / "src.db"
+    db = Database(db_path)
+    try:
+        migrate(db, node_id="1")
+    finally:
+        db.close()
+
+    real_fsync = os.fsync
+    file_fsync_count = 0
+
+    def _win32_like_fsync(fd: int) -> None:
+        nonlocal file_fsync_count
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if (flags & os.O_ACCMODE) == os.O_RDONLY:
+                raise OSError(errno.EBADF, "Bad file descriptor")
+            file_fsync_count += 1
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _win32_like_fsync)
+    res = create_locked_backup(db_path, tmp_path / "backups", tag="pre-migrate", now_us=1_700_000_600_000_000)
+    assert res.backup_path is not None and res.backup_path.is_file()
+    assert file_fsync_count >= 1
+
+
+def test_b1_02_backup_pruning_scope_and_same_dir_rejection(tmp_path: Path) -> None:
+    """B1-02: pruning only removes gateway-created backups for this DB; backup_dir == db_dir is rejected."""
+    db_dir = tmp_path / "data"
+    db_dir.mkdir()
+    db_path = db_dir / "gateway.db"
+    db = Database(db_path)
+    try:
+        migrate(db, node_id="1")
+    finally:
+        db.close()
+
+    # Config rejects backup_dir == db_dir
+    with pytest.raises(ConfigError, match="backup_dir must differ"):
+        load_config_text(
+            _minimal_yaml(f'database:\n  path: "{db_path.as_posix()}"\n  backup_dir: "{db_dir.as_posix()}"\n')
+        )
+
+    # Defense-in-depth: create_locked_backup also refuses backup_dir == db_dir and keeps live DB intact
+    with pytest.raises(BackupError, match="backup_dir must differ"):
+        create_locked_backup(db_path, db_dir, tag="eod", now_us=1_700_000_700_000_000)
+    assert db_path.is_file()
+
+    # 35 user manual-*.db files + 32 other-DB backups MUST all survive pruning!
+    bdir = tmp_path / "backups"
+    bdir.mkdir()
+    manual_files = [bdir / f"manual-{i:02d}.db" for i in range(35)]
+    for mf in manual_files:
+        mf.write_bytes(b"user-copy")
+    other_db_files = [
+        bdir / f"qgw-backup-deadbeefcafe-eod-v3-{1_700_000_000_000_000 + i}-{i:08x}.db"
+        for i in range(32)
+    ]
+    for of in other_db_files:
+        of.write_bytes(b"other-db-backup")
+
+    created: list[Path] = []
+    for i in range(32):
+        res = create_locked_backup(db_path, bdir, tag="eod", now_us=1_700_000_800_000_000 + i, retain=30)
+        assert res.backup_path is not None
+        created.append(res.backup_path)
+
+    assert all(mf.is_file() for mf in manual_files)
+    assert all(of.is_file() for of in other_db_files)
+    surviving_ours = [p for p in created if p.is_file()]
+    assert len(surviving_ours) == 30
