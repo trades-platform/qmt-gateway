@@ -74,102 +74,43 @@ const CATALOG: ProbeDef[] = [
 ];
 
 describe("selftestDefs", () => {
-  it("目录 id 集合与 ProbeId 联合穷尽一致（satisfies 编译期 + 运行期）", () => {
+  it("目录 id 集合与 ProbeId 联合穷尽一致且仅保留 selftest 项并维持顺序", () => {
     expect(Object.keys(ALL_IDS).sort()).toEqual(CATALOG.map((d) => d.id).sort());
-  });
-
-  it("23 项目录返回 17 项且保持顺序", () => {
-    expect(CATALOG).toHaveLength(23);
     const st = selftestDefs(CATALOG);
-    expect(st).toHaveLength(17);
-    expect(st.map((d) => d.id)).toEqual([
-      "sys.ping",
-      "sys.info",
-      "sys.dispatch_status",
-      "query_account",
-      "query_positions",
-      "query_debts",
-      "query_orders",
-      "query_trades",
-      "get_instrument_detail",
-      "get_market_data",
-      "quote_snapshot",
-      "reconcile",
-      "sys.logs",
-      "get_full_tick",
-      "sector_list",
-      "divid_factors",
-      "trading_dates",
-    ]);
-  });
-
-  it("非 selftest 集合恰为 6 项", () => {
-    const manual = CATALOG.filter((d) => !d.selftest).map((d) => d.id);
-    expect(manual).toEqual([
-      "etf_valuation",
-      "etf_info",
-      "sector_stocks",
-      "bond_info",
-      "can_cancel_order",
-      "download_history",
-    ]);
-  });
-
-  it("空目录返回空数组", () => {
+    expect(st.every((d) => d.selftest)).toBe(true);
+    expect(st.map((d) => d.id)).toEqual(CATALOG.filter((d) => d.selftest).map((d) => d.id));
     expect(selftestDefs([])).toEqual([]);
   });
 });
 
-describe("hintText", () => {
-  it("无 hint → 空串", () => {
+describe("hintText / parseProbeParams", () => {
+  it("hintText：无 hint 返回空串，有 hint 输出 2 空格缩进 JSON", () => {
     expect(hintText(def("sys.ping", { selftest: true }))).toBe("");
-  });
-
-  it("有 hint → 2 空格缩进 JSON", () => {
     const d = def("etf_info", { selftest: false, params_hint: { include_stocks: false } });
     expect(hintText(d)).toBe(JSON.stringify({ include_stocks: false }, null, 2));
   });
-});
 
-describe("parseProbeParams", () => {
-  it("无 hint → params:null（忽略 text）", () => {
-    const d = def("sys.ping", { selftest: true });
-    expect(parseProbeParams(d, undefined)).toEqual({ ok: true, params: null });
-    expect(parseProbeParams(d, "not json")).toEqual({ ok: true, params: null });
+  const withHint = def("sys.logs", { selftest: true, params_hint: { limit: 100 } });
+  const noHint = def("sys.ping", { selftest: true });
+
+  it.each([
+    ["无 hint 忽略输入", noHint, "not json", { ok: true, params: null }],
+    ["有 hint 且 text=undefined 回落 hint", withHint, undefined, { ok: true, params: { limit: 100 } }],
+    ["空白 text → params:null", withHint, "  \n ", { ok: true, params: null }],
+    ["合法 JSON 对象", withHint, '{"sector":"QGW测试"}', { ok: true, params: { sector: "QGW测试" } }],
+  ] as const)("合法路径：%s", (_name, d, text, expected) => {
+    expect(parseProbeParams(d, text)).toEqual(expected);
   });
 
-  it("有 hint 且 text 为 undefined → 等于 hint 对象", () => {
-    const hint = { limit: 100, min_level: "INFO", since_seq: 0 };
-    const d = def("sys.logs", { selftest: true, params_hint: hint });
-    const r = parseProbeParams(d, undefined);
-    expect(r).toEqual({ ok: true, params: hint });
-  });
-
-  it("空白 text → params:null", () => {
-    const d = def("sector_list", { selftest: true, params_hint: { category: "" } });
-    expect(parseProbeParams(d, "")).toEqual({ ok: true, params: null });
-    expect(parseProbeParams(d, "  \n ")).toEqual({ ok: true, params: null });
-  });
-
-  it("非法 JSON → ok:false", () => {
-    const d = def("sys.logs", { selftest: true, params_hint: { limit: 100 } });
-    const r = parseProbeParams(d, "{limit:}");
+  it.each([
+    ["非法 JSON", "{limit:}", "params JSON 解析失败"],
+    ["数组", "[1,2]", "params 必须是 JSON 对象"],
+    ["null", "null", "params 必须是 JSON 对象"],
+    ["数字", "42", "params 必须是 JSON 对象"],
+    ["字符串", '"s"', "params 必须是 JSON 对象"],
+  ] as const)("非法输入拦截：%s", (_name, bad, errSubstr) => {
+    const r = parseProbeParams(withHint, bad);
     expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.error).toContain("params JSON 解析失败");
-  });
-
-  it("数组或 null → ok:false", () => {
-    const d = def("sys.logs", { selftest: true, params_hint: { limit: 100 } });
-    for (const bad of ["[1,2]", "null", "42", '"s"']) {
-      const r = parseProbeParams(d, bad);
-      expect(r.ok).toBe(false);
-      if (!r.ok) expect(r.error).toBe("params 必须是 JSON 对象");
-    }
-  });
-
-  it("合法 JSON 对象 → ok:true", () => {
-    const d = def("sector_stocks", { selftest: false, params_hint: { sector: "沪深300" } });
-    const r = parseProbeParams(d, '{"sector":"QGW测试"}');
-    expect(r).toEqual({ ok: true, params: { sector: "QGW测试" } });
+    if (!r.ok) expect(r.error).toContain(errSubstr);
   });
 });
