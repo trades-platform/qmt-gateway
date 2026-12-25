@@ -467,3 +467,63 @@ async def test_create_fee_schedule_redo_preserves_name_and_replay_digest(tmp_pat
     finally:
         await svc_r.stop(0.2)
 
+
+@pytest.mark.asyncio
+async def test_restore_redo_account_fees_and_enable_without_fee_ver(tmp_path: Path) -> None:
+    """Restore REDO replays update_account_fees then alloc_enable (no fee_ver) cleanly and stays idempotent."""
+    db_src = tmp_path / "af_redo_src.db"
+    bkp_dir = tmp_path / "bkp_af_redo"
+    req_fee = "op-acct-fees-redo"
+    req_en = "op-alloc-en-nofv"
+    tiers = {
+        "stock": {"commission_ppm": 150, "min_commission_e4": 50_000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+        "fund": {"commission_ppm": 60, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+        "bond": {"commission_ppm": 40, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+    }
+
+    svc = await GatewayService.start(_make_cfg(db_src, bkp_dir), clock=_clock_at(10, 0, day=22), run_ticker=False)
+    try:
+        bkp = create_locked_backup(db_src, bkp_dir, tag="eod", now_us=_clock_at(10, 0, day=22).now_us())
+        assert bkp.backup_path is not None and bkp.backup_id is not None
+
+        orig_fee = svc.update_account_fees_web(
+            "acc_a", tiers=tiers, expected_rev=0, request_id=req_fee, actor="op", note="pre-enable"
+        )
+        orig_en = svc.alloc_lifecycle_web(
+            "acc_a",
+            op="enable",
+            payload={"request_id": req_en, "owners": [], "account_day": "20261222"},
+            actor="op",
+        )
+        assert orig_en["fees"] == {"rev": 1, "source": "OPERATOR"}
+        restored = tmp_path / "af_redo_restored.db"
+        restored.write_bytes(bkp.backup_path.read_bytes())
+        bid = bkp.backup_id
+    finally:
+        await svc.stop(0.2)
+
+    svc_r = await GatewayService.start(_make_cfg(restored, bkp_dir), clock=_clock_at(10, 5, day=22), run_ticker=False)
+    try:
+        r1 = svc_r.resolve_restore_item(f"OP:{req_fee}", action="REDO", actor="op", batch_id=bid)
+        assert r1["state"] == "REDONE"
+        r2 = svc_r.resolve_restore_item(f"OP:{req_en}", action="REDO", actor="op", batch_id=bid)
+        assert r2["state"] == "REDONE"
+
+        fees_view = svc_r.get_account_fees_web("acc_a")
+        assert fees_view["configured"] is True and fees_view["rev"] == 1 and fees_view["source"] == "OPERATOR"
+        for k in ("stock", "fund", "bond"):
+            for f, v in tiers[k].items():
+                assert fees_view["tiers"][k][f] == v
+
+        # Replay same request_id must NOT insert a new rev
+        rep = svc_r.update_account_fees_web(
+            "acc_a", tiers=tiers, expected_rev=0, request_id=req_fee, actor="op", note="pre-enable"
+        )
+        assert rep["rev"] == orig_fee["rev"] == 1
+        max_rev = int(
+            svc_r._app.db.conn.execute("SELECT MAX(rev) FROM account_fee_revs WHERE account_id = 'acc_a'").fetchone()[0]
+        )
+        assert max_rev == 1
+    finally:
+        await svc_r.stop(0.2)
+

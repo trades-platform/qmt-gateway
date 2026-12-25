@@ -580,8 +580,9 @@ Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程
 - `GET /api/v1/strategies/{sid}/config/revisions`：历史与差异；`POST …/config/rollback`：回滚；`POST …/config/apply`、`…/config/apply/cancel`：外部策略应用配置；取消进行中的切换（外部 `apply` 与托管 `switch_wait` 共用）
 - `PUT /api/v1/strategies/{sid}/limits`、`PUT …/auto-restore`：立即生效
 - `POST /api/v1/strategies/{sid}/credentials`、`POST …/credentials/revoke`：签发、更换与吊销；`POST …/archive|unarchive`
-- `GET /api/v1/accounts/{acc}/allocations/config/revisions`：分账参数与费率历史
-- `POST /api/v1/accounts/{acc}/allocations/enable|disable|cancel-transition`、`PUT …/allocations/config`、`POST …/allocations/owners`、`POST …/allocations/owners/{sid}/retire|reactivate`：共享启停、分账参数与费率、成员
+- `GET|PUT /api/v1/accounts/{acc}/fees`：读取与保存账户三档费率（`stock`/`fund`/`bond`，未启用共享亦可预配）
+- `GET /api/v1/accounts/{acc}/allocations/config/revisions`：分账参数历史
+- `POST /api/v1/accounts/{acc}/allocations/enable|disable|cancel-transition`、`PUT …/allocations/config`、`POST …/allocations/owners`、`POST …/allocations/owners/{sid}/retire|reactivate`：共享启停、分账参数、成员（`fee_ver` 已废弃为可选兼容项；`GET|POST /api/v1/fee-schedules` 保留为 deprecated）
 
 每类资源使用自己的版本号，互不影响；不一致返回 `409 E_CONFLICT{stale_rev, resource}`：
 
@@ -592,7 +593,8 @@ Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程
 | 限额 | `expected_limits_version` ↔ `strategy_limits.version` |
 | 自动恢复 | `expected_auto_restore_version` ↔ `auto_restore_version` |
 | 口令 | `expected_credential_version` ↔ `strategy_credentials.version` |
-| 分账参数与费率 | `expected_alloc_config_rev` ↔ `alloc_accounts.config_rev` |
+| 账户分档费率 | `expected_rev` ↔ `MAX(account_fee_revs.rev)`（未配置为 0） |
+| 分账参数 | `expected_alloc_config_rev` ↔ `alloc_accounts.config_rev` |
 | 共享成员、退役、启用与停用 | `expected_members_version` ↔ `alloc_accounts.members_version` |
 
 - 更新一律写成 `UPDATE … SET version = version + 1 WHERE … AND version = ?` 并检查命中 1 行。

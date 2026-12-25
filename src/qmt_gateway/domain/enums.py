@@ -56,6 +56,12 @@ class InstrumentClass(StrEnum):
     CB = "CB"
 
 
+class FeeClass(StrEnum):
+    STOCK = "STOCK"
+    FUND = "FUND"
+    BOND = "BOND"
+
+
 class OrderState(StrEnum):
     SUBMITTING = "SUBMITTING"
     SUBMITTED = "SUBMITTED"

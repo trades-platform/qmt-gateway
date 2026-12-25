@@ -217,18 +217,6 @@ export interface StrategyInitialAllocationInput {
   holdings: StrategyInitialHoldingInput[];
 }
 
-export interface FeeScheduleView {
-  fee_ver: number;
-  name?: string | null;
-  params: {
-    commission_ppm: number;
-    min_commission_e4: number;
-    stamp_duty_ppm: number;
-    transfer_fee_ppm: number;
-  };
-  created_us?: number;
-}
-
 /** 每次按钮点击生成全新 UUID 作为 request_id（§7.2）。 */
 export function newRequestId(prefix = "web"): string {
   const c = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
@@ -434,17 +422,6 @@ export const strategiesApi = {
 
   unarchive: (sid: string, body: { actor: string }) =>
     request<Record<string, unknown>>("POST", `/strategies/${encodeURIComponent(sid)}/unarchive`, body).then((r) => r.data),
-
-  listFeeSchedules: (signal?: AbortSignal) =>
-    request<{ items: FeeScheduleView[] }>("GET", "/fee-schedules", undefined, signal).then((r) => r.data),
-
-  createFeeSchedule: (body: {
-    commission_ppm: number;
-    min_commission_e4: number;
-    stamp_duty_ppm: number;
-    transfer_fee_ppm: number;
-    name?: string | null;
-  }) => request<FeeScheduleView>("POST", "/fee-schedules", body).then((r) => r.data),
 
   logs: (
     sid: string,

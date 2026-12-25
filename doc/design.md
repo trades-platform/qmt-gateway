@@ -2797,11 +2797,13 @@ class GatewayService:
     def revoke_strategy_credential_web(self, sid: str, *, expected_credential_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 吊销外部口令（v3）
     def archive_strategy_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 归档策略（v3）
     def unarchive_strategy_web(self, sid: str, *, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消归档策略（v3）
-    def list_fee_schedules_web(self) -> list[dict[str, Any]]: ...  # 费率模板列表（v3）
-    def create_fee_schedule_web(self, *, commission_ppm: int = 250, min_commission_e4: int = 50_000, stamp_duty_ppm: int = 500, transfer_fee_ppm: int = 10, name: str | None = None, request_id: str | None = None, actor: str = "web:operator") -> dict[str, Any]: ...  # 创建费率模板（v3）
+    def list_fee_schedules_web(self) -> list[dict[str, Any]]: ...  # 费率模板列表（deprecated，兼容保留）
+    def create_fee_schedule_web(self, *, commission_ppm: int = 250, min_commission_e4: int = 50_000, stamp_duty_ppm: int = 500, transfer_fee_ppm: int = 10, name: str | None = None, request_id: str | None = None, actor: str = "web:operator") -> dict[str, Any]: ...  # 创建费率模板（deprecated，兼容与重放保留）
+    def get_account_fees_web(self, account_id: str) -> dict[str, Any]: ...  # 账户三档费率与历史视图
+    def update_account_fees_web(self, account_id: str, *, tiers: Mapping[str, Any], expected_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 保存账户三档费率（CAS）
     def get_account_allocations_web(self, account_id: str) -> dict[str, Any]: ...  # 账户分账与浮盈视图（v3）
     def list_alloc_config_revisions_web(self, account_id: str) -> list[dict[str, Any]]: ...  # 分账配置历史（v3）
-    def update_alloc_config_web(self, account_id: str, *, alloc_cfg: dict[str, Any], fee_ver: int, expected_alloc_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 更新分账参数与费率（v3）
+    def update_alloc_config_web(self, account_id: str, *, alloc_cfg: dict[str, Any], fee_ver: int | None = None, expected_alloc_config_rev: int, request_id: str, actor: str, note: str | None = None) -> dict[str, Any]: ...  # 更新分账参数（fee_ver 已废弃为可选兼容项）
     async def alloc_transfer_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账资金/持仓划拨（v3）
     async def alloc_adjust_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账人工调整（v3）
     async def alloc_corp_action_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]: ...  # 分账公司行为（v3）

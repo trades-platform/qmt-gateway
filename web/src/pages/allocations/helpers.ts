@@ -1,13 +1,15 @@
 /* 共享账户分账前端纯函数辅助：元↔e4 精确转换、担保比解析、预检与告警文案、正向认领汇总、批量划拨计划。 */
 
 import type {
+  AccountFeeTiersInput,
+  AccountFeeTiersView,
   AllocCreditSummaryView,
   AllocOwnerView,
   AllocUnassignedPosView,
   CreditDeviationAlertView,
   CreditThresholdsView,
+  FeeTierParamsInput,
 } from "../../api/allocations";
-import type { FeeScheduleView } from "../../api/strategies";
 import { fmtE4 } from "../../lib/format";
 import { formatStrategyLabel } from "../strategies/helpers";
 
@@ -125,6 +127,7 @@ export function precheckWarningLabel(code: string): string {
   if (code === "SLO_PRESENT") return "账户当前存在融券负债（仅作提醒；共享分账仅支持融资与担保品交易，融券类委托将被拒绝）";
   if (code === "FIN_QUOTA_UNKNOWN") return "券商未返回剩余可融额度，可新增融资金额已按 0 保守计算";
   if (code === "MAINT_BELOW_R_MIN") return "账户当前维持担保比例已低于所设最低值，启用后将暂停买入、继续放行卖出与还款";
+  if (code === "FEE_DEFAULTED") return "该账户尚未核对费率，启用后将按系统默认分档费率记账，建议先核对账户费率";
   return code;
 }
 
@@ -201,14 +204,84 @@ export function ppmToWanLabel(ppm: number): string {
   return `万${intPart}.${fracStr}`;
 }
 
-/** 格式化费率模板下拉展示文案。 */
-export function formatFeeScheduleOption(fs: FeeScheduleView): string {
-  const detail = `佣金 ${ppmToWanLabel(fs.params.commission_ppm)} / 最低 ${e4ToYuanInput(fs.params.min_commission_e4)}元 / 印花税 ${ppmToWanLabel(fs.params.stamp_duty_ppm)} / 过户费 ${ppmToWanLabel(fs.params.transfer_fee_ppm)}`;
-  const trimmedName = fs.name?.trim();
-  if (trimmedName) {
-    return `${trimmedName}（模板 ${fs.fee_ver}：${detail}）`;
+/** ppm 整数 → 可编辑万分之字符串（250→"2.5"，10→"0.1"，500→"5"，0→"0"）。 */
+export function ppmToWanInput(ppm: number): string {
+  if (!Number.isSafeInteger(ppm) || ppm < 0) return "";
+  const intPart = Math.trunc(ppm / 100);
+  const frac = ppm % 100;
+  if (frac === 0) return String(intPart);
+  return `${intPart}.${String(frac).padStart(2, "0").replace(/0+$/, "")}`;
+}
+
+export interface FeeTierFormRow {
+  commWan: string;
+  minCommYuan: string;
+  stampWan: string;
+  xferWan: string;
+}
+
+export type FeeTierKey = "stock" | "fund" | "bond";
+export type AccountFeeTiersForm = Record<FeeTierKey, FeeTierFormRow>;
+
+const MAX_FEE_PPM = 100_000;
+
+export function tiersViewToForm(tiers: AccountFeeTiersView): AccountFeeTiersForm {
+  const toRow = (t: FeeTierParamsInput): FeeTierFormRow => ({
+    commWan: ppmToWanInput(t.commission_ppm),
+    minCommYuan: e4ToYuanInput(t.min_commission_e4),
+    stampWan: ppmToWanInput(t.stamp_duty_ppm),
+    xferWan: ppmToWanInput(t.transfer_fee_ppm),
+  });
+  return {
+    stock: toRow(tiers.stock),
+    fund: toRow(tiers.fund),
+    bond: toRow(tiers.bond),
+  };
+}
+
+export function parseAccountFeeTiersForm(
+  form: AccountFeeTiersForm,
+): { tiers: AccountFeeTiersInput | null; errors: Partial<Record<FeeTierKey, string>> } {
+  const errors: Partial<Record<FeeTierKey, string>> = {};
+  const parsed: Partial<Record<FeeTierKey, FeeTierParamsInput>> = {};
+  for (const key of ["stock", "fund", "bond"] as const) {
+    const row = form[key];
+    const comm = wanToPpm(row.commWan);
+    const minC = yuanToE4(row.minCommYuan);
+    const stamp = wanToPpm(row.stampWan);
+    const xfer = wanToPpm(row.xferWan);
+    if (comm === null || comm > MAX_FEE_PPM) {
+      errors[key] = "佣金须为 0 至 1000 之间的万分比（最多 2 位小数）";
+    } else if (minC === null) {
+      errors[key] = "最低佣金须为非负金额（元，最多 4 位小数）";
+    } else if (stamp === null || stamp > MAX_FEE_PPM) {
+      errors[key] = "印花税须为 0 至 1000 之间的万分比（最多 2 位小数）";
+    } else if (xfer === null || xfer > MAX_FEE_PPM) {
+      errors[key] = "过户费须为 0 至 1000 之间的万分比（最多 2 位小数）";
+    } else {
+      parsed[key] = {
+        commission_ppm: comm,
+        min_commission_e4: minC,
+        stamp_duty_ppm: stamp,
+        transfer_fee_ppm: xfer,
+      };
+    }
   }
-  return `模板 ${fs.fee_ver}（${detail}）`;
+  if (Object.keys(errors).length > 0) {
+    return { tiers: null, errors };
+  }
+  return {
+    tiers: {
+      stock: parsed.stock!,
+      fund: parsed.fund!,
+      bond: parsed.bond!,
+    },
+    errors,
+  };
+}
+
+export function formatFeeTierSummary(t: FeeTierParamsInput): string {
+  return `佣金 ${ppmToWanLabel(t.commission_ppm)} / 最低 ${e4ToYuanInput(t.min_commission_e4)}元 / 印花 ${ppmToWanLabel(t.stamp_duty_ppm)} / 过户 ${ppmToWanLabel(t.transfer_fee_ppm)}`;
 }
 
 /** e4 安全整数 → 可编辑元字符串（纯整数运算，去尾零）。 */

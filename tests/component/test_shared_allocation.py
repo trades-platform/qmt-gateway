@@ -28,7 +28,9 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import (
     E_ALLOC_CASH,
+    E_CONFLICT,
     E_INVALID_PARAM,
+    E_NOT_FOUND,
     E_RISK_MARGIN_RATIO,
     STATUS_CANCELED,
     STATUS_JUNK,
@@ -44,7 +46,7 @@ from qmt_gateway.core.allocation import (
 )
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.credit_snapshot import build_credit_read_snapshot
-from qmt_gateway.core.strategy_registry import FeeSchedule, StrategyRevConfig
+from qmt_gateway.core.strategy_registry import AllocConfig, FeeSchedule, StrategyRevConfig
 from qmt_gateway.core.takeover import TakeoverConfirmRequest
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
@@ -1510,6 +1512,184 @@ def test_restore_redo_create_strategy_with_initial_allocations_idempotent(tmp_pa
         assert own_after is not None and own_after.cash_e4 == 1_250_000_000
         pos_after = app.allocation.get_pos("acc_stock", "s_redo_1", "600519.SH")
         assert pos_after is not None and pos_after.total_qty == 300
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
+        app.db.close()
+
+
+@pytest.mark.asyncio
+async def test_enable_fee_ver_matrix_rollback_and_credit_direct_repay_fee(tmp_path: Path) -> None:
+    """Cover all 5 enable fee_ver combinations, rollback with zero leftover rev, and CREDIT DIRECT_REPAY fee."""
+    custom_tiers = {
+        "stock": {"commission_ppm": 150, "min_commission_e4": 50_000, "stamp_duty_ppm": 500, "transfer_fee_ppm": 10},
+        "fund": {"commission_ppm": 50, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+        "bond": {"commission_ppm": 50, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
+    }
+
+    for idx, (preconfig, mode) in enumerate(
+        [
+            (False, "none"),
+            (True, "none"),
+            (False, "legacy"),
+            (True, "matching"),
+            (True, "mismatch"),
+        ],
+        start=1,
+    ):
+        app_i, clock_i, _svc_i = _make_v2_env(tmp_path / f"case_{idx}")
+        try:
+            reg = app_i.strategy_registry
+            fs_other = reg.get_or_create_fee_schedule(commission_ppm=180)
+            pre_snap = None
+            if preconfig:
+                pre_snap = reg.update_account_fees(
+                    "acc_stock", tiers=custom_tiers, expected_rev=0, request_id=f"pre-{idx}", actor="op"
+                )
+            if mode == "none":
+                req_fv = None
+            elif mode == "legacy":
+                req_fv = fs_other.fee_ver
+            elif mode == "matching":
+                assert pre_snap is not None
+                req_fv = pre_snap.stock_fee_ver
+            else:
+                req_fv = fs_other.fee_ver
+
+            if mode == "mismatch":
+                with pytest.raises(GatewayError) as exc:
+                    reg.enable_allocation(
+                        "acc_stock",
+                        owners=["s1"],
+                        alloc_cfg=AllocConfig(),
+                        fee_ver=req_fv,
+                        account_day=clock_i.trading_day(),
+                        request_id=f"en-{idx}",
+                        actor="op",
+                    )
+                assert exc.value.code == E_CONFLICT and exc.value.data == {"reason": "fee_ver_deprecated"}
+            else:
+                aa = reg.enable_allocation(
+                    "acc_stock",
+                    owners=["s1"],
+                    alloc_cfg=AllocConfig(),
+                    fee_ver=req_fv,
+                    account_day=clock_i.trading_day(),
+                    request_id=f"en-{idx}",
+                    actor="op",
+                )
+                assert aa.fees is not None
+                if mode == "none" and not preconfig:
+                    assert aa.fees.source == "DEFAULT" and aa.fees.stock_fee_ver != aa.fees.fund_fee_ver
+                elif mode == "legacy":
+                    assert aa.fees.source == "LEGACY"
+                    assert aa.fees.stock_fee_ver == aa.fees.fund_fee_ver == aa.fees.bond_fee_ver == req_fv
+                else:
+                    assert pre_snap is not None
+                    assert aa.fees.rev == pre_snap.rev and aa.fees.source == "OPERATOR"
+        finally:
+            app_i.db.close()
+
+    # Dangling fee_ver -> E_NOT_FOUND; rollback on enable failure leaves ZERO account_fee_revs; CREDIT DIRECT_REPAY
+    app, clock, svc = _make_v2_env(tmp_path / "rb_credit")
+    try:
+        reg = app.strategy_registry
+        with pytest.raises(GatewayError) as e_nf:
+            reg.enable_allocation(
+                "acc_stock",
+                owners=["s1"],
+                alloc_cfg=AllocConfig(),
+                fee_ver=9999,
+                account_day=clock.trading_day(),
+                request_id="en-dangling",
+                actor="op",
+            )
+        assert e_nf.value.code == E_NOT_FOUND
+
+        with pytest.raises(GatewayError):
+            reg.enable_allocation(
+                "acc_stock",
+                owners=["missing_owner"],
+                alloc_cfg=AllocConfig(),
+                account_day=clock.trading_day(),
+                request_id="en-fail-rb",
+                actor="op",
+            )
+        cnt = int(
+            app.db.conn.execute("SELECT COUNT(*) FROM account_fee_revs WHERE account_id = 'acc_stock'").fetchone()[0]
+        )
+        assert cnt == 0
+
+        # CREDIT DIRECT_REPAY: empty symbol resolves to stock_fee_ver, fee_e4 == 0, self-audit passes
+        _seed_credit_snapshot(
+            app,
+            clock,
+            account_id="acc_credit",
+            available_cash_e4=1_000_000_000,
+            total_asset_e4=30_000_000_000,
+            total_debt_e4=15_000_000_000,
+            fin_debt_e4=15_000_000_000,
+        )
+        c_snap = reg.update_account_fees(
+            "acc_credit", tiers=custom_tiers, expected_rev=0, request_id="c-fee-1", actor="op"
+        )
+        assert c_snap.stock_fee_ver != c_snap.fund_fee_ver
+        en_c = svc.alloc_lifecycle_web(
+            "acc_credit",
+            op="enable",
+            payload={"request_id": "en-c-repay", "owners": ["s1"]},
+            actor="op",
+        )
+        assert en_c["fees"] == {"rev": 1, "source": "OPERATOR"}
+        app.allocation.adjust_ledger(
+            "acc_credit",
+            owner="s1",
+            debt_delta_e4=500_000_000,
+            request_id="seed-debt",
+            actor="op",
+            note="seed fin debt",
+            snap=app.cache.build_physical_snapshot("acc_credit"),
+            has_open_orders=False,
+        )
+        r32 = app.oms.place_order(
+            _caller("s1", "acc_credit"),
+            PlaceOrderCmd(
+                strategy_id="s1",
+                client_order_id="dr-32-1",
+                account_id="acc_credit",
+                symbol="",
+                biz=OrderBiz.DIRECT_REPAY,
+                price_type=PriceType.LIMIT,
+                price_e4=0,
+                qty=None,
+                amount_e4=200_000_000,
+                takeover_id="tk-s1",
+            ),
+        )
+        assert r32.order.reject_code is None
+        o32 = app.oms.orders[r32.order.order_uid]
+        assert o32.fee_ver == c_snap.stock_fee_ver
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                app.router.get("acc_credit"),
+                BrokerOrderDTO(
+                    broker_account_id="9990001",
+                    order_sys_id="DR-1",
+                    exchange="NA",
+                    symbol="",
+                    status=STATUS_SUCCEEDED,
+                    traded_volume=0,
+                    remark=o32.broker_tag,
+                ),
+                ObsKey(1, 50, 0),
+                source="CALLBACK",
+            )
+        fee_32 = int(
+            app.db.conn.execute(
+                "SELECT fee_e4 FROM alloc_order_posted WHERE order_uid = ?", (o32.order_uid,)
+            ).fetchone()[0]
+        )
+        assert fee_32 == 0
         assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
     finally:
         app.db.close()

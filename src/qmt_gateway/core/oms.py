@@ -79,6 +79,7 @@ from qmt_gateway.domain.models import (
     TradeReport,
 )
 from qmt_gateway.domain.money import e4_to_float, float_to_e4
+from qmt_gateway.domain.symbols import match_fee_class
 from qmt_gateway.domain.state_machine import (
     STATUS_MAP,
     BrokerOrderObs,
@@ -611,6 +612,7 @@ class OMS:
         # Re-verify ownership, switch barrier, takeover gate, workbench prohibition, and shared readiness
         # inside this synchronous segment (prevents preflight-to-place races, §5.1, §6.1, §9.4).
         order_fee_ver: int | None = None
+        fee_class_unknown = False
         if self.strategy_registry is not None:
             gen = self.strategy_registry.generation
             st_snap = gen.strategies.get(norm.strategy_id)
@@ -680,7 +682,10 @@ class OMS:
                                 f"shared account {acct.account_id} account_day={aa.account_day} != today={tday}",
                                 data={"reason": "account_day_pending"},
                             )
-                        order_fee_ver = aa.fee_ver
+                        order_fee_ver = aa.resolve_order_fee_ver(norm.biz, norm.symbol)
+                        fee_class_unknown = (
+                            norm.biz is not OrderBiz.DIRECT_REPAY and match_fee_class(norm.symbol) is None
+                        )
                     else:
                         if norm.price_type is not PriceType.LIMIT or norm.biz not in (OrderBiz.BUY, OrderBiz.SELL):
                             raise GatewayError(
@@ -702,7 +707,8 @@ class OMS:
                                 f"shared account {acct.account_id} physical snapshot is missing or stale",
                                 data={"reason": "snapshot_stale"},
                             )
-                        order_fee_ver = aa.fee_ver
+                        order_fee_ver = aa.resolve_order_fee_ver(norm.biz, norm.symbol)
+                        fee_class_unknown = match_fee_class(norm.symbol) is None
                 elif aa.state == "DISABLED":
                     owner_snap = aa.owners.get(norm.strategy_id)
                     if owner_snap is not None and owner_snap.trade_suspended:
@@ -795,6 +801,22 @@ class OMS:
                 agent_params = self._build_agent_place_params(acct, order, agent_symbol=norm.agent_symbol)
                 uow.after_commit_state(lambda: self._on_place_committed_state(order, link, req_id))
                 uow.after_commit_io(lambda: self._dispatch_place_to_agent(order, link, req_id, agent_params))
+                if fee_class_unknown and self.allocation is not None:
+                    alloc_ref = self.allocation
+                    acc_id_ref, sym_ref, uid_ref = acct.account_id, order.symbol, order.order_uid
+                    uow.after_commit_io(
+                        lambda: alloc_ref._emit_throttled_alert(
+                            account_id=acc_id_ref,
+                            code="ALLOC_FEE_CLASS_UNKNOWN",
+                            dimension=sym_ref,
+                            level="WARNING",
+                            msg=(
+                                f"shared account {acc_id_ref} symbol {sym_ref} has unknown fee class; "
+                                "defaulted to STOCK"
+                            ),
+                            data={"account_id": acc_id_ref, "symbol": sym_ref, "order_uid": uid_ref},
+                        )
+                    )
             else:
                 order = Order(
                     order_uid=0,

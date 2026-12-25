@@ -1,7 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import type { AccountAllocationsResp, AllocOwnerView, AllocPrecheckResp } from "../../api/allocations";
+import type { AccountAllocationsResp, AccountFeesResp, AllocOwnerView, AllocPrecheckResp } from "../../api/allocations";
+import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
 import {
@@ -13,15 +14,18 @@ import {
   computeTotalCostE4,
   e4ToYuanInput,
   executeBatchTransfers,
-  formatFeeScheduleOption,
   maintRatioLabel,
   maintRatioTone,
+  parseAccountFeeTiersForm,
   pctToBp,
+  ppmToWanInput,
   ppmToWanLabel,
+  precheckWarningLabel,
   resolveCreditThresholds,
   signedYuanToE4,
   summarizeUnassignedPositions,
   sumPositiveOwnerCashE4,
+  tiersViewToForm,
   wanToPpm,
   yuanToE4,
 } from "./helpers";
@@ -115,12 +119,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         selectedAcc="acc_s"
         onSelectAcc={NOOP}
         data={SAMPLE_ALLOC}
-        feeSchedules={[
-          {
-            fee_ver: 1,
-            params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
-          },
-        ]}
         safeMode={false}
         loading={false}
         error={null}
@@ -163,7 +161,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
           selectedAcc={disabledData.account_id}
           onSelectAcc={NOOP}
           data={disabledData}
-          feeSchedules={[]}
           safeMode={false}
           loading={false}
           error={null}
@@ -232,7 +229,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         accountId="acc_credit"
         kind="enable"
         alloc={disabledCredit}
-        feeSchedules={[]}
         strategies={[
           {
             sid: "s1",
@@ -307,7 +303,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         accountId="acc_stock"
         kind="enable"
         alloc={disabledStock}
-        feeSchedules={[]}
         strategies={[]}
         onClose={NOOP}
         onDone={NOOP}
@@ -392,7 +387,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         selectedAcc="acc_credit"
         onSelectAcc={NOOP}
         data={creditAlloc}
-        feeSchedules={[]}
         safeMode={false}
         loading={false}
         error={null}
@@ -421,7 +415,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         accountId="acc_credit"
         kind="update_config"
         alloc={creditAlloc}
-        feeSchedules={[]}
         onClose={NOOP}
         onDone={NOOP}
       />,
@@ -436,7 +429,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         accountId="acc_credit"
         kind="disable"
         alloc={creditAlloc}
-        feeSchedules={[]}
         onClose={NOOP}
         onDone={NOOP}
       />,
@@ -450,7 +442,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         accountId="acc_credit"
         kind="adjust"
         alloc={creditAlloc}
-        feeSchedules={[]}
         onClose={NOOP}
         onDone={NOOP}
       />,
@@ -480,15 +471,9 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(maintRatioLabel(13999, { r_min_bp: 14000, warn_bp: 15500 })).toBe("低于最低担保比（暂停买入）");
     expect(computeTotalCostE4(100_000, 400)).toBe(40_000_000);
     expect(computePositionMarketValueE4(600, 120_000)).toBe(72_000_000);
-
-    const fs = {
-      fee_ver: 1,
-      params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
-    };
-    expect(formatFeeScheduleOption(fs)).toBe("模板 1（佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）");
-    expect(formatFeeScheduleOption({ ...fs, name: "华泰万2.5" })).toBe(
-      "华泰万2.5（模板 1：佣金 万2.5 / 最低 5元 / 印花税 万5 / 过户费 万0.1）",
-    );
+    expect(ppmToWanInput(250)).toBe("2.5");
+    expect(ppmToWanInput(10)).toBe("0.1");
+    expect(precheckWarningLabel("FEE_DEFAULTED")).toContain("核对");
     expect(summarizeUnassignedPositions(SAMPLE_ALLOC.unassigned!.positions).totalMarketValueE4).toBe(72_000_000);
     expect(sumPositiveOwnerCashE4(SAMPLE_ALLOC.owners)).toBe(500_000_000);
     expect(buildOwnerSelectOptions(SAMPLE_ALLOC.owners).map((o) => o.value)).toEqual(["UNASSIGNED", "s1", "s2"]);
@@ -516,32 +501,147 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(calls).toEqual(["s1:r-s1", "s3:r-s3"]);
   });
 
-  it("未归属余量下的持仓列表渲染折叠按钮且顶部展示费率模板名称", () => {
-    const html = renderToStaticMarkup(
+  it("未启用账户保留账户费率入口、启用弹窗无费率下拉、默认/旧版横幅展示及三档表单换算", () => {
+    const defaultFees: AccountFeesResp = {
+      account_id: "acc1",
+      account_type: "STOCK",
+      configured: false,
+      rev: 0,
+      source: "DEFAULT",
+      tiers: {
+        stock: { fee_ver: null, commission_ppm: 250, min_commission_e4: 50_000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
+        fund: { fee_ver: null, commission_ppm: 250, min_commission_e4: 50_000, stamp_duty_ppm: 0, transfer_fee_ppm: 0 },
+        bond: { fee_ver: null, commission_ppm: 250, min_commission_e4: 50_000, stamp_duty_ppm: 0, transfer_fee_ppm: 0 },
+      },
+      actor: null,
+      note: null,
+      created_us: null,
+      history: [],
+    };
+    const disabledData: AccountAllocationsResp = {
+      account_id: "acc1",
+      account_type: "STOCK",
+      enabled: false,
+      state: "DISABLED",
+      owners: [],
+      unassigned: null,
+      deficits: [],
+    };
+
+    // 未启用账户仍有「账户费率」入口，顶部显示「默认费率 · 待核对」，且无启用态横幅
+    const disHtml = renderToStaticMarkup(
       <AllocationsView
         accounts={["acc1"]}
         selectedAcc="acc1"
         onSelectAcc={NOOP}
-        data={SAMPLE_ALLOC}
-        feeSchedules={[
-          {
-            fee_ver: 1,
-            name: "华泰万2.5",
-            params: { commission_ppm: 250, min_commission_e4: 50000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
-          },
-        ]}
+        data={disabledData}
+        accountFees={defaultFees}
         safeMode={false}
         loading={false}
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onOpenFees={NOOP}
       />,
     );
+    expect(disHtml).toContain(">账户费率<");
+    expect(disHtml).toContain("默认费率 · 待核对");
+    expect(disHtml).not.toContain("当前使用默认费率，请按券商协议核对");
 
-    expect(html).toContain("费率模板 华泰万2.5 (#1)");
-    expect(html).toContain("未归属持仓明细（1 只）");
-    expect(html).toContain("收起持仓");
-    expect(html).toContain('aria-expanded="true"');
-    expect(html).toContain(SAMPLE_ALLOC.unassigned!.positions[0]!.symbol);
+    // 启用弹窗中无费率下拉框
+    const enHtml = renderToStaticMarkup(
+      <AllocActionDialog
+        accountId="acc1"
+        kind="enable"
+        alloc={disabledData}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(enHtml).not.toContain("<select");
+
+    // 已启用 + DEFAULT / LEGACY 分别展示对应核对横幅；OPERATOR 显示费率版本且无横幅
+    const defBannerHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc1"]}
+        selectedAcc="acc1"
+        onSelectAcc={NOOP}
+        data={SAMPLE_ALLOC}
+        accountFees={{ ...defaultFees, configured: true, rev: 1, source: "DEFAULT" }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onOpenFees={NOOP}
+      />,
+    );
+    expect(defBannerHtml).toContain("当前使用默认费率，请按券商协议核对");
+    expect(defBannerHtml).toContain("未归属持仓明细（1 只）");
+    expect(defBannerHtml).toContain('aria-expanded="true"');
+
+    const legBannerHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc1"]}
+        selectedAcc="acc1"
+        onSelectAcc={NOOP}
+        data={SAMPLE_ALLOC}
+        accountFees={{ ...defaultFees, configured: true, rev: 1, source: "LEGACY" }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onOpenFees={NOOP}
+      />,
+    );
+    expect(legBannerHtml).toContain("旧版统一费率，基金和债券也按股票收税费");
+
+    const opHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc1"]}
+        selectedAcc="acc1"
+        onSelectAcc={NOOP}
+        data={SAMPLE_ALLOC}
+        accountFees={{ ...defaultFees, configured: true, rev: 3, source: "OPERATOR" }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onOpenFees={NOOP}
+      />,
+    );
+    expect(opHtml).toContain("费率 v3");
+    expect(opHtml).not.toContain("请按券商协议核对");
+
+    // AccountFeesDialog 渲染三档行与预保存说明，表单文本换算为精确整数请求
+    const dlgHtml = renderToStaticMarkup(
+      <AccountFeesDialog
+        accountId="acc1"
+        fees={defaultFees}
+        allocEnabled={false}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+    expect(dlgHtml).toContain("股票");
+    expect(dlgHtml).toContain("基金（ETF / LOF / REIT）");
+    expect(dlgHtml).toContain("可转债 / 可交换债");
+    expect(dlgHtml).toContain("当前账户未启用共享分账，费率先保存，启用后生效");
+
+    const form = tiersViewToForm(defaultFees.tiers);
+    form.stock = { commWan: "1.5", minCommYuan: "5", stampWan: "5", xferWan: "0.1" };
+    form.fund = { commWan: "0.5", minCommYuan: "0", stampWan: "0", xferWan: "0" };
+    form.bond = { commWan: "0.4", minCommYuan: "0.1", stampWan: "0", xferWan: "0" };
+    const parsed = parseAccountFeeTiersForm(form);
+    expect(parsed.tiers).toEqual({
+      stock: { commission_ppm: 150, min_commission_e4: 50_000, stamp_duty_ppm: 500, transfer_fee_ppm: 10 },
+      fund: { commission_ppm: 50, min_commission_e4: 0, stamp_duty_ppm: 0, transfer_fee_ppm: 0 },
+      bond: { commission_ppm: 40, min_commission_e4: 1_000, stamp_duty_ppm: 0, transfer_fee_ppm: 0 },
+    });
+    const bad = parseAccountFeeTiersForm({ ...form, bond: { ...form.bond, commWan: "-1" } });
+    expect(bad.tiers).toBeNull();
+    expect(bad.errors.bond).toBeTruthy();
   });
 });

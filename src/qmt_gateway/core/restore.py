@@ -692,6 +692,7 @@ class RestoreManager:
             "CORP_ACTION",
             "UNFREEZE",
             "rollback_revision",
+            "update_account_fees",
             "update_alloc_config",
             "alloc_enable",
             "alloc_disable",
@@ -1122,15 +1123,27 @@ class RestoreManager:
                     note=note or "restore_redo",
                 )
                 redo_result = {"sid": sid, "current_rev": new_rev}
+            elif op == "update_account_fees":
+                fee_snap = reg.update_account_fees(
+                    acc,
+                    tiers=dict(params.get("tiers") or {}),
+                    expected_rev=int(params["expected_rev"]),
+                    request_id=req_id,
+                    actor=actor,
+                    note="restore_redo",
+                )
+                redo_result = {"account_id": acc, "rev": fee_snap.rev, "source": fee_snap.source}
             elif op == "update_alloc_config":
                 aa = reg.generation.alloc_accounts.get(acc)
                 exp_crev = int(params.get("expected_alloc_config_rev", aa.config_rev if aa is not None else 0))
                 merged_cfg = {**AllocConfig().to_dict(), **dict(params.get("alloc_cfg") or {})}
                 cfg_obj = AllocConfig.from_json(canonical_json(merged_cfg))
+                raw_fv = params.get("fee_ver")
+                fv_opt = int(raw_fv) if raw_fv is not None else None
                 new_crev = reg.update_alloc_config(
                     acc,
                     cfg_obj,
-                    fee_ver=int(params["fee_ver"]),
+                    fee_ver=fv_opt,
                     expected_alloc_config_rev=exp_crev,
                     request_id=req_id,
                     actor=actor,
@@ -1140,16 +1153,13 @@ class RestoreManager:
             elif op == "alloc_enable":
                 merged_en = {**AllocConfig().to_dict(), **dict(params.get("config") or {})}
                 cfg_obj = AllocConfig.from_json(canonical_json(merged_en))
-                fv = (
-                    int(params["fee_ver"])
-                    if params.get("fee_ver") is not None
-                    else reg.get_or_create_fee_schedule().fee_ver
-                )
+                raw_en_fv = params.get("fee_ver")
+                fv_en = int(raw_en_fv) if raw_en_fv is not None else None
                 aa_res = reg.enable_allocation(
                     acc,
                     owners=[str(s) for s in (params.get("owners") or [])],
                     alloc_cfg=cfg_obj,
-                    fee_ver=fv,
+                    fee_ver=fv_en,
                     account_day=str(params.get("account_day") or self._clock.trading_day()),
                     request_id=req_id,
                     actor=actor,

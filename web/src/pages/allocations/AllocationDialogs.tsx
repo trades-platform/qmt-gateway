@@ -7,7 +7,7 @@ import {
   type AccountAllocationsResp,
   type AllocPrecheckResp,
 } from "../../api/allocations";
-import { newRequestId, strategiesApi, type FeeScheduleView, type StrategySummaryView } from "../../api/strategies";
+import { newRequestId, type StrategySummaryView } from "../../api/strategies";
 import { fmtE4, fmtInt } from "../../lib/format";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
@@ -23,14 +23,12 @@ import {
   e4ToYuanInput,
   executeBatchTransfers,
   fmtE4OrPending,
-  formatFeeScheduleOption,
   pctToBp,
   precheckItemLabel,
   precheckWarningLabel,
   resolveCreditThresholds,
   signedYuanToE4,
   UNASSIGNED_OWNER,
-  wanToPpm,
   yuanToE4,
   type BatchRowExecResult,
 } from "./helpers";
@@ -48,14 +46,12 @@ export type AllocDialogKind =
   | "corp_action"
   | "settle_order"
   | "reconcile"
-  | "fee_schedule"
   | "update_config";
 
 export interface AllocActionDialogProps {
   accountId: string;
   kind: AllocDialogKind;
   alloc: AccountAllocationsResp | null;
-  feeSchedules: FeeScheduleView[];
   strategies?: StrategySummaryView[];
   preset?: {
     sid?: string;
@@ -80,7 +76,6 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   corp_action: "公司行为分配",
   settle_order: "未决订单人工核销",
   reconcile: "触发账户全量对账",
-  fee_schedule: "创建费率模板",
   update_config: "修改担保比 / 告警阈值",
 };
 
@@ -88,7 +83,6 @@ export function AllocActionDialog({
   accountId,
   kind,
   alloc,
-  feeSchedules,
   strategies: _strategies = [],
   preset,
   initialError = null,
@@ -113,9 +107,7 @@ export function AllocActionDialog({
   const [quickReconciling, setQuickReconciling] = useState(false);
   const [needsReconcileHint, setNeedsReconcileHint] = useState(false);
 
-  // Lifecycle / Transfer / Adjust / Fee fields
-  const [feeVer, setFeeVer] = useState<string>(String(alloc?.fee_ver ?? feeSchedules[0]?.fee_ver ?? ""));
-  const [feeName, setFeeName] = useState("");
+  // Lifecycle / Transfer / Adjust fields
   const [confirmTraders, setConfirmTraders] = useState<string>(() =>
     (alloc?.default_confirm_traders ?? []).join(","),
   );
@@ -144,12 +136,6 @@ export function AllocActionDialog({
   const [orderUid, setOrderUid] = useState("");
   const [manualQty, setManualQty] = useState("0");
   const [manualAmtYuan, setManualAmtYuan] = useState("0");
-
-  // Fee schedule fields
-  const [commWan, setCommWan] = useState("2.5");
-  const [minCommYuan, setMinCommYuan] = useState("5");
-  const [stampWan, setStampWan] = useState("5");
-  const [xferWan, setXferWan] = useState("0.1");
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
@@ -204,14 +190,6 @@ export function AllocActionDialog({
   const batchValid =
     kind !== "batch_target" ||
     (batchPlan !== null && !batchPlan.hasRowError && !batchPlan.exceedsUnassigned && pendingBatchTransfers.length > 0);
-
-  const parsedCommPpm = kind === "fee_schedule" ? wanToPpm(commWan) : null;
-  const parsedMinCommE4 = kind === "fee_schedule" ? yuanToE4(minCommYuan) : null;
-  const parsedStampPpm = kind === "fee_schedule" ? wanToPpm(stampWan) : null;
-  const parsedXferPpm = kind === "fee_schedule" ? wanToPpm(xferWan) : null;
-  const feeScheduleValid =
-    kind !== "fee_schedule" ||
-    (parsedCommPpm !== null && parsedMinCommE4 !== null && parsedStampPpm !== null && parsedXferPpm !== null);
 
   const parsedCashDeltaE4 = kind === "adjust" ? signedYuanToE4(cashDeltaYuan) : null;
   const parsedDebtDeltaE4 = kind === "adjust" ? signedYuanToE4(debtDeltaYuan) : 0;
@@ -306,17 +284,15 @@ export function AllocActionDialog({
     kind !== "enable" ||
     (creditRMinValid && (precheckRes === null || precheckRes.ok));
 
-  const needsConfirmAcc = kind !== "fee_schedule";
   const needsNote = kind === "adjust" || kind === "settle_order";
   const canSubmit =
     !submitting &&
-    (!needsConfirmAcc || confirmAcc === accountId) &&
+    confirmAcc === accountId &&
     operator.trim().length > 0 &&
     (!needsNote || note.trim().length > 0) &&
     enableValid &&
     transferValid &&
     batchValid &&
-    feeScheduleValid &&
     adjustValid &&
     corpActionValid &&
     settleOrderValid &&
@@ -332,21 +308,12 @@ export function AllocActionDialog({
     const reqId = newRequestId(`alloc-${kind}`);
     const actor = operator.trim();
     try {
-      if (kind === "fee_schedule") {
-        await strategiesApi.createFeeSchedule({
-          commission_ppm: parsedCommPpm ?? 0,
-          min_commission_e4: parsedMinCommE4 ?? 0,
-          stamp_duty_ppm: parsedStampPpm ?? 0,
-          transfer_fee_ppm: parsedXferPpm ?? 0,
-          name: feeName.trim() || null,
-        });
-      } else if (kind === "enable") {
+      if (kind === "enable") {
         await allocationsApi.enable(accountId, {
           confirm_account_id: confirmAcc,
           request_id: reqId,
           members: [],
           owners: [],
-          fee_ver: feeVer.trim() ? Number(feeVer) : null,
           config: buildEnableConfig(),
           actor,
           note: note.trim() || null,
@@ -357,7 +324,6 @@ export function AllocActionDialog({
           confirm_account_id: confirmAcc,
           request_id: reqId,
           expected_alloc_config_rev: alloc?.config_rev ?? 1,
-          fee_ver: alloc?.fee_ver ?? 1,
           config: {
             ...curCfg,
             credit: {
@@ -533,43 +499,29 @@ export function AllocActionDialog({
                   : "启用后账户将进入共享分账模式，现有资金与手工持仓均保留在未归属余量中；启用后可在「新建策略」或本页随时为策略划拨资金与持仓。"}
               </div>
 
-              <div className="b10-grid-2">
+              {isCreditAcc && (
                 <label className="b10-field">
-                  <span>费率模板</span>
-                  <select value={feeVer} onChange={(e) => setFeeVer(e.target.value)}>
-                    <option value="">默认模板</option>
-                    {feeSchedules.map((fs) => (
-                      <option key={fs.fee_ver} value={String(fs.fee_ver)}>
-                        {formatFeeScheduleOption(fs)}
-                      </option>
-                    ))}
-                  </select>
+                  <span>最低维持担保比例（%）</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="最低维持担保比例（%）"
+                    placeholder="默认 150"
+                    value={rMinPct}
+                    onChange={(e) => {
+                      setPrecheckRes(null);
+                      setRMinPct(e.target.value);
+                    }}
+                  />
+                  {!creditRMinValid ? (
+                    <span className="b10-hint warn">请输入 110 至 1000 之间的百分比数值</span>
+                  ) : (
+                    <span className="b10-hint">
+                      用于核定按担保比可新增融资上限，并在运行中跌破该比例时暂停新买入（卖出与还款照常放行）。
+                    </span>
+                  )}
                 </label>
-
-                {isCreditAcc && (
-                  <label className="b10-field">
-                    <span>最低维持担保比例（%）</span>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      aria-label="最低维持担保比例（%）"
-                      placeholder="默认 150"
-                      value={rMinPct}
-                      onChange={(e) => {
-                        setPrecheckRes(null);
-                        setRMinPct(e.target.value);
-                      }}
-                    />
-                    {!creditRMinValid ? (
-                      <span className="b10-hint warn">请输入 110 至 1000 之间的百分比数值</span>
-                    ) : (
-                      <span className="b10-hint">
-                        用于核定按担保比可新增融资上限，并在运行中跌破该比例时暂停新买入（卖出与还款照常放行）。
-                      </span>
-                    )}
-                  </label>
-                )}
-              </div>
+              )}
 
               <div className="b10-actions">
                 <Button type="button" size="sm" variant="primary" onClick={() => void runPrecheck()} disabled={prechecking || quickReconciling}>
@@ -1050,84 +1002,6 @@ export function AllocActionDialog({
             </div>
           )}
 
-          {kind === "fee_schedule" && (
-            <>
-              <label className="b10-field">
-                <span>模板名称（可选）</span>
-                <input
-                  type="text"
-                  maxLength={64}
-                  placeholder="如 华泰万1免五"
-                  value={feeName}
-                  onChange={(e) => setFeeName(e.target.value)}
-                />
-                <span className="b10-hint">便于在下拉列表中识别不同券商或费率方案；相同费率参数会复用已有模板。</span>
-              </label>
-              <div className="b10-grid-2">
-              <label className="b10-field">
-                <span>佣金（万分之几）</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="如 2.5"
-                  value={commWan}
-                  onChange={(e) => setCommWan(e.target.value)}
-                />
-                {parsedCommPpm === null ? (
-                  <span className="b10-hint warn">请输入非负数（最多 2 位小数，如 2.5）</span>
-                ) : (
-                  <span className="b10-hint">按成交额双向收取；填 2.5 表示万分之 2.5。</span>
-                )}
-              </label>
-              <label className="b10-field">
-                <span>最低佣金（元）</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="如 5（免五填 0）"
-                  value={minCommYuan}
-                  onChange={(e) => setMinCommYuan(e.target.value)}
-                />
-                {parsedMinCommE4 === null ? (
-                  <span className="b10-hint warn">请输入有效非负金额（元，最多 4 位小数）</span>
-                ) : (
-                  <span className="b10-hint">单笔佣金低于此值时按此值收取；填 0 表示免五。</span>
-                )}
-              </label>
-              <label className="b10-field">
-                <span>印花税（万分之几）</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="如 5"
-                  value={stampWan}
-                  onChange={(e) => setStampWan(e.target.value)}
-                />
-                {parsedStampPpm === null ? (
-                  <span className="b10-hint warn">请输入非负数（最多 2 位小数，如 5）</span>
-                ) : (
-                  <span className="b10-hint">仅卖出收取；填 5 表示万分之 5。</span>
-                )}
-              </label>
-              <label className="b10-field">
-                <span>过户费（万分之几）</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  placeholder="如 0.1"
-                  value={xferWan}
-                  onChange={(e) => setXferWan(e.target.value)}
-                />
-                {parsedXferPpm === null ? (
-                  <span className="b10-hint warn">请输入非负数（最多 2 位小数，如 0.1）</span>
-                ) : (
-                  <span className="b10-hint">填 0.1 表示十万分之一。</span>
-                )}
-              </label>
-            </div>
-            </>
-          )}
-
           <div className="b10-grid-2">
             <label className="b10-field">
               <span>操作人</span>
@@ -1139,20 +1013,18 @@ export function AllocActionDialog({
             </label>
           </div>
 
-          {needsConfirmAcc && (
-            <label className="b10-field">
-              <span>
-                二次确认：请输入账户编号 <code className="mono">{accountId}</code>
-              </span>
-              <input
-                type="text"
-                placeholder={accountId}
-                value={confirmAcc}
-                onChange={(e) => setConfirmAcc(e.target.value)}
-                required
-              />
-            </label>
-          )}
+          <label className="b10-field">
+            <span>
+              二次确认：请输入账户编号 <code className="mono">{accountId}</code>
+            </span>
+            <input
+              type="text"
+              placeholder={accountId}
+              value={confirmAcc}
+              onChange={(e) => setConfirmAcc(e.target.value)}
+              required
+            />
+          </label>
 
           <div className="modal-foot">
             <Button type="button" onClick={onClose}>

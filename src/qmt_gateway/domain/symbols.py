@@ -6,7 +6,7 @@ import re
 from collections.abc import Mapping
 
 from qmt_gateway.constants import E_INVALID_PARAM
-from qmt_gateway.domain.enums import InstrumentClass
+from qmt_gateway.domain.enums import FeeClass, InstrumentClass
 from qmt_gateway.domain.money import MAX_VALID_LIMIT_PRICE_E4
 from qmt_gateway.errors import GatewayError
 
@@ -70,6 +70,41 @@ def classify_symbol(
     if code.startswith(("000", "001", "002", "003")):
         return InstrumentClass.MAIN
     return InstrumentClass.MAIN
+
+
+_SH_STOCK_PREFIXES = ("600", "601", "603", "605", "688", "689")
+_SH_FUND_PREFIXES = ("50", "51", "52", "53", "55", "56", "58")
+_SH_BOND_PREFIXES = ("110", "111", "113", "118", "132")
+_SZ_STOCK_PREFIXES = ("000", "001", "002", "003", "300", "301", "302")
+_SZ_FUND_PREFIXES = ("15", "16", "18")
+_SZ_BOND_PREFIXES = ("120", "123", "127", "128")
+
+
+def match_fee_class(symbol: str) -> FeeClass | None:
+    """Classify symbol into STOCK/FUND/BOND by exchange & prefix; returns None for unknown prefixes."""
+    _, code, exch = normalize_symbol(symbol)
+    if exch == "SH":
+        if code.startswith(_SH_STOCK_PREFIXES):
+            return FeeClass.STOCK
+        if code.startswith(_SH_FUND_PREFIXES):
+            return FeeClass.FUND
+        if code.startswith(_SH_BOND_PREFIXES):
+            return FeeClass.BOND
+        return None
+    if exch == "SZ":
+        if code.startswith(_SZ_STOCK_PREFIXES):
+            return FeeClass.STOCK
+        if code.startswith(_SZ_FUND_PREFIXES):
+            return FeeClass.FUND
+        if code.startswith(_SZ_BOND_PREFIXES):
+            return FeeClass.BOND
+        return None
+    return None
+
+
+def fee_class(symbol: str) -> FeeClass:
+    """Total symbol fee class: falls back to STOCK when prefix is unrecognized."""
+    return match_fee_class(symbol) or FeeClass.STOCK
 
 
 def default_tick_e4(inst_class: InstrumentClass) -> int:
