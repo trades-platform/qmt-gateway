@@ -3454,31 +3454,30 @@ class StrategyRegistry:
                             "cancel_on_disconnect=true, takeover_required=true, duplicate_session=reject",
                         )
 
-    def _has_open_or_unproven_orders_in_uow(self, uow: UnitOfWork, account_id: str, account_day: str) -> bool:
-        """True if ``account_id`` has any non-terminal/unproven gateway order or non-terminal external order (§2).
-
-        Prior-day exclusive orders (``fee_ver IS NULL AND trading_day < account_day``) are ignored for
-        ``unproven_qty`` since §4.2 does not carry them overnight (B4 R2 carry-over).
-        """
+    def _count_blocking_orders(self, conn: Any, account_id: str, account_day: str) -> int:
         placeholders = ",".join("?" for _ in _TERMINAL_STATES)
-        open_cnt = int(
-            uow.execute(
+        return int(
+            conn.execute(
                 f"SELECT COUNT(*) FROM orders WHERE account_id = ? "
                 f"AND (state NOT IN ({placeholders}) "
                 f"OR (unproven_qty > 0 AND (fee_ver IS NOT NULL OR trading_day >= ?)))",
                 (account_id, *_TERMINAL_STATES, account_day),
             ).fetchone()[0]
         )
-        if open_cnt > 0:
-            return True
-        ext_cnt = int(
-            uow.execute(
-                "SELECT COUNT(*) FROM broker_orders_external WHERE account_id = ? AND trading_day >= ? "
-                "AND (status IS NULL OR status NOT IN (53, 54, 56, 57))",
-                (account_id, account_day),
-            ).fetchone()[0]
-        )
-        return ext_cnt > 0
+
+    def _has_open_or_unproven_orders_in_uow(self, uow: UnitOfWork, account_id: str, account_day: str) -> bool:
+        """True if ``account_id`` has any non-terminal or unproven gateway order (§2).
+
+        External/manual broker orders (``broker_orders_external``) are ignored so manual orders
+        never block enabling a shared account. Prior-day exclusive orders
+        (``fee_ver IS NULL AND trading_day < account_day``) are ignored for ``unproven_qty`` since
+        §4.2 does not carry them overnight (B4 R2 carry-over).
+        """
+        return self._count_blocking_orders(uow, account_id, account_day) > 0
+
+    def has_open_or_unproven_orders(self, account_id: str, account_day: str) -> bool:
+        """Read-only check mirroring ``_has_open_or_unproven_orders_in_uow`` without opening a write UoW."""
+        return self._count_blocking_orders(self.db.conn, account_id, account_day) > 0
 
     def enable_allocation(
         self,

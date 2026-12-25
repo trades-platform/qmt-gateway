@@ -67,7 +67,7 @@ export interface AllocActionDialogProps {
 const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   enable: "启用共享分账",
   disable: "停用共享分账",
-  cancel_enable: "取消启用过渡",
+  cancel_enable: "取消启用",
   add_owner: "添加共享成员",
   retire_owner: "退役共享成员",
   reactivate_owner: "重新激活成员",

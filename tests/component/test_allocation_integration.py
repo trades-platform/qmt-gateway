@@ -898,6 +898,202 @@ async def test_enable_allocation_enabling_on_open_order_and_reenable_disabled(tm
         app.db.close()
 
 
+async def test_enable_allocation_ignores_external_manual_orders(tmp_path: Path) -> None:
+    """Open external/manual broker orders in broker_orders_external must never block enabling a shared account."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "ext_enable.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        _attach_ready(app)
+        reg = app.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-s1",
+            actor="op",
+            publish=True,
+        )
+        # Ingest an open manual/external order (non-Gateway remark) into broker_orders_external
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                app.router.get("acc_shared"),
+                BrokerOrderDTO(
+                    broker_account_id="8880001",
+                    order_sys_id="manual-ext-1",
+                    exchange="SH",
+                    symbol="600000.SH",
+                    status=STATUS_REPORTED,
+                    volume=500,
+                    traded_volume=0,
+                    remark="manual-trader",
+                    insert_date=clock.trading_day(),
+                ),
+                ObsKey(1, 1, 0),
+                "RECON",
+            )
+        assert len(app.repo.list_external_orders("acc_shared", clock.trading_day())) == 1
+
+        fs = reg.get_or_create_fee_schedule()
+        aa = reg.enable_allocation(
+            "acc_shared",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(),
+            request_id="en-ext",
+            actor="op",
+        )
+        assert aa.state == "ACTIVE"
+    finally:
+        app.db.close()
+
+
+async def test_reconcile_and_tick_auto_complete_enabling_allocation(tmp_path: Path) -> None:
+    """ENABLING auto-advances to ACTIVE once Gateway blocking orders drain on full reconcile or tick."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "auto_complete.db", tmp_path / "bkp"))
+    app = GatewayApp(cfg, clock=clock)
+    try:
+        link = _attach_ready(app)
+        reg = app.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="unmanaged_sdk",
+                allowed_accounts=("acc_shared", "acc_excl"),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-s1",
+            actor="op",
+            publish=True,
+        )
+        app.takeover.on_session_active("s1", "sess-s1")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id="sess-s1",
+                strategy_id="s1",
+                session_id="sess-s1",
+                takeover_id="tk-s1",
+            )
+        ).accepted is True
+
+        # Place a pre-share Gateway order on acc_shared and enter ENABLING
+        pre = app.oms.place_order(
+            _ctx("s1", "acc_shared"),
+            _cmd("s1", "c-pre-rec", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100),
+        )
+        fs = reg.get_or_create_fee_schedule()
+        aa = reg.enable_allocation(
+            "acc_shared",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=clock.trading_day(),
+            request_id="en-rec",
+            actor="op",
+        )
+        assert aa.state == "ENABLING"
+
+        # Configure fake agent RPC: first recon reports Gateway order still open + open external manual order
+        today = clock.trading_day()
+        broker_orders_state: list[dict[str, Any]] = [
+            {
+                "broker_account_id": "8880001",
+                "order_sys_id": "brk-rec-1",
+                "exchange": "SH",
+                "symbol": "600000.SH",
+                "status": STATUS_REPORTED,
+                "volume": 100,
+                "traded_volume": 0,
+                "remark": pre.order.broker_tag,
+                "insert_date": today,
+            },
+            {
+                "broker_account_id": "8880001",
+                "order_sys_id": "manual-ext-open",
+                "exchange": "SH",
+                "symbol": "600036.SH",
+                "status": STATUS_REPORTED,
+                "volume": 200,
+                "traded_volume": 0,
+                "remark": "",
+                "insert_date": today,
+            },
+        ]
+
+        async def _fake_call(method: str, params: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
+            if method == "sys.dispatch_status":
+                return {"instance_id": link.instance_id, "evicted": 0, "boot_us": 0, "entries": {}}
+            if method == "query_orders":
+                return {"aseq_at": 10, "orders": list(broker_orders_state)}
+            if method == "query_trades":
+                return {"aseq_at": 10, "trades": []}
+            if method == "query_asset":
+                return {"available_cash_e4": 5_000_000_000, "frozen_cash_e4": 0}
+            if method == "query_positions":
+                return {"positions": []}
+            return {}
+
+        link.rpc.call = _fake_call
+        acct_shared = app.router.get("acc_shared")
+
+        # Full recon while Gateway order is still open -> stays ENABLING
+        await app.reconciler.reconcile(acct_shared, "manual")
+        assert reg.generation.alloc_accounts["acc_shared"].state == "ENABLING"
+
+        # Gateway order becomes CANCELLED (external manual order remains open) -> full recon advances to ACTIVE!
+        broker_orders_state[0]["status"] = STATUS_CANCELED
+        await app.reconciler.reconcile(acct_shared, "manual")
+        assert reg.generation.alloc_accounts["acc_shared"].state == "ACTIVE"
+
+        # Also verify callback-drain + tick() path on acc_excl (and SAFE_MODE guard)
+        pre2 = app.oms.place_order(
+            _ctx("s1", "acc_excl"),
+            _cmd("s1", "c-pre-tick", "acc_excl", "600000.SH", OrderBiz.BUY, 100_000, 100),
+        )
+        aa2 = reg.enable_allocation(
+            "acc_excl",
+            owners=["s1"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=fs.fee_ver,
+            account_day=today,
+            request_id="en-tick",
+            actor="op",
+        )
+        assert aa2.state == "ENABLING"
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_order(
+                uow,
+                app.router.get("acc_excl"),
+                BrokerOrderDTO(
+                    broker_account_id="8880002",
+                    order_sys_id="brk-tick-1",
+                    exchange="SH",
+                    symbol="600000.SH",
+                    status=STATUS_CANCELED,
+                    volume=100,
+                    traded_volume=0,
+                    remark=pre2.order.broker_tag,
+                    insert_date=today,
+                ),
+                ObsKey(1, 3, 0),
+                "CALLBACK",
+            )
+        app.reconciler.tick()
+        assert reg.generation.alloc_accounts["acc_excl"].state == "ACTIVE"
+    finally:
+        app.db.close()
+
+
 async def test_backfill_missing_auto_pause_journal_on_next_boot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
