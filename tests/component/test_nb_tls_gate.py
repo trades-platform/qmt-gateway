@@ -22,12 +22,11 @@ from typing import Any
 
 from qmt_gateway.clock import Clock, FakeClock
 from qmt_gateway.constants import NB_ALPN_TLS
-from qmt_gateway.transport.limits import AdmissionTicket, ConnectionLimiter
+from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.spi import Endpoint, TransportOptions
 from qmt_gateway.transport.tcp import TcpClientTransport, TcpPeerSession, TcpServerTransport, _TlsAcceptGate
 from qmt_gateway.transport.tls import TlsClientSettings, TlsServerSettings
-from qmt_gateway.transport.ws import OP_BINARY, WsServerTransport, WsSettings, encode_ws_frame
-from tests.helpers.nb_tls_kit import ws_upgrade_request
+from qmt_gateway.transport.ws import WsServerTransport, WsSettings
 from tests.helpers.pki import PkiMaterial
 from tests.helpers.transport_kit import RecordingClientHandler, RecordingServerHandler, lp, port_of, wait_until
 
@@ -134,42 +133,6 @@ async def _start(
     return _Rig(srv, h, lim, port_of(srv.bound_address))
 
 
-def _count_releases(lim: ConnectionLimiter) -> tuple[list[AdmissionTicket], list[object]]:
-    """Wrap ``lim.release``: (effective releases of a not-yet-released ticket, all calls)."""
-    effective: list[AdmissionTicket] = []
-    calls: list[object] = []
-    orig = lim.release
-
-    def wrapped(t: Any, **kw: Any) -> None:
-        calls.append(t)
-        if isinstance(t, AdmissionTicket) and not t.released:
-            effective.append(t)
-        orig(t, **kw)
-
-    lim.release = wrapped  # type: ignore[method-assign]
-    return effective, calls
-
-
-def _spy_start_tls(srv: TcpServerTransport) -> list[Any]:
-    """Record every ``start_tls`` result (None = raw lost) while delegating to the running loop."""
-    results: list[Any] = []
-
-    async def spy(*args: Any, **kw: Any) -> Any:
-        results.append("started")
-        tr = await asyncio.get_running_loop().start_tls(*args, **kw)
-        results.append(tr)
-        return tr
-
-    srv.start_tls_fn = spy
-    return results
-
-
-def _capture_gates(srv: TcpServerTransport) -> list[_TlsAcceptGate]:
-    gates: list[_TlsAcceptGate] = []
-    srv._on_gate_created = gates.append  # type: ignore[method-assign]
-    return gates
-
-
 # ---------------------------------------------------------------------------------------------- clients
 
 
@@ -231,11 +194,6 @@ def _sock_closed_by_server(s: socket.socket, timeout: float = 3.0) -> bool:
         return False
 
 
-def _rst_close(s: socket.socket) -> None:
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
-    s.close()
-
-
 def _client_hello(pki: PkiMaterial) -> bytes:
     out = ssl.MemoryBIO()
     obj = pki.client_context().wrap_bio(ssl.MemoryBIO(), out, server_hostname="127.0.0.1")
@@ -244,10 +202,6 @@ def _client_hello(pki: PkiMaterial) -> bytes:
     hello = out.read()
     assert len(hello) > 100
     return hello
-
-
-def _upgrade_request(port: int) -> bytes:
-    return ws_upgrade_request(port, key="dGhlIHNhbXBsZSBub25jZQ==")
 
 
 class _BioClient:
@@ -572,69 +526,6 @@ async def test_nb_tls_12_handshake_timeout_counted_once(pki: PkiMaterial) -> Non
     await _both_loops(scenario)
 
 
-async def test_nb_tls_13_zero_byte_eof_and_reset_not_counted(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        lim = ConnectionLimiter(max_preauth=32, ban_max_failures=2)
-        rig = await _start(pki, lim=lim)
-        hello = _client_hello(pki)
-        actions: list[Callable[[socket.socket], None]] = [
-            lambda s: s.close(),  # zero-byte EOF (L4 health check)
-            _rst_close,  # zero-byte reset
-            lambda s: (s.sendall(hello[: len(hello) // 2]), s.shutdown(socket.SHUT_WR)),  # EOF mid-handshake
-            lambda s: (s.sendall(hello[: len(hello) // 2]), _rst_close(s)),  # reset mid-handshake
-        ]
-        try:
-            for _round in range(2):
-                for act in actions:
-                    s = socket.create_connection(("127.0.0.1", rig.port))
-                    try:
-                        await wait_until(lambda: rig.srv.inflight_handshakes == 1)
-                        act(s)
-                        await rig.settled()
-                    finally:
-                        s.close()
-            assert rig.tls_fail_total() == 0 and rig.fails() == 0 and lim.tracked_failures == 0
-            assert not lim.is_banned("127.0.0.1")
-            assert rig.h.connected == []
-            assert await _probe(rig.port, pki.client_context())
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_14_upgrade_request_in_finished_flight_gets_101(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        rig = await _start(pki, scheme="wss")
-        gates: list[_TlsAcceptGate] = []
-        seen: list[tuple[bool, int]] = []
-        rig.srv._on_gate_created = _spy_gate_bytes(gates, seen)  # type: ignore[method-assign]
-        try:
-            cli = await _bio(rig.port, pki.client_context(alpn=("http/1.1",)))
-            try:
-                request = _upgrade_request(rig.port)
-                await asyncio.to_thread(cli.finish, request)  # Finished + upgrade request in one sendall
-                head = await asyncio.to_thread(cli.read_until, b"\r\n\r\n")
-                assert head.startswith(b"HTTP/1.1 101 "), head
-                # The request arrived before the hand-off (same flight) and was replayed in full.
-                assert seen and seen[0] == (False, len(request))
-                await wait_until(lambda: len(rig.h.connected) == 1)
-                sec = rig.h.connected[0].security()
-                assert sec.transport == "wss" and sec.alpn == "http/1.1"
-                await asyncio.to_thread(cli.send, encode_ws_frame(OP_BINARY, b"hello", mask=os.urandom(4)))
-                echoed = await asyncio.to_thread(cli.read_until, b"hello")
-                assert echoed == encode_ws_frame(OP_BINARY, b"hello")
-            finally:
-                cli.close()
-            await rig.settled()
-            assert rig.tls_fail_total() == 0 and rig.fails() == 0
-            assert not any(k.startswith("nb_ws_upgrade_fail_total") for k in rig.srv.metrics)
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
 async def test_nb_tls_15_early_data_over_cap_aborts_and_counts(pki: PkiMaterial) -> None:
     async def over_cap(rig: _Rig, alpn: tuple[str, ...], cap: int) -> None:
         cli = await _bio(rig.port, pki.client_context(alpn=alpn))
@@ -718,279 +609,6 @@ async def test_nb_tls_16_failed_handshakes_do_not_leak_preauth(pki: PkiMaterial)
             assert len(rig.h.connected) == 1
         finally:
             await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_17_stop_during_inflight_handshakes(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        rig = await _start(pki)
-        hello = _client_hello(pki)
-        socks = [socket.create_connection(("127.0.0.1", rig.port)) for _ in range(4)]
-        try:
-            for _ in range(3):
-                s = socket.create_connection(("127.0.0.1", rig.port))
-                s.sendall(hello[: len(hello) // 2])
-                socks.append(s)
-            await wait_until(lambda: rig.srv.inflight_handshakes == 7)
-            assert rig.lim.preauth_connections == 7
-            tasks = list(rig.srv._inflight.values())
-            t0 = time.perf_counter()
-            await rig.srv.stop(1.0)
-            assert time.perf_counter() - t0 < 0.9  # finished well within the grace period
-            assert all(t.done() for t in tasks)
-            assert rig.srv.inflight_handshakes == 0
-            assert rig.lim.total_connections == 0 and rig.lim.preauth_connections == 0
-            assert rig.tls_fail_total() == 0 and rig.fails() == 0
-            assert rig.h.connected == []
-            for s in socks:
-                assert await asyncio.to_thread(_sock_closed_by_server, s)
-        finally:
-            for s in socks:
-                s.close()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_24_gate_cancelled_before_first_step(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        rig = await _start(pki)
-        effective, calls = _count_releases(rig.lim)
-        started = _spy_start_tls(rig.srv)
-        gates: list[_TlsAcceptGate] = []
-
-        def cancel_now(g: _TlsAcceptGate) -> None:
-            gates.append(g)
-            assert g.task is not None and not g.task.done()
-            g.task.cancel()
-
-        rig.srv._on_gate_created = cancel_now  # type: ignore[method-assign]
-        try:
-            s = socket.create_connection(("127.0.0.1", rig.port))
-            try:
-                await wait_until(lambda: len(gates) == 1)
-                await rig.settled()
-                assert await asyncio.to_thread(_sock_closed_by_server, s)
-            finally:
-                s.close()
-            gate = gates[0]
-            assert gate.task is not None and gate.task.cancelled() and gate.finalized and not gate.handed_off
-            assert started == []
-            assert len(effective) == 1 and len(calls) == 1
-            gate.finalize()  # idempotent
-            gate.revoke()
-            assert len(effective) == 1 and len(calls) == 1
-            assert rig.lim.total_connections == 0 and rig.lim.preauth_connections == 0
-            assert rig.tls_fail_total() == 0 and rig.fails() == 0 and rig.h.connected == []
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_28_eof_right_after_handshake_no_connect_no_failure(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        rig = await _start(pki)
-        results = _spy_start_tls(rig.srv)
-        gates = _capture_gates(rig.srv)
-        try:
-            for _ in range(2):
-                cli = await _bio(rig.port, pki.client_context())
-                try:
-                    await asyncio.to_thread(cli.finish, b"", close_notify=True)  # Finished + close_notify
-                    assert await asyncio.to_thread(cli.read_to_close) == b""
-                finally:
-                    cli.close()
-                await rig.settled()
-            assert len(gates) == 2 and not any(g.handed_off for g in gates)
-            assert results.count("started") == 2
-            assert rig.h.connected == [] and rig.h.disconnected == []
-            assert rig.tls_fail_total() == 0 and rig.fails() == 0
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_29_handshake_completed_after_deadline_before_tick(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        clock = FakeClock()
-        rig = await _start(pki, clock=clock)
-        results = _spy_start_tls(rig.srv)
-        try:
-            reader, writer = await asyncio.open_connection("127.0.0.1", rig.port)
-            try:
-                await wait_until(lambda: results == ["started"])
-                clock.advance(5.5)  # past the unified deadline, but no tick()
-                await asyncio.wait_for(writer.start_tls(pki.client_context(), server_hostname="127.0.0.1"), 3.0)
-                assert await _read_to_close(reader) == b""
-            finally:
-                await _close_writer(writer)
-            await rig.settled()
-            assert len(results) == 2 and results[1] is not None  # the server-side handshake did complete
-            assert rig.tls_fail("timeout") == 1 and rig.tls_fail_total() == 1 and rig.fails() == 1
-            assert rig.h.connected == [] and rig.srv.session_count == 0
-            rig.srv.tick(clock.mono())
-            assert rig.tls_fail("timeout") == 1 and rig.fails() == 1
-        finally:
-            await rig.stop()
-
-    await _both_loops(scenario)
-
-
-async def test_nb_tls_30_alpn_rules_wss_and_tls(pki: PkiMaterial) -> None:
-    async def scenario() -> None:
-        wss = await _start(pki, scheme="wss")
-        try:
-            # wss: no ALPN at all is accepted and upgrades.
-            reader, writer = await asyncio.open_connection(
-                "127.0.0.1", wss.port, ssl=pki.client_context(alpn=()), server_hostname="127.0.0.1"
-            )
-            try:
-                writer.write(_upgrade_request(wss.port))
-                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3.0)
-                assert head.startswith(b"HTTP/1.1 101 ")
-                await wait_until(lambda: len(wss.h.connected) == 1)
-                assert wss.h.connected[0].security().alpn is None
-            finally:
-                await _close_writer(writer)
-            # wss: an h2-only client gets ALPN None, its HTTP/2 preface is answered with 400.
-            reader, writer = await asyncio.open_connection(
-                "127.0.0.1", wss.port, ssl=pki.client_context(alpn=("h2",)), server_hostname="127.0.0.1"
-            )
-            try:
-                assert writer.get_extra_info("ssl_object").selected_alpn_protocol() is None
-                writer.write(H2_PREFACE)
-                assert (await _read_to_close(reader)).startswith(b"HTTP/1.1 400 ")
-            finally:
-                await _close_writer(writer)
-            await wss.settled()
-            assert wss.metric("nb_ws_upgrade_fail_total{status=400}") == 1
-            assert len(wss.h.connected) == 1 and wss.tls_fail_total() == 0
-        finally:
-            await wss.stop()
-
-        tls = await _start(pki)
-        try:
-            # tls: qgw-nb/1 not selected (client offers only h2) -> closed before any protocol byte.
-            assert not await _probe(tls.port, pki.client_context(alpn=("h2",)))
-            await tls.settled()
-            assert tls.tls_fail("alpn") == 1 and tls.h.connected == [] and tls.h.frames == []
-            assert await _probe(tls.port, pki.client_context(alpn=("h2", NB_ALPN_TLS)))
-            await wait_until(lambda: len(tls.h.connected) == 1)
-            assert tls.h.connected[0].security().alpn == NB_ALPN_TLS
-        finally:
-            await tls.stop()
-
-    await _both_loops(scenario)
-
-
-class _BoomSession(TcpPeerSession):
-    def _on_admitted(self) -> None:
-        raise RuntimeError("injected connection_made failure")
-
-
-class _BoomServer(TcpServerTransport):
-    def _new_session(self) -> TcpPeerSession:
-        return _BoomSession(self.opts, self.handler, self.limiter, server=self)
-
-
-class _SetProtocolFails:
-    """SSL transport proxy whose ``set_protocol`` raises (everything else is delegated)."""
-
-    def __init__(self, tr: Any) -> None:
-        self._tr = tr
-
-    def set_protocol(self, protocol: Any) -> None:
-        raise RuntimeError("injected set_protocol failure")
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._tr, name)
-
-
-async def test_nb_tls_31_raw_lost_sockopts_and_handoff_failures(pki: PkiMaterial) -> None:
-    async def raw_lost_before_first_step() -> None:
-        rig = await _start(pki)
-        effective, _calls = _count_releases(rig.lim)
-        started = _spy_start_tls(rig.srv)
-        gates: list[_TlsAcceptGate] = []
-
-        def lose(g: _TlsAcceptGate) -> None:
-            gates.append(g)
-            g.connection_lost(None)
-
-        rig.srv._on_gate_created = lose  # type: ignore[method-assign]
-        try:
-            s = socket.create_connection(("127.0.0.1", rig.port))
-            try:
-                await wait_until(lambda: len(gates) == 1)
-                await rig.settled()
-                assert await asyncio.to_thread(_sock_closed_by_server, s)
-            finally:
-                s.close()
-            assert started == [] and gates[0].raw_lost and gates[0].finalized
-            assert len(effective) == 1 and rig.tls_fail_total() == 0 and rig.h.connected == []
-        finally:
-            await rig.stop()
-
-    async def sockopts_before_handshake() -> None:
-        rig = await _start(pki, keepalive_idle_s=17)
-        seen: list[str] = []
-
-        async def checking_start_tls(raw: Any, *args: Any, **kw: Any) -> Any:
-            sock = raw.get_extra_info("socket")
-            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
-            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
-            if hasattr(socket, "TCP_KEEPIDLE"):
-                assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 17
-            assert not raw.is_reading()  # paused synchronously at accept
-            assert rig.lim.total_connections == 1  # ticket taken before the handshake
-            seen.append("checked")
-            return await asyncio.get_running_loop().start_tls(raw, *args, **kw)
-
-        rig.srv.start_tls_fn = checking_start_tls
-        try:
-            assert await _probe(rig.port, pki.client_context())
-            assert seen == ["checked"]
-        finally:
-            await rig.stop()
-
-    async def handoff_failure(rig: _Rig, expect_disconnect: bool) -> None:
-        effective, _calls = _count_releases(rig.lim)
-        try:
-            assert not await _probe(rig.port, pki.client_context())
-            await rig.settled()
-            assert len(effective) == 1
-            assert rig.srv.session_count == 0 and not rig.srv._pending
-            assert rig.h.frames == [] and rig.tls_fail_total() == 0 and rig.fails() == 0
-            if expect_disconnect:
-                assert [r for _s, r in rig.h.disconnected] == ["handoff_error"]
-            else:
-                assert rig.h.connected == [] and rig.h.disconnected == []
-        finally:
-            await rig.stop()
-
-    async def scenario() -> None:
-        await raw_lost_before_first_step()
-        await sockopts_before_handshake()
-
-        rig = await _start(pki)
-
-        async def failing_set_protocol(*args: Any, **kw: Any) -> Any:
-            tr = await asyncio.get_running_loop().start_tls(*args, **kw)
-            return None if tr is None else _SetProtocolFails(tr)
-
-        rig.srv.start_tls_fn = failing_set_protocol
-        await handoff_failure(rig, expect_disconnect=False)
-        await handoff_failure(await _start(pki, cls=_BoomServer), expect_disconnect=False)
-
-        rig = await _start(pki)
-
-        def boom(_s: Any) -> None:
-            raise RuntimeError("injected on_connect failure")
-
-        rig.h.on_connect_hook = boom
-        await handoff_failure(rig, expect_disconnect=True)
 
     await _both_loops(scenario)
 

@@ -74,27 +74,17 @@ def test_nb_ep_02_ipv6_brackets_and_ports() -> None:
         assert _rejected(bad), bad
 
 
-@pytest.mark.parametrize(
-    "bad_urls",
-    [
-        pytest.param(
-            (
-                "wss://user:pass@0.0.0.0:8443/qgw",
-                "tcp://user@127.0.0.1:7201",
-                "tls://:@gw.example.com:7443",
-                "ws://a@[::1]:7280/qgw",
-                "zmq+tcp://u:p@127.0.0.1:7211",
-            ),
-            id="userinfo",
-        ),
-        pytest.param(
-            ("tcp://[fe80::1%25eth0]:7201", "tls://[fe80::1%eth0]:7443", "wss://[fe80::1%251]:8443/qgw"),
-            id="ipv6_zone",
-        ),
-    ],
-)
-def test_nb_ep_invalid_userinfo_and_zone_rejected(bad_urls: tuple[str, ...]) -> None:
-    for bad in bad_urls:
+def test_nb_ep_invalid_userinfo_and_zone_rejected() -> None:
+    for bad in (
+        "wss://user:pass@0.0.0.0:8443/qgw",
+        "tcp://user@127.0.0.1:7201",
+        "tls://:@gw.example.com:7443",
+        "ws://a@[::1]:7280/qgw",
+        "zmq+tcp://u:p@127.0.0.1:7211",
+        "tcp://[fe80::1%25eth0]:7201",
+        "tls://[fe80::1%eth0]:7443",
+        "wss://[fe80::1%251]:8443/qgw",
+    ):
         assert _rejected(bad), bad
 
 
