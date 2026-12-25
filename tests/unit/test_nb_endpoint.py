@@ -39,7 +39,7 @@ class _NullClientHandler:
         return None
 
 
-def test_nb_ep_01_valid_northbound_matrix() -> None:
+def test_valid_northbound_matrix() -> None:
     assert _fields("unix:///run/qgw/nb.sock") == ("unix", "", 0, "/run/qgw/nb.sock")
     assert _fields("npipe://./pipe/qgw-nb") == ("npipe", ".", 0, "qgw-nb")
     assert _fields("tcp://127.0.0.1:7201") == ("tcp", "127.0.0.1", 7201, "")
@@ -53,7 +53,7 @@ def test_nb_ep_01_valid_northbound_matrix() -> None:
         assert _rejected(f"{scheme}://127.0.0.1:1")
 
 
-def test_nb_ep_02_ipv6_brackets_and_ports() -> None:
+def test_ipv6_brackets_and_ports() -> None:
     assert _fields("tcp://[::1]:7201") == ("tcp", "::1", 7201, "")
     assert _fields("tls://[::]:7443") == ("tls", "::", 7443, "")
     assert _fields("wss://[2001:db8::1]:65535/qgw") == ("wss", "2001:db8::1", 65535, "/qgw")
@@ -88,7 +88,7 @@ def test_nb_ep_invalid_userinfo_and_zone_rejected() -> None:
         assert _rejected(bad), bad
 
 
-def test_nb_ep_05_ws_path_rules() -> None:
+def test_ws_path_rules() -> None:
     long_ok = "/" + "a" * 127
     assert Endpoint.parse(f"ws://127.0.0.1:1{long_ok}").path == long_ok
     for bad_path in (
@@ -111,7 +111,7 @@ def test_nb_ep_05_ws_path_rules() -> None:
     assert _rejected("tls://127.0.0.1:7443/qgw")  # tls carries no path
 
 
-def test_nb_ep_06_unix_path_rules() -> None:
+def test_unix_path_rules() -> None:
     ok = "/" + "x" * 99  # exactly 100 bytes
     assert Endpoint.parse(f"unix://{ok}").path == ok
     for bad in (
@@ -133,7 +133,7 @@ def test_nb_ep_06_unix_path_rules() -> None:
         assert _rejected(bad), repr(bad)
 
 
-def test_nb_ep_07_client_hostnames_and_plaintext_loopback_only() -> None:
+def test_client_hostnames_and_plaintext_loopback_only() -> None:
     assert _fields("tls://GW.Example.com:7443") == ("tls", "gw.example.com", 7443, "")
     assert _fields("wss://gw.example.com:443/qgw") == ("wss", "gw.example.com", 443, "/qgw")
     for bad in ("tls://127.1:7443", "wss://0127.0.0.1:1/q", "tls://-bad-.example:1", "tls://a..b:1"):
@@ -154,7 +154,7 @@ def test_nb_ep_07_client_hostnames_and_plaintext_loopback_only() -> None:
         assert create_client(url, opts, h, allowed_schemes=NB_SCHEMES).closed  # constructed, not yet connected
 
 
-def test_nb_ep_08_existing_schemes_parse_unchanged() -> None:
+def test_existing_schemes_parse_unchanged() -> None:
     # Field-by-field results recorded from the pre-northbound parser (git HEAD before this change).
     expected = {
         "tcp://127.0.0.1:7101": ("tcp", "127.0.0.1", 7101, ""),
@@ -181,7 +181,7 @@ def test_nb_ep_08_existing_schemes_parse_unchanged() -> None:
         assert Endpoint.parse(url).pipe_path == "\\\\.\\pipe\\" + name
 
 
-def test_nb_ep_09_scheme_whitelist_precedes_dynamic_import() -> None:
+def test_scheme_whitelist_precedes_dynamic_import() -> None:
     script = """
 import sys
 from qmt_gateway.constants import NB_SCHEMES

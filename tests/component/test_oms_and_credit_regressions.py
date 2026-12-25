@@ -586,7 +586,7 @@ async def test_opus_p0_3_and_carbon_p0_1_frame_isolation(tmp_path: Path, scheme:
         await svc.stop()
 
 
-async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_preauth_and_ring(tmp_path: Path) -> None:
+async def test_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_preauth_and_ring(tmp_path: Path) -> None:
     """Regression coverage for Carbon P2-1/P2-2 and Opus P2-2/P2-3/P2-5/P2-9/P2-10/P2-11/P2-14."""
     clock = FakeClock()
     svc = await GatewayService.start(
@@ -730,7 +730,7 @@ async def test_p2_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_prea
         await svc.stop()
 
 
-def test_issue21_credit_debt_and_asset_domain_mapping() -> None:
+def test_credit_debt_and_asset_domain_mapping() -> None:
     """#21: repaid / interest / rate / renewal fields map to fixed-point domain fields with range guards."""
     debt = broker_debt_to_domain(
         BrokerDebtDTO(

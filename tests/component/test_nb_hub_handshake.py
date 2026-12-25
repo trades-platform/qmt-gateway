@@ -82,7 +82,7 @@ def _tail_bits(text: str) -> str:
 # ============================================================================================ §13.1
 
 
-async def test_nb_pro_05_challenge_sent_immediately_with_all_fields(tmp_path: Path) -> None:
+async def test_challenge_sent_immediately_with_all_fields(tmp_path: Path) -> None:
     """T-NB-PRO-05: the first frame on tcp and ws is a strict-JSON ``challenge`` with every field, sent without any
     client byte or clock movement; each connection gets its own 32-byte nonce."""
     listeners = [{"url": "tcp://127.0.0.1:0"}, {"url": "ws://127.0.0.1:0/qgw"}]
@@ -107,7 +107,7 @@ async def test_nb_pro_05_challenge_sent_immediately_with_all_fields(tmp_path: Pa
         assert all(s.state is NbState.PREAUTH for s in h.hub.sessions())
 
 
-async def test_nb_pro_06_preauth_deadline_closes_and_counts_once(tmp_path: Path) -> None:
+async def test_preauth_deadline_closes_and_counts_once(tmp_path: Path) -> None:
     """T-NB-PRO-06: a silent connection is closed exactly at ``accepted + auth_timeout_ms`` (FakeClock) and the
     source is charged exactly one failure, never again afterwards."""
     async with NbHarness(tmp_path) as h:
@@ -137,7 +137,7 @@ async def test_nb_pro_06_preauth_deadline_closes_and_counts_once(tmp_path: Path)
 # ============================================================================================ §13.2
 
 
-async def test_nb_auth_09_valid_handshake(tmp_path: Path) -> None:
+async def test_valid_handshake(tmp_path: Path) -> None:
     """T-NB-AUTH-09: valid hello → hello_ack with every field and a verifiable ``server_proof`` before any other
     session frame; codec switch to MessagePack; strategy CallerContext; preauth slot released; frame limit raised."""
     async with NbHarness(tmp_path, strategies={"alpha1": {}, "alpha2": {}}) as h:
@@ -182,7 +182,7 @@ async def test_nb_auth_09_valid_handshake(tmp_path: Path) -> None:
         assert (await json_cli.rpc("sys.ping")).codec == "json"
 
 
-async def test_nb_auth_10_replayed_hello_fails(tmp_path: Path) -> None:
+async def test_replayed_hello_fails(tmp_path: Path) -> None:
     """T-NB-AUTH-10: a hello captured for one connection's nonce fails on another connection (E_AUTH_FAILED)."""
     async with NbHarness(tmp_path, northbound=RELAXED) as h:
         victim = h.client()
@@ -200,7 +200,7 @@ async def test_nb_auth_10_replayed_hello_fails(tmp_path: Path) -> None:
         assert reply.t == "hello_ack"
 
 
-async def test_nb_auth_11_unknown_strategy_and_wrong_secret_indistinguishable(
+async def test_unknown_strategy_and_wrong_secret_indistinguishable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-AUTH-11: unknown strategy vs. wrong secret of a strategy with 64 CIDRs and a cert pin: byte-identical
@@ -265,7 +265,7 @@ async def test_nb_auth_11_unknown_strategy_and_wrong_secret_indistinguishable(
         assert (_fails(h, "unknown"), _fails(h, "proof"), _fails(h, "ip")) == (1, 1, 1)
 
 
-async def test_nb_auth_12_tampered_hello_parameters_fail(tmp_path: Path) -> None:
+async def test_tampered_hello_parameters_fail(tmp_path: Path) -> None:
     """T-NB-AUTH-12: changing any proof-covered hello parameter after the proof was computed fails (E_AUTH_FAILED)."""
     strategies = {"alpha1": {}, "alpha2": {}}
     cases: list[tuple[str, dict[str, Any], dict[str, Any], tuple[str, ...]]] = [
@@ -297,7 +297,7 @@ async def test_nb_auth_12_tampered_hello_parameters_fail(tmp_path: Path) -> None
         assert ok.hello_ack is not None and ok.hello_ack["accounts"] == [STOCK]
 
 
-async def test_nb_auth_14_first_frame_not_hello_is_unauthenticated(tmp_path: Path) -> None:
+async def test_first_frame_not_hello_is_unauthenticated(tmp_path: Path) -> None:
     """T-NB-AUTH-14: a business ``rpc_req`` as first frame → ``auth_fail{E_UNAUTHENTICATED}``; no handler runs."""
     async with NbHarness(tmp_path) as h:
         calls: list[Any] = []
@@ -354,7 +354,7 @@ async def test_nb_auth_malformed_hello_is_bad_frame(tmp_path: Path) -> None:
         assert _fails(h, "bad_frame") == len(clients)
 
 
-async def test_nb_auth_22_concurrent_guessing_bans_before_sixth_accept(tmp_path: Path) -> None:
+async def test_concurrent_guessing_bans_before_sixth_accept(tmp_path: Path) -> None:
     """T-NB-AUTH-22: five concurrent wrong proofs within 10 ms ban the source synchronously; the sixth connection
     is closed at accept (``banned``) and ``AUTH_FAIL_BAN{listener: northbound, pool: local}`` is raised."""
     async with NbHarness(tmp_path) as h:
@@ -398,7 +398,7 @@ async def test_nb_auth_22_concurrent_guessing_bans_before_sixth_accept(tmp_path:
         assert bans[0].data["listener"] == "northbound" and bans[0].data["pool"] == "local"
 
 
-async def test_nb_auth_24_forbidden_accounts_not_counted(tmp_path: Path) -> None:
+async def test_forbidden_accounts_not_counted(tmp_path: Path) -> None:
     """T-NB-AUTH-24: accounts outside ``allowed_accounts`` → immediate ``E_FORBIDDEN{unexpected}``, never counted."""
     async with NbHarness(tmp_path, strategies={"alpha1": {"allowed_accounts": [STOCK]}}) as h:
         for requested, unexpected in (([STOCK, "gj_stock_01"], ["gj_stock_01"]), ([CREDIT], [CREDIT])):
@@ -413,7 +413,7 @@ async def test_nb_auth_24_forbidden_accounts_not_counted(tmp_path: Path) -> None
         assert ok.hello_ack is not None and ok.hello_ack["accounts"] == [STOCK]
 
 
-async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
+async def test_allowed_ips_local_only_matches_ipc(
     tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
     """T-NB-AUTH-27: ``allowed_ips: ["local"]`` rejects loopback TCP (E_AUTH_FAILED) and accepts unix and npipe;
@@ -449,7 +449,7 @@ async def test_nb_auth_27_allowed_ips_local_only_matches_ipc(
         assert s2.peer.limiter_key == "npipe:pid=4321"
 
 
-async def test_nb_auth_28_pinned_strategy_requires_matching_client_cert(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_pinned_strategy_requires_matching_client_cert(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-AUTH-28: a strategy with ``tls_client_cert_sha256`` is rejected over one-way TLS, mTLS without a
     certificate, unix and the trusted proxy (E_AUTH_FAILED, reason pin); only the pinned client cert succeeds.
     ``unix://`` is POSIX-only: on Windows the same-host IPC leg is npipe (fake NPFS)."""

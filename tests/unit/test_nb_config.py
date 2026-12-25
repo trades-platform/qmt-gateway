@@ -96,7 +96,7 @@ def _bad(tree: dict[str, Any], match: str | None = None, *, platform: str = "lin
     return msg
 
 
-def test_nb_cfg_01_scheme_whitelist_and_zmq_rejected() -> None:
+def test_scheme_whitelist_and_zmq_rejected() -> None:
     """T-NB-CFG-01: unix/npipe/tcp/ws/tls/wss/zmq+tcp are accepted; other zmq+* variants are rejected."""
     matrix = _tree(UNIX, TCP, WS, TLS_LAN, WSS_WAN, NPIPE, ZMQ_LOOPBACK)
     cfg = _ok(matrix)
@@ -116,7 +116,7 @@ def test_nb_cfg_01_scheme_whitelist_and_zmq_rejected() -> None:
         _bad(_tree({"url": url}), r"unsupported northbound scheme")
 
 
-def test_nb_cfg_02_agent_link_rejects_northbound_schemes() -> None:
+def test_agent_link_rejects_northbound_schemes() -> None:
     """T-NB-CFG-02: agent_listen.endpoints keeps tcp/npipe only (rejects northbound schemes incl. zmq+tcp)."""
     for ep in (
         "tls://0.0.0.0:7101",
@@ -130,7 +130,7 @@ def test_nb_cfg_02_agent_link_rejects_northbound_schemes() -> None:
     assert ok.agent_listen.endpoints == ["tcp://127.0.0.1:7101", "npipe://./pipe/qgw"]
 
 
-def test_nb_cfg_03_plaintext_non_loopback_or_wildcard_rejected() -> None:
+def test_plaintext_non_loopback_or_wildcard_rejected() -> None:
     """T-NB-CFG-03: plaintext tcp/ws must bind 127.0.0.0/8 or ::1 (no switch can relax this)."""
     for url in (
         "tcp://0.0.0.0:7201",
@@ -145,7 +145,7 @@ def test_nb_cfg_03_plaintext_non_loopback_or_wildcard_rejected() -> None:
         _ok(_tree({"url": url}))
 
 
-def test_nb_cfg_04_host_names_and_non_canonical_literals_rejected() -> None:
+def test_host_names_and_non_canonical_literals_rejected() -> None:
     """T-NB-CFG-04: host names, 127.1, IPv4-mapped/zoned/non-canonical IPv6, userinfo and dot segments rejected."""
     for listener in (
         {"url": "tcp://localhost:7201"},
@@ -166,7 +166,7 @@ def test_nb_cfg_04_host_names_and_non_canonical_literals_rejected() -> None:
     _ok(_tree({"url": "tls://[2001:db8::5]:7443", "exposure": "lan", "tls": TLS_FILES}))
 
 
-def test_nb_cfg_05_exposure_required_or_forbidden() -> None:
+def test_exposure_required_or_forbidden() -> None:
     """T-NB-CFG-05: tls/wss/proxied ws need exposure lan|wan; local listeners reject lan/wan."""
     for listener in (TLS_LAN, WSS_WAN, WS_PROXY):
         _bad(_tree(_with(listener, exposure=None)), r"exposure is required")
@@ -185,7 +185,7 @@ def test_nb_cfg_05_exposure_required_or_forbidden() -> None:
     ]
 
 
-def test_nb_cfg_06_wan_requires_mtls_and_tls13() -> None:
+def test_wan_requires_mtls_and_tls13() -> None:
     """T-NB-CFG-06: exposure wan without client_auth required or with TLSv1_2 is rejected."""
     for listener in (
         _with(WSS_WAN, tls__client_auth="optional"),
@@ -228,7 +228,7 @@ def test_nb_cfg_listener_and_ipc_validation() -> None:
     _ok(_tree(UNIX, {"url": "unix:///run/qgw/nb2.sock"}))
 
 
-def test_nb_cfg_11_proxy_trusted_loopback_only() -> None:
+def test_proxy_trusted_loopback_only() -> None:
     """T-NB-CFG-11: proxy.trusted must be non-empty and every entry a loopback CIDR."""
     for trusted in (
         [],
@@ -245,7 +245,7 @@ def test_nb_cfg_11_proxy_trusted_loopback_only() -> None:
         _ok(_tree(_with(WS_PROXY, proxy__trusted=trusted)))
 
 
-def test_nb_cfg_12_proxy_secret_missing_or_weak() -> None:
+def test_proxy_secret_missing_or_weak() -> None:
     """T-NB-CFG-12: proxy.secret is mandatory and follows the strategy secret rules; never echoed."""
     _bad(_tree(_with(WS_PROXY, proxy__secret=None)), r"missing required field 'secret'")
     for weak in ("", PROXY_SECRET[:42], "ab" * 25, PROXY_SECRET[:-1] + "+", PROXY_SECRET[:-1] + " "):
@@ -255,7 +255,7 @@ def test_nb_cfg_12_proxy_secret_missing_or_weak() -> None:
     _ok(_tree(_with(WS_PROXY, proxy__cert_files=["/a", "/b", "/c", "/d"])))
 
 
-def test_nb_cfg_13_unix_mode_without_other_bits() -> None:
+def test_unix_mode_without_other_bits() -> None:
     """T-NB-CFG-13: unix.mode must match ^0?[0-7]{3}$ and must not grant any permission to other."""
     for mode in ("0601", "0602", "0604", "0777", "607"):
         _bad(_tree(_with(UNIX, unix={"mode": mode})), r"unix\.mode must not grant any permission to other")
@@ -270,7 +270,7 @@ def test_nb_cfg_13_unix_mode_without_other_bits() -> None:
         assert unix is not None and unix.to_settings().mode == int(mode, 8)
 
 
-def test_nb_cfg_14_endpoint_conflicts() -> None:
+def test_endpoint_conflicts() -> None:
     """T-NB-CFG-14: same port with equal or wildcard address (per family), or an Agent host name, conflicts."""
     conflicts = (
         (["tcp://127.0.0.1:7101"], [{"url": "tcp://127.0.0.1:7101"}]),
@@ -297,7 +297,7 @@ def test_nb_cfg_14_endpoint_conflicts() -> None:
         _ok(_with(_tree(*listeners), agent_listen__endpoints=agent_eps))
 
 
-def test_nb_cfg_17_listeners_require_strategies() -> None:
+def test_listeners_require_strategies() -> None:
     """T-NB-CFG-17 (updated in v3 R§9.1): non-empty listeners allow empty strategies so a fresh DB can boot."""
     assert _ok(_with(_tree(), strategies={})).strategies == {}
     assert _ok(_with(_tree(), northbound__listeners=[], strategies={})).strategies == {}
@@ -305,7 +305,7 @@ def test_nb_cfg_17_listeners_require_strategies() -> None:
     assert _ok(_with(_tree(), northbound__listeners=[])).strategies
 
 
-def test_nb_cfg_18_strategy_id_regex_and_wb_prefix() -> None:
+def test_strategy_id_regex_and_wb_prefix() -> None:
     """T-NB-CFG-18: strategy_id matches ^[A-Za-z][A-Za-z0-9_.-]{0,63}$ and the wb_ prefix is reserved."""
     for sid in ("1alpha", "_x", "a" * 65, "al pha", "alpha/1", "\u03b1", "", "-a"):
         msg = _bad(_with(_tree(), strategies={sid: _strategy()}), r"invalid strategy_id")
@@ -316,7 +316,7 @@ def test_nb_cfg_18_strategy_id_regex_and_wb_prefix() -> None:
         assert sid in _ok(_with(_tree(), strategies={sid: _strategy()})).strategies
 
 
-def test_nb_cfg_19_secret_format_length_and_diversity() -> None:
+def test_secret_format_length_and_diversity() -> None:
     """T-NB-CFG-19: ^[A-Za-z0-9_-]{43,256}$ with at least 16 distinct characters; never echoed."""
     sixteen = "0123456789abcdef"
     for weak in (
@@ -336,7 +336,7 @@ def test_nb_cfg_19_secret_format_length_and_diversity() -> None:
         _ok(_with(_tree(), strategies={"alpha1": _strategy(secret=good)}))
 
 
-def test_nb_cfg_20_secrets_pairwise_distinct_and_not_echoed() -> None:
+def test_secrets_pairwise_distinct_and_not_echoed() -> None:
     """T-NB-CFG-20: Agent tokens, strategy secrets and proxy secrets are pairwise distinct; messages name owners."""
     shared = STRAT_SECRET_B  # valid both as Agent token (>= 32) and as secret (format + diversity)
     agent_shared = {"htsc-01": {"provider": "htsc", "auth_token": shared}}
@@ -354,7 +354,7 @@ def test_nb_cfg_20_secrets_pairwise_distinct_and_not_echoed() -> None:
     assert set(cfg.secret_values()) == {AGENT_TOKEN, STRAT_SECRET, PROXY_SECRET, PROXY_SECRET_B}
 
 
-def test_nb_cfg_21_allowed_accounts_non_empty_and_known() -> None:
+def test_allowed_accounts_non_empty_and_known() -> None:
     """T-NB-CFG-21: allowed_accounts must be non-empty, known logical accounts and without duplicates."""
     for accounts, match in (
         ([], r"allowed_accounts must be non-empty"),
@@ -368,7 +368,7 @@ def test_nb_cfg_21_allowed_accounts_non_empty_and_known() -> None:
     _ok(_with(_tree(), strategies={"alpha1": _strategy(allowed_accounts=["htsc_stock_01", "htsc_credit_01"])}))
 
 
-def test_nb_cfg_22_allowed_ips_and_fingerprint_format() -> None:
+def test_allowed_ips_and_fingerprint_format() -> None:
     """T-NB-CFG-22: allowed_ips entries are CIDRs or "local"; pins are 64 lowercase hex characters."""
     for ips in (["10.0.0.0/33"], ["10.8.0.5/24"], ["LOCAL"], ["localhost"], ["10.0.0.1 "], [""], ["010.0.0.1"]):
         _bad(_with(_tree(), strategies={"alpha1": _strategy(allowed_ips=ips)}), r"allowed_ips\[0\] must be a CIDR")
@@ -382,7 +382,7 @@ def test_nb_cfg_22_allowed_ips_and_fingerprint_format() -> None:
         _ok(_with(_tree(), strategies={"alpha1": strategy}))
 
 
-def test_nb_cfg_23_cancel_on_disconnect_requires_can_trade() -> None:
+def test_cancel_on_disconnect_requires_can_trade() -> None:
     """T-NB-CFG-23: cancel_on_disconnect needs can_trade; optional strategy keys take the documented defaults."""
     _bad(
         _with(_tree(), strategies={"alpha1": _strategy(can_trade=False, cancel_on_disconnect=True)}),
@@ -402,7 +402,7 @@ def test_nb_cfg_23_cancel_on_disconnect_requires_can_trade() -> None:
     ) == (False, None, [], False, 3000, "reject", 2000, False)
 
 
-def test_nb_cfg_24_numeric_ranges_and_dependencies() -> None:
+def test_numeric_ranges_and_dependencies() -> None:
     """T-NB-CFG-24: numeric ranges, hb_timeout >= 3 x hb_interval, probe >= hb_interval + 500, hi >= lo."""
     base = _tree()
     bad_northbound: tuple[tuple[dict[str, Any], str], ...] = (
@@ -480,7 +480,7 @@ def test_nb_cfg_24_numeric_ranges_and_dependencies() -> None:
 # -------------------------------------------------------------------------------------- ZMQ config (T-NB-ZMQ-10..19)
 
 
-def test_nb_zmq_10_scheme_matrix() -> None:
+def test_nb_zmq_scheme_matrix() -> None:
     """T-NB-ZMQ-10: only zmq+tcp (listeners) and zmqpub+tcp (quote_channel) are accepted; other zmq+* rejected."""
     cfg = _ok(_tree(ZMQ_LOOPBACK, quote_channel=ZMQ_PUB_LOOPBACK))
     assert cfg.northbound is not None
@@ -525,7 +525,7 @@ def test_nb_zmq_config_validation() -> None:
     assert cfg.northbound.quote_channel is not None and cfg.northbound.quote_channel.pool() == "remote"
 
 
-def test_nb_zmq_14_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> None:
+def test_nb_zmq_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> None:
     """T-NB-ZMQ-14: Z85 format, per-strategy dedup, cross-strategy uniqueness, error never echoes key."""
     bad_key = "not-a-valid-z85-key"
     msg = _bad(_with(_tree(), strategies={"alpha1": _strategy(zmq_curve_public_keys=[bad_key])}), r"40-character Z85")
@@ -558,7 +558,7 @@ def test_nb_zmq_14_curve_public_keys_z85_dedup_and_cross_strategy_unique() -> No
     assert cfg.strategies["alpha1"].zmq_curve_public_keys == [Z85_PUB_A]
 
 
-def test_nb_zmq_19_missing_pyzmq_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nb_zmq_missing_pyzmq_raises_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """T-NB-ZMQ-19: missing pyzmq fails ZMQ config loading with ConfigError mentioning nb-zmq."""
     import importlib.util
 
@@ -575,7 +575,7 @@ def test_nb_zmq_19_missing_pyzmq_raises_config_error(monkeypatch: pytest.MonkeyP
     assert _ok(_tree(TCP)).northbound is not None
 
 
-def test_nb_cfg_26_unix_accepted_on_linux_rejected_on_win32() -> None:
+def test_unix_accepted_on_linux_rejected_on_win32() -> None:
     """T-NB-CFG-26: unix:// listeners load on Linux and are rejected on win32 (pointing to npipe://)."""
     tree = _tree(UNIX, TCP)
     for platform, accepted in (("linux", True), ("darwin", True), ("win32", False)):
@@ -602,7 +602,7 @@ strategies:
 """
 
 
-def test_nb_cfg_29_yaml_and_schema_errors_do_not_echo_secrets() -> None:
+def test_yaml_and_schema_errors_do_not_echo_secrets() -> None:
     """T-NB-CFG-29: YAML syntax and schema errors on secret lines report only line/column or field path,
     carry no exception chain, and neither the message nor the formatted traceback contains the secret."""
     s = SYNTAX_SECRET

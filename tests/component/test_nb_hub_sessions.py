@@ -58,7 +58,7 @@ async def _keepalive(h: NbHarness, cli: NbTestClient) -> None:
 # ============================================================================================ §14.1
 
 
-async def test_nb_auth_30_reject_mode_alive_old_session_rejects_new(tmp_path: Path) -> None:
+async def test_reject_mode_alive_old_session_rejects_new(tmp_path: Path) -> None:
     """T-NB-AUTH-30: ``duplicate_session: reject`` — the old session answers the server ``sys.ping`` probe, the new
     one gets ``E_DUPLICATE_SESSION`` (not counted) and ``STRATEGY_DUPLICATE`` (CRITICAL) is raised; old untouched."""
     async with NbHarness(tmp_path) as h:
@@ -82,7 +82,7 @@ async def test_nb_auth_30_reject_mode_alive_old_session_rejects_new(tmp_path: Pa
         assert h.metric("nb_unmatched_rpc_resp_total") == 0
 
 
-async def test_nb_auth_32_half_open_old_session_is_replaced(tmp_path: Path) -> None:
+async def test_half_open_old_session_is_replaced(tmp_path: Path) -> None:
     """T-NB-AUTH-32: no frame from the old session within ``duplicate_probe_timeout_ms`` (tick-driven) → the old
     session is closed with ``bye{E_SESSION_REPLACED, replaced}`` and the new one is accepted (one flap)."""
     async with NbHarness(tmp_path) as h:
@@ -103,7 +103,7 @@ async def test_nb_auth_32_half_open_old_session_is_replaced(tmp_path: Path) -> N
         assert _fails(h) == 0
 
 
-async def test_nb_auth_33_same_instance_supersedes_with_bye(tmp_path: Path) -> None:
+async def test_same_instance_supersedes_with_bye(tmp_path: Path) -> None:
     """T-NB-AUTH-33: the same ``client_instance_id`` supersedes the old session at once (no probe):
     ``bye{E_SESSION_CLOSED, superseded}`` is its last frame and the new session is ACTIVE."""
     async with NbHarness(tmp_path) as h:
@@ -117,7 +117,7 @@ async def test_nb_auth_33_same_instance_supersedes_with_bye(tmp_path: Path) -> N
         assert h.hub.policy.deadline(SID) is None
 
 
-async def test_nb_auth_34_replace_mode_sends_session_replaced(tmp_path: Path) -> None:
+async def test_replace_mode_sends_session_replaced(tmp_path: Path) -> None:
     """T-NB-AUTH-34: ``duplicate_session: replace`` — a different instance replaces the old session without a probe
     and the old one receives ``bye{E_SESSION_REPLACED, replaced}``."""
     async with NbHarness(tmp_path, strategies=REPLACE) as h:
@@ -129,7 +129,7 @@ async def test_nb_auth_34_replace_mode_sends_session_replaced(tmp_path: Path) ->
         assert (await b.rpc("sys.ping")).e is None
 
 
-async def test_nb_auth_35_flapping_quarantines_new_logins(tmp_path: Path) -> None:
+async def test_flapping_quarantines_new_logins(tmp_path: Path) -> None:
     """T-NB-AUTH-35: three replacements within 30 s quarantine the strategy for 60 s: new logins get
     ``E_SESSION_QUARANTINED{retry_after_ms}`` (not counted), the current session stays, ``STRATEGY_FLAPPING``."""
     async with NbHarness(tmp_path, strategies=REPLACE) as h:
@@ -158,7 +158,7 @@ async def test_nb_auth_35_flapping_quarantines_new_logins(tmp_path: Path) -> Non
         assert after.hello_ack is not None
 
 
-async def test_nb_auth_39_late_eof_of_superseded_session_is_fenced(tmp_path: Path) -> None:
+async def test_late_eof_of_superseded_session_is_fenced(tmp_path: Path) -> None:
     """T-NB-AUTH-39: an old session that already saw EOF is superseded before its disconnect callback ran; the late
     ``eof`` callback neither removes the new session nor starts the disconnect grace timer."""
     strategies = {SID: {"cancel_on_disconnect": True, "disconnect_grace_ms": 500}}
@@ -194,7 +194,7 @@ async def test_nb_auth_39_late_eof_of_superseded_session_is_fenced(tmp_path: Pat
 # ============================================================================================ §14.2
 
 
-async def test_nb_pro_09_server_heartbeat_period(tmp_path: Path) -> None:
+async def test_server_heartbeat_period(tmp_path: Path) -> None:
     """T-NB-PRO-09: the server sends ``hb{owner_heads[, account_heads]}`` every ``hb_interval_ms`` (FakeClock), in
     the session codec; ``account_heads`` only for ``observe_all`` sessions; heads cover LIVE accounts."""
     strategies = {SID: {}, "watch": {"observe_all": True, "can_trade": False}}
@@ -222,7 +222,7 @@ async def test_nb_pro_09_server_heartbeat_period(tmp_path: Path) -> None:
         assert s.next_hb_mono == pytest.approx(base + 3.0)
 
 
-async def test_nb_pro_10_silent_client_closed_after_hb_timeout(tmp_path: Path) -> None:
+async def test_silent_client_closed_after_hb_timeout(tmp_path: Path) -> None:
     """T-NB-PRO-10: any inbound frame refreshes liveness; 10 s without any frame closes with ``hb_timeout`` (no
     ``bye``; disconnect policy sees a normal close)."""
     async with NbHarness(tmp_path) as h:

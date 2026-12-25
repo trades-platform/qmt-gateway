@@ -26,7 +26,7 @@ from qmt_agent.normalize import (
 
 
 class TestPhase2BDataRpcs(unittest.TestCase):
-    def test_p2b_review_dataframe_ndarray_truthiness_dates_and_scalar(self):
+    def test_dataframe_ndarray_truthiness_dates_and_scalar(self):
         """Carbon P1-2 + Opus P2-12 + Carbon P2-3: ndarray bool(), 14-digit dates, invalid dates, _scalar."""
         class _StrictNdArray(object):
             def __init__(self, items):

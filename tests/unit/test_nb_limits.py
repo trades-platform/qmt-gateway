@@ -21,7 +21,7 @@ def _ban(lim: ConnectionLimiter, key: str) -> None:
     assert lim.is_banned(key)
 
 
-def test_nb_lim_01_exempt_ticket_counts_only_total_and_preauth() -> None:
+def test_exempt_ticket_counts_only_total_and_preauth() -> None:
     lim = ConnectionLimiter(max_per_ip=1, clock=FakeClock())
     _ban(lim, "127.0.0.1")
     t1 = _ticket(lim.admit("127.0.0.1", exempt=True, listener="ws-proxy"))
@@ -37,7 +37,7 @@ def test_nb_lim_01_exempt_ticket_counts_only_total_and_preauth() -> None:
     assert (lim.total_connections, lim.preauth_connections, lim.preauth_for_listener("ws-proxy")) == (0, 0, 0)
 
 
-def test_nb_lim_02_rebind_checks_new_key_before_counting() -> None:
+def test_rebind_checks_new_key_before_counting() -> None:
     lim = ConnectionLimiter(max_per_ip=1, clock=FakeClock())
     _ban(lim, "203.0.113.7")
     t = _ticket(lim.admit("127.0.0.1", exempt=True))
@@ -54,7 +54,7 @@ def test_nb_lim_02_rebind_checks_new_key_before_counting() -> None:
     assert lim.total_connections == 0 and lim.source_count("192.0.2.10") == 0
 
 
-def test_nb_lim_03_release_exactly_once_and_only_counted_key() -> None:
+def test_release_exactly_once_and_only_counted_key() -> None:
     lim = ConnectionLimiter(max_per_ip=4, clock=FakeClock())
     peer = _ticket(lim.admit("127.0.0.1"))  # an unrelated direct connection from the proxy address
     proxied = _ticket(lim.admit("127.0.0.1", exempt=True))
@@ -74,7 +74,7 @@ def test_nb_lim_03_release_exactly_once_and_only_counted_key() -> None:
     assert (lim.total_connections, lim.preauth_connections, lim.source_count("127.0.0.1")) == (0, 0, 0)
 
 
-def test_nb_lim_05_ipv6_slash64_buckets_without_touching_exact_matching() -> None:
+def test_ipv6_slash64_buckets_without_touching_exact_matching() -> None:
     lim = ConnectionLimiter(max_per_ip=8, ipv6_prefix_bucket=True, clock=FakeClock())
     tickets = [_ticket(lim.admit(f"2001:db8:1:2::{i + 1:x}")) for i in range(8)]
     assert {t.counted_key for t in tickets} == {"2001:db8:1:2::/64"}
@@ -94,7 +94,7 @@ def test_nb_lim_05_ipv6_slash64_buckets_without_touching_exact_matching() -> Non
     assert plain.bucket("2001:db8:1:2::5") == "2001:db8:1:2::5"
 
 
-def test_nb_lim_06_state_tables_bounded_under_forged_sources() -> None:
+def test_state_tables_bounded_under_forged_sources() -> None:
     clock = FakeClock()
     lim = ConnectionLimiter(clock=clock, max_tracked_sources=16384)
     for i in range(100_000):
@@ -107,7 +107,7 @@ def test_nb_lim_06_state_tables_bounded_under_forged_sources() -> None:
     assert banning.is_banned("2001:db8::1869f")  # most recent ban kept
 
 
-def test_nb_lim_07_ban_window_and_expiry() -> None:
+def test_ban_window_and_expiry() -> None:
     clock = FakeClock()
     lim = ConnectionLimiter(clock=clock, ban_max_failures=5, ban_window_s=60.0, ban_duration_s=300.0)
     for _ in range(4):

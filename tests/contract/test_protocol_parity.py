@@ -103,7 +103,7 @@ def test_protocol_constants_parity() -> None:
 # --- Merged from tests/contract/test_nb_contracts.py ---
 
 @pytest.mark.contract
-def test_nb_sta_01_northbound_error_table_is_separate_and_disjoint() -> None:
+def test_northbound_error_table_is_separate_and_disjoint() -> None:
     assert NB_ERROR_CODE_NUMBERS == {E_DUPLICATE_SESSION: 1017, E_SESSION_QUARANTINED: 1018}
     assert not set(NB_ERROR_CODE_NUMBERS) & set(ERROR_CODE_NUMBERS)
     assert not set(NB_ERROR_CODE_NUMBERS.values()) & set(ERROR_CODE_NUMBERS.values())

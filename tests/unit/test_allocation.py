@@ -202,7 +202,7 @@ def _mk_order(
 # ---- 1. Golden vector verification (INV-13 Rust parity) ----
 
 
-def test_b3_golden_vectors_exact_match() -> None:
+def test_golden_vectors_exact_match() -> None:
     doc = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
     for v in doc["fee_vectors"]:
         sc = FeeSchedule(fee_ver=1, **v["schedule"])
@@ -269,7 +269,7 @@ def test_b3_golden_vectors_exact_match() -> None:
 # ---- 2. F04: Two partial fills in same UoW match fresh rebuild after restart ----
 
 
-def test_b3_f04_two_partial_fills_in_same_uow_match_rebuild(tmp_path: Path) -> None:
+def test_two_partial_fills_in_same_uow_match_rebuild(tmp_path: Path) -> None:
     db, repo, _reg, eng, clock, _alerts = _setup_env(tmp_path, "f04.db")
     try:
         # Fund s1 with ¥200,000 from UNASSIGNED
@@ -310,7 +310,7 @@ def test_b3_f04_two_partial_fills_in_same_uow_match_rebuild(tmp_path: Path) -> N
 # ---- 3. F02: Manual write-off 100/1000 -> late 40/400 -> 60 unpriced -> principal stays 1000 ----
 
 
-def test_b3_f02_manual_writeoff_late_partial_and_unpriced_no_double_refund(tmp_path: Path) -> None:
+def test_manual_writeoff_late_partial_and_unpriced_no_double_refund(tmp_path: Path) -> None:
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "f02.db")
     try:
         # Give s1 100 sellable shares of 600000.SH
@@ -376,7 +376,7 @@ def test_b3_f02_manual_writeoff_late_partial_and_unpriced_no_double_refund(tmp_p
 # ---- 4. Historical fee-rate versioning: F1 order stays on F1 after F2 activates ----
 
 
-def test_b3_historical_fee_rates_f1_preserved_after_f2_active(tmp_path: Path) -> None:
+def test_historical_fee_rates_f1_preserved_after_f2_active(tmp_path: Path) -> None:
     db, repo, reg, eng, clock, _alerts = _setup_env(tmp_path, "fees.db")
     try:
         snap = PhysicalSnapshot("acc_s", 1000, 10_000_000_000, 0)
@@ -448,7 +448,7 @@ def test_b3_historical_fee_rates_f1_preserved_after_f2_active(tmp_path: Path) ->
 # ---- 5. pos_epoch bump on transfer/adjust closeout prevents old-order reprice polluting reopened position ----
 
 
-def test_b3_pos_epoch_closeout_isolates_old_reprice_from_reopened_position(tmp_path: Path) -> None:
+def test_pos_epoch_closeout_isolates_old_reprice_from_reopened_position(tmp_path: Path) -> None:
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "epoch.db")
     try:
         snap0 = PhysicalSnapshot("acc_s", 1000, 5_000_000_000, 0)
@@ -504,7 +504,7 @@ def test_b3_pos_epoch_closeout_isolates_old_reprice_from_reopened_position(tmp_p
 # ---- 6. Negative owner isolation & alert-only drift (v2: no runtime global freeze!) ----
 
 
-def test_b3_drift_alert_only_never_freezes_trading(tmp_path: Path) -> None:
+def test_drift_alert_only_never_freezes_trading(tmp_path: Path) -> None:
     db, _repo, _reg, eng, _clock, alerts = _setup_env(tmp_path, "freeze.db")
     try:
         # Fund s1 with ¥100,000
@@ -538,7 +538,7 @@ def test_b3_drift_alert_only_never_freezes_trading(tmp_path: Path) -> None:
 # ---- 7. UNASSIGNED transfer caps, locked->sellable ADJUST, offline idempotent replay, CORP_ACTION ----
 
 
-def test_b3_transfers_locked_to_sellable_offline_replay_and_corp_action(tmp_path: Path) -> None:
+def test_transfers_locked_to_sellable_offline_replay_and_corp_action(tmp_path: Path) -> None:
     db, _repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "ops.db")
     try:
         # Physical has 300 total (100 available, 200 locked)
@@ -622,7 +622,7 @@ def test_b3_transfers_locked_to_sellable_offline_replay_and_corp_action(tmp_path
 # ---- 8. ROLLOVER + all 5 startup self-audit checks (incl. principal/fee tamper keeping net cash constant!) ----
 
 
-def test_b3_rollover_and_all_five_self_audit_checks(tmp_path: Path) -> None:
+def test_rollover_and_all_five_self_audit_checks(tmp_path: Path) -> None:
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "audit.db")
     try:
         snap = PhysicalSnapshot("acc_s", 1000, 5_000_000_000, 0)
@@ -690,7 +690,7 @@ def test_b3_rollover_and_all_five_self_audit_checks(tmp_path: Path) -> None:
 # ---- 9. Deterministic seeded randomized sequence test confirming all invariants hold ----
 
 
-def test_b3_deterministic_randomized_sequence_conservation_and_self_audit(tmp_path: Path) -> None:
+def test_deterministic_randomized_sequence_conservation_and_self_audit(tmp_path: Path) -> None:
     db, repo, _reg, eng, clock, _alerts = _setup_env(tmp_path, "fuzz.db")
     try:
         rng = random.Random(20261222)
@@ -846,7 +846,7 @@ def test_b3_deterministic_randomized_sequence_conservation_and_self_audit(tmp_pa
 # ---- 10. B3 R1 review fix regressions (B3-01..B3-03, #4..#7) ----
 
 
-def test_b3_01_settle_order_on_broker_terminal_no_false_conflict(tmp_path: Path) -> None:
+def test_settle_order_on_broker_terminal_no_false_conflict(tmp_path: Path) -> None:
     """B3-01: settle_order on CANCELLED/BROKER and FILLED/BROKER must NOT write SETTLE_CONFLICT;
     partial late trade must NOT write it; only explicit complete broker final volume < manual_qty writes it."""
     db, repo, _reg, eng, _clock, alerts = _setup_env(tmp_path, "b3_01.db")
@@ -915,7 +915,7 @@ def test_b3_01_settle_order_on_broker_terminal_no_false_conflict(tmp_path: Path)
         db.close()
 
 
-def test_b3_02_adjust_repairs_negative_cash_and_pos_when_u_is_zero(tmp_path: Path) -> None:
+def test_adjust_repairs_negative_cash_and_pos_when_u_is_zero(tmp_path: Path) -> None:
     """B3-02: ADJUST caps positive-claim increase max(0,new)-max(0,old) so negative rows repair to 0 when U=0."""
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "b3_02.db")
     try:
@@ -981,7 +981,7 @@ def test_b3_02_adjust_repairs_negative_cash_and_pos_when_u_is_zero(tmp_path: Pat
         db.close()
 
 
-def test_b3_03_cash_only_adjust_with_symbol_passes_self_audit(tmp_path: Path) -> None:
+def test_cash_only_adjust_with_symbol_passes_self_audit(tmp_path: Path) -> None:
     """B3-03: cash-only ADJUST with non-empty symbol stores symbol=NULL so startup self-audit check 1 passes."""
     db, _repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "b3_03.db")
     try:
@@ -998,7 +998,7 @@ def test_b3_03_cash_only_adjust_with_symbol_passes_self_audit(tmp_path: Path) ->
         db.close()
 
 
-def test_b3_r1_04_and_05_no_phantom_locked_transfer_and_zero_cost_on_nonpositive_total(tmp_path: Path) -> None:
+def test_no_phantom_locked_transfer_and_zero_cost_on_nonpositive_total(tmp_path: Path) -> None:
     """#4: (total=0, sellable=-100) cannot transfer 100 phantom locked shares;
     #5: inbound transfer or BUY fill landing at total <= 0 zeroes cost_e4 cleanly."""
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "b3_04_05.db")
@@ -1057,7 +1057,7 @@ def test_b3_r1_04_and_05_no_phantom_locked_transfer_and_zero_cost_on_nonpositive
         db.close()
 
 
-def test_b3_r1_06_and_07_corp_action_record_day_and_fail_closed_defaults(tmp_path: Path) -> None:
+def test_corp_action_record_day_and_fail_closed_defaults(tmp_path: Path) -> None:
     """#6: record_day must be < account_day and late record-day buys posted after rollover still receive dividend;
     #7: omitted safety booleans fail closed and stale snapshot fails rollover."""
     db, repo, _reg, eng, _clock, _alerts = _setup_env(tmp_path, "b3_06_07.db")

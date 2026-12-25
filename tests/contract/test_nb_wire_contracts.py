@@ -290,7 +290,7 @@ def _int_fields(t: type[msgspec.Struct]) -> list[str]:
 
 
 @pytest.mark.contract
-def test_nb_con_01_int64_and_rpc_id_bounds_fail_as_decode_errors() -> None:
+def test_int64_and_rpc_id_bounds_fail_as_decode_errors() -> None:
     """T-NB-CON-01: out-of-int64 / out-of-range ints, bools and floats in params, and rpc ids outside [1, 2^53-1]
     fail as msgspec validation errors (never another exception), for JSON and MessagePack."""
     manifest = _load_json("manifest.json")
@@ -344,7 +344,7 @@ def test_nb_con_01_int64_and_rpc_id_bounds_fail_as_decode_errors() -> None:
 
 
 @pytest.mark.contract
-def test_nb_con_02_result_dtos_exclude_internal_fields() -> None:
+def test_result_dtos_exclude_internal_fields() -> None:
     """T-NB-CON-02: no northbound result/push DTO (including nested types) has agent_id/raw/constituents_raw/
     source_agent_id; get_etf_info params only carry `symbol`; T-CON-03 reflects every nb_wire Struct."""
     roots: list[Any] = [r for _, r in w.RPC_TYPES.values()]
@@ -457,7 +457,7 @@ def _compute(inputs: dict[str, Any], cb_data: bytes) -> dict[str, str]:
 
 
 @pytest.mark.contract
-def test_nb_con_06_transcript_and_proof_vectors_byte_exact() -> None:
+def test_transcript_and_proof_vectors_byte_exact() -> None:
     """T-NB-CON-06: every transcript/proof vector recomputes byte-for-byte; expectations between cases hold."""
     vec = _load_json("nb_auth_vectors.json")
     cases = {c["name"]: c for c in vec["cases"]}
@@ -521,7 +521,7 @@ def test_nb_con_06_transcript_and_proof_vectors_byte_exact() -> None:
 
 
 @pytest.mark.contract
-def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None:
+def test_every_rpc_method_has_vectors_matching_table_and_d17() -> None:
     """T-NB-CON-05: every method of the D17 catalog has a request and success-response vector; params/result field
     sets agree between the vectors, `northbound/rpc.py`, `nb_wire.RPC_TYPES`, the schema index and design D17."""
     assert list(NB_METHODS) == list(D17_PARAMS) == list(w.RPC_TYPES)
@@ -564,7 +564,7 @@ def test_nb_con_05_every_rpc_method_has_vectors_matching_table_and_d17() -> None
 
 
 @pytest.mark.contract
-def test_nb_con_07_websocket_vectors_byte_exact() -> None:
+def test_websocket_vectors_byte_exact() -> None:
     """T-NB-CON-07: RFC 6455 example frames, close frames, Sec-WebSocket-Accept and the 101 response byte-exact."""
     vec = _load_json("ws_vectors.json")
     for a in vec["accept"]:
@@ -610,7 +610,7 @@ def test_nb_con_07_websocket_vectors_byte_exact() -> None:
 
 
 @pytest.mark.contract
-def test_nb_con_08_schema_file_matches_generated_schema() -> None:
+def test_schema_file_matches_generated_schema() -> None:
     """T-NB-CON-08: `nb_wire.schema.json` equals the schema generated from the DTOs byte-for-byte."""
     committed = (NB_DIR / "nb_wire.schema.json").read_bytes()
     generated = w.nb_wire_schema_json()

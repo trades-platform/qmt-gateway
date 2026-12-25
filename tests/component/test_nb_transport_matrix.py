@@ -365,7 +365,7 @@ async def _uvloop_roundtrips(env: _Env) -> list[str]:
     return done
 
 
-async def test_nb_trn_07_callbacks_exactly_once_and_payload_identical(env: _Env) -> None:
+async def test_nb_trn_callbacks_exactly_once_and_payload_identical(env: _Env) -> None:
     for scheme in _matrix():
         await _roundtrip_case(scheme, env, capture=scheme in CAPTURED)
     if importlib.util.find_spec("uvloop") is not None:
@@ -375,12 +375,12 @@ async def test_nb_trn_07_callbacks_exactly_once_and_payload_identical(env: _Env)
         assert done == list(_matrix(("unix", "tcp", "tls", "ws", "wss")))
 
 
-async def test_nb_trn_08_set_max_frame_bytes_effective(env: _Env) -> None:
+async def test_nb_trn_set_max_frame_bytes_effective(env: _Env) -> None:
     for scheme in _matrix():
         await _max_frame_case(scheme, env)
 
 
-async def test_nb_trn_12_hi_overflow_closes_slow_consumer(env: _Env) -> None:
+async def test_nb_trn_hi_overflow_closes_slow_consumer(env: _Env) -> None:
     for scheme in _matrix():
         await _slow_consumer_case(scheme, env)
 

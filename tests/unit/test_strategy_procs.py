@@ -99,7 +99,7 @@ async def _wait_for(pred: Any, *, timeout_s: float = 5.0) -> None:
 # ---- 1. Zero-import closure test (strategy_procs.py & winjob.py never import qgw_strategy / strategies) ----
 
 
-def test_b8_spm_import_closure_has_zero_strategy_imports() -> None:
+def test_spm_import_closure_has_zero_strategy_imports() -> None:
     for rel in ("src/qmt_gateway/core/strategy_procs.py", "src/qmt_gateway/core/winjob.py"):
         p = REPO_ROOT / rel
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
@@ -115,7 +115,7 @@ def test_b8_spm_import_closure_has_zero_strategy_imports() -> None:
 # ---- 2. Allowlisted env (no QGW_WEB_TOKEN), ephemeral secret lifecycle, FD closure, non-loop Popen ----
 
 
-async def test_b8_allowlisted_env_ephemeral_secret_fd_closure_and_non_loop_popen(
+async def test_allowlisted_env_ephemeral_secret_fd_closure_and_non_loop_popen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("QGW_WEB_TOKEN", "top_secret_web_token_0123456789_abcdef")
@@ -201,7 +201,7 @@ async def test_b8_allowlisted_env_ephemeral_secret_fd_closure_and_non_loop_popen
 # ---- 3. Missing interpreter -> FAILED & Popen failure preserves restorable_rev ----
 
 
-async def test_b8_missing_interpreter_fails_and_preserves_restorable_rev(tmp_path: Path) -> None:
+async def test_missing_interpreter_fails_and_preserves_restorable_rev(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "miss.db", tmp_path / "st", tmp_path / "lg"))
     app = GatewayApp(cfg, clock=clock)
@@ -226,7 +226,7 @@ async def test_b8_missing_interpreter_fails_and_preserves_restorable_rev(tmp_pat
 # ---- 4. Exit codes 0 / 2 / 3 / 4 & crash_loop (5 in 300s + CRITICAL alert) ----
 
 
-async def test_b8_exit_codes_0_2_3_4_and_crash_loop(tmp_path: Path) -> None:
+async def test_exit_codes_0_2_3_4_and_crash_loop(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "exits.db", tmp_path / "st", tmp_path / "lg"))
     app = GatewayApp(cfg, clock=clock)
@@ -275,7 +275,7 @@ async def test_b8_exit_codes_0_2_3_4_and_crash_loop(tmp_path: Path) -> None:
 # ---- 5. Config timeout (FAILED(config_timeout)), BrokenPipe swallowed, & spawn-vs-shutdown orphan kill ----
 
 
-async def test_b8_config_timeout_and_spawn_shutdown_race_kills_orphan(
+async def test_config_timeout_and_spawn_shutdown_race_kills_orphan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clock = _clock_at(10, 0)
@@ -326,7 +326,7 @@ async def test_b8_config_timeout_and_spawn_shutdown_race_kills_orphan(
 # ---- 6. target_rev frozen during restart_wait (later draft save MUST NOT sneak in!) ----
 
 
-async def test_b8_target_rev_frozen_during_restart_wait(tmp_path: Path) -> None:
+async def test_target_rev_frozen_during_restart_wait(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "rw.db", tmp_path / "st", tmp_path / "lg"))
     app = GatewayApp(cfg, clock=clock)
@@ -374,7 +374,7 @@ async def test_b8_target_rev_frozen_during_restart_wait(tmp_path: Path) -> None:
 # ---- 7. B06 FIX: switch_wait survives TWO consecutive restarts & blocks manual/1-click/auto-restore ----
 
 
-async def test_b8_switch_wait_survives_two_restarts_and_blocks_all_starts_and_restores(tmp_path: Path) -> None:
+async def test_switch_wait_survives_two_restarts_and_blocks_all_starts_and_restores(tmp_path: Path) -> None:
     clock = _clock_at(10, 0)
     db_path = tmp_path / "b06.db"
     cfg = load_config_text(_yaml(db_path, tmp_path / "st", tmp_path / "lg"))
@@ -432,7 +432,7 @@ async def test_b8_switch_wait_survives_two_restarts_and_blocks_all_starts_and_re
 # ---- 8. Manual stop excluded, widening restorable_rev excluded, 7-check auto-restore gate, StopReport & symlink ----
 
 
-async def test_b8_restore_rules_7check_gate_shutdown_fence_stop_report_and_symlink_refusal(tmp_path: Path) -> None:
+async def test_restore_rules_7check_gate_shutdown_fence_stop_report_and_symlink_refusal(tmp_path: Path) -> None:
     clock = _clock_at(10, 0, day=22)
     db_path = tmp_path / "gate.db"
     log_root = tmp_path / "lg"
@@ -549,7 +549,7 @@ async def test_b8_restore_rules_7check_gate_shutdown_fence_stop_report_and_symli
 # ---- 10. T-B8-FIX1 B8-01: Real child process auto-restorable (live & paper) + run_auto_restore ----
 
 
-async def test_b8_fix1_b801_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> None:
+async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> None:
     from qmt_gateway.domain.enums import AccountReadiness
     from qmt_gateway.domain.models import Position, StockAsset
     from qmt_gateway.northbound.runtime import start_northbound
@@ -739,7 +739,7 @@ async def test_b8_fix1_b801_real_child_auto_restorable_and_boot_restore(tmp_path
 # ---- 11. T-B8-FIX1 B8-02: select_local_nb_url skips tls:// and non-loopback tcp:// ----
 
 
-def test_b8_fix1_b802_select_local_nb_url_skips_tls_and_non_loopback(tmp_path: Path) -> None:
+def test_select_local_nb_url_skips_tls_and_non_loopback(tmp_path: Path) -> None:
     from qmt_gateway.core.strategy_procs import select_local_nb_url
 
     assert (
@@ -787,7 +787,7 @@ def test_b8_fix1_b802_select_local_nb_url_skips_tls_and_non_loopback(tmp_path: P
 # ---- 12. T-B8-FIX1 B8-03: start_strategy & restart_strategy enforce is_publish=True + allowed rev set ----
 
 
-async def test_b8_fix1_b803_start_and_restart_reject_invalid_draft_and_non_owner_shared_rev(tmp_path: Path) -> None:
+async def test_start_and_restart_reject_invalid_draft_and_non_owner_shared_rev(tmp_path: Path) -> None:
     from qmt_gateway.core.strategy_registry import AllocConfig
 
     cfg = load_config_text(_yaml(tmp_path / "b803.db", tmp_path / "st", tmp_path / "lg"))

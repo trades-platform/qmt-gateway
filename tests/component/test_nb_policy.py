@@ -186,7 +186,7 @@ async def _bye(cli: NbTestClient) -> dict[str, Any]:
 # ============================================================================================ §18.1
 
 
-async def test_nb_dsc_01_reconnect_within_grace_cancels_nothing(tmp_path: Path) -> None:
+async def test_reconnect_within_grace_cancels_nothing(tmp_path: Path) -> None:
     """T-NB-DSC-01: the session dies by ``hb_timeout`` (terminal kind ``normal``), the strategy authenticates again
     2 s later (grace 3000 ms) → timer cancelled at the activation entry, no decision, no cancel request, no alert,
     even long after the original deadline."""
@@ -228,7 +228,7 @@ def _risk(cancels_per_sec: float) -> dict[str, Any]:
     }
 
 
-async def test_nb_dsc_02_expiry_cancels_with_disconnect_source_despite_rate_limit(tmp_path: Path) -> None:
+async def test_expiry_cancels_with_disconnect_source_despite_rate_limit(tmp_path: Path) -> None:
     """T-NB-DSC-02: no session within the grace → every in-scope open order gets a ``DISCONNECT`` cancel that is
     enqueued on the Agent link although the account's cancel bucket is empty at the decision (DISCONNECT is exempt
     from the cancel rate limit only); the bucket stays empty for other callers."""
@@ -268,7 +268,7 @@ async def test_nb_dsc_02_expiry_cancels_with_disconnect_source_despite_rate_limi
         assert h.hub.policy.state(SID) == "decided" and h.hub.policy.deadline(SID) is None
 
 
-async def test_nb_dsc_04_account_not_ready_is_deferred(tmp_path: Path) -> None:
+async def test_account_not_ready_is_deferred(tmp_path: Path) -> None:
     """T-NB-DSC-04: at the expiry STOCK is ``RECONCILING`` → its order gets a ``DEFERRED`` DISCONNECT request
     (counted in ``deferred``, nothing sent) while the READY CREDIT order is sent; once STOCK is READY again the
     deferred request is sent exactly once with the same ``cancel_uid``."""
@@ -297,7 +297,7 @@ async def test_nb_dsc_04_account_not_ready_is_deferred(tmp_path: Path) -> None:
         assert [r["cancel_uid"] for r in _rows_for(h, stock)] == [srow["cancel_uid"]]
 
 
-async def test_nb_dsc_05_replaced_superseded_server_stop_start_no_timer(tmp_path: Path) -> None:
+async def test_replaced_superseded_server_stop_start_no_timer(tmp_path: Path) -> None:
     """T-NB-DSC-05: sessions closed because they were replaced (``duplicate_session: replace``), superseded (same
     ``client_instance_id``) or by the server stop never start the grace timer; a normal close of the surviving
     session does (positive control) and the server stop then disarms it without a decision."""
@@ -357,7 +357,7 @@ async def _seed_previous_run(
     return mine, theirs
 
 
-async def test_nb_dsc_08_startup_grace_expiry_after_restart_cancels(tmp_path: Path) -> None:
+async def test_startup_grace_expiry_after_restart_cancels(tmp_path: Path) -> None:
     """T-NB-DSC-08: after a restart the strategy (``cancel_on_disconnect``, open in-scope orders) does not come back
     within ``startup_disconnect_grace_s`` → its open orders are cancelled with source ``DISCONNECT`` at the first
     tick at/after ``admission_open + 30 s``; strategies without the flag or without open orders get no timer. A later
@@ -392,7 +392,7 @@ async def test_nb_dsc_08_startup_grace_expiry_after_restart_cancels(tmp_path: Pa
         assert len(_cancel_rows(h)) == 2
 
 
-async def test_nb_dsc_09_first_auth_cancels_startup_timer_from_admission_open(
+async def test_first_auth_cancels_startup_timer_from_admission_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NB-DSC-09: the startup grace starts at the admission-open instant (7 s after the service started here),
@@ -449,7 +449,7 @@ async def test_nb_dsc_09_first_auth_cancels_startup_timer_from_admission_open(
 # ============================================================================================ §18.3
 
 
-async def test_nb_dsc_14_disconnect_during_shutdown_starts_nothing(tmp_path: Path) -> None:
+async def test_disconnect_during_shutdown_starts_nothing(tmp_path: Path) -> None:
     """T-NB-DSC-14: after ``begin_shutdown()`` clients disconnecting first (``cancel_on_disconnect`` on and off)
     start no timer, cancel nothing and raise no ``STRATEGY_OFFLINE``; an already running disconnect grace and a
     startup grace (restart with open orders, strategy not back yet) are disarmed and their deadlines pass without a
@@ -480,7 +480,7 @@ async def test_nb_dsc_14_disconnect_during_shutdown_starts_nothing(tmp_path: Pat
         assert _alerts(h, "STRATEGY_OFFLINE") == [] and _alerts(h, "STRATEGY_DISCONNECT_CANCEL") == []
 
 
-async def test_nb_dsc_20_revoked_last_session_starts_grace_once(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_revoked_last_session_starts_grace_once(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-DSC-20: ``cancel_on_disconnect``, the strategy's only ACTIVE session is an mTLS session with
     fingerprint ``fp``; ``close_sessions(client_cert_sha256=fp)`` → the client receives ``bye{E_SESSION_CLOSED,
     revoked}`` as its last frame before the close, exactly one grace timer starts (the ``PREAUTH`` connection with

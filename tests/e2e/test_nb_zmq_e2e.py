@@ -70,7 +70,7 @@ def _stored(store: Path, acc: str = STOCK) -> int | None:
     return None if rec is None else int(rec["seq"])
 
 
-async def test_nb_zmq_70_curve_order_cancel_replay_reconnect_and_tls_split_quotes(
+async def test_curve_order_cancel_replay_reconnect_and_tls_split_quotes(
     tmp_path: Path, pki: PkiMaterial
 ) -> None:
     """T-NB-ZMQ-70: SDK over CURVE zmq+tcp places, cancels, replays missed events across reconnect & restart;

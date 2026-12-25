@@ -78,7 +78,7 @@ async def _same_bytes(cli: NbTestClient, calls: list[tuple[str, dict[str, Any]]]
 # ============================================================================================ T-NB-AUZ-01
 
 
-async def test_nb_auz_01_forged_owner_fields_are_ignored(tmp_path: Path) -> None:
+async def test_forged_owner_fields_are_ignored(tmp_path: Path) -> None:
     """T-NB-AUZ-01: ``place_order`` carrying ``strategy_id``/``owner``/``source``/``agent_id`` of another strategy
     creates an order owned by the session strategy; forged owner fields on ``cancel_order``/``cancel_all`` never
     reach another strategy's orders (``client_order_id`` is looked up in the session's own namespace)."""
@@ -102,7 +102,7 @@ async def test_nb_auz_01_forged_owner_fields_are_ignored(tmp_path: Path) -> None
 # ============================================================================================ T-NB-AUZ-02
 
 
-async def test_nb_auz_02_read_only_strategy_cannot_trade(tmp_path: Path) -> None:
+async def test_read_only_strategy_cannot_trade(tmp_path: Path) -> None:
     """T-NB-AUZ-02: ``can_trade: false`` → ``place_order``, ``cancel_order`` (unknown uid) and ``cancel_all`` are all
     ``E_FORBIDDEN`` — checked before decoding or any lookup — with no order rows, no audit rows, no Agent call."""
     async with NbHarness(tmp_path, strategies={"reader": {"can_trade": False}}) as h:
@@ -129,7 +129,7 @@ async def test_nb_auz_02_read_only_strategy_cannot_trade(tmp_path: Path) -> None
 # ============================================================================================ T-NB-AUZ-03
 
 
-async def test_nb_auz_03_cancel_invisible_order_is_not_found(tmp_path: Path) -> None:
+async def test_cancel_invisible_order_is_not_found(tmp_path: Path) -> None:
     """T-NB-AUZ-03: ``observe_all: false`` strategy cancelling another strategy's order by ``order_uid`` →
     ``E_ORDER_NOT_FOUND``; the order is untouched and no cancel request is created."""
     async with NbHarness(tmp_path, strategies=_two()) as h:
@@ -146,7 +146,7 @@ async def test_nb_auz_03_cancel_invisible_order_is_not_found(tmp_path: Path) -> 
 # ============================================================================================ T-NB-AUZ-04
 
 
-async def test_nb_auz_04_other_account_order_identical_to_missing(tmp_path: Path) -> None:
+async def test_other_account_order_identical_to_missing(tmp_path: Path) -> None:
     """T-NB-AUZ-04: cancelling a real order of another account (in or out of the session scope, by uid or by
     ``client_order_id``) answers exactly the bytes of a nonexistent order."""
     async with NbHarness(tmp_path) as h:
@@ -178,7 +178,7 @@ async def test_nb_auz_04_other_account_order_identical_to_missing(tmp_path: Path
 # ============================================================================================ T-NB-AUZ-05
 
 
-async def test_nb_auz_05_visible_foreign_order_cancel_forbidden(tmp_path: Path) -> None:
+async def test_visible_foreign_order_cancel_forbidden(tmp_path: Path) -> None:
     """T-NB-AUZ-05: ``observe_all: true`` strategy cancelling a visible order of another owner by ``order_uid`` →
     ``E_FORBIDDEN``; by that owner's ``client_order_id`` → ``E_ORDER_NOT_FOUND`` (own namespace only)."""
     async with NbHarness(tmp_path, strategies=_two(observe_all=True)) as h:
@@ -195,7 +195,7 @@ async def test_nb_auz_05_visible_foreign_order_cancel_forbidden(tmp_path: Path) 
 # ============================================================================================ T-NB-AUZ-06
 
 
-async def test_nb_auz_06_accounts_outside_session_forbidden(tmp_path: Path) -> None:
+async def test_accounts_outside_session_forbidden(tmp_path: Path) -> None:
     """T-NB-AUZ-06: a session that negotiated ``[STOCK]`` gets ``E_FORBIDDEN`` for every RPC naming ``CREDIT``
     (configured for the strategy but not negotiated); an unknown account gives the very same bytes; no Agent call."""
     async with NbHarness(tmp_path) as h:
@@ -225,7 +225,7 @@ async def test_nb_auz_06_accounts_outside_session_forbidden(tmp_path: Path) -> N
 # ============================================================================================ T-NB-AUZ-07
 
 
-async def test_nb_auz_07_cancel_all_foreign_account_forbidden_without_audit(tmp_path: Path) -> None:
+async def test_cancel_all_foreign_account_forbidden_without_audit(tmp_path: Path) -> None:
     """T-NB-AUZ-07: ``cancel_all(account_id=…)`` outside the negotiated accounts → ``E_FORBIDDEN`` before any scan:
     no ``CANCEL_ALL`` audit row, own orders untouched; the in-scope call audits once."""
     async with NbHarness(tmp_path) as h:
@@ -244,7 +244,7 @@ async def test_nb_auz_07_cancel_all_foreign_account_forbidden_without_audit(tmp_
 # ============================================================================================ T-NB-AUZ-08
 
 
-async def test_nb_auz_08_operations_methods_not_exposed(tmp_path: Path) -> None:
+async def test_operations_methods_not_exposed(tmp_path: Path) -> None:
     """T-NB-AUZ-08: the 12 operations/diagnostic methods → ``E_METHOD_NOT_FOUND`` without audit rows or effects
     (risk switches unchanged, no Agent call); they are absent from the static table."""
     async with NbHarness(tmp_path) as h:
@@ -279,7 +279,7 @@ async def test_nb_auz_08_operations_methods_not_exposed(tmp_path: Path) -> None:
 # ============================================================================================ T-NB-AUZ-10
 
 
-async def test_nb_auz_10_other_strategy_job_not_found(tmp_path: Path) -> None:
+async def test_other_strategy_job_not_found(tmp_path: Path) -> None:
     """T-NB-AUZ-10: ``download_status`` with another strategy's ``job_id`` → ``E_NOT_FOUND``, byte-identical to an
     unknown job; no Agent ``download_status`` request; the result never carries ``agent_id``."""
     dl = {"symbols": ["600000.SH"], "period": "1d", "start_date": "20260101", "end_date": "20261130"}
@@ -304,7 +304,7 @@ async def test_nb_auz_10_other_strategy_job_not_found(tmp_path: Path) -> None:
 # ============================================================================================ T-NB-AUZ-12
 
 
-async def test_nb_auz_12_observe_all_reads_everything_but_cancels_own_only(tmp_path: Path) -> None:
+async def test_observe_all_reads_everything_but_cancels_own_only(tmp_path: Path) -> None:
     """T-NB-AUZ-12: ``observe_all: true`` sees other owners' orders and events in its accounts (queries, ``get_order``,
     ``read_events``) while cancelling them stays forbidden and ``cancel_all`` only touches its own orders."""
     async with NbHarness(tmp_path, strategies=_two(observe_all=True)) as h:
@@ -326,7 +326,7 @@ async def test_nb_auz_12_observe_all_reads_everything_but_cancels_own_only(tmp_p
 # ============================================================================================ T-NB-AUZ-13
 
 
-async def test_nb_auz_13_account_status_hides_fund_numbers_and_agent(tmp_path: Path) -> None:
+async def test_account_status_hides_fund_numbers_and_agent(tmp_path: Path) -> None:
     """T-NB-AUZ-13: ``hello_ack``, pushed ``account_status`` frames, ``get_account_status`` and ``hb`` never carry the
     broker fund account numbers or the Agent identity; status entries have exactly the D18 keys."""
     async with NbHarness(tmp_path) as h:
@@ -351,7 +351,7 @@ async def test_nb_auz_13_account_status_hides_fund_numbers_and_agent(tmp_path: P
 # ============================================================================================ T-NB-AUZ-14
 
 
-async def test_nb_auz_14_get_order_enumeration_leaks_nothing(tmp_path: Path) -> None:
+async def test_get_order_enumeration_leaks_nothing(tmp_path: Path) -> None:
     """T-NB-AUZ-14: walking consecutive ``order_uid`` values: other owners' orders, orders of accounts outside the
     session and nonexistent uids all answer byte-identical ``E_ORDER_NOT_FOUND`` without any account name."""
     async with NbHarness(tmp_path, strategies=_two()) as h:
@@ -374,7 +374,7 @@ async def test_nb_auz_14_get_order_enumeration_leaks_nothing(tmp_path: Path) -> 
 # ============================================================================================ T-NB-AUZ-15
 
 
-async def test_nb_auz_15_out_of_scope_idempotency_conflict_sanitized(tmp_path: Path) -> None:
+async def test_out_of_scope_idempotency_conflict_sanitized(tmp_path: Path) -> None:
     """T-NB-AUZ-15: the same ``client_order_id`` reused from a session that only negotiated another account →
     ``E_IDEMPOTENCY_CONFLICT{reason:"conflict_out_of_scope"}`` without account, order number or snapshot and without a
     new broker order; the ``client_cancel_id`` variant is sanitized the same way."""
@@ -408,7 +408,7 @@ async def test_nb_auz_15_out_of_scope_idempotency_conflict_sanitized(tmp_path: P
 # ============================================================================================ T-NB-AUZ-17
 
 
-async def test_nb_cat_01_catalog_capability_required_before_decode(tmp_path: Path) -> None:
+async def test_catalog_capability_required_before_decode(tmp_path: Path) -> None:
     """T-NB-CAT-01: strategies without ``allow_account_catalog: true`` (even with ``can_trade`` and ``observe_all``)
     get ``E_FORBIDDEN`` before param decoding on both catalog RPCs (byte-identical to trade unauthorized replies),
     and calling the facade directly with a strategy CallerContext lacking ``can_read_account_catalog`` also raises
@@ -451,7 +451,7 @@ async def test_nb_cat_01_catalog_capability_required_before_decode(tmp_path: Pat
                 raise AssertionError("expected E_FORBIDDEN")
 
 
-async def test_nb_cat_02_admin_discovery_methods_absent_from_northbound(tmp_path: Path) -> None:
+async def test_admin_discovery_methods_absent_from_northbound(tmp_path: Path) -> None:
     """T-NB-CAT-02: all 7 admin/mutating discovery & mapping facade methods are absent from NB_METHODS and answer
     ``E_METHOD_NOT_FOUND`` even when ``allow_account_catalog: true``, and direct strategy facade calls raise
     ``E_FORBIDDEN``."""
@@ -508,7 +508,7 @@ ADMIN = CallerContext(
 )
 
 
-async def test_nb_cat_03_catalog_read_views_masked_in_scope_and_filtered(tmp_path: Path) -> None:
+async def test_catalog_read_views_masked_in_scope_and_filtered(tmp_path: Path) -> None:
     """T-NB-CAT-03: an authorized catalog reader receives CONFIG + APPROVED mappings (including pending_restart),
     correct ``in_scope``, deterministic ordering, ``include_revoked`` / ``agent_id`` / ``status`` filters,
     ``trust == 'UNVERIFIED'``, masked broker account IDs only, and zero PII/operator/cross-strategy leakage."""
@@ -621,7 +621,7 @@ async def test_nb_cat_03_catalog_read_views_masked_in_scope_and_filtered(tmp_pat
         assert by_mask["****0004"]["effective_status"] == "PENDING"
 
 
-async def test_nb_cat_04_catalog_does_not_expand_allowed_accounts_and_is_strictly_read_only(tmp_path: Path) -> None:
+async def test_catalog_does_not_expand_allowed_accounts_and_is_strictly_read_only(tmp_path: Path) -> None:
     """T-NB-CAT-04: seeing ``in_scope=false`` accounts via catalog RPCs never grants trading/data access to them
     (Invariant #4), and catalog RPCs leave DB tables and ``audit_log`` completely unchanged."""
     async with NbHarness(

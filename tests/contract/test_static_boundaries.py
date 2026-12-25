@@ -707,7 +707,7 @@ SDK_DIR = SRC_DIR / "sdk"
 
 
 @pytest.mark.contract
-def test_nb_sta_02_runtime_never_imports_websockets_or_cryptography() -> None:
+def test_runtime_never_imports_websockets_or_cryptography() -> None:
     for p in _py_files(SRC_DIR):
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         for mod in _import_modules(tree):
@@ -715,7 +715,7 @@ def test_nb_sta_02_runtime_never_imports_websockets_or_cryptography() -> None:
 
 
 @pytest.mark.contract
-def test_nb_sta_03_northbound_and_sdk_never_touch_app_internals() -> None:
+def test_northbound_and_sdk_never_touch_app_internals() -> None:
     for directory in (NB_DIR, SDK_DIR):
         for p in _py_files(directory):
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
@@ -728,7 +728,7 @@ PRIVATE_KEY_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 
 @pytest.mark.contract
-def test_nb_sta_04_no_private_key_in_tracked_files() -> None:
+def test_no_private_key_in_tracked_files() -> None:
     # Self-check on synthetic samples (built at runtime so this file never contains a contiguous key header).
     begin = b"-----" + b"BEGIN "
     for sample in (b"PRIVATE KEY-----", b"EC PRIVATE KEY-----", b"RSA PRIVATE KEY-----", b"ENCRYPTED PRIVATE KEY-----"):
@@ -800,7 +800,7 @@ def _nb_core_import_violations(tree: ast.AST) -> list[str]:
 
 
 @pytest.mark.contract
-def test_nb_sta_05_northbound_core_import_whitelist() -> None:
+def test_northbound_core_import_whitelist() -> None:
     for p in _py_files(NB_DIR):
         tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
         assert _nb_core_import_violations(tree) == [], f"T-NB-STA-05 violations in {p}"
@@ -910,7 +910,7 @@ def _platform_guard_violations(tree: ast.AST) -> list[str]:
 
 
 @pytest.mark.contract
-def test_nb_sta_06_platform_specific_names_are_guarded() -> None:
+def test_platform_specific_names_are_guarded() -> None:
     files: list[Path] = []
     for sub in ("transport", "northbound", "sdk"):
         files.extend(_py_files(SRC_DIR / sub))
@@ -981,7 +981,7 @@ def _zmq_import_violations(tree: ast.AST, path: Path) -> list[str]:
 
 
 @pytest.mark.contract
-def test_nb_zmq_02_zmq_only_in_nb_transport_modules() -> None:
+def test_nb_zmq_only_in_nb_transport_modules() -> None:
     """T-NB-ZMQ-02: AST gate allowing zmq imports strictly in transport/zmq_nb.py and transport/zmq_pubsub.py."""
     for directory in (SRC_DIR, AGENT_DIR):
         for p in _py_files(directory):
@@ -1015,7 +1015,7 @@ CURVE_SECRET_KEY_RE = re.compile(rb'secret-key\s*=\s*"')
 
 
 @pytest.mark.contract
-def test_nb_zmq_03_no_curve_secret_key_in_tracked_files() -> None:
+def test_nb_zmq_no_curve_secret_key_in_tracked_files() -> None:
     """T-NB-ZMQ-03: tracked files must never contain a ZMQ CURVE certificate secret-key section."""
     # Self-check on synthetic sample (built at runtime so this source file never contains the literal).
     sample = b'curve\n    public-key = "AAAA"\n    ' + b"secret-" + b'key = "BBBB"\n'

@@ -149,7 +149,7 @@ async def test_web_09_static_svg_icons_served_without_auth(wb_env: WorkbenchEnv,
 # ---- Opus Phase 2A Review Regressions (P2-2, P2-8, P2-9) ----
 
 
-async def test_p2_2_serve_web_bind_failure_raises_runtime_error_and_stops_service(
+async def test_serve_web_bind_failure_raises_runtime_error_and_stops_service(
     wb_env: WorkbenchEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P2-2: Port bind failure must raise RuntimeError (not SystemExit) and __main__._run must still stop svc."""

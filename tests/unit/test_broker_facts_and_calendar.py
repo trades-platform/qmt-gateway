@@ -143,7 +143,7 @@ def _minimal_cfg() -> Any:
 # ---- 1. Pure functions: missing-price overtake, Agent price=0 trade, zero-fill fee ----
 
 
-def test_b2_missing_price_order_update_overtakes_trade_buy_vs_sell() -> None:
+def test_missing_price_order_update_overtakes_trade_buy_vs_sell() -> None:
     # BUY: order_update overtakes trade with status_filled_qty=500, status_filled_amount_e4=0
     buy_o = _make_order(side=Side.BUY, qty=1000, ref_price_e4=100_000)
     # First 200 priced trade arrives (@ ¥10.20 = 102_000)
@@ -179,7 +179,7 @@ def test_b2_missing_price_order_update_overtakes_trade_buy_vs_sell() -> None:
     assert order_eff_amount_e4(sell_o2) == 20_400_000  # SELL never over-credits missing 300 shares!
 
 
-def test_b2_agent_zero_price_trade_and_fee_est_pure_functions() -> None:
+def test_agent_zero_price_trade_and_fee_est_pure_functions() -> None:
     o = _make_order(side=Side.BUY, qty=500, ref_price_e4=100_000)
     o = apply_trade(o, BrokerTradeObs(trade_id="t0", order_sys_id="brk-1", price_e4=0, volume=300, amount_e4=0))
     assert o.unpriced_qty == 300
@@ -201,7 +201,7 @@ def test_b2_agent_zero_price_trade_and_fee_est_pure_functions() -> None:
 # ---- 2. Same-terminal explicit 0 release & unproven_qty monotonicity ----
 
 
-def test_b2_same_terminal_explicit_zero_releases_unproven_qty() -> None:
+def test_same_terminal_explicit_zero_releases_unproven_qty() -> None:
     o = _make_order(qty=1000, ref_price_e4=100_000)
     # 1. CANCELLED arrives with traded_volume=None -> unproven_qty = 1000
     o1, _ = apply_order_obs_ex(
@@ -252,7 +252,7 @@ def test_b2_same_terminal_explicit_zero_releases_unproven_qty() -> None:
 # ---- 3. Conditional repricing (once only, RECON not dropping unpriced key, ORPHAN claim parity) ----
 
 
-def test_b2_conditional_repricing_seen_trades_and_orphan_claim_parity(tmp_path: Path) -> None:
+def test_conditional_repricing_seen_trades_and_orphan_claim_parity(tmp_path: Path) -> None:
     cfg = _minimal_cfg()
     clock = FakeClock()
     db = Database(tmp_path / "reprice.db")
@@ -383,7 +383,7 @@ def test_b2_conditional_repricing_seen_trades_and_orphan_claim_parity(tmp_path: 
 # ---- 4. Overnight unproven_qty retention across reload & day rollover + EOD raw-query check ----
 
 
-def test_b2_overnight_unproven_qty_preserved_across_reload_and_rollover(tmp_path: Path) -> None:
+def test_overnight_unproven_qty_preserved_across_reload_and_rollover(tmp_path: Path) -> None:
     cfg = _minimal_cfg()
     day1 = datetime.datetime(2026, 12, 22, 15, 45, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     clock = FakeClock(now_us=int(day1.timestamp() * 1_000_000))
@@ -471,7 +471,7 @@ def test_b2_overnight_unproven_qty_preserved_across_reload_and_rollover(tmp_path
 # ---- 5. Three-state TradingCalendar: empty response NOT cached, overrides win, left-closed right-open windows ----
 
 
-async def test_b2_trading_calendar_three_state_overrides_and_windows() -> None:
+async def test_trading_calendar_three_state_overrides_and_windows() -> None:
     # 2026-12-22 is a Tuesday
     tue_open = datetime.datetime(2026, 12, 22, 9, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     clock = FakeClock(now_us=int(tue_open.timestamp() * 1_000_000))
@@ -549,7 +549,7 @@ async def test_b2_trading_calendar_three_state_overrides_and_windows() -> None:
 # ---- 6. B2 R1 regressions (B2-01 sysid reuse, #4 calendar alert spam, #5 status amount preservation) ----
 
 
-def test_b2_01_next_day_sysid_reuse_does_not_clear_prior_day_unproven_qty(tmp_path: Path) -> None:
+def test_next_day_sysid_reuse_does_not_clear_prior_day_unproven_qty(tmp_path: Path) -> None:
     """B2-01: exchange order_sys_id reused on day2 must NOT clear day1's unproven_qty."""
     cfg = _minimal_cfg()
     day2 = datetime.datetime(2026, 12, 23, 9, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
@@ -615,7 +615,7 @@ def test_b2_01_next_day_sysid_reuse_does_not_clear_prior_day_unproven_qty(tmp_pa
         db.close()
 
 
-def test_b2_r1_05_status_amount_preserved_when_unpriced_trade_arrives() -> None:
+def test_status_amount_preserved_when_unpriced_trade_arrives() -> None:
     """Finding #5: visible filled_amount_e4 keeps status_filled_amount_e4 while an unpriced trade gap exists."""
     o = _make_order(side=Side.BUY, qty=1000, ref_price_e4=100_000)
     o1, _ = apply_order_obs_ex(
@@ -638,7 +638,7 @@ def test_b2_r1_05_status_amount_preserved_when_unpriced_trade_arrives() -> None:
     assert order_eff_amount_e4(o2) == 99_000_000
 
 
-async def test_b2_r1_04_calendar_unknown_alerts_once_per_day_and_silent_when_guard_off() -> None:
+async def test_calendar_unknown_alerts_once_per_day_and_silent_when_guard_off() -> None:
     """Finding #4: CALENDAR_UNKNOWN alerts at most once per day, and tick() is silent when Rule 0 is off."""
     tue = datetime.datetime(2026, 12, 22, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     clock = FakeClock(now_us=int(tue.timestamp() * 1_000_000))

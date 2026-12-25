@@ -69,7 +69,7 @@ async def _started(cfg: GatewayConfig) -> AsyncIterator[tuple[GatewayService, No
         await svc.stop(grace_s=0.2)
 
 
-async def test_nb_cfg_25_example_config_loads_and_starts_loopback_only(tmp_path: Path) -> None:
+async def test_example_config_loads_and_starts_loopback_only(tmp_path: Path) -> None:
     """T-NB-CFG-25: the example loads on Linux and ``win32`` (strategy secret injected via
     ``QGW_STRAT_ALPHA1_SECRET``) with exactly one enabled northbound listener on a loopback literal; started through
     ``start_northbound`` every northbound bound address is loopback and serves a handshake of ``alpha1``."""

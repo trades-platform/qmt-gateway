@@ -111,7 +111,7 @@ def _split_enc(data: bytes) -> list[bytes]:
     return out
 
 
-def test_nb_auth_01_u16_and_enc_concatenation() -> None:
+def test_u16_and_enc_concatenation() -> None:
     """T-NB-AUTH-01: u16 is 2-byte big-endian, enc = u16(len) || bytes, transcripts are plain enc concatenations."""
     assert nb_auth.u16(0) == b"\x00\x00" and nb_auth.u16(1) == b"\x00\x01" and nb_auth.u16(65535) == b"\xff\xff"
     assert nb_auth.enc(b"") == b"\x00\x00"
@@ -168,7 +168,7 @@ def test_nb_auth_01_u16_and_enc_concatenation() -> None:
     assert none_fields[7:9] == [b"none", b""]
 
 
-def test_nb_auth_02_params_string_normalization() -> None:
+def test_params_string_normalization() -> None:
     """T-NB-AUTH-02: params string — null == omitted, `*`, empty epoch, -1/-2 cursors, `f=` default, client order."""
     full = nb_auth.params_string(
         accounts=["htsc_stock_01", "htsc_credit_01"],
@@ -232,7 +232,7 @@ def test_nb_auth_02_params_string_normalization() -> None:
     assert nb_auth.client_proof(key, a.t_c()) == nb_auth.client_proof(key, b.t_c())
 
 
-def test_nb_auth_03_sorting_is_utf8_byte_order() -> None:
+def test_sorting_is_utf8_byte_order() -> None:
     """T-NB-AUTH-03: accounts, cursor keys and ack accounts are sorted by UTF-8 bytes (not case-folded/UTF-16)."""
     names = ["b_acc", "A_acc", "a_acc", "Z9", "_x", "0z", "é", "\U0001f600", "\ufffd"]
     expected = sorted(names, key=lambda s: s.encode("utf-8"))
@@ -257,7 +257,7 @@ def test_nb_auth_03_sorting_is_utf8_byte_order() -> None:
     assert ServerInputs(accounts=tuple(names)).t_s(t_c) == t_s
 
 
-def test_nb_auth_04_base64url_43_chars_and_zero_tail_bits() -> None:
+def test_base64url_43_chars_and_zero_tail_bits() -> None:
     """T-NB-AUTH-04: strict base64url — exactly 43 chars, 32 bytes, canonical (non-zero tail bits rejected)."""
     for raw in (bytes(range(32)), b"\xff" * 32, bytes(32), nb_auth.new_nonce()):
         text = nb_auth.b64url_encode(raw)
@@ -292,7 +292,7 @@ def test_nb_auth_04_base64url_43_chars_and_zero_tail_bits() -> None:
             nb_auth.b64url_decode_32(bad)
 
 
-def test_nb_auth_05_labels_separate_client_server_and_key() -> None:
+def test_labels_separate_client_server_and_key() -> None:
     """T-NB-AUTH-05: distinct domain labels — a reflected client proof never verifies as a server proof."""
     key = nb_auth.derive_key(SECRET)
     assert key == hmac.new(SECRET.encode(), b"qgw-nb/1 key", hashlib.sha256).digest()
@@ -315,7 +315,7 @@ def test_nb_auth_05_labels_separate_client_server_and_key() -> None:
     assert nb_auth.client_proof(key, swapped) != proof
 
 
-def test_nb_auth_06_every_client_transcript_field_changes_proof() -> None:
+def test_every_client_transcript_field_changes_proof() -> None:
     """T-NB-AUTH-06: a single-point mutation of every T_c input changes `proof` (and `server_proof`)."""
     key = nb_auth.derive_key(SECRET)
     base = ClientInputs()
@@ -353,7 +353,7 @@ def test_nb_auth_06_every_client_transcript_field_changes_proof() -> None:
         assert nb_auth.client_proof(key, replace(base, **{name: value}).t_c()) != base_proof, name
 
 
-def test_nb_auth_07_every_server_transcript_field_changes_server_proof() -> None:
+def test_every_server_transcript_field_changes_server_proof() -> None:
     """T-NB-AUTH-07: a single-point mutation of every T_s input changes `server_proof`; `server_us` is not an input."""
     key = nb_auth.derive_key(SECRET)
     t_c = ClientInputs().t_c()
@@ -384,7 +384,7 @@ def test_nb_auth_07_every_server_transcript_field_changes_server_proof() -> None
     assert nb_auth.server_proof(key, base.t_s(other_t_c)) != base_sproof
 
 
-def test_nb_auth_08_all_candidates_checked_without_short_circuit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_all_candidates_checked_without_short_circuit(monkeypatch: pytest.MonkeyPatch) -> None:
     """T-NB-AUTH-08: candidate verification never short-circuits — HMAC and compare counts equal the candidate count
     whether the match is first, last or absent, and for a dummy (unknown principal) key."""
     counts = {"hmac": 0, "compare": 0}
@@ -428,7 +428,7 @@ def test_nb_auth_08_all_candidates_checked_without_short_circuit(monkeypatch: py
 _Z85_RE = re.compile(r"^[0-9A-Za-z.\-:+=^!/*?&<>()\[\]{}@%$#]{40}$")
 
 
-def test_nb_zmq_04_gen_curve_keypair(tmp_path: Path) -> None:
+def test_nb_zmq_gen_curve_keypair(tmp_path: Path) -> None:
     """T-NB-ZMQ-04: writes Z85 public + 0600 secret outside repo, prints only pubkey, refuses repo dir."""
     zmq = pytest.importorskip("zmq")
     from tools.gen_curve_keypair import REPO_ROOT, generate_curve_keypair

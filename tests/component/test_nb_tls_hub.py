@@ -191,7 +191,7 @@ async def _held_connect(
 # ============================================================================================ reload (rolling)
 
 
-async def test_nb_tls_18_rotation_new_cert_new_channel_binding_old_sessions_continue(
+async def test_rotation_new_cert_new_channel_binding_old_sessions_continue(
     tmp_path: Path, pki: PkiMaterial
 ) -> None:
     """T-NB-TLS-18: a ``tls`` and a ``wss`` listener share certificate files. (a) ``tls_reload_check_s`` polling:
@@ -255,7 +255,7 @@ async def test_nb_tls_18_rotation_new_cert_new_channel_binding_old_sessions_cont
         assert _alerts(h, "TLS_RELOAD_FAILED") == [] and _fails(h) == 0
 
 
-async def test_nb_tls_19_mismatched_key_reload_fails_alerts_and_keeps_serving(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_mismatched_key_reload_fails_alerts_and_keeps_serving(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-TLS-19: a certificate swapped together with a non-matching private key: explicit ``reload_tls()`` →
     ``{URL: False}``, ``TLS_RELOAD_FAILED`` (ERROR), previous snapshot and generation kept, new connections still get
     the old certificate and established sessions continue; polling keeps retrying the broken material with at most one
@@ -301,7 +301,7 @@ async def test_nb_tls_19_mismatched_key_reload_fails_alerts_and_keeps_serving(tm
         assert _fails(h) == 0
 
 
-async def test_nb_tls_20_proxy_cert_files_reload_explicit_and_sighup(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_proxy_cert_files_reload_explicit_and_sighup(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-TLS-20: only a loopback ``ws`` + ``proxy`` listener (no tls/wss) and ``tls_reload_check_s: 0``. The edge
     certificate in ``proxy.cert_files`` is updated in place: polling never fires; explicit ``reload_tls()`` returns
     ``{URL: True}`` and later proxied sessions use the new fingerprint as channel-binding candidate while a proof over
@@ -410,7 +410,7 @@ async def test_nb_tls_20_proxy_cert_files_reload_explicit_and_sighup(tmp_path: P
 # ============================================================================================ revocation
 
 
-async def test_nb_tls_21_close_sessions_by_fingerprint_sends_bye_revoked(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_close_sessions_by_fingerprint_sends_bye_revoked(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-TLS-21: ``close_sessions(client_cert_sha256=…)`` (any case / colon form) registers the fingerprint and
     closes exactly the matching ACTIVE session: removed from the active table synchronously, ``bye{E_SESSION_CLOSED,
     revoked}`` is its last frame, ``terminal_kind="revoked"`` and the disconnect policy is consulted once; other
@@ -472,7 +472,7 @@ async def test_nb_tls_21_close_sessions_by_fingerprint_sends_bye_revoked(tmp_pat
         assert _fails(h) == 0
 
 
-async def test_nb_tls_26_revoked_fingerprint_refused_at_handoff_and_active_entry(
+async def test_revoked_fingerprint_refused_at_handoff_and_active_entry(
     tmp_path: Path, pki: PkiMaterial
 ) -> None:
     """T-NB-TLS-26: after ``close_sessions(client_cert_sha256=fp)`` (CRL never updated) every connection carrying

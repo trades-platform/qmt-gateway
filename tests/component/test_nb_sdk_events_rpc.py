@@ -67,7 +67,7 @@ async def _ended(cli: Any, n: int) -> str:
 # ============================================================================================ 15
 
 
-async def test_nb_sdk_15_reconnect_no_loss_no_dup_real_hub(tmp_path: Path) -> None:
+async def test_reconnect_no_loss_no_dup_real_hub(tmp_path: Path) -> None:
     seen: dict[str, list[int]] = {STOCK: [], CREDIT: []}
     expect: dict[str, list[int]] = {STOCK: [], CREDIT: []}
     nxt = {STOCK: 1, CREDIT: 1}
@@ -111,7 +111,7 @@ async def test_nb_sdk_15_reconnect_no_loss_no_dup_real_hub(tmp_path: Path) -> No
 # ============================================================================================ 16 / 17 / 18 / 19
 
 
-async def test_nb_sdk_16_owner_chain_break_reconnects() -> None:
+async def test_owner_chain_break_reconnects() -> None:
     clock = FakeClock()
     seen: list[int] = []
     async with FakeNbServer("tcp") as srv:
@@ -167,7 +167,7 @@ async def test_nb_sdk_16_owner_chain_break_reconnects() -> None:
 # ============================================================================================ 20 / 21 / 22 / 23
 
 
-async def test_nb_sdk_20_observe_all_missing_foreign_event_detected_by_continuity() -> None:
+async def test_observe_all_missing_foreign_event_detected_by_continuity() -> None:
     clock = FakeClock()
     seen: list[tuple[int, str | None]] = []
     async with FakeNbServer("tcp") as srv:
@@ -202,7 +202,7 @@ async def test_nb_sdk_20_observe_all_missing_foreign_event_detected_by_continuit
         await cli.close()
 
 
-async def test_nb_sdk_22_server_resync_callback_before_events_cursor_s_minus_1(tmp_path: Path) -> None:
+async def test_server_resync_callback_before_events_cursor_s_minus_1(tmp_path: Path) -> None:
     clock = FakeClock()
     store = tmp_path / "seq.json"
     write_store(store, store_doc({STOCK: (EPOCH_A, 50)}))
@@ -340,7 +340,7 @@ async def _live(
 # ============================================================================================ 24 / 25
 
 
-async def test_nb_sdk_24_crash_replays_from_persisted_cursor(tmp_path: Path) -> None:
+async def test_crash_replays_from_persisted_cursor(tmp_path: Path) -> None:
     clock = FakeClock()
     store = tmp_path / "seq.json"
     seen: list[int] = []
@@ -411,7 +411,7 @@ async def test_nb_sdk_24_crash_replays_from_persisted_cursor(tmp_path: Path) -> 
         assert _seq(crashed, STOCK) == 15
 
 
-async def test_nb_sdk_25_epoch_switch_crash_sends_minus2_and_resyncs(tmp_path: Path) -> None:
+async def test_epoch_switch_crash_sends_minus2_and_resyncs(tmp_path: Path) -> None:
     clock = FakeClock()
     store = tmp_path / "seq.json"
     _write(store, _doc({STOCK: (EPOCH_A, 5000), CREDIT: (EPOCH_A, 3000)}))
@@ -470,7 +470,7 @@ asyncio.run(main())
 """
 
 
-async def test_nb_sdk_27_store_locked_by_other_process_and_same_process(tmp_path: Path) -> None:
+async def test_store_locked_by_other_process_and_same_process(tmp_path: Path) -> None:
     store = tmp_path / "seq.json"
 
     def client() -> GatewayClient:
@@ -496,7 +496,7 @@ async def test_nb_sdk_27_store_locked_by_other_process_and_same_process(tmp_path
     await c.close()
 
 
-async def test_nb_sdk_28_corrupt_store_fails_start_without_overwrite(tmp_path: Path) -> None:
+async def test_corrupt_store_fails_start_without_overwrite(tmp_path: Path) -> None:
     good = _doc({STOCK: (EPOCH_A, 5)})
     variants: list[bytes] = [
         b"not json{",
@@ -615,7 +615,7 @@ async def _reconnect_live(srv: FakeNbServer, index: int, clock: FakeClock) -> Fa
 # ============================================================================================ 36
 
 
-async def test_nb_sdk_36_handler_exception_fail_stop_and_redelivery(tmp_path: Path) -> None:
+async def test_handler_exception_fail_stop_and_redelivery(tmp_path: Path) -> None:
     clock = FakeClock()
     store = tmp_path / "seq.json"
     poison = {3}
@@ -668,7 +668,7 @@ async def test_nb_sdk_36_handler_exception_fail_stop_and_redelivery(tmp_path: Pa
 # ============================================================================================ 37 / 38
 
 
-async def test_nb_sdk_37_resubscribe_1200_in_batches_live_not_waiting(tmp_path: Path) -> None:
+async def test_resubscribe_1200_in_batches_live_not_waiting(tmp_path: Path) -> None:
     clock = FakeClock()
     gate = asyncio.Event()
     wire: list[int] = []
@@ -758,7 +758,7 @@ def _order_result(duplicate: bool) -> dict[str, Any]:
 # ============================================================================================ 40 / 41 / 42
 
 
-async def test_nb_sdk_40_query_during_backoff_returns_after_recovery() -> None:
+async def test_query_during_backoff_returns_after_recovery() -> None:
     clock = FakeClock()
     async with FakeNbServer("tcp") as srv:
         _auto(srv, lambda c, f: {"positions": []} if f.env is not None and f.env.m == "get_positions" else NO_REPLY)
@@ -797,7 +797,7 @@ async def test_nb_sdk_40_query_during_backoff_returns_after_recovery() -> None:
         await cli.close()
 
 
-async def test_nb_sdk_41_place_order_unknown_after_disconnect_not_resent() -> None:
+async def test_place_order_unknown_after_disconnect_not_resent() -> None:
     clock = FakeClock()
     executed: dict[str, int] = {}
 
@@ -858,7 +858,7 @@ async def test_nb_sdk_41_place_order_unknown_after_disconnect_not_resent() -> No
         await cli.close()
 
 
-async def test_nb_sdk_42_cancel_order_local_timeout_unknown_late_response_dropped() -> None:
+async def test_cancel_order_local_timeout_unknown_late_response_dropped() -> None:
     clock = FakeClock()
     async with FakeNbServer("tcp") as srv:
         _auto(srv, lambda c, f: {"server_us": 7} if f.env is not None and f.env.m == "sys.ping" else NO_REPLY)
@@ -898,7 +898,7 @@ _SAFE_REPEAT = re.compile(
 )
 
 
-async def test_nb_cat_06_sdk_catalog_roundtrip_and_old_server_method_not_found(tmp_path: Path) -> None:
+async def test_sdk_catalog_roundtrip_and_old_server_method_not_found(tmp_path: Path) -> None:
     """T-NB-CAT-06: SDK ``get_account_mappings`` & ``get_discovered_accounts`` round-trip typed DTOs against a real
     hub (``NbHarness``), and against an older server returning ``E_METHOD_NOT_FOUND`` raise ``GatewayError`` cleanly
     without closing the session."""

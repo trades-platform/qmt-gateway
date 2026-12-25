@@ -53,7 +53,7 @@ def _npipe_pair(
     return srv, cli, ch
 
 
-async def test_nb_trn_01_npipe_session_security_context() -> None:
+async def test_nb_trn_npipe_session_security_context() -> None:
     npfs = FakeNpfs()
     h = RecordingServerHandler()
     srv, cli, _ch = _npipe_pair(npfs, "qgw-nb-trn01", h, TransportOptions(), client_pid=4321)
@@ -71,7 +71,7 @@ async def test_nb_trn_01_npipe_session_security_context() -> None:
         await srv.stop(0.5)
 
 
-async def test_nb_trn_03_ipv6_listener_and_bracketed_bound_address() -> None:
+async def test_nb_trn_ipv6_listener_and_bracketed_bound_address() -> None:
     if not socket.has_ipv6:
         pytest.skip("IPv6 unavailable on this host")
     h = RecordingServerHandler(echo=True)
@@ -98,7 +98,7 @@ async def test_nb_trn_03_ipv6_listener_and_bracketed_bound_address() -> None:
         await srv.stop(0.5)
 
 
-async def test_nb_trn_05_tick_closes_unhanded_connections_once(pki: PkiMaterial) -> None:
+async def test_nb_trn_tick_closes_unhanded_connections_once(pki: PkiMaterial) -> None:
     clock = FakeClock()
     lim = ConnectionLimiter(max_preauth=32, ban_max_failures=1000, clock=clock)
     opts = TransportOptions(
@@ -160,7 +160,7 @@ async def test_nb_trn_05_tick_closes_unhanded_connections_once(pki: PkiMaterial)
         await ws_srv.stop(0.2)
 
 
-async def test_nb_trn_16_terminal_frame_flushed_in_order_before_close() -> None:
+async def test_nb_trn_terminal_frame_flushed_in_order_before_close() -> None:
     h = RecordingServerHandler()
     srv = TcpServerTransport(Endpoint.parse("tcp://127.0.0.1:0"), TransportOptions(**NB_OPTS), h)
     await srv.start()

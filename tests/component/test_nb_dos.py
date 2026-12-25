@@ -65,7 +65,7 @@ async def _keepalive(h: NbHarness, cli: NbTestClient, s: NbSession) -> None:
 # ============================================================================================ T-NB-DOS-01
 
 
-async def test_nb_dos_01_flood_rejects_only_the_excess(tmp_path: Path) -> None:
+async def test_flood_rejects_only_the_excess(tmp_path: Path) -> None:
     """T-NB-DOS-01: ``rpc_burst + 100`` ``get_account_status`` in one burst (no refill) → exactly the 100 requests
     beyond the tokens get ``E_BUSY{rate}``; the session stays open, a second session is unaffected and tokens refill
     at ``rpc_rate_per_s``."""
@@ -94,7 +94,7 @@ async def test_nb_dos_01_flood_rejects_only_the_excess(tmp_path: Path) -> None:
 # ============================================================================================ T-NB-DOS-02
 
 
-async def test_nb_dos_02_inflight_cap_keeps_reading_hb_and_cancel(tmp_path: Path) -> None:
+async def test_inflight_cap_keeps_reading_hb_and_cancel(tmp_path: Path) -> None:
     """T-NB-DOS-02: 64 slow ``get_market_data`` in flight → ``hb`` is still read (liveness refreshed),
     ``cancel_order`` is executed and answered, the 65th query gets ``E_BUSY{inflight}`` at once; the hub never pauses
     reading; all 64 queries complete once the Agent answers."""
@@ -132,7 +132,7 @@ async def test_nb_dos_02_inflight_cap_keeps_reading_hb_and_cancel(tmp_path: Path
 # ============================================================================================ T-NB-DOS-03
 
 
-async def test_nb_dos_03_priority_lane_has_own_tokens_and_inflight(tmp_path: Path) -> None:
+async def test_priority_lane_has_own_tokens_and_inflight(tmp_path: Path) -> None:
     """T-NB-DOS-03: ``sys.ping``/``cancel_order``/``cancel_all`` are neither limited by the normal bucket nor by the
     normal in-flight cap; they have their own ``priority_burst`` tokens and ``max_inflight_priority_rpcs`` — and an
     exhausted priority lane does not affect normal methods."""
@@ -190,7 +190,7 @@ async def test_nb_dos_03_priority_lane_has_own_tokens_and_inflight(tmp_path: Pat
 # ============================================================================================ T-NB-DOS-04
 
 
-async def test_nb_dos_04_light_and_heavy_gate_limits(tmp_path: Path) -> None:
+async def test_light_and_heavy_gate_limits(tmp_path: Path) -> None:
     """T-NB-DOS-04: at most ``heavy_concurrency`` heavy and ``light_concurrency`` light requests reach the Agent;
     a saturated heavy gate does not delay a cache-missing ``get_asset`` (light) and neither gate delays trading; waits
     are served FIFO as permits come back."""
@@ -241,7 +241,7 @@ async def test_nb_dos_04_light_and_heavy_gate_limits(tmp_path: Path) -> None:
 # ============================================================================================ T-NB-DOS-07
 
 
-async def test_nb_dos_07_cache_hits_take_no_permit(tmp_path: Path) -> None:
+async def test_cache_hits_take_no_permit(tmp_path: Path) -> None:
     """T-NB-DOS-07: with the only ``light`` permit held by a stuck Agent request, cache hits still answer at once:
     fresh ``get_asset``/``get_positions``/``get_debts``, a cached ``get_etf_info`` and ``get_snapshot`` without
     fallback; a cache miss waits."""
@@ -316,7 +316,7 @@ def _quote(sym: str, n: int) -> QuoteSnapshot:
     )
 
 
-async def test_nb_dos_13_local_strategy_survives_mixed_pressure(tmp_path: Path, pki: PkiMaterial) -> None:
+async def test_local_strategy_survives_mixed_pressure(tmp_path: Path, pki: PkiMaterial) -> None:
     """T-NB-DOS-13: with 32 slow connections filling the ``remote`` pool (TLS done, never a ``hello``), two sessions
     holding the ``heavy`` gate with queued queries and 20 sessions × 300 symbols under a continuous quote flood, a
     local ``unix`` strategy that loses its connection reconnects within 2 s and its ``cancel_order`` is answered within

@@ -116,7 +116,7 @@ def _short_base(tmp_path: Path, max_len: int) -> Iterator[str]:
         shutil.rmtree(alt, ignore_errors=True)
 
 
-async def test_nb_uds_01_default_mode_and_owner(tmp_path: Path) -> None:
+async def test_default_mode_and_owner(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
     h = RecordingServerHandler()
@@ -141,7 +141,7 @@ async def test_nb_uds_01_default_mode_and_owner(tmp_path: Path) -> None:
     assert _lock_free(path + ".lock")
 
 
-async def test_nb_uds_02_writable_parent_rejected(tmp_path: Path) -> None:
+async def test_writable_parent_rejected(tmp_path: Path) -> None:
     for mode in (0o777, 0o1777, 0o775):
         parent = _mkparent(tmp_path / f"p{mode:o}", mode)
         assert stat.S_IMODE(os.stat(parent).st_mode) == mode
@@ -152,7 +152,7 @@ async def test_nb_uds_02_writable_parent_rejected(tmp_path: Path) -> None:
         await srv.stop()
 
 
-async def test_nb_uds_04_regular_file_not_deleted(tmp_path: Path) -> None:
+async def test_regular_file_not_deleted(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
     Path(path).write_bytes(b"precious")
@@ -167,7 +167,7 @@ async def test_nb_uds_04_regular_file_not_deleted(tmp_path: Path) -> None:
     assert _lock_free(path + ".lock")
 
 
-async def test_nb_uds_05_live_listener_not_taken_over(tmp_path: Path) -> None:
+async def test_live_listener_not_taken_over(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
     other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -200,7 +200,7 @@ async def test_nb_uds_05_live_listener_not_taken_over(tmp_path: Path) -> None:
         other.close()
 
 
-async def test_nb_uds_07_stale_socket_removed_and_rebound(tmp_path: Path) -> None:
+async def test_stale_socket_removed_and_rebound(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
     stale = _stale_socket(path)
@@ -225,7 +225,7 @@ async def test_nb_uds_07_stale_socket_removed_and_rebound(tmp_path: Path) -> Non
         await srv.stop(0.5)
 
 
-async def test_nb_uds_11_disallowed_uid_refused_uncounted(tmp_path: Path) -> None:
+async def test_disallowed_uid_refused_uncounted(tmp_path: Path) -> None:
     parent = _mkparent(tmp_path / "qgw")
     path = f"{parent}/{SOCK}"
     euid = os.geteuid()
@@ -266,7 +266,7 @@ async def test_nb_uds_11_disallowed_uid_refused_uncounted(tmp_path: Path) -> Non
         await srv2.stop(0.5)
 
 
-async def test_nb_uds_12_only_failing_process_banned(tmp_path: Path) -> None:
+async def test_only_failing_process_banned(tmp_path: Path) -> None:
     if getattr(socket, "SO_PEERCRED", None) is None:
         pytest.skip("per-process limiter keys need SO_PEERCRED (Linux)")
     parent = _mkparent(tmp_path / "qgw")
@@ -327,7 +327,7 @@ async def test_nb_uds_12_only_failing_process_banned(tmp_path: Path) -> None:
             p.wait(timeout=5)
 
 
-async def test_nb_uds_15_realpath_too_long_creates_nothing(tmp_path: Path) -> None:
+async def test_realpath_too_long_creates_nothing(tmp_path: Path) -> None:
     with _short_base(tmp_path, 80) as base:
         # Real parent of 98 bytes: final "<parent>/s" is 100 ≤ 103, but staging "<parent>/.qXXXX/s" is 107 > 103.
         real = _mkparent(f"{base}/{'r' * (98 - len(os.fsencode(base)) - 1)}")
