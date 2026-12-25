@@ -22,27 +22,24 @@ function al(level: string, ts_us: number, code = `C${ts_us}`): AlertView {
   return { ts_us, code, level, msg: `${level} ${code}`, data: null };
 }
 
-describe("alertRank / alertTone", () => {
-  it("CRITICAL/ERROR → danger，且 CRITICAL 高于 ERROR", () => {
+describe("alertRank / alertTone / worstTone", () => {
+  it.each([
+    ["CRITICAL", "danger", true],
+    ["ERROR", "danger", true],
+    ["WARNING", "warn", true],
+    ["warn", "warn", true],
+    [" Warning ", "warn", true],
+    ["INFO", "muted", false],
+    ["DEBUG", "muted", false],
+    ["", "muted", false],
+    ["FOO", "muted", false],
+  ] as const)("level %j → tone %s", (lv, tone, positiveRank) => {
+    expect(alertTone(lv)).toBe(tone);
+    expect(alertRank(lv) > 0).toBe(positiveRank);
+  });
+
+  it("CRITICAL 级别高于 ERROR，worstTone 取最严重", () => {
     expect(alertRank("CRITICAL")).toBeGreaterThan(alertRank("ERROR"));
-    expect(alertTone("CRITICAL")).toBe("danger");
-    expect(alertTone("ERROR")).toBe("danger");
-  });
-
-  it("WARNING/warn/空白包裹 → warn（大小写/空白不敏感）", () => {
-    for (const lv of ["WARNING", "warn", " Warning "]) expect(alertTone(lv)).toBe("warn");
-  });
-
-  it("INFO/DEBUG/空串/未知 → muted", () => {
-    for (const lv of ["INFO", "DEBUG", "", "FOO"]) {
-      expect(alertRank(lv)).toBe(0);
-      expect(alertTone(lv)).toBe("muted");
-    }
-  });
-});
-
-describe("worstTone", () => {
-  it("空 → muted；取最严重", () => {
     expect(worstTone([])).toBe("muted");
     expect(worstTone([al("INFO", 1), al("WARNING", 2)])).toBe("warn");
     expect(worstTone([al("WARNING", 1), al("CRITICAL", 2), al("INFO", 3)])).toBe("danger");

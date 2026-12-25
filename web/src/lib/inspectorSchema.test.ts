@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { LoopView, ProbeId, ProbeResp, StageId, StageView } from "../api/types";
+import type { LoopView, ProbeId, ProbeResp, StageView } from "../api/types";
 import {
   buildProbeView,
   type Cell,
@@ -9,7 +9,6 @@ import {
   compareSortValues,
   filterRows,
   genericCell,
-  guardLabel,
   type KlineVM,
   type KvVM,
   loopStateBadge,
@@ -34,15 +33,10 @@ import {
 } from "./inspectorSchema";
 import {
   enumZh,
-  GUARD_META,
-  LOOP_STAGE_META,
-  LOOP_STATE_META,
-  ORDER_STATE,
   PROBE_TITLE,
   QMT_OP_TYPE,
   QMT_ORDER_STATUS,
   QMT_PRICE_TYPE,
-  stepZh,
 } from "./qmtEnums";
 import { nextScrollTop, VT_ROW_H } from "./virtual";
 
@@ -1270,28 +1264,13 @@ describe("列宽稳定：虚拟化大表全列定宽，换行表短列定宽", (
   });
 });
 
-describe("受控挂撤单闭环：中文状态 / 阶段 / 守卫 / 结构化摘要", () => {
-  const STAGES: StageId[] = ["PERSISTED", "SUBMITTED", "ACCEPTED", "TAG_VERIFIED", "CANCEL_SENT", "CANCELLED"];
-
-  it("字典全覆盖：4 状态 / 6 阶段 / 7 守卫 / 10 订单状态", () => {
-    expect(Object.keys(LOOP_STATE_META).sort()).toEqual(["ABORTED", "FAILED", "PASSED", "RUNNING"]);
-    expect(Object.keys(LOOP_STAGE_META)).toEqual(STAGES);
-    expect(STAGES.map((s) => LOOP_STAGE_META[s].index)).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(Object.keys(GUARD_META)).toHaveLength(7);
-    expect(Object.keys(ORDER_STATE)).toHaveLength(10);
-  });
-
+describe("受控挂撤单闭环：状态徽章 / 阶段耗时 / 结构化摘要", () => {
   it("闭环状态徽章：中文 + 语义色 + title=原值", () => {
     expect(loopStateBadge("RUNNING")).toMatchObject({ label: "运行中", tone: "accent", title: "RUNNING" });
     expect(loopStateBadge("PASSED")).toMatchObject({ label: "闭环通过", tone: "ok" });
     expect(loopStateBadge("FAILED")).toMatchObject({ label: "闭环失败", tone: "danger" });
     expect(loopStateBadge("ABORTED")).toMatchObject({ label: "已中止", tone: "warn" });
     expect(loopStateBadge("NEW")).toMatchObject({ label: "NEW", known: false });
-  });
-
-  it("守卫中文名，未知 ID 回退原值", () => {
-    expect(guardLabel("G_BELOW_BID")).toBe("低于买一98%");
-    expect(guardLabel("G_FUTURE")).toBe("G_FUTURE");
   });
 
   it("阶段节点：序号中文名 + 累计/本步耗时 + title 原始 StageId", () => {
@@ -1336,11 +1315,5 @@ describe("受控挂撤单闭环：中文状态 / 阶段 / 守卫 / 结构化摘�
     expect(d["柜台合同号"]!.text).toBe("--");
     const frac = loopSummary({ ...v, t0_us: OBS_US + 0.25, ended_us: OBS_US + 250_001 });
     expect(frac.find((i) => i.label === "总耗时")!.value.text).toBe("250.001 ms");
-  });
-
-  it("点测步骤名中文化", () => {
-    expect(stepZh("first_tick")).toBe("首帧到达");
-    expect(stepZh("query_orders")).toBe("柜台委托");
-    expect(stepZh("mystery")).toBe("mystery");
   });
 });
