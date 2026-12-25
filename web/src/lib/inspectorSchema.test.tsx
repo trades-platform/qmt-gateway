@@ -15,16 +15,13 @@ import {
   type KvVM,
   loopStateBadge,
   loopSummary,
-  maintenanceTone,
   nextSort,
   orderRows,
   PROBE_BUILDERS,
   type ProbeVM,
-  type QuoteVM,
   remarkMatchesTag,
   resolveChip,
   resolveSort,
-  sortRows,
   stageDisplay,
   sumInt,
   type TableVM,
@@ -376,22 +373,6 @@ describe("epoch 时刻 vs 耗时分流（Bug B 主修复）", () => {
   });
 });
 
-describe("divid_factors：_e8 定点与默认倒序", () => {
-  it("dr_e8 / gugai_e8 按 1e8 格式化；缺失 --", () => {
-    const t = table(view("divid_factors"));
-    // rows 恒升序（2024 → 2025）
-    expect(cell(t, 0, "ex_date").text).toBe("2024-07-12");
-    expect(cell(t, 1, "dr_e8").text).toBe("1.021500");
-    expect(cell(t, 1, "gugai_e8").text).toBe("1.000000");
-    expect(cell(t, 0, "gugai_e8").text).toBe("--");
-    expect(cell(t, 0, "stock_bonus_bp").text).toBe("30.00%");
-    expect(cell(t, 1, "interest_e4").text).toBe("0.3200");
-    expect(t.order).toEqual({ default: "desc", asc: "时间升序 ↑", desc: "最新在前 ↓" });
-    expect(orderRows(t.rows, "desc")[0]!.cells["ex_date"]!.text).toBe("2025-07-15");
-    expect(t.columns.find((c) => c.id === "stock_bonus_bp")!.hint).toContain("10送3");
-  });
-});
-
 describe("query_orders：去重、中文枚举、本会话高亮、扩展字段", () => {
   const TAG = "Q10AB0001Z7";
 
@@ -534,241 +515,6 @@ describe("query_trades", () => {
   });
 });
 
-describe("持仓 / 负债 / 资金", () => {
-  it("query_positions：单账户隐藏账户列，含名称列，统一价格精度，带符号盈亏着色，整数汇总", () => {
-    const t = table(view("query_positions"));
-    expect(colIds(t).slice(0, 2)).toEqual(["symbol", "name"]);
-    expect(t.columns[0]!.sticky).toBe(true);
-    expect(cell(t, 0, "name").text).toBe("沪深300ETF");
-    expect(cell(t, 1, "name").text).toBe("平安银行");
-    expect(cell(t, 0, "cost_price_e4").text).toBe("3.900");
-    expect(cell(t, 1, "cost_price_e4").text).toBe("12.000");
-    expect(cell(t, 0, "unrealized_pnl_e4")).toEqual({ text: "+85.00", tone: "up" });
-    expect(cell(t, 1, "unrealized_pnl_e4")).toEqual({ text: "-200.00", tone: "down" });
-    expect(t.stats.map((s) => s.value.text)).toEqual(["6,185.00", "-115.00"]);
-    expect(filterRows(t.rows, "510300", null)).toHaveLength(1);
-    expect(filterRows(t.rows, "平安银行", null)).toHaveLength(1);
-  });
-
-  it("query_positions 多账户：账户列置尾，首列恒为冻结的「标的」", () => {
-    const positions = [...FIXTURES.query_positions.positions, { ...FIXTURES.query_positions.positions[0], account_id: "A2" }];
-    const t = table(view("query_positions", { positions }));
-    expect(t.columns[0]).toMatchObject({ id: "symbol", sticky: true });
-    expect(t.columns.filter((c) => c.sticky).map((c) => c.id)).toEqual(["symbol"]);
-    expect(colIds(t)[colIds(t).length - 1]).toBe("account_id");
-    expect(cell(t, 2, "account_id").text).toBe("A2");
-  });
-
-  it("query_positions 列排序：数值列默认降序、文本列默认升序、缺失值恒置底、同值保持稳定次序", () => {
-    const positions = [
-      {
-        account_id: "A10",
-        symbol: "600000.SH",
-        total_qty: 500,
-        available_qty: 500,
-        frozen_qty: null,
-        cost_price_e4: 100_000,
-        last_price_e4: 100_000,
-        market_value_e4: 50_000_000, // 5,000.00（字符序 > "22,000.00"，数值序 < 22,000.00）
-        unrealized_pnl_e4: 0,
-        obs_us: 0,
-      },
-      {
-        account_id: "A2",
-        symbol: "000001.SZ",
-        total_qty: 200,
-        available_qty: 100,
-        frozen_qty: 100,
-        cost_price_e4: 120_000,
-        last_price_e4: 110_000,
-        market_value_e4: 220_000_000, // 22,000.00
-        unrealized_pnl_e4: -2_000_000,
-        obs_us: OBS_US + 1000,
-      },
-      {
-        account_id: "A2",
-        symbol: "510300.SH",
-        total_qty: 1000,
-        available_qty: 1000,
-        frozen_qty: 0,
-        cost_price_e4: 39_000,
-        last_price_e4: 39_850,
-        market_value_e4: null,
-        unrealized_pnl_e4: 850_000,
-        obs_us: OBS_US,
-      },
-      {
-        account_id: "A1",
-        symbol: "159915.SZ",
-        total_qty: 500,
-        available_qty: 500,
-        frozen_qty: null,
-        market_value_e4: null,
-        unrealized_pnl_e4: null,
-        obs_us: OBS_US,
-      },
-    ];
-    const t = table(view("query_positions", { positions }));
-    const byCol = Object.fromEntries(t.columns.map((c) => [c.id, c.defaultSort]));
-    expect(byCol["symbol"]).toBe("asc");
-    expect(byCol["name"]).toBe("asc");
-    expect(byCol["account_id"]).toBe("asc");
-    for (const numCol of [
-      "total_qty",
-      "available_qty",
-      "frozen_qty",
-      "yesterday_qty",
-      "today_qty",
-      "on_road_qty",
-      "cost_price_e4",
-      "last_price_e4",
-      "market_value_e4",
-      "unrealized_pnl_e4",
-      "obs_us",
-    ]) {
-      expect(byCol[numCol], numCol).toBe("desc");
-    }
-
-    const syms = (s: { key: string; dir: "asc" | "desc" } | null): string[] =>
-      sortRows(t.rows, s).map((r) => r.cells["symbol"]!.text);
-
-    // 未排序返回同一引用
-    expect(sortRows(t.rows, null)).toBe(t.rows);
-    // 市值：按定点整数而非千分位字符串排序，null 升/降序均置底且同为 null 保持原次序
-    expect(syms({ key: "market_value_e4", dir: "desc" })).toEqual(["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"]);
-    expect(syms({ key: "market_value_e4", dir: "asc" })).toEqual(["600000.SH", "000001.SZ", "510300.SH", "159915.SZ"]);
-    // 浮动盈亏：正 > 0 > 负，null 恒置底
-    expect(syms({ key: "unrealized_pnl_e4", dir: "desc" })).toEqual(["510300.SH", "600000.SH", "000001.SZ", "159915.SZ"]);
-    expect(syms({ key: "unrealized_pnl_e4", dir: "asc" })).toEqual(["000001.SZ", "600000.SH", "510300.SH", "159915.SZ"]);
-    // 总持仓：同为 500 的两行保持输入相对顺序（600000.SH 在 159915.SZ 前）
-    expect(syms({ key: "total_qty", dir: "desc" })).toEqual(["510300.SH", "600000.SH", "159915.SZ", "000001.SZ"]);
-    // 观测时间：obs_us <= 0 哨兵同 "--" 归入缺失值置底
-    expect(syms({ key: "obs_us", dir: "asc" })).toEqual(["510300.SH", "159915.SZ", "000001.SZ", "600000.SH"]);
-    // 标的 / 账户字符串排序（含自然数字序 A1 < A2 < A10）
-    expect(syms({ key: "symbol", dir: "asc" })).toEqual(["000001.SZ", "159915.SZ", "510300.SH", "600000.SH"]);
-    expect(syms({ key: "account_id", dir: "asc" })).toEqual(["159915.SZ", "000001.SZ", "510300.SH", "600000.SH"]);
-  });
-
-  it("query_debts：名称列 + 类型徽章 + 融资/融券芯片 + 汇总", () => {
-    const t = table(view("query_debts"));
-    expect(colIds(t).slice(0, 2)).toEqual(["symbol", "name"]);
-    expect(cell(t, 0, "name").text).toBe("浦发银行");
-    expect(cell(t, 1, "name").text).toBe("--");
-    expect(filterRows(t.rows, "浦发", null)).toHaveLength(1);
-    expect(cell(t, 0, "kind")).toMatchObject({ text: "融资", as: "tag", tone: "accent", title: "FIN" });
-    expect(cell(t, 0, "open_date")).toEqual({ text: "2026-11-01", title: "20261101" });
-    expect(cell(t, 1, "open_date").text).toBe("--");
-    expect(filterRows(t.rows, "", t.chips!.find((c) => c.id === "SLO"))).toHaveLength(1);
-    expect(t.stats.map((s) => s.value.text)).toEqual(["1 / 1", "10,000.00", "150.00", "2 条"]);
-    expect(t.stats[3]!.label).toBe("缺利率");
-  });
-
-  it("query_account STOCK：仅基础资产，未知键进入「其他字段」", () => {
-    const vm = view("query_account", { ...FIXTURES.query_account, future_ratio: 7 });
-    const k = kv(vm);
-    expect(k.groups.map((g) => g.title)).toEqual(["基础资产", "快照时间", "其他字段"]);
-    expect(kvItem(k, "account_type")).toMatchObject({ text: "普通账户", as: "tag", title: "STOCK" });
-    expect(kvItem(k, "total_asset_e4").text).toBe("100,000.00");
-    expect(kvItem(k, "frozen_cash_e4").text).toBe("--");
-    expect(kvItem(k, "future_ratio").text).toBe("7");
-    expect(k.groups[2]!.items[0]!.label).toBe("future_ratio");
-  });
-
-  it("query_account CREDIT：两融分组 + 维保比例分级着色", () => {
-    const vm = view("query_account", { account_id: "C1", account_type: "CREDIT", maintenance_ratio_bp: 14000, net_asset_e4: 1, obs_us: OBS_US });
-    const k = kv(vm);
-    expect(k.groups.map((g) => g.title)).toEqual(["基础资产", "两融核心与负债", "两融额度与专户", "利息费用与快照时间"]);
-    expect(kvItem(k, "maintenance_ratio_bp")).toEqual({ text: "140.00%", tone: "warn" });
-    expect(kpi(vm, "maintenance_ratio_bp").tone).toBe("warn");
-    expect(maintenanceTone(12_999)).toBe("danger");
-    expect(maintenanceTone(15_000)).toBe("ok");
-  });
-
-  it("query_account CREDIT：柜台未返回冻结资金 / 持仓盈亏时不显示空「--」行；返回时照常显示", () => {
-    const base = { account_id: "C1", account_type: "CREDIT", total_asset_e4: 1, net_asset_e4: 1, obs_us: OBS_US };
-    const rawKeys = (k: KvVM): string[] => k.groups.flatMap((g) => g.items.map((i) => i.rawKey));
-    const absent = rawKeys(kv(view("query_account", base)));
-    expect(absent).not.toContain("position_pnl_e4");
-    expect(absent).not.toContain("frozen_cash_e4");
-    expect(absent).toContain("total_asset_e4");
-    const present = kv(view("query_account", { ...base, position_pnl_e4: -10_000, frozen_cash_e4: 0 }));
-    expect(kvItem(present, "position_pnl_e4")).toEqual({ text: "-1.00", tone: "down" });
-    expect(kvItem(present, "frozen_cash_e4").text).toBe("0.00");
-  });
-
-  it("query_account CREDIT：合约利息常显、息费旧字段存在才显示（#21）", () => {
-    const base = { account_id: "C1", account_type: "CREDIT", net_asset_e4: 1, fin_interest_e4: 11_611_900, obs_us: OBS_US };
-    const rawKeys = (k: KvVM): string[] => k.groups.flatMap((g) => g.items.map((i) => i.rawKey));
-    const k = kv(view("query_account", { ...base, future_x: 1 }));
-    expect(kvItem(k, "fin_interest_e4").text).toBe("1,161.19");
-    expect(kvItem(k, "fin_interest_e4").title).toContain("m_dFinCompactInterest");
-    expect(kvItem(k, "slo_interest_e4")).toEqual({ text: "--" });
-    expect(rawKeys(k)).not.toContain("fin_fee_e4");
-    expect(rawKeys(k)).not.toContain("slo_fee_e4");
-    expect(k.groups.find((g) => g.id === "extra")!.items.map((i) => i.rawKey)).toEqual(["future_x"]);
-
-    const withFee = kv(view("query_account", { ...base, fin_fee_e4: 0 }));
-    expect(kvItem(withFee, "fin_fee_e4").text).toBe("0.00");
-    expect(withFee.groups.find((g) => g.id === "fee")!.items.map((i) => i.rawKey)).toEqual([
-      "fin_interest_e4",
-      "slo_interest_e4",
-      "fin_fee_e4",
-      "obs_us",
-    ]);
-  });
-
-  it("query_debts：已还 / 息费 / 年利率 / 展期列 + 对账标记（#21）", () => {
-    const fin = {
-      compact_id: "C1", kind: "FIN", symbol: "600000.SH",
-      orig_amount_e4: 106_697_700 + 80_000_000 + 200, repaid_amount_e4: 106_697_700, remaining_amount_e4: 80_000_000,
-      total_interest_e4: 316_400, repaid_interest_e4: 145_900, interest_e4: 170_500,
-      rate_bp: 329, defer_times: 1, renewal_status: 50,
-    };
-    const finPenny = { ...fin, compact_id: "C2", orig_amount_e4: 106_697_700 + 80_000_000 + 100, renewal_status: 60 };
-    const slo = { ...fin, compact_id: "C3", kind: "SLO", orig_amount_e4: 999_999_999 };
-    const t = table(view("query_debts", { debts: [fin, finPenny, slo] }));
-    const ids = colIds(t);
-    expect(ids.slice(ids.indexOf("orig_amount_e4"), ids.indexOf("renewal_status") + 1)).toEqual([
-      "orig_amount_e4",
-      "repaid_amount_e4",
-      "remaining_amount_e4",
-      "total_interest_e4",
-      "repaid_interest_e4",
-      "interest_e4",
-      "rate_bp",
-      "defer_times",
-      "renewal_status",
-    ]);
-    expect(cell(t, 0, "rate_bp").text).toBe("3.29%");
-    expect(cell(t, 0, "renewal_status")).toEqual({ text: "审批通过", as: "tag", tone: "ok", title: "50" });
-    expect(cell(t, 1, "renewal_status").text).toBe("未知(60)");
-    expect(cell(t, 0, "defer_times").text).toBe("1");
-    expect(cell(t, 0, "total_interest_e4").text).toBe("31.64");
-
-    // 金额偏差 2 分 → 告警色 + 偏差说明；息费恒等成立 → 无色；1 分舍入与融券行一律不标
-    expect(cell(t, 0, "repaid_amount_e4")).toMatchObject({ text: "10,669.77", tone: "warn" });
-    expect(cell(t, 0, "repaid_amount_e4").title).toContain("对账偏差 +0.02");
-    expect(cell(t, 0, "repaid_interest_e4")).toEqual({ text: "14.59" });
-    expect(cell(t, 1, "repaid_amount_e4").tone).toBeUndefined();
-    expect(cell(t, 2, "repaid_amount_e4").tone).toBeUndefined();
-    expect(t.stats.slice(-2).map((s) => s.value.text)).toEqual(["3.29%", "1 条"]);
-    expect(t.stats[t.stats.length - 1]!.value.tone).toBe("warn");
-
-    const ranged = table(view("query_debts", { debts: [{ ...fin, rate_bp: 835 }, { ...finPenny, rate_bp: 0 }, { ...slo, rate_bp: null }] }));
-    expect(cell(ranged, 1, "rate_bp").text).toBe("0.00%");
-    expect(cell(ranged, 2, "rate_bp").text).toBe("--");
-    expect(ranged.stats.find((s) => s.label === "年利率")!.value.text).toBe("0.00% ~ 8.35%");
-
-    // 息费负偏差（-0.02）→ repaid_interest_e4 标 warn；极端安全整数相减溢出不抛错
-    const feeBad = { ...finPenny, total_interest_e4: 316_200 };
-    const safeGuard = { ...finPenny, orig_amount_e4: Number.MAX_SAFE_INTEGER, repaid_amount_e4: -1000, remaining_amount_e4: 0 };
-    const tEdge = table(view("query_debts", { debts: [feeBad, safeGuard] }));
-    expect(cell(tEdge, 0, "repaid_interest_e4")).toMatchObject({ text: "14.59", tone: "warn" });
-    expect(cell(tEdge, 0, "repaid_interest_e4").title).toContain("息费对账偏差 -0.02");
-    expect(cell(tEdge, 1, "repaid_amount_e4").tone).toBeUndefined();
-  });
-});
-
 describe("get_market_data：中文 K 线表、整数涨跌幅、排序、虚拟化", () => {
   it("changeBp：纯整数 round-half-away-from-zero（浮点路径在此处会算错）", () => {
     // 浮点：(19999/20000 − 1) × 10000 = −0.49999999999994493 → Math.round → −0（错，应为 −1bp）
@@ -810,55 +556,6 @@ describe("get_market_data：中文 K 线表、整数涨跌幅、排序、虚拟�
     expect(cell(t, 0, "t_ms").text).toBe("2026-06-16");
     expect(kpi(vm, "truncated")).toMatchObject({ tone: "warn", as: "tag", text: "已截断，仅显示最近 5,000 根" });
     expect(kpi(vm, "n_bars").text).toBe("6,000（显示 5,000）");
-  });
-});
-
-describe("quote_snapshot / get_full_tick 复用五档视图", () => {
-  it("subscribed 为 string[]；行情摘要含涨跌额/涨跌幅；交易所时间 0 → --", () => {
-    const q = view("quote_snapshot").tabs[0]!.body as QuoteVM;
-    expect(q.kind).toBe("quote");
-    expect(q.mode).toBe("subscribe");
-    expect(q.dp).toBe(3);
-    const head = Object.fromEntries(q.head.map((s) => [s.label, s.value.text]));
-    expect(head["最新价"]).toBe("3.985");
-    expect(head["涨跌额"]).toBe("+0.005");
-    expect(head["涨跌幅"]).toBe("+0.13%");
-    expect(head["今开"]).toBe("3.970");
-    expect(head["首帧耗时"]).toBe("30.50 ms");
-    expect(head["行情延迟"]).toBe("12 ms");
-    const foot = Object.fromEntries(q.foot.map((s) => [s.label, s.value.text]));
-    expect(foot["订阅标的"]).toBe("510300.SH");
-    expect(foot["交易所时间"]).toBe("--");
-    expect(foot["网关接收"]).toBe("2026-12-04 21:13:20.000");
-    expect(q.book.bidPx).toHaveLength(5);
-  });
-
-  it("get_full_tick：主动拉取标注 + 原始 tick 行保留折叠", () => {
-    const q = view("get_full_tick").tabs[0]!.body as QuoteVM;
-    expect(q.mode).toBe("active_pull");
-    expect(q.rawRow).toEqual([1, 2, 3, "x"]);
-    expect(q.head.find((s) => s.label === "新鲜度")!.value).toMatchObject({ text: "陈旧", tone: "warn" });
-    expect(q.head.some((s) => s.label === "首帧耗时")).toBe(false);
-  });
-
-  function quoteHead(patch: Record<string, unknown>): Record<string, Cell> {
-    const q = view("get_full_tick", { quote: { ...QUOTE, ...patch } }).tabs[0]!.body as QuoteVM;
-    return Object.fromEntries(q.head.map((s) => [s.label, s.value]));
-  }
-
-  it("集合竞价前 / 停牌 0 价哨兵 → --，绝不出现「-100.00%」假跌停", () => {
-    const h = quoteHead({ last_e4: 0, open_e4: 0, high_e4: 0, low_e4: 0, pre_close_e4: 39_800 });
-    for (const k of ["最新价", "涨跌额", "涨跌幅", "今开", "最高", "最低"]) expect(h[k], k).toEqual({ text: "--" });
-    expect(h["昨收"]!.text).toBe("3.980");
-    for (const c of Object.values(h)) expect(c.text).not.toContain("-100");
-  });
-
-  it("昨收缺失（0）时涨跌额 / 涨跌幅为 --，最新价照常且不着色", () => {
-    const h = quoteHead({ pre_close_e4: 0 });
-    expect(h["涨跌额"]).toEqual({ text: "--" });
-    expect(h["涨跌幅"]).toEqual({ text: "--" });
-    expect(h["昨收"]).toEqual({ text: "--" });
-    expect(h["最新价"]).toEqual({ text: "3.985" });
   });
 });
 

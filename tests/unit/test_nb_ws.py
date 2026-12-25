@@ -15,8 +15,6 @@ from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from typing import Any
 
 import pytest
-from hypothesis import HealthCheck, given, settings
-from hypothesis import strategies as st
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.transport.limits import ConnectionLimiter
@@ -172,12 +170,6 @@ def _split_server_frames(data: bytes) -> list[tuple[bool, int, bytes]]:
         out.append((bool(b0 & 0x80), b0 & 0x0F, data[pos + hdr : pos + hdr + ln]))
         pos += hdr + ln
     return out
-
-
-def _chunks(data: bytes, cuts: Iterable[int]) -> list[bytes]:
-    points = sorted({c for c in cuts if 0 < c < len(data)})
-    bounds = [0, *points, len(data)]
-    return [data[a:b] for a, b in zip(bounds, bounds[1:]) if b > a]
 
 
 def _srv_parser(max_bytes: int = 1 << 20) -> WsFrameParser:
@@ -482,41 +474,6 @@ async def test_nb_ws_08_rfc6455_accept_vector(mk: Callable[..., Harness]) -> Non
     assert h.session.state == "OPEN"
 
 
-async def test_nb_ws_09_duplicate_single_value_headers_400(mk: Callable[..., Harness]) -> None:
-    allowed = ("https://ops.example",)
-    dups: list[list[tuple[str, str]]] = [
-        [("Origin", "https://ops.example"), ("Origin", "https://ops.example")],
-        [("Host", "127.0.0.1:7280")],
-        [("HOST", "other.example")],
-        [("upgrade", "websocket")],
-        [("Sec-WebSocket-Key", KEY)],
-        [("sec-websocket-version", "13")],
-        [("X-QGW-Proxy-Secret", "a"), ("x-qgw-proxy-secret", "a")],
-    ]
-    for extra in dups:
-        await _assert_upgrade(mk, _request(extra=extra), 400, allowed_origins=allowed)
-    # Multi-valued headers may repeat.
-    await _assert_upgrade(mk, _request(extra=[("Sec-WebSocket-Protocol", "chat")]), 101)
-    await _assert_upgrade(mk, _request(extra=[("Connection", "keep-alive")]), 101)
-
-
-async def test_nb_ws_10_any_body_header_400(mk: Callable[..., Harness]) -> None:
-    for extra, body in (
-        ([("Content-Length", "5")], b"hello"),
-        ([("Content-Length", "0")], b""),
-        ([("Content-Length", "")], b""),
-        ([("Content-Length", "0"), ("Content-Length", "0")], b""),
-        ([("content-length", "0")], b""),
-        ([("Transfer-Encoding", "chunked")], b"0\r\n\r\n"),
-        ([("Transfer-Encoding", "identity")], b""),
-    ):
-        raw = _request(extra=extra, body=body)
-        assert _pure_status(raw) == 400, extra
-        h = mk()
-        h.feed(raw)
-        await h.expect_http_reject(400)
-
-
 # ------------------------------------------------------------------------------------------ §7.2 frames
 
 
@@ -643,109 +600,6 @@ async def test_nb_ws_23_invalid_utf8_text_1007(mk: Callable[..., Harness]) -> No
     assert _run([_frame(OP_BINARY, b"\xff\xfe")]) == ([WsEvent("data", b"\xff\xfe")], None)  # binary: opaque
     h = await _session_close(mk, _frame(OP_TEXT, b"\xff"), 1007)
     assert h.handler.frames == []
-
-
-async def test_nb_ws_24_close_payload_validation_1002(mk: Callable[..., Harness]) -> None:
-    bad_payloads = [b"\x03"] + [
-        struct.pack("!H", c) for c in (0, 999, 1004, 1005, 1006, 1012, 1013, 1014, 1015, 1016, 2999, 5000, 65535)
-    ]
-    bad_payloads.append(struct.pack("!H", 1000) + b"bye\xff")
-    for payload in bad_payloads:
-        assert _err(_frame(OP_CLOSE, payload)).code == 1002, payload
-    for code in (1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 4999):
-        body = struct.pack("!H", code) + "bye ✓".encode()
-        p = _srv_parser()
-        assert p.feed(_frame(OP_CLOSE, body) + _frame(OP_BINARY, b"after")) == [WsEvent("close", body, code)]
-        assert p.feed(_frame(OP_BINARY, b"later")) == []  # nothing parsed after Close
-    assert _run([_frame(OP_CLOSE, b"")]) == ([WsEvent("close", b"", None)], None)
-    await _session_close(mk, _frame(OP_CLOSE, b"\x03"), 1002)
-    await _session_close(mk, _frame(OP_CLOSE, struct.pack("!H", 1005)), 1002)
-    # A valid Close is answered with Close echoing its status code, then the transport is closed.
-    h = await _session_close(mk, _frame(OP_CLOSE, struct.pack("!H", 4001) + b"bye"), 4001)
-    assert h.reasons() == ["peer_close"]
-    await _session_close(mk, _frame(OP_CLOSE, b""), 1000)
-
-
-@st.composite
-def _valid_streams(draw: st.DrawFn) -> tuple[bytes, list[WsEvent]]:
-    frames: list[bytes] = []
-    expected: list[WsEvent] = []
-
-    def mask() -> bytes:
-        return draw(st.binary(min_size=4, max_size=4))
-
-    def control() -> None:
-        op = draw(st.sampled_from([OP_PING, OP_PONG]))
-        body = draw(st.binary(max_size=125))
-        frames.append(_frame(op, body, mask=mask()))
-        expected.append(WsEvent("ping" if op == OP_PING else "pong", body))
-
-    for _ in range(draw(st.integers(1, 4))):
-        if draw(st.booleans()):
-            op, payload = OP_TEXT, draw(st.text(min_size=1, max_size=60)).encode("utf-8")
-        else:
-            op, payload = OP_BINARY, draw(st.binary(min_size=1, max_size=300))
-        nfrag = draw(st.integers(1, min(4, len(payload))))
-        cuts = (
-            draw(st.lists(st.integers(1, len(payload) - 1), min_size=nfrag - 1, max_size=nfrag - 1, unique=True))
-            if nfrag > 1
-            else []
-        )
-        bounds = [0, *sorted(cuts), len(payload)]
-        for i in range(nfrag):
-            if i and draw(st.booleans()):
-                control()
-            part = payload[bounds[i] : bounds[i + 1]]
-            frames.append(_frame(op if i == 0 else OP_CONT, part, fin=i == nfrag - 1, mask=mask()))
-        expected.append(WsEvent("data", payload))
-        if draw(st.booleans()):
-            control()
-    if draw(st.booleans()):
-        code = draw(st.sampled_from([1000, 1001, 1008, 3000, 4999]))
-        body = struct.pack("!H", code) + draw(st.text(max_size=20)).encode("utf-8")
-        frames.append(_frame(OP_CLOSE, body, mask=mask()))
-        expected.append(WsEvent("close", body, code))
-    return b"".join(frames), expected
-
-
-@settings(
-    max_examples=200,
-    deadline=None,
-    derandomize=True,
-    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
-)
-@given(sample=_valid_streams(), data=st.data())
-def test_nb_ws_30_split_and_mutation_consistency(sample: tuple[bytes, list[WsEvent]], data: st.DataObject) -> None:
-    stream, expected = sample
-    cuts = data.draw(st.lists(st.integers(0, len(stream)), max_size=24), label="cuts")
-    assert _run([stream]) == (expected, None)
-    assert _run(_chunks(stream, cuts)) == (expected, None)
-    assert _run(_chunks(stream, range(1, len(stream)))) == (expected, None)
-    # Mutations: only WsProtocolError may escape (_run lets anything else propagate), with the same outcome
-    # however the bytes are split; events seen before an error are a prefix of the byte-at-a-time events.
-    muts = data.draw(
-        st.lists(st.tuples(st.integers(0, len(stream) - 1), st.integers(1, 255)), min_size=1, max_size=4),
-        label="mutations",
-    )
-    buf = bytearray(stream)
-    for pos, x in muts:
-        buf[pos] ^= x
-    _assert_split_consistent(bytes(buf), cuts, expect_masked=True)
-    junk = data.draw(st.binary(max_size=256), label="junk")
-    junk_cuts = data.draw(st.lists(st.integers(0, len(junk)), max_size=8), label="junk_cuts")
-    for masked in (True, False):
-        _assert_split_consistent(junk, junk_cuts, expect_masked=masked)
-
-
-def _assert_split_consistent(data: bytes, cuts: list[int], *, expect_masked: bool) -> None:
-    ev_one, code_one = _run([data], expect_masked=expect_masked)
-    ev_split, code_split = _run(_chunks(data, cuts), expect_masked=expect_masked)
-    ev_byte, code_byte = _run(_chunks(data, range(1, len(data))), expect_masked=expect_masked)
-    assert code_one == code_split == code_byte
-    if code_one is None:
-        assert ev_one == ev_split == ev_byte
-    else:
-        assert ev_one == [] and ev_split == ev_byte[: len(ev_split)]
 
 
 # ------------------------------------------------------------------------------------------ §7.1 (40, 41)

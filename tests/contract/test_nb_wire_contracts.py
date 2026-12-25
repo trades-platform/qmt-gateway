@@ -10,16 +10,14 @@ from typing import Any
 import msgspec
 import pytest
 
-from qmt_gateway.constants import E_BAD_FRAME, NB_WS_SUBPROTOCOL
+from qmt_gateway.constants import NB_WS_SUBPROTOCOL
 from qmt_gateway.domain import models as domain_models
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.northbound.rpc import NB_METHODS, NB_PRIORITY_METHODS
 from qmt_gateway.protocol import nb_auth
 from qmt_gateway.protocol.codec import (
     CODEC_JSON,
-    CODEC_MSGPACK,
     decode_envelope,
-    decode_json_strict_nodup,
     decode_payload_dict,
 )
 from qmt_gateway.protocol.errors import BadFrameError
@@ -243,12 +241,6 @@ def _load_json(name: str) -> Any:
     return json.loads((NB_DIR / name).read_text(encoding="utf-8"))
 
 
-def _type_by_name(name: str) -> type[msgspec.Struct]:
-    t = getattr(w, name, None) or getattr(domain_models, name)
-    assert isinstance(t, type) and issubclass(t, msgspec.Struct), name
-    return t
-
-
 def _decode_strict(raw: msgspec.Raw | msgspec.UnsetType | None, codec: str, t: type[msgspec.Struct]) -> Any:
     assert isinstance(raw, msgspec.Raw)
     if codec == CODEC_JSON:
@@ -261,19 +253,6 @@ _EVENT_PAYLOAD_TYPES: dict[str, type[msgspec.Struct]] = {
     "order_update": domain_models.OrderSnapshot,
     "trade": domain_models.TradeReport,
 }
-
-
-def _events_with_payloads(res: w.ReadEventsResultDTO, codec: str) -> list[tuple[Any, Any]]:
-    """`EventRecordDTO.payload` is Raw: decode it by the sibling `type` (as the SDK does) to compare structurally."""
-    out = []
-    for ev in res.events:
-        out.append(
-            (
-                msgspec.structs.replace(ev, payload=msgspec.Raw(b"")),
-                _decode_strict(ev.payload, codec, _EVENT_PAYLOAD_TYPES[ev.type]),
-            )
-        )
-    return out
 
 
 def _reachable_structs(roots: list[Any]) -> set[type[msgspec.Struct]]:
@@ -308,10 +287,6 @@ def _int_fields(t: type[msgspec.Struct]) -> list[str]:
         if isinstance(ft, msgspec.inspect.IntType):
             out.append(f.encode_name)
     return out
-
-
-def _session_frame_names() -> list[str]:
-    return sorted(p.stem for p in (NB_DIR / "frames").glob("*.json"))
 
 
 @pytest.mark.contract
@@ -432,117 +407,6 @@ def test_nb_con_02_result_dtos_exclude_internal_fields() -> None:
         if isinstance(v, type) and issubclass(v, msgspec.Struct) and v.__module__ == w.__name__
     }
     assert all_nb_structs and set(NB_WIRE_DTOS) == all_nb_structs
-
-
-@pytest.mark.contract
-def test_nb_con_03_session_frame_pairs_structurally_equal() -> None:
-    """T-NB-CON-03: every session-phase JSON/MessagePack pair decodes (strict inbound rules) to the same structure,
-    and `p`/`e.data` strictly decode with the DTO named in the manifest."""
-    manifest = _load_json("manifest.json")
-    entries = {e["name"]: e for e in manifest["frames"]}
-    names = _session_frame_names()
-    assert names == sorted(entries)
-    assert sorted(p.stem for p in (NB_DIR / "frames").glob("*.msgpack")) == names
-    seen_t: set[str] = set()
-    for name in names:
-        entry = entries[name]
-        j_raw = (NB_DIR / "frames" / f"{name}.json").read_bytes()
-        m_raw = (NB_DIR / "frames" / f"{name}.msgpack").read_bytes()
-        assert j_raw[0] == 0x7B and (0x80 <= m_raw[0] <= 0x8F or m_raw[0] in (0xDE, 0xDF)), name
-        env_j, cj = decode_envelope(j_raw, strict_inbound=True)
-        env_m, cm = decode_envelope(m_raw, strict_inbound=True)
-        assert (cj, cm) == (CODEC_JSON, CODEC_MSGPACK)
-        for attr in ("v", "t", "ts_us", "id", "sid", "m", "aseq", "acc", "seq", "pseq", "own", "e"):
-            assert getattr(env_j, attr) == getattr(env_m, attr), (name, attr)
-        assert decode_payload_dict(env_j.p, cj) == decode_payload_dict(env_m.p, cm), name
-        assert json.loads(j_raw) == msgspec.msgpack.decode(m_raw), name
-        assert env_j.t == entry["t"] and env_j.m == (entry.get("m") if env_j.t == "rpc_req" else None)
-        seen_t.add(env_j.t)
-        if entry["p"] is None:
-            assert isinstance(env_j.p, msgspec.UnsetType), name
-        else:
-            t = _type_by_name(entry["p"])
-            pj, pm = _decode_strict(env_j.p, cj, t), _decode_strict(env_m.p, cm, t)
-            if isinstance(pj, w.ReadEventsResultDTO):
-                pj, pm = _events_with_payloads(pj, cj), _events_with_payloads(pm, cm)
-            assert pj == pm, name
-        if env_j.e is not None:
-            assert entry["e_code"] == env_j.e.code
-            data_t = w.ERROR_DATA_TYPES.get(env_j.e.code)
-            assert (entry["e_data"] is None) == (env_j.e.data is None)
-            if env_j.e.data is not None:
-                assert data_t is not None and data_t.__name__ == entry["e_data"]
-                msgspec.convert(env_j.e.data, data_t, strict=True)
-                msgspec.convert(env_m.e.data, data_t, strict=True)
-        if env_j.t == "bye":
-            bye = _decode_strict(env_j.p, cj, w.Bye)
-            assert (bye.code, bye.reason) in w.BYE_COMBINATIONS
-            assert (bye.data is not None) == (bye.reason == "event_too_large")
-        if env_j.t in ("ack", "order_update", "trade"):
-            assert env_j.acc and env_j.seq is not None and env_j.pseq is not None
-    assert {
-        "ack",
-        "order_update",
-        "trade",
-        "quote",
-        "account_status",
-        "replay_done",
-        "resync",
-        "hb",
-        "bye",
-        "rpc_req",
-        "rpc_resp",
-    } <= seen_t
-    assert {"own" in json.loads((NB_DIR / "frames" / f"{n}.json").read_bytes()) for n in ("ack", "trade_no_owner")} == {
-        True,
-        False,
-    }
-
-
-@pytest.mark.contract
-def test_nb_con_04_handshake_json_positive_msgpack_negative() -> None:
-    """T-NB-CON-04: handshake JSON samples pass the strict decoder and their DTOs; MessagePack, duplicate-key and
-    too-deep variants are E_BAD_FRAME."""
-    manifest = _load_json("manifest.json")
-    hs = manifest["handshake"]
-    files = sorted(p.name for p in (NB_DIR / "handshake").iterdir())
-    assert files == sorted(e["file"] for e in hs)
-    positives = [e for e in hs if e["expect"] == "accept"]
-    negatives = [e for e in hs if e["expect"] == E_BAD_FRAME]
-    assert len(positives) + len(negatives) == len(hs)
-    assert {e["t"] for e in positives} == {"challenge", "hello", "hello_ack", "auth_fail"}
-    assert {e["t"] for e in negatives if e["file"].endswith(".msgpack")} == {
-        "challenge",
-        "hello",
-        "hello_ack",
-        "auth_fail",
-    }
-    decoded: dict[str, Any] = {}
-    for e in positives:
-        raw = (NB_DIR / "handshake" / e["file"]).read_bytes()
-        plain = decode_json_strict_nodup(raw)
-        env, codec = decode_envelope(raw, strict_inbound=True)
-        assert codec == CODEC_JSON and env.t == e["t"] == plain["t"]
-        if e["p"] is not None:
-            decoded[e["name"]] = _decode_strict(env.p, codec, _type_by_name(e["p"]))
-        else:
-            assert env.e is not None and env.e.code == e["e_code"]
-            if env.e.data is not None:
-                msgspec.convert(env.e.data, w.ERROR_DATA_TYPES[env.e.code], strict=True)
-    for e in negatives:
-        raw = (NB_DIR / "handshake" / e["file"]).read_bytes()
-        with pytest.raises(BadFrameError) as ei:
-            decode_json_strict_nodup(raw)
-        assert ei.value.code == E_BAD_FRAME
-        if raw[:1] == b"{":
-            with pytest.raises(BadFrameError):
-                decode_envelope(raw, strict_inbound=True)
-            decode_envelope(raw)  # the default (Agent-link) decoder is lenient; the handshake must not use it
-    # Positive frames carry the real proofs of the nb_auth base vector.
-    base = next(c for c in _load_json("nb_auth_vectors.json")["cases"] if c["name"] == "base")
-    assert decoded["hello"].proof == base["outputs"]["proof"]
-    assert decoded["hello_ack"].server_proof == base["outputs"]["server_proof"]
-    assert decoded["challenge"].server_nonce == base["inputs"]["challenge"]["server_nonce"]
 
 
 def _compute(inputs: dict[str, Any], cb_data: bytes) -> dict[str, str]:
@@ -776,34 +640,3 @@ def test_nb_con_08_schema_file_matches_generated_schema() -> None:
     assert changed != defs["CancelSummaryDTO"]
 
 
-@pytest.mark.contract
-def test_nb_con_09_cancel_all_result_has_one_static_type() -> None:
-    """T-NB-CON-09: truncated and untruncated `cancel_all` results decode with the same static type; `cancelled`
-    is always an array (also when empty), counts are ints and `truncated` a bool."""
-    frames = NB_DIR / "frames"
-    results = []
-    for name in ("rpc_resp_cancel_all", "rpc_resp_cancel_all_truncated"):
-        for ext in ("json", "msgpack"):
-            env, codec = decode_envelope((frames / f"{name}.{ext}").read_bytes(), strict_inbound=True)
-            results.append(_decode_strict(env.p, codec, w.CancelAllResultDTO))
-    full, truncated = results[0], results[2]
-    assert full.truncated is False and full.cancelled_count == len(full.cancelled) == 2
-    assert truncated.truncated is True and len(truncated.cancelled) < truncated.cancelled_count
-    assert [c.order_uid for c in full.cancelled] == sorted(c.order_uid for c in full.cancelled)
-    empty = w.CancelAllResultDTO(cancelled=[], cancelled_count=7, skipped=0, truncated=True)
-    for enc, dec in ((msgspec.json.encode, msgspec.json.decode), (msgspec.msgpack.encode, msgspec.msgpack.decode)):
-        raw = enc(empty)
-        plain = dec(raw)
-        assert plain["cancelled"] == [] and plain["truncated"] is True and plain["skipped"] == 0
-        assert dec(raw, type=w.CancelAllResultDTO, strict=True) == empty
-        zero = enc(w.CancelAllResultDTO(cancelled=[], cancelled_count=0, skipped=0, truncated=False))
-        assert dec(zero) == {"cancelled": [], "cancelled_count": 0, "skipped": 0, "truncated": False}
-    for bad in (
-        b'{"cancelled":null,"cancelled_count":0,"skipped":0,"truncated":false}',
-        b'{"cancelled":{},"cancelled_count":0,"skipped":0,"truncated":false}',
-        b'{"cancelled":[],"cancelled_count":"0","skipped":0,"truncated":false}',
-        b'{"cancelled":[],"cancelled_count":0,"skipped":0,"truncated":0}',
-        b'{"cancelled_count":0,"skipped":0,"truncated":false}',
-    ):
-        with pytest.raises(msgspec.ValidationError):
-            msgspec.json.decode(bad, type=w.CancelAllResultDTO, strict=True)

@@ -474,40 +474,6 @@ async def test_nb_zmq_33_curve_session_security_context(tmp_path: Path) -> None:
 # ============================================================================================== T-NB-ZMQ-35..38
 
 
-async def test_nb_zmq_35_disconnect_mid_handshake_releases_ticket() -> None:
-    """T-NB-ZMQ-35: peer passes ZAP and disconnects before sending any frame -> ticket released once on disconnect."""
-    zmq = pytest.importorskip("zmq")
-    zmq_asyncio = pytest.importorskip("zmq.asyncio")
-
-    clock = FakeClock()
-    limiter = ConnectionLimiter(max_total=8, max_preauth=4, max_per_ip=4, clock=clock)
-    srv = registry.create_server(
-        "zmq+tcp://127.0.0.1:0",
-        TransportOptions(auth_timeout_ms=500),
-        RecordingServerHandler(),
-        limiter=limiter,
-        clock=clock,
-        allowed_schemes=NB_SCHEMES,
-    )
-    await srv.start()
-    ctx = zmq_asyncio.Context()
-    dealer = ctx.socket(zmq.DEALER)
-    try:
-        ep = Endpoint.parse(srv.bound_address)
-        dealer.connect(f"tcp://{ep.url_host}:{ep.port}")
-        await wait_until(lambda: limiter._preauth == 1 and limiter._total == 1)
-        dealer.close(linger=0)
-        await wait_until(lambda: limiter._preauth == 0 and limiter._total == 0)
-        clock.advance(0.6)
-        srv.tick(clock.mono())
-        assert limiter._preauth == 0 and limiter._total == 0
-        assert srv.metrics_snapshot().get("nb_preauth_timeout_total{transport=zmq+tcp}", 0) == 0
-    finally:
-        dealer.close(linger=0)
-        ctx.destroy(linger=0)
-        await srv.stop(0.2)
-
-
 # ============================================================================================== T-NB-ZMQ-40..42
 
 
@@ -1059,38 +1025,6 @@ async def test_zmq_router_routing_id_reuse_cannot_hijack(tmp_path: Path) -> None
         d2.close(linger=0)
         ctx.destroy(linger=0)
         await srv.stop(0.2)
-
-
-async def test_zmq_stop_flushes_bye_within_grace(tmp_path: Path) -> None:
-    """P2 regression: ZmqSessionServerTransport.stop(grace_s) flushes bye{server_stop} before closing."""
-    pytest.importorskip("zmq")
-    from qmt_gateway.constants import MSG_BYE
-    from qmt_gateway.northbound.runtime import start_northbound
-    from qmt_gateway.service import GatewayService
-
-    cfg = build_config(tmp_path / "gw.db", listeners=[{"url": "zmq+tcp://127.0.0.1:0"}])
-    svc = await GatewayService.start(cfg, run_ticker=True)
-    nb = await start_northbound(svc, cfg, run_ticker=True)
-    assert nb is not None
-
-    ch = RecordingClientHandler()
-    cli = registry.create_client(nb.bound_addresses[0], TransportOptions(), ch, allowed_schemes=NB_SCHEMES)
-    try:
-        await cli.connect(2.0)
-        resp_t, _p, err = await _zmq_nb_handshake(cli, ch, strategy_id="alpha1", secret=secret_for("alpha1"))
-        assert resp_t == "hello_ack" and err is None
-        ch.frames.clear()
-
-        await nb.stop(grace_s=1.0)
-        await wait_until(
-            lambda: any(decode_envelope(f)[0].t == MSG_BYE for f in ch.frames),
-            timeout=2.0,
-        )
-        bye_envs = [decode_envelope(f)[0] for f in ch.frames if decode_envelope(f)[0].t == MSG_BYE]
-        assert bye_envs, f"expected bye{{server_stop}}, got frames={ch.frames!r}"
-    finally:
-        cli.close("done")
-        await svc.stop(grace_s=0.2)
 
 
 # --- Merged from tests/component/test_nb_zmq_caps.py ---

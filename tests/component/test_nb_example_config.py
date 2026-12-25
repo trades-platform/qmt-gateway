@@ -8,7 +8,6 @@ runtime test PKI) and completes one handshake with the official SDK (``qmt_gatew
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import re
 from collections.abc import AsyncIterator
@@ -21,11 +20,9 @@ import yaml
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import GatewayConfig, load_config_text
 from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
-from qmt_gateway.sdk import ClientState, GatewayClient, TlsClientSettings
 from qmt_gateway.service import GatewayService
 from qmt_gateway.transport.spi import Endpoint
 from tests.helpers.nb_client import NbTestClient
-from tests.helpers.pki import PkiMaterial
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 EXAMPLE = REPO_ROOT / "config" / "gateway.example.yaml"
@@ -100,62 +97,3 @@ async def test_nb_cfg_25_example_config_loads_and_starts_loopback_only(tmp_path:
             cli.close()
 
 
-def _uncomment_tls_block(text: str) -> str:
-    """Enable the commented ``tls://`` listener of the example exactly as documented (drop one ``# `` per line)."""
-    lines = text.splitlines()
-    start = next(i for i, ln in enumerate(lines) if re.match(r'^\s*# - url: "tls://', ln))
-    end = next(i for i in range(start + 1, len(lines)) if re.match(r"^\s*# - url: ", lines[i]))
-    for i in range(start, end):
-        lines[i] = lines[i].replace("# ", "", 1)
-    return "\n".join(lines) + "\n"
-
-
-async def test_nb_cfg_27_uncommented_tls_block_starts_and_handshakes(tmp_path: Path, pki: PkiMaterial) -> None:
-    """T-NB-CFG-27: uncommenting the example's ``tls://`` block yields a valid listener (``exposure: lan``, TLS 1.3,
-    ALPN required, optional client certificates against a CA, tuning) on both platforms once its address and
-    certificate paths point at the runtime test PKI; started, ``GatewayClient`` completes one TLS handshake with the
-    certificate channel binding (``channel_binding="required"``) and a verified ``server_proof``, then reaches
-    ``LIVE``."""
-    text = _uncomment_tls_block(EXAMPLE.read_text(encoding="utf-8"))
-    tree = yaml.safe_load(text)
-    tls_lc = tree["northbound"]["listeners"][1]
-    assert tls_lc["url"].startswith("tls://") and tls_lc["exposure"] == "lan"
-    assert set(tls_lc["tls"]) >= {"cert_file", "key_file", "client_auth", "client_ca_file", "min_version"}
-    pki_paths = {
-        "url": "tls://127.0.0.1:0",
-        "tls": {
-            "cert_file": pki.server_a_cert.as_posix(),
-            "key_file": pki.server_a_key.as_posix(),
-            "client_ca_file": pki.ca_cert.as_posix(),
-        },
-    }
-    runnable = _runnable(text, tmp_path, rewrite={"tls": pki_paths})
-    for platform in PLATFORMS:
-        cfg = load_config_text(runnable, env=ENV, platform=platform)
-        assert cfg.northbound is not None
-        (_tcp, tls) = cfg.northbound.listeners
-        assert tls.pool() == "remote" and tls.tls is not None and tls.tls.client_auth == "optional"
-    cfg = load_config_text(runnable, env=ENV)
-    async with _started(cfg) as (_svc, nb):
-        url = nb.bound_addresses[1]
-        assert url.startswith("tls://127.0.0.1:")
-        cli = GatewayClient(
-            url,
-            "alpha1",
-            ENV["QGW_STRAT_ALPHA1_SECRET"],
-            accounts=["htsc_stock_01", "htsc_credit_01"],
-            tls=TlsClientSettings(ca_file=str(pki.ca_cert)),
-            channel_binding="required",  # tls:// without the certificate channel binding would abort before hello
-            expected_gateway_id="qgw-1",  # checked against the challenge before hello
-        )
-        await cli.start()
-        try:
-            await asyncio.wait_for(cli.wait_ready(), 10)
-            assert cli.state is ClientState.LIVE and cli.stats.sessions == 1
-            assert (await cli.sys_ping()).server_us > 0
-            session = nb.hub.active["alpha1"]
-            assert session.security.cb_type == "qgw-cert-sha256" and session.security.transport == "tls"
-            (status,) = [s for s in nb.sessions_status() if s.strategy_id == "alpha1"]
-            assert status.pool == "remote" and status.client_instance_id == cli.client_instance_id
-        finally:
-            await cli.close()

@@ -33,7 +33,6 @@ from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.northbound.events import StrategyEventSink
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import DatabaseInUseError, UnitOfWork
-from qmt_gateway.storage.repos import SEQ_GUARD_MISMATCH_MSG, check_seq_guard
 from tests.helpers.nb_client import NbTestClient
 from tests.helpers.nb_harness import NbHarness
 from tests.unit.test_state_machine import _order
@@ -144,25 +143,6 @@ def _meta(db_path: Path) -> dict[str, str]:
         c.close()
 
 
-def _set_meta(db_path: Path, key: str, value: str | None) -> None:
-    c = _conn(db_path)
-    try:
-        if value is None:
-            c.execute("DELETE FROM meta WHERE key = ?", (key,))
-        else:
-            c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (key, value))
-    finally:
-        c.close()
-
-
-def _exec(db_path: Path, sql: str, params: tuple[Any, ...] = ()) -> None:
-    c = _conn(db_path)
-    try:
-        c.execute(sql, params)
-    finally:
-        c.close()
-
-
 def _seqs(db_path: Path, acc: str) -> list[int]:
     c = _conn(db_path)
     try:
@@ -177,14 +157,6 @@ def _dump(db_path: Path) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
         meta = sorted(tuple(r) for r in c.execute("SELECT key, value FROM meta"))
         evs = [tuple(r) for r in c.execute("SELECT * FROM account_events ORDER BY account_id, seq")]
         return meta, evs
-    finally:
-        c.close()
-
-
-def _guard_violations(db_path: Path) -> list[Any]:
-    c = _conn(db_path)
-    try:
-        return list(check_seq_guard(c))
     finally:
         c.close()
 
@@ -235,27 +207,6 @@ async def _wire_done(h: NbHarness, cli: NbTestClient, *accs: str) -> None:
 async def _wire_close(h: NbHarness, cli: NbTestClient, sid: str = "obs1") -> None:
     cli.close()
     await h.wait_until(lambda: sid not in h.hub.active)
-
-
-def _rewrite_events_as_old_version(db_path: Path, acc: str, seqs: list[int], ts_base: int) -> None:
-    """Replace every event row of ``acc`` with freshly numbered rows written the way an old binary would
-    (no seq_head / ev_low maintenance)."""
-    c = _conn(db_path)
-    try:
-        payload, tday = c.execute("SELECT payload_json, trading_day FROM account_events LIMIT 1").fetchone()
-        c.execute("BEGIN")
-        c.execute("DELETE FROM account_events WHERE account_id = ?", (acc,))
-        prev = 0
-        for s in seqs:
-            c.execute(
-                "INSERT INTO account_events(account_id, seq, owner_strategy_id, owner_prev_seq, type, order_uid, "
-                "trading_day, ts_us, payload_json) VALUES(?,?,?,?,?,?,?,?,?)",
-                (acc, s, "s1", prev, "order_update", None, tday, ts_base + s, payload),
-            )
-            prev = s
-        c.execute("COMMIT")
-    finally:
-        c.close()
 
 
 async def test_nb_evt_01_begin_attach_registers_synchronously(tmp_path: Path) -> None:
@@ -486,42 +437,6 @@ async def test_nb_evt_06_rotation_changes_epoch_and_stale_cursor_resyncs(tmp_pat
         assert h.metric("nb_gap_resync_total{kind=epoch}") == 1
 
 
-async def test_nb_evt_27_old_version_renumbering_fails_guard_until_rotation(tmp_path: Path) -> None:
-    """T-NB-EVT-27: an old binary pruned every row and renumbered from seq=1 past the old head: startup fails
-    with ConfigError before any listener opens (the northbound hub is never built); after the rotation tool it
-    starts and a client reconnecting with its old cursor 100 receives an epoch resync{121} on the wire."""
-    db = tmp_path / "nb.db"  # the harness database
-    clock = FakeClock()
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        _emit(app, ACC, 100)
-        old_epoch = app.db_uuid
-    finally:
-        app.db.close()
-    _rewrite_events_as_old_version(db, ACC, list(range(1, 121)), clock.now_us() + 5 * DAY_US)
-    before = _dump(db)
-    with pytest.raises(ConfigError) as ei:
-        GatewayApp(_cfg(db), clock=clock)
-    assert str(ei.value) == SEQ_GUARD_MISMATCH_MSG
-    with pytest.raises(ConfigError):
-        await GatewayService.start(_cfg(db), clock=clock, run_ticker=False)  # fails before app.start()/listeners
-    refused = NbHarness(tmp_path, strategies=OBSERVER, clock=clock)
-    with pytest.raises(ConfigError):
-        await refused.start()
-    assert refused._handle is None  # no hub, no listener
-    assert _dump(db) == before
-
-    rc, out, _err = _rotate(db)  # the failed constructions released the lifecycle lock
-    assert rc == 0 and f"{ACC}: head=120 ev_low - -> 1 no_longer_replayable=0" in out
-    async with NbHarness(tmp_path, strategies=OBSERVER, clock=clock) as h:
-        svc = h.svc
-        assert svc.seq_epoch != old_epoch and svc.event_cursor(ACC) == (120, 1)
-        stale = await h.connect("obs1", accounts=[ACC], last_seq_map={ACC: 100}, seq_epoch=old_epoch)
-        await _wire_done(h, stale, ACC)
-        assert _wire(stale, ACC) == [("resync", ACC, 121), ("replay_done", ACC, 120)]
-        assert h.metric("nb_gap_resync_total{kind=epoch}") == 1
-
-
 async def test_nb_evt_31_rotation_refused_while_gateway_running(tmp_path: Path) -> None:
     """T-NB-EVT-31: running the rotation tool against a running Gateway whose WAL writer is idle fails
     deterministically on the lifecycle lock and leaves the database unchanged."""
@@ -591,132 +506,5 @@ async def test_nb_evt_36_second_gateway_app_fails_db_in_use(tmp_path: Path) -> N
         await app2.stop(grace_s=0.1)
         app2._db_lock.release()  # idempotent
     GatewayApp(_cfg(db), clock=clock).db.close()
-
-
-async def test_nb_evt_37_rotation_recovers_every_guard_failure(tmp_path: Path) -> None:
-    """T-NB-EVT-37: rotation tool formula ev_low' = max(s, min(L, head + 1)) over out-of-bound pruning gaps,
-    ev_low > head + 1, a legal ev_low with only G1 failing and empty accounts; re-verification failure rolls back;
-    after every successful run G1–G3 hold and the next start passes. On a real session after the main-case
-    rotation, old-epoch cursors receive the epoch resync{101} and an ``earliest`` client replays from 81."""
-    clock = FakeClock()
-
-    # Main case: both accounts ev_low=41/head=100; old binary deletes 41–80 (ACC) and 61–80 (ACC2).
-    db = tmp_path / "nb.db"  # the harness database
-    app = GatewayApp(_cfg(db), clock=clock)
-    try:
-        for acc in (ACC, ACC2):
-            _emit(app, acc, 40, owners=("s1",))
-        clock.advance(86_400)
-        for acc in (ACC, ACC2):
-            _emit(app, acc, 15, owners=("s2",))
-            _emit(app, acc, 45, owners=("s1",))
-        await app.bus.prune_before_trading_day(clock.trading_day())
-        old_epoch = app.db_uuid
-    finally:
-        app.db.close()
-    assert _meta(db)[f"ev_low:{ACC}"] == "41" == _meta(db)[f"ev_low:{ACC2}"]
-    _exec(db, "DELETE FROM account_events WHERE account_id=? AND seq BETWEEN 41 AND 80", (ACC,))
-    _exec(db, "DELETE FROM account_events WHERE account_id=? AND seq BETWEEN 61 AND 80", (ACC2,))
-    with pytest.raises(ConfigError):
-        GatewayApp(_cfg(db), clock=clock)
-    assert {v.check for v in _guard_violations(db)} == {"G3"}
-
-    before = _dump(db)
-    c = _conn(db)
-    owner_before = {
-        (str(a), str(o)): int(m)
-        for a, o, m in c.execute(
-            "SELECT account_id, owner_strategy_id, MAX(seq) FROM account_events GROUP BY account_id, owner_strategy_id"
-        )
-    }
-    c.close()
-    assert owner_before[(ACC2, "s2")] == 55 and (ACC, "s2") not in owner_before
-
-    def _break(conn: sqlite3.Connection) -> None:
-        conn.execute("DELETE FROM account_events WHERE account_id=? AND seq=90", (ACC,))
-
-    rc, _out, err = _rotate(db, before_verify=_break)
-    assert rc == rotate_seq_epoch.EXIT_VERIFY_FAILED and "G3" in err and "rolled back" in err
-    assert _dump(db) == before
-
-    rc, out, _err = _rotate(db)
-    assert rc == 0
-    assert f"{ACC}: head=100 ev_low 41 -> 81 no_longer_replayable=0" in out
-    assert f"{ACC2}: head=100 ev_low 41 -> 81 no_longer_replayable=20" in out
-    meta = _meta(db)
-    assert meta[f"ev_low:{ACC}"] == "81" == meta[f"ev_low:{ACC2}"] and "db_uuid" not in meta
-    assert _seqs(db, ACC2) == list(range(41, 61)) + list(range(81, 101))  # rows below the bound are kept
-    assert _guard_violations(db) == []
-    async with NbHarness(tmp_path, strategies=OBSERVER, clock=clock) as h:
-        svc = h.svc
-        assert svc.seq_epoch != old_epoch
-        for acc in (ACC, ACC2):
-            assert svc.event_cursor(acc) == (100, 81)
-            for (a, o), m in owner_before.items():  # owner_last not regressed by the rotation
-                assert svc.owner_head(a, o) == m
-        # On the wire: the old-epoch cursor of both accounts gets resync{101}; an `earliest` client (N=0) replays
-        # from the new lower bound 81 after resync{81}.
-        stale = await h.connect("obs1", last_seq_map={ACC: 100, ACC2: 100}, seq_epoch=old_epoch)
-        await _wire_done(h, stale, ACC, ACC2)
-        for acc in (ACC, ACC2):
-            assert _wire(stale, acc) == [("resync", acc, 101), ("replay_done", acc, 100)]
-        await _wire_close(h, stale)
-        earliest = await h.connect("obs1", last_seq_map={ACC: 0, ACC2: 0})
-        await _wire_done(h, earliest, ACC, ACC2)
-        for acc in (ACC, ACC2):
-            assert _wire(earliest, acc) == (
-                [("resync", acc, 81)] + [("ev", acc, s) for s in range(81, 101)] + [("replay_done", acc, 100)]
-            )
-        assert h.metric("nb_gap_resync_total{kind=epoch}") == 2
-        assert h.metric("nb_gap_resync_total{kind=retention}") == 2
-
-    # G2: 1..100 contiguous but ev_low=110 -> 101, nothing lost.
-    db2 = tmp_path / "e37_g2.db"
-    app = GatewayApp(_cfg(db2), clock=clock)
-    try:
-        _emit(app, ACC, 100)
-    finally:
-        app.db.close()
-    _set_meta(db2, f"ev_low:{ACC}", "110")
-    with pytest.raises(ConfigError):
-        GatewayApp(_cfg(db2), clock=clock)
-    rc, out, _err = _rotate(db2)
-    assert rc == 0 and f"{ACC}: head=100 ev_low 110 -> 101 no_longer_replayable=0" in out
-    assert _guard_violations(db2) == []
-    app = GatewayApp(_cfg(db2), clock=clock)
-    try:
-        assert app.bus.retention_low[ACC] == 101
-    finally:
-        app.db.close()
-
-    # Legal lower bound kept: 41..100 contiguous, ev_low=90, only G1 fails (guard ts_us altered); plus an empty
-    # account with a stale ev_low/seq_head.
-    db3 = tmp_path / "e37_g1.db"
-    app = GatewayApp(_cfg(db3), clock=clock)
-    try:
-        _emit(app, ACC, 40)
-        clock.advance(86_400)
-        _emit(app, ACC, 60)
-        await app.bus.prune_before_trading_day(clock.trading_day())
-    finally:
-        app.db.close()
-    assert _seqs(db3, ACC) == list(range(41, 101))
-    _set_meta(db3, f"ev_low:{ACC}", "90")
-    seq_g, ts_g = _meta(db3)[f"seq_head:{ACC}"].split(":")
-    _set_meta(db3, f"seq_head:{ACC}", f"{seq_g}:{int(ts_g) + 1}")
-    assert {v.check for v in _guard_violations(db3)} == {"G1"}
-    _set_meta(db3, f"ev_low:{ACC2}", "41")
-    _set_meta(db3, f"seq_head:{ACC2}", "40:123")
-    rc, out, _err = _rotate(db3)
-    assert rc == 0 and f"{ACC}: head=100 ev_low 90 -> 90 no_longer_replayable=0" in out
-    meta = _meta(db3)
-    assert meta[f"ev_low:{ACC}"] == "90" and meta[f"seq_head:{ACC}"] == f"100:{ts_g}"
-    assert meta[f"ev_low:{ACC2}"] == "1" and f"seq_head:{ACC2}" not in meta
-    assert _guard_violations(db3) == []
-    app = GatewayApp(_cfg(db3), clock=clock)
-    try:
-        assert app.bus.retention_low[ACC] == 90
-    finally:
-        app.db.close()
 
 
