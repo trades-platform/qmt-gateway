@@ -589,11 +589,9 @@ export function AllocationsPage(): ReactNode {
   const [strategies, setStrategies] = useState<StrategySummaryView[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<{
-    kind: AllocDialogKind;
-    preset?: AllocActionPreset;
-  } | null>(null);
-  const [feesDialogOpen, setFeesDialogOpen] = useState(false);
+  const [activeModal, setActiveModal] = useState<
+    { type: "action"; kind: AllocDialogKind; preset?: AllocActionPreset } | { type: "fees" } | null
+  >(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef(0);
@@ -653,8 +651,7 @@ export function AllocationsPage(): ReactNode {
     setAccountFees(null);
     setFeesError(null);
     setError(null);
-    setDialog(null);
-    setFeesDialogOpen(false);
+    setActiveModal(null);
     setSelectedAcc(nextAcc);
   }, []);
 
@@ -678,27 +675,27 @@ export function AllocationsPage(): ReactNode {
         loading={loading}
         error={error}
         onRefresh={() => void refresh()}
-        onOpenAction={(kind, preset) => setDialog({ kind, preset })}
-        onOpenFees={() => setFeesDialogOpen(true)}
+        onOpenAction={(kind, preset) => setActiveModal({ type: "action", kind, preset })}
+        onOpenFees={() => setActiveModal({ type: "fees" })}
       />
-      {dialog && (
+      {activeModal?.type === "action" && (
         <AllocActionDialog
           accountId={selectedAcc}
-          kind={dialog.kind}
+          kind={activeModal.kind}
           alloc={data}
           strategies={strategies}
-          preset={dialog.preset}
-          onClose={() => setDialog(null)}
+          preset={activeModal.preset}
+          onClose={() => setActiveModal(null)}
           onDone={() => void refresh()}
         />
       )}
-      {feesDialogOpen && selectedAcc && (
+      {activeModal?.type === "fees" && selectedAcc && (
         <AccountFeesDialog
           accountId={selectedAcc}
           fees={accountFees}
           feesError={feesError}
           allocEnabled={Boolean(data?.enabled)}
-          onClose={() => setFeesDialogOpen(false)}
+          onClose={() => setActiveModal(null)}
           onDone={() => void refresh()}
         />
       )}

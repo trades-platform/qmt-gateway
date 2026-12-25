@@ -169,6 +169,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         onDone={NOOP}
       />,
     );
+    expect(html).toContain('class="modal-mask"');
+    expect(html).toContain('class="modal-card"');
     expect(html).toContain("停止策略 s_live");
     expect(html).toContain("action_rev=3");
     expect(html).toContain("409 stale_rev");

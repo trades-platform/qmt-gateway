@@ -10,6 +10,7 @@ import {
 import { newRequestId, type StrategySummaryView } from "../../api/strategies";
 import { fmtE4, fmtInt } from "../../lib/format";
 import { Button } from "../../ui/Button";
+import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
@@ -478,17 +479,14 @@ export function AllocActionDialog({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true">
-      <div className={kind === "batch_target" || kind === "enable" ? "modal b10-modal-wide" : "modal"}>
-        <div className="modal-head">
-          <span className="title">
-            {DIALOG_TITLES[kind]} · {accountId}
-          </span>
-          <Button size="sm" variant="ghost" onClick={onClose}>
-            ✕
-          </Button>
-        </div>
-        <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+    <Modal
+      title={`${DIALOG_TITLES[kind]} · ${accountId}`}
+      ariaLabel={`${DIALOG_TITLES[kind]} · ${accountId}`}
+      size={kind === "batch_target" || kind === "enable" ? "xl" : "wide"}
+      busy={submitting || prechecking || quickReconciling}
+      onClose={onClose}
+    >
+      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           {error && <div className="banner banner-danger">{error}</div>}
 
           {kind === "enable" && (
@@ -1027,7 +1025,7 @@ export function AllocActionDialog({
           </label>
 
           <div className="modal-foot">
-            <Button type="button" onClick={onClose}>
+            <Button type="button" onClick={onClose} disabled={submitting || prechecking || quickReconciling}>
               取消
             </Button>
             <Button
@@ -1044,8 +1042,7 @@ export function AllocActionDialog({
                     : "确认执行"}
             </Button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </Modal>
   );
 }

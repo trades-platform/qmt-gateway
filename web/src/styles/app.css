@@ -1922,20 +1922,27 @@ button:disabled {
 }
 .modal-card {
   width: 480px;
-  max-width: 100%;
-  max-height: 90vh;
-  overflow-y: auto;
+  max-width: calc(100vw - 32px);
+  max-height: 85vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 4px;
 }
 .modal-card.modal-wide {
-  width: 600px;
+  width: min(640px, calc(100vw - 32px));
+}
+.modal-card.modal-xl {
+  width: min(760px, calc(100vw - 32px));
 }
 .modal-head {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--line);
 }
@@ -1945,20 +1952,28 @@ button:disabled {
   font-weight: 600;
 }
 .modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px;
 }
 .modal-foot {
+  flex: none;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
 }
 .modal-note {
   font-size: 12px;
+}
+.b10-fee-table input[type="text"] {
+  width: 100%;
+  min-width: 76px;
 }
 .form-field {
   display: flex;
@@ -2081,9 +2096,6 @@ button:disabled {
   border-radius: 3px;
   padding: 6px 8px;
   resize: vertical;
-}
-.b10-modal-wide {
-  width: min(760px, 94vw);
 }
 .b10-secret-box {
   background: var(--bg);
