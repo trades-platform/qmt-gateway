@@ -12,7 +12,8 @@ import msgspec
 import pytest
 
 from qgw_strategy import api as sdk
-from qmt_gateway.constants import NB_WS_SUBPROTOCOL
+from qgw_strategy.config import runtime_config_from_dict
+from qmt_gateway.constants import LIVE_MAX_DISCONNECT_GRACE_MS, NB_WS_SUBPROTOCOL
 from qmt_gateway.domain import models as domain_models
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.domain.symbols import normalize_symbol
@@ -620,10 +621,22 @@ def test_schema_file_matches_generated_schema() -> None:
 
 
 @pytest.mark.contract
-def test_strategy_sdk_symbols_and_periods_match_gateway() -> None:
+def test_strategy_sdk_symbols_periods_and_live_grace_cap_match_gateway() -> None:
     """The strategy SDK cannot import the gateway, so its copies of these rules are compared here."""
     assert get_args(get_args(sdk.BarPeriod)[0]) == sdk.BAR_PERIODS
     assert set(sdk.BAR_PERIODS) <= set(w.PERIODS)
+
+    # The gateway rejects a live grace on save that the strategy process would refuse at startup.
+    child = runtime_config_from_dict(
+        sid="s1",
+        gateway_url="tcp://127.0.0.1:7201",
+        gateway_id="g",
+        managed=True,
+        config_rev=1,
+        cfg={"entry": "strategies.sma_cross:SmaCrossStrategy", "mode": "live"},
+        env_allowlist=[],
+    )
+    assert child.max_disconnect_grace_ms == LIVE_MAX_DISCONNECT_GRACE_MS
 
     pattern = re.compile(sdk.SYMBOL_PATTERN)
     for good in ("600519.SH", "000001.SZ", "159915.SZ"):

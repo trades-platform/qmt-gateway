@@ -35,6 +35,7 @@ from qmt_gateway.constants import (
     E_INVALID_PARAM,
     E_NOT_FOUND,
     E_SAFE_MODE,
+    LIVE_MAX_DISCONNECT_GRACE_MS,
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barrier_reason
@@ -929,7 +930,9 @@ def validate_strategy_rev_config(
     if rev.cancel_on_disconnect and not rev.can_trade:
         raise GatewayError(E_INVALID_PARAM, "cancel_on_disconnect requires can_trade=true")
     if not 500 <= rev.disconnect_grace_ms <= 600_000:
-        raise GatewayError(E_INVALID_PARAM, "disconnect_grace_ms must be in [500, 600000]")
+        raise GatewayError(
+            E_INVALID_PARAM, "disconnect_grace_ms must be in [500, 600000]", data={"field": "disconnect_grace_ms"}
+        )
     if rev.duplicate_session not in ("reject", "replace"):
         raise GatewayError(E_INVALID_PARAM, "duplicate_session must be reject or replace")
     if not 0 <= rev.max_quote_symbols <= 20_000:
@@ -969,6 +972,13 @@ def validate_strategy_rev_config(
                     E_INVALID_PARAM,
                     "live managed/external_host strategies require can_trade=true, "
                     "cancel_on_disconnect=true, takeover_required=true, duplicate_session=reject",
+                )
+            if rev.disconnect_grace_ms > LIVE_MAX_DISCONNECT_GRACE_MS:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"live strategies require disconnect_grace_ms <= {LIVE_MAX_DISCONNECT_GRACE_MS}, "
+                    f"got {rev.disconnect_grace_ms}",
+                    data={"field": "disconnect_grace_ms", "max": LIVE_MAX_DISCONNECT_GRACE_MS},
                 )
         elif rev.mode == "paper":
             if rev.can_trade:

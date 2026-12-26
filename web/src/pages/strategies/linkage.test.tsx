@@ -203,6 +203,46 @@ describe("双向挂单与账户自成交设置", () => {
   });
 });
 
+it("实盘使用未启用分账的账户时提示须独占，不代为勾选", async () => {
+  const plain: AccountAllocationsResp = { ...sharedAccount("reject_any", []), enabled: false, state: "DISABLED" };
+  const dom = await mountCreate(ROTATION, plain);
+  const HINT = "为账户 acc_s 勾选「独占账户」";
+  expect(dom.host.textContent).not.toContain(HINT);
+  const mode = [...dom.host.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "live"))!;
+  await dom.change(mode, "live");
+  expect(dom.host.textContent).toContain(HINT);
+  const exclusive = [...dom.host.querySelectorAll("label")]
+    .find((l) => l.textContent?.includes("独占账户（禁止共享）"))!
+    .querySelector("input")!;
+  expect(exclusive.checked).toBe(false);
+  await dom.click(exclusive);
+  expect(dom.host.textContent).not.toContain(HINT);
+  await dom.unmount();
+});
+
+it("实盘断线宽限超过上限时阻止保存并展开高级设置，默认值可直接提交", async () => {
+  const create = vi.spyOn(strategiesApi, "create").mockRejectedValue(new Error("stop here"));
+  const dom = await mountCreate(ROTATION, sharedAccount("reject_any", [["600519.SH", 100, 100]]));
+  await dom.click(dom.button("全选"));
+  const mode = [...dom.host.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "live"))!;
+  await dom.change(mode, "live");
+  const grace = [...dom.host.querySelectorAll("label")]
+    .find((l) => l.textContent?.includes("断线宽限（毫秒）"))!
+    .querySelector("input")!;
+  const advanced = grace.closest("details")!;
+
+  await dom.change(grace, "30000");
+  await dom.submit(dom.find("form"));
+  expect(create).not.toHaveBeenCalled();
+  expect(advanced.open).toBe(true);
+  expect(advanced.textContent).toContain("实盘策略的断线宽限须为 500 到 10000");
+
+  await dom.change(grace, "");
+  await dom.submit(dom.find("form"));
+  expect(create.mock.lastCall![0].config).toMatchObject({ mode: "live", disconnect_grace_ms: 3000 });
+  await dom.unmount();
+});
+
 it("分账信息未返回时切换账户，会重新查询原账户", async () => {
   const get = vi.spyOn(allocationsApi, "get").mockReturnValue(new Promise(() => undefined));
   const dom = await mountDom(
