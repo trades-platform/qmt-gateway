@@ -64,17 +64,16 @@ describe("备用行情表单", () => {
     expect(parseForm(edit({ apiKey: "短 key" }), SAVED).config).toBeNull();
   });
 
-  it("更换主机或端口须重输密钥，保存与测试都不得发出；等价写法不受影响", () => {
+  it("更换服务地址沿用已存密钥；地址规范化后提交，不合法则拦截", () => {
     for (const baseUrl of ["https://proxy.example", "https://api.tickflow.org:8443"]) {
       const form = edit({ baseUrl });
-      expect(parseForm(form, SAVED).errors.api_key, baseUrl).toContain("重新输入");
-      expect(buildTestReq(form, SAVED), baseUrl).toContain("重新输入");
+      expect(putBody(form)).toEqual({ expected_version: 3, config: { ...SAVED.config, base_url: baseUrl } });
+      expect(buildTestReq(form, SAVED)).toEqual({ base_url: baseUrl, request_timeout_ms: 5000 });
       expect(buildTestReq({ ...form, apiKey: NEW_KEY }, SAVED), baseUrl).toMatchObject({ api_key: NEW_KEY });
     }
     expect(putBody(edit({ baseUrl: "https://API.tickflow.org:443/" }))).toMatchObject({
       config: { base_url: "https://api.tickflow.org" },
     });
-    expect(parseForm(settingsToForm(SAVED), { ...SAVED, config_valid: false }).errors.api_key).toContain("重新输入");
     for (const baseUrl of ["http://api.tickflow.org", "https://a@b.example", "https://a.example/v1", "https://a.b?x=1"]) {
       expect(parseForm(edit({ baseUrl }), SAVED).errors.base_url, baseUrl).toBeDefined();
     }

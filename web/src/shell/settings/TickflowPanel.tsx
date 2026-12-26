@@ -15,7 +15,6 @@ import {
   classifySaveError,
   describeError,
   isDirty,
-  needsKeyReentry,
   parseForm,
   settingsToForm,
   type FormField,
@@ -140,7 +139,6 @@ export function TickflowSettingsForm({
 
   const dirty = isDirty(form, settings);
   const { config, errors } = parseForm(form, settings);
-  const reentry = needsKeyReentry(form, settings);
   const testReq = buildTestReq(form, settings);
 
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
@@ -190,7 +188,6 @@ export function TickflowSettingsForm({
     }
   }
 
-  const keyError = form.apiKey !== "" || form.enabled || reentry ? errorOf("api_key") : undefined;
   const advancedInvalid = NUMERIC_FIELDS.some((f) => errorOf(f.key) !== undefined);
 
   return (
@@ -238,7 +235,7 @@ export function TickflowSettingsForm({
 
         <Field
           label="API Key"
-          error={keyError}
+          error={errorOf("api_key")}
           hint={
             form.clearKey
               ? "保存后将删除已存的密钥。"

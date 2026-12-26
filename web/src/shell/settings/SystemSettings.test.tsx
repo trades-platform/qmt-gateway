@@ -93,11 +93,11 @@ describe("TickFlow 面板", () => {
     expect(button(html, "测试连接")).not.toContain("disabled");
   });
 
-  it("更换服务地址后提示重输密钥，并禁止保存与测试", () => {
+  it("更换服务地址后无需重输密钥即可保存与测试", () => {
     const html = renderForm({ initialForm: { ...settingsToForm(SETTINGS), baseUrl: "https://proxy.example" } });
-    expect(html).toContain("更换服务地址后需重新输入 API Key");
-    expect(button(html, "保存并生效")).toContain("disabled");
-    expect(button(html, "测试连接")).toContain("disabled");
+    expect(html).toContain("留空则保留已存的密钥");
+    expect(button(html, "保存并生效")).not.toContain("disabled");
+    expect(button(html, "测试连接")).not.toContain("disabled");
   });
 
   it("状态卡显示切换原因、时间、最近错误与缺少外部通知", () => {

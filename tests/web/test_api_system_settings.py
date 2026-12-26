@@ -69,14 +69,9 @@ async def test_api_key_is_masked_kept_rotated_cleared_and_reload_hook_fires(wb_e
     assert actions == ["cleared", "updated", "kept", "updated"]
 
 
-async def test_changing_base_url_origin_requires_key_reentry(wb_env: WorkbenchEnv) -> None:
+async def test_base_url_is_validated_and_changing_it_keeps_the_key(wb_env: WorkbenchEnv) -> None:
     cfg = (await wb_env.client.get(URL, headers=web_headers())).json()["config"]
     assert (await _put(wb_env, 0, cfg, api_key=KEY_1)).status_code == 200
-
-    for url in ("https://evil.example", "https://api.tickflow.org:8443"):
-        r = await _put(wb_env, 1, {**cfg, "base_url": url})
-        assert r.status_code == 422, url
-        assert r.json()["error"]["data"]["reason"] == "api_key_reentry_required", url
 
     for url in (
         "http://api.tickflow.org",
@@ -91,11 +86,12 @@ async def test_changing_base_url_origin_requires_key_reentry(wb_env: WorkbenchEn
         r = await _put(wb_env, 1, {**cfg, "base_url": url}, api_key=KEY_2)
         assert r.status_code == 422 and r.json()["error"]["data"]["field"] == "base_url", url
 
-    # Equivalent spelling is the same origin; a new origin is accepted together with a new key.
     same = await _put(wb_env, 1, {**cfg, "base_url": "https://API.tickflow.org:443/"})
     assert same.status_code == 200 and same.json()["config"]["base_url"] == "https://api.tickflow.org"
-    moved = await _put(wb_env, 2, {**cfg, "base_url": "https://proxy.example"}, api_key=KEY_2)
-    assert moved.status_code == 200
+    moved = await _put(wb_env, 2, {**cfg, "base_url": "https://proxy.example:8443", "enabled": True})
+    assert moved.status_code == 200 and moved.json()["has_api_key"] is True
+    stored = wb_env.svc.system_settings.get_tickflow_fallback()
+    assert (stored.config.base_url, stored.api_key) == ("https://proxy.example:8443", KEY_1)
 
 
 async def test_rejected_writes_change_nothing(wb_env: WorkbenchEnv) -> None:
@@ -160,7 +156,7 @@ class _ProbeSource:
         return ConnectionTestResult(12, quote, 426585, None, SourceErrorKind.PERMISSION)
 
 
-async def test_connection_test_uses_saved_key_only_for_its_origin_and_changes_nothing(wb_env: WorkbenchEnv) -> None:
+async def test_connection_test_falls_back_to_saved_key_and_changes_nothing(wb_env: WorkbenchEnv) -> None:
     fallback = wb_env.svc._app.quote_fallback
     calls: list[tuple[str, str, int]] = []
     fallback._source_factory = lambda cfg, key: _ProbeSource(calls, cfg, key)
@@ -175,16 +171,18 @@ async def test_connection_test_uses_saved_key_only_for_its_origin_and_changes_no
     cfg = (await wb_env.client.get(URL, headers=web_headers())).json()["config"]
     assert (await _put(wb_env, 0, cfg, api_key=KEY_1)).status_code == 200
 
-    stolen = await test(base_url="https://evil.example")
-    assert stolen.status_code == 422 and stolen.json()["error"]["data"]["reason"] == "api_key_reentry_required"
-    assert calls == []
     ok = await test(request_timeout_ms=2000)
     assert ok.status_code == 200
     body = ok.json()
     assert (body["ok"], body["quotes"]["ok"], body["depth"]) == (True, True, {"ok": False, "error": "permission"})
     assert body["sample"]["raw_volume"] == 426585
+    assert (await test(base_url="https://proxy.example")).status_code == 200
     assert (await test(base_url="https://proxy.example", api_key=KEY_2)).status_code == 200
-    assert calls == [("https://api.tickflow.org", KEY_1, 2000), ("https://proxy.example", KEY_2, 5000)]
+    assert calls == [
+        ("https://api.tickflow.org", KEY_1, 2000),
+        ("https://proxy.example", KEY_1, 5000),
+        ("https://proxy.example", KEY_2, 5000),
+    ]
     assert wb_env.svc._app.redactor.redact_text(KEY_2) == "***"  # typed but never saved
 
     limited = await wb_env.client.post(f"{URL}/test", headers=web_headers(), json={})
