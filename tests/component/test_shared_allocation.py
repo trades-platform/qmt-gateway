@@ -11,7 +11,7 @@ Covers:
 4. Runtime maintenance-ratio buy-only guard (blocks 33/27 when A*10000//L < r_min_bp or A/L unknown or stale;
    allows 34/31/32; allows buys when L=0) + live PUT .../allocations/config updating r_min_bp immediately.
 5. Alert-only drift, broker reject alert, adjust with debt_delta_e4, disable anytime (only requires zero
-   non-terminal orders), re-enable, and exclusive CREDIT regression.
+   non-terminal orders), re-enable, and unshared CREDIT regression.
 """
 
 from __future__ import annotations
@@ -164,7 +164,6 @@ def _make_v2_env(tmp_path: Path) -> tuple[GatewayApp, FakeClock, GatewayService]
                 kind="unmanaged_sdk",
                 allowed_accounts=accs,
                 can_trade=True,
-                exclusive_accounts=(sid == "s_excl"),
                 cancel_on_disconnect=True,
                 takeover_required=True,
             ),
@@ -1070,7 +1069,7 @@ async def test_maint_buy_only_guard_live_config_update_alerts_and_disable_anytim
         assert dis["state"] == "DISABLED"
         assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
 
-        # Exclusive CREDIT account regression: completely unaffected by shared CREDIT lifecycle!
+        # Unshared CREDIT account regression: completely unaffected by shared CREDIT lifecycle!
         _seed_credit_snapshot(
             app,
             clock,

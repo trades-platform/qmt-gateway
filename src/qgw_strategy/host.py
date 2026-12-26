@@ -234,8 +234,8 @@ def _verify_startup_policy(
             )
         for acc in accounts:
             amode = policy.account_modes.get(acc, "none")
-            if amode not in ("exclusive", "shared"):
-                return f"account {acc} mode={amode} is not exclusive or shared"
+            if amode != "shared":
+                return f"live mode requires shared allocation on account {acc} (mode={amode}); enable it in the gateway"
             if not policy.account_self_trade.get(acc, False):
                 return f"account {acc} requires self_trade guard enabled"
             if not policy.daily_actions_limited.get(acc, False):

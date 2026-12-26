@@ -428,7 +428,7 @@ class OrderLoopManager:
         if self._svc.is_workbench_account_forbidden(account_id):
             raise GatewayError(
                 E_FORBIDDEN,
-                f"workbench order loop is forbidden on shared or exclusive account {account_id}",
+                f"workbench order loop is forbidden on shared account {account_id}",
             )
         if not symbol:
             raise GatewayError(E_INVALID_PARAM, "symbol is required")
@@ -491,7 +491,7 @@ class OrderLoopManager:
         if self._svc.is_workbench_account_forbidden(req.account_id):
             raise GatewayError(
                 E_FORBIDDEN,
-                f"workbench order loop is forbidden on shared or exclusive account {req.account_id}",
+                f"workbench order loop is forbidden on shared account {req.account_id}",
             )
         if req.account_id in self._starting:
             raise GatewayError(E_BUSY, f"order loop already starting on account {req.account_id}")

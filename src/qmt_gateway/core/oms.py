@@ -645,12 +645,6 @@ class OMS:
                         E_FORBIDDEN,
                         f"workbench orders are forbidden on shared account {acct.account_id}",
                     )
-                for pub in gen.published_strategies.values():
-                    if pub.config.exclusive_accounts and acct.account_id in pub.config.allowed_accounts:
-                        raise GatewayError(
-                            E_FORBIDDEN,
-                            f"workbench orders are forbidden on exclusive strategy account {acct.account_id}",
-                        )
             if aa is not None:
                 if aa.state == "ENABLING":
                     raise GatewayError(

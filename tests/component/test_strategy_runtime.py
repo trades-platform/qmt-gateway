@@ -42,7 +42,15 @@ from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
 from qmt_gateway.service import GatewayService
 from qgw_strategy.api import NotLive
-from qgw_strategy.live import IntentLog, IntentRecord, LiveClientBridge, current_generation_var
+from qgw_strategy.config import RuntimeConfig
+from qgw_strategy.host import _verify_startup_policy
+from qgw_strategy.live import (
+    IntentLog,
+    IntentRecord,
+    LiveClientBridge,
+    SessionPolicyView,
+    current_generation_var,
+)
 from qgw_strategy.logsink import (
     MAX_LINE_BYTES,
     SecretRedactor,
@@ -245,7 +253,6 @@ async def _start_gateway(tmp_path: Path) -> tuple[GatewayService, NorthboundHand
             can_trade=True,
             cancel_on_disconnect=False,
             takeover_required=False,
-            exclusive_accounts=True,
         ),
         request_id="cr-nocod",
         actor="op",
@@ -364,6 +371,49 @@ def test_logsink_step0_redaction_segments_truncation_drops_and_status_perms(tmp_
         assert stat.S_IMODE(os.stat(st_path).st_mode) == 0o640
     st_obj = json.loads(st_path.read_text(encoding="utf-8"))
     assert st_obj["config_rev"] == 3 and SEC_LIVE not in st_obj["note"]
+
+
+def test_live_mode_only_starts_on_shared_accounts() -> None:
+    cfg = RuntimeConfig(
+        sid="s1",
+        gateway_url="tcp://127.0.0.1:7201",
+        gateway_id="g",
+        managed=True,
+        config_rev=1,
+        entry="strategies.sma_cross:SmaCrossStrategy",
+        mode="live",
+        accounts=("acc_a",),
+    )
+
+    def _verify(mode: Any, account_mode: str) -> str | None:
+        policy = SessionPolicyView(
+            cancel_on_disconnect=True,
+            disconnect_grace_ms=3000,
+            duplicate_session="reject",
+            takeover_required=True,
+            managed=True,
+            session_guard="enforce",
+            account_modes={"acc_a": account_mode},
+            account_self_trade={"acc_a": True},
+            daily_actions_limited={"acc_a": True},
+            trading_day="20261222",
+            is_trading_day=True,
+            order_windows=(),
+            no_cancel_windows=(),
+            calendar_ts_us=0,
+            config_rev=1,
+            config=None,
+        )
+        return _verify_startup_policy(
+            mode=mode, cfg=cfg, can_trade=mode == "live", accounts=("acc_a",), policy=policy
+        )
+
+    assert _verify("live", "shared") is None
+    # "exclusive" can still arrive from a gateway that predates its removal.
+    for account_mode in ("none", "exclusive"):
+        reason = _verify("live", account_mode)
+        assert reason is not None and "shared allocation on account acc_a" in reason
+        assert _verify("paper", account_mode) is None
 
 
 # ---- 3. CLI describe & check (ref-only Params without needing secret values!) ----
