@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -628,7 +629,10 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
         "    acc_a:\n"
         "      max_daily_actions: 500\n"
     )
-    cfg = load_config_text(_yaml(db_path, st_root, lg_root, extra=extra))
+    # Without a configured gateway_id: real children must accept the default one in the handshake.
+    raw = _yaml(db_path, st_root, lg_root, extra=extra).replace('  gateway_id: "gw-b8"\n', "")
+    cfg = load_config_text(raw)
+    assert cfg.northbound is not None and cfg.northbound.gateway_id is None
     clock = _clock_at(10, 0)
     svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
     _wire_ready_agent(svc, clock)
@@ -700,7 +704,7 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
 
     # Boot Gateway #2 on the SAME DB -> list_restorable_strategies() and run_auto_restore(web_ready=True) work!
     clock2 = _clock_at(10, 5)
-    cfg2 = load_config_text(_yaml(db_path, st_root, lg_root, extra=extra))
+    cfg2 = load_config_text(raw)
     svc2 = await GatewayService.start(cfg2, clock=clock2, run_ticker=False)
     _wire_ready_agent(svc2, clock2)
     nb2 = await start_northbound(svc2, cfg2, clock=clock2, run_ticker=True)
@@ -734,6 +738,29 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
     finally:
         await nb2.stop()
         await svc2.stop(0.5)
+
+
+async def test_child_config_carries_the_gateway_id_announced_in_the_challenge(tmp_path: Path) -> None:
+    from qmt_gateway.northbound.handshake import Handshaker
+
+    received = tmp_path / "child_stdin.json"
+    child_code = f"import sys; open({str(received)!r}, 'w').write(sys.stdin.readline())"
+    raw = _yaml(tmp_path / "gid.db", tmp_path / "st", tmp_path / "lg")
+    for name, text in (("default", raw.replace('  gateway_id: "gw-b8"\n', "")), ("configured", raw)):
+        cfg = load_config_text(text.replace("gid.db", f"{name}.db"))
+        app = GatewayApp(cfg, clock=_clock_at(10, 0))
+        try:
+            app.spm._command_builder = lambda _s, _l, _st: [sys.executable, "-c", child_code]
+            app.strategy_registry.create_strategy("s_gid", _managed_rev(), request_id="cr", actor="op", publish=True)
+            await app.spm.start_strategy("s_gid", expected_rev=0, expected_run_id=None, actor="op")
+            await _wait_for(lambda: app.spm.view("s_gid").state == "STOPPED")
+            sent = json.loads(received.read_text(encoding="utf-8"))["gateway"]["gateway_id"]
+
+            session = SimpleNamespace(security=SimpleNamespace(cb_type="none"), clock=app.clock)
+            frame = Handshaker(cfg, server_codecs=["json"]).challenge(session)  # type: ignore[arg-type]
+            assert sent == cfg.northbound_gateway_id() == json.loads(frame)["p"]["gateway_id"], name
+        finally:
+            await app.stop(0.5)
 
 
 # ---- 11. T-B8-FIX1 B8-02: select_local_nb_url skips tls:// and non-loopback tcp:// ----

@@ -384,10 +384,6 @@ class StrategyProcessManager:
         nb = self.config.northbound
         return select_local_nb_url([lc.url for lc in nb.listeners]) if nb is not None else None
 
-    def _gateway_id(self) -> str:
-        nb = self.config.northbound
-        return nb.gateway_id if (nb is not None and nb.gateway_id) else f"gw-{self.config.node_id}"
-
     # ------------------------------------------------------------------ Startup normalization (§2.3, §9.4, B06)
 
     def on_gateway_startup(self) -> dict[str, Any]:
@@ -981,7 +977,7 @@ class StrategyProcessManager:
                     "type": "config",
                     "config_rev": config_rev,
                     "env_allowlist": list(rev_cfg.env_passthrough),
-                    "gateway": {"url": nb_url, "gateway_id": self._gateway_id()},
+                    "gateway": {"url": nb_url, "gateway_id": self.config.northbound_gateway_id()},
                     "config": rev_cfg.to_dict(),
                 }
             )
