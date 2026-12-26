@@ -23,7 +23,8 @@ import {
   isPendingRestart,
   reconcileRestoreSelection,
   runnerDisabledText,
-  strategyStatusBadge,
+  strategyControls,
+  strategyRowStatus,
 } from "./helpers";
 import {
   ConfirmActionDialog,
@@ -194,7 +195,8 @@ export function StrategiesView({
             </thead>
             <tbody>
               {(data?.items ?? []).map((s) => {
-                const badge = strategyStatusBadge(s);
+                const status = strategyRowStatus(s);
+                const controls = strategyControls(s);
                 const pendingRestart = isPendingRestart(s);
                 const isBusy = busySid === s.sid;
                 const isSelected = selectedSid === s.sid;
@@ -203,7 +205,9 @@ export function StrategiesView({
                 return (
                   <tr
                     key={s.sid}
-                    className={isSelected ? "b10-row-selected" : ""}
+                    className={[isSelected && "b10-row-selected", status.running && "b10-row-running"]
+                      .filter(Boolean)
+                      .join(" ")}
                     onClick={() => onSelectSid(s.sid)}
                   >
                     <td>
@@ -233,8 +237,9 @@ export function StrategiesView({
                       {s.mode && <Tag tone={s.mode === "live" ? "accent" : "default"}>{s.mode}</Tag>}
                     </td>
                     <td>
-                      <Tag tone={badge.tone}>{badge.label}</Tag>
-                      {s.connected && <Tag tone="ok">已连接</Tag>}
+                      <div className={`b10-status b10-status-${status.tone}`}>{status.label}</div>
+                      {status.detail && <div className="b10-hint mono">{status.detail}</div>}
+                      {isManaged && s.connected && <Tag tone="ok">已连接</Tag>}
                       {s.takeover_confirmed && <Tag tone="ok">已接管</Tag>}
                     </td>
                     <td className="mono">
@@ -250,29 +255,35 @@ export function StrategiesView({
                       <div className="b10-actions">
                         {isManaged && !isArchived && (
                           <>
-                            <Button
-                              size="sm"
-                              variant="primary"
-                              disabled={safeMode || runnerOff || isBusy}
-                              onClick={() => onStart(s)}
-                            >
-                              启动
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="danger"
-                              disabled={safeMode || isBusy}
-                              onClick={() => onOpenConfirm(s, "stop")}
-                            >
-                              停止
-                            </Button>
-                            <Button
-                              size="sm"
-                              disabled={safeMode || runnerOff || isBusy}
-                              onClick={() => onOpenConfirm(s, "restart")}
-                            >
-                              重启
-                            </Button>
+                            {controls.start !== "hidden" && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                disabled={safeMode || runnerOff || isBusy || controls.start === "disabled"}
+                                onClick={() => onStart(s)}
+                              >
+                                启动
+                              </Button>
+                            )}
+                            {controls.stop !== "hidden" && (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                disabled={safeMode || isBusy || controls.stop === "disabled"}
+                                onClick={() => onOpenConfirm(s, "stop")}
+                              >
+                                {controls.stop === "disabled" ? "停止中..." : "停止"}
+                              </Button>
+                            )}
+                            {controls.restart !== "hidden" && (
+                              <Button
+                                size="sm"
+                                disabled={safeMode || runnerOff || isBusy || controls.restart === "disabled"}
+                                onClick={() => onOpenConfirm(s, "restart")}
+                              >
+                                重启
+                              </Button>
+                            )}
                           </>
                         )}
                         {!isManaged && !isArchived && (

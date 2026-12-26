@@ -17,33 +17,103 @@ import type { TagTone } from "../../ui/Tag";
 
 import { checkSymbol, MAX_SYMBOL_LIST } from "./symbolInput";
 
-export interface StatusBadge {
+export interface StrategyRowStatus {
   label: string;
   tone: TagTone;
+  /** 状态下方的补充说明：进程号、连接情况或停止原因 */
+  detail: string | null;
+  /** 进程正在运行，整行突出显示 */
+  running: boolean;
 }
 
-export function strategyStatusBadge(s: StrategySummaryView): StatusBadge {
-  if (s.state === "ARCHIVED") return { label: "ARCHIVED", tone: "unknown" };
-  if (s.state === "INVALID") return { label: "INVALID", tone: "danger" };
-  const ps = (s.proc_state || "STOPPED").toUpperCase();
-  if (ps === "RUNNING") return { label: "RUNNING", tone: "ok" };
-  if (ps === "STARTING") return { label: "STARTING", tone: "accent" };
-  if (ps === "STOPPING") return { label: "STOPPING", tone: "warn" };
-  if (ps === "RESTART_WAIT") return { label: "RESTART_WAIT", tone: "warn" };
-  if (ps === "BACKOFF") return { label: "BACKOFF", tone: "warn" };
-  if (ps === "FAILED") {
-    const detail = [
-      s.last_exit_code !== null ? `exit=${s.last_exit_code}` : null,
-      s.last_reason || null,
-    ]
-      .filter(Boolean)
-      .join("/");
-    return { label: detail ? `FAILED(${detail})` : "FAILED", tone: "danger" };
+const EXIT_REASON_TEXT: Readonly<Record<string, string>> = {
+  exited_clean: "策略自行退出",
+  crash_loop: "短时间内多次崩溃，已停止自动重启",
+  config_timeout: "启动超时",
+  gateway_stopping: "随网关停止",
+  no_local_northbound: "网关没有本机接入端口",
+  job_assign_failed: "进程保护设置失败",
+};
+
+function exitDetail(s: StrategySummaryView): string | null {
+  // crash_rc_1、exit_3 只是重复退出码
+  const code = s.last_reason && !/^(crash_rc|exit)_-?\d+$/.test(s.last_reason) ? s.last_reason : null;
+  const reason = code ? (EXIT_REASON_TEXT[code] ?? code) : null;
+  return [reason, s.last_exit_code !== null ? `退出码 ${s.last_exit_code}` : null].filter(Boolean).join(" · ") || null;
+}
+
+export function strategyRowStatus(s: StrategySummaryView): StrategyRowStatus {
+  const idle = { detail: null, running: false };
+  if (s.state === "ARCHIVED") return { ...idle, label: "已归档", tone: "unknown" };
+  if (s.state === "INVALID") return { ...idle, label: "配置无效", tone: "danger" };
+  const pid = s.pid !== null ? `PID ${s.pid}` : null;
+  switch (procState(s)) {
+    case "RUNNING":
+      return {
+        label: "运行中 (RUNNING)",
+        tone: "ok",
+        // 进程已启动不代表策略已就绪
+        detail: [pid, s.connected ? null : "尚未连接网关"].filter(Boolean).join(" · ") || null,
+        running: true,
+      };
+    case "STARTING":
+      return { label: "启动中 (STARTING)", tone: "accent", detail: pid, running: false };
+    case "STOPPING":
+      return { label: "停止中 (STOPPING)", tone: "warn", detail: pid, running: false };
+    case "RESTART_WAIT":
+      return { label: "等待重启 (RESTART_WAIT)", tone: "warn", detail: "等待旧进程退出和撤单完成", running: false };
+    case "BACKOFF":
+      return {
+        label: "异常退出，等待自动重启 (BACKOFF)",
+        tone: "warn",
+        detail: [exitDetail(s), s.crash_count_5m > 0 ? `近 5 分钟崩溃 ${s.crash_count_5m} 次` : null]
+          .filter(Boolean)
+          .join(" · "),
+        running: false,
+      };
+    case "FAILED":
+      return { label: "失败 (FAILED)", tone: "danger", detail: exitDetail(s), running: false };
   }
-  if (s.kind !== "managed" && s.connected) {
-    return { label: "RUNNING", tone: "ok" };
+  if (s.kind !== "managed") {
+    // 网关只知道外部策略是否连接，不知道其进程状态
+    return s.connected
+      ? { label: "运行中（外部进程已连接）", tone: "ok", detail: null, running: true }
+      : { label: "未连接（外部进程）", tone: "default", detail: null, running: false };
   }
-  return { label: "STOPPED", tone: "default" };
+  // 手动停止等原因不必说明，只解释非人为的停止
+  const unattended = s.last_reason === "exited_clean" || s.last_reason === "gateway_stopping";
+  return { label: "已停止 (STOPPED)", tone: "default", detail: unattended ? exitDetail(s) : null, running: false };
+}
+
+function procState(s: StrategySummaryView): string {
+  return (s.proc_state || "STOPPED").toUpperCase();
+}
+
+export type ControlState = "enabled" | "disabled" | "hidden";
+
+/** 托管策略当前可用的启停操作；不含安全模式、托管不可用等全局限制。 */
+export function strategyControls(s: StrategySummaryView): Record<"start" | "stop" | "restart", ControlState> {
+  // 切换配置期间网关拒绝启动和重启，须先完成或取消切换
+  const unlessSwitching: ControlState = s.action === "switch_wait" ? "disabled" : "enabled";
+  switch (procState(s)) {
+    case "RUNNING":
+    case "BACKOFF":
+      return { start: "hidden", stop: "enabled", restart: unlessSwitching };
+    case "STARTING":
+    case "RESTART_WAIT":
+      return { start: "hidden", stop: "enabled", restart: "hidden" };
+    case "STOPPING":
+      // 重复停止会重新计算强制结束的期限，反而拖慢停止
+      return { start: "hidden", stop: "disabled", restart: "hidden" };
+    default: {
+      const restartPending = s.action === "restart" || s.action === "restart_wait";
+      return {
+        start: restartPending ? "hidden" : unlessSwitching,
+        stop: restartPending ? "enabled" : "hidden",
+        restart: "hidden",
+      };
+    }
+  }
 }
 
 const RUNNER_DISABLED_TEXT: Readonly<Record<RunnerDisabledReason, string>> = {

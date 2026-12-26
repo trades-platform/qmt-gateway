@@ -24,7 +24,7 @@ import {
   reconcileRestoreSelection,
   reduceSseLogEvent,
   resolveParamsProperties,
-  strategyStatusBadge,
+  strategyRowStatus,
   validateParamsAgainstSchema,
 } from "./helpers";
 import { ParamsForm } from "./ParamsForm";
@@ -109,11 +109,6 @@ const LIST_DATA: StrategiesListResp = {
 
 describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
   it("渲染状态徽标、版本指针/待重启、switch_wait、risk_paused、safe_to_shutdown 与上次运行恢复横幅", () => {
-    expect(strategyStatusBadge(SAMPLE_LIVE)).toEqual({ label: "RUNNING", tone: "ok" });
-    expect(strategyStatusBadge(SAMPLE_FAILED)).toEqual({
-      label: "FAILED(exit=3/policy_refused)",
-      tone: "danger",
-    });
     expect(isPendingRestart(SAMPLE_LIVE)).toBe(true);
     expect(isPendingRestart(SAMPLE_FAILED)).toBe(false);
 
@@ -146,8 +141,9 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         logPanel={<div data-testid="stub-log" />}
       />,
     );
-    expect(html).toContain("RUNNING");
-    expect(html).toContain("FAILED(exit=3/policy_refused)");
+    expect(html).toContain("运行中 (RUNNING)");
+    expect(html).toContain("失败 (FAILED)");
+    expect(html).toContain("policy_refused · 退出码 3");
     expect(html).toContain("待重启生效");
     expect(html).toContain("风控已暂停");
     expect(html).toContain("switch_wait");
@@ -157,49 +153,101 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(html).toContain("全部停止 (STOP-ALL)");
   });
 
-  it("托管不可用时说明原因并禁用启动、重启与恢复，停止仍可用", () => {
-    const render = (over: Partial<StrategiesListResp>): string =>
-      renderToStaticMarkup(
-        <StrategiesView
-          data={{ ...LIST_DATA, items: [SAMPLE_LIVE], ...over }}
-          selectedSid={null}
-          selectedStatus={null}
-          selectedRestoreSids={new Set(["s_live"])}
-          busySid={null}
-          safeMode={false}
-          loading={false}
-          error={null}
-          onRefresh={NOOP}
-          onSelectSid={NOOP}
-          onToggleRestoreSid={NOOP}
-          onRestoreSelected={NOOP}
-          onOpenStopAll={NOOP}
-          onOpenCreate={NOOP}
-          onStart={NOOP}
-          onResume={NOOP}
-          onOpenConfirm={NOOP}
-          onOpenEdit={NOOP}
-          onOpenRevisions={NOOP}
-          onOpenLimits={NOOP}
-          onOpenCredential={NOOP}
-          onApplyExternal={NOOP}
-          onCancelApply={NOOP}
-          onArchiveToggle={NOOP}
-        />,
-      );
-    const isDisabled = (html: string, label: string): boolean =>
-      new RegExp(`<button[^>]*disabled=""[^>]*>${label}</button>`).test(html);
+  function renderList(items: StrategySummaryView[], over: Partial<StrategiesListResp> = {}): string {
+    return renderToStaticMarkup(
+      <StrategiesView
+        data={{ ...LIST_DATA, items, ...over }}
+        selectedSid={null}
+        selectedStatus={null}
+        selectedRestoreSids={new Set(["s_live"])}
+        busySid={null}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onSelectSid={NOOP}
+        onToggleRestoreSid={NOOP}
+        onRestoreSelected={NOOP}
+        onOpenStopAll={NOOP}
+        onOpenCreate={NOOP}
+        onStart={NOOP}
+        onResume={NOOP}
+        onOpenConfirm={NOOP}
+        onOpenEdit={NOOP}
+        onOpenRevisions={NOOP}
+        onOpenLimits={NOOP}
+        onOpenCredential={NOOP}
+        onApplyExternal={NOOP}
+        onCancelApply={NOOP}
+        onArchiveToggle={NOOP}
+      />,
+    );
+  }
 
+  /** 按钮不存在时为 "hidden" */
+  function buttonState(html: string, label: string): "enabled" | "disabled" | "hidden" {
+    const m = new RegExp(`<button([^>]*)>${label}</button>`).exec(html);
+    return !m ? "hidden" : m[1]!.includes('disabled=""') ? "disabled" : "enabled";
+  }
+
+  const inState = (proc_state: string, over: Partial<StrategySummaryView> = {}): StrategySummaryView => ({
+    ...SAMPLE_LIVE,
+    proc_state,
+    pid: null,
+    ...over,
+  });
+
+  it("行状态用中文区分运行与停止，启停按钮随状态变化", () => {
+    const cases: [StrategySummaryView, string, string, string[]][] = [
+      [inState("STOPPED"), "已停止 (STOPPED)", "default", ["enabled", "hidden", "hidden"]],
+      [inState("FAILED"), "失败 (FAILED)", "danger", ["enabled", "hidden", "hidden"]],
+      [inState("RUNNING"), "运行中 (RUNNING)", "ok", ["hidden", "enabled", "enabled"]],
+      [inState("STARTING"), "启动中 (STARTING)", "accent", ["hidden", "enabled", "hidden"]],
+      [inState("BACKOFF"), "等待自动重启 (BACKOFF)", "warn", ["hidden", "enabled", "enabled"]],
+      [inState("RESTART_WAIT"), "等待重启 (RESTART_WAIT)", "warn", ["hidden", "enabled", "hidden"]],
+      [inState("STOPPED", { action: "restart_wait" }), "已停止 (STOPPED)", "default", ["hidden", "enabled", "hidden"]],
+      [inState("STOPPED", { action: "switch_wait" }), "已停止 (STOPPED)", "default", ["disabled", "hidden", "hidden"]],
+    ];
+    for (const [s, label, tone, buttons] of cases) {
+      const html = renderList([s]);
+      const name = `${s.proc_state}/${s.action}`;
+      expect(html, name).toContain(label);
+      expect(html, name).toContain(`b10-status-${tone}`);
+      expect(html.includes("b10-row-running"), name).toBe(s.proc_state === "RUNNING");
+      expect(["启动", "停止", "重启"].map((b) => buttonState(html, b)), name).toEqual(buttons);
+    }
+    const stopping = renderList([inState("STOPPING")]);
+    expect(buttonState(stopping, "启动")).toBe("hidden");
+    expect(buttonState(stopping, "停止中...")).toBe("disabled");
+  });
+
+  it("状态说明给出进程号、未连接提示与停止原因；外部策略按连接情况显示", () => {
+    expect(strategyRowStatus(inState("RUNNING", { pid: 42, connected: false })).detail).toBe("PID 42 · 尚未连接网关");
+    expect(strategyRowStatus(inState("STOPPED", { last_reason: "exited_clean", last_exit_code: 0 })).detail).toBe(
+      "策略自行退出 · 退出码 0",
+    );
+    expect(strategyRowStatus(inState("STOPPED", { last_reason: "manual_stop" })).detail).toBeNull();
+    expect(
+      strategyRowStatus(inState("BACKOFF", { last_reason: "crash_rc_1", last_exit_code: 1, crash_count_5m: 2 })).detail,
+    ).toBe("退出码 1 · 近 5 分钟崩溃 2 次");
+    const external = inState("STOPPED", { kind: "external_host" });
+    expect(strategyRowStatus(external)).toMatchObject({ tone: "ok", running: true });
+    expect(strategyRowStatus({ ...external, connected: false }).label).toContain("未连接");
+  });
+
+  it("托管不可用时说明原因并禁用启动、重启与恢复，停止仍可用", () => {
+    const items = [inState("STOPPED", { sid: "s_off" }), inState("BACKOFF")];
     const labels = ["启动", "停止", "重启", "一键恢复上次运行"];
-    expect(labels.map((l) => isDisabled(render({}), l))).toEqual([false, false, false, false]);
+    const states = (html: string): string[] => labels.map((l) => buttonState(html, l));
+    expect(states(renderList(items))).toEqual(["enabled", "enabled", "enabled", "enabled"]);
     for (const [reason, text] of [
       ["disabled_by_config", "strategy_runner.enabled: false"],
       ["no_local_northbound", "northbound.listeners"],
       ["memory_db", "database.path"],
     ] as const) {
-      const html = render({ runner_enabled: false, runner_disabled_reason: reason });
+      const html = renderList(items, { runner_enabled: false, runner_disabled_reason: reason });
       expect(html, reason).toContain(text);
-      expect(labels.map((l) => isDisabled(html, l)), reason).toEqual([true, false, true, true]);
+      expect(states(html), reason).toEqual(["disabled", "enabled", "disabled", "disabled"]);
     }
   });
 
