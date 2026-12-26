@@ -6,7 +6,7 @@ Provides:
   stale callbacks executing after a round change are rejected with ``NotLive``;
 - ``LiveClientBridge``: wraps ``GatewayClient`` with fast-fail ``last_end`` polling, ``get_session_policy``,
   paginated ``after_uid`` ascending ``query_orders``, multi-batch ``confirm_takeover`` (``unresolved_total``),
-  and transparent ``exclusive`` vs ``shared`` (``get_allocation`` + 5s ``owner_version`` poll) switching!
+  and transparent unshared (paper/observe) vs ``shared`` (``get_allocation`` + 5s ``owner_version`` poll) switching!
 """
 
 from __future__ import annotations
@@ -283,7 +283,7 @@ class SessionPolicyView:
     takeover_required: bool
     managed: bool
     session_guard: str
-    account_modes: Mapping[str, str]  # acc -> "exclusive" | "shared" | "none"
+    account_modes: Mapping[str, str]  # acc -> "shared" | "none" ("exclusive" only from older gateways)
     account_self_trade: Mapping[str, bool]
     daily_actions_limited: Mapping[str, bool]
     trading_day: str
@@ -985,7 +985,7 @@ class LiveClientBridge:
                         )
                     )
 
-        # ④ Fetch per-account balances & positions (shared -> get_allocation; exclusive -> with_req_start)
+        # ④ Fetch per-account balances & positions (shared -> get_allocation; unshared -> with_req_start)
         assets_map: dict[str, AssetView] = {}
         positions_map: dict[str, tuple[PositionView, ...]] = {}
         owner_versions: dict[str, int] = {}

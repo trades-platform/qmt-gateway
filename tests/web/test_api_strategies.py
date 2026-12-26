@@ -452,6 +452,44 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
         await svc.stop(0.2)
 
 
+async def test_exclusive_mode_is_rejected_but_old_revisions_stay_usable(tmp_path: Path) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        app = create_app(svc, token=WEB_TOKEN)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            cfg = {"kind": "unmanaged_sdk", "allowed_accounts": ["acc_a"], "can_trade": True}
+            asked = {**cfg, "exclusive_accounts": True}
+            r = await client.post("/api/v1/strategies", headers=_headers(), json={"sid": "s_x", "config": asked})
+            assert r.status_code == 422
+            assert r.json()["error"]["data"]["field"] == "exclusive_accounts"
+            assert "shared allocation" in r.json()["error"]["msg"]
+
+            body = {"sid": "s_x", "config": {**cfg, "exclusive_accounts": False}, "publish": True}
+            assert (await client.post("/api/v1/strategies", headers=_headers(), json=body)).status_code == 201
+            r = await client.put(
+                "/api/v1/strategies/s_x/config", headers=_headers(), json={"config": asked, "expected_config_rev": 1}
+            )
+            assert r.status_code == 422
+
+            # A revision written before the removal: readable, publishable, and no longer blocks workbench orders.
+            reg = svc.strategy_registry
+            old_json = json.dumps({**reg.load_revision("s_x", 1).to_dict(), "exclusive_accounts": True})
+            conn = svc._app.db.conn
+            conn.execute(
+                "INSERT INTO strategy_config_revs(sid, rev, kind, config_json, request_id, actor, note, created_us) "
+                "VALUES('s_x', 2, 'unmanaged_sdk', ?, 'old', 'op', NULL, 1)",
+                (old_json,),
+            )
+            conn.execute("UPDATE strategy_configs SET current_rev = 2 WHERE sid = 's_x'")
+            reg.load_from_db()
+            assert reg.publish_revision("s_x", target_rev=2, actor="op").effective_rev == 2
+            r = await client.get("/api/v1/strategies/s_x/config/revisions", headers=_headers())
+            assert "exclusive_accounts" not in r.json()["revisions"][1]["config"]
+            assert svc.is_workbench_account_forbidden("acc_a") is False
+    finally:
+        await svc.stop(0.2)
+
+
 async def test_strategy_display_name_create_rename_clear_validation_and_allocations(tmp_path: Path) -> None:
     """display_name: create, rename without rev bump/restart, clear to null, validation, /strategies & /allocations."""
     svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)

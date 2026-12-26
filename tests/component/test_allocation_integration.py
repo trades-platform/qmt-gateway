@@ -1707,8 +1707,8 @@ async def test_shared_tiered_fees_stock_etf_cb_rate_change_and_restart_audit(tmp
         app_r.db.close()
 
 
-async def test_exclusive_configured_fees_keep_null_fee_ver_and_unknown_prefix_alert_once(tmp_path: Path) -> None:
-    """Exclusive orders keep fee_ver=NULL even when fees are configured; shared unknown prefix alerts once."""
+async def test_unshared_configured_fees_keep_null_fee_ver_and_unknown_prefix_alert_once(tmp_path: Path) -> None:
+    """Unshared orders keep fee_ver=NULL even when fees are configured; shared unknown prefix alerts once."""
     clock = _clock_at(10, 0)
     cfg = load_config_text(_yaml(tmp_path / "excl_unk.db", tmp_path / "bkp_eu"))
     app = GatewayApp(cfg, clock=clock)
@@ -1724,7 +1724,7 @@ async def test_exclusive_configured_fees_keep_null_fee_ver_and_unknown_prefix_al
             "fund": {"commission_ppm": 50, "min_commission_e4": 0, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
             "bond": {"commission_ppm": 50, "min_commission_e4": 1_000, "stamp_duty_ppm": 0, "transfer_fee_ppm": 0},
         }
-        # Pre-configure fees on exclusive account acc_excl
+        # Pre-configure fees on unshared account acc_excl
         reg.update_account_fees("acc_excl", tiers=tiers, expected_rev=0, request_id="excl-fee-1", actor="op")
         reg.create_strategy(
             "s_ex",
@@ -1732,7 +1732,6 @@ async def test_exclusive_configured_fees_keep_null_fee_ver_and_unknown_prefix_al
                 kind="unmanaged_sdk",
                 allowed_accounts=("acc_excl",),
                 can_trade=True,
-                exclusive_accounts=True,
                 cancel_on_disconnect=True,
                 takeover_required=True,
             ),
@@ -1747,7 +1746,7 @@ async def test_exclusive_configured_fees_keep_null_fee_ver_and_unknown_prefix_al
         ).accepted is True
         _attach_ready(app, cash_e4=5_000_000_000)
 
-        # Exclusive order MUST have fee_ver=NULL and NO alloc_order_posted row
+        # Unshared order MUST have fee_ver=NULL and NO alloc_order_posted row
         r_ex = app.oms.place_order(
             _ctx("s_ex", "acc_excl"), _cmd("s_ex", "ex-1", "acc_excl", "600519.SH", OrderBiz.BUY, 100_000, 100)
         )

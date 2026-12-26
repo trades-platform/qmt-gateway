@@ -29,6 +29,7 @@ from qmt_gateway.core.strategy_registry import (
     canonical_json,
     normalize_display_name,
     normalize_fee_tiers,
+    reject_exclusive_accounts,
 )
 from qmt_gateway.storage.db import DbLifecycleLock, UnitOfWork
 from qmt_gateway.constants import (
@@ -614,6 +615,7 @@ class GatewayService:
             log.critical("ops-journal %s outcome write failed for request_id=%s op=%s", phase, request_id, op)
 
     def _parse_rev_cfg(self, raw_cfg: Mapping[str, Any]) -> StrategyRevConfig:
+        reject_exclusive_accounts(raw_cfg)
         d = dict(raw_cfg)
         d.setdefault("schema", 1)
         try:
@@ -3024,11 +3026,6 @@ class GatewayService:
             mode: nb_w.AccountPolicyModeLit = "none"
             if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
                 mode = "shared"
-            elif any(
-                p.config.exclusive_accounts and acc_id in p.config.allowed_accounts
-                for p in gen.published_strategies.values()
-            ):
-                mode = "exclusive"
             acc_risk = risk_cfg.accounts.get(acc_id)
             is_limited = acc_risk is not None and acc_risk.max_daily_actions is not None
             self_trade_on = (
@@ -3304,15 +3301,9 @@ class GatewayService:
         return self._app.strategy_registry.generation
 
     def is_workbench_account_forbidden(self, account_id: str) -> bool:
-        """True if ``account_id`` is an active shared account or owned by an exclusive strategy (§6.1, §9.4)."""
-        gen = self._app.strategy_registry.generation
-        aa = gen.alloc_accounts.get(account_id)
-        if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
-            return True
-        return any(
-            pub.config.exclusive_accounts and account_id in pub.config.allowed_accounts
-            for pub in gen.published_strategies.values()
-        )
+        """True if ``account_id`` uses shared allocation (§6.1, §9.4)."""
+        aa = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+        return aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING")
 
     @property
     def bound_addresses(self) -> list[str]:

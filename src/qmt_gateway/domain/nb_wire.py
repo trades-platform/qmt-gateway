@@ -687,6 +687,7 @@ class GetQuoteChannelResultDTO(msgspec.Struct, kw_only=True, omit_defaults=True)
 
 # ----------------------------------------------------------------- RPC: strategy runtime & allocation (v3, B6)
 
+# "exclusive" is deprecated: the gateway no longer sends it; kept because qgw-nb/1 values are frozen.
 AccountPolicyModeLit = Literal["exclusive", "shared", "none"]
 
 

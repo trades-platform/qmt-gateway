@@ -416,7 +416,6 @@ export function StrategyConfigDialog({
   const [canTrade, setCanTrade] = useState<boolean>(Boolean(cur.can_trade ?? false));
   const [cod, setCod] = useState<boolean>(Boolean(cur.cancel_on_disconnect ?? false));
   const [takeover, setTakeover] = useState<boolean>(Boolean(cur.takeover_required ?? false));
-  const [exclusive, setExclusive] = useState<boolean>(Boolean(cur.exclusive_accounts ?? false));
   const [dupSession, setDupSession] = useState<string>(String(cur.duplicate_session ?? "reject"));
   const [stopOrders, setStopOrders] = useState<string>(String(cur.stop_orders ?? "cancel"));
   const [onStartOrders, setOnStartOrders] = useState<string>(String(cur.on_start_orders ?? "cancel"));
@@ -469,7 +468,7 @@ export function StrategyConfigDialog({
   const [precheckingAcc, setPrecheckingAcc] = useState<string | null>(null);
   const [reconcilingAcc, setReconcilingAcc] = useState<string | null>(null);
   const [reconcileHintByAcc, setReconcileHintByAcc] = useState<Record<string, boolean>>({});
-  const [allocSettingsAcc, setAllocSettingsAcc] = useState<string | null>(null);
+  const [allocDialog, setAllocDialog] = useState<{ acc: string; kind: "enable" | "update_config" } | null>(null);
   const [allocErrByAcc, setAllocErrByAcc] = useState<Record<string, string | null>>({});
   const fetchedAccsRef = useRef<Set<string>>(new Set(Object.keys(initialSharedAllocs ?? {})));
 
@@ -709,8 +708,9 @@ export function StrategyConfigDialog({
   }
 
   const graceError = disconnectGraceError(discGraceMs, isStrategyHosted && runMode === "live");
-  // 实盘策略进程只接受独占或共享账户；独占后工作台不能再用该账户下单，因此只提示，不代为勾选
-  const unguardedAccounts = exclusive ? [] : selectedAccounts.filter((acc) => allocByAcc[acc]?.enabled === false);
+  // 实盘策略进程只接受启用了共享分账的账户
+  const unsharedAccounts =
+    isStrategyHosted && runMode === "live" ? selectedAccounts.filter((acc) => allocByAcc[acc]?.enabled === false) : [];
   const liveMissing =
     isStrategyHosted && runMode === "live"
       ? [
@@ -719,8 +719,6 @@ export function StrategyConfigDialog({
           !takeover && "启动前需接管确认",
           dupSession !== "reject" && "重复连接处理设为拒绝",
           graceError !== null && "断线宽限不超过 10000 毫秒",
-          unguardedAccounts.length > 0 &&
-            `为账户 ${unguardedAccounts.join("、")} 勾选「独占账户」（高级设置），或先启用共享分账`,
         ].filter((x): x is string => typeof x === "string")
       : [];
 
@@ -862,7 +860,6 @@ export function StrategyConfigDialog({
       can_trade: canTrade,
       cancel_on_disconnect: cod,
       takeover_required: takeover,
-      exclusive_accounts: exclusive,
       duplicate_session: dupSession,
       stop_orders: stopOrders,
       on_start_orders: onStartOrders,
@@ -942,7 +939,7 @@ export function StrategyConfigDialog({
       title={cfgTitle}
       ariaLabel={cfgTitle}
       size="xl"
-      busy={submitting || allocSettingsAcc !== null}
+      busy={submitting || allocDialog !== null}
       onClose={onClose}
     >
       <form ref={formRef} className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
@@ -1057,7 +1054,7 @@ export function StrategyConfigDialog({
                   连续拒单还可能触发自动暂停。
                 </div>
                 <div className="b10-actions">
-                  <Button size="sm" onClick={() => setAllocSettingsAcc(acc)}>
+                  <Button size="sm" onClick={() => setAllocDialog({ acc, kind: "update_config" })}>
                     修改该账户的自成交设置...
                   </Button>
                 </div>
@@ -1413,6 +1410,20 @@ export function StrategyConfigDialog({
             {liveMissing.length > 0 && (
               <div className="banner banner-warn">实盘还需要：{liveMissing.join("、")}。</div>
             )}
+            {unsharedAccounts.map((acc) => (
+              <div key={acc} className="banner banner-danger" role="alert">
+                <div>
+                  账户 <span className="mono">{acc}</span>{" "}
+                  尚未启用共享分账，实盘策略无法在该账户启动。只运行一个策略也需要启用，之后为策略划拨资金或持仓即可。
+                </div>
+                <div className="b10-actions">
+                  <Button size="sm" onClick={() => setAllocDialog({ acc, kind: "enable" })}>
+                    启用共享分账...
+                  </Button>
+                  <span className="b10-hint">也可以在「共享账户分账」页面操作</span>
+                </div>
+              </div>
+            ))}
           </section>
           <details
             className="b10-section"
@@ -1439,10 +1450,6 @@ export function StrategyConfigDialog({
               <label className="b10-check">
                 <input type="checkbox" checked={takeover} onChange={(e) => setTakeover(e.target.checked)} />
                 <span>启动前需接管确认</span>
-              </label>
-              <label className="b10-check">
-                <input type="checkbox" checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} />
-                <span>独占账户（禁止共享）</span>
               </label>
             </div>
             <div className="b10-grid-2">
@@ -1547,13 +1554,13 @@ export function StrategyConfigDialog({
       </form>
     </Modal>
     {/* 放在表单之外：两个弹窗各有自己的表单 */}
-    {allocSettingsAcc !== null && (
+    {allocDialog !== null && (
       <AllocActionDialog
-        accountId={allocSettingsAcc}
-        kind="update_config"
-        alloc={allocByAcc[allocSettingsAcc] ?? null}
-        onClose={() => setAllocSettingsAcc(null)}
-        onDone={() => void reloadAlloc(allocSettingsAcc)}
+        accountId={allocDialog.acc}
+        kind={allocDialog.kind}
+        alloc={allocByAcc[allocDialog.acc] ?? null}
+        onClose={() => setAllocDialog(null)}
+        onDone={() => void reloadAlloc(allocDialog.acc)}
       />
     )}
     </>

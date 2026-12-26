@@ -120,6 +120,7 @@ strategy_runner:                                  # 整段可省略，等同 ena
 
 **升级说明**（以前省略 `strategy_runner` 等于关闭）：
 - 省略该段且有本机北向监听的部署，升级后托管变为可用。数据库中已开启自动恢复的托管策略，在满足 §2.3 的条件后会自动启动。不需要托管时，请显式设置 `enabled: false`；
+- **策略独占模式（`exclusive_accounts`）已移除**。以前靠独占运行的实盘策略，升级后会拒绝启动，直到其账户启用共享分账、策略成为成员并划拨资金或持仓；网关不会自动迁移，因为划拨金额须由人决定。启用分账要求账户没有未完成委托，请在盘前或收盘后操作。历史版本中的该字段会被忽略，不必重新保存；新配置传入 `true` 返回 `422`；
 - 未配置 `strategy_log_root` 时，Web 改为从 `<数据库所在目录>/strategy_logs` 读取策略日志（以前读 `<logging.dir>/strategies`）。日志仍写在旧位置的外部策略，请显式配置 `strategy_log_root`。
 
 **启动校验（违反抛 `ConfigError`）**：
@@ -252,10 +253,10 @@ sequenceDiagram
 2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标）、`state.json`（临时文件 → fsync → `os.replace`）、`intents.jsonl`（每行含 `cid`/`seq_epoch`/`trading_day`，追加 + fsync；仅在启动对账后原子压缩保留未终态及近 7 天）、`host.json`（记录上次成功启动的 `seq_epoch`，用于推导 `StartSnapshot.restored`）。
 3. **客户端建连与快失败**：构造 `GatewayClient(..., expected_gateway_id=…, seq_store_path=…/seq.json, initial_replay="live")`；托管模式显式传入配置中的账户，外部模式传 `accounts=None` 由服务端返回（§9.7）。等待 `wait_ready(timeout=60s)` 期间通过 `GatewayClient.last_end` 实时监听连接结束原因：命中退出码 `3` 或 `4` 类别则**立即** `close()` 退出，仅纯传输层不可达超时才退出 `1`。
 4. **启动核验（fail-closed，不通过退出 `3`；每次换代重验）**：外部模式先比较 `config_rev`，与构造策略时不同则以 `5` 退出。
-   - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode ∈ {exclusive, shared}`、`self_trade != "off"`、`daily_actions_limited=true`。
+   - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode = shared`（已启用共享分账）、`self_trade != "off"`、`daily_actions_limited=true`。
    - `mode: paper`：要求 `can_trade=false`（服务端硬防实盘误下单）。`mode: observe`：仅要求账户一致。
 5. **按模式启动与对账**：
-   - `live`：执行分页对账：①按 `on_start_orders`（默认 `cancel`）清挂单或 `adopt`（无委托号 `UNKNOWN` 单不等待，随 `adopt_uids` 上报）；②以 `query_orders(strategy_id=sid, states=非终态, after_uid=0, limit=1000)` 升序翻页，取首页 `as_of` 为本轮基准（禁止用降序 `OFFSET` 避免翻页漏单）；③按 `client_order_ids`（≤100/批）精确核对 `intents.jsonl` 未结 cid（同 `seq_epoch` 未见标 `ABANDONED`；`seq_epoch` 已变列入 `unresolved` 上报）；④共享账户调 `get_allocation` 记 `owner_version`，独占账户调 `get_asset`/`get_positions(with_req_start=true)` 且要求 `req_start_us > 基准 ts_us`；⑤提交 `confirm_takeover` 成功后调用 `strategy.on_start(ctx, snapshot)` 并更新 `host.json`。
+   - `live`：执行分页对账：①按 `on_start_orders`（默认 `cancel`）清挂单或 `adopt`（无委托号 `UNKNOWN` 单不等待，随 `adopt_uids` 上报）；②以 `query_orders(strategy_id=sid, states=非终态, after_uid=0, limit=1000)` 升序翻页，取首页 `as_of` 为本轮基准（禁止用降序 `OFFSET` 避免翻页漏单）；③按 `client_order_ids`（≤100/批）精确核对 `intents.jsonl` 未结 cid（同 `seq_epoch` 未见标 `ABANDONED`；`seq_epoch` 已变列入 `unresolved` 上报）；④共享账户调 `get_allocation` 记 `owner_version`，未启用分账的账户（仅 `paper`/`observe`）调 `get_asset`/`get_positions(with_req_start=true)` 且要求 `req_start_us > 基准 ts_us`；⑤提交 `confirm_takeover` 成功后调用 `strategy.on_start(ctx, snapshot)` 并更新 `host.json`。
    - `paper`/`observe`：跳过撤单与接管确认，`paper` 由进程内 `PaperBroker` 提供初始快照。
 6. **串行 worker 派发与代次绑定**：
    - SDK 回调（`on_event`/`on_quote`/`on_resync`/`on_account_status`）**只做非阻塞入队或置位，绝不抛异常回 SDK consumer**（防客户端进入 `FAILED(handler_error)`）。
@@ -357,7 +358,7 @@ sequenceDiagram
 
 - **SDK 公有属性**：`GatewayClient.session_info -> SessionInfo | None`（G1，取代私有属性 `_gen`/`_book` 访问）；`GatewayClient.last_end -> EndInfo | None`（G1b，供快失败判定）；`GatewayClient(accounts=None)` 协商账户模式（§9.7），现有显式账户用法不变。
 - **新增 3 个北向 RPC**（不改动 `HelloAck` 与握手转录）：
-  1. `get_session_policy`（`any`，可选参数 `with_config: bool = false`，为 true 时附带**本策略自己**已发布的 `config_rev` 与配置，只读，使用 §9.6 的非敏感投影）：返回断线策略、接管策略、托管标记、`session_guard`、各账户 `{mode: exclusive|shared|none, self_trade, daily_actions_limited}` 与 Gateway 有效日历 `{trading_day, is_trading_day, order_windows, no_cancel_windows, ts_us}`；
+  1. `get_session_policy`（`any`，可选参数 `with_config: bool = false`，为 true 时附带**本策略自己**已发布的 `config_rev` 与配置，只读，使用 §9.6 的非敏感投影）：返回断线策略、接管策略、托管标记、`session_guard`、各账户 `{mode: shared|none（`exclusive` 已弃用，不再返回）, self_trade, daily_actions_limited}` 与 Gateway 有效日历 `{trading_day, is_trading_day, order_windows, no_cancel_windows, ts_us}`；
   2. `get_allocation`（`read`，`account_id, owner?`）：纯 DB/内存读取共享账户分账视图（详规见 `doc/shared-account-allocation.md` §8）；
   3. `confirm_takeover`（`trade`，归入 SDK 5s `trade` 超时类，有副作用不报 `E_PAYLOAD_TOO_LARGE`）：携带 `session_id`、`takeover_id`、`run_id?`、`basis`、`adopt_uids`（≤2000）、`unresolved`（≤100）、`unresolved_total`，返回 `{accepted, reason?, missing_uids(≤100), missing_count, intents(≤100)}`。
 - **现有 RPC 零破坏兼容扩展**（旧请求不带新参数时响应与现状逐字节一致）：
@@ -390,7 +391,7 @@ sequenceDiagram
   - `GET /api/v1/cancel-jobs`
   - `GET /api/v1/restore`、`POST /api/v1/restore/intents/{sid}/{cid}`、`POST /api/v1/restore/ops/{op_id}`、`POST /api/v1/restore/release`
   - `GET /api/v1/strategies/{sid}/logs`、`GET /api/v1/strategies/{sid}/logs/stream`（SSE：`log`/`seg`/`gap`/`end`）
-- **纵深防护（公共模块 `web/guards.py`）**：Bearer 鉴权（`sessionStorage` 发送，无 cookie）；全部写请求（`POST`/`PUT`）校验 `Origin == Host`（`403`）与 `Content-Type: application/json`（`415`）+ `Cache-Control: no-store`；`stop`/`restart`/`pause` 要求 `confirm_sid == sid`（`422`），`stop-all` 要求 `STOP-ALL`，恢复解锁要求 `RESTORE-OK`；`(sid, action, request_id)` 10 分钟 LRU 幂等；`stop`/`restart` 校验 `(expected_rev, expected_run_id)`（过期 `409 E_CONFLICT{stale_rev}`）；动作锁冲突 `409 E_CONFLICT{action_in_progress}`（`stop` 可打断 `restart`/`restart_wait`）；限流 6 次/分/sid、30 次/分全局（`429 E_BUSY`）；全量写 `audit_log`；`POST /start` 响应返回 `risk_paused: bool` 提醒风控暂停仍生效；Workbench `order_loop` 拒绝任何策略独占或共享账户（`403 E_FORBIDDEN`）。
+- **纵深防护（公共模块 `web/guards.py`）**：Bearer 鉴权（`sessionStorage` 发送，无 cookie）；全部写请求（`POST`/`PUT`）校验 `Origin == Host`（`403`）与 `Content-Type: application/json`（`415`）+ `Cache-Control: no-store`；`stop`/`restart`/`pause` 要求 `confirm_sid == sid`（`422`），`stop-all` 要求 `STOP-ALL`，恢复解锁要求 `RESTORE-OK`；`(sid, action, request_id)` 10 分钟 LRU 幂等；`stop`/`restart` 校验 `(expected_rev, expected_run_id)`（过期 `409 E_CONFLICT{stale_rev}`）；动作锁冲突 `409 E_CONFLICT{action_in_progress}`（`stop` 可打断 `restart`/`restart_wait`）；限流 6 次/分/sid、30 次/分全局（`429 E_BUSY`）；全量写 `audit_log`；`POST /start` 响应返回 `risk_paused: bool` 提醒风控暂停仍生效；Workbench `order_loop` 拒绝已启用共享分账的账户（`403 E_FORBIDDEN`）。
 
 ---
 
@@ -521,7 +522,7 @@ YAML 仍需保留的原因：数据库路径本身无法存进数据库；监听
 - 回滚 = 以旧版本内容新建一个版本，历史不改写。
 - **不属于版本、保存后立即生效**：每策略限额、自动恢复开关。各有独立版本号（§9.9）。
 - 草稿只做结构校验，允许尚不满足成员关系并在页面标明缺少的条件；**发布时**才按最终有效状态完整校验（共享账户的规则见 `doc/shared-account-allocation.md` §2）。
-- 启动 Gateway 时，若某个策略因环境变化而失效（例如独占账户已从 YAML 移除），只在运行诊断中标为 `INVALID` 并告警，不能启动或登录，不影响其他策略。`INVALID` 不写库，持久状态只有 `ACTIVE`、`ARCHIVED`。**共享账户缺失或物理身份不一致优先判定，直接拒绝启动 Gateway。**
+- 启动 Gateway 时，若某个策略因环境变化而失效（例如所用的非共享账户已从 YAML 移除），只在运行诊断中标为 `INVALID` 并告警，不能启动或登录，不影响其他策略。`INVALID` 不写库，持久状态只有 `ACTIVE`、`ARCHIVED`。**共享账户缺失或物理身份不一致优先判定，直接拒绝启动 Gateway。**
 
 ### 9.4 切换屏障
 
@@ -542,7 +543,7 @@ YAML 仍需保留的原因：数据库路径本身无法存进数据库；监听
 - 适用于所有状态：运行中、`BACKOFF`、`RESTART_WAIT`、已停止、外部会话。`restart_wait` 若目标版本移除了账户，除 §2.3 的双条件外还须满足第 2 步。
 - 没有移除账户或权限的外部「应用配置」不必等待清空订单，直接执行第 3 步并断开会话。
 - **与下单的先后**：`OMS.place_order` 与切换事务都是事件循环上不含 `await` 的同步段（`core/oms.py`、`storage/db.py`）。封锁标记与账户归属在 `place_order` 的 cid 幂等检查之后**再次检查**，因此两者只有一个先成功：先下单，则切换看到该挂单并等待；先切换，则下单被拒。
-- **Workbench**：`web/order_loop.py` 的预检与下单之间会等待行情（`:497`、`:546`），预检结果可能过时，所以「`wb_*` 不得在独占或共享账户下单」以 `OMS.place_order` 内的检查为准，预检只用于提示。
+- **Workbench**：`web/order_loop.py` 的预检与下单之间会等待行情（`:497`、`:546`），预检结果可能过时，所以「`wb_*` 不得在共享账户下单」以 `OMS.place_order` 内的检查为准，预检只用于提示。
 - 切换后，若迟到回报使已移除账户上的旧订单重新变为未终态，不自动扩大策略权限，发 CRITICAL 告警由运维撤单（与 `doc/design.md` §20.10 的 `skipped.out_of_scope` 一致）。
 
 ### 9.5 发布代：所有组件同时切换

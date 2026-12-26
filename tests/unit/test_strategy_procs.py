@@ -21,7 +21,7 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import E_CONFLICT
 from qmt_gateway.core.strategy_procs import is_widening_revision
-from qmt_gateway.core.strategy_registry import StrategyRevConfig
+from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.storage.db import UnitOfWork
 
@@ -654,7 +654,6 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
             cancel_on_disconnect=True,
             disconnect_grace_ms=2000,
             takeover_required=True,
-            exclusive_accounts=True,
             duplicate_session="reject",
             stop_orders="leave",
             params={"account": "acc_a", "symbol": "600519.SH"},
@@ -676,6 +675,15 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
         )
         svc.strategy_registry.create_strategy(
             "s_paper_e2e", paper_cfg, request_id="cr-paper-e2e", actor="op", publish=True
+        )
+        svc.strategy_registry.enable_allocation(
+            "acc_a",
+            owners=["s_live_e2e"],
+            alloc_cfg=AllocConfig(),
+            fee_ver=svc.strategy_registry.get_or_create_fee_schedule().fee_ver,
+            account_day=clock.trading_day(),
+            request_id="en-e2e",
+            actor="op",
         )
         assert svc.strategy_registry.generation.strategies["s_live_e2e"].restorable_rev is None
         assert svc.strategy_registry.generation.strategies["s_paper_e2e"].restorable_rev is None
@@ -881,8 +889,6 @@ async def test_auto_runner_without_local_northbound_refuses_start_and_alerts_for
 
 
 async def test_start_and_restart_reject_invalid_draft_and_non_owner_shared_rev(tmp_path: Path) -> None:
-    from qmt_gateway.core.strategy_registry import AllocConfig
-
     cfg = load_config_text(_yaml(tmp_path / "b803.db", tmp_path / "st", tmp_path / "lg"))
     app = GatewayApp(cfg, clock=_clock_at(10, 0))
     try:

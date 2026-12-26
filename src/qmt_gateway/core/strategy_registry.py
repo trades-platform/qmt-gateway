@@ -123,6 +123,20 @@ def _is_valid_cidr(item: str) -> bool:
     return True
 
 
+def reject_exclusive_accounts(raw_cfg: Mapping[str, Any]) -> None:
+    """Refuse new configs asking for the removed exclusive mode.
+
+    Revisions already in the database may still carry the key; ``StrategyRevConfig.from_json`` ignores it, so they
+    stay readable and can run once their accounts use shared allocation.
+    """
+    if raw_cfg.get("exclusive_accounts"):
+        raise GatewayError(
+            E_INVALID_PARAM,
+            "exclusive_accounts was removed; enable shared allocation on the account instead",
+            data={"field": "exclusive_accounts", "reason": "exclusive_mode_removed"},
+        )
+
+
 def validate_strategy_id(sid: str) -> str:
     """Validate strategy ID syntax, reserved wb_ prefix, and Windows reserved device names; returns ``sid_norm``."""
     if not STRATEGY_ID_RE.fullmatch(sid):
@@ -159,7 +173,6 @@ class StrategyRevConfig:
     max_quote_symbols: int = 2000
     allow_download: bool = False
     takeover_required: bool = False
-    exclusive_accounts: bool = False
     entry: str | None = None
     mode: str | None = None
     params: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
@@ -185,7 +198,6 @@ class StrategyRevConfig:
             max_quote_symbols=st.max_quote_symbols,
             allow_download=st.allow_download,
             takeover_required=False,
-            exclusive_accounts=False,
             entry=None,
             mode=None,
             params=MappingProxyType({}),
@@ -211,7 +223,6 @@ class StrategyRevConfig:
             "max_quote_symbols": self.max_quote_symbols,
             "allow_download": self.allow_download,
             "takeover_required": self.takeover_required,
-            "exclusive_accounts": self.exclusive_accounts,
             "entry": self.entry,
             "mode": self.mode,
             "params": dict(self.params),
@@ -270,7 +281,6 @@ class StrategyRevConfig:
             max_quote_symbols=int(obj.get("max_quote_symbols", 2000)),
             allow_download=bool(obj.get("allow_download", False)),
             takeover_required=bool(obj.get("takeover_required", False)),
-            exclusive_accounts=bool(obj.get("exclusive_accounts", False)),
             entry=obj.get("entry") if isinstance(obj.get("entry"), str) else None,
             mode=obj.get("mode") if isinstance(obj.get("mode"), str) else None,
             params=MappingProxyType(dict(params_raw)),

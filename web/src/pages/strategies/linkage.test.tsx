@@ -203,20 +203,26 @@ describe("双向挂单与账户自成交设置", () => {
   });
 });
 
-it("实盘使用未启用分账的账户时提示须独占，不代为勾选", async () => {
+it("实盘使用未启用分账的账户时提示并可就地启用，启用后出现初始划拨", async () => {
   const plain: AccountAllocationsResp = { ...sharedAccount("reject_any", []), enabled: false, state: "DISABLED" };
+  const enable = vi.spyOn(allocationsApi, "enable").mockResolvedValue({});
+  vi.spyOn(allocationsApi, "get").mockResolvedValue(sharedAccount("reject_any", []));
   const dom = await mountCreate(ROTATION, plain);
-  const HINT = "为账户 acc_s 勾选「独占账户」";
+  const HINT = "尚未启用共享分账，实盘策略无法在该账户启动";
   expect(dom.host.textContent).not.toContain(HINT);
+  expect(dom.host.textContent).not.toContain("独占账户");
   const mode = [...dom.host.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "live"))!;
   await dom.change(mode, "live");
   expect(dom.host.textContent).toContain(HINT);
-  const exclusive = [...dom.host.querySelectorAll("label")]
-    .find((l) => l.textContent?.includes("独占账户（禁止共享）"))!
-    .querySelector("input")!;
-  expect(exclusive.checked).toBe(false);
-  await dom.click(exclusive);
+  expect(dom.host.textContent).not.toContain("共享账户初始资金与持仓划拨");
+
+  await dom.click(dom.button("启用共享分账..."));
+  const dialog = dom.find('[role="dialog"][aria-label*="启用共享分账"]');
+  await dom.change(dialog.querySelector<HTMLInputElement>('input[placeholder="acc_s"]')!, "acc_s");
+  await dom.submit(dialog.querySelector("form")!);
+  expect(enable.mock.lastCall![0]).toBe("acc_s");
   expect(dom.host.textContent).not.toContain(HINT);
+  expect(dom.host.textContent).toContain("共享账户初始资金与持仓划拨");
   await dom.unmount();
 });
 

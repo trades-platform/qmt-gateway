@@ -722,7 +722,6 @@ export function mergeEditedStrategyConfig(
     can_trade: boolean;
     cancel_on_disconnect: boolean;
     takeover_required: boolean;
-    exclusive_accounts: boolean;
     duplicate_session: string;
     stop_orders: string;
     on_start_orders: string;
@@ -741,7 +740,6 @@ export function mergeEditedStrategyConfig(
     can_trade: edited.can_trade,
     cancel_on_disconnect: edited.cancel_on_disconnect,
     takeover_required: edited.takeover_required,
-    exclusive_accounts: edited.exclusive_accounts,
     duplicate_session: edited.duplicate_session,
     stop_orders: edited.stop_orders,
     on_start_orders: edited.on_start_orders,

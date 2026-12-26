@@ -84,7 +84,7 @@ calendar:
 | 每策略限额 | `strategy_limits` | 不限；新建 `managed` 策略 `max_consecutive_rejects=10` | `strategy_limits.version` |
 
 **参数与费率的生效**（保存后立即生效，不必重启）：
-- **费率**：账户费率独立于共享分账启停，通过 `account_fee_revs` 按账户维护 `STOCK`/`FUND`/`BOND` 三档（每档指向 `alloc_fee_schedules` 不可变行；`alloc_config_revs.fee_ver` 仅保留当时的 `stock_fee_ver` 作审计，运行时不用于计费）。共享账户下单时按纯函数 `fee_class(symbol)`（`DIRECT_REPAY` 固定取 `stock_fee_ver`）解析档位并固化至 `orders.fee_ver`；独占账户订单 `orders.fee_ver` 始终为 `NULL`。已有订单始终按自己的 `fee_ver` 计费，包括之后的部分成交、隔夜占用与人工核销；只有保存后的新订单使用新费率。历史费率不可修改或删除；订单引用的费率无法读取时进入 `SAFE_MODE`，**不得改用当前费率**。若 YAML 更换同一 `account_id` 的物理身份，旧 `account_fee_revs` 自动失效，绝不跨券商账户沿用。
+- **费率**：账户费率独立于共享分账启停，通过 `account_fee_revs` 按账户维护 `STOCK`/`FUND`/`BOND` 三档（每档指向 `alloc_fee_schedules` 不可变行；`alloc_config_revs.fee_ver` 仅保留当时的 `stock_fee_ver` 作审计，运行时不用于计费）。共享账户下单时按纯函数 `fee_class(symbol)`（`DIRECT_REPAY` 固定取 `stock_fee_ver`）解析档位并固化至 `orders.fee_ver`；未启用分账的账户，订单 `orders.fee_ver` 始终为 `NULL`。已有订单始终按自己的 `fee_ver` 计费，包括之后的部分成交、隔夜占用与人工核销；只有保存后的新订单使用新费率。历史费率不可修改或删除；订单引用的费率无法读取时进入 `SAFE_MODE`，**不得改用当前费率**。若 YAML 更换同一 `account_id` 的物理身份，旧 `account_fee_revs` 自动失效，绝不跨券商账户沿用。
 - **自成交收紧**（如 `reject_crossable` → `reject_any`）：允许切换，不撤已有挂单；响应列出已冲突的反向挂单，在它们终态前，相应方向的新单由 6a 拒绝。`control_groups` 仍须改 YAML 并重启。
 - **漂移与快照参数**：从下一次完整快照开始按新值重新累计连续次数；已写入的冻结**不会自动解除**，仍按 §7.1 人工逐因解冻。
 
@@ -104,7 +104,8 @@ calendar:
 - 反向不要求：owner 可以先加入，再发布授权该账户的配置，此前它只是不能交易。因此给共享账户新增成员分两步即可，不会互相等待：①加入 owner；②发布包含该账户的策略版本。保存草稿不受此约束，页面标明「尚不是该账户的 owner」。
 - 加入 owner 要求策略未归档，且不为 `wb_*` 或 `UNASSIGNED`。发布对共享账户的**交易授权**时，另须 `cancel_on_disconnect=true`、`takeover_required=true`、`duplicate_session=reject`。
 - `can_trade=false` 的版本（`paper`、`observe` 或只读 SDK）可以包含共享账户，不要求是 owner，也不适用上述要求。
-- 共享账户必须为 `STOCK`。`exclusive_accounts=true` 仅约束该策略的**非共享**账户（同一策略可同时持有独占账户与共享账户）。`control_groups` 内账户须存在且不重复（YAML 校验）。
+- **策略独占模式已移除**：`exclusive_accounts` 不再存在。实盘策略（托管与 `external_host`）只能使用启用了共享分账的账户，只有一个策略时同样启用分账、作为唯一成员。
+- `control_groups` 内账户须存在且不重复（YAML 校验）。
 - `RETIRED` owner 与 `ARCHIVED` 策略**不参加**运行校验，但保留结算、历史查询与余额处置；退役后再归档策略不会使启动校验失败。
 
 **物理身份永久绑定**
@@ -408,7 +409,7 @@ day_buy(o)    = ref_price*open_qty(o) + eff_amount(o)                      # 规
 | 迟到事实复活为未终态 | `0`（改由 `rem` 占用） | `NULL` |
 
 - **终态后新证据只减不增**：须将 `unpriced_qty`、`unproven_qty`、`unproven_reason` 加入 `Order.visible_diff`，确保「撤成缺量 → 同终态补报明确 0」被持久化释放，后续缺量回报不再重冻。
-- **隔夜保留（三处一致）**：`load_active_and_day_orders`（`storage/repos.py:775-781`）与 `OMS.clear_day_caches`（`core/oms.py:386-399`）的保留条件均增加 `OR (unproven_qty > 0 AND fee_ver IS NOT NULL)`，使昨日过期但未证实的分账单在重启、日切与异常重建后继续占用。独占账户的前日未决单不加载。
+- **隔夜保留（三处一致）**：`load_active_and_day_orders`（`storage/repos.py:775-781`）与 `OMS.clear_day_caches`（`core/oms.py:386-399`）的保留条件均增加 `OR (unproven_qty > 0 AND fee_ver IS NOT NULL)`，使昨日过期但未证实的分账单在重启、日切与异常重建后继续占用。未启用分账的账户，其前日未决单不加载。
 - **人工核销 `settle_order`（Web 必填依据）**：输入累计成交量与本金写入 `manual_qty`/`manual_amount_e4` 并置 `unproven_qty=0`，经 `_commit_order_change` 入账；数量与金额分别交接给柜台（金额交接须 `gap == 0`），绝不倒冲；柜台完整终态总量小于人工值时写 `SETTLE_CONFLICT(BOTH)`。
 - **迟到与缺价事实（对全部账户生效）**：内存索引未命中时按 `ux_orders_broker`/`ux_orders_tag` 回查 DB；`apply_trade` 内部统一累加 `unpriced_qty`（直接回报与 ORPHAN 认领共用）；未定价键不写入 `seen_trades`（避免对账层提前丢弃补价）；同键补价使用条件更新 `UPDATE trades ... WHERE 同键 AND price_e4 = 0 AND amount_e4 = 0`，仅命中 1 行时增加金额并扣减 `unpriced_qty`，跨重启重放绝不重复加钱。
 
@@ -473,7 +474,7 @@ flowchart TB
 1. **接管门**：无有效接管确认或 `takeover_id` 不符 → `E_TAKEOVER_PENDING`（4018）；
 2. **交易时段**（`session_guard="enforce"` 或共享账户）：非交易日、日历未知或不在 `order_windows` → `E_MARKET_CLOSED`（4017）；
 3. **日报撤上限**：达 `max_daily_actions` → `E_RISK_DAILY_ACTIONS`（4019，撤单永不拦截）；
-4. **共享账户就绪门**（`E_ACCOUNT_NOT_READY{reason}`）：`snapshot_stale`（无当前链路代次完整快照或 `req_start_us` 超 `snapshot_max_age_s`）、`account_day_pending`（`account_day != today`）、`owner_retired`、`alloc_enable_pending`、`alloc_disable_pending`；策略正在切换配置时为 `config_switching`（`doc/strategy-runtime.md` §9.4）。`wb_*` 在独占或共享账户下单返回 `E_FORBIDDEN`，在此处检查而不只依赖 Workbench 预检。Gateway 每 `snapshot_refresh_s` 刷新一次快照，连续失败超最大年龄停止放行新单。
+4. **共享账户就绪门**（`E_ACCOUNT_NOT_READY{reason}`）：`snapshot_stale`（无当前链路代次完整快照或 `req_start_us` 超 `snapshot_max_age_s`）、`account_day_pending`（`account_day != today`）、`owner_retired`、`alloc_enable_pending`、`alloc_disable_pending`；策略正在切换配置时为 `config_switching`（`doc/strategy-runtime.md` §9.4）。`wb_*` 在共享账户下单返回 `E_FORBIDDEN`，在此处检查而不只依赖 Workbench 预检。Gateway 每 `snapshot_refresh_s` 刷新一次快照，连续失败超最大年龄停止放行新单。
 
 ### 6.2 决策检查（持久化 `REJECTED` + ack，插在风控规则 6 之后）
 - **6a 自成交（`E_RISK_SELF_TRADE` 4016）**：反向挂单索引归属 `RiskEngine`，覆盖全部账户全部未终态 Gateway 订单（含 `wb_*`），按「本账户 + 同 `control_group` 其他账户」查重；两账户模式不同时取更严（`off < reject_crossable < reject_any`）；共享账户默认 `reject_any`，非共享账户取 `risk.self_trade.mode`（默认 `off`）；`reject_crossable` 在任一侧市价单或买价 ≥ 卖价时拒绝。外部手工单仅告警。
@@ -611,15 +612,15 @@ flowchart TB
 ### 9.2 真机 VERIFY 门禁与三阶段上线顺序
 
 - **【VERIFY-1】（`mode: paper` 只读阶段核实）**：`get_trading_dates` 盘前是否已含当日；券商回报 `frozen_cash` 是否总有值；大 QMT 每日登录与弹窗行为。
-- **【VERIFY-2】（独占账户小资金实盘核实）**：收市边界与盘后委托的真实成交日；禁撤窗口内撤单的柜台表现；逐笔 `commission` 是否含印花税/过户费；由运营向券商确认报撤阈值与程序化交易报备口径。
-- **三阶段上线**：① B1–B12 合入 → 用只读 `paper` sid 跑满 ≥1 个完整交易日 → ② 独占账户小资金 `live`（显式配置 `max_daily_actions`/`self_trade`/`control_groups`，核对 EOD/备份/告警/清撤/【VERIFY-2】）→ ③ 启用共享账户（核平挂单 → Web 分配 → 双策略小资金运行，每日核对 `UNASSIGNED`、冻结与未决占用）。任一步出现 `alloc_ledger_mismatch`、无法解释的漂移或未决占用即停步排查。
+- **【VERIFY-2】（单成员共享账户小资金实盘核实）**：收市边界与盘后委托的真实成交日；禁撤窗口内撤单的柜台表现；逐笔 `commission` 是否含印花税/过户费；由运营向券商确认报撤阈值与程序化交易报备口径。
+- **三阶段上线**：① B1–B12 合入 → 用只读 `paper` sid 跑满 ≥1 个完整交易日 → ② 单策略小资金 `live`（账户启用共享分账、仅一个成员，显式配置 `max_daily_actions`/`self_trade`/`control_groups`，核对 EOD/备份/告警/清撤/【VERIFY-2】）→ ③ 增加第二个策略（核平挂单 → Web 分配 → 双策略小资金运行，每日核对 `UNASSIGNED`、冻结与未决占用）。任一步出现 `alloc_ledger_mismatch`、无法解释的漂移或未决占用即停步排查。
 - **后置清单**：首批实盘稳定后补齐「策略健康度（队列年龄/回调进度，无人值守前必填）」「代码版本指纹」「多令牌操作人身份」「Linux 外部模式模板」；更长期项（每策略净值曲线、交割单费用 true-up、公司行为数据源、T+0、自检基线、跨主机托管）按退出条件演进。
 
 ---
 
 ## 10. 两融（`CREDIT`）共享分账与统一纯告警运行模型
 
-普通股票（`STOCK`）与两融信用（`CREDIT`）共享账户采用**同一套轻量虚拟分账模型**（复用 `SCHEMA_VERSION = 1`，独占账户 100% 不受影响）：
+普通股票（`STOCK`）与两融信用（`CREDIT`）共享账户采用**同一套轻量虚拟分账模型**（复用 `SCHEMA_VERSION = 1`，未启用分账的账户不受影响）：
 
 - **无单一债务主 & 完全隔离用户存量资产/负债**：
   - 允许多策略在同一两融账户下各自独立分配初始资金、初始已有持仓，并发下达担保品买卖（33/34）、融资买入（27）、卖券还款（31）与直接还款（32）；融券业务（28/29/30）统一拒绝。
