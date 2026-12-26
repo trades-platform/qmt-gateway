@@ -1,6 +1,6 @@
 /* Schema 驱动的策略参数双模表单（表单模式 / JSON 源码双向切换，含秘钥引用、可空、嵌套对象与未知字段清理）。 */
 
-import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 
 import type { ParamsFieldSchema, StrategyEntrySchema } from "../../api/strategies";
 import { Button } from "../../ui/Button";
@@ -146,6 +146,8 @@ export function ParamsFields({
   const [draftErrors, setDraftErrors] = useState<Record<string, string>>({});
   const [pendingInputs, setPendingInputs] = useState<Record<string, string>>({});
   const [arrayErrors, setArrayErrors] = useState<Record<string, string>>({});
+  // 重置字段时重建控件，清掉其内部未提交的输入，避免界面上还有内容却不再阻止提交
+  const [resetSeq, setResetSeq] = useState<Record<string, number>>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [touchedPaths, setTouchedPaths] = useState<ReadonlySet<string>>(new Set());
 
@@ -214,6 +216,9 @@ export function ParamsFields({
       setNumDrafts((prev) => without(prev, path));
       setJsonFieldDrafts((prev) => without(prev, path));
       setDraftError(path, null);
+      setPendingInputs((prev) => without(prev, path));
+      setArrayErrors((prev) => without(prev, path));
+      setResetSeq((prev) => ({ ...prev, [path]: (prev[path] ?? 0) + 1 }));
     };
 
     // 判断是否为基础数组（string / integer / number）
@@ -546,7 +551,7 @@ export function ParamsFields({
             )}
           </div>
         </div>
-        {control}
+        <Fragment key={resetSeq[path] ?? 0}>{control}</Fragment>
         {description && <span className="b10-hint">{description}</span>}
         {unitHint && <span className="b10-hint">{unitHint}</span>}
         {envWarn && <span className="b10-hint warn">{envWarn}</span>}

@@ -248,6 +248,8 @@ export function SymbolListInput({
   const pending = pasteText !== null ? "请先加入或取消识别到的代码" : draft.trim() ? "输入框中还有未添加的代码" : null;
   useEffect(() => {
     onPending(pending);
+    // 字段改为「不设置」等情况会卸载控件，不能留下无处可改的阻塞
+    return () => onPending(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在内容变化时上报
   }, [pending]);
 
