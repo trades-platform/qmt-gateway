@@ -1,8 +1,12 @@
+// @vitest-environment happy-dom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiHttpError } from "../../api/client";
-import type { ParamsFieldSchema, StrategyEntrySchema } from "../../api/strategies";
+import { allocationsApi } from "../../api/allocations";
+import { strategiesApi, type ParamsFieldSchema, type StrategyEntrySchema } from "../../api/strategies";
 
 import { ConfirmImpact } from "./ConfirmImpact";
 import { confirmRequiredFrom, fillSingleAccount, resolveParamsSchema, validateParamsAgainstSchema } from "./helpers";
@@ -248,4 +252,81 @@ it("需要确认的修改列出遗留持仓与委托", () => {
     expect(html).toContain(text);
   }
   expect(confirmRequiredFrom(new ApiHttpError(422, "E", "x", { field: "params.symbol" }, ""))).toBeNull();
+});
+
+describe("可空代码列表的未提交输入", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("未添加的代码阻止提交；改为「不设置」或「恢复默认」后不再阻止，也不留下错误", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.spyOn(allocationsApi, "get").mockRejectedValue(new Error("offline"));
+    const create = vi.spyOn(strategiesApi, "create").mockRejectedValue(new Error("stop here"));
+    const entry = entryOf({
+      symbols: {
+        anyOf: [{ type: "array", items: SYMBOL, minItems: 1, "x-qgw-widget": "symbol-list" }, { type: "null" }],
+        default: ["000001.SZ"],
+        title: "代码列表",
+      },
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(host);
+    const find = <T extends Element>(selector: string): T => {
+      const el = host.querySelector<T>(selector);
+      if (!el) throw new Error(`not found: ${selector}`);
+      return el;
+    };
+    const type = (selector: string, text: string): void => {
+      const input = find<HTMLInputElement>(selector);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const click = (el: HTMLElement): Promise<void> => act(async () => el.click());
+    const submit = (): Promise<void> =>
+      act(async () => {
+        find("form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+    const DRAFT = 'input[aria-label="添加 代码列表"]';
+    const UNSET = 'input[aria-label="代码列表 不设置"]';
+    const PENDING = "输入框中还有未添加的代码";
+
+    await act(async () =>
+      root.render(
+        <StrategyConfigDialog
+          mode="create"
+          existing={null}
+          entriesState={entriesStateFromResp({ strategies: { [entry.entry]: entry } })}
+          onReloadEntries={NOOP}
+          availableAccounts={["acc_a"]}
+          onClose={NOOP}
+          onDone={NOOP}
+        />,
+      ),
+    );
+    await act(async () => type("input[required]", "s_new"));
+    await act(async () => type(DRAFT, "600519"));
+    await submit();
+    expect(create).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(PENDING);
+
+    await click(find(UNSET));
+    expect(host.textContent).not.toContain(PENDING);
+    await submit();
+    expect(create.mock.lastCall![0].config.params).toEqual({ symbols: null });
+
+    // 恢复默认不卸载字段，输入框也要一并清空，否则未添加的代码会被静默丢弃
+    await click(find(UNSET));
+    await act(async () => type(DRAFT, "600519"));
+    await click(find('button[aria-label="移除 000001.SZ"]'));
+    await click([...host.querySelectorAll("button")].find((b) => b.textContent === "恢复默认")!);
+    expect(find<HTMLInputElement>(DRAFT).value).toBe("");
+    await submit();
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.lastCall![0].config.params).toEqual({ symbols: ["000001.SZ"] });
+
+    await act(async () => root.unmount());
+  });
 });
