@@ -175,25 +175,30 @@ class LatestValueQueue:
 
 
 def decode_quote_row_v1(row: list[Any], recv_us: int) -> QuoteSnapshot | None:
-    """Decode §12.6 frozen f=1 14-element quote array into QuoteSnapshot (_e4 fixed-point)."""
+    """Decode §12.6 frozen f=1 14-element quote array into QuoteSnapshot (_e4 fixed-point).
+
+    A missing depth side stays ``[]`` (unknown); a 0 level is a real value, e.g. no asks at limit-up.
+    """
     if len(row) < 14:
         return None
     sym = str(row[0])
     exch_ts_ms = int(row[1]) if row[1] is not None else 0
 
     def _px5(seq: Any) -> list[int]:
+        if not isinstance(seq, list) or not seq:
+            return []
         out = [0, 0, 0, 0, 0]
-        if isinstance(seq, list):
-            for i in range(min(5, len(seq))):
-                v = float_to_e4(seq[i])
-                out[i] = 0 if v is None else v
+        for i in range(min(5, len(seq))):
+            v = float_to_e4(seq[i])
+            out[i] = 0 if v is None else v
         return out
 
     def _vol5(seq: Any) -> list[int]:
+        if not isinstance(seq, list) or not seq:
+            return []
         out = [0, 0, 0, 0, 0]
-        if isinstance(seq, list):
-            for i in range(min(5, len(seq))):
-                out[i] = int(seq[i]) if seq[i] is not None else 0
+        for i in range(min(5, len(seq))):
+            out[i] = int(seq[i]) if seq[i] is not None else 0
         return out
 
     return QuoteSnapshot(
@@ -306,7 +311,7 @@ class QuoteHub:
         # `_sub_owners` is holding intent only and never proves an upstream success.
         self._confirmed_upstream: set[str] = set()
         self._upstream_rejected: dict[str, str] = {}  # per-symbol rejections by the current source (never confirmed)
-        self._source_epoch: int = 0  # bumped whenever the confirmation state is invalidated
+        self._confirm_epoch: int = 0  # bumped whenever the confirmation state is invalidated
         # Shared 0 -> 1 upstream subscriptions in flight, executed by Hub-owned tasks (waiters await via shield).
         self._upstream_inflight: dict[str, asyncio.Future[_UpstreamOutcome]] = {}
         # Source epoch each in-flight subscribe_quote step was launched under: only current-epoch steps are joined.
@@ -329,6 +334,12 @@ class QuoteHub:
         self._instruments: dict[str, tuple[InstrumentDetail, int]] = {}  # symbol -> (detail, fetched_us)
 
         self.active_source_agent_id: str | None = None
+        # Single LVC writer: the standby source while one is active, else the last selected QMT Agent (kept across
+        # its disconnects). `source_epoch` grows whenever the writer changes; `exch_ts_ms` values are comparable only
+        # within one epoch because different sources have different clocks.
+        self.source_epoch: int = 0
+        self._standby_source: str | None = None
+        self._qmt_writer_id: str | None = None
         self._rpc_caller: AgentQuoteCaller | None = None
         self._is_agent_ready: ReadyCheck | None = None
         self._agent_subs_getter: ActiveSubsGetter | None = None
@@ -394,12 +405,16 @@ class QuoteHub:
         if aid != self.active_source_agent_id:
             self.active_source_agent_id = aid
             self._invalidate_confirmed()
+        if aid is not None and aid != self._qmt_writer_id:
+            if self._qmt_writer_id is not None and self._standby_source is None:
+                self.source_epoch += 1
+            self._qmt_writer_id = aid
 
     def _invalidate_confirmed(self) -> None:
         """Source changed / lost: nothing counts as subscribed until a resync or a subscribe confirms it again."""
         self._confirmed_upstream.clear()
         self._upstream_rejected.clear()
-        self._source_epoch += 1
+        self._confirm_epoch += 1
 
     def _select_source_agent_ex(self) -> tuple[str | None, str | None]:
         """Select active source agent; returns (selected_id, demoted_prev_id_if_switched)."""
@@ -455,24 +470,85 @@ class QuoteHub:
     def _mark_lvc_stale(self) -> None:
         for entry in self.lvc.values():
             entry.stale = True
-            entry.quote = QuoteSnapshot(
-                symbol=entry.quote.symbol,
-                level=entry.quote.level,
-                exch_ts_ms=entry.quote.exch_ts_ms,
-                recv_us=entry.quote.recv_us,
-                last_e4=entry.quote.last_e4,
-                open_e4=entry.quote.open_e4,
-                high_e4=entry.quote.high_e4,
-                low_e4=entry.quote.low_e4,
-                pre_close_e4=entry.quote.pre_close_e4,
-                volume=entry.quote.volume,
-                amount_e4=entry.quote.amount_e4,
-                bid_px_e4=list(entry.quote.bid_px_e4),
-                bid_vol=list(entry.quote.bid_vol),
-                ask_px_e4=list(entry.quote.ask_px_e4),
-                ask_vol=list(entry.quote.ask_vol),
-                status=entry.quote.status,
-                stale=True,
+            entry.quote = msgspec.structs.replace(entry.quote, stale=True)
+
+    # ---- Standby source (driven by the fallback controller) ----
+
+    @property
+    def standby_source(self) -> str | None:
+        """Name of the standby source currently owning the LVC, or ``None`` while QMT does."""
+        return self._standby_source
+
+    def begin_standby(self, source: str) -> int:
+        """Hand the LVC to standby ``source`` and return the epoch that ``ingest_standby`` must present.
+
+        Until ``end_standby`` QMT rows are ignored, subscriptions are only registered locally, and snapshots are served
+        from the LVC. QMT subscriptions, source selection and non-quote RPCs keep working for the recovery probe.
+        """
+        if not source:
+            raise ValueError("standby source name must not be empty")
+        if self._standby_source != source:
+            self._standby_source = source
+            self.source_epoch += 1
+            self._mark_lvc_stale()
+        return self.source_epoch
+
+    def ingest_standby(self, epoch: int, quotes: Iterable[QuoteSnapshot]) -> int:
+        """Write polled standby quotes; returns how many were accepted (0 when ``epoch`` is no longer current)."""
+        if self._standby_source is None or epoch != self.source_epoch:
+            return 0
+        now_us = self._clock.now_us()
+        accepted = 0
+        for q in quotes:
+            snap = msgspec.structs.replace(
+                q, recv_us=now_us, stale=False, source=self._standby_source, source_epoch=epoch
+            )
+            cur = self.lvc.get(snap.symbol)
+            if cur is not None and cur.quote.source_epoch == epoch:
+                if snap.exch_ts_ms < cur.quote.exch_ts_ms:
+                    continue
+                if snap == msgspec.structs.replace(cur.quote, recv_us=now_us, stale=False):
+                    # Unchanged poll: proves freshness without re-triggering subscribers.
+                    self.lvc[snap.symbol] = LvcEntry(quote=snap, updated_us=now_us)
+                    accepted += 1
+                    continue
+            self.lvc[snap.symbol] = LvcEntry(quote=snap, updated_us=now_us)
+            accepted += 1
+            for sink in list(self._sinks):
+                sink.on_quote(snap)
+        return accepted
+
+    def end_standby(self, agent_id: str | None = None, rows: list[list[Any]] | None = None) -> None:
+        """Return the LVC to QMT, optionally seeding it with ``rows`` pulled from ``agent_id`` beforehand.
+
+        Everything not covered by ``rows`` is stale until QMT delivers it. Subscriptions registered during standby are
+        synchronized to a ready source in the background.
+        """
+        if self._standby_source is None:
+            return
+        self._standby_source = None
+        self.source_epoch += 1
+        self._mark_lvc_stale()
+        if agent_id is not None and rows:
+            self.ingest_rows(agent_id, rows, self._clock.now_us(), pulled=True)
+        src = self.peek_source_agent()
+        if src is not None and self._desired_symbols() - self._confirmed_upstream:
+            self._spawn(self._resync_after_standby(src), name="quote-standby-resync")
+
+    async def _resync_after_standby(self, agent_id: str) -> None:
+        async with self._sync_lock:
+            await self._try_sync_locked(agent_id)
+
+    async def _try_sync_locked(self, agent_id: str) -> None:
+        try:
+            await self._sync_after_ready_locked(agent_id)
+        except Exception as exc:
+            log.warning("quote failover sync to %s failed: %s", agent_id, exc)
+            self.alerts.emit(
+                "QUOTE_SYNC_FAILED",
+                level="WARNING",
+                msg=f"quote failover sync to {agent_id} failed: {exc}",
+                data={"agent_id": agent_id},
             )
 
     async def _cleanup_demoted_source(self, old_agent_id: str) -> None:
@@ -525,6 +601,10 @@ class QuoteHub:
         age_ms = max(0, (now_us - entry.updated_us) // 1000)
         return entry.stale or (age_ms > self.config.stale_after_ms)
 
+    def _is_lvc_writer(self, agent_id: str) -> bool:
+        """Only the selected QMT Agent writes; before the first selection any source Agent may."""
+        return self._standby_source is None and self._qmt_writer_id in (None, agent_id)
+
     def ingest_rows(
         self,
         agent_id: str,
@@ -533,19 +613,29 @@ class QuoteHub:
         *,
         pulled: bool = False,
     ) -> dict[str, QuoteSnapshot]:
-        """Decode f=1 rows, write to LVC with monotonic timestamp guard, and fan out to QuoteSinks (§5.3.5)."""
+        """Decode f=1 rows, write to LVC with monotonic timestamp guard, and fan out to QuoteSinks (§5.3.5).
+
+        Rows from anyone but the current LVC writer (late replies of a replaced Agent, QMT during standby) are never
+        stored nor fanned out. Returns the effective quote per symbol: the LVC one whenever the row was not stored.
+        """
         ingested: dict[str, QuoteSnapshot] = {}
+        is_writer = self._is_lvc_writer(agent_id)
         for row in rows:
             snap = decode_quote_row_v1(row, recv_us)
             if snap is None:
                 continue
             cur = self.lvc.get(snap.symbol)
+            if not is_writer:
+                ingested[snap.symbol] = cur.quote if cur is not None else snap
+                continue
+            snap.source_epoch = self.source_epoch
             if cur is not None and cur.quote is not None:
                 cur_ts = cur.quote.exch_ts_ms
-                if snap.exch_ts_ms < cur_ts or (pulled and snap.exch_ts_ms == 0 and cur_ts > 0):
+                same_epoch = cur.quote.source_epoch == self.source_epoch
+                if (same_epoch and snap.exch_ts_ms < cur_ts) or (pulled and snap.exch_ts_ms == 0 and cur_ts > 0):
                     ingested[snap.symbol] = cur.quote
                     continue
-                if pulled and snap.exch_ts_ms == cur_ts:
+                if same_epoch and pulled and snap.exch_ts_ms == cur_ts:
                     if not self._entry_is_stale(cur, recv_us):
                         ingested[snap.symbol] = cur.quote
                         continue
@@ -582,7 +672,8 @@ class QuoteHub:
             if self.active_source_agent_id != agent_id:
                 return
             self._invalidate_confirmed()
-            self._mark_lvc_stale()
+            if self._standby_source is None:
+                self._mark_lvc_stale()
             next_src = self._select_source_agent()
             if next_src is not None:
                 await self._sync_after_ready_locked(next_src)
@@ -595,19 +686,11 @@ class QuoteHub:
             next_src, _prev = self._select_source_agent_ex()
             if next_src == agent_id:
                 return  # recovered before this ran: nothing to demote (the recovery resync realigns)
-            self._mark_lvc_stale()
+            if self._standby_source is None:
+                self._mark_lvc_stale()
             await self._cleanup_demoted_source(agent_id)
             if next_src is not None:
-                try:
-                    await self._sync_after_ready_locked(next_src)
-                except Exception as exc:
-                    log.warning("quote failover sync to %s failed: %s", next_src, exc)
-                    self.alerts.emit(
-                        "QUOTE_SYNC_FAILED",
-                        level="WARNING",
-                        msg=f"quote failover sync to {next_src} failed: {exc}",
-                        data={"agent_id": next_src},
-                    )
+                await self._try_sync_locked(next_src)
 
     async def sync_after_ready(self, agent_id: str) -> None:
         """Diff-sync desired subscriptions vs Agent's reported active_quote_subs upon READY (§9)."""
@@ -621,7 +704,7 @@ class QuoteHub:
         if src != agent_id or self._rpc_caller is None:
             return
         desired = self._desired_symbols()
-        epoch = self._source_epoch
+        epoch = self._confirm_epoch
         reported_subs: set[str] = set()
         whole_active = False
         if self._agent_subs_getter is not None:
@@ -647,7 +730,7 @@ class QuoteHub:
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(agent_id, whole_active=True)
                 self._clear_pending(cleared)
-            if epoch == self._source_epoch:
+            if epoch == self._confirm_epoch:
                 self._confirmed_upstream.update(desired & self._desired_symbols())
             return
 
@@ -668,7 +751,7 @@ class QuoteHub:
             )
             if self._agent_subs_updater is not None:
                 self._agent_subs_updater(agent_id, added=chunk)
-            if epoch == self._source_epoch:
+            if epoch == self._confirm_epoch:
                 chunk_failed = self._reply_failed(res)
                 desired_now = self._desired_symbols()
                 for sym in chunk:
@@ -752,6 +835,14 @@ class QuoteHub:
                 popped_pending[sym] = due
             if sym in self._confirmed_upstream or self._current_inflight(sym) is not None:
                 active_before.add(sym)
+
+        if self._standby_source is not None:
+            # Holding intent only: the standby poller serves these; QMT gets them on the next resync.
+            return SubscribeResult(
+                subscribed=canon_syms,
+                source_agent_id=None,
+                newly_subscribed=[s for s in uniq if s not in active_before],
+            )
 
         src: str | None = None
         waits: dict[str, asyncio.Future[_UpstreamOutcome]] = {}  # symbol -> shared upstream step it depends on
@@ -854,7 +945,7 @@ class QuoteHub:
         )
 
     def _is_stale(self, outcome: _UpstreamOutcome) -> bool:
-        return outcome.epoch is not None and outcome.epoch != self._source_epoch
+        return outcome.epoch is not None and outcome.epoch != self._confirm_epoch
 
     def _current_inflight(self, sym: str) -> asyncio.Future[_UpstreamOutcome] | None:
         """The in-flight ``subscribe_quote`` step for ``sym`` if it runs against the current source epoch."""
@@ -862,7 +953,7 @@ class QuoteHub:
         if step is None:
             return None
         launched = self._step_epoch.get(step)
-        if launched is not None and launched != self._source_epoch:
+        if launched is not None and launched != self._confirm_epoch:
             return None
         return step
 
@@ -973,9 +1064,9 @@ class QuoteHub:
             step: asyncio.Future[_UpstreamOutcome] = loop.create_future()
             for sym in chunk:
                 self._upstream_inflight[sym] = step
-            self._step_epoch[step] = self._source_epoch
+            self._step_epoch[step] = self._confirm_epoch
             batches.append((chunk, step))
-        self._spawn(self._run_upstream_subscribe(src, self._source_epoch, batches), name="quote-upstream-subscribe")
+        self._spawn(self._run_upstream_subscribe(src, self._confirm_epoch, batches), name="quote-upstream-subscribe")
         return batches
 
     async def _run_upstream_subscribe(
@@ -1015,7 +1106,7 @@ class QuoteHub:
         reported = [s for s in chunk if s not in failed or self._legacy_waiters.get(s, 0) > 0]
         if self._agent_subs_updater is not None and reported:
             self._agent_subs_updater(src, added=reported)
-        current = epoch == self._source_epoch
+        current = epoch == self._confirm_epoch
         if current:
             for sym in chunk:
                 if sym in failed:
@@ -1071,7 +1162,7 @@ class QuoteHub:
                     error=GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "no ready quote source agent available")
                 )
             bound = {sym for sym, step in self._upstream_inflight.items() if step in batch}
-            epoch = self._source_epoch
+            epoch = self._confirm_epoch
             try:
                 if prev_demoted is not None and prev_demoted != src:
                     await self._sync_after_ready_locked(src)
@@ -1079,7 +1170,7 @@ class QuoteHub:
                     return _UpstreamOutcome(
                         filter_symbols=frozenset(self._remote_whole_filter.get(src) or ()), epoch=epoch
                     )
-                epoch = self._source_epoch
+                epoch = self._confirm_epoch
                 desired = self._desired_symbols()
                 await rpc(
                     src,
@@ -1095,7 +1186,7 @@ class QuoteHub:
                     self._agent_subs_updater(src, whole_active=True)
             except Exception as exc:
                 return _UpstreamOutcome(error=exc, unknown=_outcome_unknown(exc), epoch=epoch)
-            current = epoch == self._source_epoch
+            current = epoch == self._confirm_epoch
             if current:
                 self._confirmed_upstream.update(desired & (self._desired_symbols() | bound))
             return _UpstreamOutcome(filter_symbols=frozenset(desired), unknown=not current, epoch=epoch)
@@ -1129,7 +1220,7 @@ class QuoteHub:
             rpc = self._rpc_caller
             if src is None or rpc is None or "get_full_tick" not in self._caps_for(src):
                 continue
-            epoch = self._source_epoch
+            epoch = self._confirm_epoch
             try:
                 raw = await rpc(src, "get_full_tick", {"symbols": batch})
                 dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
@@ -1138,7 +1229,7 @@ class QuoteHub:
             except Exception:
                 log.debug("subscribe prefill get_full_tick(%s) failed", batch[:3], exc_info=True)
                 continue
-            if epoch != self._source_epoch or self.active_source_agent_id != src:
+            if epoch != self._confirm_epoch or self.active_source_agent_id != src:
                 continue  # the source changed meanwhile: its rows must not seed the new source's LVC
             if dto.f == QUOTE_ROW_FORMAT_V1 and dto.rows:
                 rows = [r for r in dto.rows if r and self._sub_owners.get(str(r[0]))]
@@ -1156,6 +1247,10 @@ class QuoteHub:
             if c not in seen:
                 seen.add(c)
                 canon.append(c)
+
+        if self._standby_source is not None:
+            snaps = await self.get_snapshot(canon, fallback=True)
+            return {s: entry.quote for s, entry in snaps.items() if entry.quote is not None}
 
         src = self.require_source_agent()
         assert self._rpc_caller is not None
@@ -1397,6 +1492,11 @@ class QuoteHub:
                 if is_stale:
                     need_refresh.append(sym)
 
+        if fallback and self._standby_source is not None:
+            if canon_syms and len(missing) == len(canon_syms):
+                raise GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "standby quote source has no data for these symbols yet")
+            return out
+
         if fallback and need_refresh:
             src = self.require_source_agent()
             assert self._rpc_caller is not None
@@ -1426,13 +1526,15 @@ class QuoteHub:
                         "fields": ["time", "lastPrice", "open", "high", "low", "lastClose", "volume", "amount"],
                     },
                 )
-                self._ingest_market_data_ticks(chunk, res.get("data") or {}, out)
+                self._ingest_market_data_ticks(src, chunk, res.get("data") or {}, out)
 
         return out
 
     def _ingest_market_data_ticks(
-        self, symbols: list[str], data_map: dict[str, Any], out: dict[str, SnapshotEntry]
+        self, agent_id: str, symbols: list[str], data_map: dict[str, Any], out: dict[str, SnapshotEntry]
     ) -> None:
+        if not self._is_lvc_writer(agent_id):
+            return
         fetch_us = self._clock.now_us()
         for sym in symbols:
             tbl = data_map.get(sym)
@@ -1455,11 +1557,12 @@ class QuoteHub:
                 pre_close_e4=float_to_e4(row_map.get("lastClose")),
                 volume=int(row_map["volume"]) if row_map.get("volume") is not None else None,
                 amount_e4=float_to_e4(row_map.get("amount")),
-                bid_px_e4=[0, 0, 0, 0, 0],
-                bid_vol=[0, 0, 0, 0, 0],
-                ask_px_e4=[0, 0, 0, 0, 0],
-                ask_vol=[0, 0, 0, 0, 0],
+                bid_px_e4=[],
+                bid_vol=[],
+                ask_px_e4=[],
+                ask_vol=[],
                 stale=False,
+                source_epoch=self.source_epoch,
             )
             self.lvc[sym] = LvcEntry(quote=snap, updated_us=fetch_us, stale=False)
             out[sym] = SnapshotEntry(quote=snap, age_ms=0, stale=False)

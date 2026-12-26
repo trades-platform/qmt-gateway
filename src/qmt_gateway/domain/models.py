@@ -231,6 +231,8 @@ class QuoteSnapshot(msgspec.Struct, kw_only=True, omit_defaults=True):
     status: int | None = None
     stale: bool
     level2_ext: dict[str, Any] | None = msgspec.field(name="l2", default=None)
+    source: str = ""  # "" = QMT, otherwise the standby source name
+    source_epoch: int = 0  # exch_ts_ms is only comparable between quotes of the same epoch
 
 
 class InstrumentDetail(msgspec.Struct, kw_only=True, omit_defaults=True):

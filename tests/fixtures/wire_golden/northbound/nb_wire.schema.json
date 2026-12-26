@@ -4501,6 +4501,14 @@
         "recv_us": {
           "type": "integer"
         },
+        "source": {
+          "default": "",
+          "type": "string"
+        },
+        "source_epoch": {
+          "default": 0,
+          "type": "integer"
+        },
         "stale": {
           "type": "boolean"
         },

@@ -232,6 +232,7 @@ def _order_snapshot_to_view(o: OrderSnapshot) -> OrderView:
 
 
 def _quote_snapshot_to_view(q: QuoteSnapshot) -> QuoteView:
+    # No depth ([]) maps to None (match on last price); 0 is a real level, e.g. no asks at limit-up.
     bid1 = q.bid_px_e4[0] if q.bid_px_e4 else None
     ask1 = q.ask_px_e4[0] if q.ask_px_e4 else None
     bid1_vol = q.bid_vol[0] if q.bid_vol else 0
@@ -246,6 +247,8 @@ def _quote_snapshot_to_view(q: QuoteSnapshot) -> QuoteView:
         volume=q.volume or 0,
         amount_e4=q.amount_e4 or 0,
         ts_us=(q.exch_ts_ms * 1000) if q.exch_ts_ms > 0 else q.recv_us,
+        source=q.source or "qmt",
+        stale=q.stale,
     )
 
 
