@@ -6,7 +6,7 @@ import { AgentPicker } from "./AgentPicker";
 import { CleanupButton } from "./CleanupButton";
 import { HealthBadge } from "./HealthBadge";
 
-/** 48px 顶栏：左 节点健康｜中 Agent/Account 选择器｜右 一键撤单。 */
+/** 48px 顶栏：左 节点健康｜中 Agent/Account 选择器｜右 撤掉测试挂单（仅存在未终态测试单时显示，常驻入口在工作台）。 */
 export function TopBar(): ReactNode {
   const { health, agents, accounts, agentId, accountId, setAgentId, setAccountId } = useShell();
   const agentAccounts = accounts.filter((a) => a.agent_id === agentId);
@@ -19,7 +19,7 @@ export function TopBar(): ReactNode {
         <AccountPicker accounts={agentAccounts} value={accountId} onChange={setAccountId} />
       </div>
       <div className="topbar-right">
-        <CleanupButton accountId={accountId} />
+        {(health?.open_wb_probe_orders ?? 0) > 0 && <CleanupButton />}
       </div>
     </header>
   );

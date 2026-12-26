@@ -68,6 +68,7 @@ class HealthView(msgspec.Struct, kw_only=True):
     agents_connected: int
     agents_total: int
     unknown_orders: int
+    open_wb_probe_orders: int  # non-terminal workbench test orders across all accounts
     recent_alerts: list[AlertView]
     server_us: int
     quote_fallback: QuoteFallbackView
