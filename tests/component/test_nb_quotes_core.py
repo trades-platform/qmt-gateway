@@ -347,3 +347,33 @@ async def test_standby_owns_lvc_until_ended_and_new_subscriptions_reach_qmt_afte
     await _until(lambda: {X, REJ} <= hub._confirmed_upstream)
     assert up.n("subscribe_quote", REJ) == 1
     await hub.shutdown()
+
+
+async def test_ending_standby_on_another_agent_hands_lvc_and_subscriptions_to_it() -> None:
+    for s1_ready in (False, True):  # link loss vs. silent stall with s1 still READY
+        up = _Upstream("s1", "s2")
+        up.ready["s2"] = False
+        hub, clock, _alerts = _hub(up, sources=("s1", "s2"))
+        sink = LatestValueQueue([X])
+        hub.add_sink(sink)
+        await hub.subscribe(_nb("a"), [X])
+        hub.ingest_rows("s1", [_row(X, 9_000, 10.0)], clock.now_us())
+        if not s1_ready:
+            up.ready["s1"] = False
+            await hub.on_agent_disconnected("s1")
+        standby_epoch = hub.begin_standby("tickflow")
+        _drain(sink)
+
+        up.ready["s2"] = True
+        hub.end_standby("s2", [_row(X, 4_000, 11.5)])
+        assert _drain(sink) == [115_000], s1_ready
+        hub.ingest_rows("s2", [_row(X, 4_100, 11.6)], clock.now_us())  # live push before the resync ran
+        hub.ingest_rows("s1", [_row(X, 9_900, 10.0)], clock.now_us())
+        assert _drain(sink) == [116_000] and hub.lvc[X].stale is False, s1_ready
+        assert X not in hub._confirmed_upstream, s1_ready  # s1's confirmation says nothing about s2
+
+        await _until(lambda: not hub._bg_tasks)
+        assert up.n("subscribe_quote", X, "s2") == 1 and X in hub._confirmed_upstream, s1_ready
+        assert hub.active_source_agent_id == "s2" and hub.source_epoch == standby_epoch + 1, s1_ready
+        if s1_ready:
+            assert up.n("unsubscribe_quote", X, "s1") == 1
