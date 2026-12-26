@@ -281,6 +281,9 @@ MSG_REPLAY_DONE: str = "replay_done"
 MSG_RESYNC: str = "resync"
 MSG_ACCOUNT_STATUS: str = "account_status"
 
+# Live strategies refuse to start above this grace (``qgw_strategy`` RuntimeConfig.max_disconnect_grace_ms).
+LIVE_MAX_DISCONNECT_GRACE_MS: int = 10_000
+
 NB_PROTO: str = "qgw-nb/1"
 NB_WS_SUBPROTOCOL: str = "qgw.nb.v1"
 NB_ALPN_TLS: str = "qgw-nb/1"

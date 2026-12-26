@@ -305,6 +305,31 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 }
                 assert (await client.post("/api/v1/strategies", headers=_headers(), json=bad_env)).status_code == 422
 
+                # Live strategies refuse to start above a 10s grace, so saving one must fail with the exact field.
+                live = {
+                    "kind": "managed",
+                    "mode": "live",
+                    "entry": "strategies.sma_cross:SmaCrossStrategy",
+                    "allowed_accounts": ["acc_a"],
+                    "can_trade": True,
+                    "cancel_on_disconnect": True,
+                    "takeover_required": True,
+                    "params": {"account": "acc_a", "symbol": "600519.SH"},
+                }
+                for sid, over, expected in (
+                    ("s_grace_default", {}, 201),
+                    ("s_grace_cap", {"disconnect_grace_ms": 10_000}, 201),
+                    ("s_grace_over", {"disconnect_grace_ms": 30_000}, 422),
+                    ("s_grace_paper", {"disconnect_grace_ms": 30_000, "mode": "paper", "can_trade": False,
+                                       "cancel_on_disconnect": False}, 201),
+                ):
+                    r_live = await client.post(
+                        "/api/v1/strategies", headers=_headers(), json={"sid": sid, "config": {**live, **over}}
+                    )
+                    assert r_live.status_code == expected, (sid, r_live.text)
+                    if expected == 422:
+                        assert r_live.json()["error"]["data"]["field"] == "disconnect_grace_ms"
+
                 # 3. Create external_host strategy + save rev 2 + rollback (creates rev 3!) + list revisions
                 ext_cfg = {
                     "kind": "external_host",

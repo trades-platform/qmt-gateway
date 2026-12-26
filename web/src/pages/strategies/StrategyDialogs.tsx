@@ -38,7 +38,9 @@ import { EntryPicker, MissingSchemaNotice } from "./EntryPicker";
 import {
   buildDefaultParamsFromSchema,
   confirmRequiredFrom,
+  DEFAULT_DISCONNECT_GRACE_MS,
   DISCONNECT_GRACE_HINT,
+  disconnectGraceError,
   DUPLICATE_SESSION_OPTIONS,
   findSelectOption,
   formatStrategyError,
@@ -418,7 +420,7 @@ export function StrategyConfigDialog({
   const [dupSession, setDupSession] = useState<string>(String(cur.duplicate_session ?? "reject"));
   const [stopOrders, setStopOrders] = useState<string>(String(cur.stop_orders ?? "cancel"));
   const [onStartOrders, setOnStartOrders] = useState<string>(String(cur.on_start_orders ?? "cancel"));
-  const [discGraceMs, setDiscGraceMs] = useState<string>(String(cur.disconnect_grace_ms ?? 3000));
+  const [discGraceMs, setDiscGraceMs] = useState<string>(String(cur.disconnect_grace_ms ?? DEFAULT_DISCONNECT_GRACE_MS));
   const [envPass, setEnvPass] = useState<string>(
     Array.isArray(cur.env_passthrough) ? (cur.env_passthrough as string[]).join(",") : "",
   );
@@ -706,6 +708,9 @@ export function StrategyConfigDialog({
     }
   }
 
+  const graceError = disconnectGraceError(discGraceMs, isStrategyHosted && runMode === "live");
+  // 实盘策略进程只接受独占或共享账户；独占后工作台不能再用该账户下单，因此只提示，不代为勾选
+  const unguardedAccounts = exclusive ? [] : selectedAccounts.filter((acc) => allocByAcc[acc]?.enabled === false);
   const liveMissing =
     isStrategyHosted && runMode === "live"
       ? [
@@ -713,6 +718,9 @@ export function StrategyConfigDialog({
           !cod && "断线自动撤单",
           !takeover && "启动前需接管确认",
           dupSession !== "reject" && "重复连接处理设为拒绝",
+          graceError !== null && "断线宽限不超过 10000 毫秒",
+          unguardedAccounts.length > 0 &&
+            `为账户 ${unguardedAccounts.join("、")} 勾选「独占账户」（高级设置），或先启用共享分账`,
         ].filter((x): x is string => typeof x === "string")
       : [];
 
@@ -826,6 +834,13 @@ export function StrategyConfigDialog({
       return;
     }
 
+    if (graceError) {
+      setAdvancedOpen(true);
+      setAdvancedError({ field: "disconnect_grace_ms", msg: graceError });
+      fail(graceError);
+      return;
+    }
+
     const initialAllocations: StrategyInitialAllocationInput[] = [];
     if (mode === "create") {
       for (const acc of activeSharedAccounts) {
@@ -851,7 +866,7 @@ export function StrategyConfigDialog({
       duplicate_session: dupSession,
       stop_orders: stopOrders,
       on_start_orders: onStartOrders,
-      disconnect_grace_ms: Number(discGraceMs) || 3000,
+      disconnect_grace_ms: Number(discGraceMs) || DEFAULT_DISCONNECT_GRACE_MS,
       env_passthrough: envPassthrough,
       params: parsedParams,
     });
@@ -1444,7 +1459,16 @@ export function StrategyConfigDialog({
               </label>
               <label className="b10-field">
                 <span>策略与网关断线宽限（毫秒）</span>
-                <input type="number" value={discGraceMs} onChange={(e) => setDiscGraceMs(e.target.value)} min={0} />
+                {/* 不设 min/max：折叠时浏览器无法提示原生校验错误，点击保存会没有反应 */}
+                <input
+                  type="number"
+                  value={discGraceMs}
+                  onChange={(e) => {
+                    setDiscGraceMs(e.target.value);
+                    setAdvancedError(null);
+                  }}
+                />
+                {graceError && <span className="b10-hint warn">{graceError}</span>}
                 <span className="b10-hint">{DISCONNECT_GRACE_HINT}</span>
               </label>
               <label className="b10-field">

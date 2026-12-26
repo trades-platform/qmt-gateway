@@ -153,6 +153,10 @@ export function formatStrategyError(err: unknown): string {
       const retry = typeof d?.retry_after_s === "number" ? `，请 ${d.retry_after_s}s 后重试` : "";
       return `请求限流 (429 ${err.code})${retry}：${err.message}`;
     }
+    if (d?.field === "disconnect_grace_ms") {
+      // 也会在启动时出现：旧版本可能保存了超出实盘上限的值
+      return `断线宽限超出允许范围，请在「配置 → 高级设置」中修改后重新保存。（${err.message}）`;
+    }
     return `${err.code} (${err.status}): ${err.message}`;
   }
   return err instanceof Error ? err.message : String(err);
@@ -828,7 +832,21 @@ export const ON_START_ORDERS_OPTIONS: readonly StrategySelectOption[] = [
 ];
 
 export const DISCONNECT_GRACE_HINT =
-  "策略与网关断开（含心跳超时，默认10秒）后，再等此时长仍未重连才触发撤单。";
+  "策略与网关断开（含心跳超时，默认 10 秒）后，再等此时长仍未重连才触发撤单。默认 3000 毫秒；实盘不能超过 10000 毫秒，否则策略拒绝启动。";
+
+export const DEFAULT_DISCONNECT_GRACE_MS = 3000;
+/** 与网关 constants.LIVE_MAX_DISCONNECT_GRACE_MS 一致 */
+export const LIVE_MAX_DISCONNECT_GRACE_MS = 10_000;
+
+/** 断线宽限的错误说明；留空使用默认值，合法时返回 null。 */
+export function disconnectGraceError(text: string, isLive: boolean): string | null {
+  const t = text.trim();
+  if (!t) return null;
+  const max = isLive ? LIVE_MAX_DISCONNECT_GRACE_MS : 600_000;
+  const n = Number(t);
+  if (Number.isInteger(n) && n >= 500 && n <= max) return null;
+  return `${isLive ? "实盘策略的" : ""}断线宽限须为 500 到 ${max} 之间的整数毫秒`;
+}
 
 export function formatStrategyLabel(sid: string, displayName?: string | null): string {
   const trimmed = displayName?.trim();
