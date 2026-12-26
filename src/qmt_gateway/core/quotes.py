@@ -521,23 +521,32 @@ class QuoteHub:
     def end_standby(self, agent_id: str | None = None, rows: list[list[Any]] | None = None) -> None:
         """Return the LVC to QMT, optionally seeding it with ``rows`` pulled from ``agent_id`` beforehand.
 
-        Everything not covered by ``rows`` is stale until QMT delivers it. Subscriptions registered during standby are
-        synchronized to a ready source in the background.
+        ``agent_id`` (default: the Agent that would serve quotes now) becomes the active source, even if another one was
+        active before standby. Everything not covered by ``rows`` is stale until QMT delivers it. Subscriptions are
+        synchronized to the active source in the background.
         """
         if self._standby_source is None:
             return
+        prev = self.active_source_agent_id
+        target = agent_id if agent_id is not None else self.peek_source_agent()
+        if target is not None:
+            # Switched while standby still owns the LVC, so leaving standby is the only epoch bump.
+            self._set_active_source(target)
         self._standby_source = None
         self.source_epoch += 1
         self._mark_lvc_stale()
         if agent_id is not None and rows:
             self.ingest_rows(agent_id, rows, self._clock.now_us(), pulled=True)
+        demoted = prev if prev != self.active_source_agent_id else None
         src = self.peek_source_agent()
-        if src is not None and self._desired_symbols() - self._confirmed_upstream:
-            self._spawn(self._resync_after_standby(src), name="quote-standby-resync")
+        if src is not None and (demoted is not None or self._desired_symbols() - self._confirmed_upstream):
+            self._spawn(self._resync_after_standby(src, demoted), name="quote-standby-resync")
 
-    async def _resync_after_standby(self, agent_id: str) -> None:
+    async def _resync_after_standby(self, agent_id: str, demoted: str | None) -> None:
         async with self._sync_lock:
             await self._try_sync_locked(agent_id)
+            if demoted is not None and demoted != self.active_source_agent_id:
+                await self._cleanup_demoted_source(demoted)
 
     async def _try_sync_locked(self, agent_id: str) -> None:
         try:
