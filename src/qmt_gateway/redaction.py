@@ -62,17 +62,19 @@ class SecretRedactor:
 
     Maintains three disjoint tiers:
     - ``_static``: boot-time host secrets (never evicted);
-    - ``_pinned``: currently active external strategy derived keys ``K`` (never evicted by ephemeral churn);
+    - ``_pinned``: active credentials grouped into independent buckets (e.g. external strategy derived keys ``K``,
+      system-settings API keys), never evicted by ephemeral churn;
     - ``_dynamic``: bounded FIFO (``MAX_DYNAMIC_SECRETS = 1024``) for managed per-run ephemeral secrets and
       retired credentials (§9.6).
     """
 
-    __slots__ = ("_static", "_pinned", "_dynamic", "_lock", "_pattern")
+    __slots__ = ("_static", "_pinned_buckets", "_pinned", "_dynamic", "_lock", "_pattern")
 
     def __init__(self, secrets: Iterable[str]) -> None:
         self._lock = threading.Lock()
         self._static: set[str] = {s for s in secrets if s}
-        self._pinned: set[str] = set()
+        self._pinned_buckets: dict[str, frozenset[str]] = {}
+        self._pinned: frozenset[str] = frozenset()
         self._dynamic: deque[str] = deque()
         self._pattern: re.Pattern[str] | None = None
         self._rebuild_pattern_locked()
@@ -102,14 +104,16 @@ class SecretRedactor:
             if self._push_dynamic_locked(secrets):
                 self._rebuild_pattern_locked()
 
-    def set_pinned_secrets(self, secrets: Iterable[str]) -> None:
-        """Replace the active pinned secret set (e.g. active DB ``K`` encodings).
+    def set_pinned_secrets(self, bucket: str, secrets: Iterable[str]) -> None:
+        """Replace the active pinned secrets owned by ``bucket``; every other bucket is left untouched.
 
         Removed entries are demoted into the 1024 FIFO so rotated/revoked keys remain redacted while active
         keys can never be evicted by ephemeral per-run secret churn.
         """
-        new_pinned = {s for s in secrets if s}
+        items = frozenset(s for s in secrets if s)
         with self._lock:
+            self._pinned_buckets[bucket] = items
+            new_pinned = frozenset[str]().union(*self._pinned_buckets.values())
             if new_pinned == self._pinned:
                 return
             demoted = self._pinned - new_pinned
@@ -316,10 +320,10 @@ def register_process_redaction_secrets(secrets: Iterable[str]) -> None:
         inst.filter.redactor.add_secrets(items)
 
 
-def set_process_pinned_redaction_secrets(secrets: Iterable[str]) -> None:
-    """Update pinned active external credential encodings on every active LogRedactionInstall."""
+def set_process_pinned_redaction_secrets(bucket: str, secrets: Iterable[str]) -> None:
+    """Update one bucket of pinned active credentials on every active LogRedactionInstall."""
     items = tuple(s for s in secrets if s)
     with _REGISTRY_LOCK:
         installs = list(_ACTIVE)
     for inst in installs:
-        inst.filter.redactor.set_pinned_secrets(items)
+        inst.filter.redactor.set_pinned_secrets(bucket, items)

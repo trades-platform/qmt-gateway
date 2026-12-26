@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import copy
+from functools import partial
 import json
 import logging
 import logging.handlers
@@ -37,6 +38,7 @@ from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.core.strategy_logs import StrategyLogReader
 from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
 from qmt_gateway.core.strategy_registry import StrategyRegistry
+from qmt_gateway.core.system_settings import SystemSettingsStore
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.winjob import set_windows_anti_sleep
 from qmt_gateway.domain.accounts import AccountRouter
@@ -155,6 +157,14 @@ class GatewayApp:
                 now_us=self.clock.now_us(),
                 allow_account_remap=allow_account_remap,
             )
+            self.system_settings = SystemSettingsStore(
+                self.db,
+                self.repo,
+                clock=self.clock,
+                alerts=self.alerts,
+                on_pinned_secrets=partial(self._set_pinned_secrets, "system_settings"),
+            )
+            self.system_settings.load_from_db()
             self.strategy_registry = StrategyRegistry(
                 self.db,
                 config,
@@ -162,7 +172,7 @@ class GatewayApp:
                 clock=self.clock,
                 extra_principal_secrets=extra_sec_tuple,
                 on_secret_keys=self._register_dynamic_secrets,
-                on_pinned_keys=self._set_pinned_secrets,
+                on_pinned_keys=partial(self._set_pinned_secrets, "strategy"),
             )
             if yaml_import_plan is not None:
                 self.strategy_registry.apply_yaml_import_plan(yaml_import_plan)
@@ -508,10 +518,10 @@ class GatewayApp:
         self.redactor.add_secrets(items)
         register_process_redaction_secrets(items)
 
-    def _set_pinned_secrets(self, secrets_iter: Iterable[str]) -> None:
+    def _set_pinned_secrets(self, bucket: str, secrets_iter: Iterable[str]) -> None:
         items = tuple(s for s in secrets_iter if s)
-        self.redactor.set_pinned_secrets(items)
-        set_process_pinned_redaction_secrets(items)
+        self.redactor.set_pinned_secrets(bucket, items)
+        set_process_pinned_redaction_secrets(bucket, items)
 
     def _rebuild_indices_safe(self) -> None:
         try:

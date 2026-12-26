@@ -72,6 +72,12 @@ from qmt_gateway.core.strategy_procs import (
     StrategyProcessManager as StrategyProcessManager,
     StrategyProcView as StrategyProcView,
 )
+from qmt_gateway.core.system_settings import (
+    SECTION_TICKFLOW_FALLBACK,
+    SystemSettingsStore as SystemSettingsStore,
+    TickflowFallbackSettings,
+    mask_api_key,
+)
 from qmt_gateway.core.takeover import (
     TakeoverConfirmRequest as TakeoverConfirmRequest,
     TakeoverConfirmResult as TakeoverConfirmResult,
@@ -241,6 +247,10 @@ class GatewayService:
     @property
     def strategy_registry(self) -> StrategyRegistry:
         return self._app.strategy_registry
+
+    @property
+    def system_settings(self) -> SystemSettingsStore:
+        return self._app.system_settings
 
     @property
     def allocation(self) -> AllocationEngine:
@@ -873,6 +883,48 @@ class GatewayService:
                 detail={"display_name": snap.display_name},
             )
         return {"sid": snap.sid, "display_name": snap.display_name}
+
+    @staticmethod
+    def _require_settings_section(section: str) -> None:
+        if section != SECTION_TICKFLOW_FALLBACK:
+            raise GatewayError(E_NOT_FOUND, "unknown settings section")
+
+    @staticmethod
+    def _tickflow_fallback_view(s: TickflowFallbackSettings) -> dict[str, Any]:
+        return {
+            "section": SECTION_TICKFLOW_FALLBACK,
+            "version": s.version,
+            "updated_us": s.updated_us,
+            "updated_by": s.updated_by,
+            "config": s.config,
+            "config_valid": s.valid,
+            "has_api_key": s.api_key is not None,
+            "api_key_mask": mask_api_key(s.api_key),
+        }
+
+    def get_system_settings_web(self, section: str) -> dict[str, Any]:
+        self._require_settings_section(section)
+        return self._tickflow_fallback_view(self._app.system_settings.get_tickflow_fallback())
+
+    def update_system_settings_web(
+        self,
+        section: str,
+        *,
+        config: Mapping[str, Any],
+        expected_version: int,
+        api_key: str | None = None,
+        clear_api_key: bool = False,
+        actor: str = "web:operator",
+    ) -> dict[str, Any]:
+        self._require_settings_section(section)
+        updated = self._app.system_settings.update_tickflow_fallback(
+            config,
+            expected_version=expected_version,
+            api_key=api_key,
+            clear_api_key=clear_api_key,
+            actor=actor,
+        )
+        return self._tickflow_fallback_view(updated)
 
     def get_strategy_config_web(self, sid: str) -> dict[str, Any]:
         snap = self._app.strategy_registry.generation.strategies.get(sid)

@@ -38,7 +38,7 @@ from qmt_gateway.core.strategy_registry import (
 )
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
-from qmt_gateway.storage.db import Database
+from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.fs_perms import check_dir_permissions, tighten_db_files
 from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate
 from qmt_gateway.storage.repos import GatewayRepo, check_seq_guard
@@ -477,6 +477,52 @@ def test_backup_contains_zero_k_bytes_and_offline_restore_admin(tmp_path: Path) 
     assert eod_skip.skipped is True and eod_skip.skip_reason == "restore_pending"
 
 
+def test_backups_drop_system_secrets_but_keep_settings(tmp_path: Path) -> None:
+    old_key, live_key = "tf-old-key-0123456789abcdef", "tf-live-key-0123456789abcdef"
+    db_path = tmp_path / "live.db"
+
+    def put_secret(db: Database, value: str) -> None:
+        with UnitOfWork(db) as uow:
+            GatewayRepo(db).set_system_secret(uow, key="k", value=value, actor="op", now_us=1)
+
+    db = Database(db_path)
+    try:
+        migrate(db, node_id="1")
+        with UnitOfWork(db) as uow:
+            GatewayRepo(db).save_system_setting(
+                uow, section="s", value_json='{"enabled":true}', expected_version=0, actor="op", now_us=1
+            )
+        put_secret(db, old_key)
+        put_secret(db, live_key)
+    finally:
+        db.close()
+
+    eod = create_locked_backup(db_path, tmp_path / "bkp", tag="eod")
+    assert eod.backup_path is not None
+    assert verify_backup(eod.backup_path).ok
+
+    # A key entered while the restored database is still locked must not reach the raw pre-migrate copy either.
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(eod.backup_path.read_bytes())
+    db = Database(restored)
+    try:
+        put_secret(db, live_key)
+    finally:
+        db.close()
+    assert "system_secrets still contains 1 row(s)" in verify_backup(restored).errors
+    raw = create_locked_backup(restored, tmp_path / "bkp2", tag="pre-migrate")
+    assert raw.backup_path is not None and raw.raw_copy_preserved
+
+    for path in (eod.backup_path, raw.backup_path):
+        blob = path.read_bytes()
+        assert old_key.encode() not in blob and live_key.encode() not in blob, path.name
+        conn = sqlite3.connect(path)
+        try:
+            assert conn.execute("SELECT value_json FROM system_settings").fetchall() == [('{"enabled":true}',)]
+        finally:
+            conn.close()
+
+
 # ---- 6. Host-level YAML full fixture validation + POSIX permissions ----
 
 
@@ -813,7 +859,7 @@ def test_account_fees_preconfig_cas_append_only_and_identity_invalidation(tmp_pa
     old_db = Database(tmp_path / "old_v1_missing_fees.db")
     try:
         old_db.conn.execute("PRAGMA user_version = 1")
-        with pytest.raises(RuntimeError, match="account_fee_revs"):
+        with pytest.raises(RuntimeError, match="account_fee_revs, system_settings, system_secrets"):
             migrate(old_db, node_id="1")
     finally:
         old_db.close()

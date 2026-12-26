@@ -3,7 +3,8 @@
 Every published backup is created from an independent read-only connection via ``sqlite3.Connection.backup()``,
 sealed with a ``GLOBAL`` pause lock (``reason='RESTORE_PENDING'``), a rotated seq epoch (``meta.db_uuid`` removed),
 and—for v3+ schemas—revoked/cleared ``strategy_credentials`` scrubbed via ``PRAGMA secure_delete = ON`` +
-``VACUUM`` so zero credential ``K`` bytes remain anywhere in the published file.
+``VACUUM`` so zero credential ``K`` bytes remain anywhere in the published file. ``system_secrets`` (e.g. market-data
+API keys) is emptied the same way in every published file, including raw copies of already-locked databases.
 """
 
 from __future__ import annotations
@@ -262,8 +263,11 @@ def create_locked_backup(
         dst_conn.execute("PRAGMA secure_delete = ON")
 
         if existing_pending is not None:
-            # Upgrading an already-locked v2 backup: keep an exact raw copy (preserve batch_id & lock).
+            # Upgrading an already-locked v2 backup: keep a raw copy (preserve batch_id & lock) minus system secrets.
             dst_conn.execute("PRAGMA journal_mode = DELETE")
+            if "system_secrets" in _table_names(dst_conn):
+                dst_conn.execute("DELETE FROM system_secrets")
+                dst_conn.execute("VACUUM")
             _verify_sqlite_integrity(dst_conn)
             dst_conn.close()
             dst_conn = None
@@ -329,13 +333,15 @@ def create_locked_backup(
                     "UPDATE strategy_credentials SET state = 'REVOKED', key_hex = NULL, updated_us = ?",
                     (ts_us,),
                 )
+            if "system_secrets" in dst_tables:
+                dst_conn.execute("DELETE FROM system_secrets")
             dst_conn.execute("COMMIT")
         except BaseException:
             if dst_conn.in_transaction:
                 dst_conn.execute("ROLLBACK")
             raise
 
-        # Scrub free pages so zero bytes of K remain in the published backup file.
+        # Scrub free pages so zero bytes of K or system secrets remain in the published backup file.
         dst_conn.execute("PRAGMA journal_mode = DELETE")
         dst_conn.execute("VACUUM")
         _verify_sqlite_integrity(dst_conn)
@@ -489,6 +495,11 @@ def verify_backup(backup_path: str | Path) -> BackupVerification:
             )
             if leaked > 0:
                 errors.append(f"strategy_credentials still contains {leaked} active/non-null row(s)")
+        if "system_secrets" in tables:
+            sys_leaked = int(conn.execute("SELECT COUNT(*) FROM system_secrets").fetchone()[0])
+            if sys_leaked > 0:
+                errors.append(f"system_secrets still contains {sys_leaked} row(s)")
+                leaked += sys_leaked
 
         return BackupVerification(
             ok=not errors,

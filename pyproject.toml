@@ -138,6 +138,7 @@ forbidden_modules = [
   "qmt_gateway.core.reconciler",
   "qmt_gateway.core.refdata",
   "qmt_gateway.core.risk",
+  "qmt_gateway.core.system_settings",
   "pydantic",
 ]
 
