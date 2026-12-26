@@ -332,7 +332,8 @@ sequenceDiagram
   ] = "15m"
   ```
 
-- **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。
+- **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。共享账户默认 `self_trade=reject_any`，会拒绝这类策略的反向委托；新建策略时界面会提示，并可在「分账设置」中改为 `reject_crossable`。
+- **更换标的**：状态目录按策略 ID 保存，更换标的后旧状态仍在。策略应在状态中保存标的代码，启动时发现不一致就报错退出。
 - **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交）；`FakeBroker` 用于无 QMT 的确定性离线单测。
 
 ### 6.2 SDK 公有化与北向 RPC（一次定型，方法数 29 → 32）

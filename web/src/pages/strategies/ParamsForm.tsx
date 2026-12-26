@@ -17,6 +17,7 @@ import {
   validateParamsAgainstSchema,
   type ParamGroup,
 } from "./helpers";
+import type { HeldSymbol } from "./linkage";
 import { findWidget } from "./paramWidgets";
 
 export interface ParamsFormProps {
@@ -37,6 +38,7 @@ export interface ParamsFormProps {
   groups?: readonly ParamGroup[];
   /** 点过提交后显示所有字段的错误，此前只显示离开过的字段 */
   submitAttempted?: boolean;
+  heldSymbols?: readonly HeldSymbol[];
 }
 
 function suffixUnitHint(fieldName: string, description: string | undefined, unit: string | undefined): string | null {
@@ -113,6 +115,8 @@ export interface ParamsFieldsProps {
   onDraftErrorsChange?: (hasErrors: boolean) => void;
   externalErrors?: Record<string, string>;
   submitAttempted?: boolean;
+  /** 所选账户的未分配持仓，供代码控件选择 */
+  heldSymbols?: readonly HeldSymbol[];
 }
 
 function without(map: Record<string, string>, key: string): Record<string, string> {
@@ -134,6 +138,7 @@ export function ParamsFields({
   onDraftErrorsChange,
   externalErrors = {},
   submitAttempted = false,
+  heldSymbols = [],
 }: ParamsFieldsProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -344,6 +349,7 @@ export function ParamsFields({
         onPending: (msg) => setPendingInputs((prev) => (msg === null ? without(prev, path) : { ...prev, [path]: msg })),
         invalidItems: new Set(itemErrors.map((e) => e.index)),
         allowedAccounts,
+        heldSymbols,
       });
     } else if (!isComplexUnion && base.type === "boolean") {
       control = (
@@ -617,6 +623,7 @@ export function ParamsForm({
   switchNotice = null,
   groups = ALL_GROUPS,
   submitAttempted,
+  heldSymbols,
 }: ParamsFormProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -721,6 +728,7 @@ export function ParamsForm({
               onDraftErrorsChange={onDraftErrorsChange}
               externalErrors={externalErrors}
               submitAttempted={submitAttempted}
+              heldSymbols={heldSymbols}
             />
 
             {unknownKeys.length > 0 && (

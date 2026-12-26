@@ -383,6 +383,9 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     assert "strategies.sma_cross:SmaCrossStrategy" in desc["strategies"]
     sma_info = desc["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
     assert sma_info["secret_ref_fields"] == []
+    # The form lists fields in this order, so it must follow the declaration, not the alphabet.
+    sma_fields = list(sma_info["params_schema"]["$defs"]["SmaCrossParams"]["properties"])
+    assert sma_fields[:4] == ["account", "symbol", "fast_window", "slow_window"]
 
     # Dedicated synthetic strategy verifying generic SecretRef describe & check behavior
     fake_root = tmp_path / "secret_pkg"

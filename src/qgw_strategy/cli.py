@@ -124,7 +124,7 @@ def _cmd_describe(args: argparse.Namespace) -> int:
     _ensure_strategies_root_on_sys_path(sdir)
     with contextlib.redirect_stdout(sys.stderr):
         info = describe_strategies(sdir)
-    print(json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True))
+    print(json.dumps(info, ensure_ascii=False, indent=2))
     return EXIT_OK
 
 

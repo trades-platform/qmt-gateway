@@ -593,6 +593,7 @@ export function StrategiesPage(): ReactNode {
         <StrategyConfigDialog
           mode="create"
           existing={null}
+          existingSids={(data?.items ?? []).map((s) => s.sid)}
           entriesState={entriesState}
           onReloadEntries={reloadEntries}
           availableAccounts={accounts.map((a) => a.account_id)}

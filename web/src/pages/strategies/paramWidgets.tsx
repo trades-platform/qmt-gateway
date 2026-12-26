@@ -7,7 +7,10 @@ import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
 import { Tag } from "../../ui/Tag";
 
+import { fmtInt } from "../../lib/format";
+
 import { isAccountField } from "./helpers";
+import type { HeldSymbol } from "./linkage";
 import {
   checkSymbol,
   MAX_SYMBOL_LIST,
@@ -27,6 +30,8 @@ export interface ParamWidgetProps {
   /** 数组字段出错的下标 */
   invalidItems: ReadonlySet<number>;
   allowedAccounts: readonly string[];
+  /** 可供选择的未分配持仓；没有启用分账的账户时为空 */
+  heldSymbols: readonly HeldSymbol[];
 }
 
 interface ParamWidget {
@@ -216,14 +221,78 @@ export function SymbolInput({
   );
 }
 
-function SymbolField({ label, base, value, onChange }: ParamWidgetProps): ReactNode {
+function describeHeld(h: HeldSymbol): string {
+  return h.holdings
+    .map((x) => `${x.account_id} ${fmtInt(x.total_qty)} 股（可卖 ${fmtInt(x.sellable_qty)}）`)
+    .join("、");
+}
+
+function SymbolField({ label, base, value, onChange, heldSymbols }: ParamWidgetProps): ReactNode {
+  const current = typeof value === "string" ? value : "";
   return (
-    <SymbolInput
-      label={label}
-      value={typeof value === "string" ? value : ""}
-      placeholder={base["x-qgw-placeholder"]}
-      onChange={onChange}
-    />
+    <>
+      <SymbolInput label={label} value={current} placeholder={base["x-qgw-placeholder"]} onChange={onChange} />
+      {heldSymbols.length > 0 && (
+        <select
+          aria-label={`从未分配持仓选择 ${label}`}
+          value={heldSymbols.some((h) => h.symbol === current) ? current : ""}
+          onChange={(e) => {
+            if (e.target.value) onChange(e.target.value);
+          }}
+        >
+          <option value="">从未分配持仓选择...</option>
+          {heldSymbols.map((h) => (
+            <option key={h.symbol} value={h.symbol}>
+              {h.symbol} · {describeHeld(h)}
+            </option>
+          ))}
+        </select>
+      )}
+    </>
+  );
+}
+
+/** 勾选即加入列表，取消勾选即移除。 */
+function HeldSymbolPicker({
+  heldSymbols,
+  symbols,
+  room,
+  onChange,
+}: {
+  heldSymbols: readonly HeldSymbol[];
+  symbols: readonly string[];
+  room: number;
+  onChange: (next: string[]) => void;
+}): ReactNode {
+  const missing = heldSymbols.filter((h) => !symbols.includes(h.symbol)).map((h) => h.symbol);
+  return (
+    <details className="b10-section">
+      <summary>从未分配持仓选择（{heldSymbols.length} 个代码）</summary>
+      <div className="b10-held-list">
+        {heldSymbols.map((h) => {
+          const checked = symbols.includes(h.symbol);
+          return (
+            <label key={h.symbol} className="b10-check">
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={!checked && room <= 0}
+                onChange={() => onChange(checked ? symbols.filter((s) => s !== h.symbol) : [...symbols, h.symbol])}
+              />
+              <span className="mono">{h.symbol}</span>
+              <span className="muted">{describeHeld(h)}</span>
+            </label>
+          );
+        })}
+      </div>
+      <Button
+        size="sm"
+        disabled={missing.length === 0 || missing.length > room}
+        onClick={() => onChange([...symbols, ...missing])}
+      >
+        {missing.length > room ? `全选将超出上限 ${missing.length - room} 个` : "全选"}
+      </Button>
+    </details>
   );
 }
 
@@ -236,6 +305,7 @@ export function SymbolListInput({
   onChange,
   onPending,
   invalidItems,
+  heldSymbols,
 }: ParamWidgetProps): ReactNode {
   const symbols = Array.isArray(value) ? value.map(String) : [];
   const limit = Math.min(base.maxItems ?? MAX_SYMBOL_LIST, MAX_SYMBOL_LIST);
@@ -381,6 +451,14 @@ export function SymbolListInput({
             isSingle && check.kind === "suggest" && <span className="b10-hint">{check.message}</span>
           )}
         </>
+      )}
+      {heldSymbols.length > 0 && (
+        <HeldSymbolPicker
+          heldSymbols={heldSymbols}
+          symbols={symbols}
+          room={limit - symbols.length}
+          onChange={onChange}
+        />
       )}
     </div>
   );

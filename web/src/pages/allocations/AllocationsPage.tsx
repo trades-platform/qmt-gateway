@@ -176,11 +176,9 @@ export function AllocationsView({
               <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("add_owner")}>
                 + 添加成员
               </Button>
-              {credit && (
-                <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("update_config")}>
-                  修改担保比 / 告警阈值
-                </Button>
-              )}
+              <Button size="sm" disabled={safeMode} onClick={() => onOpenAction("update_config")}>
+                分账设置
+              </Button>
               <Button size="sm" variant="danger" disabled={safeMode} onClick={() => onOpenAction("disable")}>
                 停用共享分账
               </Button>
