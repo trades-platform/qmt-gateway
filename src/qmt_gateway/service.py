@@ -24,6 +24,8 @@ from qmt_gateway.core.strategy_registry import (
     StrategyInitialHolding,
     StrategyRegistry as StrategyRegistry,
     StrategyRevConfig,
+    StrategySnapshot,
+    canonical_holding_symbol,
     canonical_json,
     normalize_display_name,
     normalize_fee_tiers,
@@ -69,6 +71,7 @@ from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal, OpsJournalErr
 from qmt_gateway.core.strategy_logs import LogDirection, LogStream
 from qmt_gateway.core.strategy_procs import (
     StopReport as StopReport,
+    StrategyCheckResult,
     StrategyProcessManager as StrategyProcessManager,
     StrategyProcView as StrategyProcView,
 )
@@ -668,11 +671,11 @@ class GatewayService:
                         "each holding must be an object",
                         data={"field": "initial_allocations.holdings", "account_id": acc},
                     )
-                sym = str(h.get("symbol") or "").strip().upper()
-                if not sym or sym in seen_syms:
+                sym = canonical_holding_symbol(h.get("symbol"), acc)
+                if sym in seen_syms:
                     raise GatewayError(
                         E_INVALID_PARAM,
-                        f"invalid or duplicate holding symbol: {sym!r}",
+                        f"duplicate holding symbol: {sym!r}",
                         data={"field": "initial_allocations.holdings", "account_id": acc},
                     )
                 raw_qty = h.get("qty", 0)
@@ -1064,6 +1067,136 @@ class GatewayService:
             "effective_config": snap.effective_config.to_dict() if snap.effective_config is not None else None,
         }
 
+    def _config_base_snapshot(self, sid: str, expected_config_rev: int) -> StrategySnapshot:
+        """Current strategy snapshot, provided the caller edited its latest revision."""
+        snap = self._app.strategy_registry.generation.strategies.get(sid)
+        if snap is None:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+        if snap.state != "ACTIVE":
+            raise GatewayError(E_CONFLICT, f"strategy {sid!r} is archived", data={"reason": "archived"})
+        if snap.current_rev != expected_config_rev:
+            raise GatewayError(
+                E_CONFLICT,
+                "stale strategy config revision",
+                data={"reason": "stale_rev", "resource": "strategy_config"},
+            )
+        return snap
+
+    def _strategy_exposure(
+        self,
+        sid: str,
+        *,
+        accounts: Collection[str],
+        account_symbols: Collection[str],
+        exclude: Collection[str],
+    ) -> dict[str, Any]:
+        """Holdings and non-terminal orders the strategy would leave behind, except in ``exclude`` symbols.
+
+        Shared accounts know which holdings belong to the strategy (``scope=strategy``). Elsewhere only the whole
+        account's holdings are known, so those are limited to ``account_symbols`` and marked ``scope=account``.
+        """
+        positions: list[dict[str, Any]] = []
+        unavailable: list[str] = []
+        alloc_accounts = self._app.strategy_registry.generation.alloc_accounts
+        shared = {a for a, aa in alloc_accounts.items() if aa.state in ("ENABLING", "ACTIVE", "DISABLING")}
+        for acc in sorted(shared):
+            positions.extend(
+                {"account_id": acc, "symbol": p.symbol, "total_qty": p.total_qty, "scope": "strategy"}
+                for p in self._app.allocation.list_positions(acc, owner=sid)
+                if p.total_qty > 0 and p.symbol not in exclude
+            )
+        for acc in sorted(set(accounts) - shared):
+            phys = self._app.cache.build_physical_snapshot(acc)
+            if phys is None:
+                unavailable.append(acc)
+                continue
+            positions.extend(
+                {"account_id": acc, "symbol": sym, "total_qty": pp.total_qty, "scope": "account"}
+                for sym, pp in sorted(phys.positions.items())
+                if pp.total_qty > 0 and sym in account_symbols
+            )
+        orders: dict[tuple[str, str], dict[str, Any]] = {}
+        for o in self._app.oms.open_orders_for(sid):
+            if o.symbol in exclude:
+                continue
+            row = orders.setdefault(
+                (o.account_id, o.symbol),
+                {"account_id": o.account_id, "symbol": o.symbol, "count": 0, "without_broker_id": 0},
+            )
+            row["count"] += 1
+            # Not cancellable until the broker reports an id, so on_start_orders=cancel skips these.
+            if not o.broker_order_id:
+                row["without_broker_id"] += 1
+        return {
+            "positions": positions,
+            "positions_unavailable": unavailable,
+            "open_orders": [orders[k] for k in sorted(orders)],
+        }
+
+    def _guard_config_change(
+        self,
+        sid: str,
+        snap: StrategySnapshot,
+        new_cfg: StrategyRevConfig,
+        check: StrategyCheckResult,
+        *,
+        confirm_sid: str | None,
+    ) -> None:
+        """Require ``confirm_sid`` for risky config changes (§9.9); runs before anything is journaled or written."""
+        old_cfg = snap.current_config
+        if old_cfg is None:
+            return
+        old_d, new_d = old_cfg.to_dict(), new_cfg.to_dict()
+        published = snap.effective_rev is not None
+        # Until the first publish the strategy has never traded, so its symbols and entry may change freely.
+        watched = ("allowed_accounts", "can_trade", "mode", "kind", *(("entry",) if published else ()))
+        changed = [k for k in watched if old_d[k] != new_d[k]]
+        previous = check.previous_symbols or frozenset()
+        removed: frozenset[str] = frozenset()
+        if published and new_cfg.kind != "unmanaged_sdk":
+            removed = previous - check.symbols
+        if removed and new_cfg.kind == "managed" and new_cfg.can_trade and new_cfg.on_start_orders != "cancel":
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"removing {', '.join(sorted(removed))} requires on_start_orders=cancel, "
+                "so that leftover orders are cancelled when the strategy restarts",
+                data={
+                    "field": "on_start_orders",
+                    "reason": "symbols_removed",
+                    "removed": sorted(removed),
+                    "added": sorted(check.symbols - previous),
+                },
+            )
+        if not (changed or removed) or confirm_sid == sid:
+            return
+        exposure = self._strategy_exposure(
+            sid,
+            accounts=old_cfg.allowed_accounts,
+            account_symbols=previous if changed else removed,
+            exclude=frozenset() if changed else check.symbols,
+        )
+        what = list(changed)
+        if removed:
+            what.append(f"symbols (removes {', '.join(sorted(removed))})")
+        msg = f"changing {', '.join(what)} requires confirm_sid == {sid!r}"
+        n_pos, n_ord = len(exposure["positions"]), sum(o["count"] for o in exposure["open_orders"])
+        if n_pos or n_ord:
+            msg += f"; still open: {n_pos} position(s), {n_ord} order(s)"
+        if removed and new_cfg.kind == "external_host":
+            msg += "; stop the external strategy and cancel its orders first"
+        raise GatewayError(
+            E_INVALID_PARAM,
+            msg,
+            data={
+                "field": "confirm_sid",
+                "reason": "symbols_removed" if removed else "restricted_change",
+                "changed": changed,
+                "removed": sorted(removed),
+                "added": sorted(check.symbols - previous) if removed else [],
+                **exposure,
+            },
+        )
+
     async def save_strategy_config_web(
         self,
         sid: str,
@@ -1073,18 +1206,18 @@ class GatewayService:
         request_id: str,
         actor: str,
         note: str | None = None,
+        confirm_sid: str | None = None,
     ) -> dict[str, Any]:
         rev_cfg = self._parse_rev_cfg(config)
         j_params = {"sid": sid, "rev": expected_config_rev + 1, "config": rev_cfg.to_dict()}
         if (replay := self._lookup_alloc_request_replay(request_id, "save_config_revision", j_params)) is not None:
             return replay
-        snap_before = self._app.strategy_registry.generation.strategies.get(sid)
-        if snap_before is None:
-            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
-        if snap_before.state != "ACTIVE":
-            raise GatewayError(E_CONFLICT, f"strategy {sid!r} is archived", data={"reason": "archived"})
+        snap = self._config_base_snapshot(sid, expected_config_rev)
         # Async validation WITHOUT holding a DB transaction (§9.8); final UoW rechecks state & current_rev -> 409!
-        await self._app.spm.check_strategy_config(sid, rev_cfg)
+        check = await self._app.spm.check_strategy_config(sid, rev_cfg, previous=snap.current_config)
+        # Re-read: the strategy may have been published or edited meanwhile. No await from here to the write.
+        snap = self._config_base_snapshot(sid, expected_config_rev)
+        self._guard_config_change(sid, snap, rev_cfg, check, confirm_sid=confirm_sid)
         self._journal_intent(request_id=request_id, op="save_config_revision", actor=actor, params=j_params)
         try:
             new_rev = self._app.strategy_registry.save_config_revision(
@@ -1154,7 +1287,7 @@ class GatewayService:
             "revisions": items,
         }
 
-    def rollback_strategy_config_web(
+    async def rollback_strategy_config_web(
         self,
         sid: str,
         *,
@@ -1163,10 +1296,17 @@ class GatewayService:
         request_id: str,
         actor: str,
         note: str | None = None,
+        confirm_sid: str | None = None,
     ) -> dict[str, Any]:
         j_params = {"sid": sid, "from_rev": from_rev, "expected_config_rev": expected_config_rev}
         if (replay := self._lookup_alloc_request_replay(request_id, "rollback_revision", j_params)) is not None:
             return replay
+        snap = self._config_base_snapshot(sid, expected_config_rev)
+        rev_cfg = self._app.strategy_registry.load_revision(sid, from_rev)
+        # Same checks as saving: the strategy code may no longer accept the old params.
+        check = await self._app.spm.check_strategy_config(sid, rev_cfg, previous=snap.current_config)
+        snap = self._config_base_snapshot(sid, expected_config_rev)
+        self._guard_config_change(sid, snap, rev_cfg, check, confirm_sid=confirm_sid)
         self._journal_intent(request_id=request_id, op="rollback_revision", actor=actor, params=j_params)
         try:
             new_rev = self._app.strategy_registry.rollback_revision(

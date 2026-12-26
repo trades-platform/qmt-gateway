@@ -579,9 +579,11 @@ YAML 仍需保留的原因：数据库路径本身无法存进数据库；监听
 ### 9.8 Params 校验与表单
 
 Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程完成：
-- `qgw-strategy describe` 返回可用入口及其 Params 的 JSON Schema，Web 据此生成表单；枚举按代码中的声明顺序输出，每个入口另带 `two_sided_orders`；
-- 保存 `managed` 或 `external_host` 版本前运行 `qgw-strategy check`，成功时返回解析出的标的 `symbols`（`[{path, kind, values}]`，`kind` 为 `single` 或 `list`），失败时返回 `error` 与字段路径 `field`（如 `params.symbols[1]`），不回显原值，不通过则不保存；对秘钥引用只检查变量名与类型，不展开；
+- `qgw-strategy describe` 返回可用入口及其 Params 的 JSON Schema，Web 据此生成表单；枚举按代码中的声明顺序输出，每个入口另带 `two_sided_orders`；无法加载的策略文件列在 `errors`（模块名 → 原因），不影响其他入口；
+- 保存 `managed` 或 `external_host` 版本前运行 `qgw-strategy check`，成功时返回解析出的标的 `symbols`（`[{path, kind, values}]`，`kind` 为 `single` 或 `list`），失败时返回 `error` 与字段路径 `field`（如 `params.symbols[1]`），不回显原值，不通过则不保存；请求可附带 `previous_params`、`previous_entry`（被替换的版本），此时另返回 `previous_symbols`，对旧参数只提取、不校验；对秘钥引用只检查变量名与类型，不展开；
 - 两者都在 SPM 线程池中执行，限时 15s，使用不含秘钥的环境，不连接 Gateway；
+- **需要确认的修改**：保存与回滚走同一检查，未带正确的 `confirm_sid` 时返回 `422`（`data.field=confirm_sid`），且不写操作日志。范围：账户、`can_trade`、`mode`、`kind`；策略发布过之后，还包括更换入口、移除或更换标的。`data` 列出 `removed`、`added`，以及遗留的 `positions` 与 `open_orders`。共享账户的持仓按策略归属（`scope=strategy`）；其他账户无法区分归属，列出整个账户中该标的的持仓（`scope=account`），无快照的账户列入 `positions_unavailable`；
+- 可下单的 `managed` 策略移除标的时，`on_start_orders` 必须为 `cancel`，否则返回 `422`（`data.field=on_start_orders`），确认也不能跳过。外部策略不受此限，应先停机并撤单；
 - 校验期间不持有事务。返回后在最终事务内重新检查版本号、策略状态、账户与幂等头，任何一项变化即返回 `409`。
 
 ### 9.9 Web 接口与并发控制

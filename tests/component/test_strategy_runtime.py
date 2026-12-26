@@ -391,6 +391,7 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     (sdir / "__init__.py").write_text("", encoding="utf-8")
     (sdir / "secret_demo.py").write_text(
         "from qgw_strategy.api import Params, SecretRef, Strategy, Symbol\n"
+        "print('noise on import')\n"
         "class SecretDemoParams(Params):\n"
         "    account: str\n"
         "    symbol: Symbol\n"
@@ -423,6 +424,7 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
             "entry": "strategies.secret_demo:SecretDemoStrategy",
             "env_allowlist": ["TICKFLOW_TOKEN"],
             "params": {"account": "acc_shared", "symbol": "600000.SH", "api_token": "${ENV:TICKFLOW_TOKEN}"},
+            "previous_params": {"symbol": "600519.sh", "dropped_field": 1},
         }
     )
     p_ok = subprocess.run(
@@ -435,7 +437,10 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
         check=False,
     )
     assert p_ok.returncode == 0, p_ok.stderr
-    assert json.loads(p_ok.stdout)["symbols"] == [{"path": "symbol", "kind": "single", "values": ["600000.SH"]}]
+    ok_out = json.loads(p_ok.stdout)
+    assert ok_out["symbols"] == [{"path": "symbol", "kind": "single", "values": ["600000.SH"]}]
+    # The replaced params are read as they are, even if they would no longer validate.
+    assert ok_out["previous_symbols"] == [{"path": "symbol", "kind": "single", "values": ["600519.sh"]}]
 
     # Plaintext value in SecretRef field -> exit 2!
     bad_cfg = json.dumps(
@@ -455,7 +460,7 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     )
     assert p_bad.returncode == 2
     assert "raw_plaintext_tok" not in p_bad.stderr  # never echo secret value!
-    assert json.loads(p_bad.stderr)["field"] == "params.api_token"
+    assert json.loads(p_bad.stderr.splitlines()[-1])["field"] == "params.api_token"
 
 
 # ---- 4. Subprocess exit codes 2 / 3 / 4 / 5 + run.lock non-interference ----

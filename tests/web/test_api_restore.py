@@ -545,7 +545,9 @@ async def test_redo_adjust_and_rollback(tmp_path: Path) -> None:
         res = create_locked_backup(src_db, bkp_dir, tag="eod", now_us=_clock_at().now_us())
         assert res.backup_path is not None and res.backup_id is not None
         # Perform rollback AFTER backup -> recorded in ops-journal, missing from backup!
-        svc.rollback_strategy_config_web("s_rb", from_rev=1, expected_config_rev=2, request_id="n2-rb3", actor="op")
+        await svc.rollback_strategy_config_web(
+            "s_rb", from_rev=1, expected_config_rev=2, request_id="n2-rb3", actor="op"
+        )
         restored_db = tmp_path / "restored_n2.db"
         restored_db.write_bytes(res.backup_path.read_bytes())
         batch_id = res.backup_id

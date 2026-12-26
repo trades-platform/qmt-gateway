@@ -1694,3 +1694,183 @@ async def test_enable_fee_ver_matrix_rollback_and_credit_direct_repay_fee(tmp_pa
     finally:
         app.db.close()
 
+
+
+async def test_symbol_change_needs_confirmation_and_reports_what_is_left_behind(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+
+    def _pos(account: str, symbol: str, qty: int) -> Position:
+        return Position(
+            account_id=account,
+            symbol=symbol,
+            total_qty=qty,
+            available_qty=qty,
+            cost_price_e4=100_000,
+            obs_us=clock.now_us(),
+        )
+
+    def _config(account: str, symbol: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "kind": "managed",
+            "mode": "live",
+            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "allowed_accounts": [account],
+            "can_trade": True,
+            "cancel_on_disconnect": True,
+            "takeover_required": True,
+            "params": {"account": account, "symbol": symbol},
+            **extra,
+        }
+
+    try:
+        _seed_stock_snapshot(
+            app,
+            clock,
+            account_id="acc_stock",
+            available_cash_e4=5_000_000_000,
+            positions=[_pos("acc_stock", "600519.SH", 1000)],
+        )
+        transport = httpx.ASGITransport(app=create_app(svc, token=WEB_TOKEN))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
+
+            async def _save(sid: str, rev: int, cfg: dict[str, Any], confirm: str | None = None) -> httpx.Response:
+                body = {"config": cfg, "expected_config_rev": rev, "confirm_sid": confirm}
+                return await client.put(f"/api/v1/strategies/{sid}/config", headers=_headers(), json=body)
+
+            async def _rollback(sid: str, to: int, rev: int, confirm: str | None = None) -> httpx.Response:
+                body = {"from_rev": to, "expected_config_rev": rev, "confirm_sid": confirm}
+                return await client.post(
+                    f"/api/v1/strategies/{sid}/config/rollback", headers=_headers(), json=body
+                )
+
+            enabled = await client.post(
+                "/api/v1/accounts/acc_stock/allocations/enable",
+                headers=_headers(),
+                json={
+                    "confirm_account_id": "acc_stock",
+                    "request_id": "en",
+                    "owners": [],
+                    "members": [],
+                    "fee_ver": 1,
+                },
+            )
+            assert enabled.status_code == 200, enabled.text
+
+            def _create_body(symbol: str) -> dict[str, Any]:
+                holdings = [{"symbol": symbol, "qty": 400, "sellable_qty": 400}]
+                return {
+                    "sid": "s_sym",
+                    "publish": True,
+                    "config": _config("acc_stock", "600519.SH"),
+                    "initial_allocations": [
+                        {"account_id": "acc_stock", "cash_e4": 3_000_000_000, "holdings": holdings}
+                    ],
+                }
+
+            for bad in ("600519.sh", "600519", " 600519.SH", "430047.BJ", "６００５１９.SH"):
+                r = await client.post("/api/v1/strategies", headers=_headers(), json=_create_body(bad))
+                assert r.status_code == 422, bad
+                assert r.json()["error"]["data"]["field"] == "initial_allocations.holdings", bad
+            r = await client.post("/api/v1/strategies", headers=_headers(), json=_create_body("600519.SH"))
+            assert r.status_code == 201, r.text
+
+            with UnitOfWork(app.db) as uow:
+                uow.execute(
+                    "UPDATE strategy_desired SET desired = 'running', run_id = 'run-sym' WHERE sid = 's_sym'"
+                )
+            app.strategy_registry.load_from_db()
+            app.takeover.on_session_active("s_sym", "sess-sym")
+            app.takeover.confirm_takeover(
+                TakeoverConfirmRequest(
+                    carrying_session_id="sess-sym",
+                    strategy_id="s_sym",
+                    session_id="sess-sym",
+                    takeover_id="tk-sym",
+                    run_id="run-sym",
+                )
+            )
+            app.oms.place_order(
+                _caller("s_sym", "acc_stock"),
+                PlaceOrderCmd(
+                    strategy_id="s_sym",
+                    client_order_id="sym-1",
+                    account_id="acc_stock",
+                    symbol="600519.SH",
+                    biz=OrderBiz.BUY,
+                    price_type=PriceType.LIMIT,
+                    price_e4=100_000,
+                    qty=100,
+                    takeover_id="tk-sym",
+                ),
+            )
+
+            assert app.ops_journal is not None
+            journaled = len(app.ops_journal.read_entries())
+
+            # Param errors point at the exact field.
+            r = await _save("s_sym", 1, _config("acc_stock", "600519"))
+            assert (r.status_code, r.json()["error"]["data"]["field"]) == (422, "params.symbol")
+
+            r = await _save("s_sym", 1, _config("acc_stock", "000001.SZ"))
+            data = r.json()["error"]["data"]
+            assert (r.status_code, data["field"], data["reason"]) == (422, "confirm_sid", "symbols_removed")
+            assert (data["removed"], data["added"]) == (["600519.SH"], ["000001.SZ"])
+            assert data["positions"] == [
+                {"account_id": "acc_stock", "symbol": "600519.SH", "total_qty": 400, "scope": "strategy"}
+            ]
+            assert data["open_orders"] == [
+                {"account_id": "acc_stock", "symbol": "600519.SH", "count": 1, "without_broker_id": 1}
+            ]
+
+            # Adopting leftover orders of a dropped symbol is refused even when confirmed.
+            adopt = _config("acc_stock", "000001.SZ", on_start_orders="adopt")
+            r = await _save("s_sym", 1, adopt, "s_sym")
+            assert (r.status_code, r.json()["error"]["data"]["field"]) == (422, "on_start_orders")
+            assert app.strategy_registry.generation.strategies["s_sym"].current_rev == 1
+            assert len(app.ops_journal.read_entries()) == journaled
+
+            assert (await _save("s_sym", 1, _config("acc_stock", "000001.SZ"), "s_sym")).status_code == 200
+
+            # Rollback goes through the same confirmation, for symbols and for restricted fields alike.
+            r = await _rollback("s_sym", 1, 2)
+            assert (r.status_code, r.json()["error"]["data"]["removed"]) == (422, ["000001.SZ"])
+            assert (await _rollback("s_sym", 1, 2, "s_sym")).status_code == 200
+            observe = _config(
+                "acc_stock", "600519.SH", mode="observe", can_trade=False, cancel_on_disconnect=False
+            )
+            assert (await _save("s_sym", 3, observe, "s_sym")).status_code == 200
+            r = await _rollback("s_sym", 1, 4)
+            assert (r.status_code, r.json()["error"]["data"]["changed"]) == (422, ["can_trade", "mode"])
+            assert app.strategy_registry.generation.strategies["s_sym"].current_rev == 4
+
+            # External strategies: a legacy lowercase code is the same symbol, and adopt is allowed once confirmed.
+            _seed_credit_snapshot(
+                app,
+                clock,
+                account_id="acc_credit_excl",
+                positions=[
+                    _pos("acc_credit_excl", "600519.SH", 700),
+                    _pos("acc_credit_excl", "000002.SZ", 300),
+                ],
+            )
+            legacy = _config("acc_credit_excl", "600519.sh", kind="external_host", on_start_orders="adopt")
+            for sid, publish in (("s_ext", True), ("s_draft", False)):
+                app.strategy_registry.create_strategy(
+                    sid, svc._parse_rev_cfg(legacy), request_id=f"cr-{sid}", actor="op", publish=publish
+                )
+            fixed = {**legacy, "params": {"account": "acc_credit_excl", "symbol": "600519.SH"}}
+            assert (await _save("s_ext", 1, fixed)).status_code == 200
+            other = {**legacy, "params": {"account": "acc_credit_excl", "symbol": "000001.SZ"}}
+            r = await _save("s_ext", 2, other)
+            assert r.status_code == 422
+            # Holdings of an unshared account cannot be attributed, so they are marked as the account's.
+            assert r.json()["error"]["data"]["positions"] == [
+                {"account_id": "acc_credit_excl", "symbol": "600519.SH", "total_qty": 700, "scope": "account"}
+            ]
+            assert (await _save("s_ext", 2, other, "s_ext")).status_code == 200
+
+            # A strategy that was never published has nothing to leave behind.
+            assert (await _save("s_draft", 1, other)).status_code == 200
+    finally:
+        app.spm._executor.shutdown(wait=True)
+        app.db.close()
