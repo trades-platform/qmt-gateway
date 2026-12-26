@@ -115,16 +115,6 @@ class _CreateFeeScheduleReq(msgspec.Struct, forbid_unknown_fields=True):
     name: str | None = None
 
 
-def _requires_sid_confirm(old_cfg: dict[str, Any] | None, new_cfg: dict[str, Any]) -> bool:
-    """§9.9: changing allowed_accounts, can_trade, mode, or kind requires confirm_sid."""
-    if old_cfg is None:
-        return False
-    for k in ("allowed_accounts", "can_trade", "mode", "kind"):
-        if old_cfg.get(k) != new_cfg.get(k):
-            return True
-    return False
-
-
 def build_strategy_config_router(
     svc: GatewayService,
     *,
@@ -180,13 +170,6 @@ def build_strategy_config_router(
         if (bad := check_write_headers(request)) is not None:
             return bad
         req = await read_body(request, _SaveConfigReq)
-        cur = svc.get_strategy_config_web(sid)
-        if _requires_sid_confirm(cur.get("current_config"), req.config) and req.confirm_sid != sid:
-            raise GatewayError(
-                E_INVALID_PARAM,
-                f"changing accounts/can_trade/mode/kind requires confirm_sid == {sid!r}",
-                data={"field": "confirm_sid"},
-            )
         req_id = req.request_id or f"save:{sid}:{req.expected_config_rev}:{uuid.uuid4().hex[:10]}"
         dig = params_digest({"sid": sid, "config": req.config, "expected_config_rev": req.expected_config_rev})
         if (hit := idem.lookup(sid, "save_config", req.request_id, digest=dig)) is not None:
@@ -198,6 +181,7 @@ def build_strategy_config_router(
             request_id=req_id,
             actor=req.actor,
             note=req.note,
+            confirm_sid=req.confirm_sid,
         )
         idem.store(sid, "save_config", req.request_id, digest=dig, status_code=200, body=body)
         return json_response(body, status_code=200, headers=NO_STORE)
@@ -213,13 +197,14 @@ def build_strategy_config_router(
         dig = params_digest({"sid": sid, "from_rev": req.from_rev, "expected_config_rev": req.expected_config_rev})
         if (hit := idem.lookup(sid, "rollback", req.request_id, digest=dig)) is not None:
             return json_response(hit[1], status_code=hit[0], headers=NO_STORE)
-        body = svc.rollback_strategy_config_web(
+        body = await svc.rollback_strategy_config_web(
             sid,
             from_rev=req.from_rev,
             expected_config_rev=req.expected_config_rev,
             request_id=req_id,
             actor=req.actor,
             note=req.note,
+            confirm_sid=req.confirm_sid,
         )
         idem.store(sid, "rollback", req.request_id, digest=dig, status_code=200, body=body)
         return json_response(body, status_code=200, headers=NO_STORE)

@@ -48,6 +48,7 @@ from qmt_gateway.core.strategy_registry import (
 )
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.winjob import WindowsProcessJob, WinJobError
+from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
@@ -92,6 +93,36 @@ class StrategyProcView:
     backoff_until_mono: float | None = None
     job_protected: bool = False
     stderr_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyCheckResult:
+    """Canonical symbols of a checked config and of the config it replaces."""
+
+    symbols: frozenset[str] = frozenset()
+    # None: the replaced config's entry no longer loads, so its symbols are unknown.
+    previous_symbols: frozenset[str] | None = frozenset()
+
+
+def _last_json_object(text: str) -> dict[str, Any] | None:
+    """Parse the last line of ``text``; anything a strategy printed on import comes before it."""
+    try:
+        obj = json.loads(text.strip().split("\n")[-1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _canonical_symbols(items: Any) -> frozenset[str]:
+    """Codes from ``check`` output. Older configs may hold ``600519.sh``; codes that could never trade are skipped."""
+    out: set[str] = set()
+    for item in items:
+        for raw in item["values"]:
+            try:
+                out.add(normalize_symbol(str(raw))[0])
+            except GatewayError:
+                continue
+    return frozenset(out)
 
 
 @dataclass(slots=True)
@@ -1613,24 +1644,31 @@ class StrategyProcessManager:
         sid: str,
         rev_cfg: StrategyRevConfig,
         *,
+        previous: StrategyRevConfig | None = None,
         strategies_dir: str | None = None,
         timeout_s: float = 15.0,
-    ) -> None:
-        """Run ``qgw-strategy check`` off-loop with 15s timeout and ZERO secrets (ref-only check, §9.8)."""
+    ) -> StrategyCheckResult:
+        """Run ``qgw-strategy check`` off-loop with 15s timeout and ZERO secrets (ref-only check, §9.8).
+
+        ``previous`` is the saved config being replaced; its symbols are read in the same run.
+        """
         if rev_cfg.kind not in ("managed", "external_host"):
-            return
+            return StrategyCheckResult()
         py = self.config.strategy_runner.python.strip() or sys.executable
         argv = [py, "-m", "qgw_strategy", "check", sid]
         if strategies_dir:
             argv.extend(["--strategies-dir", strategies_dir])
         env = self._minimal_check_env()
-        payload = canonical_json(
-            {
-                "type": "config",
-                "env_allowlist": list(rev_cfg.env_passthrough),
-                "config": rev_cfg.to_dict(),
-            }
-        )
+        req: dict[str, Any] = {
+            "type": "config",
+            "env_allowlist": list(rev_cfg.env_passthrough),
+            "config": rev_cfg.to_dict(),
+        }
+        has_previous = previous is not None and previous.entry is not None
+        if previous is not None and has_previous:
+            req["previous_entry"] = previous.entry
+            req["previous_params"] = dict(previous.params)
+        payload = canonical_json(req)
 
         def _run() -> subprocess.CompletedProcess[str]:
             return subprocess.run(
@@ -1654,18 +1692,30 @@ class StrategyProcessManager:
             raise GatewayError(E_INVALID_PARAM, f"strategy config check failed to launch: {exc}") from exc
         if cp.returncode != 0:
             err_msg = (cp.stderr or cp.stdout).strip()
-            detail: Any = err_msg[:400]
-            try:
-                parsed = json.loads(err_msg)
-                if isinstance(parsed, dict) and "error" in parsed:
-                    detail = parsed["error"]
-            except ValueError:
-                pass
+            parsed = _last_json_object(err_msg) or {}
+            detail: Any = parsed.get("error", err_msg[:400])
             raise GatewayError(
                 E_INVALID_PARAM,
                 f"strategy config check failed: {detail}",
-                data={"field": "params", "detail": detail},
+                data={"field": parsed.get("field") or "params", "detail": detail},
             )
+        out = _last_json_object(cp.stdout)
+        try:
+            if out is None:
+                raise ValueError("no JSON result")
+            prev = out["previous_symbols"] if has_previous else []
+            return StrategyCheckResult(
+                symbols=_canonical_symbols(out["symbols"]),
+                previous_symbols=_canonical_symbols(prev) if prev is not None else None,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            # Without the symbols a symbol change would go unnoticed, so do not accept the config.
+            raise GatewayError(
+                E_INVALID_PARAM,
+                f"strategy config check returned unusable output ({type(exc).__name__}); "
+                "is qgw_strategy in the strategy_runner environment up to date?",
+                data={"field": "params"},
+            ) from exc
 
     def has_live_run(self, sid: str) -> bool:
         rt = self._runtimes.get(sid)

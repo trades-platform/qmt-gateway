@@ -138,22 +138,28 @@ class Plain(Strategy):
 '''
 
 
-def test_describe_keeps_declared_enum_order_and_form_metadata(
+def test_describe_keeps_enum_order_and_metadata_and_isolates_broken_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sdir = tmp_path / "strategies"
     sdir.mkdir()
     (sdir / "__init__.py").write_text("", encoding="utf-8")
     (sdir / "form_demo.py").write_text(STRATEGY_SRC, encoding="utf-8")
+    (sdir / "broken.py").write_text("import module_that_does_not_exist\n", encoding="utf-8")
+    (sdir / "exits.py").write_text("raise SystemExit(0)\n", encoding="utf-8")
     for name in [m for m in sys.modules if m == "strategies" or m.startswith("strategies.")]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        entries = describe_strategies(sdir)["strategies"]
+        described = describe_strategies(sdir)
     finally:
         for name in [m for m in sys.modules if m == "strategies" or m.startswith("strategies.")]:
             del sys.modules[name]
 
+    # Files that cannot be loaded are reported without hiding the working ones.
+    assert set(described["errors"]) == {"strategies.broken", "strategies.exits"}
+    assert "module_that_does_not_exist" in described["errors"]["strategies.broken"]
+    entries = described["strategies"]
     assert entries["strategies.form_demo:Grid"]["two_sided_orders"] is True
     assert entries["strategies.form_demo:Plain"]["two_sided_orders"] is False
 

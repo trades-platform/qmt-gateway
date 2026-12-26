@@ -369,7 +369,7 @@ def extract_symbols(schema: Mapping[str, Any], params: Mapping[str, Any]) -> lis
     """Collect security symbols from ``params`` using the ``x-qgw-widget`` markers in its JSON Schema.
 
     Returns ``[{"path": "symbols", "kind": "list", "values": ["600519.SH"]}]``; ``kind`` is ``single`` for
-    ``Symbol`` fields. Unset and empty fields are omitted.
+    ``Symbol`` fields. Omitted fields count with their schema default; empty ones are left out.
     """
     defs = schema.get("$defs", {})
     out: list[dict[str, Any]] = []
@@ -399,7 +399,7 @@ def extract_symbols(schema: Mapping[str, Any], params: Mapping[str, Any]) -> lis
         if isinstance(value, Mapping):
             props = node.get("properties", {})
             for key, sub in props.items():
-                _walk(sub, value.get(key), f"{path}.{key}" if path else key)
+                _walk(sub, value.get(key, sub.get("default")), f"{path}.{key}" if path else key)
             for key in value.keys() - props.keys():
                 _walk(node.get("additionalProperties"), value[key], f"{path}.{key}" if path else str(key))
         elif isinstance(value, (list, tuple)):
@@ -414,6 +414,14 @@ def extract_symbols(schema: Mapping[str, Any], params: Mapping[str, Any]) -> lis
 def params_symbols(params: Params) -> list[dict[str, Any]]:
     """Symbols used by validated ``params``, including those that come from field defaults."""
     return extract_symbols(msgspec.json.schema(type(params)), msgspec.to_builtins(params))
+
+
+def previous_symbols(entry: str, raw_params: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    """Symbols of an already saved config, read without validation; ``None`` when ``entry`` no longer loads."""
+    try:
+        return extract_symbols(msgspec.json.schema(load_strategy_class(entry).Params), raw_params)
+    except (Exception, SystemExit):
+        return None
 
 
 def _check_symbol_lists(params: Params) -> None:
@@ -565,43 +573,57 @@ def _restore_enum_order(schema: dict[str, Any], params_cls: type[Params]) -> Non
     _walk(schema, params_cls)
 
 
+def _describe_module(mod_name: str) -> dict[str, Any]:
+    entries: dict[str, Any] = {}
+    mod = importlib.import_module(mod_name)
+    for name, obj in sorted(inspect.getmembers(mod, inspect.isclass)):
+        if obj.__module__ != mod_name:
+            continue
+        if issubclass(obj, Strategy) and obj is not Strategy and not inspect.isabstract(obj):
+            entry_id = f"{mod_name}:{name}"
+            p_cls = obj.Params
+            schema = msgspec.json.schema(p_cls)
+            _restore_enum_order(schema, p_cls)
+            sfields = sorted(_secret_ref_fields(p_cls))
+            if sfields and isinstance(schema, dict):
+                props = schema.get("properties")
+                if not isinstance(props, dict) and "$defs" in schema:
+                    defs = schema["$defs"]
+                    if isinstance(defs, dict) and p_cls.__name__ in defs:
+                        props = defs[p_cls.__name__].get("properties")
+                if isinstance(props, dict):
+                    for sf in sfields:
+                        if sf in props and isinstance(props[sf], dict):
+                            props[sf]["x-qgw-secret-ref"] = True
+            entries[entry_id] = {
+                "entry": entry_id,
+                "doc": (inspect.getdoc(obj) or "").splitlines()[0] if inspect.getdoc(obj) else "",
+                "secret_ref_fields": sfields,
+                "two_sided_orders": bool(obj.two_sided_orders),
+                "params_schema": schema,
+            }
+    return entries
+
+
 def describe_strategies(strategies_dir: Path | str = "strategies") -> dict[str, Any]:
-    """Discover all ``Strategy`` subclasses under ``strategies/`` and emit JSON Schema without expanding secrets."""
+    """Discover all ``Strategy`` subclasses under ``strategies/`` and emit JSON Schema without expanding secrets.
+
+    A file that cannot be loaded is reported in ``errors`` (module name -> reason) and does not hide the others.
+    """
     sdir = Path(strategies_dir)
     entries: dict[str, Any] = {}
+    errors: dict[str, str] = {}
     if sdir.is_dir():
         for py in sorted(sdir.glob("*.py")):
             if py.name.startswith("_"):
                 continue
             mod_name = f"strategies.{py.stem}"
-            mod = importlib.import_module(mod_name)
-            for name, obj in sorted(inspect.getmembers(mod, inspect.isclass)):
-                if obj.__module__ != mod_name:
-                    continue
-                if issubclass(obj, Strategy) and obj is not Strategy and not inspect.isabstract(obj):
-                    entry_id = f"{mod_name}:{name}"
-                    p_cls = obj.Params
-                    schema = msgspec.json.schema(p_cls)
-                    _restore_enum_order(schema, p_cls)
-                    sfields = sorted(_secret_ref_fields(p_cls))
-                    if sfields and isinstance(schema, dict):
-                        props = schema.get("properties")
-                        if not isinstance(props, dict) and "$defs" in schema:
-                            defs = schema["$defs"]
-                            if isinstance(defs, dict) and p_cls.__name__ in defs:
-                                props = defs[p_cls.__name__].get("properties")
-                        if isinstance(props, dict):
-                            for sf in sfields:
-                                if sf in props and isinstance(props[sf], dict):
-                                    props[sf]["x-qgw-secret-ref"] = True
-                    entries[entry_id] = {
-                        "entry": entry_id,
-                        "doc": (inspect.getdoc(obj) or "").splitlines()[0] if inspect.getdoc(obj) else "",
-                        "secret_ref_fields": sfields,
-                        "two_sided_orders": bool(obj.two_sided_orders),
-                        "params_schema": schema,
-                    }
-    return {"strategies": entries}
+            try:
+                entries.update(_describe_module(mod_name))
+            except (Exception, SystemExit) as exc:
+                first_line = next(iter(str(exc).splitlines()), "")
+                errors[mod_name] = f"{type(exc).__name__}: {first_line}"[:300]
+    return {"strategies": entries, "errors": errors, "strategies_dir": str(sdir.resolve())}
 
 
 __all__ = [
@@ -623,6 +645,7 @@ __all__ = [
     "load_strategy_class",
     "params_symbols",
     "parse_managed_config_json",
+    "previous_symbols",
     "read_stdin_first_line",
     "runtime_config_from_dict",
     "validate_entry_spec",

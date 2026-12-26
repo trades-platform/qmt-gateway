@@ -272,7 +272,11 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 # 1. GET /api/v1/strategy-entries runs `qgw-strategy describe`
                 r_desc = await client.get("/api/v1/strategy-entries", headers=_headers())
                 assert r_desc.status_code == 200
-                assert "strategies.sma_cross:SmaCrossStrategy" in r_desc.text
+                entry = r_desc.json()["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
+                symbol_spec = entry["params_schema"]["$defs"]["SmaCrossParams"]["properties"]["symbol"]
+                assert entry["two_sided_orders"] is False
+                assert (symbol_spec["x-qgw-widget"], symbol_spec["x-qgw-group"]) == ("symbol", "primary")
+                assert r_desc.json()["errors"] == {}
 
                 # 2. Reject illegal entry & disallowed env_passthrough var!
                 bad_entry = {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -17,6 +18,7 @@ from qgw_strategy.config import (
     expand_and_validate_params,
     load_strategy_class,
     params_symbols,
+    previous_symbols,
     validate_entry_spec,
 )
 from qgw_strategy.host import EXIT_CONFIG, EXIT_OK, run_host
@@ -57,7 +59,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    """Offline validation of strategy entry import + ref-only Params (NEVER expands env secrets!)."""
+    """Offline validation of strategy entry import + ref-only Params (NEVER expands env secrets!).
+
+    Optional ``previous_params`` / ``previous_entry`` describe the saved config being replaced: its symbols are
+    returned as ``previous_symbols`` without validating it.
+    """
     _ensure_strategies_root_on_sys_path(args.strategies_dir)
     try:
         if args.config_file:
@@ -67,6 +73,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         obj: Any = json.loads(raw_text)
         if not isinstance(obj, dict):
             raise ConfigValidationError("config must be a JSON object")
+        prev_params = obj.pop("previous_params", None)
+        prev_entry = obj.pop("previous_entry", None)
         check_no_plaintext_secret_key(obj)
         raw_cfg_sub = obj.get("config")
         cfg: dict[str, Any] = raw_cfg_sub if isinstance(raw_cfg_sub, dict) else obj
@@ -74,7 +82,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
         if not isinstance(entry, str):
             raise ConfigValidationError("missing field 'entry'", field="entry")
         validate_entry_spec(entry)
-        cls = load_strategy_class(entry)
+        # Strategy modules may print on import; stdout carries only the JSON result.
+        with contextlib.redirect_stdout(sys.stderr):
+            cls = load_strategy_class(entry)
         allow_a = obj.get("env_allowlist") or []
         allow_b = cfg.get("env_allowlist") or []
         pass_c = cfg.get("env_passthrough") or []
@@ -94,9 +104,13 @@ def _cmd_check(args: argparse.Namespace) -> int:
             env_allowlist=merged_allow,
             expand_secrets=False,
         )
-        print(json.dumps({"ok": True, "entry": entry, "symbols": params_symbols(params)}, ensure_ascii=False))
+        out: dict[str, Any] = {"ok": True, "entry": entry, "symbols": params_symbols(params)}
+        if isinstance(prev_params, dict):
+            with contextlib.redirect_stdout(sys.stderr):
+                out["previous_symbols"] = previous_symbols(prev_entry or entry, prev_params)
+        print(json.dumps(out, ensure_ascii=False))
         return EXIT_OK
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         err: dict[str, Any] = {"ok": False, "error": str(exc)}
         if isinstance(exc, ConfigValidationError) and exc.field is not None:
             err["field"] = exc.field
@@ -108,7 +122,8 @@ def _cmd_describe(args: argparse.Namespace) -> int:
     """Emit JSON Schema of all available ``strategies.<mod>:<Class>`` entries without expanding secrets."""
     sdir = Path(args.strategies_dir)
     _ensure_strategies_root_on_sys_path(sdir)
-    info = describe_strategies(sdir)
+    with contextlib.redirect_stdout(sys.stderr):
+        info = describe_strategies(sdir)
     print(json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True))
     return EXIT_OK
 

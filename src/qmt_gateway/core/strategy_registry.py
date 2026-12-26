@@ -41,7 +41,7 @@ from qmt_gateway.core.cancel_jobs import enqueue_cancel_job, format_switch_barri
 from qmt_gateway.core.credit_snapshot import DEFAULT_R_MIN_BP, compute_credit_capacity_e4
 from qmt_gateway.domain.broker_tag import parse_tag
 from qmt_gateway.domain.enums import FeeClass, OrderBiz
-from qmt_gateway.domain.symbols import fee_class
+from qmt_gateway.domain.symbols import fee_class, normalize_symbol
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database, UnitOfWork
@@ -565,6 +565,20 @@ class StrategyInitialAllocation:
         }
 
 
+def canonical_holding_symbol(raw: Any, account_id: str) -> str:
+    """Return ``raw`` if it is a canonical ``600519.SH`` style code; never rewrites what the operator entered."""
+    try:
+        if isinstance(raw, str) and raw.isascii() and normalize_symbol(raw)[0] == raw:
+            return raw
+    except GatewayError:
+        pass
+    raise GatewayError(
+        E_INVALID_PARAM,
+        f"invalid holding symbol {raw!r} for {account_id}: expected 6 digits with .SH or .SZ, e.g. 600519.SH",
+        data={"field": "initial_allocations.holdings", "account_id": account_id, "symbol": raw},
+    )
+
+
 def validate_fee_params(
     *,
     commission_ppm: int,
@@ -931,7 +945,9 @@ def validate_strategy_rev_config(
         if rev.mode not in VALID_MODES:
             raise GatewayError(E_INVALID_PARAM, "mode must be live, paper, or observe", data={"field": "mode"})
         if rev.on_start_orders not in VALID_ON_START_ORDERS:
-            raise GatewayError(E_INVALID_PARAM, "on_start_orders must be cancel or adopt")
+            raise GatewayError(
+                E_INVALID_PARAM, "on_start_orders must be cancel or adopt", data={"field": "on_start_orders"}
+            )
         if rev.stop_orders not in VALID_STOP_ORDERS:
             raise GatewayError(E_INVALID_PARAM, "stop_orders must be cancel or leave")
         allow_set = set(env_allowlist)
@@ -1841,11 +1857,11 @@ class StrategyRegistry:
             seen_syms: set[str] = set()
             norm_holdings: list[StrategyInitialHolding] = []
             for h in item.holdings:
-                sym = h.symbol.strip().upper()
-                if not sym or sym in seen_syms:
+                sym = canonical_holding_symbol(h.symbol, acc)
+                if sym in seen_syms:
                     raise GatewayError(
                         E_INVALID_PARAM,
-                        f"invalid or duplicate holding symbol {sym!r} for {acc}",
+                        f"duplicate holding symbol {sym!r} for {acc}",
                         data={"field": "initial_allocations.holdings", "account_id": acc},
                     )
                 if h.qty <= 0 or h.sellable_qty < 0 or h.sellable_qty > h.qty:
@@ -2267,6 +2283,15 @@ class StrategyRegistry:
             self.stage_publish(uow)
         return new_rev
 
+    def load_revision(self, sid: str, rev: int) -> StrategyRevConfig:
+        row = self.db.conn.execute(
+            "SELECT kind, config_json FROM strategy_config_revs WHERE sid = ? AND rev = ?",
+            (sid, rev),
+        ).fetchone()
+        if row is None:
+            raise GatewayError(E_NOT_FOUND, f"revision {rev} of strategy {sid} not found")
+        return StrategyRevConfig.from_json(str(row["config_json"]), expected_kind=str(row["kind"]))
+
     def rollback_revision(
         self,
         sid: str,
@@ -2279,13 +2304,7 @@ class StrategyRegistry:
     ) -> int:
         """Rollback creates a NEW immutable revision copied from ``from_rev`` (history is never rewritten, §9.3)."""
         self._require_writable()
-        row = self.db.conn.execute(
-            "SELECT kind, config_json FROM strategy_config_revs WHERE sid = ? AND rev = ?",
-            (sid, from_rev),
-        ).fetchone()
-        if row is None:
-            raise GatewayError(E_NOT_FOUND, f"revision {from_rev} of strategy {sid} not found")
-        rev_cfg = StrategyRevConfig.from_json(str(row["config_json"]), expected_kind=str(row["kind"]))
+        rev_cfg = self.load_revision(sid, from_rev)
         new_rev = expected_config_rev + 1
         return self.save_config_revision(
             sid,
