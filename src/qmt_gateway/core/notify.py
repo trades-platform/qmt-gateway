@@ -159,12 +159,18 @@ class OpsNotifier:
             self.dropped_count += 1
 
     def on_alert(self, rec: AlertRecord) -> None:
-        """``AlertSink`` hook: non-blocking level filter + 5-min per-code dedup + bounded enqueue."""
+        """``AlertSink`` hook: non-blocking level filter + 5-min per-code dedup + bounded enqueue.
+
+        Records with ``notify=True`` skip the filter and the dedup (state changes such as "recovered").
+        """
         if self._closed or not self.alerts_cfg.webhooks:
             return
         rec_rank = _LEVEL_RANK.get(rec.level.upper(), 20)
         now_m = self._clock.mono()
         for idx, wh in enumerate(self.alerts_cfg.webhooks):
+            if rec.notify:
+                self._enqueue(wh, format_webhook_payload(wh.type, rec))
+                continue
             min_rank = _LEVEL_RANK.get(wh.min_level.upper(), 40)
             if rec_rank < min_rank:
                 continue

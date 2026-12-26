@@ -21,6 +21,7 @@ class AlertRecord:
     level: str
     msg: str
     data: dict[str, Any] | None = None
+    notify: bool = False  # always push to webhooks, bypassing their level filter and cooldown
 
 
 class AlertSink:
@@ -49,7 +50,9 @@ class AlertSink:
         level: str = "WARNING",
         msg: str = "",
         data: dict[str, Any] | None = None,
+        notify: bool = False,
     ) -> AlertRecord:
+        """``notify=True`` is for rare state changes the user must see; the caller is responsible for not repeating."""
         red = self._redactor
         if red:
             msg = red.redact_text(msg)
@@ -61,6 +64,7 @@ class AlertSink:
             level=level,
             msg=msg,
             data=dict(data) if data is not None else None,
+            notify=notify,
         )
         self._recent.append(rec)
         lvl = getattr(logging, level.upper(), logging.WARNING)

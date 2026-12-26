@@ -38,6 +38,7 @@ from qmt_gateway.web.views import (
     CleanupResp,
     DebtsResp,
     HealthView,
+    QuoteFallbackView,
     debt_to_view,
     hb_to_view,
     mask_broker_account,
@@ -84,6 +85,7 @@ def build_shell_router(
 
     async def get_health(_request: Request) -> Response:
         h = svc.health()
+        fb = svc.quote_fallback_status()
         recent = [
             AlertView(ts_us=a.ts_us, code=a.code, level=a.level, msg=a.msg, data=a.data)
             for a in reversed(h.recent_alerts[-20:])
@@ -100,6 +102,13 @@ def build_shell_router(
             unknown_orders=h.unknown_orders,
             recent_alerts=recent,
             server_us=svc.now_us(),
+            quote_fallback=QuoteFallbackView(
+                mode=fb.mode,
+                state=fb.state,
+                trade_blocked=fb.trade_blocked,
+                since_us=fb.since_us,
+                source_health=fb.source_health,
+            ),
         )
         return json_response(view, status_code=200)
 

@@ -30,6 +30,7 @@ from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
+from qmt_gateway.core.quote_fallback import FallbackQuoteController
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
@@ -40,6 +41,7 @@ from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.core.system_settings import SystemSettingsStore
 from qmt_gateway.core.takeover import TakeoverRegistry
+from qmt_gateway.core.tickflow import TickflowSource
 from qmt_gateway.core.winjob import set_windows_anti_sleep
 from qmt_gateway.domain.accounts import AccountRouter
 from qmt_gateway.redaction import (
@@ -287,6 +289,19 @@ class GatewayApp:
                 agent_subs_updater=self.agents.update_agent_quote_subs,
                 agent_caps_getter=self.agents.agent_caps,
             )
+            self.quote_fallback = FallbackQuoteController(
+                self.quotes,
+                self.calendar,
+                self.alerts,
+                source_factory=lambda c, key: TickflowSource.create(
+                    c.base_url, key, timeout_s=c.request_timeout_ms / 1000.0, batch_size=c.batch_size
+                ),
+                is_agent_ready=self.agents.is_agent_ready,
+                clock=self.clock,
+            )
+            self.oms.bind_trade_block(self.quote_fallback.trade_block)
+            self.quote_fallback.apply_settings(self.system_settings.get_tickflow_fallback())
+            self.system_settings.on_tickflow_fallback_updated(self.quote_fallback.apply_settings)
             self.refdata = RefDataHub(
                 rpc_caller=self.agents.call_agent,
                 source_selector=self.quotes.require_source_agent,
@@ -624,6 +639,7 @@ class GatewayApp:
                     ("agents.tick", self.agents.tick),
                     ("reconciler.tick", self.reconciler.tick),
                     ("quotes.tick", self.quotes.tick),
+                    ("quote_fallback.tick", self.quote_fallback.tick),
                     ("calendar.tick", self.calendar.tick),
                     ("takeover.tick", self.takeover.tick),
                     ("cancel_jobs.tick", self.cancel_jobs.tick),
@@ -676,6 +692,7 @@ class GatewayApp:
             set_windows_anti_sleep(False)
 
         for comp_name, coro in (
+            ("quote_fallback", self.quote_fallback.shutdown()),
             ("quotes", self.quotes.shutdown()),
             ("reconciler", self.reconciler.shutdown()),
             ("agents", self.agents.shutdown()),

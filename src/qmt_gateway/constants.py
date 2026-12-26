@@ -288,11 +288,14 @@ NB_SCHEMES: frozenset[str] = frozenset({"unix", "npipe", "tcp", "ws", "tls", "ws
 
 E_DUPLICATE_SESSION: str = "E_DUPLICATE_SESSION"
 E_SESSION_QUARANTINED: str = "E_SESSION_QUARANTINED"
+# Gateway-only: live orders refused while a standby quote source is active (the Agent never sees it).
+E_RISK_QUOTE_STANDBY: str = "E_RISK_QUOTE_STANDBY"
 
 # Separate table (never merged into ERROR_CODE_NUMBERS); GatewayError.numeric_code consults it second.
 NB_ERROR_CODE_NUMBERS: dict[str, int] = {
     E_DUPLICATE_SESSION: 1017,
     E_SESSION_QUARANTINED: 1018,
+    E_RISK_QUOTE_STANDBY: 4020,
 }
 
 # Journal states (Agent DispatchJournal)

@@ -1116,6 +1116,7 @@ on_register(new) 且 agent_id 已有 ACTIVE 会话 old：
 |---|---|:-:|---|
 | `E_DUPLICATE_SESSION` | 1017 | 是（退避） | 同一 `strategy_id` 的另一实例存活（`duplicate_session: reject` 存活探测成功），或该策略已有探测进行中的握手（§20.10） |
 | `E_SESSION_QUARANTINED` | 1018 | 是（按 `e.data.retry_after_ms`） | 会话翻动隔离中：`flap.window_s` 内取代次数达到上限（§20.10） |
+| `E_RISK_QUOTE_STANDBY` | 4020 | 是（切回 QMT 后） | 备用行情期间拒绝实盘下单（瞬时，不落库；Web 返回 409）；仅 Gateway 产生，不在 Agent 常量表中 |
 
 `GatewayError.numeric_code` 的查找顺序固定：先查共享表 `ERROR_CODE_NUMBERS`，未命中再查 `NB_ERROR_CODE_NUMBERS`，仍未命中取 `1099`。因此 `GatewayError("E_DUPLICATE_SESSION").numeric_code == 1017`，而既有码的数值与 Agent 侧完全不变。北向错误一律为 `e={code, msg, data}`，`data` 的形状按错误码固定（§20.9 错误数据表）。
 
@@ -2128,7 +2129,7 @@ CREATE TABLE system_secrets (              -- 系统设置的密钥（明文）�
 ) WITHOUT ROWID;
 ```
 
-**系统设置接口**：`GET`/`PUT /api/v1/system-settings/{section}`，当前 section 为 `quote_fallback.tickflow`。`GET` 只返回 `has_api_key` 与掩码。`PUT` 提交完整 `config` 与 `expected_version`（无记录时为 0，过期返回 `409`）；`api_key` 留空表示保留原值，清除须显式传 `clear_api_key=true`；更换 `base_url` 的主机或端口时必须重新输入 `api_key`，否则返回 `422`。
+**系统设置接口**：`GET`/`PUT /api/v1/system-settings/{section}`，当前 section 为 `quote_fallback.tickflow`。`GET` 只返回 `has_api_key` 与掩码。`PUT` 提交完整 `config` 与 `expected_version`（无记录时为 0，过期返回 `409`）；`api_key` 留空表示保留原值，清除须显式传 `clear_api_key=true`；更换 `base_url` 的主机或端口时必须重新输入 `api_key`，否则返回 `422`。备用行情生效期间停用须带 `confirm_disable_active=true`，否则返回 `409`。`GET .../status` 返回备用行情状态；`POST .../test` 用表单值（留空则用已存值）测试连接，不保存、不改变状态，间隔至少 3 秒。
 
 ### 7.3 订单状态机（图 5）
 
@@ -2727,6 +2728,13 @@ def apply_delta(self, old: Order | None, new: Order) -> None:   # after_commit_s
 ---
 
 ## 9. 行情：Level-1 LVC 与订阅聚合（QuoteHub）
+
+* **备用行情（TickFlow，冷备）**：`core/quote_fallback.py` 的 `FallbackQuoteController` 由 100 ms Ticker 驱动，QMT 正常时不向 TickFlow 发任何请求。参数在 Web 系统设置中维护，保存即生效。
+  * **切入**：下单时段内全部行情源 Agent 不就绪且无推送超过 `link_down_debounce_ms`；或连续竞价时段推送停更超过 `stall_timeout_ms`，依次尝试切换到另一就绪 Agent、重新订阅，最后用 TickFlow 对照，确认 QMT 漏掉成交才切入。备用源无法确认时只通知，不切换。Gateway 启动后 60 秒内未见过就绪 Agent 时不切入。
+  * **切回**：QMT 就绪，且探测数据不落后于备用源（停更型还须越过停更时的时间水位），稳定 `recover_stable_ms` 后先取 QMT 快照再整体切回。
+  * **下单**：备用期间 `OMS.place_order` 在落库前以 `E_RISK_QUOTE_STANDBY` 拒绝一切实盘委托；撤单、纸盘和观察模式不受影响。备用源自身故障不解除限制。
+  * **通知**：`QUOTE_FALLBACK_ACTIVATED`、`QUOTE_FALLBACK_RECOVERED`、`QUOTE_FALLBACK_FAULT`、`QUOTE_FALLBACK_SOURCE_OK`、`QUOTE_FALLBACK_DISABLED`、`QUOTE_PRIMARY_STALL_SUSPECTED` 以 `notify=True` 发出，绕过 webhook 的级别过滤与冷却。
+  * **字段**：无五档权限、五档缺失或过期时买卖盘为空数组；TickFlow 成交量单位未核实，`volume` 恒为空。
 
 * **级别**：本期只实现 `LEVEL_1`。所有行情入口（订阅、退订、快照、流）带 `level: QuoteLevel = LEVEL_1` 参数；传入 `LEVEL_2` 立即返回 `E_UNSUPPORTED_QUOTE_LEVEL`（不触达 Agent）。`QuoteSnapshot` DTO 带 `level` 字段并预留 Level-2 扩展字段位（§12.6）。
 * **LVC**：`lvc: dict[symbol, LvcEntry{q: QuoteSnapshot, updated_us, stale}]`；Agent `quote` 批帧逐行（§12.6 固定布局 `f=1`）解码、float→e4 转换、O(1) 更新。

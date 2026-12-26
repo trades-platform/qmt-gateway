@@ -27,6 +27,7 @@ from qmt_gateway.constants import (
     E_QMT_CANCEL_FAILED,
     E_QMT_EXCEPTION,
     E_RISK_CANCEL_RATE,
+    E_RISK_QUOTE_STANDBY,
     JOURNAL_DISPATCHING,
     JOURNAL_DONE_ERR,
     JOURNAL_DONE_OK,
@@ -39,6 +40,7 @@ from qmt_gateway.domain.enums import CancelState, OrderBiz, OrderState
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import ObsKey
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.northbound.errors import body_from_exception
 from qmt_gateway.protocol.codec import CODEC_JSON, encode_envelope
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO, DispatchStatusDTO
 from qmt_gateway.protocol.envelope import ErrorBody
@@ -1237,6 +1239,38 @@ async def test_concurrent_position_refreshes_share_one_agent_request(tmp_path: P
         clock.advance_ms(5)
         again = await svc.get_positions(ctx, ACCOUNT, max_age_ms=0)
         assert again == [] and len(cli.positions_reqs) == baseline + 2
+    finally:
+        cli.close()
+        await svc.stop()
+
+
+async def test_standby_quotes_refuse_live_orders_without_side_effects_but_allow_cancels(tmp_path: Path) -> None:
+    clock = FakeClock(now_us=T0_US)
+    svc = await _start(tmp_path / "standby.db", clock)
+    app = svc._app
+    cli = await connect_ready_agent(svc)
+    try:
+        ctx = _sctx("alpha", [STOCK, CREDIT])
+        uid = await _accepted(svc, ctx, _cmd("alpha", "c1"), sysid="S1")
+        actions = app.db.conn.execute("SELECT * FROM account_daily_actions").fetchall()
+
+        app.quote_fallback._activate("link_down")
+        for account in (STOCK, CREDIT):
+            with pytest.raises(GatewayError) as ei:
+                await svc.place_order(ctx, _cmd("alpha", "c2", account))
+            assert ei.value.code == E_RISK_QUOTE_STANDBY and ei.value.numeric_code == 4020
+        assert body_from_exception(ei.value).code == E_RISK_QUOTE_STANDBY  # not collapsed for strategies
+        # Transient refusal: no order row, no quota use, no consecutive-reject count towards the breaker.
+        assert app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 1
+        assert app.db.conn.execute("SELECT * FROM account_daily_actions").fetchall() == actions
+        assert app.db.conn.execute("SELECT SUM(consecutive) FROM strategy_breaker").fetchone()[0] == 0
+        assert (await svc.place_order(ctx, _cmd("alpha", "c1"))).duplicate is True
+
+        await svc.cancel_order(ctx, STOCK, order_uid=uid)
+        await wait_until(lambda: len(_cancel_keys(cli)) == 1)
+
+        app.quote_fallback._leave_standby(None, [])
+        assert (await svc.place_order(ctx, _cmd("alpha", "c2"))).duplicate is False
     finally:
         cli.close()
         await svc.stop()

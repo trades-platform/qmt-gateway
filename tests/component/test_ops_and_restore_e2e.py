@@ -119,6 +119,9 @@ def test_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: Path) 
         sink.emit("E_FAIL", level="ERROR", msg="duplicate within 5m")
         clock.advance(301.0)
         sink.emit("E_FAIL", level="ERROR", msg="after cooldown")
+        # State changes the user must see skip both the level filter and the cooldown.
+        sink.emit("RECOVERED", level="INFO", msg="first", notify=True)
+        sink.emit("RECOVERED", level="INFO", msg="second", notify=True)
 
         # 3. 09:00 trading-day self-check (bypass min_level as dead-man's switch) + 60s disk guard
         notifier.tick()
@@ -126,15 +129,16 @@ def test_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: Path) 
         notifier.tick()
 
         deadline = time.monotonic() + 3.0
-        while len(sent) < 4 and time.monotonic() < deadline:
+        while len(sent) < 6 and time.monotonic() < deadline:
             time.sleep(0.02)
 
         codes = [p["code"] for _u, p in sent]
+        assert codes.count("RECOVERED") == 2
         assert codes.count("E_FAIL") == 2  # deduped the duplicate!
         assert "TEST_INFO" not in codes
         assert codes.count("DAILY_SELFCHECK") == 1
         assert codes.count("LOW_DISK_SPACE") == 1
-        assert notifier.stats()["sent"] == 4
+        assert notifier.stats()["sent"] == 6
     finally:
         notifier.close(wait=True)
 

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import math
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -340,6 +340,10 @@ class QuoteHub:
         self.source_epoch: int = 0
         self._standby_source: str | None = None
         self._qmt_writer_id: str | None = None
+        # Last pushed quote per QMT Agent (kept while standby owns the LVC): push health is judged from pushes only,
+        # because pulled refreshes would hide a dead push stream.
+        self._pushed: dict[str, dict[str, QuoteSnapshot]] = {}
+        self._push_progress_mono: dict[str, float] = {}
         self._rpc_caller: AgentQuoteCaller | None = None
         self._is_agent_ready: ReadyCheck | None = None
         self._agent_subs_getter: ActiveSubsGetter | None = None
@@ -542,6 +546,78 @@ class QuoteHub:
         if src is not None and (demoted is not None or self._desired_symbols() - self._confirmed_upstream):
             self._spawn(self._resync_after_standby(src, demoted), name="quote-standby-resync")
 
+    def standby_symbols(self, limit: int) -> tuple[list[str], int]:
+        """Symbols worth polling, strategy-held ones first, capped at ``limit``; also returns the uncapped count."""
+
+        def rank(sym: str) -> tuple[int, str]:
+            owners = self._sub_owners.get(sym, set())
+            if any(o.startswith("strategy:") for o in owners):
+                return 0, sym
+            return (1 if "config" in owners else 2), sym
+
+        desired = sorted(self._desired_symbols(), key=rank)
+        return desired[:limit], len(desired)
+
+    def last_pushed(self, agent_id: str) -> dict[str, QuoteSnapshot]:
+        return self._pushed.get(agent_id, {})
+
+    def push_progress_mono(self, agent_id: str) -> float | None:
+        """Monotonic time at which a push of ``agent_id`` last advanced some symbol's exchange timestamp."""
+        return self._push_progress_mono.get(agent_id)
+
+    async def pull_ticks(self, agent_id: str, symbols: list[str]) -> list[list[Any]] | None:
+        """Raw ``f=1`` rows straight from ``agent_id`` without touching the LVC; ``None`` if it cannot serve them."""
+        if self._rpc_caller is None or "get_full_tick" not in self._caps_for(agent_id):
+            return None
+        rows: list[list[Any]] = []
+        for i in range(0, len(symbols), 500):
+            raw = await self._rpc_caller(agent_id, "get_full_tick", {"symbols": symbols[i : i + 500]})
+            dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
+            if dto.f != QUOTE_ROW_FORMAT_V1:
+                return None
+            rows.extend(dto.rows or [])
+        return rows
+
+    async def switch_away_from(self, agent_id: str, *, exclude: Collection[str] = ()) -> str | None:
+        """Fail over from a connected but silent source; returns the new source or ``None`` if there is no other."""
+        async with self._sync_lock:
+            ready = self._is_agent_ready
+            if ready is None or self.active_source_agent_id != agent_id:
+                return None
+            target = next(
+                (a for a in self.config.source_agents if a != agent_id and a not in exclude and ready(a)), None
+            )
+            if target is None:
+                return None
+            self._set_active_source(target)
+            if self._standby_source is None:
+                self._mark_lvc_stale()
+            self.alerts.emit(
+                "QUOTE_SOURCE_FAILOVER",
+                msg=f"quote source switched {agent_id} -> {target} (no quote progress)",
+                data={"old": agent_id, "new": target},
+            )
+            await self._try_sync_locked(target)
+            await self._cleanup_demoted_source(agent_id)
+            return target
+
+    async def resubscribe(self, agent_id: str) -> None:
+        """Drop and re-create the upstream subscriptions of the active source to revive a dead push stream."""
+        async with self._sync_lock:
+            if self._rpc_caller is None or self.active_source_agent_id != agent_id:
+                return
+            if self.config.sub_mode == "whole_market":
+                self._remote_whole_filter.pop(agent_id, None)
+            elif self._agent_subs_getter is not None:
+                reported = sorted(self._agent_subs_getter(agent_id)[0])
+                for i in range(0, len(reported), 500):
+                    chunk = reported[i : i + 500]
+                    await self._rpc_caller(agent_id, "unsubscribe_quote", {"symbols": chunk})
+                    if self._agent_subs_updater is not None:
+                        self._agent_subs_updater(agent_id, removed=chunk)
+            self._invalidate_confirmed()
+            await self._sync_after_ready_locked(agent_id)
+
     async def _resync_after_standby(self, agent_id: str, demoted: str | None) -> None:
         async with self._sync_lock:
             await self._try_sync_locked(agent_id)
@@ -633,6 +709,12 @@ class QuoteHub:
             snap = decode_quote_row_v1(row, recv_us)
             if snap is None:
                 continue
+            if not pulled:
+                pushed = self._pushed.setdefault(agent_id, {})
+                prev = pushed.get(snap.symbol)
+                if prev is None or snap.exch_ts_ms > prev.exch_ts_ms:
+                    pushed[snap.symbol] = snap
+                    self._push_progress_mono[agent_id] = self._clock.mono()
             cur = self.lvc.get(snap.symbol)
             if not is_writer:
                 ingested[snap.symbol] = cur.quote if cur is not None else snap

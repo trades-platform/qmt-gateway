@@ -8,6 +8,7 @@ from qmt_agent import constants as agent_const
 from qmt_gateway import constants as gw_const
 from qmt_gateway.constants import (
     E_DUPLICATE_SESSION,
+    E_RISK_QUOTE_STANDBY,
     E_SESSION_QUARANTINED,
     ERROR_CODE_NUMBERS,
     NB_ERROR_CODE_NUMBERS,
@@ -104,13 +105,18 @@ def test_protocol_constants_parity() -> None:
 
 @pytest.mark.contract
 def test_northbound_error_table_is_separate_and_disjoint() -> None:
-    assert NB_ERROR_CODE_NUMBERS == {E_DUPLICATE_SESSION: 1017, E_SESSION_QUARANTINED: 1018}
+    assert NB_ERROR_CODE_NUMBERS == {
+        E_DUPLICATE_SESSION: 1017,
+        E_SESSION_QUARANTINED: 1018,
+        E_RISK_QUOTE_STANDBY: 4020,
+    }
     assert not set(NB_ERROR_CODE_NUMBERS) & set(ERROR_CODE_NUMBERS)
     assert not set(NB_ERROR_CODE_NUMBERS.values()) & set(ERROR_CODE_NUMBERS.values())
     # New northbound names stay out of the T-CON-08 Gateway<->Agent parity list and out of qmt_agent.
     nb_names = (
         "E_DUPLICATE_SESSION",
         "E_SESSION_QUARANTINED",
+        "E_RISK_QUOTE_STANDBY",
         "NB_ERROR_CODE_NUMBERS",
         "MSG_CHALLENGE",
         "MSG_HELLO",
