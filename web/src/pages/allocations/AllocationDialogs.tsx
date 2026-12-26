@@ -77,8 +77,21 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   corp_action: "公司行为分配",
   settle_order: "未决订单人工核销",
   reconcile: "触发账户全量对账",
-  update_config: "修改担保比 / 告警阈值",
+  update_config: "分账设置",
 };
+
+const SELF_TRADE_OPTIONS: readonly { value: string; label: string; hint: string }[] = [
+  {
+    value: "reject_any",
+    label: "禁止任何反向委托（默认）",
+    hint: "同一代码只要有反向挂单，新委托就会被拒绝，包括同一策略自己的挂单。网格等双向挂单策略无法运行。",
+  },
+  {
+    value: "reject_crossable",
+    label: "仅禁止可能成交的反向委托",
+    hint: "只拒绝买价不低于卖价，或任一方为市价单的反向委托。买单和卖单可以同时挂着。",
+  },
+];
 
 export function AllocActionDialog({
   accountId,
@@ -102,6 +115,7 @@ export function AllocActionDialog({
   // Unified STOCK + CREDIT account-level enable state (0 members; allocations happen in 新建策略 / 划拨)
   const [rMinPct, setRMinPct] = useState(bpToPctInput(initThresholds.r_min_bp));
   const [warnPct, setWarnPct] = useState(bpToPctInput(initThresholds.warn_bp));
+  const [selfTrade, setSelfTrade] = useState(String(alloc?.config?.self_trade ?? "reject_any"));
   const [dueWarnDays, setDueWarnDays] = useState(String(initThresholds.due_warn_days));
   const [precheckRes, setPrecheckRes] = useState<AllocPrecheckResp | null>(initialPrecheck);
   const [prechecking, setPrechecking] = useState(false);
@@ -214,8 +228,8 @@ export function AllocActionDialog({
   const creditRMinValid =
     !isCreditAcc ||
     (parsedRMinBp !== null && parsedRMinBp >= 11000 && parsedRMinBp <= 100000);
-  const updateConfigValid =
-    kind !== "update_config" ||
+  const creditThresholdsValid =
+    !isCreditAcc ||
     (parsedRMinBp !== null &&
       parsedRMinBp >= 11000 &&
       parsedRMinBp <= 100000 &&
@@ -225,6 +239,8 @@ export function AllocActionDialog({
       Number.isInteger(parsedDueDays) &&
       parsedDueDays >= 0 &&
       parsedDueDays <= 365);
+  // 服务端会用默认值补齐缺少的项，所以拿不到现有设置时不能提交
+  const updateConfigValid = kind !== "update_config" || (creditThresholdsValid && Boolean(alloc?.config));
 
   function buildEnableConfig(): Record<string, unknown> {
     if (!isCreditAcc || parsedRMinBp === null) return {};
@@ -327,11 +343,14 @@ export function AllocActionDialog({
           expected_alloc_config_rev: alloc?.config_rev ?? 1,
           config: {
             ...curCfg,
-            credit: {
-              r_min_bp: parsedRMinBp ?? 15000,
-              warn_bp: parsedWarnBp ?? 16000,
-              due_warn_days: parsedDueDays,
-            },
+            self_trade: selfTrade,
+            ...(isCreditAcc && {
+              credit: {
+                r_min_bp: parsedRMinBp ?? 15000,
+                warn_bp: parsedWarnBp ?? 16000,
+                due_warn_days: parsedDueDays,
+              },
+            }),
           },
           actor,
           note: note.trim() || null,
@@ -607,6 +626,21 @@ export function AllocActionDialog({
           )}
 
           {kind === "update_config" && (
+            <label className="b10-field">
+              <span>同一代码的反向委托（防自成交）</span>
+              <select value={selfTrade} onChange={(e) => setSelfTrade(e.target.value)}>
+                {SELF_TRADE_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <span className="b10-hint">{SELF_TRADE_OPTIONS.find((o) => o.value === selfTrade)?.hint}</span>
+              <span className="b10-hint">对该账户的所有策略生效，保存后立即执行；不影响已有挂单。</span>
+            </label>
+          )}
+
+          {kind === "update_config" && isCreditAcc && (
             <>
               <div className="b10-grid-2">
                 <label className="b10-field">
@@ -645,7 +679,7 @@ export function AllocActionDialog({
                   />
                 </label>
               </div>
-              {!updateConfigValid && (
+              {!creditThresholdsValid && (
                 <span className="b10-hint warn">请确保 110% ≤ 最低维持担保比例 ≤ 预警担保比例 ≤ 1000%，天数在 0–365。</span>
               )}
             </>

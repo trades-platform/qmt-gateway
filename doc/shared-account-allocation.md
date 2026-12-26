@@ -76,7 +76,7 @@ calendar:
 |---|---|---|---|
 | 是否共享 | `alloc_accounts.state` | 无记录或 `DISABLED` = 不共享 | `members_version` |
 | 成员（owner） | `alloc_owners` | — | `members_version` |
-| 自成交模式 `self_trade` | `alloc_config_revs` | `reject_any`（可选 `reject_crossable`，禁止 `off`） | `config_rev` |
+| 自成交模式 `self_trade` | `alloc_config_revs` | `reject_any`（可选 `reject_crossable`，禁止 `off`；普通股与两融账户均在 Web「分账设置」中修改） | `config_rev` |
 | `drift_confirm_runs`、`cash_drift_tolerance_e4` | `alloc_config_revs` | 2、500000（¥50） | `config_rev` |
 | `snapshot_refresh_s`、`snapshot_max_age_s` | `alloc_config_revs` | 60、180 | `config_rev` |
 | `workbench` | `alloc_config_revs` | `forbid`（MVP 唯一取值） | `config_rev` |

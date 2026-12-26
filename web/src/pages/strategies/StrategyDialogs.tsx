@@ -25,6 +25,7 @@ import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
+import { AllocActionDialog } from "../allocations/AllocationDialogs";
 import {
   fmtE4OrPending,
   precheckItemLabel,
@@ -55,6 +56,13 @@ import {
   topLevelSymbols,
   validateParamsAgainstSchema,
 } from "./helpers";
+import {
+  holdingsToBringIn,
+  selfTradeConflicts,
+  suggestIdentity,
+  unassignedHoldings,
+  type HoldingRow,
+} from "./linkage";
 import { SymbolInput } from "./paramWidgets";
 import { ParamsFields, ParamsForm } from "./ParamsForm";
 import type { StrategyEntriesState } from "./strategyEntries";
@@ -343,6 +351,10 @@ const EMPTY_INIT_ALLOC_DRAFT: InitAccountAllocDraft = {
   holdings: [],
 };
 
+function describeRow(r: HoldingRow): string {
+  return `${r.symbol} ${fmtInt(Number(r.qty))} 股（可卖 ${fmtInt(Number(r.sellableQty))}）`;
+}
+
 /** 位于折叠的「高级设置」中的字段；服务端报错时自动展开。 */
 const ADVANCED_FIELDS = new Set([
   "on_start_orders",
@@ -367,6 +379,7 @@ export function StrategyConfigDialog({
   entriesState,
   onReloadEntries,
   availableAccounts,
+  existingSids = [],
   initialSharedAllocs,
   initialAllocPrechecks,
   onClose,
@@ -377,6 +390,8 @@ export function StrategyConfigDialog({
   entriesState: StrategyEntriesState;
   onReloadEntries: () => void;
   availableAccounts: string[];
+  /** 已有策略 ID（含已归档），用于避免建议重名 */
+  existingSids?: readonly string[];
   initialSharedAllocs?: Record<string, AccountAllocationsResp>;
   initialAllocPrechecks?: Record<string, AllocPrecheckResp>;
   onClose: () => void;
@@ -384,8 +399,9 @@ export function StrategyConfigDialog({
 }): ReactNode {
   const cur = (existing?.current_config ?? {}) as Record<string, unknown>;
   const { entries } = entriesState;
-  const [sid, setSid] = useState(existing?.sid ?? "");
-  const [displayName, setDisplayName] = useState(existing?.display_name ?? "");
+  // null 表示用户没有改过，跟随建议值
+  const [sidInput, setSidInput] = useState<string | null>(existing?.sid ?? null);
+  const [displayNameInput, setDisplayNameInput] = useState<string | null>(null);
   const [kind, setKind] = useState<string>(String(cur.kind ?? "managed"));
   const [runMode, setRunMode] = useState<string>(String(cur.mode ?? "paper"));
   const [entry, setEntry] = useState<string>(String(cur.entry ?? entries[0]?.entry ?? ""));
@@ -449,6 +465,7 @@ export function StrategyConfigDialog({
   const [precheckingAcc, setPrecheckingAcc] = useState<string | null>(null);
   const [reconcilingAcc, setReconcilingAcc] = useState<string | null>(null);
   const [reconcileHintByAcc, setReconcileHintByAcc] = useState<Record<string, boolean>>({});
+  const [allocSettingsAcc, setAllocSettingsAcc] = useState<string | null>(null);
   const [allocErrByAcc, setAllocErrByAcc] = useState<Record<string, string | null>>({});
   const fetchedAccsRef = useRef<Set<string>>(new Set(Object.keys(initialSharedAllocs ?? {})));
 
@@ -465,12 +482,14 @@ export function StrategyConfigDialog({
       .filter((acc) => acc.length > 0 && !fetchedAccsRef.current.has(acc));
     if (missing.length === 0) return;
     const ac = new AbortController();
+    const inFlight = new Set(missing);
     for (const acc of missing) {
       fetchedAccsRef.current.add(acc);
       void allocationsApi
         .get(acc, ac.signal)
         .then((res) => {
           if (ac.signal.aborted) return;
+          inFlight.delete(acc);
           setAllocByAcc((prev) => ({ ...prev, [acc]: res }));
         })
         .catch(() => {
@@ -478,8 +497,21 @@ export function StrategyConfigDialog({
           fetchedAccsRef.current.delete(acc);
         });
     }
-    return () => ac.abort();
+    return () => {
+      ac.abort();
+      // 被中止的查询下次要重新发起，否则该账户的分账信息会一直缺失
+      for (const acc of inFlight) fetchedAccsRef.current.delete(acc);
+    };
   }, [selectedAccountsKey]);
+
+  async function reloadAlloc(acc: string): Promise<void> {
+    try {
+      const res = await allocationsApi.get(acc);
+      setAllocByAcc((prev) => ({ ...prev, [acc]: res }));
+    } catch (e) {
+      toast(`账户 ${acc} 的分账设置刷新失败：${formatStrategyError(e)}`, "warn");
+    }
+  }
 
   const activeSharedAccounts = selectedAccounts.filter((acc) => allocByAcc[acc]?.state === "ACTIVE");
   const unjoinedSharedAccounts =
@@ -596,6 +628,16 @@ export function StrategyConfigDialog({
   const inForm = hasSchema && paramsMode === "form";
   // JSON 模式下核心参数与源码双向同步；源码有语法错误时为 null
   const primaryValue = inForm ? paramsObj : parseJsonObject(paramsJson);
+
+  const symbols = primaryValue && isStrategyHosted ? topLevelSymbols(resolvedSchema, primaryValue) : [];
+  const suggestion =
+    mode === "create" && isStrategyHosted && hasSchema && primaryValue
+      ? suggestIdentity(entry, resolvedSchema, primaryValue, existingSids)
+      : { sid: "", displayName: "" };
+  const sid = sidInput ?? suggestion.sid;
+  const displayName = displayNameInput ?? suggestion.displayName;
+  const heldSymbols = unassignedHoldings(activeSharedAccounts, allocByAcc);
+  const conflictAccounts = isStrategyHosted ? selfTradeConflicts(selectedSchema, selectedAccounts, allocByAcc) : [];
 
   function updateParams(next: Record<string, unknown>): void {
     setParamsObj(next);
@@ -845,7 +887,6 @@ export function StrategyConfigDialog({
     }
   }
 
-  const symbols = primaryValue && isStrategyHosted ? topLevelSymbols(resolvedSchema, primaryValue) : [];
   const summary = [
     sid.trim() || "未填写策略 ID",
     modeOption?.label,
@@ -860,7 +901,14 @@ export function StrategyConfigDialog({
       : `编辑策略草稿 · ${existing?.sid} (current_rev=${existing?.current_rev})`;
 
   return (
-    <Modal title={cfgTitle} ariaLabel={cfgTitle} size="xl" busy={submitting} onClose={onClose}>
+    <>
+    <Modal
+      title={cfgTitle}
+      ariaLabel={cfgTitle}
+      size="xl"
+      busy={submitting || allocSettingsAcc !== null}
+      onClose={onClose}
+    >
       <form ref={formRef} className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
           <section className="b10-section">
             <h4 className="b10-section-title">策略与核心参数</h4>
@@ -961,8 +1009,23 @@ export function StrategyConfigDialog({
                 onDraftErrorsChange={setPrimaryDraftErrors}
                 externalErrors={paramsSubmitErrors}
                 submitAttempted={submitAttempted}
+                heldSymbols={heldSymbols}
               />
             )}
+            {conflictAccounts.map((acc) => (
+              <div key={acc} className={runMode === "live" ? "banner banner-danger" : "banner banner-warn"} role="alert">
+                <div>
+                  此策略会在同一代码上同时挂买单和卖单，但账户 <span className="mono">{acc}</span>{" "}
+                  禁止任何反向委托。{runMode === "live" ? "它的委托会被拒绝，" : "实盘运行时它的委托会被拒绝，"}
+                  连续拒单还可能触发自动暂停。
+                </div>
+                <div className="b10-actions">
+                  <Button size="sm" onClick={() => setAllocSettingsAcc(acc)}>
+                    修改该账户的自成交设置...
+                  </Button>
+                </div>
+              </div>
+            ))}
           </section>
           {isStrategyHosted && (hasSchema || manualJson) && (
             <ParamsForm
@@ -981,6 +1044,7 @@ export function StrategyConfigDialog({
               onDraftErrorsChange={setParamsDraftErrors}
               externalErrors={paramsSubmitErrors}
               submitAttempted={submitAttempted}
+              heldSymbols={heldSymbols}
               switchNotice={entrySwitchNotice}
             />
           )}
@@ -991,9 +1055,16 @@ export function StrategyConfigDialog({
                 type="text"
                 value={sid}
                 disabled={mode === "edit"}
-                onChange={(e) => setSid(e.target.value)}
+                onChange={(e) => setSidInput(e.target.value)}
+                onBlur={() => {
+                  // 清空后恢复建议；等到离开输入框再恢复，不打断重新输入
+                  if (mode === "create" && sidInput?.trim() === "") setSidInput(null);
+                }}
                 required
               />
+              {mode === "create" && sidInput === null && sid && (
+                <span className="b10-hint">根据策略和代码自动建议，可修改；创建后不能更改。</span>
+              )}
             </label>
             {mode === "create" && (
               <label className="b10-field">
@@ -1003,7 +1074,7 @@ export function StrategyConfigDialog({
                   maxLength={64}
                   placeholder="如 沪深300双均线"
                   value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
+                  onChange={(e) => setDisplayNameInput(e.target.value)}
                 />
                 <span className="b10-hint">仅用于界面显示，不影响策略 ID 与运行；随时可改且不重启策略。</span>
               </label>
@@ -1032,6 +1103,11 @@ export function StrategyConfigDialog({
                   const accErr = allocErrByAcc[acc] ?? null;
                   const isPrechecking = precheckingAcc === acc;
                   const isReconciling = reconcilingAcc === acc;
+                  const strayRows =
+                    symbols.length > 0
+                      ? draft.holdings.map((h) => h.symbol).filter((s) => s && !symbols.includes(s))
+                      : [];
+                  const bringIn = holdingsToBringIn(acc, symbols, heldSymbols, draft.holdings);
                   const existingClaimsE4 = info ? sumPositiveOwnerCashE4(info.owners) : 0;
                   const refRemainingE4 = isCredit
                     ? info?.credit?.account.capacity_e4 !== null && info?.credit?.account.capacity_e4 !== undefined
@@ -1126,6 +1202,11 @@ export function StrategyConfigDialog({
                             </Button>
                           </div>
                         ))}
+                        {strayRows.length > 0 && (
+                          <span className="b10-hint warn">
+                            <span className="mono">{strayRows.join("、")}</span> 不在策略代码中，划拨后策略不会交易。
+                          </span>
+                        )}
                         <div className="b10-actions">
                           <Button
                             type="button"
@@ -1139,6 +1220,18 @@ export function StrategyConfigDialog({
                           >
                             + 添加持仓
                           </Button>
+                          {bringIn.length > 0 && (
+                            <Button
+                              size="sm"
+                              title={bringIn.map(describeRow).join("\n")}
+                              onClick={() =>
+                                updateDraft(acc, (prev) => ({ ...prev, holdings: [...prev.holdings, ...bringIn] }))
+                              }
+                            >
+                              一键带入策略标的
+                              {bringIn.length === 1 ? `：${describeRow(bringIn[0]!)}` : `（${bringIn.length} 个）`}
+                            </Button>
+                          )}
                           <Button
                             type="button"
                             size="sm"
@@ -1406,6 +1499,17 @@ export function StrategyConfigDialog({
           </div>
       </form>
     </Modal>
+    {/* 放在表单之外：两个弹窗各有自己的表单 */}
+    {allocSettingsAcc !== null && (
+      <AllocActionDialog
+        accountId={allocSettingsAcc}
+        kind="update_config"
+        alloc={allocByAcc[allocSettingsAcc] ?? null}
+        onClose={() => setAllocSettingsAcc(null)}
+        onDone={() => void reloadAlloc(allocSettingsAcc)}
+      />
+    )}
+    </>
   );
 }
 

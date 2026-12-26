@@ -140,7 +140,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(html).not.toContain("解除冻结");
     expect(html).not.toContain("解除阻断");
     expect(html).not.toContain("两融账户总览");
-    expect(html).not.toContain("修改担保比 / 告警阈值");
+    expect(html).toContain("分账设置");
     expect(FORBIDDEN_JARGON.test(html)).toBe(false);
   });
 
@@ -456,7 +456,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onOpenAction={NOOP}
       />,
     );
-    expect(pageHtml).toContain("修改担保比 / 告警阈值");
+    expect(pageHtml).toContain("分账设置");
     expect(pageHtml).toContain("偏差与风险告警 (2) — 仅提醒，不冻结其他策略");
     expect(pageHtml).toContain("已暂停新买单与融资买入，卖出与还款正常放行");
     expect(pageHtml).toContain("两融账户总览（账户级只读监控，与策略账本独立）");
@@ -481,7 +481,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onDone={NOOP}
       />,
     );
-    expect(cfgHtml).toContain("修改担保比 / 告警阈值");
+    expect(cfgHtml).toContain("防自成交");
     expect(cfgHtml).toContain("跌破该比例时暂停买入与融资买入");
     expect(FORBIDDEN_JARGON.test(cfgHtml)).toBe(false);
 
