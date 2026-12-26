@@ -37,6 +37,7 @@ from qmt_gateway.constants import (
     E_RISK_CANCEL_RATE,
     E_RISK_DAILY_ACTIONS,
     E_RISK_PAUSED,
+    E_RISK_QUOTE_STANDBY,
     E_RISK_RATE,
     E_SAFE_MODE,
     E_TAKEOVER_PENDING,
@@ -84,6 +85,7 @@ HTTP_STATUS: dict[str, int] = {
     E_MARKET_CLOSED: 409,
     E_TAKEOVER_PENDING: 409,
     E_RISK_DAILY_ACTIONS: 409,
+    E_RISK_QUOTE_STANDBY: 409,
 }
 
 

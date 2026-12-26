@@ -33,6 +33,7 @@ from qmt_gateway.constants import (
     E_ORDER_TERMINAL,
     E_PAYLOAD_TOO_LARGE,
     E_QUOTE_SOURCE_UNAVAILABLE,
+    E_RISK_QUOTE_STANDBY,
     E_SAFE_MODE,
     E_SESSION_CLOSED,
     E_SESSION_QUARANTINED,
@@ -79,6 +80,7 @@ _EXPLICIT: dict[str, str] = {
     E_ORDER_TERMINAL: "order terminal",
     E_DUPLICATE_SESSION: "duplicate session",
     E_SESSION_QUARANTINED: "session quarantined",
+    E_RISK_QUOTE_STANDBY: "live orders are paused while standby quotes are active",
 }
 
 

@@ -8,7 +8,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from qmt_gateway.app import GatewayApp
@@ -77,6 +77,7 @@ from qmt_gateway.core.system_settings import (
     SystemSettingsStore as SystemSettingsStore,
     TickflowFallbackSettings,
     mask_api_key,
+    redaction_forms,
 )
 from qmt_gateway.core.takeover import (
     TakeoverConfirmRequest as TakeoverConfirmRequest,
@@ -85,6 +86,7 @@ from qmt_gateway.core.takeover import (
     TakeoverRegistry as TakeoverRegistry,
     UnresolvedIntentItem as UnresolvedIntentItem,
 )
+from qmt_gateway.core.quote_fallback import FallbackStatus as FallbackStatus
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
     MarketDataResult,
@@ -113,6 +115,7 @@ from qmt_gateway.domain.models import (
     StockAsset,
     TradeReport,
 )
+from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import DownloadJobDTO
 from qmt_gateway.storage.repos import RiskSwitchRow
@@ -914,9 +917,16 @@ class GatewayService:
         expected_version: int,
         api_key: str | None = None,
         clear_api_key: bool = False,
+        confirm_disable_active: bool = False,
         actor: str = "web:operator",
     ) -> dict[str, Any]:
         self._require_settings_section(section)
+        if self._app.quote_fallback.standby_active and config.get("enabled") is False and not confirm_disable_active:
+            raise GatewayError(
+                E_CONFLICT,
+                "standby quotes are in use; disabling them re-enables live orders while QMT may still be down",
+                data={"reason": "standby_active"},
+            )
         updated = self._app.system_settings.update_tickflow_fallback(
             config,
             expected_version=expected_version,
@@ -925,6 +935,62 @@ class GatewayService:
             actor=actor,
         )
         return self._tickflow_fallback_view(updated)
+
+    def quote_fallback_status(self) -> FallbackStatus:
+        return self._app.quote_fallback.status()
+
+    def get_quote_fallback_status_web(self, section: str) -> dict[str, Any]:
+        self._require_settings_section(section)
+        return {
+            **asdict(self.quote_fallback_status()),
+            "webhook_count": len(self._app.config.alerts.webhooks),
+            "server_us": self._app.clock.now_us(),
+        }
+
+    async def test_quote_fallback_web(
+        self,
+        section: str,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        request_timeout_ms: int | None = None,
+        symbol: str = "600000.SH",
+    ) -> dict[str, Any]:
+        """Probe the given (possibly unsaved) settings; a failed probe is a normal result, not an error."""
+        self._require_settings_section(section)
+        canon = normalize_symbol(symbol)[0]
+        config, key = self._app.system_settings.resolve_tickflow_test_target(
+            base_url=base_url, api_key=api_key, request_timeout_ms=request_timeout_ms
+        )
+        self._app._register_dynamic_secrets(redaction_forms([key]))
+        res = await self._app.quote_fallback.test_connection(config, key, canon)
+        q = res.quote
+        qmt = self._app.quotes.get_cached_quote(canon)
+        if qmt is not None and qmt.source:
+            qmt = None
+        return {
+            "ok": q is not None,
+            "latency_ms": res.latency_ms,
+            "quotes": {
+                "ok": q is not None,
+                "error": res.quote_error or (None if q is not None else "no_data"),
+            },
+            "depth": {"ok": res.depth_error is None, "error": res.depth_error},
+            "sample": None
+            if q is None
+            else {
+                "symbol": canon,
+                "exch_ts_ms": q.exch_ts_ms,
+                "last_e4": q.last_e4,
+                "amount_e4": q.amount_e4,
+                "raw_volume": res.raw_volume,
+                "bid_px_e4": q.bid_px_e4,
+                "ask_px_e4": q.ask_px_e4,
+                "qmt_last_e4": qmt.last_e4 if qmt is not None else None,
+                "qmt_amount_e4": qmt.amount_e4 if qmt is not None else None,
+                "qmt_volume": qmt.volume if qmt is not None else None,
+            },
+        }
 
     def get_strategy_config_web(self, sid: str) -> dict[str, Any]:
         snap = self._app.strategy_registry.generation.strategies.get(sid)

@@ -50,6 +50,14 @@ class AlertView(msgspec.Struct, kw_only=True):
     data: dict[str, Any] | None = None
 
 
+class QuoteFallbackView(msgspec.Struct, kw_only=True):
+    mode: str
+    state: str
+    trade_blocked: bool
+    since_us: int | None
+    source_health: str
+
+
 class HealthView(msgspec.Struct, kw_only=True):
     ok: bool
     safe_mode: bool
@@ -62,6 +70,7 @@ class HealthView(msgspec.Struct, kw_only=True):
     unknown_orders: int
     recent_alerts: list[AlertView]
     server_us: int
+    quote_fallback: QuoteFallbackView
 
 
 class HbView(msgspec.Struct, kw_only=True):

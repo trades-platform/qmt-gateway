@@ -28,6 +28,7 @@ from qmt_gateway.constants import (
     E_MANUAL_RESOLVED,
     E_ORDER_NOT_FOUND,
     E_ORDER_TERMINAL,
+    E_RISK_QUOTE_STANDBY,
     E_QMT_CANCEL_FAILED,
     E_QMT_EXCEPTION,
     E_QMT_REJECTED,
@@ -303,6 +304,7 @@ class OMS:
         self.strategy_registry: StrategyRegistry | None = None
         self.calendar: TradingCalendar | None = None
         self.takeover: TakeoverRegistry | None = None
+        self._trade_block: Callable[[], dict[str, Any] | None] | None = None
 
         self.policy = OrderValidationPolicy(
             credit_alias_plain_buy_sell=config.orders.credit_alias_plain_buy_sell,
@@ -370,6 +372,10 @@ class OMS:
 
     def bind_calendar(self, calendar: TradingCalendar) -> None:
         self.calendar = calendar
+
+    def bind_trade_block(self, trade_block: Callable[[], dict[str, Any] | None]) -> None:
+        """``trade_block()`` returns error data while live orders must be refused (standby quotes), else ``None``."""
+        self._trade_block = trade_block
 
     def bind_takeover(self, takeover: TakeoverRegistry) -> None:
         self.takeover = takeover
@@ -604,6 +610,8 @@ class OMS:
             raise GatewayError(E_AGENT_OFFLINE, f"account {acct.account_id} is {readiness.value}")
         if not link.rpc.has_capacity():
             raise GatewayError(E_BUSY, f"agent {acct.agent_id} inflight RPC cap reached")
+        if self._trade_block is not None and (block := self._trade_block()) is not None:
+            raise GatewayError(E_RISK_QUOTE_STANDBY, "备用行情期间禁止实盘下单（撤单不受影响）", data=block)
 
         now_us = self._clock.now_us()
         tdate = self._clock.trading_date()

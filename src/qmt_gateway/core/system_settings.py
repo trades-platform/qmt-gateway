@@ -86,7 +86,9 @@ def _normalize_base_url(raw: str) -> str:
         host, port = parts.hostname, parts.port
     except ValueError:
         raise err from None
-    if parts.scheme != "https" or not host or port == 0 or any(c in text for c in "@?#") or parts.path not in ("", "/"):
+    if any(c in text for c in "@?#%") or parts.path not in ("", "/"):  # "%" also covers IPv6 zone ids
+        raise err
+    if parts.scheme != "https" or not host or port == 0:
         raise err
     if ":" in host:
         try:
@@ -116,7 +118,7 @@ def _parse_config(raw: Any) -> TickflowFallbackConfig:
     return msgspec.structs.replace(cfg, base_url=_normalize_base_url(cfg.base_url))
 
 
-def _redaction_forms(secrets: Iterable[str]) -> list[str]:
+def redaction_forms(secrets: Iterable[str]) -> list[str]:
     return [form for s in secrets for form in (s, quote(s, safe=""))]
 
 
@@ -155,7 +157,7 @@ class SystemSettingsStore:
         self._tickflow_hooks.append(hook)
 
     def _pin_secrets(self, *pending: str) -> None:
-        self._on_pinned_secrets(_redaction_forms([*self._repo.list_system_secret_values(), *pending]))
+        self._on_pinned_secrets(redaction_forms([*self._repo.list_system_secret_values(), *pending]))
 
     def get_tickflow_fallback(self) -> TickflowFallbackSettings:
         api_key = self._repo.get_system_secret(_TICKFLOW_API_KEY)
@@ -247,6 +249,30 @@ class SystemSettingsStore:
             for hook in self._tickflow_hooks:
                 uow.after_commit_io(partial(hook, updated))
         return updated
+
+    def resolve_tickflow_test_target(
+        self, *, base_url: str | None, api_key: str | None, request_timeout_ms: int | None
+    ) -> tuple[TickflowFallbackConfig, str]:
+        """Unsaved form values completed from the stored ones; the stored key only goes to its own origin."""
+        cur = self.get_tickflow_fallback()
+        raw = msgspec.structs.asdict(cur.config)
+        if base_url is not None:
+            raw["base_url"] = base_url
+        if request_timeout_ms is not None:
+            raw["request_timeout_ms"] = request_timeout_ms
+        config = _parse_config(raw)
+        key = _normalize_api_key(api_key)
+        if key is not None:
+            return config, key
+        if cur.api_key is None:
+            raise _invalid("an api_key is required", field_name="api_key", reason="api_key_required")
+        if not cur.valid or config.base_url != cur.config.base_url:
+            raise _invalid(
+                "testing another base_url requires entering api_key",
+                field_name="api_key",
+                reason="api_key_reentry_required",
+            )
+        return config, cur.api_key
 
     @staticmethod
     def _stale(current_version: int) -> GatewayError:
