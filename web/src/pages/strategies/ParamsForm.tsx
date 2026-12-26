@@ -39,6 +39,15 @@ export interface ParamsFormProps {
   /** 点过提交后显示所有字段的错误，此前只显示离开过的字段 */
   submitAttempted?: boolean;
   heldSymbols?: readonly HeldSymbol[];
+  followedAccount?: FollowedAccount | null;
+}
+
+/** 自动跟随唯一授权账户的字段，只读显示。 */
+export interface FollowedAccount {
+  key: string;
+  account: string;
+  /** 已保存的旧值，与授权账户不同时提示将被替换 */
+  replaces: string | null;
 }
 
 function suffixUnitHint(fieldName: string, description: string | undefined, unit: string | undefined): string | null {
@@ -117,6 +126,7 @@ export interface ParamsFieldsProps {
   submitAttempted?: boolean;
   /** 所选账户的未分配持仓，供代码控件选择 */
   heldSymbols?: readonly HeldSymbol[];
+  followedAccount?: FollowedAccount | null;
 }
 
 function without(map: Record<string, string>, key: string): Record<string, string> {
@@ -139,6 +149,7 @@ export function ParamsFields({
   externalErrors = {},
   submitAttempted = false,
   heldSymbols = [],
+  followedAccount = null,
 }: ParamsFieldsProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -303,6 +314,7 @@ export function ParamsFields({
     let control: ReactNode = null;
     // 秘钥字段优先，不能被控件声明覆盖
     const widget = isSecret || isComplexUnion ? null : findWidget(key, base);
+    const isFollowing = followedAccount?.key === path && followedAccount.account === curVal;
 
     if (isUnsetNull) {
       control = <div className="b10-hint">当前未设置（将提交为 null）</div>;
@@ -339,6 +351,18 @@ export function ParamsFields({
             </datalist>
           )}
         </>
+      );
+    } else if (isFollowing) {
+      control = (
+        <div className="b10-actions">
+          <output className="mono" aria-label={label}>
+            {followedAccount.account}
+          </output>
+          <span className="b10-hint">已自动跟随唯一授权账户，无需填写</span>
+          {followedAccount.replaces && (
+            <span className="b10-hint warn">原值 {followedAccount.replaces} 不在授权账户内，保存后将被替换</span>
+          )}
+        </div>
       );
     } else if (widget) {
       control = widget.render({
@@ -542,7 +566,7 @@ export function ParamsFields({
                 <span>不设置</span>
               </label>
             )}
-            {hasDefault && curVal !== rawSpec.default && (
+            {hasDefault && !isFollowing && curVal !== rawSpec.default && (
               <Button
                 type="button"
                 size="sm"
@@ -624,6 +648,7 @@ export function ParamsForm({
   groups = ALL_GROUPS,
   submitAttempted,
   heldSymbols,
+  followedAccount,
 }: ParamsFormProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -729,6 +754,7 @@ export function ParamsForm({
               externalErrors={externalErrors}
               submitAttempted={submitAttempted}
               heldSymbols={heldSymbols}
+              followedAccount={followedAccount}
             />
 
             {unknownKeys.length > 0 && (

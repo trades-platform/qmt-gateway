@@ -195,23 +195,40 @@ export function isAccountField(key: string, base: ParamsFieldSchema): boolean {
   return base["x-qgw-widget"] === "account" || (key === "account" && base["x-qgw-widget"] === undefined);
 }
 
-/** 只授权了一个账户时，填入尚未填写的账户参数；没有变化时返回原对象。 */
-export function fillSingleAccount(
+/** 策略唯一的账户字段；没有、有多个（含嵌套对象和数组内的），或它不是普通顶层文本字段时返回 null。 */
+export function linkedAccountKey(schema: ResolvedParamsSchema): string | null {
+  let count = 0;
+  let topLevel: string | null = null;
+  const visit = (key: string, spec: ParamsFieldSchema, depth: number): void => {
+    if (depth > 6) return;
+    const { base } = unwrapFieldSchema(spec, schema.defs);
+    if (isAccountField(key, base)) {
+      count += 1;
+      if (depth === 0 && base.type === "string" && !base.enum) topLevel = key;
+    }
+    for (const [k, child] of Object.entries(base.properties ?? {})) visit(k, child, depth + 1);
+    if (base.items) visit("", base.items, depth + 1);
+  };
+  for (const [key, spec] of Object.entries(schema.properties)) visit(key, spec, 0);
+  return count === 1 ? topLevel : null;
+}
+
+/**
+ * 策略只有一个账户字段且只授权了一个账户时，让该字段等于授权账户；没有变化时返回原对象。
+ * 可选字段的“不设置”是有效取值，仅在 `fillUnset`（新建策略）时填入。
+ */
+export function syncLinkedAccount(
   params: Record<string, unknown>,
   schema: ResolvedParamsSchema,
   accounts: readonly string[],
+  fillUnset = false,
 ): Record<string, unknown> {
-  if (accounts.length !== 1) return params;
-  const next = { ...params };
-  let changed = false;
-  for (const [key, spec] of Object.entries(schema.properties)) {
-    const { base } = unwrapFieldSchema(spec, schema.defs);
-    if (base.type === "string" && isAccountField(key, base) && params[key] === "") {
-      next[key] = accounts[0];
-      changed = true;
-    }
-  }
-  return changed ? next : params;
+  const key = accounts.length === 1 ? linkedAccountKey(schema) : null;
+  if (key === null || params[key] === accounts[0]) return params;
+  const val = params[key];
+  const isUnset = val === null || (val === undefined && !schema.required.has(key));
+  if (isUnset && !fillUnset) return params;
+  return { ...params, [key]: accounts[0] };
 }
 
 export interface UnwrappedFieldSchema {
