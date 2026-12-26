@@ -339,37 +339,279 @@ button:disabled {
   flex: none;
 }
 
-/* 系统设置弹窗（预留网站系统级配置入口） */
-.settings-section-list {
+/* 备用行情生效提示：顶栏下方全宽一行 */
+.shell-notice {
+  flex: none;
+  border-bottom: 1px solid var(--warn);
+  background: rgba(210, 153, 34, 0.14);
+}
+.shell-notice-danger {
+  border-bottom-color: var(--danger);
+  background: rgba(248, 81, 73, 0.14);
+}
+.shell-notice button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  cursor: pointer;
+}
+.shell-notice button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+.shell-notice .num {
+  color: var(--fg2);
+}
+.shell-notice-link {
+  color: var(--accent);
+}
+
+/* 系统设置弹窗：左侧分类 + 右侧面板；高度固定，切换分类时弹窗不跳动 */
+.modal-card.modal-settings {
+  width: min(860px, calc(100vw - 32px));
+  height: min(660px, calc(100vh - 32px));
+  max-height: none;
+}
+.settings-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.settings-nav {
+  flex: none;
+  width: 184px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  padding: 8px 0;
+  overflow: auto;
+  border-right: 1px solid var(--line);
 }
-.settings-section {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  background: var(--bg);
-  border: 1px solid var(--line);
-  border-radius: 3px;
-}
-.settings-section-head {
+.settings-nav button {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  color: var(--fg2);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.settings-section-title {
-  font-size: 13px;
-  font-weight: 600;
+.settings-nav button:hover {
   color: var(--fg);
 }
-.settings-section-desc {
+.settings-nav button.active {
+  border-left-color: var(--accent);
+  background: var(--bg);
+  color: var(--fg);
+}
+.settings-nav button:focus-visible,
+.settings-advanced > summary:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+.settings-nav .muted {
+  font-size: 11px;
+}
+.settings-panel,
+.settings-form {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 16px;
+}
+.settings-scroll > * {
+  flex: none;
+}
+.settings-reserved {
   margin: 0;
   font-size: 12px;
+}
+.settings-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-confirm > span {
+  flex: 1;
+}
+.settings-panel > .settings-confirm {
+  margin: 12px 16px 0;
+}
+.settings-hint {
+  display: block;
+  font-size: 11px;
   line-height: 1.5;
   color: var(--fg2);
+}
+.field-error {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+.settings-status {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--bg);
+  font-size: 12px;
+}
+.settings-status-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.settings-status dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  margin: 8px 0 0;
+}
+.settings-status dl > div {
+  display: flex;
+  gap: 8px;
+}
+.settings-status dt {
+  color: var(--fg2);
+}
+.settings-status dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.settings-status p {
+  margin: 8px 0 0;
+}
+.settings-form .checkbox-line {
+  font-size: 12px;
+}
+.settings-sub {
+  align-self: flex-start;
+  margin-top: -6px;
+}
+.settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.settings-field input {
+  width: 100%;
+}
+.settings-field input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+.settings-test {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  font-size: 12px;
+}
+.settings-test > div {
+  flex: 1;
+  min-width: 0;
+  padding-top: 5px;
+}
+.settings-test .status-inline {
+  flex-wrap: wrap;
+}
+.settings-test table {
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.settings-test th,
+.settings-test td {
+  padding: 3px 20px 3px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  font-weight: 400;
+}
+.settings-test th {
+  color: var(--fg2);
+}
+.settings-advanced > summary {
+  width: fit-content;
+  color: var(--fg2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.settings-advanced > summary:hover {
+  color: var(--fg);
+}
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin-top: 10px;
+}
+.settings-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+}
+.settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.settings-actions > .settings-hint {
+  flex: 1;
+}
+@media (max-width: 640px) {
+  .settings-layout {
+    flex-direction: column;
+  }
+  .settings-nav {
+    width: auto;
+    flex-direction: row;
+    padding: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .settings-nav button {
+    border-left: 0;
+    border-bottom: 2px solid transparent;
+  }
+  .settings-nav button.active {
+    border-bottom-color: var(--accent);
+  }
+  .settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-confirm {
+    flex-wrap: wrap;
+  }
+  .settings-confirm > span {
+    flex-basis: 100%;
+  }
 }
 
 /* ---------- 自研原子组件 ---------- */

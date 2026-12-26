@@ -10,7 +10,8 @@ import {
   readSidenavExpanded,
   writeSidenavExpanded,
 } from "./SideNav";
-import { SYSTEM_SETTING_SECTIONS, SystemSettingsDialog } from "./SystemSettingsDialog";
+
+const noop = (): void => undefined;
 
 function makeMemoryStorage(initial: Record<string, string> = {}): Pick<Storage, "getItem" | "setItem"> & {
   data: Record<string, string>;
@@ -76,7 +77,7 @@ describe("SideNav 折叠状态持久化", () => {
       expect(() => writeSidenavExpanded(true)).not.toThrow();
       const html = renderToStaticMarkup(
         <StaticRouter location="/workbench">
-          <SideNav />
+          <SideNav onOpenSettings={noop} />
         </StaticRouter>,
       );
       expect(html).toContain('data-expanded="false"');
@@ -94,7 +95,7 @@ describe("SideNav 渲染与交互结构", () => {
   it("收起状态：仅显示底部展开按钮，不渲染设置按钮", () => {
     const html = renderToStaticMarkup(
       <StaticRouter location="/workbench">
-        <SideNav initialExpanded={false} />
+        <SideNav initialExpanded={false} onOpenSettings={noop} />
       </StaticRouter>,
     );
     expect(html).toContain('class="sidenav"');
@@ -111,7 +112,7 @@ describe("SideNav 渲染与交互结构", () => {
   it("展开状态：底部同时渲染设置按钮与收起按钮，移除收起态 title 提示", () => {
     const html = renderToStaticMarkup(
       <StaticRouter location="/strategies">
-        <SideNav initialExpanded={true} />
+        <SideNav initialExpanded={true} onOpenSettings={noop} />
       </StaticRouter>,
     );
     expect(html).toContain('class="sidenav expanded"');
@@ -123,23 +124,5 @@ describe("SideNav 渲染与交互结构", () => {
     expect(html).toContain(">设置<");
     expect(html).toContain('class="sidenav-item active"');
     expect(html).not.toContain('title="策略控制与配置"');
-  });
-
-  it("系统设置弹窗：渲染网站系统级设置占位分区（含系统变量）", () => {
-    const html = renderToStaticMarkup(
-      <StaticRouter location="/workbench">
-        <SideNav initialExpanded={true} initialSettingsOpen={true} />
-      </StaticRouter>,
-    );
-    expect(html).toContain('role="dialog"');
-    expect(html).toContain('aria-modal="true"');
-    expect(html).toContain('aria-label="系统设置"');
-    for (const sec of SYSTEM_SETTING_SECTIONS) {
-      expect(html).toContain(sec.title);
-    }
-
-    const standalone = renderToStaticMarkup(<SystemSettingsDialog onClose={() => undefined} />);
-    expect(standalone).toContain("系统变量");
-    expect(standalone).toContain("关闭");
   });
 });

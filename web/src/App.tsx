@@ -4,8 +4,11 @@ import { createBrowserRouter, Navigate, Outlet, RouterProvider } from "react-rou
 import { api, captureHashToken, getToken, onUnauthorized } from "./api/client";
 import type { AccountView, AgentView, HealthView } from "./api/types";
 import { NAV } from "./nav";
-import { ShellContext, type ShellState } from "./shell/context";
+import { ShellContext, useShell, type ShellState } from "./shell/context";
+import { QuoteFallbackNotice } from "./shell/QuoteFallbackNotice";
 import { SideNav } from "./shell/SideNav";
+import { DEFAULT_SETTINGS_SECTION, FALLBACK_SECTION } from "./shell/settings/sections";
+import { SystemSettingsDialog } from "./shell/settings/SystemSettingsDialog";
 import { TokenGate } from "./shell/TokenGate";
 import { TopBar } from "./shell/TopBar";
 import { ToastHost } from "./ui/Toast";
@@ -31,15 +34,24 @@ function writeStorage(key: string, value: string): void {
 }
 
 function Layout(): ReactNode {
+  const { health } = useShell();
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const closeSettings = useCallback(() => setSettingsSection(null), []);
   return (
     <div className="app-shell">
       <TopBar />
+      {health?.quote_fallback && (
+        <QuoteFallbackNotice status={health.quote_fallback} onOpen={() => setSettingsSection(FALLBACK_SECTION)} />
+      )}
       <div className="app-body">
-        <SideNav />
+        <SideNav onOpenSettings={() => setSettingsSection(DEFAULT_SETTINGS_SECTION)} />
         <main className="app-main">
           <Outlet />
         </main>
       </div>
+      {settingsSection !== null && (
+        <SystemSettingsDialog initialSection={settingsSection} onClose={closeSettings} />
+      )}
     </div>
   );
 }
