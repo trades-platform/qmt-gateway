@@ -2332,6 +2332,45 @@ button:disabled {
 .b10-row-selected {
   background: color-mix(in srgb, var(--accent) 10%, var(--panel));
 }
+.b10-row-running > td:first-child {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+/* 运行状态是行内最重要的信息，用实底与普通描边标签区分 */
+.b10-status {
+  --status-color: var(--fg2);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 3px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-color);
+  background: color-mix(in srgb, var(--status-color) 18%, var(--panel));
+}
+.b10-status::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--status-color);
+}
+.b10-status-ok {
+  --status-color: var(--ok);
+}
+.b10-status-accent {
+  --status-color: var(--accent);
+}
+.b10-status-warn {
+  --status-color: var(--warn);
+}
+.b10-status-danger {
+  --status-color: var(--danger);
+}
+.b10-status-unknown {
+  --status-color: var(--unknown);
+}
 .b10-field {
   display: flex;
   flex-direction: column;
