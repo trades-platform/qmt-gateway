@@ -63,13 +63,6 @@ export function normalizeOrigin(raw: string): string | null {
   }
 }
 
-/** 已存密钥只能发往它录入时的服务地址；地址变化（或已存设置损坏）时须重新输入。 */
-export function needsKeyReentry(form: TickflowForm, saved: TickflowSettings): boolean {
-  if (!saved.has_api_key || form.clearKey || form.apiKey.trim() !== "") return false;
-  const origin = normalizeOrigin(form.baseUrl);
-  return !saved.config_valid || (origin !== null && origin !== normalizeOrigin(saved.config.base_url));
-}
-
 export interface ParsedForm {
   config: TickflowConfig | null;
   errors: Partial<Record<FormField, string>>;
@@ -83,8 +76,6 @@ export function parseForm(form: TickflowForm, saved: TickflowSettings): ParsedFo
   const key = form.apiKey.trim();
   if (key !== "" && !/^[\x21-\x7e]{8,256}$/.test(key)) {
     errors.api_key = "API Key 应为 8–256 个英文字符，中间不能有空格";
-  } else if (needsKeyReentry(form, saved)) {
-    errors.api_key = "更换服务地址后需重新输入 API Key";
   } else if (form.enabled && key === "" && (!saved.has_api_key || form.clearKey)) {
     errors.api_key = "启用前请填写 API Key";
   }
@@ -160,9 +151,6 @@ export function classifySaveError(err: unknown): SaveFailure {
     if (err.status === 409 && reason === "standby_active") return { kind: "confirm_disable" };
     if (err.status === 409 && reason === "stale_version") return { kind: "stale" };
     if (err.status === 422) {
-      if (reason === "api_key_reentry_required") {
-        return { kind: "field", field: "api_key", msg: "更换服务地址后需重新输入 API Key" };
-      }
       if (reason === "api_key_required") return { kind: "field", field: "api_key", msg: "启用前请填写 API Key" };
       if (field === "base_url" || field === "api_key" || NUMERIC_FIELDS.some((f) => f.key === field)) {
         return { kind: "field", field: field as FormField, msg: "服务端未接受该值，请检查后重试" };

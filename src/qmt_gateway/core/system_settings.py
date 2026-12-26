@@ -73,7 +73,7 @@ def _invalid(msg: str, *, field_name: str, reason: str | None = None) -> Gateway
 
 
 def _normalize_base_url(raw: str) -> str:
-    """Canonical ``https://host[:port]``; equal results mean the same origin, i.e. the same API-key recipient."""
+    """Canonical ``https://host[:port]``; anything else in the URL is rejected."""
     err = _invalid(
         "base_url must be https://host[:port] without credentials, path, query or fragment", field_name="base_url"
     )
@@ -194,14 +194,7 @@ class SystemSettingsStore:
         cur = self.get_tickflow_fallback()
         if cur.version != expected_version:
             raise self._stale(cur.version)
-        # A stored key may only ever be sent to the origin it was entered for.
-        same_origin = cur.valid and cur.config.base_url == new_config.base_url
-        if cur.api_key is not None and new_key is None and not clear_api_key and not same_origin:
-            raise _invalid(
-                "changing the base_url host requires re-entering api_key",
-                field_name="api_key",
-                reason="api_key_reentry_required",
-            )
+        # Deliberately kept across base_url changes: self-hosted proxies and mirrors share the upstream key.
         final_key = new_key if new_key is not None else (None if clear_api_key else cur.api_key)
         if new_config.enabled and final_key is None:
             raise _invalid("enabling requires an api_key", field_name="api_key", reason="api_key_required")
@@ -253,7 +246,7 @@ class SystemSettingsStore:
     def resolve_tickflow_test_target(
         self, *, base_url: str | None, api_key: str | None, request_timeout_ms: int | None
     ) -> tuple[TickflowFallbackConfig, str]:
-        """Unsaved form values completed from the stored ones; the stored key only goes to its own origin."""
+        """Unsaved form values completed from the stored ones, including the key."""
         cur = self.get_tickflow_fallback()
         raw = msgspec.structs.asdict(cur.config)
         if base_url is not None:
@@ -266,12 +259,6 @@ class SystemSettingsStore:
             return config, key
         if cur.api_key is None:
             raise _invalid("an api_key is required", field_name="api_key", reason="api_key_required")
-        if not cur.valid or config.base_url != cur.config.base_url:
-            raise _invalid(
-                "testing another base_url requires entering api_key",
-                field_name="api_key",
-                reason="api_key_reentry_required",
-            )
         return config, cur.api_key
 
     @staticmethod
