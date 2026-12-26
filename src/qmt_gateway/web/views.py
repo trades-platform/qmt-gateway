@@ -445,6 +445,40 @@ class BenchView(msgspec.Struct, kw_only=True):
     l1: L1SubMetrics | None = None
 
 
+class TickflowBenchReq(msgspec.Struct, kw_only=True, forbid_unknown_fields=True):
+    symbols: list[str] = msgspec.field(default_factory=lambda: ["600519.SH", "000001.SZ"])
+    rounds: int = 10
+    interval_ms: int = 500
+
+
+class TickflowCallStats(msgspec.Struct, kw_only=True):
+    """Round trips of one TickFlow endpoint; every request opens its own HTTPS connection."""
+
+    ok_count: int
+    error_count: int
+    samples_us: list[int]  # successful requests only
+    stats: BenchStats | None
+
+
+class TickflowBenchErrorItem(msgspec.Struct, kw_only=True):
+    i: int  # 1-based round
+    api: Literal["quotes", "depth"]
+    kind: str
+
+
+class TickflowBenchView(msgspec.Struct, kw_only=True):
+    symbols: list[str]
+    rounds: int  # requested
+    interval_ms: int
+    started_us: int
+    wall_us: int
+    stop_reason: str | None
+    quotes: TickflowCallStats
+    depth: TickflowCallStats
+    errors: list[TickflowBenchErrorItem]
+    samples: list[dict[str, Any]]
+
+
 class BenchProgress(msgspec.Struct, kw_only=True):
     bench_id: str
     phase: Literal["SETUP", "WARMUP", "MEASURE", "TEARDOWN"]

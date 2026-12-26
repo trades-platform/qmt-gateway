@@ -56,23 +56,26 @@ export interface TickflowTestReq {
   request_timeout_ms?: number;
 }
 
+/** TickFlow 行情与同标的 QMT 行情对照；QMT 无数据时为 null。 */
+export interface TickflowSample {
+  symbol: string;
+  exch_ts_ms: number;
+  last_e4: number;
+  amount_e4: number | null;
+  raw_volume: number | null;
+  bid_px_e4: number[];
+  ask_px_e4: number[];
+  qmt_last_e4: number | null;
+  qmt_amount_e4: number | null;
+  qmt_volume: number | null;
+}
+
 export interface TickflowTestResult {
   ok: boolean;
   latency_ms: number;
   quotes: { ok: boolean; error: string | null };
   depth: { ok: boolean; error: string | null };
-  sample: {
-    symbol: string;
-    exch_ts_ms: number;
-    last_e4: number;
-    amount_e4: number | null;
-    raw_volume: number | null;
-    bid_px_e4: number[];
-    ask_px_e4: number[];
-    qmt_last_e4: number | null;
-    qmt_amount_e4: number | null;
-    qmt_volume: number | null;
-  } | null;
+  sample: TickflowSample | null;
 }
 
 const TICKFLOW = "/system-settings/quote_fallback.tickflow";

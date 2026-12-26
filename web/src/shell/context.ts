@@ -21,6 +21,18 @@ export interface ShellState {
   refresh: () => void;
 }
 
+/** 系统设置弹窗由 Layout 持有，页面可通过它直达某个分类。 */
+export interface SettingsDialogState {
+  isOpen: boolean;
+  open: (section?: string) => void;
+}
+
+export const SettingsDialogContext = createContext<SettingsDialogState>({ isOpen: false, open: () => undefined });
+
+export function useSettingsDialog(): SettingsDialogState {
+  return useContext(SettingsDialogContext);
+}
+
 export const ShellContext = createContext<ShellState | null>(null);
 
 export function useShell(): ShellState {

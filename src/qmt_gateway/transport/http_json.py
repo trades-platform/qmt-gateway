@@ -47,7 +47,8 @@ class HttpsJsonClient:
         self._port = parts.port or 443
         self._netloc = parts.netloc
         self._timeout_s = timeout_s
-        self._ssl_context = ssl_context
+        # Built up front: loading the CA store would otherwise count towards the first request's latency.
+        self._ssl_context = ssl_context if ssl_context is not None else ssl.create_default_context()
         for k, v in headers.items():
             if not (k + v).isascii() or not (k + v).isprintable():
                 raise ValueError("invalid header")
@@ -82,8 +83,6 @@ class HttpsJsonClient:
     async def _exchange(
         self, method: str, path: str, query: Mapping[str, str] | None, body: Any
     ) -> tuple[int, dict[str, str], bytes]:
-        if self._ssl_context is None:
-            self._ssl_context = ssl.create_default_context()
         target = path + ("?" + urlencode(query) if query else "")
         payload = b"" if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
         lines = [

@@ -24,6 +24,7 @@ from qmt_gateway.web.api_strategies import build_strategies_router
 from qmt_gateway.web.api_strategy_config import build_strategy_config_router
 from qmt_gateway.web.api_strategy_logs import build_strategy_logs_router
 from qmt_gateway.web.api_system_settings import build_system_settings_router
+from qmt_gateway.web.api_tickflow_bench import build_tickflow_bench_router
 from qmt_gateway.web.auth import BearerAuthMiddleware
 from qmt_gateway.web.bench import BenchManager
 from qmt_gateway.web.errors import register_error_handlers
@@ -116,6 +117,7 @@ def create_app_runtime(
     app.include_router(build_allocations_router(svc))
     app.include_router(build_restore_router(svc))
     app.include_router(build_system_settings_router(svc))
+    app.include_router(build_tickflow_bench_router(svc))
 
     if static_root is not None:
         app.mount("/assets", _ImmutableStaticFiles(directory=static_root / "assets", check_dir=False), name="assets")

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+import time
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -27,6 +29,7 @@ from qmt_gateway.core.tickflow import (
     SOURCE_TICKFLOW,
     ConnectionTestResult,
     FallbackQuoteSource,
+    ProbeRound,
     QuoteSourceError,
     SourceBatch,
     SourceErrorKind,
@@ -46,6 +49,7 @@ MAX_POLL_SYMBOLS = 500
 VERIFY_SYMBOLS = 50
 FAULT_AFTER_FAILURES = 3
 TEST_MIN_INTERVAL_S = 3.0
+MEASURE_DEADLINE_S = 60.0
 _MAX_CLOCK_AHEAD_MS = 60_000
 # Continuous auction only: quotes may legitimately stand still in call auctions and at lunch.
 _CONTINUOUS_MINUTES = ((9 * 60 + 30, 11 * 60 + 30), (13 * 60, 14 * 60 + 57))
@@ -82,6 +86,13 @@ class FallbackStatus:
     covered: int
     desired: int
     depth_available: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyRun:
+    rounds: tuple[ProbeRound, ...]
+    wall_us: int
+    stop_reason: str | None  # None = all requested rounds were sent
 
 
 def _lags(old: QuoteSnapshot | None, ref: QuoteSnapshot, min_lag_ms: int) -> bool:
@@ -258,17 +269,62 @@ class FallbackQuoteController:
 
     async def test_connection(self, config: TickflowFallbackConfig, api_key: str, symbol: str) -> ConnectionTestResult:
         """Probe arbitrary settings; changes neither the state nor the LVC."""
-        now = self._clock.mono()
-        if self._testing or now < self._next_test_mono:
+        with self._test_slot():
+            return await self._source_factory(config, api_key).test_connection(symbol)
+
+    @contextmanager
+    def _test_slot(self) -> Iterator[None]:
+        """User-triggered requests to the paid API: one test at a time, spaced apart."""
+        if self._testing or self._clock.mono() < self._next_test_mono:
             raise GatewayError(
                 E_BUSY, "connection test is rate limited", data={"reason": "rate_limited", "retry_after_s": 3}
             )
         self._testing = True
         try:
-            return await self._source_factory(config, api_key).test_connection(symbol)
+            yield
         finally:
             self._testing = False
             self._next_test_mono = self._clock.mono() + TEST_MIN_INTERVAL_S
+
+    async def measure_latency(
+        self,
+        config: TickflowFallbackConfig,
+        api_key: str,
+        symbols: Sequence[str],
+        *,
+        rounds: int,
+        interval_s: float,
+        cancelled: Callable[[], Awaitable[bool]],
+    ) -> LatencyRun:
+        """Repeat real quote/depth requests; stops early when more requests cannot tell anything new."""
+        with self._test_slot():
+            source = self._source_factory(config, api_key)
+            results: list[ProbeRound] = []
+            with_depth, failures = True, 0
+            t0 = time.perf_counter()
+            stop: str | None = None
+            while len(results) < rounds:
+                if results:
+                    await asyncio.sleep(interval_s)
+                if await cancelled():
+                    stop = "cancelled"
+                    break
+                if time.perf_counter() - t0 > MEASURE_DEADLINE_S:
+                    stop = "deadline"
+                    break
+                res = await source.probe(symbols, with_depth=with_depth)
+                results.append(res)
+                with_depth = with_depth and res.depth_error is not SourceErrorKind.PERMISSION
+                failures = failures + 1 if res.quote_error is not None else 0
+                if SourceErrorKind.RATE_LIMITED in (res.quote_error, res.depth_error):
+                    stop = SourceErrorKind.RATE_LIMITED.value
+                elif res.quote_error in (SourceErrorKind.AUTH, SourceErrorKind.PERMISSION):
+                    stop = res.quote_error.value
+                elif failures >= FAULT_AFTER_FAILURES:
+                    stop = "consecutive_failures"
+                if stop is not None:
+                    break
+            return LatencyRun(tuple(results), round((time.perf_counter() - t0) * 1_000_000), stop)
 
     # ---- Failure detection ----
 
@@ -648,4 +704,4 @@ class FallbackQuoteController:
         )
 
 
-__all__ = ["FallbackQuoteController", "FallbackState", "FallbackStatus"]
+__all__ = ["FallbackQuoteController", "FallbackState", "FallbackStatus", "LatencyRun"]

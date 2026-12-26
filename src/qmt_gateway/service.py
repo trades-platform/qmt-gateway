@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -86,7 +86,7 @@ from qmt_gateway.core.takeover import (
     TakeoverRegistry as TakeoverRegistry,
     UnresolvedIntentItem as UnresolvedIntentItem,
 )
-from qmt_gateway.core.quote_fallback import FallbackStatus as FallbackStatus
+from qmt_gateway.core.quote_fallback import FallbackStatus as FallbackStatus, LatencyRun as LatencyRun
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
     MarketDataResult,
@@ -965,9 +965,6 @@ class GatewayService:
         self._app._register_dynamic_secrets(redaction_forms([key]))
         res = await self._app.quote_fallback.test_connection(config, key, canon)
         q = res.quote
-        qmt = self._app.quotes.get_cached_quote(canon)
-        if qmt is not None and qmt.source:
-            qmt = None
         return {
             "ok": q is not None,
             "latency_ms": res.latency_ms,
@@ -978,19 +975,62 @@ class GatewayService:
             "depth": {"ok": res.depth_error is None, "error": res.depth_error},
             "sample": None
             if q is None
-            else {
-                "symbol": canon,
-                "exch_ts_ms": q.exch_ts_ms,
-                "last_e4": q.last_e4,
-                "amount_e4": q.amount_e4,
-                "raw_volume": res.raw_volume,
-                "bid_px_e4": q.bid_px_e4,
-                "ask_px_e4": q.ask_px_e4,
-                "qmt_last_e4": qmt.last_e4 if qmt is not None else None,
-                "qmt_amount_e4": qmt.amount_e4 if qmt is not None else None,
-                "qmt_volume": qmt.volume if qmt is not None else None,
-            },
+            else self._tickflow_sample(q, res.raw_volume, self._cached_qmt_quote(canon)),
         }
+
+    def _cached_qmt_quote(self, symbol: str) -> QuoteSnapshot | None:
+        q = self._app.quotes.get_cached_quote(symbol)
+        return q if q is not None and not q.source else None
+
+    @staticmethod
+    def _tickflow_sample(q: QuoteSnapshot, raw_volume: int | None, qmt: QuoteSnapshot | None) -> dict[str, Any]:
+        """TickFlow quote next to the QMT one, so an operator can compare the undocumented volume unit."""
+        return {
+            "symbol": q.symbol,
+            "exch_ts_ms": q.exch_ts_ms,
+            "last_e4": q.last_e4,
+            "amount_e4": q.amount_e4,
+            "raw_volume": raw_volume,
+            "bid_px_e4": q.bid_px_e4,
+            "ask_px_e4": q.ask_px_e4,
+            "qmt_last_e4": qmt.last_e4 if qmt is not None else None,
+            "qmt_amount_e4": qmt.amount_e4 if qmt is not None else None,
+            "qmt_volume": qmt.volume if qmt is not None else None,
+        }
+
+    async def measure_tickflow_latency(
+        self,
+        symbols: Sequence[str],
+        *,
+        rounds: int,
+        interval_ms: int,
+        cancelled: Callable[[], Awaitable[bool]],
+    ) -> tuple[LatencyRun, list[dict[str, Any]]]:
+        """Real requests with the saved settings; returns the run and the latest quote of each symbol."""
+        settings = self._app.system_settings.get_tickflow_fallback()
+        if not settings.valid:
+            raise GatewayError(
+                E_INVALID_PARAM,
+                "已保存的 TickFlow 设置无法读取，请在系统设置中重新保存",
+                data={"reason": "invalid_settings"},
+            )
+        if settings.api_key is None:
+            raise GatewayError(
+                E_INVALID_PARAM, "尚未配置 TickFlow API Key，请先在系统设置中填写", data={"reason": "api_key_required"}
+            )
+        run = await self._app.quote_fallback.measure_latency(
+            settings.config,
+            settings.api_key,
+            symbols,
+            rounds=rounds,
+            interval_s=interval_ms / 1000.0,
+            cancelled=cancelled,
+        )
+        latest = {s: v for r in run.rounds for s, v in r.quotes.items()}
+        qmt = await self._app.quotes.peek_ticks(list(latest)) if latest else {}
+        return run, [
+            self._tickflow_sample(q, vol, qmt.get(s) or self._cached_qmt_quote(s)) for s, (q, vol) in latest.items()
+        ]
 
     def get_strategy_config_web(self, sid: str) -> dict[str, Any]:
         snap = self._app.strategy_registry.generation.strategies.get(sid)
