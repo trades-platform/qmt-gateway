@@ -9,7 +9,7 @@ import { strategiesApi, type ParamsFieldSchema, type StrategyEntrySchema } from 
 import { mountDom } from "../../test/dom";
 
 import { ConfirmImpact } from "./ConfirmImpact";
-import { confirmRequiredFrom, fillSingleAccount, resolveParamsSchema, validateParamsAgainstSchema } from "./helpers";
+import { confirmRequiredFrom, validateParamsAgainstSchema } from "./helpers";
 import { choicesOf, SymbolPastePreview } from "./paramWidgets";
 import { ParamsFields } from "./ParamsForm";
 import {
@@ -190,13 +190,6 @@ describe("参数控件", () => {
     const html = renderFields(ROTATION, value, { submitAttempted: true });
     expect(html).toContain("请至少添加 1 项");
     expect(html).toContain("该项为必填项");
-  });
-
-  it("只授权一个账户时填入空的账户参数，不覆盖已有值", () => {
-    const schema = resolveParamsSchema(ROTATION.params_schema);
-    expect(fillSingleAccount({ account: "" }, schema, ["acc_a"])).toEqual({ account: "acc_a" });
-    expect(fillSingleAccount({ account: "acc_b" }, schema, ["acc_a"])).toEqual({ account: "acc_b" });
-    expect(fillSingleAccount({ account: "" }, schema, ["acc_a", "acc_b"])).toEqual({ account: "" });
   });
 });
 

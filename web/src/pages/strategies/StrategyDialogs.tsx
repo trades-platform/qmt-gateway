@@ -40,10 +40,10 @@ import {
   confirmRequiredFrom,
   DISCONNECT_GRACE_HINT,
   DUPLICATE_SESSION_OPTIONS,
-  fillSingleAccount,
   findSelectOption,
   formatStrategyError,
   launchRevisionOptions,
+  linkedAccountKey,
   mergeEditedStrategyConfig,
   mergeParamsOnEntrySwitch,
   ON_START_ORDERS_OPTIONS,
@@ -53,6 +53,7 @@ import {
   STOP_ORDERS_OPTIONS,
   STRATEGY_KIND_OPTIONS,
   STRATEGY_MODE_OPTIONS,
+  syncLinkedAccount,
   topLevelSymbols,
   validateParamsAgainstSchema,
 } from "./helpers";
@@ -425,10 +426,11 @@ export function StrategyConfigDialog({
   const [paramsObj, setParamsObj] = useState<Record<string, unknown>>(() =>
     cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
       ? { ...(cur.params as Record<string, unknown>) }
-      : fillSingleAccount(
+      : syncLinkedAccount(
           buildDefaultParamsFromSchema(selectedSchema),
           resolveParamsSchema(selectedSchema?.params_schema),
           availableAccounts.slice(0, 1),
+          true,
         ),
   );
   const [paramsJson, setParamsJson] = useState<string>(() => JSON.stringify(paramsObj, null, 2));
@@ -639,7 +641,23 @@ export function StrategyConfigDialog({
   const heldSymbols = unassignedHoldings(activeSharedAccounts, allocByAcc);
   const conflictAccounts = isStrategyHosted ? selfTradeConflicts(selectedSchema, selectedAccounts, allocByAcc) : [];
 
-  function updateParams(next: Record<string, unknown>): void {
+  const savedParams = (cur.params ?? {}) as Record<string, unknown>;
+  const accountKey = selectedAccounts.length === 1 ? linkedAccountKey(resolvedSchema) : null;
+  const savedAccount = accountKey !== null && entry === cur.entry ? savedParams[accountKey] : null;
+  const followedAccount =
+    accountKey === null
+      ? null
+      : {
+          key: accountKey,
+          account: selectedAccounts[0]!,
+          replaces:
+            typeof savedAccount === "string" && savedAccount && savedAccount !== selectedAccounts[0]
+              ? savedAccount
+              : null,
+        };
+
+  function updateParams(edited: Record<string, unknown>): void {
+    const next = syncLinkedAccount(edited, resolvedSchema, selectedAccounts);
     setParamsObj(next);
     setParamsJson(JSON.stringify(next, null, 2));
     setParamsSubmitErrors({});
@@ -647,11 +665,12 @@ export function StrategyConfigDialog({
   }
 
   useEffect(() => {
-    if (!inForm) return;
-    const next = fillSingleAccount(paramsObj, resolvedSchema, selectedAccounts);
-    if (next !== paramsObj) updateParams(next);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在账户或入口变化时填入，不覆盖用户清空的值
-  }, [selectedAccountsKey, entry, inForm]);
+    // JSON 有语法错误时不改写源码，提交前会再对齐一次
+    if (!hasSchema || !primaryValue) return;
+    const next = syncLinkedAccount(primaryValue, resolvedSchema, selectedAccounts, mode === "create");
+    if (next !== primaryValue) updateParams(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在账户、入口或定义变化时跟随
+  }, [selectedAccountsKey, entry, hasSchema]);
 
   useEffect(() => {
     // 弹窗先于策略定义打开：定义到达后选中第一个入口
@@ -725,10 +744,11 @@ export function StrategyConfigDialog({
       nextParams = cached;
       setEntrySwitchNotice(null);
     } else if (mode === "create") {
-      nextParams = fillSingleAccount(
+      nextParams = syncLinkedAccount(
         buildDefaultParamsFromSchema(nextSchema),
         resolveParamsSchema(nextSchema?.params_schema),
         selectedAccounts,
+        true,
       );
       setEntrySwitchNotice(null);
     } else {
@@ -798,7 +818,8 @@ export function StrategyConfigDialog({
         fail("策略参数 JSON 格式错误：请填写合法的 JSON 对象。");
         return;
       }
-      parsedParams = parsed;
+      parsedParams = syncLinkedAccount(parsed, resolvedSchema, selectedAccounts);
+      if (parsedParams !== parsed) updateParams(parsedParams);
     }
     if (isStrategyHosted && (primaryDraftErrors || paramsDraftErrors)) {
       fail("有输入尚未完成或格式有误，请先处理标红的项。");
@@ -1010,6 +1031,7 @@ export function StrategyConfigDialog({
                 externalErrors={paramsSubmitErrors}
                 submitAttempted={submitAttempted}
                 heldSymbols={heldSymbols}
+                followedAccount={followedAccount}
               />
             )}
             {conflictAccounts.map((acc) => (
@@ -1045,6 +1067,7 @@ export function StrategyConfigDialog({
               externalErrors={paramsSubmitErrors}
               submitAttempted={submitAttempted}
               heldSymbols={heldSymbols}
+              followedAccount={followedAccount}
               switchNotice={entrySwitchNotice}
             />
           )}

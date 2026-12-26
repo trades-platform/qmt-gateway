@@ -2,10 +2,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { allocationsApi, type AccountAllocationsResp } from "../../api/allocations";
-import { strategiesApi, type ParamsFieldSchema, type StrategyEntrySchema } from "../../api/strategies";
+import {
+  strategiesApi,
+  type ParamsFieldSchema,
+  type StrategyConfigDetailResp,
+  type StrategyEntrySchema,
+} from "../../api/strategies";
 import { mountDom, type MountedDom } from "../../test/dom";
 
-import { resolveParamsSchema } from "./helpers";
+import { linkedAccountKey, resolveParamsSchema, syncLinkedAccount } from "./helpers";
 import { holdingsToBringIn, suggestIdentity, unassignedHoldings } from "./linkage";
 import { entriesStateFromResp } from "./strategyEntries";
 import { StrategyConfigDialog } from "./StrategyDialogs";
@@ -214,4 +219,90 @@ it("分账信息未返回时切换账户，会重新查询原账户", async () =
   await dom.change(dom.find<HTMLSelectElement>('select[aria-label="选择授权账户"]'), "acc_b");
   expect(get.mock.calls.map((c) => c[0])).toEqual(["acc_a", "acc_a", "acc_b"]);
   await dom.unmount();
+});
+
+describe("唯一账户字段跟随唯一授权账户", () => {
+  const ACCOUNT: ParamsFieldSchema = { type: "string", title: "交易账户" };
+  const SINGLE = entryOf("strategies.single:Single", { account: ACCOUNT });
+  const FOLLOWING = "已自动跟随唯一授权账户";
+  const PICKER = 'select[aria-label="选择授权账户"]';
+  const FIELD = 'select[aria-label="交易账户"]';
+
+  function mount(entry: StrategyEntrySchema, saved?: { allowed: string[]; params: Record<string, unknown> }): Promise<MountedDom> {
+    vi.spyOn(allocationsApi, "get").mockRejectedValue(new Error("offline"));
+    const existing = saved && {
+      sid: "s1",
+      kind: "managed",
+      state: "ACTIVE",
+      current_rev: 1,
+      current_config: { kind: "managed", mode: "paper", entry: entry.entry, allowed_accounts: saved.allowed, params: saved.params },
+    };
+    return mountDom(
+      <StrategyConfigDialog
+        mode={saved ? "edit" : "create"}
+        existing={(existing as unknown as StrategyConfigDetailResp) ?? null}
+        entriesState={entriesStateFromResp({ strategies: { [entry.entry]: entry } })}
+        onReloadEntries={NOOP}
+        availableAccounts={["acc_a", "acc_b"]}
+        onClose={NOOP}
+        onDone={NOOP}
+      />,
+    );
+  }
+
+  it("切换唯一授权账户时跟随，授权多个时恢复下拉框，JSON 源码同步", async () => {
+    const create = vi.spyOn(strategiesApi, "create").mockRejectedValue(new Error("stop here"));
+    const dom = await mount(SINGLE);
+    const shown = (): string | null => dom.find("output").textContent;
+    expect(shown()).toBe("acc_a");
+    expect(dom.host.textContent).toContain(FOLLOWING);
+
+    await dom.change(dom.find<HTMLSelectElement>(PICKER), "acc_b");
+    expect(dom.host.textContent).not.toContain(FOLLOWING);
+    const field = dom.find<HTMLSelectElement>(FIELD);
+    expect([...field.options].map((o) => o.value)).toEqual(["", "acc_a", "acc_b"]);
+
+    await dom.click(dom.find('button[aria-label="移除授权账户 acc_a"]'));
+    expect(shown()).toBe("acc_b");
+
+    await dom.click(dom.button("JSON 源码"));
+    await dom.change(dom.find<HTMLSelectElement>(PICKER), "acc_a");
+    await dom.click(dom.find('button[aria-label="移除授权账户 acc_b"]'));
+    expect(JSON.parse(dom.find<HTMLTextAreaElement>("textarea").value)).toEqual({ account: "acc_a" });
+    await dom.submit(dom.find("form"));
+    expect(create.mock.lastCall![0].config).toMatchObject({ allowed_accounts: ["acc_a"], params: { account: "acc_a" } });
+    await dom.unmount();
+  });
+
+  it("编辑时替换不在授权列表中的旧账户并说明，保留可选账户的“不设置”", async () => {
+    const dom = await mount(SINGLE, { allowed: ["acc_b"], params: { account: "acc_a" } });
+    expect(dom.find("output").textContent).toBe("acc_b");
+    expect(dom.host.textContent).toContain("原值 acc_a 不在授权账户内");
+    await dom.unmount();
+
+    const optional = entryOf("strategies.opt:Opt", {
+      account: { anyOf: [{ type: "string" }, { type: "null" }], default: null, title: "交易账户" },
+    });
+    const unset = await mount(optional, { allowed: ["acc_b"], params: { account: null } });
+    expect(unset.host.textContent).not.toContain(FOLLOWING);
+    await unset.unmount();
+    const fresh = await mount(optional);
+    expect(fresh.find("output").textContent).toBe("acc_a");
+    await fresh.unmount();
+  });
+
+  it("没有或有多个账户字段（含嵌套）时不联动", () => {
+    const nested: ParamsFieldSchema = { type: "array", items: { type: "object", properties: { account: ACCOUNT } } };
+    for (const props of [
+      { hedge: { ...ACCOUNT, "x-qgw-widget": "account" }, account: ACCOUNT },
+      { account: ACCOUNT, legs: nested },
+      { legs: nested },
+      { symbol: SYMBOL },
+    ] as Record<string, ParamsFieldSchema>[]) {
+      const schema = resolveParamsSchema({ type: "object", properties: props });
+      expect(linkedAccountKey(schema), Object.keys(props).join()).toBeNull();
+      const params = { account: "" };
+      expect(syncLinkedAccount(params, schema, ["acc_a"], true)).toBe(params);
+    }
+  });
 });
