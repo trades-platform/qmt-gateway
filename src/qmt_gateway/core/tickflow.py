@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Protocol
@@ -56,12 +56,25 @@ class ConnectionTestResult:
     depth_error: SourceErrorKind | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ProbeRound:
+    """One timed quotes request plus an optional timed depth request, sent concurrently as in standby polling."""
+
+    quotes: dict[str, tuple[QuoteSnapshot, int | None]]  # with the unconverted volume
+    quote_us: int
+    depth_us: int | None
+    quote_error: SourceErrorKind | None = None
+    depth_error: SourceErrorKind | None = None
+
+
 class FallbackQuoteSource(Protocol):
     async def fetch(self, symbols: Sequence[str], *, with_depth: bool) -> SourceBatch:
         """Raises ``QuoteSourceError`` when no quote request succeeded."""
         ...
 
     async def test_connection(self, symbol: str) -> ConnectionTestResult: ...
+
+    async def probe(self, symbols: Sequence[str], *, with_depth: bool) -> ProbeRound: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,25 +260,35 @@ class TickflowSource:
             depth_error=_worst(depth_errors),
         )
 
+    async def probe(self, symbols: Sequence[str], *, with_depth: bool) -> ProbeRound:
+        async def timed(call: Awaitable[dict[str, Any]]) -> tuple[int, dict[str, Any], SourceErrorKind | None]:
+            t0 = time.perf_counter_ns()
+            data: dict[str, Any] = {}
+            error: SourceErrorKind | None = None
+            try:
+                data = await call
+            except QuoteSourceError as exc:
+                error = exc.kind
+            return (time.perf_counter_ns() - t0) // 1_000, data, error
+
+        if with_depth:
+            (quote_us, quotes, quote_error), (depth_us, books, depth_error) = await asyncio.gather(
+                timed(self._quotes(symbols)), timed(self._depth(symbols))
+            )
+            quotes = {s: (_with_depth(q, books.get(s)), vol) for s, (q, vol) in quotes.items()}
+            return ProbeRound(quotes, quote_us, depth_us, quote_error, depth_error)
+        quote_us, quotes, quote_error = await timed(self._quotes(symbols))
+        return ProbeRound(quotes, quote_us, None, quote_error)
+
     async def test_connection(self, symbol: str) -> ConnectionTestResult:
-        t0 = time.perf_counter()
-        quotes, depth = await asyncio.gather(self._quotes([symbol]), self._depth([symbol]), return_exceptions=True)
-        latency_ms = round((time.perf_counter() - t0) * 1000)
-        for res in (quotes, depth):
-            if isinstance(res, BaseException) and not isinstance(res, QuoteSourceError):
-                raise res
-        quote: QuoteSnapshot | None = None
-        raw_volume: int | None = None
-        if isinstance(quotes, dict) and symbol in quotes:
-            quote, raw_volume = quotes[symbol]
-            if isinstance(depth, dict):
-                quote = _with_depth(quote, depth.get(symbol))
+        res = await self.probe([symbol], with_depth=True)
+        quote, raw_volume = res.quotes.get(symbol, (None, None))
         return ConnectionTestResult(
-            latency_ms=latency_ms,
+            latency_ms=round(max(res.quote_us, res.depth_us or 0) / 1000),
             quote=quote,
             raw_volume=raw_volume,
-            quote_error=quotes.kind if isinstance(quotes, QuoteSourceError) else None,
-            depth_error=depth.kind if isinstance(depth, QuoteSourceError) else None,
+            quote_error=res.quote_error,
+            depth_error=res.depth_error,
         )
 
 
@@ -273,6 +296,7 @@ __all__ = [
     "SOURCE_TICKFLOW",
     "ConnectionTestResult",
     "FallbackQuoteSource",
+    "ProbeRound",
     "QuoteSourceError",
     "SourceBatch",
     "SourceErrorKind",

@@ -578,6 +578,19 @@ class QuoteHub:
             rows.extend(dto.rows or [])
         return rows
 
+    async def peek_ticks(self, symbols: list[str]) -> dict[str, QuoteSnapshot]:
+        """Best-effort QMT quotes for display next to another source; never touches the LVC, ``{}`` on any failure."""
+        src = self.peek_source_agent()
+        if src is None:
+            return {}
+        try:
+            rows = await self.pull_ticks(src, symbols) or []
+            snaps = [decode_quote_row_v1(r, self._clock.now_us()) for r in rows]
+        except Exception:
+            log.debug("get_full_tick(%s) for comparison failed", symbols[:3], exc_info=True)
+            return {}
+        return {s.symbol: s for s in snaps if s is not None}
+
     async def switch_away_from(self, agent_id: str, *, exclude: Collection[str] = ()) -> str | None:
         """Fail over from a connected but silent source; returns the new source or ``None`` if there is no other."""
         async with self._sync_lock:

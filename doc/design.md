@@ -2131,6 +2131,8 @@ CREATE TABLE system_secrets (              -- 系统设置的密钥（明文）�
 
 **系统设置接口**：`GET`/`PUT /api/v1/system-settings/{section}`，当前 section 为 `quote_fallback.tickflow`。`GET` 只返回 `has_api_key` 与掩码。`PUT` 提交完整 `config` 与 `expected_version`（无记录时为 0，过期返回 `409`）；`api_key` 留空表示保留原值，清除须显式传 `clear_api_key=true`；更换 `base_url` 的主机或端口时必须重新输入 `api_key`，否则返回 `422`。备用行情生效期间停用须带 `confirm_disable_active=true`，否则返回 `409`。`GET .../status` 返回备用行情状态；`POST .../test` 用表单值（留空则用已存值）测试连接，不保存、不改变状态，间隔至少 3 秒。
 
+**TickFlow 延时测试**：`POST /api/v1/workbench/tickflow-bench`（工作台「模式 4」）用已保存的设置向 TickFlow 发送真实请求，最多 20 次、20 个标的，分别统计行情与五档的往返延时；不依赖 Agent，不写 LVC。密钥无效、无行情权限、被限流、连续 3 次失败、超过 60 秒或客户端断开时提前停止。
+
 ### 7.3 订单状态机（图 5）
 
 ```mermaid

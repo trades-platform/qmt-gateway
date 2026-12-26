@@ -19,6 +19,7 @@ import { CreditDebtsSection } from "./credit/CreditDebtsSection";
 import { OrderLoopCard } from "./inspector/OrderLoopCard";
 import { ProbeList, type ProbeSelection } from "./inspector/ProbeList";
 import { ResultPane, type RightLayout } from "./inspector/ResultPane";
+import { TickflowSection } from "./tickflow/TickflowSection";
 
 const BENCH_TERMINAL = new Set(["DONE", "FAILED", "ABORTED"]);
 
@@ -202,15 +203,16 @@ function BenchSection({ visible }: { visible: boolean }): ReactNode {
   );
 }
 
-type Mode = "inspector" | "bench" | "credit";
+type Mode = "inspector" | "bench" | "credit" | "tickflow";
 
 function parseMode(raw: string | null): Mode {
   if (raw === "bench") return "bench";
   if (raw === "credit") return "credit";
+  if (raw === "tickflow") return "tickflow";
   return "inspector";
 }
 
-/** §7.1：?mode=inspector|bench|credit（默认 inspector）；三模式同时挂载、CSS 隐藏，切换不丢结果。 */
+/** §7.1：?mode=inspector|bench|credit|tickflow（默认 inspector）；各模式同时挂载、CSS 隐藏，切换不丢结果。 */
 export function WorkbenchPage(): ReactNode {
   const [searchParams, setSearchParams] = useSearchParams();
   const mode: Mode = parseMode(searchParams.get("mode"));
@@ -223,6 +225,7 @@ export function WorkbenchPage(): ReactNode {
             { value: "inspector", label: "模式 1 · 点测与闭环" },
             { value: "bench", label: "模式 2 · 延时基准" },
             { value: "credit", label: "模式 3 · 信用负债" },
+            { value: "tickflow", label: "模式 4 · TickFlow 行情" },
           ]}
           value={mode}
           onChange={(m) => setSearchParams({ mode: m }, { replace: true })}
@@ -232,6 +235,7 @@ export function WorkbenchPage(): ReactNode {
       <InspectorSection visible={mode === "inspector"} />
       <BenchSection visible={mode === "bench"} />
       <CreditDebtsSection visible={mode === "credit"} />
+      <TickflowSection visible={mode === "tickflow"} />
     </div>
   );
 }

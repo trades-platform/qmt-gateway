@@ -1245,6 +1245,36 @@ button:disabled {
   gap: 8px;
   min-height: 0;
 }
+/* 模式 4：TickFlow 连通性与延时 */
+.tf-config {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.tf-config > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bench-form .row .tf-symbols {
+  flex: 1;
+  min-width: 0;
+}
+.tf-hint {
+  font-size: 11px;
+  line-height: 1.5;
+}
+.tf-notes {
+  margin: 0;
+  padding: 8px 12px 8px 28px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.tf-samples {
+  max-height: 200px;
+  overflow: auto;
+}
 .wb-credit {
   flex: 1;
   min-height: 0;

@@ -2,6 +2,7 @@
 
 import type { ComponentType } from "react";
 
+import { FALLBACK_SECTION } from "./sectionIds";
 import { TickflowPanel } from "./TickflowPanel";
 
 export interface SettingsPanelProps {
@@ -18,8 +19,6 @@ export interface SettingsSection {
   Panel?: ComponentType<SettingsPanelProps>;
   description?: string;
 }
-
-export const FALLBACK_SECTION = "quote-fallback";
 
 export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   { id: FALLBACK_SECTION, title: "备用行情（TickFlow）", Panel: TickflowPanel },
