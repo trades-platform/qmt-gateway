@@ -73,7 +73,11 @@ quotes:
   static_symbols: []
   unsubscribe_linger_s: 60
   stale_after_ms: 10000
-logging: {dir: /var/log/qgw, level: INFO, json: true}
+logging: {dir: /var/log/qgw, level: INFO, json: true}   # strategy_log_root 缺省 <数据库所在目录>/strategy_logs
+# strategy_runner:                         # 策略托管：在 Web 上启动、停止由网关拉起的策略进程；整段可省略
+#   enabled: auto                          # auto（缺省）：有本机北向监听（见下方 northbound）时可用
+#                                          # true：必须可用，缺少本机监听时网关拒绝启动；false：关闭托管
+#   state_root: /var/lib/qgw/strategy_state  # 策略状态目录，缺省 <数据库所在目录>/strategy_state
 northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
   # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
   listeners:

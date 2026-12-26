@@ -195,7 +195,7 @@ class Database:
         self.conn.execute("PRAGMA journal_size_limit = 67108864")
 
     def set_synchronous(self, mode: Literal["NORMAL", "FULL"]) -> None:
-        """Upgrade/set SQLite ``PRAGMA synchronous`` (``FULL`` required when shared accounts or runner active)."""
+        """Upgrade/set SQLite ``PRAGMA synchronous`` (``FULL`` while managed strategies or shared accounts exist)."""
         if mode not in ("NORMAL", "FULL"):
             raise ValueError(f"invalid SQLite synchronous mode: {mode!r}")
         if self._synchronous == mode:

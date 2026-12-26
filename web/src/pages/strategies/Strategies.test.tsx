@@ -92,6 +92,7 @@ const SAMPLE_FAILED: StrategySummaryView = {
 const LIST_DATA: StrategiesListResp = {
   gen_id: 9,
   runner_enabled: true,
+  runner_disabled_reason: null,
   restore_pending: false,
   safe_to_shutdown: {
     safe: false,
@@ -154,6 +155,52 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(html).toContain("OPEN_CANCEL_JOB");
     expect(html).toContain("一键恢复上次运行");
     expect(html).toContain("全部停止 (STOP-ALL)");
+  });
+
+  it("托管不可用时说明原因并禁用启动、重启与恢复，停止仍可用", () => {
+    const render = (over: Partial<StrategiesListResp>): string =>
+      renderToStaticMarkup(
+        <StrategiesView
+          data={{ ...LIST_DATA, items: [SAMPLE_LIVE], ...over }}
+          selectedSid={null}
+          selectedStatus={null}
+          selectedRestoreSids={new Set(["s_live"])}
+          busySid={null}
+          safeMode={false}
+          loading={false}
+          error={null}
+          onRefresh={NOOP}
+          onSelectSid={NOOP}
+          onToggleRestoreSid={NOOP}
+          onRestoreSelected={NOOP}
+          onOpenStopAll={NOOP}
+          onOpenCreate={NOOP}
+          onStart={NOOP}
+          onResume={NOOP}
+          onOpenConfirm={NOOP}
+          onOpenEdit={NOOP}
+          onOpenRevisions={NOOP}
+          onOpenLimits={NOOP}
+          onOpenCredential={NOOP}
+          onApplyExternal={NOOP}
+          onCancelApply={NOOP}
+          onArchiveToggle={NOOP}
+        />,
+      );
+    const isDisabled = (html: string, label: string): boolean =>
+      new RegExp(`<button[^>]*disabled=""[^>]*>${label}</button>`).test(html);
+
+    const labels = ["启动", "停止", "重启", "一键恢复上次运行"];
+    expect(labels.map((l) => isDisabled(render({}), l))).toEqual([false, false, false, false]);
+    for (const [reason, text] of [
+      ["disabled_by_config", "strategy_runner.enabled: false"],
+      ["no_local_northbound", "northbound.listeners"],
+      ["memory_db", "database.path"],
+    ] as const) {
+      const html = render({ runner_enabled: false, runner_disabled_reason: reason });
+      expect(html, reason).toContain(text);
+      expect(labels.map((l) => isDisabled(html, l)), reason).toEqual([true, false, true, true]);
+    }
   });
 
   it("ConfirmActionDialog 要求输入 confirm_sid、展示 CAS 版本与 409 冲突文案，且每次生成全新 request_id", () => {

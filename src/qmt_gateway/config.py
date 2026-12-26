@@ -25,6 +25,7 @@ from qmt_gateway.domain.accounts import ACCOUNT_ID_RE, PROVIDER_RE, AccountRef
 from qmt_gateway.domain.enums import AccountType, InstrumentClass
 from qmt_gateway.domain.money import ratio_str_to_bp, to_e4
 from qmt_gateway.errors import ConfigError, GatewayError
+from qmt_gateway.storage.db import canonical_db_path
 from qmt_gateway.transport.proxy import ProxySettings, parse_cidrs
 from qmt_gateway.transport.spi import (
     Endpoint,
@@ -299,7 +300,8 @@ class CrashLoopConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class StrategyRunnerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    enabled: bool = False
+    # "auto" is truthy: never test this field directly, use ``resolve_strategy_runner``.
+    enabled: bool | Literal["auto"] = "auto"
     state_root: str = ""
     python: str = ""
     restore_stagger_ms: int = 1000
@@ -1132,6 +1134,75 @@ def _validate_calendar(cfg: GatewayConfig) -> None:
         raise ConfigError("calendar.closed_days and calendar.open_days must not overlap")
 
 
+RunnerDisabledReason = Literal["disabled_by_config", "no_local_northbound", "memory_db"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedStrategyRunner:
+    """Whether managed strategies can run, and where they keep state and logs.
+
+    The directories are also set while disabled, so existing logs stay readable; they are None only for an
+    in-memory database without configured directories.
+    """
+
+    enabled: bool
+    reason: RunnerDisabledReason | None
+    state_root: Path | None
+    log_root: Path | None
+
+
+def _has_local_northbound(cfg: GatewayConfig) -> bool:
+    if cfg.northbound is None:
+        return False
+    for lc in cfg.northbound.listeners:
+        ep = lc.endpoint()
+        if ep.scheme in ("unix", "npipe") or (ep.scheme == "tcp" and is_canonical_loopback_literal(ep.host)):
+            return True
+    return False
+
+
+def resolve_strategy_runner(cfg: GatewayConfig) -> ResolvedStrategyRunner:
+    """Resolve ``strategy_runner`` and its default directories; raises ``ConfigError`` when it cannot run as asked.
+
+    ``GatewayApp`` calls this once at startup and hands the result to every consumer.
+    """
+    sr = cfg.strategy_runner
+    in_memory = cfg.database.path == ":memory:"
+    # An in-memory database has no directory of its own; never fall back to the working directory.
+    base = None if in_memory else canonical_db_path(cfg.database.path).parent
+
+    def _dir(configured: str, default_name: str) -> Path | None:
+        if configured.strip():
+            return Path(configured)
+        return base / default_name if base is not None else None
+
+    state_root = _dir(sr.state_root, "strategy_state")
+    log_root = _dir(cfg.logging.strategy_log_root, "strategy_logs")
+
+    reason: RunnerDisabledReason | None = None
+    if sr.enabled is False:
+        reason = "disabled_by_config"
+    elif not _has_local_northbound(cfg):
+        if sr.enabled is True:
+            raise ConfigError(
+                "strategy_runner.enabled requires at least one local northbound listener "
+                "(loopback tcp://, unix://, or npipe://)"
+            )
+        reason = "no_local_northbound"
+    elif sr.enabled == "auto" and in_memory:
+        reason = "memory_db"
+
+    if reason is None:
+        if state_root is None or log_root is None:
+            raise ConfigError(
+                "strategy_runner.enabled with an in-memory database requires strategy_runner.state_root "
+                "and logging.strategy_log_root"
+            )
+        if os.path.realpath(log_root) == os.path.realpath(state_root):
+            raise ConfigError("strategy_runner.state_root must differ from logging.strategy_log_root")
+    return ResolvedStrategyRunner(enabled=reason is None, reason=reason, state_root=state_root, log_root=log_root)
+
+
 def _validate_strategy_runner(cfg: GatewayConfig) -> None:
     sr = cfg.strategy_runner
     _check_int_range("strategy_runner.restore_stagger_ms", sr.restore_stagger_ms, 0, 60000)
@@ -1156,28 +1227,7 @@ def _validate_strategy_runner(cfg: GatewayConfig) -> None:
         if name in seen_env:
             raise ConfigError(f"strategy_runner.env_allowlist[{i}] is a duplicate entry")
         seen_env.add(name)
-    if sr.enabled:
-        if not cfg.logging.strategy_log_root.strip():
-            raise ConfigError("logging.strategy_log_root is required when strategy_runner.enabled is true")
-        if not sr.state_root.strip():
-            raise ConfigError("strategy_runner.state_root is required when strategy_runner.enabled is true")
-        if os.path.realpath(cfg.logging.strategy_log_root) == os.path.realpath(sr.state_root):
-            raise ConfigError("strategy_runner.state_root must differ from logging.strategy_log_root")
-        has_local_nb = False
-        if cfg.northbound is not None:
-            for lc in cfg.northbound.listeners:
-                ep = lc.endpoint()
-                if ep.scheme in ("unix", "npipe"):
-                    has_local_nb = True
-                    break
-                if ep.scheme == "tcp" and is_canonical_loopback_literal(ep.host):
-                    has_local_nb = True
-                    break
-        if not has_local_nb:
-            raise ConfigError(
-                "strategy_runner.enabled requires at least one local northbound listener "
-                "(loopback tcp://, unix://, or npipe://)"
-            )
+    resolve_strategy_runner(cfg)
 
 
 def _validate_alerts(cfg: GatewayConfig) -> None:
