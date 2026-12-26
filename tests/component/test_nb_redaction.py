@@ -18,7 +18,7 @@ import pytest
 
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.config import GatewayConfig, load_config_text
-from qmt_gateway.redaction import REDACTED, RedactingLogFilter
+from qmt_gateway.redaction import MAX_DYNAMIC_SECRETS, REDACTED, RedactingLogFilter, SecretRedactor
 from qmt_gateway.service import GatewayService
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -210,6 +210,18 @@ async def test_alert_msg_and_data_redacted_for_sink_and_workbench(
         assert alerts["TEST_SECRET_ALERT_K"]["msg"] == f"k={REDACTED}"
     finally:
         await svc.stop()
+
+
+def test_pinned_buckets_do_not_displace_each_other() -> None:
+    red = SecretRedactor([])
+    red.set_pinned_secrets("strategy", ["strategy-key-1"])
+    red.set_pinned_secrets("system_settings", ["api-key-1"])
+    red.set_pinned_secrets("strategy", ["strategy-key-2"])
+    assert red.redact_text("strategy-key-1") == REDACTED  # rotated keys stay redacted through the FIFO
+
+    # Flush the FIFO: anything wrongly demoted from another bucket would now be readable.
+    red.add_secrets(f"ephemeral-{i:05d}" for i in range(MAX_DYNAMIC_SECRETS))
+    assert red.redact_text("api-key-1 strategy-key-2") == f"{REDACTED} {REDACTED}"
 
 
 def test_malformed_yaml_entry_prints_only_line_and_column(tmp_path: Path) -> None:

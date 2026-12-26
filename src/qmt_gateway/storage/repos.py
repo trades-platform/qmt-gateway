@@ -67,6 +67,15 @@ class RiskSwitchRow:
     ts_us: int
 
 
+@dataclass(frozen=True, slots=True)
+class SystemSettingRow:
+    section: str
+    value_json: str
+    version: int
+    actor: str
+    updated_us: int
+
+
 @dataclass(slots=True)
 class StoredEventRow:
     account_id: str
@@ -1601,6 +1610,66 @@ class GatewayRepo:
             params,
         ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- System settings & secrets ----
+
+    def get_system_setting(self, section: str) -> SystemSettingRow | None:
+        r = self.db.conn.execute(
+            "SELECT section, value_json, version, actor, updated_us FROM system_settings WHERE section = ?",
+            (section,),
+        ).fetchone()
+        if r is None:
+            return None
+        return SystemSettingRow(
+            section=str(r["section"]),
+            value_json=str(r["value_json"]),
+            version=int(r["version"]),
+            actor=str(r["actor"]),
+            updated_us=int(r["updated_us"]),
+        )
+
+    def save_system_setting(
+        self,
+        uow: UnitOfWork,
+        *,
+        section: str,
+        value_json: str,
+        expected_version: int,
+        actor: str,
+        now_us: int,
+    ) -> int | None:
+        """CAS write (``expected_version = 0`` = no row yet); returns the new version, or ``None`` when stale."""
+        if expected_version == 0:
+            cur = uow.execute(
+                "INSERT INTO system_settings(section, value_json, version, actor, updated_us) VALUES(?,?,1,?,?) "
+                "ON CONFLICT(section) DO NOTHING",
+                (section, value_json, actor, now_us),
+            )
+        else:
+            cur = uow.execute(
+                "UPDATE system_settings SET value_json = ?, version = version + 1, actor = ?, updated_us = ? "
+                "WHERE section = ? AND version = ?",
+                (value_json, actor, now_us, section, expected_version),
+            )
+        return expected_version + 1 if cur.rowcount == 1 else None
+
+    def get_system_secret(self, key: str) -> str | None:
+        r = self.db.conn.execute("SELECT value FROM system_secrets WHERE key = ?", (key,)).fetchone()
+        return str(r[0]) if r is not None else None
+
+    def list_system_secret_values(self) -> list[str]:
+        return [str(r[0]) for r in self.db.conn.execute("SELECT value FROM system_secrets ORDER BY key")]
+
+    def set_system_secret(self, uow: UnitOfWork, *, key: str, value: str, actor: str, now_us: int) -> None:
+        uow.execute(
+            "INSERT INTO system_secrets(key, value, version, actor, updated_us) VALUES(?,?,1,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, version = version + 1, "
+            "actor = excluded.actor, updated_us = excluded.updated_us",
+            (key, value, actor, now_us),
+        )
+
+    def delete_system_secret(self, uow: UnitOfWork, key: str) -> None:
+        uow.execute("DELETE FROM system_secrets WHERE key = ?", (key,))
 
     # ---- Accounts History & Counts (Issue #40 D12 / §2.6) ----
 

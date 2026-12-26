@@ -8,6 +8,8 @@ from pathlib import Path
 from qmt_gateway.storage.db import Database, enable_and_verify_recursive_triggers
 
 SCHEMA_VERSION: int = 1
+# Tables added to v1 in place during development; an older v1 file lacking any of them must be recreated.
+_REQUIRED_V1_TABLES: tuple[str, ...] = ("account_fee_revs", "system_settings", "system_secrets")
 _SCHEMA_SQL_PATH: Path = Path(__file__).with_name("schema.sql")
 
 
@@ -49,12 +51,11 @@ def migrate(
             "please recreate gateway.db"
         )
     else:
-        fee_tbl = db.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='account_fee_revs'"
-        ).fetchone()
-        if fee_tbl is None:
+        tables = {str(r[0]) for r in db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        missing = [t for t in _REQUIRED_V1_TABLES if t not in tables]
+        if missing:
             raise RuntimeError(
-                f"database schema v{SCHEMA_VERSION} is missing account_fee_revs; please recreate gateway.db"
+                f"database schema v{SCHEMA_VERSION} is missing {', '.join(missing)}; please recreate gateway.db"
             )
 
     db_uuid_row = db.conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()

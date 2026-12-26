@@ -2118,7 +2118,17 @@ CREATE TABLE audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts_us INTEGER NOT NULL, actor TEXT NOT NULL,
   action TEXT NOT NULL, target TEXT, detail_json TEXT
 );
+CREATE TABLE system_settings (             -- Web 维护的系统设置；每个 section 一行非敏感 JSON，version 做乐观锁
+  section TEXT PRIMARY KEY, value_json TEXT NOT NULL, version INTEGER NOT NULL,
+  actor TEXT NOT NULL, updated_us INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE system_secrets (              -- 系统设置的密钥（明文）；所有备份文件中清空，恢复后须重新输入
+  key TEXT PRIMARY KEY, value TEXT NOT NULL, version INTEGER NOT NULL,
+  actor TEXT NOT NULL, updated_us INTEGER NOT NULL
+) WITHOUT ROWID;
 ```
+
+**系统设置接口**：`GET`/`PUT /api/v1/system-settings/{section}`，当前 section 为 `quote_fallback.tickflow`。`GET` 只返回 `has_api_key` 与掩码。`PUT` 提交完整 `config` 与 `expected_version`（无记录时为 0，过期返回 `409`）；`api_key` 留空表示保留原值，清除须显式传 `clear_api_key=true`；更换 `base_url` 的主机或端口时必须重新输入 `api_key`，否则返回 `422`。
 
 ### 7.3 订单状态机（图 5）
 

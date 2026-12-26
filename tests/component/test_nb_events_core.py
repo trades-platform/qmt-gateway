@@ -42,8 +42,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 TOK = "nb_events_core_token_must_be_at_least_32_chars_01"
 ACC = "htsc_stock_01"
 ACC2 = "htsc_credit_01"
-# sha256 of the frozen schema.sql (LF line endings); updated for account_fee_revs.
-SCHEMA_SQL_SHA256 = "1ec5e990efb702ee87ba62576dce355a22b347d97ec4ffb33beed95b76f40a5d"
+# sha256 of the frozen schema.sql (LF line endings); updated for system_settings/system_secrets.
+SCHEMA_SQL_SHA256 = "d6ed4ae8a583869a583402bb18bf0bd71d0152425ae22f5d9ec5dc4095a6d6b6"
 CTX_ALL = CallerContext.internal("all")
 DAY_US = 86_400 * 1_000_000
 

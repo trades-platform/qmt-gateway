@@ -230,6 +230,23 @@ CREATE TABLE audit_log (
 );
 CREATE INDEX ix_audit_target ON audit_log(target, id);
 
+CREATE TABLE system_settings (
+  section    TEXT PRIMARY KEY CHECK (length(section) BETWEEN 1 AND 64),
+  value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+  version    INTEGER NOT NULL CHECK (version >= 1),
+  actor      TEXT NOT NULL,
+  updated_us INTEGER NOT NULL
+) WITHOUT ROWID;
+
+-- Plaintext credentials live only here so backups can drop them wholesale; never copy them into value_json/audit_log.
+CREATE TABLE system_secrets (
+  key        TEXT PRIMARY KEY CHECK (length(key) BETWEEN 1 AND 128),
+  value      TEXT NOT NULL CHECK (length(value) >= 1),
+  version    INTEGER NOT NULL CHECK (version >= 1),
+  actor      TEXT NOT NULL,
+  updated_us INTEGER NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE alloc_fee_schedules (
   fee_ver    INTEGER PRIMARY KEY AUTOINCREMENT,
   params_json TEXT NOT NULL UNIQUE,
