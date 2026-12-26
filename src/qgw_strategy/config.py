@@ -6,6 +6,7 @@ Never echoes secret values in validation errors; never expands env secrets durin
 
 from __future__ import annotations
 
+import enum
 import importlib
 import inspect
 import json
@@ -13,14 +14,15 @@ import os
 import queue
 import re
 import threading
+import types
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, get_args, get_origin, get_type_hints
+from typing import IO, Annotated, Any, Literal, Union, get_args, get_origin, get_type_hints
 
 import msgspec
 
-from qgw_strategy.api import Params, SecretRefMarker, Strategy, StrategyMode
+from qgw_strategy.api import MAX_SYMBOL_LIST, Params, SecretRefMarker, Strategy, StrategyMode
 
 MAX_STDIN_CONFIG_BYTES = 256 * 1024  # 256 KiB (§9.7)
 STDIN_CONFIG_TIMEOUT_S = 10.0
@@ -30,7 +32,14 @@ ENV_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 
 class ConfigValidationError(ValueError):
-    """Configuration or Params validation error (message contains ONLY field path, never raw values)."""
+    """Configuration or Params validation error (message contains ONLY field path, never raw values).
+
+    ``field`` is the machine-readable path of the offending input (e.g. ``params.symbols[1]``) when known.
+    """
+
+    def __init__(self, msg: str, *, field: str | None = None) -> None:
+        super().__init__(msg)
+        self.field = field
 
 
 class PlaintextSecretError(ConfigValidationError):
@@ -81,7 +90,7 @@ def check_no_plaintext_secret_key(obj: Any, path: str = "") -> None:
             ks = str(k)
             child = f"{path}.{ks}" if path else ks
             if ks.lower() == "secret":
-                raise PlaintextSecretError(f"forbidden plaintext secret field at '{child}'")
+                raise PlaintextSecretError(f"forbidden plaintext secret field at '{child}'", field=child)
             check_no_plaintext_secret_key(v, child)
     elif isinstance(obj, list):
         for idx, item in enumerate(obj):
@@ -91,7 +100,7 @@ def check_no_plaintext_secret_key(obj: Any, path: str = "") -> None:
 def validate_entry_spec(entry: str) -> tuple[str, str]:
     """Validate ``strategies.<module>:<Class>`` entry point (§9.6)."""
     if not isinstance(entry, str) or ENTRY_RE.fullmatch(entry) is None:
-        raise ConfigValidationError("invalid field 'entry': must match strategies.<module>:<Class>")
+        raise ConfigValidationError("invalid field 'entry': must match strategies.<module>:<Class>", field="entry")
     mod_name, cls_name = entry.split(":", 1)
     return mod_name, cls_name
 
@@ -339,6 +348,88 @@ def collect_env_ref_values(
     return found
 
 
+_ERR_PATH_RE = re.compile(r" - at `(?:key` in `)?\$([^`]*)`\Z")
+_ERR_MISSING_RE = re.compile(r"\AObject missing required field `([^`]+)`")
+_ERR_UNKNOWN_RE = re.compile(r"\AObject contains unknown field `([^`]+)`")
+
+
+def _params_error(msg: str) -> ConfigValidationError:
+    """Convert a msgspec error into a path-only error; the original text may quote the raw value."""
+    m = _ERR_PATH_RE.search(msg)
+    path = "params" + (m.group(1) if m is not None else "")
+    for label, pattern in (("missing required", _ERR_MISSING_RE), ("unknown", _ERR_UNKNOWN_RE)):
+        m = pattern.match(msg)
+        if m is not None:
+            path = f"{path}.{m.group(1)}"
+            return ConfigValidationError(f"{label} parameter '{path}'", field=path)
+    return ConfigValidationError(f"invalid parameter at '{path}'", field=path)
+
+
+def extract_symbols(schema: Mapping[str, Any], params: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Collect security symbols from ``params`` using the ``x-qgw-widget`` markers in its JSON Schema.
+
+    Returns ``[{"path": "symbols", "kind": "list", "values": ["600519.SH"]}]``; ``kind`` is ``single`` for
+    ``Symbol`` fields. Unset and empty fields are omitted.
+    """
+    defs = schema.get("$defs", {})
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _emit(path: str, kind: str, values: list[Any]) -> None:
+        syms = [v for v in values if isinstance(v, str)]
+        if syms and path not in seen:
+            seen.add(path)
+            out.append({"path": path, "kind": kind, "values": syms})
+
+    def _walk(node: Any, value: Any, path: str) -> None:
+        if not isinstance(node, Mapping) or value is None:
+            return
+        widget = node.get("x-qgw-widget")
+        if widget == "symbol-list" and isinstance(value, (list, tuple)):
+            _emit(path, "list", list(value))
+            return
+        if widget == "symbol" and isinstance(value, str):
+            _emit(path, "single", [value])
+            return
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            _walk(defs.get(ref.rsplit("/", 1)[-1]), value, path)
+        for branch in node.get("anyOf", ()):
+            _walk(branch, value, path)
+        if isinstance(value, Mapping):
+            props = node.get("properties", {})
+            for key, sub in props.items():
+                _walk(sub, value.get(key), f"{path}.{key}" if path else key)
+            for key in value.keys() - props.keys():
+                _walk(node.get("additionalProperties"), value[key], f"{path}.{key}" if path else str(key))
+        elif isinstance(value, (list, tuple)):
+            prefix = node.get("prefixItems", ())
+            for idx, item in enumerate(value):
+                _walk(prefix[idx] if idx < len(prefix) else node.get("items"), item, f"{path}[{idx}]")
+
+    _walk(schema, params, "")
+    return out
+
+
+def params_symbols(params: Params) -> list[dict[str, Any]]:
+    """Symbols used by validated ``params``, including those that come from field defaults."""
+    return extract_symbols(msgspec.json.schema(type(params)), msgspec.to_builtins(params))
+
+
+def _check_symbol_lists(params: Params) -> None:
+    for item in params_symbols(params):
+        if item["kind"] != "list":
+            continue
+        path, values = f"params.{item['path']}", item["values"]
+        if len(values) > MAX_SYMBOL_LIST:
+            raise ConfigValidationError(f"more than {MAX_SYMBOL_LIST} symbols at '{path}'", field=path)
+        first_seen: set[str] = set()
+        for idx, sym in enumerate(values):
+            if sym in first_seen:
+                raise ConfigValidationError(f"duplicate symbol at '{path}[{idx}]'", field=f"{path}[{idx}]")
+            first_seen.add(sym)
+
+
 def expand_and_validate_params(
     params_cls: type[Params],
     raw_params: Mapping[str, Any],
@@ -369,16 +460,16 @@ def expand_and_validate_params(
                 resolved[k] = None
                 continue
             if not isinstance(v, str):
-                raise PlaintextSecretError(f"field '{path}' must be an ${{ENV:VAR}} reference string")
+                raise PlaintextSecretError(f"field '{path}' must be an ${{ENV:VAR}} reference string", field=path)
             m = ENV_REF_RE.fullmatch(v)
             if m is None:
-                raise PlaintextSecretError(f"field '{path}' must use ${{ENV:VAR}} reference, not plaintext")
+                raise PlaintextSecretError(f"field '{path}' must use ${{ENV:VAR}} reference, not plaintext", field=path)
             var_name = m.group(1)
             if var_name not in allow:
-                raise EnvRefError(f"field '{path}' references disallowed env var '{var_name}'")
+                raise EnvRefError(f"field '{path}' references disallowed env var '{var_name}'", field=path)
             if expand_secrets:
                 if var_name not in env:
-                    raise EnvRefError(f"field '{path}' references unset env var '{var_name}'")
+                    raise EnvRefError(f"field '{path}' references unset env var '{var_name}'", field=path)
                 val = env[var_name]
                 if val:
                     expanded_secrets.append(val)
@@ -390,10 +481,10 @@ def expand_and_validate_params(
             assert m is not None
             var_name = m.group(1)
             if var_name not in allow:
-                raise EnvRefError(f"field '{path}' references disallowed env var '{var_name}'")
+                raise EnvRefError(f"field '{path}' references disallowed env var '{var_name}'", field=path)
             if expand_secrets:
                 if var_name not in env:
-                    raise EnvRefError(f"field '{path}' references unset env var '{var_name}'")
+                    raise EnvRefError(f"field '{path}' references unset env var '{var_name}'", field=path)
                 val = env[var_name]
                 if val:
                     expanded_secrets.append(val)
@@ -406,10 +497,8 @@ def expand_and_validate_params(
     try:
         inst = msgspec.convert(resolved, type=params_cls, strict=True)
     except msgspec.ValidationError as exc:
-        # Never echo raw values: extract field path only.
-        msg = str(exc)
-        field_part = msg.split(" - at `", 1)[1].rstrip("`") if " - at `" in msg else "params"
-        raise ConfigValidationError(f"invalid parameter at '{field_part}'") from None
+        raise _params_error(str(exc)) from None
+    _check_symbol_lists(inst)
     return inst, expanded_secrets
 
 
@@ -419,8 +508,61 @@ def load_strategy_class(entry: str) -> type[Strategy]:
     mod = importlib.import_module(mod_name)
     cls = getattr(mod, cls_name, None)
     if not isinstance(cls, type) or not issubclass(cls, Strategy) or cls is Strategy:
-        raise ConfigValidationError(f"entry '{entry}' is not a concrete Strategy subclass")
+        raise ConfigValidationError(f"entry '{entry}' is not a concrete Strategy subclass", field="entry")
     return cls
+
+
+def _restore_enum_order(schema: dict[str, Any], params_cls: type[Params]) -> None:
+    """Put ``enum`` arrays back in declaration order; msgspec sorts them, which lists ``15m`` before ``1m``."""
+    defs = schema.get("$defs", {})
+    seen: set[tuple[str, Any]] = set()
+
+    def _reorder(node: dict[str, Any], declared: list[Any]) -> None:
+        values = node.get("enum")
+        if isinstance(values, list) and all(v in declared for v in values):
+            values.sort(key=declared.index)
+
+    def _walk(node: Any, tp: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        if type(tp).__name__ == "TypeAliasType":  # ``type X = ...``; typing.TypeAliasType needs Python 3.12
+            _walk(node, tp.__value__)
+            return
+        origin, args = get_origin(tp), get_args(tp)
+        if origin is Annotated:
+            _walk(node, args[0])
+        elif origin in (Union, types.UnionType):
+            # msgspec merges all Literal members of a union into a single enum.
+            literals = [v for a in args if get_origin(a) is Literal for v in get_args(a)]
+            for branch in node.get("anyOf", [node]):
+                _reorder(branch, literals)
+                for a in args:
+                    if get_origin(a) is not Literal:
+                        _walk(branch, a)
+        elif origin is Literal:
+            for branch in node.get("anyOf", [node]):
+                _reorder(branch, list(args))
+        elif origin is not None:
+            if "additionalProperties" in node and len(args) == 2:
+                _walk(node["additionalProperties"], args[1])
+            elif "prefixItems" in node:
+                for sub, a in zip(node["prefixItems"], args, strict=False):
+                    _walk(sub, a)
+            elif "items" in node and args:
+                _walk(node["items"], args[0])
+        elif isinstance(tp, type) and "$ref" in node:
+            name = str(node["$ref"]).rsplit("/", 1)[-1]
+            target = defs.get(name)
+            if (name, tp) in seen or not isinstance(target, dict) or target.get("title") != tp.__name__:
+                return
+            seen.add((name, tp))
+            if issubclass(tp, enum.Enum):
+                _reorder(target, [m.value for m in tp])
+            elif issubclass(tp, msgspec.Struct):
+                for f in msgspec.structs.fields(tp):
+                    _walk(target.get("properties", {}).get(f.encode_name), f.type)
+
+    _walk(schema, params_cls)
 
 
 def describe_strategies(strategies_dir: Path | str = "strategies") -> dict[str, Any]:
@@ -440,6 +582,7 @@ def describe_strategies(strategies_dir: Path | str = "strategies") -> dict[str, 
                     entry_id = f"{mod_name}:{name}"
                     p_cls = obj.Params
                     schema = msgspec.json.schema(p_cls)
+                    _restore_enum_order(schema, p_cls)
                     sfields = sorted(_secret_ref_fields(p_cls))
                     if sfields and isinstance(schema, dict):
                         props = schema.get("properties")
@@ -455,6 +598,7 @@ def describe_strategies(strategies_dir: Path | str = "strategies") -> dict[str, 
                         "entry": entry_id,
                         "doc": (inspect.getdoc(obj) or "").splitlines()[0] if inspect.getdoc(obj) else "",
                         "secret_ref_fields": sfields,
+                        "two_sided_orders": bool(obj.two_sided_orders),
                         "params_schema": schema,
                     }
     return {"strategies": entries}
@@ -474,8 +618,10 @@ __all__ = [
     "collect_env_ref_values",
     "describe_strategies",
     "expand_and_validate_params",
+    "extract_symbols",
     "load_external_env_config",
     "load_strategy_class",
+    "params_symbols",
     "parse_managed_config_json",
     "read_stdin_first_line",
     "runtime_config_from_dict",

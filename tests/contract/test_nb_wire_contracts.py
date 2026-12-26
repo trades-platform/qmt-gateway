@@ -4,15 +4,18 @@ T-NB-CON-05, T-NB-CON-06, T-NB-CON-07, T-NB-CON-08, T-NB-CON-09; design D2/D4/D9
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import msgspec
 import pytest
 
+from qgw_strategy import api as sdk
 from qmt_gateway.constants import NB_WS_SUBPROTOCOL
 from qmt_gateway.domain import models as domain_models
 from qmt_gateway.domain import nb_wire as w
+from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.northbound.rpc import NB_METHODS, NB_PRIORITY_METHODS
 from qmt_gateway.protocol import nb_auth
 from qmt_gateway.protocol.codec import (
@@ -614,3 +617,17 @@ def test_schema_file_matches_generated_schema() -> None:
     assert changed != defs["CancelSummaryDTO"]
 
 
+
+
+@pytest.mark.contract
+def test_strategy_sdk_symbols_and_periods_match_gateway() -> None:
+    """The strategy SDK cannot import the gateway, so its copies of these rules are compared here."""
+    assert get_args(get_args(sdk.BarPeriod)[0]) == sdk.BAR_PERIODS
+    assert set(sdk.BAR_PERIODS) <= set(w.PERIODS)
+
+    pattern = re.compile(sdk.SYMBOL_PATTERN)
+    for good in ("600519.SH", "000001.SZ", "159915.SZ"):
+        assert pattern.search(good) and normalize_symbol(good)[0] == good
+    # Whatever the SDK accepts must reach the gateway unchanged.
+    for bad in ("600519.sh", " 600519.SH", "600519.SH\n", "430047.BJ", "600519", "６００５１９.SH"):
+        assert pattern.search(bad) is None, repr(bad)

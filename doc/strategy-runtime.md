@@ -322,6 +322,17 @@ sequenceDiagram
 - **`BrokerAdapter`**：`live`、`place(account, symbol, side, qty, price_e4)`、`cancel(ref: OrderRef)`、`open_orders()`（内部分页全量）、`positions(account)`、`asset(account)`、`bars(symbols, period, count)`（批量 ≤50 标的，减少 `heavy_concurrency=2` 争用）、`instrument(symbol)`、`account_ready(account)`、`subscribe(symbols)`；异常：`NotLive`、`RiskPausedError`、`OrderRejected(code)`。
 - **`Context`**：`strategy_id`、`accounts`、`params`、`broker`、`state`、`log`、`now_us()`、`is_trading_day() -> bool | None`、`market_phase() -> MarketPhase`、`call_every(seconds, name, *, jitter_s=0)`（默认仅交易日触发，可显式声明非交易日运行）。
 - **`Strategy`**：`Params`、`on_start`、`on_quote`（可选）、`on_timer`（可选；K 线策略用 `on_timer + broker.bars()`）、`on_order`、`on_resync`、`on_stop`。
+- **Params 语义类型**：`Symbol`（大写 `600519.SH` / `000001.SZ`）、`SymbolList`（非空、不重复、最多 500 个，可用 `max_length` 收紧）、`BarPeriod`（`1m/5m/15m/30m/60m/1d/1w/1mon`；`15m/30m/60m` 由本地 `1m/5m` 数据合成，需先有相应数据）。策略也可以直接使用自己的 `Literal` 或枚举，无需修改网关。
+- **`param_meta(...)`**：为字段附加标题、约束与表单提示，写入 Schema 的 `x-qgw-widget/group/options/unit/placeholder`。提示只影响显示，取值范围以类型为准，例如：
+
+  ```python
+  period: Annotated[
+      Literal["15m", "30m"],
+      param_meta(title="K 线周期", group="primary", widget="period"),
+  ] = "15m"
+  ```
+
+- **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。
 - **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交）；`FakeBroker` 用于无 QMT 的确定性离线单测。
 
 ### 6.2 SDK 公有化与北向 RPC（一次定型，方法数 29 → 32）
@@ -568,8 +579,8 @@ YAML 仍需保留的原因：数据库路径本身无法存进数据库；监听
 ### 9.8 Params 校验与表单
 
 Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程完成：
-- `qgw-strategy describe` 返回可用入口及其 Params 的 JSON Schema，Web 据此生成表单；
-- 保存 `managed` 或 `external_host` 版本前运行 `qgw-strategy check`，返回字段级错误，不通过则不保存；对秘钥引用只检查变量名与类型，不展开；
+- `qgw-strategy describe` 返回可用入口及其 Params 的 JSON Schema，Web 据此生成表单；枚举按代码中的声明顺序输出，每个入口另带 `two_sided_orders`；
+- 保存 `managed` 或 `external_host` 版本前运行 `qgw-strategy check`，成功时返回解析出的标的 `symbols`（`[{path, kind, values}]`，`kind` 为 `single` 或 `list`），失败时返回 `error` 与字段路径 `field`（如 `params.symbols[1]`），不回显原值，不通过则不保存；对秘钥引用只检查变量名与类型，不展开；
 - 两者都在 SPM 线程池中执行，限时 15s，使用不含秘钥的环境，不连接 Gateway；
 - 校验期间不持有事务。返回后在最终事务内重新检查版本号、策略状态、账户与幂等头，任何一项变化即返回 `409`。
 

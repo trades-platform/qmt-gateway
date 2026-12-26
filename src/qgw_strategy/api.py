@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Protocol, runtime_checkable
+from typing import Annotated, Any, ClassVar, Literal, Protocol, runtime_checkable
 
 import msgspec
 
@@ -37,6 +37,85 @@ class SecretRefMarker:
 
 # Annotate sensitive strategy Params fields with ``SecretRef`` so plaintext values fail validation.
 SecretRef = Annotated[str, SecretRefMarker()]
+
+
+# ------------------------------------------------------------------ Params semantic types & x-qgw-* UI metadata
+
+# Canonical uppercase ``NNNNNN.SH`` / ``NNNNNN.SZ``. ``[0-9]`` rejects full-width digits, and ``(?!\n)`` rejects a
+# trailing newline that Python's ``$`` would accept; the pattern means the same in Python and in browsers.
+SYMBOL_PATTERN = r"^[0-9]{6}\.(SH|SZ)$(?!\n)"
+MAX_SYMBOL_LIST = 500
+BAR_PERIODS = ("1m", "5m", "15m", "30m", "60m", "1d", "1w", "1mon")
+
+ParamGroup = Literal["primary", "params", "advanced"]
+
+Symbol = Annotated[
+    str,
+    msgspec.Meta(
+        pattern=SYMBOL_PATTERN,
+        extra_json_schema={"x-qgw-widget": "symbol", "x-qgw-group": "primary"},
+    ),
+]
+
+# Duplicates and ``MAX_SYMBOL_LIST`` are enforced in ``config.expand_and_validate_params``: msgspec has no uniqueness
+# check, and a ``max_length`` here would stop strategies from declaring their own tighter limit.
+SymbolList = Annotated[
+    tuple[Symbol, ...],
+    msgspec.Meta(
+        min_length=1,
+        extra_json_schema={"x-qgw-widget": "symbol-list", "x-qgw-group": "primary", "uniqueItems": True},
+    ),
+]
+
+BarPeriod = Annotated[
+    Literal["1m", "5m", "15m", "30m", "60m", "1d", "1w", "1mon"],
+    msgspec.Meta(extra_json_schema={"x-qgw-widget": "period"}),
+]
+
+
+def param_meta(
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    widget: str | None = None,
+    group: ParamGroup | None = None,
+    options: Sequence[tuple[Any, str] | tuple[Any, str, str]] | None = None,
+    unit: str | None = None,
+    placeholder: str | None = None,
+    ge: float | None = None,
+    gt: float | None = None,
+    le: float | None = None,
+    lt: float | None = None,
+    min_length: int | None = None,
+    max_length: int | None = None,
+    pattern: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> msgspec.Meta:
+    """Build a ``msgspec.Meta`` carrying the ``x-qgw-*`` form metadata.
+
+    ``options`` lists ``(value, label)`` or ``(value, label, hint)`` for ``Literal`` / enum fields. Metadata only
+    affects how the form is rendered; allowed values always come from the annotated type. Keys merge with those of
+    ``Symbol`` / ``SymbolList`` / ``BarPeriod``, so only what differs needs to be given.
+    """
+    xmeta: dict[str, Any] = dict(extra or {})
+    for key, value in (("widget", widget), ("group", group), ("unit", unit), ("placeholder", placeholder)):
+        if value is not None:
+            xmeta[f"x-qgw-{key}"] = value
+    if options is not None:
+        xmeta["x-qgw-options"] = [dict(zip(("value", "label", "hint"), opt, strict=False)) for opt in options]
+    kwargs: dict[str, Any] = {
+        "title": title,
+        "description": description,
+        "ge": ge,
+        "gt": gt,
+        "le": le,
+        "lt": lt,
+        "min_length": min_length,
+        "max_length": max_length,
+        "pattern": pattern,
+        "extra_json_schema": xmeta or None,
+    }
+    return msgspec.Meta(**kwargs)
 
 
 # ------------------------------------------------------------------ exceptions
@@ -300,6 +379,8 @@ class Strategy(ABC):
     """Base class for user strategies under ``strategies/``."""
 
     Params: type[Params] = Params
+    # Set True when the strategy may hold BUY and SELL orders on one symbol at the same time (e.g. grid).
+    two_sided_orders: ClassVar[bool] = False
 
     @abstractmethod
     async def on_start(self, ctx: Context, snapshot: StartSnapshot) -> None: ...
@@ -322,21 +403,26 @@ class Strategy(ABC):
 
 __all__ = [
     "AssetView",
+    "BAR_PERIODS",
     "Bar",
+    "BarPeriod",
     "BrokerAdapter",
     "Context",
     "InstrumentView",
     "MAX_BARS_BATCH_SYMBOLS",
+    "MAX_SYMBOL_LIST",
     "MarketPhase",
     "NotLive",
     "OrderOutcomeUnknown",
     "OrderRef",
     "OrderRejected",
     "OrderView",
+    "ParamGroup",
     "Params",
     "PositionView",
     "QuoteView",
     "RiskPausedError",
+    "SYMBOL_PATTERN",
     "SecretRef",
     "SecretRefMarker",
     "Side",
@@ -346,5 +432,8 @@ __all__ = [
     "StrategyError",
     "StrategyLogger",
     "StrategyMode",
+    "Symbol",
+    "SymbolList",
     "TimerCallback",
+    "param_meta",
 ]

@@ -24,6 +24,8 @@ from qgw_strategy.api import (
     RiskPausedError,
     StartSnapshot,
     Strategy,
+    Symbol,
+    param_meta,
 )
 
 
@@ -36,10 +38,12 @@ class SmaCrossParams(Params):
         ),
     ]
     symbol: Annotated[
-        str,
-        msgspec.Meta(
+        Symbol,
+        param_meta(
             title="标的证券代码",
             description="订阅行情与下单的证券代码，例如 600519.SH 或 000001.SZ",
+            group="primary",
+            placeholder="600519.SH",
         ),
     ]
     fast_window: Annotated[
