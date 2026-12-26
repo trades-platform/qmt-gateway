@@ -16,6 +16,7 @@ from qgw_strategy.config import (
     describe_strategies,
     expand_and_validate_params,
     load_strategy_class,
+    params_symbols,
     validate_entry_spec,
 )
 from qgw_strategy.host import EXIT_CONFIG, EXIT_OK, run_host
@@ -71,7 +72,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         cfg: dict[str, Any] = raw_cfg_sub if isinstance(raw_cfg_sub, dict) else obj
         entry = cfg.get("entry")
         if not isinstance(entry, str):
-            raise ConfigValidationError("missing field 'entry'")
+            raise ConfigValidationError("missing field 'entry'", field="entry")
         validate_entry_spec(entry)
         cls = load_strategy_class(entry)
         allow_a = obj.get("env_allowlist") or []
@@ -86,17 +87,20 @@ def _cmd_check(args: argparse.Namespace) -> int:
         ]
         raw_params = cfg.get("params") or {}
         if not isinstance(raw_params, dict):
-            raise ConfigValidationError("invalid field 'params'")
-        expand_and_validate_params(
+            raise ConfigValidationError("invalid field 'params'", field="params")
+        params, _ = expand_and_validate_params(
             cls.Params,
             raw_params,
             env_allowlist=merged_allow,
             expand_secrets=False,
         )
-        print(json.dumps({"ok": True, "entry": entry}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "entry": entry, "symbols": params_symbols(params)}, ensure_ascii=False))
         return EXIT_OK
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        err: dict[str, Any] = {"ok": False, "error": str(exc)}
+        if isinstance(exc, ConfigValidationError) and exc.field is not None:
+            err["field"] = exc.field
+        print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
         return EXIT_CONFIG
 
 

@@ -7,6 +7,7 @@ never pull in runtime/SDK modules.
 from qgw_strategy.api import (
     AssetView,
     Bar,
+    BarPeriod,
     BrokerAdapter,
     Context,
     InstrumentView,
@@ -28,11 +29,15 @@ from qgw_strategy.api import (
     StrategyError,
     StrategyLogger,
     StrategyMode,
+    Symbol,
+    SymbolList,
+    param_meta,
 )
 
 __all__ = [
     "AssetView",
     "Bar",
+    "BarPeriod",
     "BrokerAdapter",
     "Context",
     "InstrumentView",
@@ -54,4 +59,7 @@ __all__ = [
     "StrategyError",
     "StrategyLogger",
     "StrategyMode",
+    "Symbol",
+    "SymbolList",
+    "param_meta",
 ]
