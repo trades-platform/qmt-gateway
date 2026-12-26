@@ -19,6 +19,14 @@ export interface AlertView {
   data: Record<string, unknown> | null;
 }
 
+export interface QuoteFallbackHealth {
+  mode: "PRIMARY_QMT" | "FALLBACK_TICKFLOW";
+  state: "OFF" | "IDLE" | "SUSPECT" | "ACTIVE" | "RECOVERING";
+  trade_blocked: boolean;
+  since_us: Us | null;
+  source_health: "unknown" | "ok" | "degraded" | "auth_failed";
+}
+
 export interface HealthView {
   ok: boolean;
   safe_mode: boolean;
@@ -31,6 +39,7 @@ export interface HealthView {
   unknown_orders: number;
   recent_alerts: AlertView[] /* 最近 20，新→旧 */;
   server_us: Us;
+  quote_fallback: QuoteFallbackHealth;
 }
 
 export interface HbView {

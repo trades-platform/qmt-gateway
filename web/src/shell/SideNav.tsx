@@ -2,7 +2,6 @@ import { useCallback, useState, type ReactNode } from "react";
 import { NavLink } from "react-router-dom";
 
 import { NAV } from "../nav";
-import { SystemSettingsDialog } from "./SystemSettingsDialog";
 
 export const SIDENAV_EXPANDED_KEY = "qgw.wb.sidenav.expanded";
 
@@ -73,14 +72,12 @@ function SettingsIcon(): ReactNode {
 export interface SideNavProps {
   /** 仅用于测试或受控初始值；缺省时读取 localStorage 持久化状态。 */
   initialExpanded?: boolean;
-  /** 仅用于测试；缺省关闭。 */
-  initialSettingsOpen?: boolean;
+  onOpenSettings: () => void;
 }
 
 /** 左侧主导航：默认 56px 图标轨，仅通过底部按钮手动切换 200px 展开态。 */
-export function SideNav({ initialExpanded, initialSettingsOpen = false }: SideNavProps = {}): ReactNode {
+export function SideNav({ initialExpanded, onOpenSettings }: SideNavProps): ReactNode {
   const [expanded, setExpanded] = useState<boolean>(() => initialExpanded ?? readSidenavExpanded());
-  const [settingsOpen, setSettingsOpen] = useState<boolean>(initialSettingsOpen);
 
   const toggleExpanded = useCallback(() => {
     setExpanded((prev) => {
@@ -90,60 +87,55 @@ export function SideNav({ initialExpanded, initialSettingsOpen = false }: SideNa
     });
   }, []);
 
-  const closeSettings = useCallback(() => setSettingsOpen(false), []);
-
   return (
-    <>
-      <nav
-        className={`sidenav${expanded ? " expanded" : ""}`}
-        aria-label="主导航"
-        data-expanded={expanded ? "true" : "false"}
-      >
-        <div className="sidenav-list">
-          {NAV.map((item) => (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              title={expanded ? undefined : item.label}
-              className={({ isActive }) => `sidenav-item${isActive ? " active" : ""}`}
-            >
-              <span className="icon" aria-hidden="true">
-                {item.icon}
-              </span>
-              <span className="sidenav-label">{item.label}</span>
-            </NavLink>
-          ))}
-        </div>
-        <div className="sidenav-footer">
-          {expanded && (
-            <button
-              type="button"
-              className="sidenav-action sidenav-settings-btn"
-              onClick={() => setSettingsOpen(true)}
-              aria-label="系统设置"
-              title="系统设置"
-            >
-              <span className="icon" aria-hidden="true">
-                <SettingsIcon />
-              </span>
-              <span className="sidenav-label">设置</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="sidenav-action sidenav-toggle-btn"
-            onClick={toggleExpanded}
-            aria-expanded={expanded}
-            aria-label={expanded ? "收起侧边栏" : "展开侧边栏"}
-            title={expanded ? "收起侧边栏" : "展开侧边栏"}
+    <nav
+      className={`sidenav${expanded ? " expanded" : ""}`}
+      aria-label="主导航"
+      data-expanded={expanded ? "true" : "false"}
+    >
+      <div className="sidenav-list">
+        {NAV.map((item) => (
+          <NavLink
+            key={item.path}
+            to={item.path}
+            title={expanded ? undefined : item.label}
+            className={({ isActive }) => `sidenav-item${isActive ? " active" : ""}`}
           >
             <span className="icon" aria-hidden="true">
-              <SidebarToggleIcon expanded={expanded} />
+              {item.icon}
             </span>
+            <span className="sidenav-label">{item.label}</span>
+          </NavLink>
+        ))}
+      </div>
+      <div className="sidenav-footer">
+        {expanded && (
+          <button
+            type="button"
+            className="sidenav-action sidenav-settings-btn"
+            onClick={onOpenSettings}
+            aria-label="系统设置"
+            title="系统设置"
+          >
+            <span className="icon" aria-hidden="true">
+              <SettingsIcon />
+            </span>
+            <span className="sidenav-label">设置</span>
           </button>
-        </div>
-      </nav>
-      {settingsOpen && <SystemSettingsDialog onClose={closeSettings} />}
-    </>
+        )}
+        <button
+          type="button"
+          className="sidenav-action sidenav-toggle-btn"
+          onClick={toggleExpanded}
+          aria-expanded={expanded}
+          aria-label={expanded ? "收起侧边栏" : "展开侧边栏"}
+          title={expanded ? "收起侧边栏" : "展开侧边栏"}
+        >
+          <span className="icon" aria-hidden="true">
+            <SidebarToggleIcon expanded={expanded} />
+          </span>
+        </button>
+      </div>
+    </nav>
   );
 }

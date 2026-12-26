@@ -2,7 +2,7 @@ import { useCallback, useEffect, type MouseEvent, type ReactNode } from "react";
 
 import { Button } from "./Button";
 
-export type ModalSize = "md" | "wide" | "xl";
+export type ModalSize = "md" | "wide" | "xl" | "settings";
 
 export interface ModalProps {
   title: ReactNode;
@@ -54,9 +54,7 @@ export function Modal({
     }
   };
 
-  const cardCls = ["modal-card", size === "wide" ? "modal-wide" : size === "xl" ? "modal-xl" : ""]
-    .filter(Boolean)
-    .join(" ");
+  const cardCls = size === "md" ? "modal-card" : `modal-card modal-${size}`;
 
   return (
     <div
