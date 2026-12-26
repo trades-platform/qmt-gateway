@@ -2232,6 +2232,10 @@ button:disabled {
   gap: 10px;
   padding: 14px;
 }
+/* .panel 允许收缩到 0 高；弹窗内容超高时应滚动，而不是把面板压没 */
+.modal-body > .panel {
+  flex: none;
+}
 .modal-foot {
   flex: none;
   display: flex;
@@ -2453,6 +2457,52 @@ button:disabled {
 .b10-section-title {
   font-weight: 600;
   font-size: 12px;
+}
+h4.b10-section-title {
+  margin: 0;
+}
+details.b10-section {
+  display: block;
+}
+details.b10-section > summary {
+  cursor: pointer;
+}
+details.b10-section > summary ~ * {
+  margin-top: 8px;
+}
+.b10-section-title .muted {
+  font-weight: 400;
+}
+.b10-grow {
+  flex: 1;
+  min-width: 0;
+}
+.b10-tag-remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-weight: 600;
+}
+.b10-symbol-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.b10-dialog-foot {
+  position: sticky;
+  bottom: -14px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 -14px -14px;
+  padding: 0 14px 14px;
+  background: var(--panel);
+}
+.b10-dialog-foot .modal-foot {
+  align-items: center;
 }
 .b10-schema-hint {
   font-size: 11px;

@@ -2,6 +2,7 @@
 
 import { ApiHttpError } from "../../api/client";
 import type {
+  ConfigConfirmRequired,
   LastRunItemView,
   LogItemView,
   ParamsFieldSchema,
@@ -11,6 +12,8 @@ import type {
   StrategySummaryView,
 } from "../../api/strategies";
 import type { TagTone } from "../../ui/Tag";
+
+import { checkSymbol, MAX_SYMBOL_LIST } from "./symbolInput";
 
 export interface StatusBadge {
   label: string;
@@ -67,6 +70,25 @@ export function formatStrategyError(err: unknown): string {
     return `${err.code} (${err.status}): ${err.message}`;
   }
   return err instanceof Error ? err.message : String(err);
+}
+
+function errorData(err: unknown): Record<string, unknown> | null {
+  return err instanceof ApiHttpError && err.data && typeof err.data === "object"
+    ? (err.data as Record<string, unknown>)
+    : null;
+}
+
+/** 422 中的 `data.field`，如 `params.symbols[1]`、`on_start_orders`。 */
+export function serverErrorField(err: unknown): string | null {
+  const field = errorData(err)?.field;
+  return typeof field === "string" ? field : null;
+}
+
+/** 保存或回滚被要求确认时，返回将移除的代码与遗留的持仓、委托。 */
+export function confirmRequiredFrom(err: unknown): ConfigConfirmRequired | null {
+  const d = errorData(err);
+  if (d?.field !== "confirm_sid" || !Array.isArray(d.removed)) return null;
+  return d as unknown as ConfigConfirmRequired;
 }
 
 export interface LogViewerState {
@@ -135,6 +157,61 @@ export interface ResolvedParamsSchema {
   required: Set<string>;
   additionalProperties: boolean | ParamsFieldSchema;
   defs: Record<string, ParamsFieldSchema>;
+}
+
+export type ParamGroup = "primary" | "params" | "advanced";
+
+/** 按 `x-qgw-group` 分区；未声明时代码字段归入 primary，其余归入 params。primary 内代码字段在前。 */
+export function partitionParamsByGroup(schema: ResolvedParamsSchema): Record<ParamGroup, string[]> {
+  const out: Record<ParamGroup, string[]> = { primary: [], params: [], advanced: [] };
+  const symbolKeys = new Set<string>();
+  for (const [key, spec] of Object.entries(schema.properties)) {
+    const { base } = unwrapFieldSchema(spec, schema.defs);
+    const isSymbol = base["x-qgw-widget"] === "symbol" || base["x-qgw-widget"] === "symbol-list";
+    if (isSymbol) symbolKeys.add(key);
+    const group = base["x-qgw-group"];
+    if (group === "primary" || group === "params" || group === "advanced") out[group].push(key);
+    else out[isSymbol ? "primary" : "params"].push(key);
+  }
+  out.primary.sort((a, b) => Number(symbolKeys.has(b)) - Number(symbolKeys.has(a)));
+  return out;
+}
+
+/** 顶层代码字段中已填写的代码，用于摘要显示。 */
+export function topLevelSymbols(schema: ResolvedParamsSchema, params: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  for (const [key, spec] of Object.entries(schema.properties)) {
+    const widget = unwrapFieldSchema(spec, schema.defs).base["x-qgw-widget"];
+    if (widget !== "symbol" && widget !== "symbol-list") continue;
+    const val = params[key];
+    for (const s of Array.isArray(val) ? val : [val]) {
+      if (typeof s === "string" && s) out.add(s);
+    }
+  }
+  return [...out];
+}
+
+export function isAccountField(key: string, base: ParamsFieldSchema): boolean {
+  return base["x-qgw-widget"] === "account" || (key === "account" && base["x-qgw-widget"] === undefined);
+}
+
+/** 只授权了一个账户时，填入尚未填写的账户参数；没有变化时返回原对象。 */
+export function fillSingleAccount(
+  params: Record<string, unknown>,
+  schema: ResolvedParamsSchema,
+  accounts: readonly string[],
+): Record<string, unknown> {
+  if (accounts.length !== 1) return params;
+  const next = { ...params };
+  let changed = false;
+  for (const [key, spec] of Object.entries(schema.properties)) {
+    const { base } = unwrapFieldSchema(spec, schema.defs);
+    if (base.type === "string" && isAccountField(key, base) && params[key] === "") {
+      next[key] = accounts[0];
+      changed = true;
+    }
+  }
+  return changed ? next : params;
 }
 
 export interface UnwrappedFieldSchema {
@@ -370,6 +447,16 @@ export function mergeParamsOnEntrySwitch(
   return { merged, droppedKeys, addedKeys };
 }
 
+/** 规则由策略代码（Python）给出；浏览器不支持其语法时交给服务端校验。 */
+function matchesPattern(pattern: string, val: string): boolean {
+  try {
+    return new RegExp(pattern).test(val);
+  } catch {
+    return true;
+  }
+}
+
+/** 错误路径与服务端 `field` 去掉 `params.` 后一致，如 `symbols[1]`、`legs[0].symbol`。 */
 export function validateParamsAgainstSchema(
   params: Record<string, unknown>,
   entry: StrategyEntrySchema | undefined,
@@ -384,6 +471,120 @@ export function validateParamsAgainstSchema(
   const secretFields = new Set(entry?.secret_ref_fields ?? []);
   const envSet = new Set(envPassthrough);
 
+  function checkArray(val: unknown[], base: ParamsFieldSchema, path: string): void {
+    const isSymbolList = base["x-qgw-widget"] === "symbol-list";
+    const minItems = base.minItems ?? 0;
+    const maxItems = isSymbolList ? Math.min(base.maxItems ?? MAX_SYMBOL_LIST, MAX_SYMBOL_LIST) : base.maxItems;
+    if (val.length < minItems) {
+      errors[path] = val.length === 0 ? "请至少添加 1 项" : `至少需要 ${minItems} 项`;
+    } else if (maxItems !== undefined && val.length > maxItems) {
+      errors[path] = `最多 ${maxItems} 项，请删减 ${val.length - maxItems} 项`;
+    }
+    const firstIndex = new Map<unknown, number>();
+    val.forEach((item, idx) => {
+      const itemPath = `${path}[${idx}]`;
+      if (base.items) checkValue(item, "", base.items, itemPath, true);
+      if ((base.uniqueItems || isSymbolList) && errors[itemPath] === undefined) {
+        const first = firstIndex.get(item);
+        if (first !== undefined) errors[itemPath] = `与第 ${first + 1} 项重复`;
+        else firstIndex.set(item, idx);
+      }
+    });
+  }
+
+  function checkValue(
+    val: unknown,
+    key: string,
+    rawSpec: ParamsFieldSchema,
+    path: string,
+    required: boolean,
+  ): void {
+    const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, resolved.defs);
+    const isReq = required && !nullable;
+
+    if (val === undefined) {
+      if (required) errors[path] = "该项为必填项，请填写有效值";
+      return;
+    }
+    if (val === null) {
+      if (!nullable) errors[path] = "该项不可为空，请填写有效值";
+      return;
+    }
+
+    if (isSecretFieldSchema(key, rawSpec, secretFields)) {
+      if (typeof val !== "string" || !ENV_REF_EXACT_RE.test(val)) {
+        errors[path] = "请填写合法的环境变量名（仅允许字母、数字与下划线，严禁明文秘钥）";
+      } else {
+        const vn = extractEnvVarName(val);
+        if (vn && !envSet.has(vn)) {
+          envWarnings[path] = `环境变量 ${vn} 尚未加入「透传环境变量白名单」（高级设置），启动前请先加入白名单。`;
+        }
+      }
+      return;
+    }
+
+    if (isComplexUnion) return;
+
+    if (Array.isArray(base.enum) && base.enum.length > 0) {
+      if (!base.enum.includes(val)) errors[path] = "当前值不在允许的枚举选项内";
+      return;
+    }
+
+    if (base.type === "string") {
+      if (typeof val !== "string") {
+        errors[path] = "请输入文本字符串";
+      } else if (isReq && val.trim() === "") {
+        errors[path] = "该项为必填项，不能为空";
+      } else if (base["x-qgw-widget"] === "symbol") {
+        const c = checkSymbol(val);
+        if (c.kind === "empty") errors[path] = "请输入证券代码";
+        else if (c.kind !== "ok") errors[path] = c.message;
+        else if (c.symbol !== val) errors[path] = `请改为规范格式 ${c.symbol}`;
+        else if (base.pattern !== undefined && !matchesPattern(base.pattern, val)) errors[path] = "此策略不支持该代码";
+      } else if (typeof base.minLength === "number" && val.length < base.minLength) {
+        errors[path] = `长度不能少于 ${base.minLength} 个字符`;
+      } else if (typeof base.maxLength === "number" && val.length > base.maxLength) {
+        errors[path] = `长度不能超过 ${base.maxLength} 个字符`;
+      } else if (base.pattern !== undefined && !matchesPattern(base.pattern, val)) {
+        errors[path] = `格式不符合要求（规则：${base.pattern}）`;
+      }
+    } else if (base.type === "integer" || base.type === "number") {
+      if (typeof val !== "number" || !Number.isFinite(val)) {
+        errors[path] = base.type === "integer" ? "请输入有效整数" : "请输入有效数值";
+      } else if (base.type === "integer" && !Number.isSafeInteger(val)) {
+        errors[path] = "请输入有效整数（不支持小数）";
+      } else if (typeof base.minimum === "number" && val < base.minimum) {
+        errors[path] = `数值不能小于 ${base.minimum}`;
+      } else if (typeof base.maximum === "number" && val > base.maximum) {
+        errors[path] = `数值不能大于 ${base.maximum}`;
+      } else if (typeof base.exclusiveMinimum === "number" && val <= base.exclusiveMinimum) {
+        errors[path] = `数值必须大于 ${base.exclusiveMinimum}`;
+      } else if (typeof base.exclusiveMaximum === "number" && val >= base.exclusiveMaximum) {
+        errors[path] = `数值必须小于 ${base.exclusiveMaximum}`;
+      } else if (typeof base.multipleOf === "number" && base.multipleOf > 0) {
+        if (base.type === "integer" && Number.isInteger(base.multipleOf) && val % base.multipleOf !== 0) {
+          errors[path] = `数值须为 ${base.multipleOf} 的整数倍`;
+        }
+      }
+    } else if (base.type === "boolean") {
+      if (typeof val !== "boolean") errors[path] = "请选择开或关";
+    } else if (base.type === "array") {
+      if (!Array.isArray(val)) errors[path] = "请输入列表数组";
+      else checkArray(val, base, path);
+    } else if (base.type === "object") {
+      if (typeof val !== "object" || Array.isArray(val)) {
+        errors[path] = "请输入合法对象";
+      } else if (base.properties && typeof base.properties === "object") {
+        checkObject(
+          val as Record<string, unknown>,
+          base.properties,
+          new Set(Array.isArray(base.required) ? base.required : []),
+          path,
+        );
+      }
+    }
+  }
+
   function checkObject(
     obj: Record<string, unknown>,
     props: Record<string, ParamsFieldSchema>,
@@ -391,94 +592,7 @@ export function validateParamsAgainstSchema(
     prefix: string,
   ): void {
     for (const [k, rawSpec] of Object.entries(props)) {
-      const path = prefix ? `${prefix}.${k}` : k;
-      const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, resolved.defs);
-      const val = obj[k];
-      const isReq = reqSet.has(k) && !nullable;
-      const isSecret = isSecretFieldSchema(k, rawSpec, secretFields);
-
-      if (val === undefined) {
-        if (reqSet.has(k)) {
-          errors[path] = "该项为必填项，请填写有效值";
-        }
-        continue;
-      }
-      if (val === null) {
-        if (!nullable) {
-          errors[path] = "该项不可为空，请填写有效值";
-        }
-        continue;
-      }
-
-      if (isSecret) {
-        if (typeof val !== "string" || !ENV_REF_EXACT_RE.test(val)) {
-          errors[path] = "请填写合法的环境变量名（仅允许字母、数字与下划线，严禁明文秘钥）";
-        } else {
-          const vn = extractEnvVarName(val);
-          if (vn && !envSet.has(vn)) {
-            envWarnings[path] = `环境变量 ${vn} 尚未加入上方「透传环境变量白名单」，启动前请先加入白名单。`;
-          }
-        }
-        continue;
-      }
-
-      if (isComplexUnion) continue;
-
-      if (Array.isArray(base.enum) && base.enum.length > 0) {
-        if (!base.enum.includes(val)) {
-          errors[path] = "当前值不在允许的枚举选项内";
-        }
-        continue;
-      }
-
-      if (base.type === "string") {
-        if (typeof val !== "string") {
-          errors[path] = "请输入文本字符串";
-        } else if (isReq && val.trim() === "") {
-          errors[path] = "该项为必填项，不能为空";
-        } else if (typeof base.minLength === "number" && val.length < base.minLength) {
-          errors[path] = `长度不能少于 ${base.minLength} 个字符`;
-        } else if (typeof base.maxLength === "number" && val.length > base.maxLength) {
-          errors[path] = `长度不能超过 ${base.maxLength} 个字符`;
-        }
-      } else if (base.type === "integer" || base.type === "number") {
-        if (typeof val !== "number" || !Number.isFinite(val)) {
-          errors[path] = base.type === "integer" ? "请输入有效整数" : "请输入有效数值";
-        } else if (base.type === "integer" && !Number.isSafeInteger(val)) {
-          errors[path] = "请输入有效整数（不支持小数）";
-        } else if (typeof base.minimum === "number" && val < base.minimum) {
-          errors[path] = `数值不能小于 ${base.minimum}`;
-        } else if (typeof base.maximum === "number" && val > base.maximum) {
-          errors[path] = `数值不能大于 ${base.maximum}`;
-        } else if (typeof base.exclusiveMinimum === "number" && val <= base.exclusiveMinimum) {
-          errors[path] = `数值必须大于 ${base.exclusiveMinimum}`;
-        } else if (typeof base.exclusiveMaximum === "number" && val >= base.exclusiveMaximum) {
-          errors[path] = `数值必须小于 ${base.exclusiveMaximum}`;
-        } else if (typeof base.multipleOf === "number" && base.multipleOf > 0) {
-          if (base.type === "integer" && Number.isInteger(base.multipleOf) && val % base.multipleOf !== 0) {
-            errors[path] = `数值须为 ${base.multipleOf} 的整数倍`;
-          }
-        }
-      } else if (base.type === "boolean") {
-        if (typeof val !== "boolean") {
-          errors[path] = "请选择开或关";
-        }
-      } else if (base.type === "array") {
-        if (!Array.isArray(val)) {
-          errors[path] = "请输入列表数组";
-        }
-      } else if (base.type === "object") {
-        if (typeof val !== "object" || Array.isArray(val)) {
-          errors[path] = "请输入合法对象";
-        } else if (base.properties && typeof base.properties === "object") {
-          checkObject(
-            val as Record<string, unknown>,
-            base.properties,
-            new Set(Array.isArray(base.required) ? base.required : []),
-            path,
-          );
-        }
-      }
+      checkValue(obj[k], k, rawSpec, prefix ? `${prefix}.${k}` : k, reqSet.has(k));
     }
   }
 

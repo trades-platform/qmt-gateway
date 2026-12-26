@@ -7,6 +7,7 @@ import {
   newRequestId,
   shouldReconnectLogSse,
   type StrategiesListResp,
+  type StrategyEntrySchema,
   type StrategySummaryView,
 } from "../../api/strategies";
 import {
@@ -30,9 +31,14 @@ import { ParamsForm } from "./ParamsForm";
 import { StrategiesView } from "./StrategiesPage";
 import { shouldCloseModalOnBackdrop, shouldCloseModalOnKey } from "../../ui/Modal";
 import { ConfirmActionDialog, CredentialOnceModal, StrategyConfigDialog } from "./StrategyDialogs";
+import { LOADING_ENTRIES, type StrategyEntriesState } from "./strategyEntries";
 import { StrategyLogPanelView } from "./StrategyLogPanel";
 
 const NOOP = (): void => undefined;
+
+function readyEntries(entries: StrategyEntrySchema[]): StrategyEntriesState {
+  return { ...LOADING_ENTRIES, status: entries.length > 0 ? "ready" : "empty", entries };
+}
 
 const SAMPLE_LIVE: StrategySummaryView = {
   sid: "s_live",
@@ -461,7 +467,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       <StrategyConfigDialog
         mode="create"
         existing={null}
-        entries={entries}
+        entriesState={readyEntries(entries)}
+        onReloadEntries={NOOP}
         availableAccounts={["acc_a"]}
         onClose={NOOP}
         onDone={NOOP}
@@ -578,7 +585,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       <StrategyConfigDialog
         mode="create"
         existing={null}
-        entries={[]}
+        entriesState={readyEntries([])}
+        onReloadEntries={NOOP}
         availableAccounts={["acc_credit"]}
         initialSharedAllocs={{ acc_credit: activeCreditAlloc }}
         initialAllocPrechecks={{ acc_credit: precheckCredit }}
@@ -627,7 +635,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
           },
           effective_config: null,
         }}
-        entries={[]}
+        entriesState={readyEntries([])}
+        onReloadEntries={NOOP}
         availableAccounts={["acc_credit"]}
         initialSharedAllocs={{ acc_credit: activeCreditAlloc }}
         onClose={NOOP}
@@ -747,7 +756,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(formHtml).toContain("最大滑点（基点）");
     expect(formHtml).toContain("已开启");
     expect(formHtml).toContain("${ENV:MY_SECRET}");
-    expect(formHtml).toContain("MY_SECRET 尚未加入上方「透传环境变量白名单」");
+    expect(formHtml).toContain("MY_SECRET 尚未加入「透传环境变量白名单」");
     expect(formHtml).toContain("不设置");
     expect(formHtml).toContain("当前未设置（将提交为 null）");
     expect(formHtml).toContain("检测到未在当前参数定义中的已有字段");
@@ -827,7 +836,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
           current_config: { kind: "unmanaged_sdk", allowed_accounts: ["acc_a"], params: {} },
           effective_config: null,
         }}
-        entries={[richEntry]}
+        entriesState={readyEntries([richEntry])}
+        onReloadEntries={NOOP}
         availableAccounts={["acc_a"]}
         onClose={NOOP}
         onDone={NOOP}
@@ -911,7 +921,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
           },
           effective_config: null,
         }}
-        entries={[smaEntry]}
+        entriesState={readyEntries([smaEntry])}
+        onReloadEntries={NOOP}
         availableAccounts={["acc_a"]}
         onClose={NOOP}
         onDone={NOOP}

@@ -7,7 +7,6 @@ import {
   strategiesApi,
   type StrategiesListResp,
   type StrategyConfigDetailResp,
-  type StrategyEntrySchema,
   type StrategyFullStatusResp,
   type StrategyRevisionsResp,
   type StrategySummaryView,
@@ -22,7 +21,6 @@ import {
   formatStrategyError,
   formatStrategyLabel,
   isPendingRestart,
-  normalizeDescribeEntries,
   reconcileRestoreSelection,
   strategyStatusBadge,
 } from "./helpers";
@@ -36,6 +34,7 @@ import {
   StrategyConfigDialog,
   type ConfirmableAction,
 } from "./StrategyDialogs";
+import { shouldReloadEntries, useStrategyEntries } from "./strategyEntries";
 import { StrategyLogPanel } from "./StrategyLogPanel";
 
 export interface StrategiesViewProps {
@@ -350,7 +349,7 @@ export function StrategiesPage(): ReactNode {
   const { health, accounts } = useShell();
   const safeMode = Boolean(health?.safe_mode);
   const [data, setData] = useState<StrategiesListResp | null>(null);
-  const [entries, setEntries] = useState<StrategyEntrySchema[]>([]);
+  const { state: entriesState, reload: reloadEntries } = useStrategyEntries();
   const [selectedSid, setSelectedSid] = useState<string | null>(null);
   const [selectedStatus, setSelectedStatus] = useState<StrategyFullStatusResp | null>(null);
   const [selectedRestoreSids, setSelectedRestoreSids] = useState<Set<string>>(new Set());
@@ -379,6 +378,17 @@ export function StrategiesPage(): ReactNode {
     setActiveModal(next);
   }, []);
 
+  const entriesReady = entriesState.status === "ready";
+  useEffect(() => {
+    if (!entriesReady) reloadEntries();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在进入页面时加载一次，之后由弹窗或用户触发
+  }, []);
+
+  function openConfigModal(next: ActiveStrategyModal): void {
+    if (shouldReloadEntries(entriesState)) reloadEntries();
+    setActiveModal(next);
+  }
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
@@ -401,13 +411,6 @@ export function StrategiesPage(): ReactNode {
 
   useEffect(() => {
     void refresh();
-    void strategiesApi
-      .entries()
-      .then((res) => {
-        // B10-03: parse real backend `{"strategies": {<entry>: {...}}}` payload!
-        setEntries(normalizeDescribeEntries(res));
-      })
-      .catch(() => undefined);
     const t = window.setInterval(() => {
       if (!document.hidden) void refresh();
     }, 4000);
@@ -520,7 +523,10 @@ export function StrategiesPage(): ReactNode {
         }
         onRestoreSelected={() => void handleRestoreSelected()}
         onOpenStopAll={() => openModal({ type: "stop_all" })}
-        onOpenCreate={() => openModal({ type: "create" })}
+        onOpenCreate={() => {
+          modalReqRef.current += 1;
+          openConfigModal({ type: "create" });
+        }}
         // N5: open Start dialog with target_rev choice (current / effective / restorable)
         onStart={(s) => openModal({ type: "confirm", s, action: "start" })}
         onResume={(s) => void handleResume(s)}
@@ -531,7 +537,7 @@ export function StrategiesPage(): ReactNode {
           void strategiesApi
             .getConfig(s.sid)
             .then((detail) => {
-              if (modalReqRef.current === seq) setActiveModal({ type: "edit", detail });
+              if (modalReqRef.current === seq) openConfigModal({ type: "edit", detail });
             })
             .catch((e) => setActionError(formatStrategyError(e)));
         }}
@@ -587,7 +593,8 @@ export function StrategiesPage(): ReactNode {
         <StrategyConfigDialog
           mode="create"
           existing={null}
-          entries={entries}
+          entriesState={entriesState}
+          onReloadEntries={reloadEntries}
           availableAccounts={accounts.map((a) => a.account_id)}
           onClose={() => openModal(null)}
           onDone={() => void refresh()}
@@ -597,7 +604,8 @@ export function StrategiesPage(): ReactNode {
         <StrategyConfigDialog
           mode="edit"
           existing={activeModal.detail}
-          entries={entries}
+          entriesState={entriesState}
+          onReloadEntries={reloadEntries}
           availableAccounts={accounts.map((a) => a.account_id)}
           onClose={() => openModal(null)}
           onDone={() => void refresh()}
