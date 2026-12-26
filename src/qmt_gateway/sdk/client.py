@@ -263,7 +263,7 @@ class _Gen:
         self.qch_hb_topic_b: bytes = b""
         self.qch_last_hb: float = 0.0
         self.qch_live_seq: dict[str, int] = {}
-        self.qch_last_quote_ts: dict[str, tuple[int, int]] = {}
+        self.qch_last_quote_ts: dict[str, tuple[int, int, int]] = {}
         self.flush_now = asyncio.Event()
         self.decode_failure = False
         self.disconnect_reason: str | None = None
@@ -286,6 +286,11 @@ class _GenHandler:
 
     def on_disconnect(self, reason: str) -> None:
         self._client._on_disconnect(self._gen, reason)
+
+
+def _quote_order_key(q: QuoteSnapshot) -> tuple[int, int, int]:
+    """Quote recency; the source epoch leads because clocks of different quote sources are not comparable."""
+    return (q.source_epoch, q.exch_ts_ms, q.recv_us)
 
 
 def _decode_p(raw: Any, codec: str, typ: type[T]) -> T:
@@ -1388,7 +1393,7 @@ class GatewayClient(RpcMethods):
             return
         if q.symbol not in self._desired:
             return
-        q_ts = (q.exch_ts_ms, q.recv_us)
+        q_ts = _quote_order_key(q)
         prev_ts = gen.qch_last_quote_ts.get(q.symbol)
         if prev_ts is not None and q_ts < prev_ts:
             # Drop stale live quotes so out-of-order delivery cannot regress past a newer snapshot or quote.
@@ -1458,7 +1463,7 @@ class GatewayClient(RpcMethods):
             for sym, entry in res.entries.items():
                 if entry.q is None or sym not in self._desired:
                     continue
-                snap_ts = (entry.q.exch_ts_ms, entry.q.recv_us)
+                snap_ts = _quote_order_key(entry.q)
                 live_ts = gen.qch_last_quote_ts.get(sym)
                 live_seq_now = gen.qch_live_seq.get(sym, 0)
                 if live_ts is not None:

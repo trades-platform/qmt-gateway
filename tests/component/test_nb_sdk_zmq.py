@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 
 from qmt_gateway.constants import E_SESSION_CLOSED, NB_PROTO
@@ -389,6 +390,48 @@ async def test_unsubscribe_drops_inflight_quotes(tmp_path: Path) -> None:
             client._on_qch_msg(gen, gen.qch_prefix_b + b"600000.SH|", payload)
             await asyncio.sleep(0.05)
             assert delivered == []
+        finally:
+            await client.close()
+
+
+async def test_split_channel_delivers_quotes_across_source_switches(tmp_path: Path) -> None:
+    """Switching to a source with a slower clock and back must not be dropped as out-of-order quotes."""
+    pytest.importorskip("zmq")
+    async with NbHarness(
+        tmp_path,
+        strategies={"alpha1": {}},
+        northbound={"quote_channel": {"url": "zmqpub+tcp://127.0.0.1:0", "hb_interval_ms": 250}},
+    ) as h:
+        got: list[tuple[str, int | None]] = []
+        client = GatewayClient(
+            h.url(),
+            "alpha1",
+            secret_for("alpha1"),
+            accounts=[STOCK],
+            channel_mode="split",
+            handlers=ClientHandlers(on_quote=lambda q: got.append((q.source, q.last_e4))),
+        )
+        await client.start()
+        try:
+            await client.wait_ready(timeout=5.0)
+            await client.subscribe_quotes(["600000.SH"])
+            await wait_until(lambda: client._gen is not None and client._gen.qch_prefix_b != b"")
+            gen = client._gen
+            assert gen is not None
+            topic = gen.qch_prefix_b + b"600000.SH|"
+
+            async def feed(expect: bool, **changes: Any) -> None:
+                snap = msgspec.structs.replace(_snap(), **changes)
+                client._on_qch_msg(gen, topic, encode_envelope(t="quote", ts_us=1, codec="msgpack", p=snap))
+                if expect:
+                    await wait_until(lambda: got[-1:] == [(snap.source, snap.last_e4)], timeout=2.0)
+
+            await feed(True, last_e4=1, exch_ts_ms=9_000)
+            await feed(True, last_e4=2, exch_ts_ms=5_000, source="tickflow", source_epoch=1)
+            await feed(False, last_e4=3, exch_ts_ms=9_100)  # reordered frame of the previous source
+            await feed(False, last_e4=4, exch_ts_ms=4_000, source="tickflow", source_epoch=1)
+            await feed(True, last_e4=5, exch_ts_ms=4_500, source_epoch=2)
+            assert got == [("", 1), ("tickflow", 2), ("", 5)]
         finally:
             await client.close()
 

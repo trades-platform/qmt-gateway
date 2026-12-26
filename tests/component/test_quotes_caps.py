@@ -85,7 +85,7 @@ async def test_full_tick_fallback_prefill_and_caps_gating() -> None:
     assert any(m == "get_full_tick" for _a, m, _p in calls)
     await hub_new.shutdown()
 
-    # 2) Legacy agent without get_full_tick -> falls back to get_market_data (5-level 0s)
+    # 2) Legacy agent without get_full_tick -> falls back to get_market_data (no depth)
     calls.clear()
     hub_old = QuoteHub(QuotesConfig(source_agents=["old-ag"], prefill_on_subscribe=True), alerts, clock=clock)
     hub_old.bind_agent_bridge(
@@ -97,7 +97,7 @@ async def test_full_tick_fallback_prefill_and_caps_gating() -> None:
     snaps_old = await hub_old.get_snapshot(["600000.SH"], fallback=True)
     q_old = snaps_old["600000.SH"].quote
     assert q_old is not None and q_old.last_e4 == 105000
-    assert q_old.bid_px_e4 == [0, 0, 0, 0, 0]
+    assert q_old.bid_px_e4 == [] and q_old.ask_px_e4 == []  # unknown depth, not an empty book
     assert calls[-1][1] == "get_market_data"
     await hub_old.shutdown()
 

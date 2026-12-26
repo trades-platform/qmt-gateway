@@ -149,6 +149,8 @@ class QuoteView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     volume: int = 0
     amount_e4: int = 0
     ts_us: int = 0
+    source: str = "qmt"
+    stale: bool = False
 
 
 class Bar(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):

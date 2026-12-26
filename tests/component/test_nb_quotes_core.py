@@ -17,6 +17,7 @@ from qmt_gateway.constants import E_AGENT_OFFLINE, E_TIMEOUT
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.quotes import LatestValueQueue, QuoteHub
+from qmt_gateway.domain.models import QuoteSnapshot
 from qmt_gateway.errors import GatewayError
 
 X = "600519.SH"
@@ -247,3 +248,102 @@ async def test_unsubscribe_succeeds_while_upstream_offline_and_tick_retries() ->
             await hub.shutdown()
 
 
+# ---- LVC writer isolation across quote sources ----
+
+
+def _row(sym: str, ts_ms: int, last: float) -> list[Any]:
+    return [sym, ts_ms, last, last, last, last, last, 1, 1.0, [last] * 5, [1] * 5, [last] * 5, [1] * 5, 0]
+
+
+def _standby_quote(sym: str, ts_ms: int, last_e4: int) -> QuoteSnapshot:
+    return QuoteSnapshot(
+        symbol=sym, level="LEVEL_1", exch_ts_ms=ts_ms, recv_us=0, last_e4=last_e4,
+        bid_px_e4=[], bid_vol=[], ask_px_e4=[], ask_vol=[], stale=False,
+    )
+
+
+def _drain(sink: LatestValueQueue) -> list[int | None]:
+    out = [q.last_e4 for q in sink._buf.values()]
+    sink._buf.clear()
+    return out
+
+
+async def test_agent_failover_accepts_slower_clock_and_drops_replaced_agent_rows() -> None:
+    up = _Upstream("s1", "s2")
+    hub, clock, _alerts = _hub(up, sources=("s1", "s2"))
+    sink = LatestValueQueue([X])
+    hub.add_sink(sink)
+    await hub.subscribe(_nb("a"), [X])
+    hub.ingest_rows("s1", [_row(X, 9_000, 10.0)], clock.now_us())
+    hub.ingest_rows("s2", [_row(X, 9_500, 99.0)], clock.now_us())  # not the selected source
+    assert _drain(sink) == [100_000]
+
+    # A reconnect of the same Agent keeps the epoch, hence its timestamp guard.
+    up.ready["s1"] = False
+    up.ready["s2"] = False
+    await hub.on_agent_disconnected("s1")
+    up.ready["s1"] = True
+    await hub.sync_after_ready("s1")
+    hub.ingest_rows("s1", [_row(X, 8_000, 9.0)], clock.now_us())
+    assert hub.source_epoch == 0 and _drain(sink) == []
+
+    up.ready.update(s1=False, s2=True)
+    await hub.on_agent_disconnected("s1")
+    assert hub.source_epoch == 1
+    hub.ingest_rows("s2", [_row(X, 5_000, 11.0)], clock.now_us())
+    assert _drain(sink) == [110_000]
+    hub.ingest_rows("s1", [_row(X, 9_900, 10.0)], clock.now_us())  # late row of the replaced Agent
+    hub.ingest_rows("s2", [_row(X, 4_000, 12.0)], clock.now_us())  # regression within the epoch
+    assert _drain(sink) == []
+    assert hub.lvc[X].quote.last_e4 == 110_000 and hub.lvc[X].stale is False
+
+
+async def test_standby_owns_lvc_until_ended_and_new_subscriptions_reach_qmt_afterwards() -> None:
+    up = _Upstream("s1")
+    hub, clock, _alerts = _hub(up)
+    sink = LatestValueQueue([X, REJ])
+    hub.add_sink(sink)
+    await hub.subscribe(_nb("a"), [X])
+    hub.ingest_rows("s1", [_row(X, 9_000, 10.0)], clock.now_us())
+    _drain(sink)
+
+    epoch = hub.begin_standby("tickflow")
+    assert hub.lvc[X].stale is True
+    assert hub.ingest_standby(epoch, [_standby_quote(X, 5_000, 101_000)]) == 1  # slower clock than QMT
+    assert _drain(sink) == [101_000]
+    q = hub.lvc[X].quote
+    assert (q.source, q.source_epoch, q.bid_px_e4, q.stale) == ("tickflow", epoch, [], False)
+
+    # QMT rows and QMT link flaps must not touch standby quotes.
+    for pulled in (False, True):
+        hub.ingest_rows("s1", [_row(X, 9_100, 88.0)], clock.now_us(), pulled=pulled)
+    up.ready["s1"] = False
+    await hub.on_agent_disconnected("s1")
+    assert _drain(sink) == [] and hub.lvc[X].quote == q and hub.lvc[X].stale is False
+
+    # An unchanged poll only proves freshness; same timestamp with a new price is still delivered.
+    clock.advance(8.0)
+    hub.ingest_standby(epoch, [_standby_quote(X, 5_000, 101_000)])
+    clock.advance(8.0)
+    assert _drain(sink) == [] and (await hub.get_snapshot([X], fallback=True))[X].stale is False
+    hub.ingest_standby(epoch, [_standby_quote(X, 5_000, 102_000)])
+    assert _drain(sink) == [102_000]
+
+    # Subscribing works without any QMT source, and a symbol without data is reported as unavailable.
+    calls_before = len(up.calls)
+    res = await hub.subscribe(_nb("b"), [REJ])
+    assert res.subscribed == [REJ] and res.source_agent_id is None and len(up.calls) == calls_before
+    with pytest.raises(GatewayError):
+        await hub.get_snapshot([REJ], fallback=True)
+    hub.ingest_standby(epoch, [_standby_quote(REJ, 5_000, 50_000)])
+    _drain(sink)
+
+    up.ready["s1"] = True
+    hub.end_standby("s1", [_row(X, 4_000, 10.3)])
+    assert _drain(sink) == [103_000]  # seeded despite the older QMT clock
+    assert hub.lvc[X].quote.source == "" and hub.lvc[X].stale is False
+    assert hub.lvc[REJ].stale is True and hub.lvc[REJ].quote.source == "tickflow"
+    assert hub.ingest_standby(epoch, [_standby_quote(X, 9_999, 1)]) == 0  # late poll result
+    await _until(lambda: {X, REJ} <= hub._confirmed_upstream)
+    assert up.n("subscribe_quote", REJ) == 1
+    await hub.shutdown()

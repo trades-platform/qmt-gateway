@@ -5,7 +5,9 @@ from __future__ import annotations
 import pytest
 
 from qgw_strategy.api import QuoteView, RiskPausedError, StartSnapshot
+from qgw_strategy.live import _quote_snapshot_to_view
 from qgw_strategy.testing import FakeBroker, PaperBroker, make_test_context
+from qmt_gateway.domain.models import QuoteSnapshot
 from strategies.sma_cross import SmaCrossParams, SmaCrossStrategy
 
 
@@ -134,6 +136,24 @@ async def test_fake_broker_bars_batch_50_symbol_cap_and_paper_broker_limit_up() 
     assert len(filled_ok) == 1 and filled_ok[0].order_uid == ref.order_uid and filled_ok[0].state == "FILLED"
     pos = await pb.positions("acc_p")
     assert len(pos) == 1 and pos[0].total_qty == 100 and pos[0].sellable_qty == 0  # T+1 enforced!
+
+
+async def test_paper_broker_fills_at_last_price_without_depth_but_not_at_limit_up() -> None:
+    def view(asks: list[int], bids: list[int]) -> QuoteView:
+        snap = QuoteSnapshot(
+            symbol="600000.SH", level="LEVEL_1", exch_ts_ms=1, recv_us=1, last_e4=99_500, stale=False,
+            bid_px_e4=bids, bid_vol=bids, ask_px_e4=asks, ask_vol=asks, source="tickflow",
+        )
+        return _quote_snapshot_to_view(snap)
+
+    pb = PaperBroker(accounts=("acc_p",), initial_cash_e4=1_000_000_000)
+    await pb.place("acc_p", "600000.SH", "BUY", 100, 100_000)
+    assert await pb.on_quote(view([0] * 5, [99_500] * 5)) == []  # real empty ask side
+
+    no_depth = view([], [])
+    assert (no_depth.bid1_e4, no_depth.ask1_e4, no_depth.source) == (None, None, "tickflow")
+    filled = await pb.on_quote(no_depth)
+    assert [o.filled_amount_e4 for o in filled] == [99_500 * 100]
 
 
 async def test_paper_broker_cross_day_t_plus_1_rollover() -> None:
