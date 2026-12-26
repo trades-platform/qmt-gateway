@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import IO, Any, Literal
 
 from qmt_gateway.clock import Clock, SystemClock
-from qmt_gateway.config import GatewayConfig
+from qmt_gateway.config import GatewayConfig, ResolvedStrategyRunner
 from qmt_gateway.constants import E_CONFLICT, E_INVALID_PARAM, E_NOT_FOUND
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
@@ -328,6 +328,7 @@ class StrategyProcessManager:
         calendar: TradingCalendar,
         alerts: AlertSink,
         *,
+        runner: ResolvedStrategyRunner,
         clock: Clock | None = None,
         command_builder: Callable[[str, Path, Path], list[str]] | None = None,
         config_timeout_s: float = DEFAULT_CONFIG_TIMEOUT_S,
@@ -340,6 +341,7 @@ class StrategyProcessManager:
         self.takeover = takeover
         self.calendar = calendar
         self.alerts = alerts
+        self._runner = runner
         self._clock = clock or SystemClock()
         self._command_builder = command_builder
         self._config_timeout_s = float(config_timeout_s)
@@ -372,15 +374,7 @@ class StrategyProcessManager:
             self._runtimes[sid] = rt
         return rt
 
-    def _state_root(self) -> Path:
-        sr = self.config.strategy_runner.state_root
-        return Path(sr) if sr else (Path(self.config.database.path).parent / "strategy_state")
-
-    def _log_root(self) -> Path:
-        lr = self.config.logging.strategy_log_root
-        return Path(lr) if lr else (Path(self.config.database.path).parent / "strategy_logs")
-
-    def _local_nb_url(self) -> str:
+    def _local_nb_url(self) -> str | None:
         if self._nb_url_provider is not None:
             u = self._nb_url_provider()
             if u:
@@ -388,11 +382,7 @@ class StrategyProcessManager:
                 if picked is not None:
                     return picked
         nb = self.config.northbound
-        if nb is not None and nb.listeners:
-            picked = select_local_nb_url([lc.url for lc in nb.listeners])
-            if picked is not None:
-                return picked
-        return "tcp://127.0.0.1:7201"
+        return select_local_nb_url([lc.url for lc in nb.listeners]) if nb is not None else None
 
     def _gateway_id(self) -> str:
         nb = self.config.northbound
@@ -572,7 +562,7 @@ class StrategyProcessManager:
 
     async def run_auto_restore(self, *, web_ready: bool, actor: str = "system:auto_restore") -> list[str]:
         """Execute automatic boot restore ONLY if runner enabled, all 7 gate checks pass, and ``auto_restore=True``."""
-        if self._stopping or not self.config.strategy_runner.enabled:
+        if self._stopping or not self._runner.enabled:
             return []
         ok, _reasons = self.check_auto_restore_gate(web_ready=web_ready)
         if not ok:
@@ -628,8 +618,12 @@ class StrategyProcessManager:
             raise GatewayError(E_CONFLICT, "gateway is shutting down", data={"reason": "shutting_down"})
 
     def _require_runner_enabled(self) -> None:
-        if not self.config.strategy_runner.enabled:
-            raise GatewayError(E_CONFLICT, "strategy_runner is disabled", data={"reason": "runner_disabled"})
+        if not self._runner.enabled:
+            raise GatewayError(
+                E_CONFLICT,
+                f"strategy_runner is disabled ({self._runner.reason})",
+                data={"reason": "runner_disabled", "runner_disabled_reason": self._runner.reason},
+            )
 
     def _validate_publish_rev(self, sid: str, rev_cfg: StrategyRevConfig) -> None:
         validate_strategy_rev_config(
@@ -962,8 +956,12 @@ class StrategyProcessManager:
             return
 
         rt.state = "STARTING"
-        log_root = self._log_root()
-        state_root = self._state_root()
+        log_root, state_root = self._runner.log_root, self._runner.state_root
+        nb_url = self._local_nb_url()
+        # Unreachable while the runner is enabled; never guess an address or directory for a trading process.
+        if log_root is None or state_root is None or nb_url is None:
+            self._mark_spawn_failed(sid, run_id, "no_local_northbound" if nb_url is None else "no_strategy_dirs")
+            return
         # N4: catch state_root mkdir error and transition cleanly to FAILED (never stuck in STARTING!)
         try:
             state_root.mkdir(parents=True, exist_ok=True)
@@ -983,7 +981,7 @@ class StrategyProcessManager:
                     "type": "config",
                     "config_rev": config_rev,
                     "env_allowlist": list(rev_cfg.env_passthrough),
-                    "gateway": {"url": self._local_nb_url(), "gateway_id": self._gateway_id()},
+                    "gateway": {"url": nb_url, "gateway_id": self._gateway_id()},
                     "config": rev_cfg.to_dict(),
                 }
             )

@@ -18,6 +18,7 @@ from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import (
     GatewayConfig,
     YamlStrategiesImportPlan,
+    resolve_strategy_runner,
 )
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentManager
@@ -38,7 +39,7 @@ from qmt_gateway.core.restore import RestoreManager
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.core.strategy_logs import StrategyLogReader
 from qmt_gateway.core.strategy_procs import StopReport, StrategyProcessManager
-from qmt_gateway.core.strategy_registry import StrategyRegistry
+from qmt_gateway.core.strategy_registry import ConfigGeneration, StrategyRegistry
 from qmt_gateway.core.system_settings import SystemSettingsStore
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.tickflow import TickflowSource
@@ -138,14 +139,14 @@ class GatewayApp:
             lifecycle_lock if lifecycle_lock is not None else acquire_db_lifecycle_lock(config.database.path)
         )
         db_path = config.database.path
-        synchronous = "FULL" if config.strategy_runner.enabled else "NORMAL"
         try:
+            # Raises ConfigError for configs that were built without going through load_config.
+            self.strategy_runner = resolve_strategy_runner(config)
             self.db = Database(
                 db_path if str(db_path) == ":memory:" else canonical_db_path(db_path),
                 on_safe_mode=self._on_safe_mode,
                 on_index_rebuild=self._rebuild_indices_safe,
                 lifecycle_lock=self._db_lock,
-                synchronous=synchronous,
             )
         except BaseException:
             self._db_lock.release()
@@ -181,21 +182,9 @@ class GatewayApp:
             elif config.strategies:
                 self.strategy_registry.seed_legacy_strategies_if_missing(config.strategies)
             self.strategy_registry.load_from_db()
-            # §5.3: upgrade SQLite to synchronous=FULL whenever strategy_runner or any shared account is enabled
-            if config.strategy_runner.enabled or any(
-                aa.state in ("ENABLING", "ACTIVE", "DISABLING")
-                for aa in self.strategy_registry.generation.alloc_accounts.values()
-            ):
-                self.db.set_synchronous("FULL")
-
-            def _sync_full_on_alloc(_old: Any, new_gen: Any) -> None:
-                if any(
-                    aa.state in ("ENABLING", "ACTIVE", "DISABLING")
-                    for aa in new_gen.alloc_accounts.values()
-                ):
-                    self.db.set_synchronous("FULL")
-
-            self.strategy_registry.subscribe(_sync_full_on_alloc)
+            # §5.3: synchronous=FULL while any managed strategy or shared account exists
+            self._upgrade_synchronous(None, self.strategy_registry.generation)
+            self.strategy_registry.subscribe(self._upgrade_synchronous)
 
             self.ops_journal: OpsJournal | None = (
                 OpsJournal(
@@ -355,6 +344,7 @@ class GatewayApp:
                 self.takeover,
                 self.calendar,
                 self.alerts,
+                runner=self.strategy_runner,
                 clock=self.clock,
             )
             self.cancel_jobs.bind_runtime_blocker_probe(self.spm.shutdown_blockers)
@@ -362,6 +352,7 @@ class GatewayApp:
                 config,
                 self.strategy_registry,
                 self.redactor,
+                log_root=self.strategy_runner.log_root,
                 clock=self.clock,
             )
             self.strategy_logs.bind_session_probe(self.takeover.has_active_session)
@@ -371,9 +362,9 @@ class GatewayApp:
             disk_paths: list[Path] = []
             if str(self.db.path) != ":memory:":
                 disk_paths.append(self.db.path)
-            if config.logging.strategy_log_root.strip():
-                disk_paths.append(Path(config.logging.strategy_log_root))
-            elif config.logging.dir.strip():
+            if self.strategy_runner.log_root is not None:
+                disk_paths.append(self.strategy_runner.log_root)
+            if config.logging.dir.strip():
                 disk_paths.append(Path(config.logging.dir))
             self.notifier = OpsNotifier(
                 config.alerts,
@@ -430,6 +421,44 @@ class GatewayApp:
         self._log_handler: logging.Handler | None = None
         self._log_file_handler: logging.Handler | None = None
         self._log_redaction: LogRedactionInstall | None = None
+
+    def _upgrade_synchronous(self, _old: ConfigGeneration | None, gen: ConfigGeneration) -> None:
+        has_managed = any(
+            snap.state == "ACTIVE" and cfg is not None and cfg.kind == "managed"
+            for snap in gen.strategies.values()
+            for cfg in (snap.current_config, snap.effective_config)
+        )
+        if has_managed or any(aa.state in ("ENABLING", "ACTIVE", "DISABLING") for aa in gen.alloc_accounts.values()):
+            self.db.set_synchronous("FULL")
+
+    def _report_strategy_runner(self) -> None:
+        """Log the resolved runner state; alert when strategies set to auto-restore cannot start."""
+        r = self.strategy_runner
+        log.info(
+            "strategy_runner %s (configured %s%s); state_root=%s log_root=%s",
+            "enabled" if r.enabled else "disabled",
+            self.config.strategy_runner.enabled,
+            f", reason {r.reason}" if r.reason else "",
+            r.state_root,
+            r.log_root,
+        )
+        if r.enabled or r.reason == "disabled_by_config":
+            return
+        waiting = sorted(
+            sid
+            for sid, snap in self.strategy_registry.generation.strategies.items()
+            if snap.state == "ACTIVE"
+            and snap.auto_restore
+            and (cfg := snap.effective_config or snap.current_config) is not None
+            and cfg.kind == "managed"
+        )
+        if waiting:
+            self.alerts.emit(
+                "STRATEGY_RUNNER_UNAVAILABLE",
+                level="ERROR",
+                msg=f"managed strategies cannot start ({r.reason}); auto-restore is skipped for {', '.join(waiting)}",
+                data={"reason": r.reason, "sids": waiting},
+            )
 
     def _is_calendar_enforced(self) -> bool:
         if self.config.risk.session_guard != "off":
@@ -592,6 +621,7 @@ class GatewayApp:
         if self._running:
             return
         self._setup_logging()
+        self._report_strategy_runner()
         al = self.config.agent_listen
         opts = TransportOptions(
             max_frame_bytes=al.max_frame_bytes,

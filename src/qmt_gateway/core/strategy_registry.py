@@ -1796,6 +1796,11 @@ class StrategyRegistry:
 
     # ------------------------------------------------------------------ 7-resource CAS mutations (§9.9)
 
+    def _require_durable_writes(self, rev_cfg: StrategyRevConfig) -> None:
+        """Survive power loss from the first managed strategy on; SQLite only allows this outside a transaction."""
+        if rev_cfg.kind == "managed":
+            self.db.set_synchronous("FULL")
+
     def _require_writable(self) -> None:
         if self.db.safe_mode:
             raise GatewayError(E_SAFE_MODE, "database is in SAFE_MODE; configuration writes refused")
@@ -1900,6 +1905,7 @@ class StrategyRegistry:
         eff_rev = 1 if publish else None
         rest_rev = 1 if (publish and rev_cfg.kind == "unmanaged_sdk") else None
 
+        self._require_durable_writes(rev_cfg)
         with UnitOfWork(self.db) as uow:
             dup = uow.execute(
                 "SELECT sid FROM strategy_configs WHERE sid = ? OR sid_norm = ?",
@@ -2238,6 +2244,7 @@ class StrategyRegistry:
         )
         now_us = self.clock.now_us()
         new_rev = expected_config_rev + 1
+        self._require_durable_writes(rev_cfg)
         with UnitOfWork(self.db) as uow:
             row = uow.execute(
                 "SELECT state, current_rev FROM strategy_configs WHERE sid = ?", (sid,)

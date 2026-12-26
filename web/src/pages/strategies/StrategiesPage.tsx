@@ -22,6 +22,7 @@ import {
   formatStrategyLabel,
   isPendingRestart,
   reconcileRestoreSelection,
+  runnerDisabledText,
   strategyStatusBadge,
 } from "./helpers";
 import {
@@ -96,6 +97,8 @@ export function StrategiesView({
 }: StrategiesViewProps): ReactNode {
   const safe = data?.safe_to_shutdown ?? { safe: true, blockers: [] };
   const lastRun = data?.last_run ?? null;
+  const runnerOffText = runnerDisabledText(data);
+  const runnerOff = runnerOffText !== null;
   const displayNameBySid = new Map((data?.items ?? []).map((s) => [s.sid, s.display_name ?? null]));
 
   return (
@@ -106,7 +109,7 @@ export function StrategiesView({
           {safe.safe ? "safe_to_shutdown: 安全" : `safe_to_shutdown: 阻塞(${safe.blockers.length})`}
         </Tag>
         {data?.restore_pending && <Tag tone="danger">恢复锁生效中(禁下单)</Tag>}
-        {data && !data.runner_enabled && <Tag tone="warn">托管器已禁用</Tag>}
+        {runnerOff && <Tag tone="warn">托管不可用</Tag>}
         <span className="spacer" />
         <Button size="sm" variant="primary" disabled={safeMode} onClick={onOpenCreate}>
           + 新建策略
@@ -122,6 +125,12 @@ export function StrategiesView({
       {safeMode && (
         <div className="banner banner-danger">
           当前处于 <strong>SAFE_MODE</strong> 只读保护，禁止启动/修改/归档策略。
+        </div>
+      )}
+      {runnerOff && (
+        <div className="banner banner-warn">
+          <strong>托管策略无法启动：</strong>
+          {runnerOffText}
         </div>
       )}
       {!safe.safe && safe.blockers.length > 0 && (
@@ -156,7 +165,7 @@ export function StrategiesView({
           <Button
             size="sm"
             variant="primary"
-            disabled={safeMode || selectedRestoreSids.size === 0 || busySid !== null}
+            disabled={safeMode || runnerOff || selectedRestoreSids.size === 0 || busySid !== null}
             onClick={onRestoreSelected}
           >
             一键恢复上次运行
@@ -241,7 +250,12 @@ export function StrategiesView({
                       <div className="b10-actions">
                         {isManaged && !isArchived && (
                           <>
-                            <Button size="sm" variant="primary" disabled={safeMode || isBusy} onClick={() => onStart(s)}>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={safeMode || runnerOff || isBusy}
+                              onClick={() => onStart(s)}
+                            >
                               启动
                             </Button>
                             <Button
@@ -254,7 +268,7 @@ export function StrategiesView({
                             </Button>
                             <Button
                               size="sm"
-                              disabled={safeMode || isBusy}
+                              disabled={safeMode || runnerOff || isBusy}
                               onClick={() => onOpenConfirm(s, "restart")}
                             >
                               重启

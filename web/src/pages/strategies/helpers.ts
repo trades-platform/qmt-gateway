@@ -7,6 +7,8 @@ import type {
   LogItemView,
   ParamsFieldSchema,
   ParamsSchemaObject,
+  RunnerDisabledReason,
+  StrategiesListResp,
   StrategyEntriesResp,
   StrategyEntrySchema,
   StrategySummaryView,
@@ -42,6 +44,20 @@ export function strategyStatusBadge(s: StrategySummaryView): StatusBadge {
     return { label: "RUNNING", tone: "ok" };
   }
   return { label: "STOPPED", tone: "default" };
+}
+
+const RUNNER_DISABLED_TEXT: Readonly<Record<RunnerDisabledReason, string>> = {
+  disabled_by_config:
+    "配置中已关闭策略托管（strategy_runner.enabled: false）。如需启用，请删除该项或改为 auto，然后重启网关。",
+  no_local_northbound:
+    "网关没有本机策略接入端口，托管策略无法连接。请在配置的 northbound.listeners 中添加 tcp://127.0.0.1:7201，然后重启网关。",
+  memory_db: "网关正在使用内存数据库，无法运行托管策略。请将 database.path 设为文件路径，然后重启网关。",
+};
+
+/** 托管策略不可启动时的原因与处理方法；可以启动时返回 null。 */
+export function runnerDisabledText(data: StrategiesListResp | null): string | null {
+  if (!data || data.runner_enabled) return null;
+  return (data.runner_disabled_reason && RUNNER_DISABLED_TEXT[data.runner_disabled_reason]) || "网关当前无法启动托管策略。";
 }
 
 export function isPendingRestart(s: StrategySummaryView): boolean {

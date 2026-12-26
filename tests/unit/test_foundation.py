@@ -19,8 +19,10 @@ from qmt_agent import constants as agent_const
 from qmt_gateway import constants as gw_const
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import (
+    ResolvedStrategyRunner,
     load_config_text,
     normalize_strategy_id,
+    resolve_strategy_runner,
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.backup import (
@@ -594,6 +596,42 @@ northbound:
                 'northbound:\n  listeners:\n    - url: "tcp://127.0.0.1:7201"\n'
             )
         )
+
+
+LOCAL_NB = 'northbound:\n  listeners:\n    - url: "tcp://127.0.0.1:7201"\n'
+
+
+def test_strategy_runner_auto_true_false_resolution(tmp_path: Path) -> None:
+    db = f'database:\n  path: "{(tmp_path / "gw.db").as_posix()}"\n'
+    memory = 'database:\n  path: ":memory:"\n'
+
+    def _resolve(extra: str) -> ResolvedStrategyRunner:
+        return resolve_strategy_runner(load_config_text(_minimal_yaml(extra)))
+
+    # Omitted means auto; both directories default to the database directory.
+    r = _resolve(db + LOCAL_NB)
+    assert (r.enabled, r.reason) == (True, None)
+    assert (r.state_root, r.log_root) == (tmp_path / "strategy_state", tmp_path / "strategy_logs")
+
+    for extra, reason in (
+        (db, "no_local_northbound"),
+        (memory + LOCAL_NB, "memory_db"),
+        (db + LOCAL_NB + "strategy_runner: {enabled: false}\n", "disabled_by_config"),
+    ):
+        r = _resolve(extra)
+        assert (r.enabled, r.reason) == (False, reason), extra
+    # Nothing to derive directories from: never use the working directory.
+    r = _resolve(memory + LOCAL_NB)
+    assert r.state_root is None and r.log_root is None
+
+    assert _resolve(db + LOCAL_NB + "strategy_runner: {enabled: true}\n").enabled is True
+    for extra, match in (
+        (db + "strategy_runner: {enabled: true}\n", "local northbound listener"),
+        (memory + LOCAL_NB + "strategy_runner: {enabled: true}\n", "in-memory database"),
+        (db + LOCAL_NB + 'strategy_runner: {enabled: "true"}\n', "enabled"),
+    ):
+        with pytest.raises(ConfigError, match=match):
+            _resolve(extra)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions check")

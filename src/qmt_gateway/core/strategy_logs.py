@@ -356,9 +356,11 @@ class StrategyLogReader:
         registry: StrategyRegistry,
         redactor: SecretRedactor,
         *,
+        log_root: Path | None,
         clock: Clock | None = None,
     ) -> None:
         self.config = config
+        self._log_root = log_root
         self.registry = registry
         self.redactor = redactor
         self._clock = clock or SystemClock()
@@ -379,14 +381,6 @@ class StrategyLogReader:
         items = [s for s in extra_secrets if s]
         if items:
             self.redactor.add_secrets(items)
-
-    def _log_root(self) -> Path:
-        raw = self.config.logging.strategy_log_root.strip()
-        if raw:
-            return Path(raw)
-        if self.config.logging.dir.strip():
-            return Path(self.config.logging.dir) / "strategies"
-        return Path(self.config.strategy_runner.state_root) / "logs"
 
     def _validate_sid(self, sid: str) -> None:
         if not STRATEGY_ID_RE.match(sid) or sid not in self.registry.generation.strategies:
@@ -475,9 +469,9 @@ class StrategyLogReader:
         limit: int,
         min_level_rank: int | None,
     ) -> LogPage:
-        root = self._log_root()
-        segs = _safe_list_segments(root, sid, stream)
-        if not segs:
+        root = self._log_root
+        segs = _safe_list_segments(root, sid, stream) if root is not None else []
+        if root is None or not segs:
             return LogPage(
                 sid=sid,
                 stream=stream,
@@ -778,7 +772,9 @@ class StrategyLogReader:
     def _read_status_json_sync(self, sid: str) -> tuple[dict[str, Any] | None, str]:
         """Return ``(parsed_status_dict | None, logs_status)`` where ``logs_status`` is
         ``'ok' | 'missing' | 'permission_denied' | 'corrupt'``."""
-        root = self._log_root()
+        root = self._log_root
+        if root is None:
+            return None, "missing"
         try:
             data, _start, _size, _ino = _safe_read_slice(
                 root, sid, "status.json", offset=0, max_bytes=65536, from_end=False
@@ -879,9 +875,9 @@ class StrategyLogReader:
         min_level_rank: int | None,
     ) -> tuple[list[tuple[str, Any]], int | None, int, int | None]:
         """Single 1 Hz poll step run in the 2-thread executor."""
-        root = self._log_root()
-        segs = _safe_list_segments(root, sid, stream)
-        if not segs:
+        root = self._log_root
+        segs = _safe_list_segments(root, sid, stream) if root is not None else []
+        if root is None or not segs:
             return [], cur_seg, cur_off, cur_inode
 
         events: list[tuple[str, Any]] = []

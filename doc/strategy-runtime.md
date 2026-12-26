@@ -87,10 +87,10 @@ flowchart TB
 
 ```yaml
 logging:
-  strategy_log_root: /var/log/qgw/strategies      # 启用 strategy_runner 时必填
-strategy_runner:                                  # 省略或 enabled: false = 关闭托管
-  enabled: true
-  state_root: /var/lib/qgw/strategies             # 必须与 logging.strategy_log_root 不同
+  strategy_log_root: /var/log/qgw/strategies      # 缺省 <数据库所在目录>/strategy_logs
+strategy_runner:                                  # 整段可省略，等同 enabled: auto
+  enabled: auto                                   # auto | true | false，见下表
+  state_root: /var/lib/qgw/strategies             # 缺省 <数据库所在目录>/strategy_state；不能与日志目录相同
   python: ""                                      # 空 = sys.executable
   restore_stagger_ms: 1000                        # 恢复时逐个错开拉起间隔
   crash_loop: {max_crashes: 5, window_s: 300}
@@ -105,9 +105,26 @@ strategy_runner:                                  # 省略或 enabled: false = �
 
 以上均为主机级设置。**YAML 中不再有任何策略条目**（旧 `strategies:` 段仅在升级时导入一次，§9.10）；策略的账户、权限、参数、限额、运行类型、停止方式等全部在数据库中（§9）。
 
+**托管是否可用**：启动时由 `config.resolve_strategy_runner` 解析一次，其他代码只读取解析结果（`"auto"` 是真值字符串，不能直接当布尔值判断）。
+
+| `enabled` | 有本机北向监听 | 没有本机北向监听 |
+|---|---|---|
+| `auto`（缺省） | 可用；数据库为 `:memory:` 时不可用（`memory_db`） | 不可用（`no_local_northbound`），网关正常启动 |
+| `true` | 可用；数据库为 `:memory:` 时须显式配置两个目录 | 拒绝启动 |
+| `false` | 不可用（`disabled_by_config`） | 不可用（`disabled_by_config`） |
+
+- 本机北向监听指回环 `tcp`、`unix` 或 `npipe`，SPM 用它为子进程生成连接地址，没有时不会猜测地址；
+- `GET /api/v1/strategies` 返回 `runner_enabled` 与 `runner_disabled_reason`，策略页据此说明原因并禁用启动、重启与恢复；
+- 启动日志记录解析结果与两个目录。`auto` 不可用、但存在开启自动恢复的托管策略时，发出 `ERROR` 告警 `STRATEGY_RUNNER_UNAVAILABLE`；
+- `false` 只禁止启动策略进程，不是代码执行的安全边界：读取策略定义与校验参数仍会在子进程中导入策略代码。
+
+**升级说明**（以前省略 `strategy_runner` 等于关闭）：
+- 省略该段且有本机北向监听的部署，升级后托管变为可用。数据库中已开启自动恢复的托管策略，在满足 §2.3 的条件后会自动启动。不需要托管时，请显式设置 `enabled: false`；
+- 未配置 `strategy_log_root` 时，Web 改为从 `<数据库所在目录>/strategy_logs` 读取策略日志（以前读 `<logging.dir>/strategies`）。日志仍写在旧位置的外部策略，请显式配置 `strategy_log_root`。
+
 **启动校验（违反抛 `ConfigError`）**：
-- `strategy_runner.enabled=true` 时 `logging.strategy_log_root` 与 `state_root` 均不能为空且不可同路径；
-- 启用托管时至少有一个本机北向监听端点（回环 `tcp`、`unix` 或 `npipe`），SPM 用它为子进程生成连接地址；`env_allowlist` 只能为合法环境变量名，且不得以 `QGW_` 开头；
+- 托管可用时，策略状态目录与日志目录不可相同；
+- `env_allowlist` 只能为合法环境变量名，且不得以 `QGW_` 开头；
 - **跨平台目录名唯一性**（创建策略时校验，含已归档的策略）：所有 `sid` 做 Windows 归一化（转小写、去尾部 `.`）后必须互不冲突，并拒绝 `CON`、`NUL`、`PRN`、`AUX`、`COM1..9`、`LPT1..9` 等 Windows 保留设备名。
 
 ### 2.2 子进程拉起（`spawn`）与热路径隔离
@@ -279,7 +296,7 @@ sequenceDiagram
 
 ### 5.3 备份、操作日志与恢复锁（`core/backup.py`、`core/ops_journal.py`）
 
-- **掉电保护**：启用托管或分账时，SQLite 写连接升级为 `PRAGMA synchronous = FULL`。
+- **掉电保护**：存在托管策略（未归档）或启用分账时，SQLite 写连接升级为 `PRAGMA synchronous = FULL`；创建首个托管策略时在写入前升级。仅可用而没有托管策略时保持 `NORMAL`。
 - **只追加保护**：全部可写连接（Gateway、迁移、备份临时库、离线工具）统一设置并读回验证 `PRAGMA recursive_triggers = ON`，详见 `doc/shared-account-allocation.md` §3.3。
 - **发布即带锁的自动备份**：在每次 schema 升级前（失败拒绝升级、原库不动）及每个交易日 EOD 后，通过独立只读连接 `sqlite3.Connection.backup()` 写临时库 → 写入 `risk_switches(GLOBAL,'*',paused=1,reason='RESTORE_PENDING')`、原 GLOBAL 行存入 `meta.restore_prev_global`、写 `meta.restore_pending`（值为本次备份的唯一标识）、调用公共模块 `storage/seq_epoch.py` 轮换事件纪元、v3 库清空 `spm_clean_stop_us`、将期望状态置 `stopped`、`action` 置 `none`，并把 `strategy_credentials` 全部置为 `REVOKED`、`key_hex` 置空后执行 `PRAGMA secure_delete=ON` + `VACUUM`（备份不含任何可用口令，也不残留在空闲页，§9.6）→ `integrity_check` + `foreign_key_check` + fsync → 原子发布（保留 30 份）。即使回退到 v2 旧程序打开备份，旧程序也会加载并执行该 GLOBAL 暂停锁。
 - **库外操作日志 `ops-journal.jsonl`**（置于 `backup_dir`）：覆盖划拨、调整、公司行为、核销、退役、重新启用、停用分账、暂停、恢复，以及**全部策略与分账配置变更**（§9），并分别记录两类版本事件：`publish{sid, rev}`（每次 `effective_rev` 变化）与 `ready{sid, rev, run_id 或 session_id}`（每次 `restorable_rev` 推进）。`unmanaged_sdk` 发布即就绪，同一事务内记录两条。配置变更记录完整的非敏感内容与产生的版本号；口令签发只记录 `{sid, 口令版本}`。每笔操作带统一 `request_id`（同 UoW 写 `alloc_requests`）：UoW 前先写 `phase:"intent"` 并 fsync，提交后补写 `committed`，回滚补写 `aborted`。正常启动自动按 DB 补记未结 `intent`；**带恢复锁启动时不自动补记**，留给人工核对。意图写失败时人工操作直接拒绝。**系统自动产生的事件是例外**，包括熔断暂停、自动恢复与 `switch_wait` 完成时的 `publish`、以及 `ready`。例如熔断在柜台回报所在的 UoW 内才判定（`core/reconciler.py:471-474`），无法在 UoW 之前写意图。这类事件在业务事务中写 `alloc_requests` 与 `audit_log`，提交后经 `after_commit_io` 直接补写 `committed`，写失败只发 CRITICAL，下次正常启动按 `audit_log` 补记，绝不因日志失败回滚业务事实。

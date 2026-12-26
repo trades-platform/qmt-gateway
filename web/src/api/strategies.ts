@@ -59,9 +59,13 @@ export interface StrategySummaryView {
   entry: string | null;
 }
 
+export type RunnerDisabledReason = "disabled_by_config" | "no_local_northbound" | "memory_db";
+
 export interface StrategiesListResp {
   gen_id: number;
+  /** 网关当前能否启动托管策略 */
   runner_enabled: boolean;
+  runner_disabled_reason: RunnerDisabledReason | null;
   restore_pending: boolean;
   safe_to_shutdown: SafeToShutdownView;
   last_run: LastRunBannerView;

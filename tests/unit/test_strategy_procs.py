@@ -784,6 +784,72 @@ def test_select_local_nb_url_skips_tls_and_non_loopback(tmp_path: Path) -> None:
         app.db.close()
 
 
+def _auto_yaml(tmp_path: Path, *, northbound: bool) -> str:
+    """Same host config without a ``strategy_runner`` section and without configured directories."""
+    raw = _yaml(tmp_path / "auto.db", tmp_path / "unused_st", tmp_path / "unused_lg")
+    raw = raw.split("strategy_runner:\n")[0]
+    raw = raw.replace(f'logging:\n  strategy_log_root: "{(tmp_path / "unused_lg").as_posix()}"\n', "")
+    return raw if northbound else raw.split("northbound:\n")[0]
+
+
+async def test_auto_runner_shares_default_dirs_and_upgrades_durability_with_first_managed_strategy(
+    tmp_path: Path,
+) -> None:
+    app = GatewayApp(load_config_text(_auto_yaml(tmp_path, northbound=True)), clock=_clock_at(10, 0))
+    try:
+        assert app.strategy_runner.enabled is True
+        # Writer, reader and disk monitor must agree on one log directory.
+        assert app.strategy_logs._log_root == app.spm._runner.log_root == tmp_path / "strategy_logs"
+        assert tmp_path / "strategy_logs" in app.notifier._disk_paths
+        assert app.db.pragma_snapshot()["synchronous"] == 1
+
+        levels: list[int] = []
+        app.strategy_registry.subscribe(lambda _o, _n: levels.append(app.db.pragma_snapshot()["synchronous"]))
+        set_sync = app.db.set_synchronous
+        in_tx: list[bool] = []
+
+        def _spy(mode: Any) -> None:
+            in_tx.append(app.db.in_tx)
+            set_sync(mode)
+
+        app.db.set_synchronous = _spy  # type: ignore[method-assign]
+        app.strategy_registry.create_strategy("s_auto", _managed_rev(), request_id="cr", actor="op", publish=True)
+        assert in_tx[0] is False and levels[-1] == 2
+    finally:
+        app.db.close()
+
+
+async def test_auto_runner_without_local_northbound_refuses_start_and_alerts_for_auto_restore(
+    tmp_path: Path,
+) -> None:
+    from qmt_gateway.service import GatewayService
+
+    svc = await GatewayService.start(
+        load_config_text(_auto_yaml(tmp_path, northbound=False)), clock=_clock_at(10, 0), run_ticker=False
+    )
+    app = svc._app
+    try:
+        listing = svc.list_strategies_summary()
+        assert (listing["runner_enabled"], listing["runner_disabled_reason"]) == (False, "no_local_northbound")
+        assert not [a for a in app.alerts.recent() if a.code == "STRATEGY_RUNNER_UNAVAILABLE"]
+
+        app.strategy_registry.create_strategy("s_wait", _managed_rev(), request_id="cr", actor="op", publish=True)
+        with pytest.raises(GatewayError) as ei:
+            await app.spm.start_strategy("s_wait", expected_rev=0, expected_run_id=None, actor="op")
+        assert ei.value.data["runner_disabled_reason"] == "no_local_northbound"
+        assert app.spm._local_nb_url() is None
+        assert not (tmp_path / "strategy_state").exists() and not (tmp_path / "strategy_logs").exists()
+
+        app.strategy_registry.update_auto_restore(
+            "s_wait", auto_restore=True, expected_auto_restore_version=1, actor="op"
+        )
+        app._report_strategy_runner()
+        alert = next(a for a in app.alerts.recent() if a.code == "STRATEGY_RUNNER_UNAVAILABLE")
+        assert alert.level == "ERROR" and alert.data["sids"] == ["s_wait"]
+    finally:
+        await svc.stop(0.2)
+
+
 # ---- 12. T-B8-FIX1 B8-03: start_strategy & restart_strategy enforce is_publish=True + allowed rev set ----
 
 

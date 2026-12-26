@@ -469,7 +469,8 @@ class GatewayService:
         items = [self._strategy_summary_row(sid) for sid in sorted(gen.strategies)]
         return {
             "gen_id": gen.gen_id,
-            "runner_enabled": self._app.config.strategy_runner.enabled,
+            "runner_enabled": self._app.strategy_runner.enabled,
+            "runner_disabled_reason": self._app.strategy_runner.reason,
             "restore_pending": self._app.restore.is_restore_pending(),
             "safe_to_shutdown": self._safe_to_shutdown_dict(),
             "last_run": self._last_run_banner(),
