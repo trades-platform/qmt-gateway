@@ -100,6 +100,7 @@ def build_shell_router(
             agents_connected=h.agents_connected,
             agents_total=h.agents_total,
             unknown_orders=h.unknown_orders,
+            open_wb_probe_orders=svc.open_order_counts_by_strategy().get(WORKBENCH_STRATEGY_ID, 0),
             recent_alerts=recent,
             server_us=svc.now_us(),
             quote_fallback=QuoteFallbackView(

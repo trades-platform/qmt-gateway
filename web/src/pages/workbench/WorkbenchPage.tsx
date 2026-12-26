@@ -5,6 +5,7 @@ import { api, ApiHttpError } from "../../api/client";
 import { openSse } from "../../api/sse";
 import type { BenchProgress, BenchView } from "../../api/types";
 import { L1_DEFAULT_SECTOR, L1_DEFAULT_SYMBOL_COUNT, L1_TARGET } from "../../lib/bench";
+import { CleanupButton } from "../../shell/CleanupButton";
 import { useShell } from "../../shell/context";
 import { Segmented } from "../../ui/Segmented";
 import { toast } from "../../ui/Toast";
@@ -231,6 +232,8 @@ export function WorkbenchPage(): ReactNode {
           onChange={(m) => setSearchParams({ mode: m }, { replace: true })}
         />
         <span className="hint">切换模式不会丢失当前结果</span>
+        <span className="spacer" />
+        <CleanupButton />
       </div>
       <InspectorSection visible={mode === "inspector"} />
       <BenchSection visible={mode === "bench"} />

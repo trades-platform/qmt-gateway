@@ -37,6 +37,8 @@ export interface HealthView {
   agents_connected: number;
   agents_total: number;
   unknown_orders: number;
+  /** 全部账户中未终态的工作台测试单（strategy=wb_probe）。 */
+  open_wb_probe_orders: number;
   recent_alerts: AlertView[] /* 最近 20，新→旧 */;
   server_us: Us;
   quote_fallback: QuoteFallbackHealth;

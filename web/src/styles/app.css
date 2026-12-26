@@ -1189,6 +1189,9 @@ button:disabled {
   gap: 10px;
   flex: none;
 }
+.wb-mode-bar .spacer {
+  flex: 1;
+}
 .wb-mode-bar .hint {
   color: var(--fg2);
   font-size: 12px;

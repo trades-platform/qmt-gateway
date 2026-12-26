@@ -22,6 +22,7 @@ from tests.web.conftest import (  # noqa: E402
     WorkbenchEnv,
     make_web_gw_cfg,
 )
+from tests.unit.test_state_machine import _order  # noqa: E402
 from qmt_gateway.constants import E_QMT_REJECTED  # noqa: E402
 from qmt_gateway.domain.enums import (  # noqa: E402
     AccountType,
@@ -760,3 +761,28 @@ def test_cancel_failed_snapshot_fails_fast_only_after_our_cancel() -> None:
     assert mgr._apply_snapshot(run, failed, 40) == "STOP_FAILED"
     assert run.stages["CANCELLED"].status == "FAILED"
     assert run.error is not None and run.error.code == E_QMT_REJECTED
+
+
+async def test_health_counts_only_open_workbench_test_orders(wb_env: WorkbenchEnv) -> None:
+    async def count() -> int:
+        resp = await wb_env.client.get("/api/v1/health", headers=wb_env.auth_headers)
+        return int(resp.json()["open_wb_probe_orders"])
+
+    assert await count() == 0
+    orders = wb_env.svc._app.oms.orders
+    for uid, (sid, account, state) in enumerate(
+        (
+            ("wb_probe", "htsc_stock_01", OrderState.ACCEPTED),
+            ("wb_probe", "htsc_credit_01", OrderState.UNKNOWN),
+            ("wb_probe", "htsc_stock_01", OrderState.CANCELLED),
+            ("alpha", "htsc_stock_01", OrderState.ACCEPTED),
+        ),
+        start=1,
+    ):
+        order = _order(state=state)
+        order.order_uid, order.strategy_id, order.account_id = uid, sid, account
+        orders[uid] = order
+    try:
+        assert await count() == 2
+    finally:
+        orders.clear()
