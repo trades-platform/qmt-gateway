@@ -1,6 +1,6 @@
 /* Schema 驱动的策略参数双模表单（表单模式 / JSON 源码双向切换，含秘钥引用、可空、嵌套对象与未知字段清理）。 */
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 
 import type { ParamsFieldSchema, StrategyEntrySchema } from "../../api/strategies";
 import { Button } from "../../ui/Button";
@@ -11,10 +11,13 @@ import {
   formatEnvRef,
   isSecretFieldSchema,
   isValidEnvVarName,
+  partitionParamsByGroup,
   resolveParamsSchema,
   unwrapFieldSchema,
   validateParamsAgainstSchema,
+  type ParamGroup,
 } from "./helpers";
+import { findWidget } from "./paramWidgets";
 
 export interface ParamsFormProps {
   entrySchema: StrategyEntrySchema | undefined;
@@ -30,9 +33,14 @@ export interface ParamsFormProps {
   onDraftErrorsChange?: (hasErrors: boolean) => void;
   externalErrors?: Record<string, string>;
   switchNotice?: string | null;
+  /** 只渲染这些分区；其余分区由调用方用 `ParamsFields` 放在别处 */
+  groups?: readonly ParamGroup[];
+  /** 点过提交后显示所有字段的错误，此前只显示离开过的字段 */
+  submitAttempted?: boolean;
 }
 
-function suffixUnitHint(fieldName: string, description: string | undefined): string | null {
+function suffixUnitHint(fieldName: string, description: string | undefined, unit: string | undefined): string | null {
+  if (unit) return `单位：${unit}`;
   const desc = description ?? "";
   if (fieldName.endsWith("_e4") && !desc.includes("万分之一") && !desc.includes("10000")) {
     return "单位提示：万分之一元（10000 表示 1.0000 元）";
@@ -94,92 +102,65 @@ function defaultNonNullValue(
   return "";
 }
 
-export function ParamsForm({
+export interface ParamsFieldsProps {
+  entrySchema: StrategyEntrySchema | undefined;
+  value: Record<string, unknown>;
+  groups: readonly ParamGroup[];
+  allowedAccounts: string[];
+  envPassthrough: string[];
+  isEditMode: boolean;
+  onChange: (next: Record<string, unknown>) => void;
+  onDraftErrorsChange?: (hasErrors: boolean) => void;
+  externalErrors?: Record<string, string>;
+  submitAttempted?: boolean;
+}
+
+function without(map: Record<string, string>, key: string): Record<string, string> {
+  if (!(key in map)) return map;
+  const next = { ...map };
+  delete next[key];
+  return next;
+}
+
+/** 渲染 Schema 中指定分区的字段；Schema 没有声明的字段不会出现。 */
+export function ParamsFields({
   entrySchema,
   value,
-  rawJsonText,
-  mode,
+  groups,
   allowedAccounts,
   envPassthrough,
   isEditMode,
-  onModeChange,
-  onChangeValue,
-  onChangeRawJson,
+  onChange,
   onDraftErrorsChange,
   externalErrors = {},
-  switchNotice = null,
-}: ParamsFormProps): ReactNode {
+  submitAttempted = false,
+}: ParamsFieldsProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
-  const propEntries = Object.entries(resolved.properties);
-  const hasSchema = propEntries.length > 0;
+  const partition = partitionParamsByGroup(resolved);
   const secretFields = new Set(entrySchema?.secret_ref_fields ?? []);
-  const effectiveMode: "form" | "json" = hasSchema ? mode : "json";
 
-  const [toggleError, setToggleError] = useState<string | null>(null);
   const [numDrafts, setNumDrafts] = useState<Record<string, string>>({});
-  const [numErrors, setNumErrors] = useState<Record<string, string>>({});
   const [arrayInputs, setArrayInputs] = useState<Record<string, string>>({});
-  const [arrayErrors, setArrayErrors] = useState<Record<string, string>>({});
   const [jsonFieldDrafts, setJsonFieldDrafts] = useState<Record<string, string>>({});
-  const [jsonFieldErrors, setJsonFieldErrors] = useState<Record<string, string>>({});
+  // 尚未写入 value 的无效输入，会阻止提交
+  const [draftErrors, setDraftErrors] = useState<Record<string, string>>({});
+  const [pendingInputs, setPendingInputs] = useState<Record<string, string>>({});
+  const [arrayErrors, setArrayErrors] = useState<Record<string, string>>({});
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [touchedPaths, setTouchedPaths] = useState<ReadonlySet<string>>(new Set());
 
-  const { errors: liveErrors, envWarnings } = hasSchema
-    ? validateParamsAgainstSchema(value, entrySchema, envPassthrough)
-    : { errors: {} as Record<string, string>, envWarnings: {} as Record<string, string> };
+  const reportRef = useRef(onDraftErrorsChange);
+  reportRef.current = onDraftErrorsChange;
+  const hasDraftErrors = Object.keys(draftErrors).length > 0 || Object.keys(pendingInputs).length > 0;
+  useEffect(() => {
+    reportRef.current?.(hasDraftErrors);
+  }, [hasDraftErrors]);
+  useEffect(() => () => reportRef.current?.(false), []);
 
-  const unknownKeys = hasSchema
-    ? Object.keys(value).filter((k) => !Object.prototype.hasOwnProperty.call(resolved.properties, k))
-    : [];
+  const { errors: liveErrors, envWarnings } = validateParamsAgainstSchema(value, entrySchema, envPassthrough);
 
-  function syncDraftErrorFlag(
-    nextNumErrs: Record<string, string>,
-    nextJsonErrs: Record<string, string>,
-  ): void {
-    const hasErr = Object.keys(nextNumErrs).length > 0 || Object.keys(nextJsonErrs).length > 0;
-    onDraftErrorsChange?.(hasErr);
-  }
-
-  function emitObject(nextObj: Record<string, unknown>): void {
-    onChangeValue(nextObj, JSON.stringify(nextObj, null, 2));
-  }
-
-  function handleSwitchToForm(): void {
-    setToggleError(null);
-    try {
-      const parsed: unknown = JSON.parse(rawJsonText || "{}");
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        setToggleError("JSON 格式有误：策略参数顶层必须是 JSON 对象（例如 {}），请修正后再切换到表单模式。");
-        return;
-      }
-      const nextObj = parsed as Record<string, unknown>;
-      setNumDrafts({});
-      setNumErrors({});
-      setJsonFieldDrafts({});
-      setJsonFieldErrors({});
-      onDraftErrorsChange?.(false);
-      onChangeValue(nextObj, JSON.stringify(nextObj, null, 2));
-      onModeChange("form");
-    } catch (err) {
-      setToggleError(
-        `JSON 语法有误，无法切换到表单模式：${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  function handleSwitchToJson(): void {
-    setToggleError(null);
-    onChangeRawJson(JSON.stringify(value, null, 2));
-    onModeChange("json");
-  }
-
-  function handleCleanUnknownKeys(): void {
-    const cleaned: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (Object.prototype.hasOwnProperty.call(resolved.properties, k)) {
-        cleaned[k] = v;
-      }
-    }
-    emitObject(cleaned);
+  function setDraftError(path: string, msg: string | null): void {
+    setDraftErrors((prev) => (msg === null ? without(prev, path) : { ...prev, [path]: msg }));
   }
 
   function renderField(
@@ -199,14 +180,24 @@ export function ParamsForm({
     const curVal = containerObj[key];
     const isUnsetNull = nullable && (curVal === null || curVal === undefined);
     const hasDefault = rawSpec.default !== undefined;
+    const revealed = isEditMode || submitAttempted || touchedPaths.has(path);
+    const shownErrors = revealed ? { ...liveErrors, ...externalErrors } : externalErrors;
+    // 数组元素没有自己的输入框，错误汇总到所属字段
+    const itemErrors =
+      base.type === "array"
+        ? Object.entries(shownErrors).flatMap(([p, msg]) => {
+            const m = p.startsWith(`${path}[`) ? /^\[(\d+)\](.*)$/.exec(p.slice(path.length)) : null;
+            return m ? [{ index: Number(m[1]), rest: m[2]!.replace(/^\./, ""), msg }] : [];
+          })
+        : [];
     const fieldErr =
-      numErrors[path] ??
-      jsonFieldErrors[path] ??
+      draftErrors[path] ??
+      (submitAttempted ? pendingInputs[path] : undefined) ??
       arrayErrors[path] ??
-      externalErrors[path] ??
-      (isEditMode || curVal !== undefined ? liveErrors[path] : undefined);
+      shownErrors[path];
     const envWarn = envWarnings[path];
-    const unitHint = suffixUnitHint(key, description);
+    const unitHint = suffixUnitHint(key, description, base["x-qgw-unit"]);
+    const placeholder = base["x-qgw-placeholder"];
 
     const setFieldValue = (nextVal: unknown): void => {
       if (nextVal === undefined) {
@@ -219,32 +210,10 @@ export function ParamsForm({
       }
     };
 
-    const clearNumericDraft = (): void => {
-      if (path in numDrafts) {
-        const nextD = { ...numDrafts };
-        delete nextD[path];
-        setNumDrafts(nextD);
-      }
-      if (path in numErrors) {
-        const nextE = { ...numErrors };
-        delete nextE[path];
-        setNumErrors(nextE);
-        syncDraftErrorFlag(nextE, jsonFieldErrors);
-      }
-    };
-
-    const clearJsonFieldDraft = (): void => {
-      if (path in jsonFieldDrafts) {
-        const nextD = { ...jsonFieldDrafts };
-        delete nextD[path];
-        setJsonFieldDrafts(nextD);
-      }
-      if (path in jsonFieldErrors) {
-        const nextE = { ...jsonFieldErrors };
-        delete nextE[path];
-        setJsonFieldErrors(nextE);
-        syncDraftErrorFlag(numErrors, nextE);
-      }
+    const clearDrafts = (): void => {
+      setNumDrafts((prev) => without(prev, path));
+      setJsonFieldDrafts((prev) => without(prev, path));
+      setDraftError(path, null);
     };
 
     // 判断是否为基础数组（string / integer / number）
@@ -322,6 +291,8 @@ export function ParamsForm({
     }
 
     let control: ReactNode = null;
+    // 秘钥字段优先，不能被控件声明覆盖
+    const widget = isSecret || isComplexUnion ? null : findWidget(key, base);
 
     if (isUnsetNull) {
       control = <div className="b10-hint">当前未设置（将提交为 null）</div>;
@@ -359,26 +330,16 @@ export function ParamsForm({
           )}
         </>
       );
-    } else if (!isComplexUnion && Array.isArray(base.enum) && base.enum.length > 0) {
-      const strOpts = base.enum.map((opt) => ({ raw: opt, str: String(opt) }));
-      const curStr = curVal === undefined || curVal === null ? "" : String(curVal);
-      control = (
-        <select
-          aria-label={label}
-          value={curStr}
-          onChange={(e) => {
-            const matched = strOpts.find((o) => o.str === e.target.value);
-            setFieldValue(matched ? matched.raw : e.target.value);
-          }}
-        >
-          {!strOpts.some((o) => o.str === curStr) && <option value="">请选择...</option>}
-          {strOpts.map((o) => (
-            <option key={o.str} value={o.str}>
-              {o.str}
-            </option>
-          ))}
-        </select>
-      );
+    } else if (widget) {
+      control = widget.render({
+        label,
+        base,
+        value: curVal,
+        onChange: setFieldValue,
+        onPending: (msg) => setPendingInputs((prev) => (msg === null ? without(prev, path) : { ...prev, [path]: msg })),
+        invalidItems: new Set(itemErrors.map((e) => e.index)),
+        allowedAccounts,
+      });
     } else if (!isComplexUnion && base.type === "boolean") {
       control = (
         <label className="b10-check">
@@ -403,9 +364,7 @@ export function ParamsForm({
       const numPlaceholder =
         optionalWithDefault && rawSpec.default !== null
           ? `留空使用默认：${String(rawSpec.default)}`
-          : kind === "integer"
-            ? "请输入整数"
-            : "请输入数值";
+          : (placeholder ?? (kind === "integer" ? "请输入整数" : "请输入数值"));
       control = (
         <input
           type="text"
@@ -417,54 +376,22 @@ export function ParamsForm({
             const nextRaw = e.target.value;
             setNumDrafts((prev) => ({ ...prev, [path]: nextRaw }));
             const parsed = parseStrictNumericInput(nextRaw, kind, nullable, optionalWithDefault);
-            if (parsed.ok) {
-              const nextE = { ...numErrors };
-              delete nextE[path];
-              setNumErrors(nextE);
-              syncDraftErrorFlag(nextE, jsonFieldErrors);
-              setFieldValue(parsed.value);
-            } else {
-              const nextE = { ...numErrors, [path]: parsed.error };
-              setNumErrors(nextE);
-              syncDraftErrorFlag(nextE, jsonFieldErrors);
-              // 不将空串或非法输入静默转为 0，置为 undefined 以便提交校验拦住
-              setFieldValue(undefined);
-            }
+            setDraftError(path, parsed.ok ? null : parsed.error);
+            // 不将空串或非法输入静默转为 0，置为 undefined 以便提交校验拦住
+            setFieldValue(parsed.ok ? parsed.value : undefined);
           }}
         />
       );
     } else if (!isComplexUnion && base.type === "string") {
-      const isAccountField = (key === "account" || base["x-qgw-widget"] === "account") && allowedAccounts.length > 0;
-      const strVal = typeof curVal === "string" ? curVal : "";
-      if (isAccountField) {
-        const accountOpts =
-          strVal && !allowedAccounts.includes(strVal)
-            ? [strVal, ...allowedAccounts]
-            : allowedAccounts;
-        control = (
-          <select
-            aria-label={label}
-            value={strVal}
-            onChange={(e) => setFieldValue(e.target.value)}
-          >
-            <option value="">请选择授权账户...</option>
-            {accountOpts.map((acc) => (
-              <option key={acc} value={acc}>
-                {acc}
-              </option>
-            ))}
-          </select>
-        );
-      } else {
-        control = (
-          <input
-            type="text"
-            aria-label={label}
-            value={strVal}
-            onChange={(e) => setFieldValue(e.target.value)}
-          />
-        );
-      }
+      control = (
+        <input
+          type="text"
+          aria-label={label}
+          placeholder={placeholder}
+          value={typeof curVal === "string" ? curVal : ""}
+          onChange={(e) => setFieldValue(e.target.value)}
+        />
+      );
     } else if (isPrimitiveArray && unwrappedItem) {
       const itemsArr = Array.isArray(curVal) ? curVal : [];
       const itemType = unwrappedItem.base.type as "string" | "integer" | "number";
@@ -489,11 +416,7 @@ export function ParamsForm({
             added.push(p.value);
           }
         }
-        setArrayErrors((prev) => {
-          const n = { ...prev };
-          delete n[path];
-          return n;
-        });
+        setArrayErrors((prev) => without(prev, path));
         setArrayInputs((prev) => ({ ...prev, [path]: "" }));
         setFieldValue([...itemsArr, ...added]);
       };
@@ -508,14 +431,7 @@ export function ParamsForm({
                   <button
                     type="button"
                     aria-label={`移除 ${String(it)}`}
-                    style={{
-                      border: "none",
-                      background: "transparent",
-                      color: "inherit",
-                      cursor: "pointer",
-                      padding: "0 2px",
-                      fontWeight: 600,
-                    }}
+                    className="b10-tag-remove"
                     onClick={() => setFieldValue(itemsArr.filter((_, i) => i !== idx))}
                   >
                     ×
@@ -528,9 +444,16 @@ export function ParamsForm({
             <input
               type="text"
               aria-label={`添加 ${label}`}
-              placeholder="输入项（支持逗号分隔批量添加）"
+              placeholder={placeholder ?? "输入项（支持逗号分隔批量添加）"}
               value={draftInput}
               onChange={(e) => setArrayInputs((prev) => ({ ...prev, [path]: e.target.value }))}
+              onPaste={(e) => {
+                // 单行输入框会丢弃换行，把两行粘成一项
+                const text = e.clipboardData.getData("text").trim();
+                if (!/[\r\n]/.test(text)) return;
+                e.preventDefault();
+                setArrayInputs((prev) => ({ ...prev, [path]: `${draftInput}${text.replace(/[\r\n]+/g, ",")}` }));
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
@@ -561,26 +484,28 @@ export function ParamsForm({
             setJsonFieldDrafts((prev) => ({ ...prev, [path]: rawStr }));
             try {
               const parsed: unknown = JSON.parse(rawStr);
-              const nextE = { ...jsonFieldErrors };
-              delete nextE[path];
-              setJsonFieldErrors(nextE);
-              syncDraftErrorFlag(numErrors, nextE);
+              setDraftError(path, null);
               setFieldValue(parsed);
             } catch (err) {
-              const nextE = {
-                ...jsonFieldErrors,
-                [path]: `JSON 语法有误：${err instanceof Error ? err.message : String(err)}`,
-              };
-              setJsonFieldErrors(nextE);
-              syncDraftErrorFlag(numErrors, nextE);
+              setDraftError(path, `JSON 语法有误：${err instanceof Error ? err.message : String(err)}`);
             }
           }}
         />
       );
     }
 
+    const hasError = fieldErr !== undefined || itemErrors.length > 0;
     return (
-      <div key={path} className="b10-field" style={{ marginBottom: 8 }}>
+      <div
+        key={path}
+        className="b10-field"
+        style={{ marginBottom: 8 }}
+        data-invalid={hasError || undefined}
+        onBlur={(e: FocusEvent<HTMLDivElement>) => {
+          if (touchedPaths.has(path) || e.currentTarget.contains(e.relatedTarget)) return;
+          setTouchedPaths((prev) => new Set(prev).add(path));
+        }}
+      >
         <div className="b10-actions" style={{ justifyContent: "space-between", alignItems: "center" }}>
           <span>
             {label}
@@ -595,8 +520,7 @@ export function ParamsForm({
                   aria-label={`${label} 不设置`}
                   checked={isUnsetNull}
                   onChange={(e) => {
-                    clearNumericDraft();
-                    clearJsonFieldDraft();
+                    clearDrafts();
                     if (e.target.checked) {
                       setFieldValue(null);
                     } else {
@@ -613,8 +537,7 @@ export function ParamsForm({
                 size="sm"
                 variant="ghost"
                 onClick={() => {
-                  clearNumericDraft();
-                  clearJsonFieldDraft();
+                  clearDrafts();
                   setFieldValue(rawSpec.default);
                 }}
               >
@@ -628,7 +551,111 @@ export function ParamsForm({
         {unitHint && <span className="b10-hint">{unitHint}</span>}
         {envWarn && <span className="b10-hint warn">{envWarn}</span>}
         {fieldErr && <span className="b10-hint warn">{fieldErr}</span>}
+        {itemErrors.slice(0, MAX_ITEM_ERRORS).map((e) => (
+          <span key={`${e.index}.${e.rest}`} className="b10-hint warn">
+            第 {e.index + 1} 项{e.rest && ` ${e.rest}`}：{e.msg}
+          </span>
+        ))}
+        {itemErrors.length > MAX_ITEM_ERRORS && (
+          <span className="b10-hint warn">另有 {itemErrors.length - MAX_ITEM_ERRORS} 项有误</span>
+        )}
       </div>
+    );
+  }
+
+  const renderGroup = (group: ParamGroup): ReactNode[] =>
+    partition[group].map((k) => renderField(k, resolved.properties[k]!, value, onChange, resolved.required, ""));
+  const showAdvanced = groups.includes("advanced") && partition.advanced.length > 0;
+  const allErrors = { ...liveErrors, ...externalErrors };
+  const advancedHasError =
+    submitAttempted &&
+    Object.keys(allErrors).some((p) => partition.advanced.includes(p.split(/[.[]/, 1)[0]!));
+
+  useEffect(() => {
+    if (advancedHasError) setAdvancedOpen(true);
+  }, [advancedHasError]);
+
+  return (
+    <>
+      {groups.includes("primary") && renderGroup("primary")}
+      {groups.includes("params") && renderGroup("params")}
+      {showAdvanced && (
+        <details
+          className="b10-section"
+          open={advancedOpen}
+          onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+        >
+          <summary className="b10-section-title">高级策略参数（{partition.advanced.length} 项）</summary>
+          {renderGroup("advanced")}
+        </details>
+      )}
+    </>
+  );
+}
+
+const MAX_ITEM_ERRORS = 5;
+const ALL_GROUPS: readonly ParamGroup[] = ["primary", "params", "advanced"];
+
+export function ParamsForm({
+  entrySchema,
+  value,
+  rawJsonText,
+  mode,
+  allowedAccounts,
+  envPassthrough,
+  isEditMode,
+  onModeChange,
+  onChangeValue,
+  onChangeRawJson,
+  onDraftErrorsChange,
+  externalErrors,
+  switchNotice = null,
+  groups = ALL_GROUPS,
+  submitAttempted,
+}: ParamsFormProps): ReactNode {
+  const resolved = resolveParamsSchema(entrySchema?.params_schema);
+  const partition = partitionParamsByGroup(resolved);
+  // 有定义但没有字段的策略也是表单模式，只是无需填写
+  const hasSchema = entrySchema?.params_schema !== undefined;
+  const effectiveMode: "form" | "json" = hasSchema ? mode : "json";
+  const [toggleError, setToggleError] = useState<string | null>(null);
+
+  const unknownKeys = hasSchema
+    ? Object.keys(value).filter((k) => !Object.prototype.hasOwnProperty.call(resolved.properties, k))
+    : [];
+
+  function emitObject(nextObj: Record<string, unknown>): void {
+    onChangeValue(nextObj, JSON.stringify(nextObj, null, 2));
+  }
+
+  function handleSwitchToForm(): void {
+    setToggleError(null);
+    try {
+      const parsed: unknown = JSON.parse(rawJsonText || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setToggleError("JSON 格式有误：策略参数顶层必须是 JSON 对象（例如 {}），请修正后再切换到表单模式。");
+        return;
+      }
+      emitObject(parsed as Record<string, unknown>);
+      onModeChange("form");
+    } catch (err) {
+      setToggleError(
+        `JSON 语法有误，无法切换到表单模式：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  function handleSwitchToJson(): void {
+    setToggleError(null);
+    onChangeRawJson(JSON.stringify(value, null, 2));
+    onModeChange("json");
+  }
+
+  function handleCleanUnknownKeys(): void {
+    emitObject(
+      Object.fromEntries(
+        Object.entries(value).filter(([k]) => Object.prototype.hasOwnProperty.call(resolved.properties, k)),
+      ),
     );
   }
 
@@ -675,9 +702,21 @@ export function ParamsForm({
 
         {effectiveMode === "form" ? (
           <>
-            {propEntries.map(([k, spec]) =>
-              renderField(k, spec, value, emitObject, resolved.required, ""),
+            {groups.every((g) => partition[g].length === 0) && (
+              <div className="b10-hint">此策略没有需要在这里填写的参数。</div>
             )}
+            <ParamsFields
+              entrySchema={entrySchema}
+              value={value}
+              groups={groups}
+              allowedAccounts={allowedAccounts}
+              envPassthrough={envPassthrough}
+              isEditMode={isEditMode}
+              onChange={emitObject}
+              onDraftErrorsChange={onDraftErrorsChange}
+              externalErrors={externalErrors}
+              submitAttempted={submitAttempted}
+            />
 
             {unknownKeys.length > 0 && (
               <div className="banner banner-warn">

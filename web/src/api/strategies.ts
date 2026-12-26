@@ -122,6 +122,12 @@ export interface StrategyRevisionsResp {
   revisions: StrategyRevisionView[];
 }
 
+export interface ParamOption {
+  value: unknown;
+  label: string;
+  hint?: string;
+}
+
 export interface ParamsFieldSchema {
   type?: string | string[];
   title?: string;
@@ -138,6 +144,9 @@ export interface ParamsFieldSchema {
   maxLength?: number;
   pattern?: string;
   items?: ParamsFieldSchema;
+  minItems?: number;
+  maxItems?: number;
+  uniqueItems?: boolean;
   properties?: Record<string, ParamsFieldSchema>;
   required?: string[];
   additionalProperties?: boolean | ParamsFieldSchema;
@@ -148,7 +157,10 @@ export interface ParamsFieldSchema {
   format?: string;
   "x-qgw-secret-ref"?: boolean;
   "x-qgw-widget"?: string;
+  "x-qgw-group"?: string;
+  "x-qgw-options"?: ParamOption[];
   "x-qgw-unit"?: string;
+  "x-qgw-placeholder"?: string;
 }
 
 export interface ParamsSchemaObject {
@@ -169,12 +181,30 @@ export interface StrategyEntrySchema {
   doc?: string;
   params_schema?: ParamsSchemaObject;
   secret_ref_fields?: string[];
+  /** 同一标的可能同时挂买单和卖单（如网格） */
+  two_sided_orders?: boolean;
 }
 
 export interface StrategyEntriesResp {
   strategies?: Record<string, StrategyEntrySchema>;
   entries?: StrategyEntrySchema[];
+  /** 无法加载的策略文件：模块名 → 原因 */
+  errors?: Record<string, string>;
+  strategies_dir?: string;
   [k: string]: unknown;
+}
+
+/** 保存或回滚需要 `confirm_sid` 时，422 `error.data` 的内容。 */
+export interface ConfigConfirmRequired {
+  field: "confirm_sid";
+  reason: "symbols_removed" | "restricted_change";
+  changed: string[];
+  removed: string[];
+  added: string[];
+  /** `scope=account`：非共享账户，只知道整个账户的持仓 */
+  positions: { account_id: string; symbol: string; total_qty: number; scope: "strategy" | "account" }[];
+  positions_unavailable: string[];
+  open_orders: { account_id: string; symbol: string; count: number; without_broker_id: number }[];
 }
 
 export interface IssueCredentialResp {
@@ -350,7 +380,14 @@ export const strategiesApi = {
 
   rollback: (
     sid: string,
-    body: { from_rev: number; expected_config_rev: number; request_id: string; actor: string; note?: string | null },
+    body: {
+      from_rev: number;
+      expected_config_rev: number;
+      confirm_sid?: string | null;
+      request_id: string;
+      actor: string;
+      note?: string | null;
+    },
   ) =>
     request<Record<string, unknown>>("POST", `/strategies/${encodeURIComponent(sid)}/config/rollback`, body).then(
       (r) => r.data,

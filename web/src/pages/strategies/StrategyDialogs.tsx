@@ -10,9 +10,9 @@ import {
 import {
   newRequestId,
   strategiesApi,
+  type ConfigConfirmRequired,
   type IssueCredentialResp,
   type StrategyConfigDetailResp,
-  type StrategyEntrySchema,
   type StrategyInitialAllocationInput,
   type StrategyInitialHoldingInput,
   type StrategyRevisionsResp,
@@ -32,23 +32,33 @@ import {
   sumPositiveOwnerCashE4,
   yuanToE4,
 } from "../allocations/helpers";
+import { ConfirmImpact } from "./ConfirmImpact";
+import { EntryPicker, MissingSchemaNotice } from "./EntryPicker";
 import {
   buildDefaultParamsFromSchema,
+  confirmRequiredFrom,
   DISCONNECT_GRACE_HINT,
   DUPLICATE_SESSION_OPTIONS,
+  fillSingleAccount,
   findSelectOption,
   formatStrategyError,
   launchRevisionOptions,
   mergeEditedStrategyConfig,
   mergeParamsOnEntrySwitch,
   ON_START_ORDERS_OPTIONS,
-  resolveParamsProperties,
+  partitionParamsByGroup,
+  resolveParamsSchema,
+  serverErrorField,
   STOP_ORDERS_OPTIONS,
   STRATEGY_KIND_OPTIONS,
   STRATEGY_MODE_OPTIONS,
+  topLevelSymbols,
   validateParamsAgainstSchema,
 } from "./helpers";
-import { ParamsForm } from "./ParamsForm";
+import { SymbolInput } from "./paramWidgets";
+import { ParamsFields, ParamsForm } from "./ParamsForm";
+import type { StrategyEntriesState } from "./strategyEntries";
+import { checkSymbol } from "./symbolInput";
 
 export type ConfirmableAction = "start" | "stop" | "restart" | "pause" | "archive" | "apply";
 
@@ -333,10 +343,29 @@ const EMPTY_INIT_ALLOC_DRAFT: InitAccountAllocDraft = {
   holdings: [],
 };
 
+/** 位于折叠的「高级设置」中的字段；服务端报错时自动展开。 */
+const ADVANCED_FIELDS = new Set([
+  "on_start_orders",
+  "stop_orders",
+  "duplicate_session",
+  "disconnect_grace_ms",
+  "env_passthrough",
+]);
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(text || "{}");
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function StrategyConfigDialog({
   mode,
   existing,
-  entries,
+  entriesState,
+  onReloadEntries,
   availableAccounts,
   initialSharedAllocs,
   initialAllocPrechecks,
@@ -345,7 +374,8 @@ export function StrategyConfigDialog({
 }: {
   mode: "create" | "edit";
   existing: StrategyConfigDetailResp | null;
-  entries: StrategyEntrySchema[];
+  entriesState: StrategyEntriesState;
+  onReloadEntries: () => void;
   availableAccounts: string[];
   initialSharedAllocs?: Record<string, AccountAllocationsResp>;
   initialAllocPrechecks?: Record<string, AllocPrecheckResp>;
@@ -353,11 +383,12 @@ export function StrategyConfigDialog({
   onDone: () => void;
 }): ReactNode {
   const cur = (existing?.current_config ?? {}) as Record<string, unknown>;
+  const { entries } = entriesState;
   const [sid, setSid] = useState(existing?.sid ?? "");
   const [displayName, setDisplayName] = useState(existing?.display_name ?? "");
   const [kind, setKind] = useState<string>(String(cur.kind ?? "managed"));
   const [runMode, setRunMode] = useState<string>(String(cur.mode ?? "paper"));
-  const [entry, setEntry] = useState<string>(String(cur.entry ?? entries[0]?.entry ?? "strategies.sma_cross:SmaCrossStrategy"));
+  const [entry, setEntry] = useState<string>(String(cur.entry ?? entries[0]?.entry ?? ""));
   const [accountsText, setAccountsText] = useState<string>(
     Array.isArray(cur.allowed_accounts)
       ? (cur.allowed_accounts as string[]).join(",")
@@ -374,29 +405,33 @@ export function StrategyConfigDialog({
   const [envPass, setEnvPass] = useState<string>(
     Array.isArray(cur.env_passthrough) ? (cur.env_passthrough as string[]).join(",") : "",
   );
-  const initSchema = entries.find((e) => e.entry === entry);
+  const selectedSchema = entries.find((e) => e.entry === entry);
   const [paramsObj, setParamsObj] = useState<Record<string, unknown>>(() =>
     cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
       ? { ...(cur.params as Record<string, unknown>) }
-      : buildDefaultParamsFromSchema(initSchema),
+      : fillSingleAccount(
+          buildDefaultParamsFromSchema(selectedSchema),
+          resolveParamsSchema(selectedSchema?.params_schema),
+          availableAccounts.slice(0, 1),
+        ),
   );
-  const [paramsJson, setParamsJson] = useState<string>(() =>
-    JSON.stringify(
-      cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
-        ? cur.params
-        : buildDefaultParamsFromSchema(initSchema),
-      null,
-      2,
-    ),
-  );
-  const [paramsMode, setParamsMode] = useState<"form" | "json">(() =>
-    Object.keys(resolveParamsProperties(initSchema?.params_schema)).length > 0 ? "form" : "json",
-  );
-  const [paramsDraftErrors, setParamsDraftErrors] = useState<boolean>(false);
+  const [paramsJson, setParamsJson] = useState<string>(() => JSON.stringify(paramsObj, null, 2));
+  const [paramsMode, setParamsMode] = useState<"form" | "json">("form");
+  // 没有策略定义时，只有用户主动选择才手工编辑 JSON
+  const [manualJson, setManualJson] = useState(false);
+  const [primaryDraftErrors, setPrimaryDraftErrors] = useState(false);
+  const [paramsDraftErrors, setParamsDraftErrors] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
+  // 每次提交失败递增，用于滚动到第一个出错的字段
+  const [failSeq, setFailSeq] = useState(0);
+  const formRef = useRef<HTMLFormElement>(null);
   const [paramsSubmitErrors, setParamsSubmitErrors] = useState<Record<string, string>>({});
   const [entrySwitchNotice, setEntrySwitchNotice] = useState<string | null>(null);
   const entryDraftsRef = useRef<Record<string, Record<string, unknown>>>({});
   const [confirmSid, setConfirmSid] = useState("");
+  const [impact, setImpact] = useState<ConfigConfirmRequired | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedError, setAdvancedError] = useState<{ field: string; msg: string } | null>(null);
   const [publishNow, setPublishNow] = useState(mode === "create");
   const [note, setNote] = useState("");
   const [operator, setOperator] = useState("web:operator");
@@ -480,8 +515,12 @@ export function StrategyConfigDialog({
     const holdings: StrategyInitialHoldingInput[] = [];
     const seenSyms = new Set<string>();
     for (const h of d.holdings) {
-      const sym = h.symbol.trim().toUpperCase();
-      if (!sym) continue;
+      const check = checkSymbol(h.symbol);
+      if (check.kind === "empty") continue;
+      if (check.kind !== "ok") {
+        return { payload: null, err: `账户 ${acc} 初始持仓代码 ${h.symbol} 有误：${check.message}` };
+      }
+      const sym = check.symbol;
       if (seenSyms.has(sym)) {
         return { payload: null, err: `账户 ${acc} 初始持仓包含重复股票代码 ${sym}` };
       }
@@ -551,8 +590,71 @@ export function StrategyConfigDialog({
     }
   }
 
-  const selectedSchema = entries.find((e) => e.entry === entry);
-  const hasSelectedSchema = Object.keys(resolveParamsProperties(selectedSchema?.params_schema)).length > 0;
+  const resolvedSchema = resolveParamsSchema(selectedSchema?.params_schema);
+  const hasSchema = selectedSchema?.params_schema !== undefined;
+  const isStrategyHosted = kind !== "unmanaged_sdk";
+  const inForm = hasSchema && paramsMode === "form";
+  // JSON 模式下核心参数与源码双向同步；源码有语法错误时为 null
+  const primaryValue = inForm ? paramsObj : parseJsonObject(paramsJson);
+
+  function updateParams(next: Record<string, unknown>): void {
+    setParamsObj(next);
+    setParamsJson(JSON.stringify(next, null, 2));
+    setParamsSubmitErrors({});
+    setImpact(null);
+  }
+
+  useEffect(() => {
+    if (!inForm) return;
+    const next = fillSingleAccount(paramsObj, resolvedSchema, selectedAccounts);
+    if (next !== paramsObj) updateParams(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在账户或入口变化时填入，不覆盖用户清空的值
+  }, [selectedAccountsKey, entry, inForm]);
+
+  useEffect(() => {
+    // 弹窗先于策略定义打开：定义到达后选中第一个入口
+    if (mode === "create" && entry === "" && !manualJson && entries.length > 0) handleEntryChange(entries[0]!.entry);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在定义变化时执行
+  }, [entries]);
+
+  useEffect(() => {
+    if (failSeq === 0) return;
+    // 等折叠区展开后再定位
+    const id = requestAnimationFrame(() =>
+      formRef.current?.querySelector("[data-invalid]")?.scrollIntoView({ block: "center" }),
+    );
+    return () => cancelAnimationFrame(id);
+  }, [failSeq]);
+
+  function fail(msg: string): void {
+    setError(msg);
+    setFailSeq((n) => n + 1);
+  }
+
+  // 高级设置默认折叠，新建时按运行模式联动，避免漏开实盘必需的保护
+  function handleRunModeChange(next: string): void {
+    setRunMode(next);
+    if (mode !== "create") return;
+    if (next === "live") {
+      setCod(true);
+      setTakeover(true);
+      setDupSession("reject");
+    } else {
+      setCanTrade(false);
+      setCod(false);
+    }
+  }
+
+  const liveMissing =
+    isStrategyHosted && runMode === "live"
+      ? [
+          !canTrade && "允许下单交易",
+          !cod && "断线自动撤单",
+          !takeover && "启动前需接管确认",
+          dupSession !== "reject" && "重复连接处理设为拒绝",
+        ].filter((x): x is string => typeof x === "string")
+      : [];
+
   const envPassthroughList = envPass
     .split(",")
     .map((s) => s.trim())
@@ -564,19 +666,28 @@ export function StrategyConfigDialog({
   const onStartOrdersOption = findSelectOption(ON_START_ORDERS_OPTIONS, onStartOrders);
 
   function handleEntryChange(nextEntry: string): void {
+    if (manualJson && entries.length === 0) {
+      // 没有定义可参照，手工填写的 JSON 保持不变
+      setEntry(nextEntry);
+      return;
+    }
     entryDraftsRef.current[entry] = paramsObj;
     setEntry(nextEntry);
     setParamsSubmitErrors({});
-    setParamsDraftErrors(false);
+    setSubmitAttempted(false);
+    setImpact(null);
     const nextSchema = entries.find((x) => x.entry === nextEntry);
-    const nextHasSchema = Object.keys(resolveParamsProperties(nextSchema?.params_schema)).length > 0;
     const cached = entryDraftsRef.current[nextEntry];
     let nextParams: Record<string, unknown>;
     if (cached) {
       nextParams = cached;
       setEntrySwitchNotice(null);
     } else if (mode === "create") {
-      nextParams = buildDefaultParamsFromSchema(nextSchema);
+      nextParams = fillSingleAccount(
+        buildDefaultParamsFromSchema(nextSchema),
+        resolveParamsSchema(nextSchema?.params_schema),
+        selectedAccounts,
+      );
       setEntrySwitchNotice(null);
     } else {
       const { merged, droppedKeys, addedKeys } = mergeParamsOnEntrySwitch(paramsObj, nextSchema);
@@ -592,7 +703,7 @@ export function StrategyConfigDialog({
     }
     setParamsObj(nextParams);
     setParamsJson(JSON.stringify(nextParams, null, 2));
-    setParamsMode(nextHasSchema ? "form" : "json");
+    setParamsMode("form");
   }
 
   const hasFailedPrecheck =
@@ -606,6 +717,8 @@ export function StrategyConfigDialog({
     e.preventDefault();
     setError(null);
     setParamsSubmitErrors({});
+    setAdvancedError(null);
+    setSubmitAttempted(true);
 
     const allowedAccounts = accountsText
       .split(",")
@@ -622,29 +735,32 @@ export function StrategyConfigDialog({
         mode === "edit" && cur.params && typeof cur.params === "object" && !Array.isArray(cur.params)
           ? (cur.params as Record<string, unknown>)
           : {};
-    } else if (paramsMode === "form" && hasSelectedSchema) {
-      if (paramsDraftErrors) {
-        setError("策略参数中存在格式错误，请先修正下方标红提示项。");
-        return;
-      }
+    } else if (inForm) {
       const { errors: vErrors } = validateParamsAgainstSchema(paramsObj, selectedSchema, envPassthrough);
       if (Object.keys(vErrors).length > 0) {
         setParamsSubmitErrors(vErrors);
-        setError("策略参数校验未通过，请修正下方标红提示项后再提交。");
+        fail("策略参数校验未通过，请修正标红的项后再提交。");
         return;
       }
       parsedParams = paramsObj;
-    } else {
-      try {
-        const raw: unknown = JSON.parse(paramsJson || "{}");
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-          throw new Error("策略参数必须是 JSON 对象");
-        }
-        parsedParams = raw as Record<string, unknown>;
-      } catch (err) {
-        setError(`策略参数 JSON 格式错误：${err instanceof Error ? err.message : String(err)}`);
+    } else if (!hasSchema && !manualJson) {
+      if (mode === "create" || entry !== cur.entry) {
+        fail("还没有所选策略的参数定义，暂时无法提交。");
         return;
       }
+      // 定义不可用时仍可修改账户等设置，参数保持原样
+      parsedParams = paramsObj;
+    } else {
+      const parsed = parseJsonObject(paramsJson);
+      if (!parsed) {
+        fail("策略参数 JSON 格式错误：请填写合法的 JSON 对象。");
+        return;
+      }
+      parsedParams = parsed;
+    }
+    if (isStrategyHosted && (primaryDraftErrors || paramsDraftErrors)) {
+      fail("有输入尚未完成或格式有误，请先处理标红的项。");
+      return;
     }
 
     const initialAllocations: StrategyInitialAllocationInput[] = [];
@@ -652,7 +768,7 @@ export function StrategyConfigDialog({
       for (const acc of activeSharedAccounts) {
         const { payload, err } = parseAccountInitAlloc(acc);
         if (err || !payload) {
-          setError(err ?? `账户 ${acc} 初始划拨参数格式不正确`);
+          fail(err ?? `账户 ${acc} 初始划拨参数格式不正确`);
           return;
         }
         initialAllocations.push(payload);
@@ -705,12 +821,39 @@ export function StrategyConfigDialog({
       onDone();
       onClose();
     } catch (err) {
-      setError(formatStrategyError(err));
+      const required = confirmRequiredFrom(err);
+      const field = serverErrorField(err);
+      setImpact(required);
+      if (required) {
+        fail("此修改需要确认：请核对影响，并输入策略 ID 后再次保存。");
+      } else if (field?.startsWith("params.")) {
+        setParamsSubmitErrors({ [field.slice("params.".length)]: "服务端校验未通过，请检查该项" });
+        fail(formatStrategyError(err));
+      } else if (field !== null && ADVANCED_FIELDS.has(field)) {
+        const msg =
+          field === "on_start_orders"
+            ? "移除代码时，「启动时遗留挂单」须设为「先全部撤掉」，否则原代码的挂单会无人处理。"
+            : formatStrategyError(err);
+        setAdvancedOpen(true);
+        setAdvancedError({ field, msg });
+        fail(msg);
+      } else {
+        fail(formatStrategyError(err));
+      }
     } finally {
       setSubmitting(false);
     }
   }
 
+  const symbols = primaryValue && isStrategyHosted ? topLevelSymbols(resolvedSchema, primaryValue) : [];
+  const summary = [
+    sid.trim() || "未填写策略 ID",
+    modeOption?.label,
+    selectedAccounts.join("、") || "未选择账户",
+    symbols.length > 3 ? `${symbols[0]} 等 ${symbols.length} 个` : symbols.join("、"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const cfgTitle =
     mode === "create"
       ? "新建策略配置"
@@ -718,8 +861,129 @@ export function StrategyConfigDialog({
 
   return (
     <Modal title={cfgTitle} ariaLabel={cfgTitle} size="xl" busy={submitting} onClose={onClose}>
-      <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <div className="banner banner-danger">{error}</div>}
+      <form ref={formRef} className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
+          <section className="b10-section">
+            <h4 className="b10-section-title">策略与核心参数</h4>
+            {isStrategyHosted && (
+              <EntryPicker
+                state={entriesState}
+                entry={entry}
+                manual={manualJson}
+                onChange={handleEntryChange}
+                onReload={onReloadEntries}
+              />
+            )}
+            <div className="b10-field">
+              <span>授权账户</span>
+              {availableAccounts.length > 0 ? (
+                <>
+                  {selectedAccounts.length > 0 && (
+                    <div className="b10-inline-actions" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                      {selectedAccounts.map((acc) => (
+                        <Tag key={acc} tone="default">
+                          <span className="mono">{acc}</span>{" "}
+                          <button
+                            type="button"
+                            aria-label={`移除授权账户 ${acc}`}
+                            className="b10-tag-remove"
+                            onClick={() => {
+                              const next = selectedAccounts.filter((a) => a !== acc);
+                              setAccountsText(next.join(","));
+                            }}
+                          >
+                            ×
+                          </button>
+                        </Tag>
+                      ))}
+                    </div>
+                  )}
+                  <select
+                    aria-label="选择授权账户"
+                    value=""
+                    disabled={availableAccounts.every((a) => selectedAccounts.includes(a))}
+                    onChange={(e) => {
+                      const picked = e.target.value;
+                      if (!picked || selectedAccounts.includes(picked)) return;
+                      setAccountsText([...selectedAccounts, picked].join(","));
+                    }}
+                  >
+                    <option value="">
+                      {availableAccounts.every((a) => selectedAccounts.includes(a))
+                        ? "所有可用账户均已添加"
+                        : "+ 选择添加授权账户..."}
+                    </option>
+                    {availableAccounts
+                      .filter((a) => !selectedAccounts.includes(a))
+                      .map((acc) => (
+                        <option key={acc} value={acc}>
+                          {acc}
+                        </option>
+                      ))}
+                  </select>
+                </>
+              ) : (
+                <input
+                  type="text"
+                  placeholder="暂无已发现账户，可手动输入（逗号分隔）"
+                  value={accountsText}
+                  onChange={(e) => setAccountsText(e.target.value)}
+                />
+              )}
+            </div>
+            {!isStrategyHosted ? (
+              <div className="b10-hint">此类策略由外部程序运行，代码与参数在外部程序中设置。</div>
+            ) : !hasSchema ? (
+              !manualJson && (
+                <MissingSchemaNotice
+                  state={entriesState}
+                  entry={entry}
+                  onReload={onReloadEntries}
+                  onManual={() => {
+                    setManualJson(true);
+                    setParamsMode("json");
+                  }}
+                />
+              )
+            ) : partitionParamsByGroup(resolvedSchema).primary.length === 0 ? (
+              <div className="b10-hint">此策略没有声明交易代码等核心参数，请查看下方「策略参数」。</div>
+            ) : primaryValue === null ? (
+              <div className="b10-hint warn">参数 JSON 有语法错误，修正后可在这里编辑核心参数。</div>
+            ) : (
+              <ParamsFields
+                key={entry}
+                entrySchema={selectedSchema}
+                value={primaryValue}
+                groups={["primary"]}
+                allowedAccounts={selectedAccounts}
+                envPassthrough={envPassthroughList}
+                isEditMode={mode === "edit"}
+                onChange={updateParams}
+                onDraftErrorsChange={setPrimaryDraftErrors}
+                externalErrors={paramsSubmitErrors}
+                submitAttempted={submitAttempted}
+              />
+            )}
+          </section>
+          {isStrategyHosted && (hasSchema || manualJson) && (
+            <ParamsForm
+              key={`params:${entry}`}
+              entrySchema={selectedSchema}
+              value={paramsObj}
+              rawJsonText={paramsJson}
+              mode={paramsMode}
+              groups={["params", "advanced"]}
+              allowedAccounts={selectedAccounts}
+              envPassthrough={envPassthroughList}
+              isEditMode={mode === "edit"}
+              onModeChange={setParamsMode}
+              onChangeValue={updateParams}
+              onChangeRawJson={setParamsJson}
+              onDraftErrorsChange={setParamsDraftErrors}
+              externalErrors={paramsSubmitErrors}
+              submitAttempted={submitAttempted}
+              switchNotice={entrySwitchNotice}
+            />
+          )}
           <div className="b10-grid-2">
             <label className="b10-field">
               <span>策略 ID (sid)</span>
@@ -743,107 +1007,6 @@ export function StrategyConfigDialog({
                 />
                 <span className="b10-hint">仅用于界面显示，不影响策略 ID 与运行；随时可改且不重启策略。</span>
               </label>
-            )}
-            <label className="b10-field">
-              <span>策略托管方式</span>
-              <select value={kind} onChange={(e) => setKind(e.target.value)}>
-                {STRATEGY_KIND_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className={kindOption?.warn ? "b10-hint warn" : "b10-hint"}>{kindOption?.hint ?? ""}</span>
-            </label>
-            <label className="b10-field">
-              <span>运行模式</span>
-              <select value={runMode} onChange={(e) => setRunMode(e.target.value)} disabled={kind === "unmanaged_sdk"}>
-                {STRATEGY_MODE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className={modeOption?.warn ? "b10-hint warn" : "b10-hint"}>{modeOption?.hint ?? ""}</span>
-            </label>
-            <label className="b10-field">
-              <span>策略入口 (strategies.&lt;mod&gt;:&lt;Class&gt;)</span>
-              <input
-                type="text"
-                list="b10-strategy-entries"
-                value={entry}
-                disabled={kind === "unmanaged_sdk"}
-                onChange={(e) => handleEntryChange(e.target.value)}
-              />
-              <datalist id="b10-strategy-entries">
-                {entries.map((e) => (
-                  <option key={e.entry} value={e.entry} />
-                ))}
-              </datalist>
-            </label>
-          </div>
-          <div className="b10-field">
-            <span>授权账户</span>
-            {availableAccounts.length > 0 ? (
-              <>
-                {selectedAccounts.length > 0 && (
-                  <div className="b10-inline-actions" style={{ flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
-                    {selectedAccounts.map((acc) => (
-                      <Tag key={acc} tone="default">
-                        <span className="mono">{acc}</span>{" "}
-                        <button
-                          type="button"
-                          aria-label={`移除授权账户 ${acc}`}
-                          style={{
-                            border: "none",
-                            background: "transparent",
-                            color: "inherit",
-                            cursor: "pointer",
-                            padding: "0 2px",
-                            fontWeight: 600,
-                          }}
-                          onClick={() => {
-                            const next = selectedAccounts.filter((a) => a !== acc);
-                            setAccountsText(next.join(","));
-                          }}
-                        >
-                          ×
-                        </button>
-                      </Tag>
-                    ))}
-                  </div>
-                )}
-                <select
-                  aria-label="选择授权账户"
-                  value=""
-                  disabled={availableAccounts.every((a) => selectedAccounts.includes(a))}
-                  onChange={(e) => {
-                    const picked = e.target.value;
-                    if (!picked || selectedAccounts.includes(picked)) return;
-                    setAccountsText([...selectedAccounts, picked].join(","));
-                  }}
-                >
-                  <option value="">
-                    {availableAccounts.every((a) => selectedAccounts.includes(a))
-                      ? "所有可用账户均已添加"
-                      : "+ 选择添加授权账户..."}
-                  </option>
-                  {availableAccounts
-                    .filter((a) => !selectedAccounts.includes(a))
-                    .map((acc) => (
-                      <option key={acc} value={acc}>
-                        {acc}
-                      </option>
-                    ))}
-                </select>
-              </>
-            ) : (
-              <input
-                type="text"
-                placeholder="暂无已发现账户，可手动输入（逗号分隔）"
-                value={accountsText}
-                onChange={(e) => setAccountsText(e.target.value)}
-              />
             )}
           </div>
 
@@ -909,17 +1072,16 @@ export function StrategyConfigDialog({
                         <span>初始已有持仓（可选）</span>
                         {draft.holdings.map((h, hIdx) => (
                           <div key={hIdx} className="b10-actions">
-                            <input
-                              type="text"
+                            <SymbolInput
+                              label={`${acc} 第 ${hIdx + 1} 行持仓代码`}
                               placeholder="股票代码 如 600519.SH"
                               value={h.symbol}
-                              onChange={(e) => {
-                                const v = e.target.value;
+                              onChange={(v) =>
                                 updateDraft(acc, (prev) => ({
                                   ...prev,
                                   holdings: prev.holdings.map((hr, hi) => (hi === hIdx ? { ...hr, symbol: v } : hr)),
-                                }));
-                              }}
+                                }))
+                              }
                             />
                             <input
                               type="number"
@@ -1077,129 +1239,170 @@ export function StrategyConfigDialog({
               提示：账户 {unjoinedSharedAccounts.join("、")} 已启用共享分账，但当前策略尚未成为有效共享成员。保存草稿不受影响；若需在该账户交易并发布生效，请先前往「共享账户分账」页面添加成员并按需划拨资金或持仓。
             </div>
           )}
-          <div className="b10-check-row">
-            <label className="b10-check">
-              <input type="checkbox" checked={canTrade} onChange={(e) => setCanTrade(e.target.checked)} />
-              <span>允许下单交易</span>
-            </label>
-            <label className="b10-check">
-              <input type="checkbox" checked={cod} onChange={(e) => setCod(e.target.checked)} />
-              <span>断线自动撤单</span>
-            </label>
-            <label className="b10-check">
-              <input type="checkbox" checked={takeover} onChange={(e) => setTakeover(e.target.checked)} />
-              <span>启动前需接管确认</span>
-            </label>
-            <label className="b10-check">
-              <input type="checkbox" checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} />
-              <span>独占账户（禁止共享）</span>
-            </label>
-            {mode === "create" && (
-              <label className="b10-check">
-                <input type="checkbox" checked={publishNow} onChange={(e) => setPublishNow(e.target.checked)} />
-                <span>创建并立即发布</span>
+          <section className="b10-section">
+            <h4 className="b10-section-title">运行方式</h4>
+            <div className="b10-grid-2">
+              <label className="b10-field">
+                <span>策略托管方式</span>
+                <select value={kind} onChange={(e) => setKind(e.target.value)}>
+                  {STRATEGY_KIND_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className={kindOption?.warn ? "b10-hint warn" : "b10-hint"}>{kindOption?.hint ?? ""}</span>
               </label>
+              <label className="b10-field">
+                <span>运行模式</span>
+                <select value={runMode} onChange={(e) => handleRunModeChange(e.target.value)} disabled={kind === "unmanaged_sdk"}>
+                  {STRATEGY_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className={modeOption?.warn ? "b10-hint warn" : "b10-hint"}>{modeOption?.hint ?? ""}</span>
+              </label>
+            </div>
+            <div className="b10-check-row">
+              <label className="b10-check">
+                <input type="checkbox" checked={canTrade}
+                  disabled={mode === "create" && isStrategyHosted && runMode === "paper"}
+                  onChange={(e) => setCanTrade(e.target.checked)} />
+                <span>允许下单交易</span>
+              </label>
+              {mode === "create" && (
+                <label className="b10-check">
+                  <input type="checkbox" checked={publishNow} onChange={(e) => setPublishNow(e.target.checked)} />
+                  <span>创建并立即发布</span>
+                </label>
+              )}
+            </div>
+            {liveMissing.length > 0 && (
+              <div className="banner banner-warn">实盘还需要：{liveMissing.join("、")}。</div>
             )}
-          </div>
-          <div className="b10-grid-2">
-            <label className="b10-field">
-              <span>重复连接处理</span>
-              <select value={dupSession} onChange={(e) => setDupSession(e.target.value)}>
-                {DUPLICATE_SESSION_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className={dupOption?.warn ? "b10-hint warn" : "b10-hint"}>{dupOption?.hint ?? ""}</span>
-            </label>
-            <label className="b10-field">
-              <span>策略与网关断线宽限（毫秒）</span>
-              <input type="number" value={discGraceMs} onChange={(e) => setDiscGraceMs(e.target.value)} min={0} />
-              <span className="b10-hint">{DISCONNECT_GRACE_HINT}</span>
-            </label>
-            <label className="b10-field">
-              <span>停止时未成交挂单</span>
-              <select value={stopOrders} onChange={(e) => setStopOrders(e.target.value)}>
-                {STOP_ORDERS_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className={stopOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
-                {stopOrdersOption?.hint ?? ""}
+          </section>
+          <details
+            className="b10-section"
+            open={advancedOpen}
+            onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+          >
+            <summary className="b10-section-title">
+              高级设置{" "}
+              <span className="muted">
+                断线撤单：{cod ? "开" : "关"} · 接管确认：{takeover ? "开" : "关"} · 停止时：
+                {stopOrdersOption?.label ?? stopOrders} · 启动时：{onStartOrdersOption?.label ?? onStartOrders}
               </span>
-            </label>
+            </summary>
+            {advancedError && (
+              <div className="banner banner-danger" data-invalid>
+                {advancedError.msg}
+              </div>
+            )}
+            <div className="b10-check-row">
+              <label className="b10-check">
+                <input type="checkbox" checked={cod} onChange={(e) => setCod(e.target.checked)} />
+                <span>断线自动撤单</span>
+              </label>
+              <label className="b10-check">
+                <input type="checkbox" checked={takeover} onChange={(e) => setTakeover(e.target.checked)} />
+                <span>启动前需接管确认</span>
+              </label>
+              <label className="b10-check">
+                <input type="checkbox" checked={exclusive} onChange={(e) => setExclusive(e.target.checked)} />
+                <span>独占账户（禁止共享）</span>
+              </label>
+            </div>
+            <div className="b10-grid-2">
+              <label className="b10-field">
+                <span>重复连接处理</span>
+                <select value={dupSession} onChange={(e) => setDupSession(e.target.value)}>
+                  {DUPLICATE_SESSION_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className={dupOption?.warn ? "b10-hint warn" : "b10-hint"}>{dupOption?.hint ?? ""}</span>
+              </label>
+              <label className="b10-field">
+                <span>策略与网关断线宽限（毫秒）</span>
+                <input type="number" value={discGraceMs} onChange={(e) => setDiscGraceMs(e.target.value)} min={0} />
+                <span className="b10-hint">{DISCONNECT_GRACE_HINT}</span>
+              </label>
+              <label className="b10-field">
+                <span>停止时未成交挂单</span>
+                <select value={stopOrders} onChange={(e) => setStopOrders(e.target.value)}>
+                  {STOP_ORDERS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className={stopOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
+                  {stopOrdersOption?.hint ?? ""}
+                </span>
+              </label>
+              <label className="b10-field">
+                <span>启动时遗留挂单</span>
+                <select value={onStartOrders} onChange={(e) => {
+                  setOnStartOrders(e.target.value);
+                  setAdvancedError(null);
+                }}>
+                  {ON_START_ORDERS_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className={onStartOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
+                  {onStartOrdersOption?.hint ?? ""}
+                </span>
+              </label>
+            </div>
             <label className="b10-field">
-              <span>启动时遗留挂单</span>
-              <select value={onStartOrders} onChange={(e) => setOnStartOrders(e.target.value)}>
-                {ON_START_ORDERS_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className={onStartOrdersOption?.warn ? "b10-hint warn" : "b10-hint"}>
-                {onStartOrdersOption?.hint ?? ""}
-              </span>
+              <span>透传环境变量白名单（逗号分隔，仅限网关配置允许项）</span>
+              <input type="text" placeholder="TICKFLOW_TOKEN" value={envPass} onChange={(e) => setEnvPass(e.target.value)} />
             </label>
-          </div>
-          <label className="b10-field">
-            <span>透传环境变量白名单（逗号分隔，仅限网关配置允许项）</span>
-            <input type="text" placeholder="TICKFLOW_TOKEN" value={envPass} onChange={(e) => setEnvPass(e.target.value)} />
-          </label>
-          {kind !== "unmanaged_sdk" && (
-            <ParamsForm
-              entrySchema={selectedSchema}
-              value={paramsObj}
-              rawJsonText={paramsJson}
-              mode={paramsMode}
-              allowedAccounts={selectedAccounts}
-              envPassthrough={envPassthroughList}
-              isEditMode={mode === "edit"}
-              onModeChange={setParamsMode}
-              onChangeValue={(nextObj, nextJson) => {
-                setParamsObj(nextObj);
-                setParamsJson(nextJson);
-                setParamsSubmitErrors({});
-              }}
-              onChangeRawJson={setParamsJson}
-              onDraftErrorsChange={setParamsDraftErrors}
-              externalErrors={paramsSubmitErrors}
-              switchNotice={entrySwitchNotice}
-            />
+          </details>
+          <details className="b10-section">
+            <summary className="b10-section-title">操作人与备注</summary>
+            <div className="b10-grid-2">
+              <label className="b10-field">
+                <span>操作人</span>
+                <input type="text" value={operator} onChange={(e) => setOperator(e.target.value)} />
+              </label>
+              <label className="b10-field">
+                <span>变更备注</span>
+                <input type="text" value={note} onChange={(e) => setNote(e.target.value)} />
+              </label>
+            </div>
+          </details>
+          {mode === "edit" && existing && (
+            <ConfirmImpact sid={existing.sid} impact={impact} value={confirmSid} onChange={setConfirmSid} />
           )}
-          <div className="b10-grid-2">
-            <label className="b10-field">
-              <span>操作人</span>
-              <input type="text" value={operator} onChange={(e) => setOperator(e.target.value)} />
-            </label>
-            <label className="b10-field">
-              <span>变更备注</span>
-              <input type="text" value={note} onChange={(e) => setNote(e.target.value)} />
-            </label>
-          </div>
-          {mode === "edit" && (
-            <label className="b10-field">
-              <span>若修改账户/交易权限/模式/运行类型，请输入策略 ID 确认 ({existing?.sid})</span>
-              <input
-                type="text"
-                placeholder={existing?.sid}
-                value={confirmSid}
-                onChange={(e) => setConfirmSid(e.target.value)}
-              />
-            </label>
-          )}
-          <div className="modal-foot">
-            <Button onClick={onClose} disabled={submitting}>取消</Button>
-            <Button
-              type="submit"
-              variant="primary"
-              disabled={submitting || (mode === "create" && (!sid.trim() || hasFailedPrecheck))}
-            >
-              {submitting ? "校验并保存..." : mode === "create" ? "创建策略" : "保存草稿版本"}
-            </Button>
+          <div className="b10-dialog-foot">
+            {error && (
+              <div className="banner banner-danger" role="alert">
+                {error}
+              </div>
+            )}
+            <div className="modal-foot">
+              <span className="b10-grow muted">{summary}</span>
+              <Button onClick={onClose} disabled={submitting}>取消</Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={
+                  submitting ||
+                  (mode === "create" &&
+                    (!sid.trim() || hasFailedPrecheck || (isStrategyHosted && !hasSchema && !manualJson)))
+                }
+              >
+                {submitting ? "校验并保存..." : mode === "create" ? "创建策略" : "保存草稿版本"}
+              </Button>
+            </div>
           </div>
       </form>
     </Modal>
@@ -1217,6 +1420,9 @@ export function RevisionsDialog({
 }): ReactNode {
   const [busyRev, setBusyRev] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 服务端要求确认的回滚；没有影响的回滚不需要确认
+  const [pending, setPending] = useState<{ rev: number; impact: ConfigConfirmRequired } | null>(null);
+  const [confirmSid, setConfirmSid] = useState("");
 
   async function handleRollback(fromRev: number): Promise<void> {
     setBusyRev(fromRev);
@@ -1225,6 +1431,7 @@ export function RevisionsDialog({
       await strategiesApi.rollback(data.sid, {
         from_rev: fromRev,
         expected_config_rev: data.current_rev,
+        confirm_sid: pending?.rev === fromRev ? confirmSid.trim() || null : null,
         request_id: newRequestId("strat-rb"),
         actor: "web:operator",
         note: `rollback to rev ${fromRev}`,
@@ -1233,7 +1440,14 @@ export function RevisionsDialog({
       onDone();
       onClose();
     } catch (err) {
-      setError(formatStrategyError(err));
+      const impact = confirmRequiredFrom(err);
+      if (impact) {
+        if (pending?.rev !== fromRev) setConfirmSid("");
+        setPending({ rev: fromRev, impact });
+      } else {
+        setPending(null);
+        setError(formatStrategyError(err));
+      }
     } finally {
       setBusyRev(null);
     }
@@ -1261,12 +1475,30 @@ export function RevisionsDialog({
                   {r.actor ?? "-"} · {r.note ?? ""}
                 </span>
                 <span className="spacer" />
-                {r.rev !== data.current_rev && (
+                {r.rev !== data.current_rev && pending?.rev !== r.rev && (
                   <Button size="sm" disabled={busyRev !== null} onClick={() => void handleRollback(r.rev)}>
                     {busyRev === r.rev ? "回滚中..." : `回滚到此版本(新建 rev ${data.current_rev + 1})`}
                   </Button>
                 )}
               </div>
+              {pending?.rev === r.rev && (
+                <div className="b10-section">
+                  <ConfirmImpact sid={data.sid} impact={pending.impact} value={confirmSid} onChange={setConfirmSid} />
+                  <div className="b10-actions">
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busyRev !== null || confirmSid.trim() !== data.sid}
+                      onClick={() => void handleRollback(r.rev)}
+                    >
+                      确认回滚到 rev {r.rev}
+                    </Button>
+                    <Button size="sm" disabled={busyRev !== null} onClick={() => setPending(null)}>
+                      取消
+                    </Button>
+                  </div>
+                </div>
+              )}
               {Object.keys(r.diff).length > 0 && <pre className="b10-diff mono">{JSON.stringify(r.diff, null, 2)}</pre>}
             </div>
           ))}

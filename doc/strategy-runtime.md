@@ -323,7 +323,7 @@ sequenceDiagram
 - **`Context`**：`strategy_id`、`accounts`、`params`、`broker`、`state`、`log`、`now_us()`、`is_trading_day() -> bool | None`、`market_phase() -> MarketPhase`、`call_every(seconds, name, *, jitter_s=0)`（默认仅交易日触发，可显式声明非交易日运行）。
 - **`Strategy`**：`Params`、`on_start`、`on_quote`（可选）、`on_timer`（可选；K 线策略用 `on_timer + broker.bars()`）、`on_order`、`on_resync`、`on_stop`。
 - **Params 语义类型**：`Symbol`（大写 `600519.SH` / `000001.SZ`）、`SymbolList`（非空、不重复、最多 500 个，可用 `max_length` 收紧）、`BarPeriod`（`1m/5m/15m/30m/60m/1d/1w/1mon`；`15m/30m/60m` 由本地 `1m/5m` 数据合成，需先有相应数据）。策略也可以直接使用自己的 `Literal` 或枚举，无需修改网关。
-- **`param_meta(...)`**：为字段附加标题、约束与表单提示，写入 Schema 的 `x-qgw-widget/group/options/unit/placeholder`。提示只影响显示，取值范围以类型为准，例如：
+- **`param_meta(...)`**：为字段附加标题、约束与表单提示，写入 Schema 的 `x-qgw-widget/group/options/unit/placeholder`。可用的 `widget`：`symbol`、`symbol-list`、`period`、`segmented`（分段按钮）、`select`、`account`，其他值按普通输入框显示；`group` 为 `primary` 的字段显示在弹窗最上方，`advanced` 的默认折叠。提示只影响显示，取值范围以类型为准，例如：
 
   ```python
   period: Annotated[
