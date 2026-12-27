@@ -367,6 +367,14 @@ class AccountCache:
         p = e.positions.get(symbol)
         return p.total_qty if p is not None else 0
 
+    def position_price(self, account_id: str, symbol: str) -> tuple[int, int] | None:
+        """``(last_price_e4, observed_us)`` the broker reported with this position, if it reported a price."""
+        e = self._entries.get(account_id)
+        p = e.positions.get(symbol) if e is not None else None
+        if p is None or p.last_price_e4 is None or p.last_price_e4 <= 0:
+            return None
+        return p.last_price_e4, p.obs_us
+
     def asset_req_start_us(self, account_id: str) -> int:
         e = self._entries.get(account_id)
         return e.asset_req_start_us if e is not None else 0

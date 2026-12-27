@@ -12,7 +12,7 @@ import pytest
 from qmt_gateway.domain import models as domain_models
 from qmt_gateway.protocol import dto as proto_dto
 from qmt_gateway.protocol import envelope as proto_env
-from qmt_gateway.storage.migrate import read_schema_sql
+from qmt_gateway.storage.migrate import read_pnl_schema_sql, read_schema_sql
 
 def _struct_subclasses(mod: object) -> list[type[msgspec.Struct]]:
     out: list[type[msgspec.Struct]] = []
@@ -104,7 +104,7 @@ def test_protocol_envelope_and_dto_timestamps() -> None:
 
 @pytest.mark.contract
 def test_sqlite_ddl_column_naming() -> None:
-    sql = read_schema_sql()
+    sql = read_schema_sql() + read_pnl_schema_sql()
     # Extract column definitions from CREATE TABLE blocks
     col_re = re.compile(r"^\s+([a-z][a-z0-9_]*)\s+(INTEGER|TEXT|REAL|BLOB)\b", re.MULTILINE)
     for match in col_re.finditer(sql):

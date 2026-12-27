@@ -502,6 +502,19 @@ class GatewayService:
         row["last_run"] = self._last_run_banner()
         return row
 
+    def strategies_pnl(self) -> dict[str, Any]:
+        return self._app.pnl.overview()
+
+    def strategy_pnl_daily(
+        self,
+        sid: str,
+        *,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self._app.pnl.daily(sid, from_day=from_day, to_day=to_day, account_id=account_id)
+
     def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]:
         eff_limit = max(1, min(limit, 500))
         rows = self._app.db.conn.execute(

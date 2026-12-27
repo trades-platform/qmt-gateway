@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import uuid
 from pathlib import Path
 
@@ -11,10 +13,28 @@ SCHEMA_VERSION: int = 1
 # Tables added to v1 in place during development; an older v1 file lacking any of them must be recreated.
 _REQUIRED_V1_TABLES: tuple[str, ...] = ("account_fee_revs", "system_settings", "system_secrets")
 _SCHEMA_SQL_PATH: Path = Path(__file__).with_name("schema.sql")
+_PNL_SCHEMA_SQL_PATH: Path = Path(__file__).with_name("pnl_schema.sql")
+
+log = logging.getLogger("qmt_gateway.storage.migrate")
 
 
 def read_schema_sql() -> str:
     return _SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+
+
+def read_pnl_schema_sql() -> str:
+    return _PNL_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+
+
+def _ensure_pnl_tables(db: Database) -> None:
+    """Create the derived statistics tables where missing. They hold nothing trading needs, so failing is not fatal."""
+    try:
+        db.conn.executescript(read_pnl_schema_sql())
+    except (OSError, sqlite3.Error):
+        log.exception("strategy PnL tables could not be created; statistics stay unavailable")
+    finally:
+        db.conn.execute("PRAGMA foreign_keys = ON")
+        enable_and_verify_recursive_triggers(db.conn)
 
 
 def migrate(
@@ -57,6 +77,8 @@ def migrate(
             raise RuntimeError(
                 f"database schema v{SCHEMA_VERSION} is missing {', '.join(missing)}; please recreate gateway.db"
             )
+
+    _ensure_pnl_tables(db)
 
     db_uuid_row = db.conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()
     if db_uuid_row is None:
