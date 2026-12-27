@@ -156,6 +156,10 @@ button:disabled {
 .alert-trigger-muted {
   color: var(--fg2);
 }
+.alert-trigger-accent {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .alert-trigger-ok {
   border-color: var(--ok);
   color: var(--ok);
