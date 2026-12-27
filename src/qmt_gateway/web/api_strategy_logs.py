@@ -55,6 +55,7 @@ def build_strategy_logs_router(svc: GatewayService) -> APIRouter:
             direction=direction,
             limit=limit,
             level=level,
+            day=qp.get("day"),
         )
         return json_response(page, status_code=200, headers=NO_STORE)
 

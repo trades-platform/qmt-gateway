@@ -401,7 +401,7 @@ sequenceDiagram
 
 - **页面结构**（`web/src/pages/strategies/`）：
   - `/strategies` 是策略列表，放跨策略的操作：新建、全部停止、停机状态、恢复上次运行。每行显示今日与累计收益，按钮只有启停和「详情」，列表页不连接日志。收益由独立的 10s 轮询取得，变慢或出错不影响 4s 的状态轮询；失败时保留旧值并标明可能过期。
-  - `/strategies/{sid}?tab=<id>` 是单个策略的详情页，标签有概览 `overview`（顶部为今日、本月、今年、累计收益，与列表共用同一份数据）、收益 `pnl`（累计曲线、每日柱、分月汇总、本金进出与口径，可选时间范围和账户，每分钟刷新；点列表中的收益金额可直达）、日志 `logs`、配置与版本 `config`、限额与凭证 `limits`。启动、停止、重启固定在顶部，任何标签下都可操作。日志只在「日志」标签打开时连接，离开即断开；上翻回看会暂停跟随。
+  - `/strategies/{sid}?tab=<id>` 是单个策略的详情页，标签有概览 `overview`（顶部为今日、本月、今年、累计收益，与列表共用同一份数据）、收益 `pnl`（累计曲线、每日柱、分月汇总、本金进出与口径，可选时间范围和账户，每分钟刷新；点列表中的收益金额可直达）、日志 `logs`、配置与版本 `config`、限额与凭证 `limits`。启动、停止、重启固定在顶部，任何标签下都可操作。日志只在「日志」标签打开时连接，离开即断开；上翻回看会暂停跟随。可选日期查看某一天，选历史日期时不跟随，切回「全部日期」或今天后恢复。
   - 新增标签：在 `detail/` 下新建组件，并在 `detail/tabs.ts` 追加一项。`sid` 可以取任意合法名称，因此不要增加 `/strategies/new` 这类固定子路径。
 - **路由清单**（策略配置的增删改查见 §9.9）：
   - `GET /api/v1/strategies`、`GET /api/v1/strategies/{sid}/status`
@@ -411,7 +411,8 @@ sequenceDiagram
   - `POST /api/v1/strategies/restore-last-run`、`POST /api/v1/strategies/stop-all`
   - `GET /api/v1/cancel-jobs`
   - `GET /api/v1/restore`、`POST /api/v1/restore/intents/{sid}/{cid}`、`POST /api/v1/restore/ops/{op_id}`、`POST /api/v1/restore/release`
-  - `GET /api/v1/strategies/{sid}/logs`、`GET /api/v1/strategies/{sid}/logs/stream`（SSE：`log`/`seg`/`gap`/`end`）
+  - `GET /api/v1/strategies/{sid}/logs?stream=&cursor=&direction=&limit=&level=&day=`：`day` 为 `YYYYMMDD`（北京时间），翻页不跨天，格式不对返回 `422`；响应的 `available_days` 按日期降序。文件名中的 8 位数字是序号不是日期，因此 `app` 按每行的 `ts_us` 归日（段内二分查找，不全文扫描）；`stderr` 没有时间戳，整个文件按最后写入日归类
+  - `GET /api/v1/strategies/{sid}/logs/stream`（SSE：`log`/`seg`/`gap`/`end`）
 - **纵深防护（公共模块 `web/guards.py`）**：Bearer 鉴权（`sessionStorage` 发送，无 cookie）；全部写请求（`POST`/`PUT`）校验 `Origin == Host`（`403`）与 `Content-Type: application/json`（`415`）+ `Cache-Control: no-store`；`stop`/`restart`/`pause` 要求 `confirm_sid == sid`（`422`），`stop-all` 要求 `STOP-ALL`，恢复解锁要求 `RESTORE-OK`；`(sid, action, request_id)` 10 分钟 LRU 幂等；`stop`/`restart` 校验 `(expected_rev, expected_run_id)`（过期 `409 E_CONFLICT{stale_rev}`）；动作锁冲突 `409 E_CONFLICT{action_in_progress}`（`stop` 可打断 `restart`/`restart_wait`）；限流 6 次/分/sid、30 次/分全局（`429 E_BUSY`）；全量写 `audit_log`；`POST /start` 响应返回 `risk_paused: bool` 提醒风控暂停仍生效；Workbench `order_loop` 拒绝已启用共享分账的账户（`403 E_FORBIDDEN`）。
 
 ---

@@ -701,6 +701,14 @@ async def test_web_logs_endpoints_redaction_bad_cursor_and_permission_denied(tmp
                 r_bad = await client.get("/api/v1/strategies/s1/logs?cursor=not-a-cursor", headers=hdrs)
                 assert r_bad.status_code == 422
 
+                # ``day`` filters by the time in each line, not by the segment number in the file name
+                assert r.json()["available_days"] == ["19700101"]
+                r_day = await client.get("/api/v1/strategies/s1/logs?day=20261222", headers=hdrs)
+                assert (r_day.status_code, r_day.json()["items"]) == (200, [])
+                r_bad_day = await client.get("/api/v1/strategies/s1/logs?day=2026-12-22", headers=hdrs)
+                assert r_bad_day.status_code == 422
+                assert r_bad_day.json()["error"]["data"] == {"field": "day"}
+
                 # Unknown strategy -> 404
                 r_404 = await client.get("/api/v1/strategies/nope/logs", headers=hdrs)
                 assert r_404.status_code == 404
