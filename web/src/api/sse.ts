@@ -121,10 +121,14 @@ export async function openSse(path: string, opts: OpenSseOptions): Promise<OpenS
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
+  // 只释放锁不会关闭连接：空闲的流会一直占着浏览器的同域连接数
+  const cancel = (): void => void reader.cancel().catch(() => undefined);
+  opts.signal?.addEventListener("abort", cancel, { once: true });
   try {
+    if (opts.signal?.aborted) cancel();
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done || opts.signal?.aborted) break;
       parse(decoder.decode(value, { stream: true }));
     }
     const tail = decoder.decode();
@@ -133,6 +137,7 @@ export async function openSse(path: string, opts: OpenSseOptions): Promise<OpenS
     if (opts.signal?.aborted) return { ended };
     throw e;
   } finally {
+    opts.signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
   return { ended };

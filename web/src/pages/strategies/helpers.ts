@@ -137,7 +137,7 @@ export function isPendingRestart(s: StrategySummaryView): boolean {
   return s.effective_rev !== null && s.current_rev !== s.effective_rev;
 }
 
-function preflightIssueText(issue: PreflightIssueView): string {
+export function preflightIssueText(issue: PreflightIssueView): string {
   const acc = issue.account_id ?? "";
   switch (issue.code) {
     case "alloc_not_enabled":
@@ -154,6 +154,14 @@ function preflightIssueText(issue: PreflightIssueView): string {
       return `网关进程缺少环境变量 ${issue.name ?? ""}`;
     case "no_quote_source":
       return "网关没有配置行情源，请设置 quotes.source_agents";
+    case "no_cash":
+      return `策略在账户 ${acc} 没有可用资金份额，买单会被拒绝`;
+    case "agent_offline":
+      return `账户 ${acc} 的交易端 ${issue.name ?? ""} 离线`;
+    case "quote_source_offline":
+      return "行情源交易端均不在线";
+    case "calendar_unknown":
+      return "暂时无法确认今天是否为交易日";
     default:
       return issue.message;
   }

@@ -1,9 +1,12 @@
 /* 可扩展单导航壳层（§7.1）：首期仅 1 项。新增页面 = 在此追加一项。 */
 
 import { createElement, type ReactNode } from "react";
+import type { RouteObject } from "react-router-dom";
 
 import { AllocationsPage } from "./pages/allocations/AllocationsPage";
 import { RestorePage } from "./pages/restore/RestorePage";
+import { StrategyDetailPage } from "./pages/strategies/detail/StrategyDetailPage";
+import { StrategiesLayout } from "./pages/strategies/StrategiesLayout";
 import { StrategiesPage } from "./pages/strategies/StrategiesPage";
 import { WorkbenchPage } from "./pages/workbench/WorkbenchPage";
 
@@ -12,11 +15,22 @@ export interface NavItem {
   label: string;
   icon: string;
   element: ReactNode;
+  children?: RouteObject[];
 }
 
 export const NAV: NavItem[] = [
   { path: "/workbench", label: "联调与延时测试", icon: "⚡", element: createElement(WorkbenchPage) },
-  { path: "/strategies", label: "策略控制与配置", icon: "▶", element: createElement(StrategiesPage) },
+  {
+    path: "/strategies",
+    label: "策略控制与配置",
+    icon: "▶",
+    element: createElement(StrategiesLayout),
+    // 不要在这里加固定子路径（如 new）：策略 ID 可以取任意同名
+    children: [
+      { index: true, element: createElement(StrategiesPage) },
+      { path: ":sid", element: createElement(StrategyDetailPage) },
+    ],
+  },
   { path: "/allocations", label: "共享账户分账", icon: "⚖", element: createElement(AllocationsPage) },
   { path: "/restore", label: "备份恢复清单", icon: "🔒", element: createElement(RestorePage) },
 ];

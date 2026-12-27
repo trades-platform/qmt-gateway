@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { createSseParser } from "../api/sse";
+import { createSseParser, openSse } from "../api/sse";
 
 function collect() {
   const events: { name: string; data: string }[] = [];
@@ -64,5 +64,30 @@ describe("createSseParser", () => {
     const { events, feed } = collect();
     feed("data:  two-spaces\n\n");
     expect(events).toEqual([{ name: "message", data: " two-spaces" }]);
+  });
+});
+
+describe("openSse", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("空闲的流在 abort 后立即取消并返回，不等下一条数据", async () => {
+    const cancelled = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start: (c) => c.enqueue(new TextEncoder().encode("event: log\ndata: 1\n\n")),
+      cancel: cancelled,
+    });
+    vi.stubGlobal("fetch", async () => new Response(body));
+    const ac = new AbortController();
+    const events: string[] = [];
+    const done = openSse("/x", {
+      signal: ac.signal,
+      onEvent: (name) => {
+        events.push(name);
+        setTimeout(() => ac.abort(), 0);
+      },
+    });
+    await expect(done).resolves.toEqual({ ended: false });
+    expect(events).toEqual(["log"]);
+    expect(cancelled).toHaveBeenCalledOnce();
   });
 });

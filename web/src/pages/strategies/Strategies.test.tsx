@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
+import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { StaticRouter } from "react-router-dom/server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ApiHttpError } from "../../api/client";
 import {
@@ -30,7 +32,9 @@ import {
 } from "./helpers";
 import { mountDom } from "../../test/dom";
 import { ParamsForm } from "./ParamsForm";
-import { StrategiesView } from "./StrategiesPage";
+import { StrategiesPage } from "./StrategiesPage";
+import { StrategiesContext, type StrategiesState } from "./strategiesContext";
+import { StrategyRunActions } from "./StrategyActions";
 import { shutdownStatus } from "./shutdown";
 import { shouldCloseModalOnKey } from "../../ui/Modal";
 import { ConfirmActionDialog, CredentialOnceModal, StrategyConfigDialog } from "./StrategyDialogs";
@@ -116,41 +120,54 @@ const LIST_DATA: StrategiesListResp = {
   items: [SAMPLE_LIVE, SAMPLE_FAILED],
 };
 
+function withStrategies(over: Partial<StrategiesState>, children: ReactNode): JSX.Element {
+  const state: StrategiesState = {
+    data: LIST_DATA,
+    loading: false,
+    safeMode: false,
+    busySid: null,
+    error: null,
+    pollFailed: false,
+    entries: LOADING_ENTRIES,
+    refresh: NOOP,
+    selectedRestoreSids: new Set(["s_live"]),
+    toggleRestoreSid: NOOP,
+    restoreSelected: NOOP,
+    listScroll: { current: 0 },
+    openStopAll: NOOP,
+    openCreate: NOOP,
+    openConfirm: NOOP,
+    openRename: NOOP,
+    openEdit: NOOP,
+    openLimits: NOOP,
+    openCredential: NOOP,
+    resume: NOOP,
+    cancelApply: NOOP,
+    toggleArchive: NOOP,
+    ...over,
+  };
+  return (
+    <StaticRouter location="/strategies">
+      <StrategiesContext.Provider value={state}>{children}</StrategiesContext.Provider>
+    </StaticRouter>
+  );
+}
+
+// 滚动位置只在浏览器中有意义，静态渲染时 React 会为它逐次告警
+const consoleError = console.error;
+beforeAll(() => {
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    if (!String(args[0]).includes("useLayoutEffect does nothing on the server")) consoleError(...args);
+  });
+});
+afterAll(() => vi.restoreAllMocks());
+
 describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
   it("渲染状态徽标、版本指针/待重启、switch_wait、risk_paused、停机状态与上次运行恢复横幅", () => {
     expect(isPendingRestart(SAMPLE_LIVE)).toBe(true);
     expect(isPendingRestart(SAMPLE_FAILED)).toBe(false);
 
-    const html = renderToStaticMarkup(
-      <StrategiesView
-        data={LIST_DATA}
-        selectedSid="s_live"
-        selectedStatus={null}
-        selectedRestoreSids={new Set(["s_live"])}
-        busySid={null}
-        safeMode={false}
-        loading={false}
-        error={null}
-        pollFailed={false}
-        onRefresh={NOOP}
-        onSelectSid={NOOP}
-        onToggleRestoreSid={NOOP}
-        onRestoreSelected={NOOP}
-        onOpenStopAll={NOOP}
-        onOpenCreate={NOOP}
-        onStart={NOOP}
-        onResume={NOOP}
-        onOpenConfirm={NOOP}
-        onOpenEdit={NOOP}
-        onOpenRevisions={NOOP}
-        onOpenLimits={NOOP}
-        onOpenCredential={NOOP}
-        onApplyExternal={NOOP}
-        onCancelApply={NOOP}
-        onArchiveToggle={NOOP}
-        logPanel={<div data-testid="stub-log" />}
-      />,
-    );
+    const html = renderToStaticMarkup(listView(LIST_DATA));
     expect(html).toContain("运行中 (RUNNING)");
     expect(html).toContain("失败 (FAILED)");
     expect(html).toContain("policy_refused · 退出码 3");
@@ -162,40 +179,19 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(html).toContain("全部停止 (STOP-ALL)");
   });
 
-  function listView(data: StrategiesListResp | null, pollFailed = false, onOpenStopAll = NOOP): JSX.Element {
-    return (
-      <StrategiesView
-        data={data}
-        selectedSid={null}
-        selectedStatus={null}
-        selectedRestoreSids={new Set(["s_live"])}
-        busySid={null}
-        safeMode={false}
-        loading={false}
-        error={null}
-        pollFailed={pollFailed}
-        onRefresh={NOOP}
-        onSelectSid={NOOP}
-        onToggleRestoreSid={NOOP}
-        onRestoreSelected={NOOP}
-        onOpenStopAll={onOpenStopAll}
-        onOpenCreate={NOOP}
-        onStart={NOOP}
-        onResume={NOOP}
-        onOpenConfirm={NOOP}
-        onOpenEdit={NOOP}
-        onOpenRevisions={NOOP}
-        onOpenLimits={NOOP}
-        onOpenCredential={NOOP}
-        onApplyExternal={NOOP}
-        onCancelApply={NOOP}
-        onArchiveToggle={NOOP}
-      />
-    );
+  function listView(data: StrategiesListResp | null, pollFailed = false, openStopAll = NOOP): JSX.Element {
+    return withStrategies({ data, pollFailed, openStopAll }, <StrategiesPage />);
   }
 
   function renderList(items: StrategySummaryView[], over: Partial<StrategiesListResp> = {}): string {
     return renderToStaticMarkup(listView({ ...LIST_DATA, items, ...over }));
+  }
+
+  /** 详情页顶栏的启停按钮，比列表行多「重启」 */
+  function renderActions(s: StrategySummaryView, over: Partial<StrategiesListResp> = {}): string {
+    return renderToStaticMarkup(
+      withStrategies({ data: { ...LIST_DATA, ...over } }, <StrategyRunActions s={s} showRestart />),
+    );
   }
 
   /** 按钮不存在时为 "hidden" */
@@ -350,11 +346,26 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       expect(html, name).toContain(label);
       expect(html, name).toContain(`b10-status-${tone}`);
       expect(html.includes("b10-row-running"), name).toBe(s.proc_state === "RUNNING");
-      expect(["启动", "停止", "重启"].map((b) => buttonState(html, b)), name).toEqual(buttons);
+      expect(["启动", "停止"].map((b) => buttonState(html, b)), name).toEqual(buttons.slice(0, 2));
+      const actions = renderActions(s);
+      expect(["启动", "停止", "重启"].map((b) => buttonState(actions, b)), name).toEqual(buttons);
     }
     const stopping = renderList([inState("STOPPING")]);
     expect(buttonState(stopping, "启动")).toBe("hidden");
     expect(buttonState(stopping, "停止中...")).toBe("disabled");
+  });
+
+  it("列表行只保留启停、当前需要的恢复操作和详情入口", () => {
+    const rowButtons = (s: StrategySummaryView): string[] => {
+      const body = /<tbody>(.*?)<\/tbody>/s.exec(renderList([s]))![1]!;
+      const cell = body.slice(body.lastIndexOf("<td>"));
+      return [...cell.matchAll(/<(?:button|a)[^>]*>(.*?)<\/(?:button|a)>/g)].map((m) => m[1]!);
+    };
+    expect(rowButtons(inState("RUNNING", { risk_paused: false }))).toEqual(["停止", "详情"]);
+    expect(rowButtons(SAMPLE_LIVE)).toEqual(["停止", "恢复风控", "详情"]);
+    expect(rowButtons(SAMPLE_FAILED)).toEqual(["启动", "取消切换", "详情"]);
+    expect(rowButtons(inState("STOPPED", { kind: "external_host", risk_paused: false }))).toEqual(["应用 rev 2", "详情"]);
+    expect(rowButtons(inState("STOPPED", { state: "ARCHIVED" }))).toEqual(["详情"]);
   });
 
   it("状态说明给出进程号、未连接提示与停止原因；外部策略按连接情况显示", () => {
@@ -384,17 +395,19 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
   it("托管不可用时说明原因并禁用启动、重启与恢复，停止仍可用", () => {
     const items = [inState("STOPPED", { sid: "s_off" }), inState("BACKOFF")];
-    const labels = ["启动", "停止", "重启", "一键恢复上次运行"];
+    const labels = ["启动", "停止", "一键恢复上次运行"];
     const states = (html: string): string[] => labels.map((l) => buttonState(html, l));
-    expect(states(renderList(items))).toEqual(["enabled", "enabled", "enabled", "enabled"]);
+    expect(states(renderList(items))).toEqual(["enabled", "enabled", "enabled"]);
     for (const [reason, text] of [
       ["disabled_by_config", "strategy_runner.enabled: false"],
       ["no_local_northbound", "northbound.listeners"],
       ["memory_db", "database.path"],
     ] as const) {
-      const html = renderList(items, { runner_enabled: false, runner_disabled_reason: reason });
+      const off = { runner_enabled: false, runner_disabled_reason: reason };
+      const html = renderList(items, off);
       expect(html, reason).toContain(text);
-      expect(states(html), reason).toEqual(["disabled", "enabled", "disabled", "disabled"]);
+      expect(states(html), reason).toEqual(["disabled", "enabled", "disabled"]);
+      expect(buttonState(renderActions(items[1]!, off), "重启"), reason).toBe("disabled");
     }
   });
 
@@ -466,6 +479,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         onLevelChange={NOOP}
         following={false}
         onToggleFollow={NOOP}
+        onPauseFollow={NOOP}
         onReload={NOOP}
         logsStatus="permission_denied"
         remoteStatus="remote-mounted"
@@ -602,34 +616,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
     // 视图在 selectedRestoreSids 为空时禁用「一键恢复上次运行」按钮
     const htmlEmpty = renderToStaticMarkup(
-      <StrategiesView
-        data={LIST_DATA}
-        selectedSid="s_live"
-        selectedStatus={null}
-        selectedRestoreSids={new Set()}
-        busySid={null}
-        safeMode={false}
-        loading={false}
-        error={null}
-        pollFailed={false}
-        onRefresh={NOOP}
-        onSelectSid={NOOP}
-        onToggleRestoreSid={NOOP}
-        onRestoreSelected={NOOP}
-        onOpenStopAll={NOOP}
-        onOpenCreate={NOOP}
-        onStart={NOOP}
-        onResume={NOOP}
-        onOpenConfirm={NOOP}
-        onOpenEdit={NOOP}
-        onOpenRevisions={NOOP}
-        onOpenLimits={NOOP}
-        onOpenCredential={NOOP}
-        onApplyExternal={NOOP}
-        onCancelApply={NOOP}
-        onArchiveToggle={NOOP}
-        logPanel={<div />}
-      />,
+      withStrategies({ data: LIST_DATA, selectedRestoreSids: new Set() }, <StrategiesPage />),
     );
     expect(htmlEmpty).toContain('disabled="">一键恢复上次运行</button>');
   });

@@ -35,6 +35,15 @@ export interface PreflightIssueView {
   name?: string;
 }
 
+/** 启动前检查：`blockers` 会让启动被拒绝，`warnings` 不会。 */
+export interface StrategyPreflightResp {
+  sid: string;
+  rev: number;
+  ok: boolean;
+  blockers: PreflightIssueView[];
+  warnings: PreflightIssueView[];
+}
+
 export interface StrategySummaryView {
   sid: string;
   display_name?: string | null;
@@ -286,6 +295,13 @@ export const strategiesApi = {
     request<StrategyFullStatusResp>("GET", `/strategies/${encodeURIComponent(sid)}/status`, undefined, signal).then(
       (r) => r.data,
     ),
+  preflight: (sid: string, rev: number, signal?: AbortSignal) =>
+    request<StrategyPreflightResp>(
+      "GET",
+      `/strategies/${encodeURIComponent(sid)}/preflight?rev=${rev}`,
+      undefined,
+      signal,
+    ).then((r) => r.data),
   entries: (signal?: AbortSignal) =>
     request<StrategyEntriesResp>("GET", "/strategy-entries", undefined, signal).then((r) => r.data),
 
