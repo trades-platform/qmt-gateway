@@ -2340,8 +2340,11 @@ button:disabled {
   color: var(--fg2);
   font-weight: 500;
 }
-.b10-row-selected {
-  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+.b10-row-link {
+  cursor: pointer;
+}
+.b10-row-link:hover {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
 }
 .b10-row-running > td:first-child {
   box-shadow: inset 3px 0 0 var(--ok);
@@ -2437,7 +2440,8 @@ button:disabled {
   user-select: all;
 }
 .b10-log-panel {
-  min-height: 240px;
+  flex: 1;
+  min-height: 320px;
 }
 .b10-log-body {
   display: flex;
@@ -2450,7 +2454,8 @@ button:disabled {
   border: 1px solid var(--line);
   border-radius: 3px;
   padding: 8px;
-  max-height: 360px;
+  flex: 1;
+  min-height: 160px;
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2458,6 +2463,54 @@ button:disabled {
 }
 .b10-log-line {
   line-height: 1.45;
+}
+/* 单策略详情页 */
+.sd-page {
+  padding-top: 0;
+}
+.sd-page > .panel {
+  flex: none;
+}
+.sd-page-fill {
+  flex: 1;
+}
+.sd-page-fill > .b10-log-panel {
+  flex: 1 0 320px;
+  /* 日志在面板内滚动：以剩余高度为准，不被内容撑高 */
+  height: 0;
+}
+.sd-head {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 -12px;
+  padding: 10px 12px 0;
+  background: var(--bg);
+}
+.sd-crumbs {
+  display: flex;
+  gap: 6px;
+  font-size: 12px;
+}
+.sd-status-detail {
+  overflow-wrap: anywhere;
+}
+.sd-menu {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+}
+.sd-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sd-pad {
+  padding: 10px;
 }
 .b10-lastrun {
   display: flex;

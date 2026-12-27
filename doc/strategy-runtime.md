@@ -399,6 +399,10 @@ sequenceDiagram
 
 ### 7.2 Web 控制接口与防护（`web/api_strategies.py`、`web/api_strategy_logs.py`、`web/api_restore.py`）
 
+- **页面结构**（`web/src/pages/strategies/`）：
+  - `/strategies` 是策略列表，放跨策略的操作：新建、全部停止、停机状态、恢复上次运行。每行只有启停和「详情」，列表页不连接日志。
+  - `/strategies/{sid}?tab=<id>` 是单个策略的详情页，标签有概览 `overview`、日志 `logs`、配置与版本 `config`、限额与凭证 `limits`。启动、停止、重启固定在顶部，任何标签下都可操作。日志只在「日志」标签打开时连接，离开即断开；上翻回看会暂停跟随。
+  - 新增标签：在 `detail/` 下新建组件，并在 `detail/tabs.ts` 追加一项。`sid` 可以取任意合法名称，因此不要增加 `/strategies/new` 这类固定子路径。
 - **路由清单**（策略配置的增删改查见 §9.9）：
   - `GET /api/v1/strategies`、`GET /api/v1/strategies/{sid}/status`
   - `GET /api/v1/strategies/{sid}/preflight?rev=<版本>`：只读的启动前检查，省略 `rev` 时检查「启动」会使用的版本，返回 `{sid, rev, ok, blockers[], warnings[]}`

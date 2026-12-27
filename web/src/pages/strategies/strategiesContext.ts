@@ -1,0 +1,50 @@
+/* 列表页与详情页共享的策略数据和操作，由 StrategiesLayout 提供。 */
+
+import { createContext, useContext, type MutableRefObject } from "react";
+
+import type { StrategiesListResp, StrategySummaryView } from "../../api/strategies";
+
+import type { ConfirmableAction } from "./StrategyDialogs";
+import type { StrategyEntriesState } from "./strategyEntries";
+
+export interface StrategiesState {
+  data: StrategiesListResp | null;
+  loading: boolean;
+  safeMode: boolean;
+  /** 正在提交操作的策略；`*` 表示批量恢复 */
+  busySid: string | null;
+  error: string | null;
+  /** 最近一次轮询失败：`data` 是旧数据，不能据此判断能否停机 */
+  pollFailed: boolean;
+  entries: StrategyEntriesState;
+  refresh: () => void;
+
+  selectedRestoreSids: ReadonlySet<string>;
+  toggleRestoreSid: (sid: string) => void;
+  restoreSelected: () => void;
+  /** 列表页离开时的滚动位置，返回时恢复 */
+  listScroll: MutableRefObject<number>;
+
+  openStopAll: () => void;
+  openCreate: () => void;
+  openConfirm: (s: StrategySummaryView, action: ConfirmableAction) => void;
+  openRename: (s: StrategySummaryView) => void;
+  openEdit: (s: StrategySummaryView) => void;
+  openLimits: (s: StrategySummaryView) => void;
+  openCredential: (s: StrategySummaryView) => void;
+  resume: (s: StrategySummaryView) => void;
+  cancelApply: (s: StrategySummaryView) => void;
+  toggleArchive: (s: StrategySummaryView) => void;
+}
+
+export const StrategiesContext = createContext<StrategiesState | null>(null);
+
+export function useStrategies(): StrategiesState {
+  const ctx = useContext(StrategiesContext);
+  if (!ctx) throw new Error("useStrategies 必须在 StrategiesLayout 内使用");
+  return ctx;
+}
+
+export function strategyPath(sid: string): string {
+  return `/strategies/${encodeURIComponent(sid)}`;
+}

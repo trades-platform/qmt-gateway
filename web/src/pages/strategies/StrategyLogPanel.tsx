@@ -1,7 +1,8 @@
 /* 策略有界日志查看器：app/stderr 切换、级别过滤、SSE 游标重连、纯文本转义、gap/seg/truncated/权限提示。 */
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import { ApiHttpError } from "../../api/client";
 import { followStrategyLogs, strategiesApi, type LogItemView } from "../../api/strategies";
 import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
@@ -15,6 +16,15 @@ import {
   type LogViewerState,
 } from "./helpers";
 
+const SCROLL_END_SLACK_PX = 24;
+
+function logErrorText(err: unknown): string {
+  const text = formatStrategyError(err);
+  return err instanceof ApiHttpError && err.status === 429
+    ? `同时打开的日志太多（每个策略最多 2 个），请关闭其他日志页面后重新开启跟随。${text}`
+    : text;
+}
+
 export interface StrategyLogPanelViewProps {
   sid: string;
   stream: "app" | "stderr";
@@ -23,6 +33,8 @@ export interface StrategyLogPanelViewProps {
   onLevelChange: (lvl: string) => void;
   following: boolean;
   onToggleFollow: () => void;
+  /** 用户上翻回看：停止跟随，断开日志流 */
+  onPauseFollow: () => void;
   onReload: () => void;
   logsStatus?: "ok" | "missing" | "permission_denied" | "corrupt";
   remoteStatus?: string | null;
@@ -39,12 +51,36 @@ export function StrategyLogPanelView({
   onLevelChange,
   following,
   onToggleFollow,
+  onPauseFollow,
   onReload,
   logsStatus,
   remoteStatus,
   state,
   error,
 }: StrategyLogPanelViewProps): ReactNode {
+  const preRef = useRef<HTMLPreElement>(null);
+  const lastTopRef = useRef(0);
+
+  const scrollToEnd = (): void => {
+    const el = preRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+  // 首屏从末尾看起；之后只有跟随时才滚动，暂停后停在用户翻到的位置
+  const hasLines = state.lines.length > 0;
+  useLayoutEffect(scrollToEnd, [hasLines]);
+  useLayoutEffect(() => {
+    if (following) scrollToEnd();
+  }, [following, state.lines]);
+
+  function onScroll(): void {
+    const el = preRef.current;
+    if (!el) return;
+    const movedUp = el.scrollTop < lastTopRef.current;
+    lastTopRef.current = el.scrollTop;
+    // 内容或高度变化也会触发滚动事件，只有离开末尾的上翻才算用户在回看
+    if (following && movedUp && el.scrollHeight - el.clientHeight - el.scrollTop > SCROLL_END_SLACK_PX) onPauseFollow();
+  }
+
   return (
     <div className="panel b10-log-panel">
       <div className="panel-head">
@@ -93,7 +129,7 @@ export function StrategyLogPanelView({
           </div>
         )}
         {error && <div className="banner banner-danger">{error}</div>}
-        <pre className="b10-log-pre mono" data-testid="strategy-log-lines">
+        <pre className="b10-log-pre mono" data-testid="strategy-log-lines" ref={preRef} onScroll={onScroll}>
           {state.lines.length === 0 ? (
             <span className="muted">暂无日志记录</span>
           ) : (
@@ -111,16 +147,18 @@ export function StrategyLogPanelView({
 
 export function StrategyLogPanel({
   sid,
+  initialFollowing = true,
   logsStatus,
   remoteStatus,
 }: {
   sid: string;
+  initialFollowing?: boolean;
   logsStatus?: "ok" | "missing" | "permission_denied" | "corrupt";
   remoteStatus?: string | null;
 }): ReactNode {
   const [stream, setStream] = useState<"app" | "stderr">("app");
   const [level, setLevel] = useState<string>("");
-  const [following, setFollowing] = useState<boolean>(true);
+  const [following, setFollowing] = useState<boolean>(initialFollowing);
   const [state, setState] = useState<LogViewerState>(EMPTY_LOG_STATE);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
@@ -161,7 +199,7 @@ export function StrategyLogPanel({
         setReadyKey(scopeKey);
       } catch (err) {
         if (!ac.signal.aborted) {
-          setError(formatStrategyError(err));
+          setError(logErrorText(err));
         }
       }
     })();
@@ -189,7 +227,7 @@ export function StrategyLogPanel({
         });
       },
       onError: (err, fatal) => {
-        setError(formatStrategyError(err));
+        setError(logErrorText(err));
         if (fatal) {
           fatalStoppedRef.current = true;
           setFollowing(false);
@@ -219,6 +257,7 @@ export function StrategyLogPanel({
           return !f;
         });
       }}
+      onPauseFollow={() => setFollowing(false)}
       onReload={() => setReloadTick((n) => n + 1)}
       logsStatus={logsStatus}
       remoteStatus={remoteStatus}

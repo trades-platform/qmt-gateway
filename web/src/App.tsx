@@ -78,7 +78,7 @@ const router = createBrowserRouter([
     element: <Layout />,
     children: [
       { index: true, element: <Navigate to="/workbench" replace /> },
-      ...NAV.map((n) => ({ path: n.path, element: n.element })),
+      ...NAV.map((n) => ({ path: n.path, element: n.element, children: n.children })),
       { path: "*", element: <Navigate to="/workbench" replace /> },
     ],
   },
