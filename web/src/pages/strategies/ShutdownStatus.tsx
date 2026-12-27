@@ -8,10 +8,10 @@ import { Popover } from "../../ui/Popover";
 
 import type { ShutdownItem, ShutdownStatus } from "./shutdown";
 
-const TONE: Readonly<Record<ShutdownStatus["state"], DotTone & ("muted" | "ok" | "warn")>> = {
+const TONE: Readonly<Record<ShutdownStatus["state"], DotTone & ("muted" | "ok" | "accent" | "warn")>> = {
   unknown: "muted",
   safe: "ok",
-  running: "muted",
+  running: "accent",
   blocked: "warn",
 };
 
@@ -29,7 +29,7 @@ function label(status: ShutdownStatus): string {
     case "safe":
       return "可安全停机";
     case "running":
-      return "运行中 · 停机检查";
+      return "运行中";
     case "blocked":
       return `停机受阻(${status.attention.length})`;
   }
@@ -67,6 +67,7 @@ export function ShutdownBadge({
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="dialog"
         aria-expanded={open}
+        title="点击查看停机检查清单"
       >
         <Dot tone={tone} />
         <span>{label(status)}</span>

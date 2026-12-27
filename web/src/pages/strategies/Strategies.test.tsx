@@ -226,7 +226,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
   const orders = { by_strategy: { s_live: 2 } };
   const waiting = { strategies: ["s_live"] };
 
-  it("策略正常运行只显示中性停机状态，同一策略合并为一项", () => {
+  it("策略正常运行只显示「运行中」，不告警，同一策略合并为一项", () => {
     const external = inState("STOPPED", { kind: "external_host" });
     const cases: [string, StrategiesListResp, string[]][] = [
       [
@@ -261,7 +261,8 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       expect(status.attention, name).toEqual([]);
       expect(status.normal.map((i) => i.text), name).toEqual(texts);
       const html = renderToStaticMarkup(listView(data));
-      expect(html, name).toContain("运行中 · 停机检查");
+      const badge = /<button[^>]*alert-trigger-accent[^>]*title="点击查看停机检查清单".*?<\/button>/.exec(html)?.[0];
+      expect(badge?.replace(/<[^>]*>/g, ""), name).toBe("运行中");
       expect(html, name).not.toContain("banner-warn");
     }
   });
@@ -309,6 +310,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(renderToStaticMarkup(listView(safe))).toContain("可安全停机");
     for (const html of [renderToStaticMarkup(listView(null)), renderToStaticMarkup(listView(safe, true))]) {
       expect(html).toContain("停机状态未知");
+      expect(html).toContain("alert-trigger-muted");
       expect(html).not.toContain("可安全停机");
     }
   });
