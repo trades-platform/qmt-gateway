@@ -156,6 +156,10 @@ button:disabled {
 .alert-trigger-muted {
   color: var(--fg2);
 }
+.alert-trigger-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
 .alert-trigger-warn {
   border-color: var(--warn);
   color: var(--warn);
@@ -2458,9 +2462,25 @@ button:disabled {
   gap: 12px;
   flex-wrap: wrap;
 }
-.b10-blocker {
-  margin-left: 8px;
+.shutdown-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 4px;
   font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.shutdown-pop summary {
+  cursor: pointer;
+}
+.shutdown-pop-foot {
+  display: flex;
+  justify-content: flex-end;
 }
 .b10-list {
   margin: 6px 0 0;

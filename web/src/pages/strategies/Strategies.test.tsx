@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { ApiHttpError } from "../../api/client";
 import {
@@ -27,8 +28,10 @@ import {
   strategyRowStatus,
   validateParamsAgainstSchema,
 } from "./helpers";
+import { mountDom } from "../../test/dom";
 import { ParamsForm } from "./ParamsForm";
 import { StrategiesView } from "./StrategiesPage";
+import { shutdownStatus } from "./shutdown";
 import { shouldCloseModalOnKey } from "../../ui/Modal";
 import { ConfirmActionDialog, CredentialOnceModal, StrategyConfigDialog } from "./StrategyDialogs";
 import { LOADING_ENTRIES, type StrategyEntriesState } from "./strategyEntries";
@@ -96,7 +99,13 @@ const LIST_DATA: StrategiesListResp = {
   restore_pending: false,
   safe_to_shutdown: {
     safe: false,
-    blockers: [{ code: "OPEN_CANCEL_JOB", detail: "job #7 OPEN", data: {} }],
+    blockers: [
+      {
+        code: "active_cancel_jobs",
+        detail: "1 active cancel job(s) remaining",
+        data: { jobs: [{ job_id: 7, kind: "STOP", scope: "STRATEGY", scope_id: "s_fail", state: "OPEN" }] },
+      },
+    ],
   },
   last_run: {
     restorable: [{ sid: "s_live", rev: 1 }],
@@ -108,7 +117,7 @@ const LIST_DATA: StrategiesListResp = {
 };
 
 describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
-  it("渲染状态徽标、版本指针/待重启、switch_wait、risk_paused、safe_to_shutdown 与上次运行恢复横幅", () => {
+  it("渲染状态徽标、版本指针/待重启、switch_wait、risk_paused、停机状态与上次运行恢复横幅", () => {
     expect(isPendingRestart(SAMPLE_LIVE)).toBe(true);
     expect(isPendingRestart(SAMPLE_FAILED)).toBe(false);
 
@@ -122,6 +131,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         safeMode={false}
         loading={false}
         error={null}
+        pollFailed={false}
         onRefresh={NOOP}
         onSelectSid={NOOP}
         onToggleRestoreSid={NOOP}
@@ -147,16 +157,15 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(html).toContain("待重启生效");
     expect(html).toContain("风控已暂停");
     expect(html).toContain("switch_wait");
-    expect(html).toContain("safe_to_shutdown: 阻塞(1)");
-    expect(html).toContain("OPEN_CANCEL_JOB");
+    expect(html).toContain("停机受阻(1)");
     expect(html).toContain("一键恢复上次运行");
     expect(html).toContain("全部停止 (STOP-ALL)");
   });
 
-  function renderList(items: StrategySummaryView[], over: Partial<StrategiesListResp> = {}): string {
-    return renderToStaticMarkup(
+  function listView(data: StrategiesListResp | null, pollFailed = false, onOpenStopAll = NOOP): JSX.Element {
+    return (
       <StrategiesView
-        data={{ ...LIST_DATA, items, ...over }}
+        data={data}
         selectedSid={null}
         selectedStatus={null}
         selectedRestoreSids={new Set(["s_live"])}
@@ -164,11 +173,12 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         safeMode={false}
         loading={false}
         error={null}
+        pollFailed={pollFailed}
         onRefresh={NOOP}
         onSelectSid={NOOP}
         onToggleRestoreSid={NOOP}
         onRestoreSelected={NOOP}
-        onOpenStopAll={NOOP}
+        onOpenStopAll={onOpenStopAll}
         onOpenCreate={NOOP}
         onStart={NOOP}
         onResume={NOOP}
@@ -180,8 +190,12 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         onApplyExternal={NOOP}
         onCancelApply={NOOP}
         onArchiveToggle={NOOP}
-      />,
+      />
     );
+  }
+
+  function renderList(items: StrategySummaryView[], over: Partial<StrategiesListResp> = {}): string {
+    return renderToStaticMarkup(listView({ ...LIST_DATA, items, ...over }));
   }
 
   /** 按钮不存在时为 "hidden" */
@@ -195,6 +209,126 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     proc_state,
     pid: null,
     ...over,
+  });
+
+  function blocked(items: StrategySummaryView[], blockers: Record<string, Record<string, unknown>>): StrategiesListResp {
+    return {
+      ...LIST_DATA,
+      items,
+      safe_to_shutdown: {
+        safe: false,
+        blockers: Object.entries(blockers).map(([code, data]) => ({ code, detail: `raw ${code}`, data })),
+      },
+    };
+  }
+  const intent = (action: string) => ({ strategies: [{ sid: "s_live", desired: "running", action }] });
+  const proc = (state: string) => ({ strategies: [{ sid: "s_live", state }] });
+  const orders = { by_strategy: { s_live: 2 } };
+  const waiting = { strategies: ["s_live"] };
+
+  it("策略正常运行只显示中性停机状态，同一策略合并为一项", () => {
+    const external = inState("STOPPED", { kind: "external_host" });
+    const cases: [string, StrategiesListResp, string[]][] = [
+      [
+        "running",
+        blocked([inState("RUNNING")], {
+          open_orders: orders,
+          pending_strategy_intent: intent("none"),
+          managed_process_active: proc("RUNNING"),
+        }),
+        ["运行中", "有 2 笔挂单"],
+      ],
+      [
+        "starting",
+        blocked([inState("STARTING", { connected: false })], {
+          pending_strategy_intent: intent("none"),
+          managed_process_active: proc("STARTING"),
+        }),
+        ["启动中"],
+      ],
+      [
+        "queued",
+        blocked([inState("STOPPED", { connected: false })], {
+          pending_strategy_intent: intent("none"),
+          pending_stagger_restore: waiting,
+        }),
+        ["排队等待启动"],
+      ],
+      ["external", blocked([external], { open_orders: orders }), ["有 2 笔挂单"]],
+    ];
+    for (const [name, data, texts] of cases) {
+      const status = shutdownStatus(data, false);
+      expect(status.attention, name).toEqual([]);
+      expect(status.normal.map((i) => i.text), name).toEqual(texts);
+      const html = renderToStaticMarkup(listView(data));
+      expect(html, name).toContain("运行中 · 停机检查");
+      expect(html, name).not.toContain("banner-warn");
+    }
+  });
+
+  it("异常、未收尾与无法识别的阻因显示中文黄色横幅，不出现原始 code", () => {
+    const up = inState("RUNNING");
+    const off = inState("STOPPED", { connected: false, display_name: "均线" });
+    const job = (state: string) => ({
+      jobs: [{ job_id: 1, kind: "TAKEOVER", scope: "ACCOUNT", scope_id: "9", state }],
+    });
+    const cases: [StrategySummaryView, Record<string, Record<string, unknown>>, string][] = [
+      [off, { open_orders: orders }, "均线（s_live）：已停止，仍有 2 笔挂单未完成"],
+      [{ ...up, connected: false }, { open_orders: orders }, "未连接网关，仍有 2 笔挂单未完成"],
+      [off, { pending_strategy_intent: intent("none") }, "应当运行，但当前没有运行"],
+      [
+        inState("BACKOFF"),
+        { pending_strategy_intent: intent("none"), managed_process_active: proc("BACKOFF") },
+        "异常退出，等待自动重启",
+      ],
+      [
+        up,
+        { pending_strategy_intent: intent("switch_wait"), managed_process_active: proc("RUNNING") },
+        "等待切换配置",
+      ],
+      [up, { active_cancel_jobs: job("OPEN") }, "账户 9：接管超时撤单：正在撤单"],
+      [up, { active_cancel_jobs: job("WAITING_BROKER") }, "等待柜台确认"],
+      [up, { takeover_deadline_active: waiting }, "超时将自动撤单"],
+      [up, { disconnect_grace_active: waiting }, "宽限期"],
+      [up, { managed_process_active: proc("RUNNING"), added_later: {} }, "未识别的停机阻因"],
+      // data 结构变化时不能把已知阻因漏掉
+      [up, { managed_process_active: { strategies: [] } }, "有策略进程尚未退出"],
+      [up, {}, "网关未给出不能停机的原因"],
+    ];
+    for (const [row, blockers, text] of cases) {
+      const html = renderToStaticMarkup(listView(blocked([row], blockers)));
+      const banner = /<div class="banner banner-warn">(.*?)<\/div>/.exec(html)?.[1]?.replace(/<[^>]*>/g, "") ?? "";
+      expect(html, text).toContain("停机受阻(1)");
+      expect(banner).toContain(text);
+      for (const code of Object.keys(blockers)) expect(banner).not.toContain(code);
+    }
+  });
+
+  it("只有网关确认安全且数据是最新的，才显示可安全停机", () => {
+    const safe: StrategiesListResp = { ...LIST_DATA, safe_to_shutdown: { safe: true, blockers: [] } };
+    expect(renderToStaticMarkup(listView(safe))).toContain("可安全停机");
+    for (const html of [renderToStaticMarkup(listView(null)), renderToStaticMarkup(listView(safe, true))]) {
+      expect(html).toContain("停机状态未知");
+      expect(html).not.toContain("可安全停机");
+    }
+  });
+
+  it("点击停机状态展开清单，原始 code 只在技术详情中，并可打开全部停止", async () => {
+    const onStopAll = vi.fn();
+    const data = blocked([inState("RUNNING", { display_name: "均线" })], {
+      managed_process_active: proc("RUNNING"),
+      takeover_deadline_active: waiting,
+    });
+    const dom = await mountDom(listView(data, false, onStopAll));
+    await dom.click(dom.button("停机受阻(1)"));
+    const pop = dom.find('[aria-label="停机清单"]');
+    expect(pop.textContent).toContain("均线（s_live）：运行中");
+    expect(pop.querySelector("details")?.open).toBe(false);
+    expect(pop.querySelector("details")?.textContent).toContain("[takeover_deadline_active]");
+    await dom.click([...pop.querySelectorAll("button")].find((b) => b.textContent === "全部停止")!);
+    expect(onStopAll).toHaveBeenCalledOnce();
+    expect(dom.host.querySelector('[aria-label="停机清单"]')).toBeNull();
+    await dom.unmount();
   });
 
   it("行状态用中文区分运行与停止，启停按钮随状态变化", () => {
@@ -475,6 +609,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         safeMode={false}
         loading={false}
         error={null}
+        pollFailed={false}
         onRefresh={NOOP}
         onSelectSid={NOOP}
         onToggleRestoreSid={NOOP}

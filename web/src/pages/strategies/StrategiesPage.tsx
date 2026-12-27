@@ -26,6 +26,8 @@ import {
   strategyControls,
   strategyRowStatus,
 } from "./helpers";
+import { shutdownStatus } from "./shutdown";
+import { ShutdownBadge, ShutdownBanner } from "./ShutdownStatus";
 import {
   ConfirmActionDialog,
   CredentialOnceModal,
@@ -48,6 +50,8 @@ export interface StrategiesViewProps {
   safeMode: boolean;
   loading: boolean;
   error: string | null;
+  /** 最近一次轮询失败：`data` 是旧数据，不能据此判断能否停机 */
+  pollFailed: boolean;
   onRefresh: () => void;
   onSelectSid: (sid: string) => void;
   onToggleRestoreSid: (sid: string) => void;
@@ -77,6 +81,7 @@ export function StrategiesView({
   safeMode,
   loading,
   error,
+  pollFailed,
   onRefresh,
   onSelectSid,
   onToggleRestoreSid,
@@ -96,7 +101,7 @@ export function StrategiesView({
   onArchiveToggle,
   logPanel,
 }: StrategiesViewProps): ReactNode {
-  const safe = data?.safe_to_shutdown ?? { safe: true, blockers: [] };
+  const shutdown = shutdownStatus(data, pollFailed);
   const lastRun = data?.last_run ?? null;
   const runnerOffText = runnerDisabledText(data);
   const runnerOff = runnerOffText !== null;
@@ -106,9 +111,7 @@ export function StrategiesView({
     <div className="b10-page">
       <div className="b10-toolbar">
         <h2 className="b10-title">策略控制与配置</h2>
-        <Tag tone={safe.safe ? "ok" : "warn"}>
-          {safe.safe ? "safe_to_shutdown: 安全" : `safe_to_shutdown: 阻塞(${safe.blockers.length})`}
-        </Tag>
+        <ShutdownBadge status={shutdown} stopAllDisabled={safeMode} onStopAll={onOpenStopAll} />
         {data?.restore_pending && <Tag tone="danger">恢复锁生效中(禁下单)</Tag>}
         {runnerOff && <Tag tone="warn">托管不可用</Tag>}
         <span className="spacer" />
@@ -134,16 +137,7 @@ export function StrategiesView({
           {runnerOffText}
         </div>
       )}
-      {!safe.safe && safe.blockers.length > 0 && (
-        <div className="banner banner-warn">
-          <strong>暂不满足安全停机条件：</strong>
-          {safe.blockers.map((b, i) => (
-            <span key={i} className="mono b10-blocker">
-              [{b.code}] {b.detail}
-            </span>
-          ))}
-        </div>
-      )}
+      <ShutdownBanner status={shutdown} />
       {lastRun && lastRun.count > 0 && (
         <div className="banner banner-ok b10-lastrun">
           <div>
@@ -533,6 +527,7 @@ export function StrategiesPage(): ReactNode {
         safeMode={safeMode}
         loading={loading}
         error={actionError ?? pollError}
+        pollFailed={pollError !== null}
         onRefresh={() => {
           setActionError(null);
           void refresh();
