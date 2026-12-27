@@ -406,6 +406,7 @@ sequenceDiagram
 - **路由清单**（策略配置的增删改查见 §9.9）：
   - `GET /api/v1/strategies`、`GET /api/v1/strategies/{sid}/status`
   - `GET /api/v1/strategies/{sid}/preflight?rev=<版本>`：只读的启动前检查，省略 `rev` 时检查「启动」会使用的版本，返回 `{sid, rev, ok, blockers[], warnings[]}`
+  - `GET /api/v1/strategies/pnl`、`GET /api/v1/strategies/{sid}/pnl/daily?from=&to=&account_id=`：策略收益（口径见 `doc/shared-account-allocation.md` §11）
   - `POST /api/v1/strategies/{sid}/start|stop|restart|pause|resume`
   - `POST /api/v1/strategies/restore-last-run`、`POST /api/v1/strategies/stop-all`
   - `GET /api/v1/cancel-jobs`

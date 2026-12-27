@@ -121,6 +121,16 @@ def build_strategies_router(
             raise GatewayError(E_INVALID_PARAM, "rev must be an integer", data={"field": "rev"}) from exc
         return json_response(svc.strategy_preflight(sid, rev=rev), status_code=200, headers=NO_STORE)
 
+    async def get_strategies_pnl(_request: Request) -> Response:
+        return json_response(svc.strategies_pnl(), status_code=200, headers=NO_STORE)
+
+    async def get_strategy_pnl_daily(request: Request, sid: str) -> Response:
+        q = request.query_params
+        data = svc.strategy_pnl_daily(
+            sid, from_day=q.get("from"), to_day=q.get("to"), account_id=q.get("account_id") or None
+        )
+        return json_response(data, status_code=200, headers=NO_STORE)
+
     async def list_cancel_jobs(request: Request) -> Response:
         raw_lim = request.query_params.get("limit", "100")
         try:
@@ -297,6 +307,11 @@ def build_strategies_router(
     router.add_api_route("/api/v1/strategies/stop-all", stop_all, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/cancel-jobs", list_cancel_jobs, methods=["GET"], response_model=None)
 
+    # A strategy may be named "pnl", so never add a bare GET /api/v1/strategies/{sid}.
+    router.add_api_route("/api/v1/strategies/pnl", get_strategies_pnl, methods=["GET"], response_model=None)
+    router.add_api_route(
+        "/api/v1/strategies/{sid}/pnl/daily", get_strategy_pnl_daily, methods=["GET"], response_model=None
+    )
     router.add_api_route("/api/v1/strategies/{sid}/status", get_strategy_status, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/preflight", get_preflight, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/start", start_strategy, methods=["POST"], response_model=None)

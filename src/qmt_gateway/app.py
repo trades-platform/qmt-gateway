@@ -31,8 +31,9 @@ from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
+from qmt_gateway.core.pnl_service import StrategyPnlService
 from qmt_gateway.core.quote_fallback import FallbackQuoteController
-from qmt_gateway.core.quotes import QuoteHub
+from qmt_gateway.core.quotes import MarketDataQuery, QuoteHub
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.refdata import RefDataHub
 from qmt_gateway.core.restore import RestoreManager
@@ -392,7 +393,21 @@ class GatewayApp:
                 summary_builder=self._build_daily_selfcheck_summary,
                 is_trading_day=self.calendar.is_trading_day,
             )
-            self.reconciler.bind_eod_backup_hook(self.trigger_eod_backup)
+            self.pnl = StrategyPnlService(
+                self.db,
+                self.strategy_registry,
+                self.cache,
+                self.quotes,
+                self.calendar,
+                self.alerts,
+                clock=self.clock,
+            )
+            self.pnl.bind_agent_bridge(
+                fetch_days=self._fetch_trading_days,
+                fetch_bars=self._fetch_daily_closes,
+                spawn=self.reconciler._spawn,
+            )
+            self.reconciler.bind_eod_backup_hook(self._on_eod_complete)
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
             self.oms.bind_calendar(self.calendar)
@@ -480,6 +495,26 @@ class GatewayApp:
             if self.agents.is_agent_ready(aid):
                 return aid
         return None
+
+    async def _fetch_trading_days(self, start: str, end: str) -> list[Any]:
+        agent_id = self._calendar_source_agent()
+        if agent_id is None:
+            raise RuntimeError("no agent is ready")
+        resp = await self.agents.call_agent(
+            agent_id, "get_trading_dates", {"market": "SH", "start_date": start, "end_date": end}
+        )
+        dates = resp.get("dates")
+        return dates if isinstance(dates, list) else []
+
+    async def _fetch_daily_closes(self, symbols: list[str], start: str, end: str) -> dict[str, Any]:
+        res = await self.quotes.get_market_data(
+            MarketDataQuery(symbols=symbols, period="1d", start_time=start, end_time=end, fields=["time", "close"])
+        )
+        return dict(res.data)
+
+    def _on_eod_complete(self) -> None:
+        self.pnl.on_eod()
+        self.trigger_eod_backup()
 
     def _tick_config_switches(self) -> None:
         self.strategy_registry.tick_switches(self.reconciler.reconciled_accounts)
@@ -678,6 +713,7 @@ class GatewayApp:
                     ("switches.tick", self._tick_config_switches),
                     ("spm.tick", self.spm.tick),
                     ("notifier.tick", self.notifier.tick),
+                    ("pnl.tick", self.pnl.tick),
                 ):
                     try:
                         fn()

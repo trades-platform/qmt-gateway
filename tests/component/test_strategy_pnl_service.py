@@ -1,0 +1,481 @@
+"""Strategy PnL service on the real ledger: prices, sealing, backfill, isolation from trading, and the two endpoints."""
+
+from __future__ import annotations
+
+import datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from qmt_gateway.app import GatewayApp
+from qmt_gateway.clock import FakeClock
+from qmt_gateway.constants import STATUS_SUCCEEDED
+from qmt_gateway.core.quotes import LvcEntry
+from qmt_gateway.domain.enums import OrderBiz, PriceType
+from qmt_gateway.domain.mapping import PlaceOrderCmd
+from qmt_gateway.domain.models import ObsKey, Position, QuoteSnapshot
+from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
+from qmt_gateway.service import GatewayService
+from qmt_gateway.storage.db import UnitOfWork
+from qmt_gateway.storage.migrate import migrate
+from qmt_gateway.web.app import create_app
+from tests.component.test_shared_allocation import (
+    WEB_TOKEN,
+    _caller,
+    _headers,
+    _make_v2_env,
+    _seed_credit_snapshot,
+    _seed_stock_snapshot,
+)
+
+FRI, MON, TUE = "20261218", "20261221", "20261222"
+SYM = "600519.SH"
+YUAN = 10_000
+
+
+def _at(clock: FakeClock, day: str, hhmm: str) -> None:
+    dt = datetime.datetime.strptime(day + hhmm, "%Y%m%d%H:%M").replace(tzinfo=clock.tz)
+    seconds = dt.timestamp() - clock.now_us() / 1e6
+    assert seconds >= 0
+    clock.advance(seconds)
+
+
+def _quote(app: GatewayApp, clock: FakeClock, price: float, *, sym: str = SYM, pre_close: float | None = None) -> None:
+    app.quotes.lvc[sym] = LvcEntry(
+        QuoteSnapshot(
+            symbol=sym,
+            level="L1",
+            exch_ts_ms=clock.now_us() // 1000,
+            recv_us=clock.now_us(),
+            last_e4=round(price * YUAN),
+            pre_close_e4=round(pre_close * YUAN) if pre_close is not None else None,
+            bid_px_e4=[],
+            bid_vol=[],
+            ask_px_e4=[],
+            ask_vol=[],
+            stale=False,
+        ),
+        updated_us=clock.now_us(),
+    )
+
+
+def _position(clock: FakeClock, qty: int, *, sym: str = SYM, last: float | None = None) -> Position:
+    return Position(
+        account_id="acc_stock",
+        symbol=sym,
+        total_qty=qty,
+        available_qty=qty,
+        cost_price_e4=8 * YUAN,
+        last_price_e4=round(last * YUAN) if last is not None else None,
+        obs_us=clock.now_us(),
+    )
+
+
+def _enable(svc: GatewayService, acc: str, members: list[dict[str, Any]]) -> None:
+    svc.alloc_lifecycle_web(
+        acc, op="enable", payload={"request_id": f"en-{acc}", "members": members, "fee_ver": 1}, actor="op"
+    )
+
+
+def _stock_env(tmp_path: Path, *, qty: int = 1000) -> tuple[GatewayApp, FakeClock, GatewayService]:
+    """acc_stock shared since Monday 10:00; s1 holds ``qty`` shares that cost 8 each, s2 nothing."""
+    app, clock, svc = _make_v2_env(tmp_path)
+    app.pnl.days.add_fetched([FRI, MON, TUE])
+    app.pnl._spawn = None  # no history unless a test asks for it
+    _seed_stock_snapshot(app, clock, positions=[_position(clock, qty)])
+    holdings = [{"symbol": SYM, "qty": qty, "sellable_qty": qty, "cost_e4": qty * 8 * YUAN}]
+    _enable(svc, "acc_stock", [{"sid": "s1", "cash_e4": 0, "holdings": holdings}, {"sid": "s2", "cash_e4": 0}])
+    return app, clock, svc
+
+
+def _roll(app: GatewayApp, clock: FakeClock, acc: str, day: str) -> None:
+    snap = app.cache.build_physical_snapshot(acc)
+    assert snap is not None
+    app.allocation.rollover_account_day(acc, new_day=day, snap=snap)
+    app.strategy_registry.load_from_db()
+
+
+def _scan(app: GatewayApp, clock: FakeClock) -> None:
+    """Let the ticker see new transfers while quotes keep arriving."""
+    for _ in range(2):
+        clock.advance(6.0)
+        for sym, entry in app.quotes.lvc.items():
+            app.quotes.lvc[sym] = LvcEntry(entry.quote, updated_us=clock.now_us())
+        app.pnl.tick()
+
+
+def _pnl(app: GatewayApp, sid: str = "s1") -> dict[str, Any]:
+    return next(it for it in app.pnl.overview()["items"] if it["sid"] == sid)
+
+
+def _yuan(item: dict[str, Any], *metrics: str) -> tuple[float | None, ...]:
+    return tuple(None if item[f"{m}_e4"] is None else item[f"{m}_e4"] / YUAN for m in metrics)
+
+
+def _trade(app: GatewayApp, acc: str, biz: OrderBiz, qty: int, price: float, cid: str) -> None:
+    res = app.oms.place_order(
+        _caller("s1", acc),
+        PlaceOrderCmd(
+            strategy_id="s1",
+            client_order_id=cid,
+            account_id=acc,
+            symbol=SYM,
+            biz=biz,
+            price_type=PriceType.LIMIT,
+            price_e4=round(price * YUAN),
+            qty=qty,
+            takeover_id="tk-s1",
+        ),
+    )
+    assert res.order.reject_code is None, res.order.reject_msg
+    ref = app.router.get(acc)
+    common: dict[str, Any] = {
+        "broker_account_id": ref.broker_account_id,
+        "order_sys_id": f"SYS-{cid}",
+        "exchange": "SH",
+        "symbol": SYM,
+        "remark": res.order.broker_tag,
+    }
+    with UnitOfWork(app.db) as uow:
+        order = BrokerOrderDTO(**common, status=STATUS_SUCCEEDED, traded_volume=qty, traded_amount=qty * price)
+        app.oms.ingest_order(uow, ref, order, ObsKey(1, 2, 0), source="CALLBACK")
+    with UnitOfWork(app.db) as uow:
+        trade = BrokerTradeDTO(**common, trade_id=f"TR-{cid}", price=price, volume=qty, amount=qty * price)
+        app.oms.ingest_trade(uow, ref, trade, source="CALLBACK")
+
+
+def _rows(app: GatewayApp, sid: str = "s1") -> dict[str, tuple[Any, ...]]:
+    return {
+        str(r[0]): tuple(r)[1:]
+        for r in app.db.conn.execute(
+            "SELECT trading_day, cum_pnl_e4, quality, finalized FROM pnl_daily WHERE sid = ? ORDER BY trading_day",
+            (sid,),
+        )
+    }
+
+
+def test_margin_buy_and_sell_to_repay_never_subtract_the_debt_again(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        app.pnl.days.add_fetched([FRI, MON, TUE])
+        _seed_credit_snapshot(app, clock)
+        _enable(svc, "acc_credit", [{"sid": "s1", "cash_e4": 100_000 * YUAN}])
+        clock.advance(1.0)
+        _quote(app, clock, 10.0)
+        _trade(app, "acc_credit", OrderBiz.MARGIN_BUY, 1000, 10.0, "c-27")
+        own = app.allocation.get_owner("acc_credit", "s1")
+        assert own is not None and own.fin_debt_e4 == 10_000 * YUAN
+        assert _yuan(_pnl(app), "today", "month", "year", "total") == (-5.1, -5.1, -5.1, -5.1)
+        _quote(app, clock, 11.0)
+        assert _yuan(_pnl(app), "today", "total") == (994.9, 994.9)
+        assert _pnl(app)["basis"] == "credit_limit"
+
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 11.0)
+        app.pnl.on_eod()
+        assert _rows(app) == {MON: (994.9 * YUAN, "OK", 0)}
+
+        _at(clock, TUE, "10:00")
+        _seed_credit_snapshot(app, clock)
+        _roll(app, clock, "acc_credit", TUE)
+        _quote(app, clock, 11.0, pre_close=11.0)
+        assert _yuan(_pnl(app), "today", "total") == (0.0, 994.9)
+        _trade(app, "acc_credit", OrderBiz.SELL_TO_REPAY, 1000, 11.0, "c-31")
+        item = _pnl(app)
+        assert _yuan(item, "today", "month", "total") == (-10.61, 984.29, 984.29)
+        assert (item["status"], item["as_of_day"], item["since_day"]) == ("ok", TUE, MON)
+        app.pnl.on_eod()
+        assert _rows(app)[MON][2] == 1  # sealed once the ledger has rolled over
+    finally:
+        app.db.close()
+
+
+def test_share_transfers_count_at_market_price_and_both_sides_agree(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        assert _pnl(app)["estimated"] == ["today", "month", "year", "total"]  # not marked yet
+        _scan(app, clock)
+        assert _yuan(_pnl(app), "today", "total") == (0.0, 0.0)  # by cost it would show +2000
+        assert _pnl(app)["estimated"] == []
+
+        _quote(app, clock, 11.0)
+        app.allocation.transfer_position(
+            "acc_stock", symbol=SYM, from_owner="s1", to_owner="s2", sellable_qty=400,
+            request_id="tp", actor="op", has_open_orders=False,
+        )  # fmt: skip
+        _scan(app, clock)
+        _quote(app, clock, 12.0)
+        assert _yuan(_pnl(app), "total") == (1_000 + 600.0,)
+        assert _yuan(_pnl(app, "s2"), "total") == (400.0,)
+        assert app.pnl.overview()["totals"]["total_e4"] == 2_000 * YUAN
+        pair = app.db.conn.execute(
+            "SELECT m.price_e4, m.mv_e4, m.estimated FROM pnl_flow_marks m JOIN alloc_journal j ON j.jid = m.jid "
+            "WHERE j.request_id = 'tp' ORDER BY m.jid"
+        ).fetchall()
+        assert [tuple(r) for r in pair] == [(11 * YUAN, -4_400 * YUAN, 0), (11 * YUAN, 4_400 * YUAN, 0)]
+    finally:
+        app.db.close()
+
+
+def test_replayed_transfer_uses_the_close_of_its_day_instead_of_the_current_price(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        with UnitOfWork(app.db) as uow:
+            uow.execute(
+                "INSERT INTO restore_items(batch_id, kind, item_key, ord, state, detail_json, updated_us) "
+                "VALUES('b', 'OP', 'replay', 1, 'REDONE', '{}', 0)"
+            )
+        app.allocation.transfer_position(
+            "acc_stock", symbol=SYM, from_owner="s1", to_owner="s2", sellable_qty=400,
+            request_id="replay", actor="op", has_open_orders=False,
+        )  # fmt: skip
+        _scan(app, clock)
+        marks = "SELECT price_e4, estimated FROM pnl_flow_marks WHERE jid > 1 ORDER BY jid"
+        assert app.db.conn.execute(marks).fetchall() == []
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 13.0)
+        app.pnl.on_eod()
+        app.pnl.on_eod()
+        assert [tuple(r) for r in app.db.conn.execute(marks)] == [(13 * YUAN, 1), (13 * YUAN, 1)]
+        assert _yuan(_pnl(app, "s2"), "total") == (0.0,)
+    finally:
+        app.db.close()
+
+
+def test_late_row_rewrites_its_own_sealed_day(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.5)
+        app.pnl.on_eod()
+        _at(clock, TUE, "15:05")
+        _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+        _roll(app, clock, "acc_stock", TUE)
+        _quote(app, clock, 11.0, pre_close=10.5)
+        app.pnl.on_eod()
+        assert _rows(app) == {MON: (500 * YUAN, "OK", 1), TUE: (1_000 * YUAN, "OK", 0)}
+
+        # Income that belongs to Monday but is only reported now
+        with UnitOfWork(app.db) as uow:
+            uow.execute(
+                "INSERT INTO alloc_journal(account_id, owner, trading_day, kind, cash_delta_e4, actor, ts_us) "
+                "VALUES('acc_stock', 's1', ?, 'CORP_ACTION', ?, 'op', ?)",
+                (MON, -30 * YUAN, clock.now_us()),
+            )
+        clock.advance(61.0)
+        app.pnl.tick()
+        assert _rows(app) == {MON: (470 * YUAN, "OK", 1), TUE: (970 * YUAN, "OK", 0)}
+        out = app.pnl.daily("s1")
+        assert [(r["trading_day"], r["pnl_e4"]) for r in out["rows"]] == [(MON, 470 * YUAN), (TUE, 500 * YUAN)]
+        assert _yuan(out["summary"], "today", "total") == (500.0, 970.0)
+    finally:
+        app.db.close()
+
+
+def test_ex_rights_day_is_flagged_until_the_corporate_action_is_recorded(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.0)
+        app.pnl.on_eod()
+        _at(clock, TUE, "10:00")
+        _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+        _roll(app, clock, "acc_stock", TUE)
+        _quote(app, clock, 9.0, pre_close=9.0)  # one yuan per share dividend, price adjusted
+        item = _pnl(app)
+        assert _yuan(item, "today", "total") == (-1000.0, -1000.0)
+        assert (item["ex_rights_symbols"], item["status"]) == ([SYM], "estimated")
+
+        app.allocation.apply_corp_action(
+            "acc_stock", symbol=SYM, record_day=MON, bonus_num=0, bonus_den=1, dividend_e4_per_share=YUAN,
+            request_id="ca", actor="op", note="dividend",
+        )  # fmt: skip
+        item = _pnl(app)
+        assert _yuan(item, "today", "total") == (0.0, 0.0)
+        assert (item["ex_rights_symbols"], item["status"]) == ([], "ok")
+    finally:
+        app.db.close()
+
+
+def test_price_sources_fall_back_in_order_and_a_missing_price_hides_the_sum(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        item = _pnl(app)
+        assert _yuan(item, "today", "month", "year", "total") == (None, None, None, None)
+        assert (item["status"], item["missing_symbols"], item["equity_e4"]) == ("unavailable", [SYM], None)
+        overview = app.pnl.overview()
+        assert overview["totals"]["total_excluded_sids"] == ["s1"]
+        assert overview["totals"]["total_e4"] == 0  # s2 holds nothing: a known zero
+        assert _pnl(app, "s_excl")["status"] == "not_tracked"
+
+        _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000, last=10.0)])
+        _scan(app, clock)
+        assert _yuan(_pnl(app), "total") == (0.0,)
+        _quote(app, clock, 12.0)
+        assert _yuan(_pnl(app), "total") == (2000.0,)  # a fresh quote wins
+        clock.advance(100.0)
+        assert _yuan(_pnl(app), "total") == (0.0,)  # stale quote: the broker's price again
+        _seed_stock_snapshot(app, clock, positions=[])
+        item = _pnl(app)
+        assert (_yuan(item, "total"), item["status"]) == ((2000.0,), "estimated")
+    finally:
+        app.db.close()
+
+
+def test_missing_yesterday_uses_the_quoted_previous_close_without_storing_it(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, TUE, "10:00")  # nothing was running at Monday's close
+        _quote(app, clock, 11.5, pre_close=11.0)
+        item = _pnl(app)
+        assert _yuan(item, "today", "total") == (500.0, 1500.0)
+        assert item["estimated"] == ["today"]
+        _scan(app, clock)
+        assert app.db.conn.execute("SELECT COUNT(*) FROM pnl_marks").fetchone()[0] == 0
+        assert app.pnl.daily("s1")["rows"][0]["pnl_e4"] is None
+
+        _quote(app, clock, 11.5)  # no previous close either: Monday's part must not leak into today
+        item = _pnl(app)
+        assert _yuan(item, "today", "total") == (None, 1500.0)
+        assert (item["status"], item["reasons"]) == ("partial", ["backfilling"])
+
+        app.pnl.days = type(app.pnl.days)(lambda _d: None)
+        assert _yuan(_pnl(app), "today", "month", "year", "total") == (None, None, None, 1500.0)
+        assert "calendar_unknown" in _pnl(app)["reasons"]
+    finally:
+        app.db.close()
+
+
+@pytest.mark.parametrize("broker_has_history", [True, False])
+async def test_backfill_of_a_ledger_older_than_the_statistics(tmp_path: Path, broker_has_history: bool) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        closes = {MON: 10.0, TUE: 11.0} if broker_has_history else {TUE: 11.0}
+        asked: list[tuple[str, str]] = []
+
+        async def fetch_days(start: str, end: str) -> list[str]:
+            return [FRI, MON, TUE]
+
+        async def fetch_bars(symbols: list[str], start: str, end: str) -> dict[str, Any]:
+            asked.append((start, end))
+            days = [d for d in closes if start <= d <= end]
+            rows = [[0, closes[d]] for d in days]
+            return {s: {"columns": ["time", "close"], "index": days, "rows": rows} for s in symbols}
+
+        app.pnl.bind_agent_bridge(fetch_days=fetch_days, fetch_bars=fetch_bars, spawn=lambda _c, _n: None)
+        _at(clock, TUE, "10:00")
+        while not app.pnl._pump(1000):
+            pass
+        await app.pnl.fetch_history()
+        assert asked == []  # never while orders can be placed
+        assert _pnl(app)["reasons"] == ["no_price"]
+
+        _at(clock, TUE, "15:30")
+        await app.pnl.fetch_history()
+        assert asked == [(MON, TUE)]
+        item = _pnl(app)
+        if broker_has_history:
+            assert _yuan(item, "today", "total") == (1000.0, 1000.0)
+            assert (item["since_day"], item["since_limited"]) == (MON, [])
+            assert item["estimated"] == ["month", "year", "total"]
+            assert _rows(app) == {MON: (0, "EST", 0), TUE: (1000 * YUAN, "OK", 0)}
+        else:
+            assert _yuan(item, "today", "total") == (0.0, 0.0)
+            assert (item["since_day"], item["since_limited"]) == (TUE, ["today", "month", "year", "total"])
+            assert _rows(app) == {TUE: (0, "EST", 0)}
+    finally:
+        app.db.close()
+
+
+async def test_broken_statistics_never_touch_orders_rollover_or_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        app.db.conn.execute("DROP TABLE pnl_marks")
+        app.db.conn.execute("DROP TABLE pnl_daily")
+        backups: list[str] = []
+        monkeypatch.setattr(app, "trigger_eod_backup", lambda: backups.append("eod"))
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.0)
+        await app.reconciler.run_eod()
+        assert backups == ["eod"]
+        assert not app.db.in_tx and not app.db.safe_mode
+        failures = [a for a in app.alerts.recent(100) if a.code == "STRATEGY_PNL_FAILED"]
+        assert len(failures) == 1
+
+        _at(clock, TUE, "10:00")
+        _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+        monkeypatch.setattr(app.pnl, "_read_journal", lambda _limit: 1 / 0)
+        clock.advance(120.0)
+        app.pnl.tick()
+        _roll(app, clock, "acc_stock", TUE)
+        _trade(app, "acc_stock", OrderBiz.SELL, 100, 10.0, "after-failure")
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+        assert not app.db.safe_mode
+
+        # An existing database gets the missing tables back on the next start, with its journal untouched.
+        journal = app.db.conn.execute("SELECT COUNT(*), SUM(jid) FROM alloc_journal").fetchone()
+        migrate(app.db, node_id="1")
+        assert app.db.conn.execute("SELECT COUNT(*) FROM pnl_marks").fetchone()[0] == 0
+        assert app.db.conn.execute("SELECT COUNT(*) FROM pnl_daily").fetchone()[0] == 0
+        assert tuple(app.db.conn.execute("SELECT COUNT(*), SUM(jid) FROM alloc_journal").fetchone()) == tuple(journal)
+    finally:
+        app.db.close()
+
+
+async def test_pnl_endpoints(tmp_path: Path) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.5)
+        app.pnl.on_eod()
+        before = app.db.conn.total_changes
+        transport = httpx.ASGITransport(app=create_app(svc, token=WEB_TOKEN))
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
+            assert (await client.get("/api/v1/strategies/pnl")).status_code == 401
+            r = await client.get("/api/v1/strategies/pnl", headers=_headers())
+            assert r.status_code == 200
+            assert {it["sid"]: it["status"] for it in r.json()["items"]} == {
+                "s1": "ok",
+                "s2": "ok",
+                "s_excl": "not_tracked",
+            }
+            assert r.json()["totals"]["today_e4"] == 500 * YUAN
+
+            r = await client.get("/api/v1/strategies/s1/pnl/daily", headers=_headers())
+            body = r.json()
+            assert body["summary"]["month_e4"] == 500 * YUAN
+            assert [(x["trading_day"], x["pnl_e4"], x["inflow_e4"]) for x in body["rows"]] == [
+                (MON, 500 * YUAN, 10_000 * YUAN)
+            ]
+            assert [(f["kind"], f["qty"], f["price_e4"], f["amount_e4"]) for f in body["flows"]] == [
+                ("ADJUST", 1000, 10 * YUAN, 10_000 * YUAN)
+            ]
+            assert {n["code"] for n in body["notes"]} == {"ledger", "capital", "ex_rights"}
+
+            for url, status in (
+                ("/api/v1/strategies/nope/pnl/daily", 404),
+                ("/api/v1/strategies/s1/pnl/daily?account_id=acc_credit", 404),
+                ("/api/v1/strategies/s1/pnl/daily?from=2026-12-21", 422),
+                ("/api/v1/strategies/s1/pnl/daily?from=20261222&to=20261221", 422),
+            ):
+                assert (await client.get(url, headers=_headers())).status_code == status, url
+        assert app.db.conn.total_changes == before
+    finally:
+        app.db.close()
