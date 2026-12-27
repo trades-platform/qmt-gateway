@@ -38,6 +38,8 @@ from qmt_gateway.constants import E_CONFLICT, E_INVALID_PARAM, E_NOT_FOUND
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import ShutdownBlocker, enqueue_cancel_job
+from qmt_gateway.core.live_preflight import PreflightFacts, PreflightReport, run_live_preflight
+from qmt_gateway.core.strategy_logs import clean_reason, read_exit_reason
 from qmt_gateway.core.strategy_registry import (
     StrategyRegistry,
     StrategyRevConfig,
@@ -50,6 +52,7 @@ from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.winjob import WindowsProcessJob, WinJobError
 from qmt_gateway.domain.symbols import normalize_symbol
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.redaction import SecretRedactor
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
 from qmt_gateway.transport.spi import Endpoint, is_canonical_loopback_literal
@@ -62,6 +65,7 @@ MAX_CONFIG_LINE_BYTES = 256 * 1024
 DEFAULT_CONFIG_TIMEOUT_S = 10.0
 STDERR_MAX_FILES = 10
 STDERR_CHECK_PERIOD_S = 60.0
+PREFLIGHT_BLOCKED = "preflight_blocked"
 
 _STDERR_RE = re.compile(r"^stderr-(\d{8})\.log$")
 _POSIX_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "TZ")
@@ -333,6 +337,8 @@ class StrategyProcessManager:
         command_builder: Callable[[str, Path, Path], list[str]] | None = None,
         config_timeout_s: float = DEFAULT_CONFIG_TIMEOUT_S,
         nb_url_provider: Callable[[], str | None] | None = None,
+        redactor: SecretRedactor | None = None,
+        agent_online: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -346,6 +352,8 @@ class StrategyProcessManager:
         self._command_builder = command_builder
         self._config_timeout_s = float(config_timeout_s)
         self._nb_url_provider = nb_url_provider
+        self._redactor = redactor
+        self._agent_online = agent_online
 
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qgw-spm")
         self._runtimes: dict[str, _SidRuntime] = {}
@@ -600,6 +608,8 @@ class StrategyProcessManager:
                     started.append(sid)
                 except GatewayError as exc:
                     log.warning("restore skip %s: %s", sid, exc.msg)
+                    if isinstance(exc.data, dict) and exc.data.get("reason") == PREFLIGHT_BLOCKED:
+                        self._show_refused_start(sid, exc)
                 finally:
                     self._pending_stagger_sids.discard(sid)
         finally:
@@ -631,6 +641,41 @@ class StrategyProcessManager:
             alloc_accounts=self.registry.generation.alloc_accounts,
             other_curve_keys=self.registry._other_curve_keys(sid),
         )
+
+    def _run_preflight(self, sid: str, rev_cfg: StrategyRevConfig) -> PreflightReport:
+        agents = {*self.config.quotes.source_agents, *(a.agent_id for a in self.config.accounts.values())}
+        online = frozenset(a for a in agents if self._agent_online is not None and self._agent_online(a))
+        cash = self.db.conn.execute("SELECT account_id, cash_e4 FROM alloc_owners WHERE owner = ?", (sid,)).fetchall()
+        return run_live_preflight(
+            sid,
+            rev_cfg,
+            config=self.config,
+            alloc_accounts=self.registry.generation.alloc_accounts,
+            environ=os.environ,
+            facts=PreflightFacts(
+                online_agents=online,
+                is_trading_day=self.calendar.is_trading_day(self._clock.trading_day()),
+                cash_e4={str(r["account_id"]): int(r["cash_e4"]) for r in cash},
+            ),
+        )
+
+    def _require_preflight(self, sid: str, rev_cfg: StrategyRevConfig) -> None:
+        report = self._run_preflight(sid, rev_cfg)
+        if report.blockers:
+            raise GatewayError(
+                E_CONFLICT,
+                f"strategy {sid} cannot start: {'; '.join(i.message for i in report.blockers)}",
+                data={"reason": PREFLIGHT_BLOCKED, **report.to_dict()},
+            )
+
+    def preflight(self, sid: str, *, rev: int | None = None) -> dict[str, Any]:
+        """Read-only preflight of the revision ``start_strategy`` would launch (or ``rev``)."""
+        snap, _cfg = self._require_managed_active(sid)
+        launch_rev = rev if rev is not None else (snap.effective_rev or snap.current_rev)
+        rev_cfg = self._load_rev_cfg_readonly(sid, launch_rev)
+        if rev_cfg is None:
+            raise GatewayError(E_NOT_FOUND, f"revision {launch_rev} of {sid} not found", data={"field": "rev"})
+        return {"sid": sid, "rev": launch_rev, **self._run_preflight(sid, rev_cfg).to_dict()}
 
     @staticmethod
     def _allowed_launch_revs(snap: Any) -> set[int]:
@@ -683,6 +728,7 @@ class StrategyProcessManager:
 
         # B8-03: run publish validation before entering switch barrier or persisting run_id!
         self._validate_publish_rev(sid, rev_cfg)
+        self._require_preflight(sid, rev_cfg)
 
         # Check R§9.4 restricted switch barrier before bypassing!
         if snap.effective_config is not None and is_restricted_switch(snap.effective_config, rev_cfg):
@@ -833,6 +879,8 @@ class StrategyProcessManager:
         if tgt_cfg is None or tgt_cfg.kind != "managed":
             raise GatewayError(E_INVALID_PARAM, f"target_rev {frozen_target_rev} is not a managed revision")
         self._validate_publish_rev(sid, tgt_cfg)
+        # Before the running process is stopped: a restart that cannot come back must not take it down.
+        self._require_preflight(sid, tgt_cfg)
 
         rt = self._rt(sid)
         self._cancel_backoff_timer(rt)
@@ -1142,7 +1190,7 @@ class StrategyProcessManager:
     def _start_wait_thread(self, run: _ActiveRun, loop: asyncio.AbstractEventLoop) -> None:
         wait_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"qgw-wait-{run.sid}")
 
-        def _wait() -> int:
+        def _wait() -> tuple[int, str | None]:
             rc = run.proc.wait()
             # Reap any lingering POSIX descendants in the same process group on clean/crash exit (§2.2)
             if sys.platform != "win32":
@@ -1151,12 +1199,18 @@ class StrategyProcessManager:
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
             run.job.close()
-            return rc
+            # Exit 4 means another process holds the lock, and status.json is that process's file.
+            log_root = self._runner.log_root
+            if rc not in (1, 2, 3) or log_root is None:
+                return rc, None
+            return rc, read_exit_reason(
+                log_root, run.sid, run_id=run.run_id, exit_code=rc, redactor=self._redactor
+            )
 
         async def _drive_wait() -> None:
             try:
-                rc = await loop.run_in_executor(wait_exec, _wait)
-                self._on_child_exit(run.sid, run.run_id, rc)
+                rc, exit_reason = await loop.run_in_executor(wait_exec, _wait)
+                self._on_child_exit(run.sid, run.run_id, rc, exit_reason)
             finally:
                 wait_exec.shutdown(wait=False)
 
@@ -1191,7 +1245,7 @@ class StrategyProcessManager:
 
     # ------------------------------------------------------------------ Exit state machine (strictly by run_id!)
 
-    def _on_child_exit(self, sid: str, run_id: str, rc: int) -> None:
+    def _on_child_exit(self, sid: str, run_id: str, rc: int, exit_reason: str | None = None) -> None:
         rt = self._rt(sid)
         run = rt.active_run
         if run is not None and run.run_id == run_id:
@@ -1259,7 +1313,7 @@ class StrategyProcessManager:
             return
 
         if rc in (2, 3, 4):
-            reason = f"exit_{rc}"
+            reason = exit_reason or f"exit_{rc}"
             if rc == 4:
                 # §2.3: exit 4 reason comes strictly from THIS run's stderr file, NOT status.json!
                 tail = _read_stderr_tail(run.stderr_path if run is not None else rt.last_stderr_path)
@@ -1284,14 +1338,15 @@ class StrategyProcessManager:
         while rt.crashes and (now_m - rt.crashes[0]) > win_s:
             rt.crashes.popleft()
 
+        cause = f":{exit_reason}" if exit_reason else ""
         if len(rt.crashes) >= max_crashes:
             rt.state = "FAILED"
-            rt.last_reason = "crash_loop"
+            rt.last_reason = f"crash_loop{cause}"
             with UnitOfWork(self.db) as uow:
                 uow.execute(
                     "UPDATE strategy_desired SET desired = 'stopped', action = 'none', run_id = NULL, "
-                    "reason = 'crash_loop', updated_us = ? WHERE sid = ? AND run_id = ?",
-                    (now_us, sid, run_id),
+                    "reason = ?, updated_us = ? WHERE sid = ? AND run_id = ?",
+                    (rt.last_reason, now_us, sid, run_id),
                 )
                 self.registry.stage_publish(uow)
             self.alerts.emit(
@@ -1316,7 +1371,7 @@ class StrategyProcessManager:
         cur_action_rev = cur_snap.desired.action_rev
         target_rev = cur_snap.effective_rev or cur_snap.current_rev
         rt.state = "BACKOFF"
-        rt.last_reason = f"crash_rc_{rc}"
+        rt.last_reason = f"crash_rc_{rc}{cause}"
         rt.backoff_until_mono = now_m + delay_s
         rt.backoff_action_rev = cur_action_rev
         rt.backoff_target_rev = target_rev
@@ -1369,6 +1424,19 @@ class StrategyProcessManager:
             )
         except GatewayError as exc:
             log.info("backoff start skipped for %s: %s", sid, exc.msg)
+            snap = self.registry.generation.strategies.get(sid)
+            untouched = snap is not None and snap.desired.action_rev == expected_action_rev
+            if untouched and not self._stopping and self._rt(sid).state == "BACKOFF":
+                self._show_refused_start(sid, exc)
+
+    def _show_refused_start(self, sid: str, exc: GatewayError) -> None:
+        """Nobody waits for an automatic start, so its refusal goes to the strategy's row.
+
+        The database keeps ``desired='running'``: the strategy can be restored once the cause is fixed.
+        """
+        rt = self._rt(sid)
+        rt.state = "FAILED"
+        rt.last_reason = clean_reason(exc.msg)
 
     # ------------------------------------------------------------------ Dual-condition RESTART_WAIT (§2.3)
 
@@ -1415,6 +1483,7 @@ class StrategyProcessManager:
                 # B8-03: re-validate publish inside the SAME UoW before persisting run_id/effective_rev!
                 tgt_cfg_tx = self.registry._load_rev_cfg_in_uow(uow, sid, frozen_rev)
                 self._validate_publish_rev(sid, tgt_cfg_tx)
+                self._require_preflight(sid, tgt_cfg_tx)
                 cur = uow.execute(
                     "UPDATE strategy_desired "
                     "SET desired = 'running', action = 'none', action_rev = action_rev + 1, "
@@ -1450,7 +1519,7 @@ class StrategyProcessManager:
                 self.registry.stage_publish(uow)
         except GatewayError as exc:
             rt.state = "FAILED"
-            rt.last_reason = f"restart_invalid_rev:{exc.code}"
+            rt.last_reason = clean_reason(f"restart_invalid_rev:{exc.msg}")
             with UnitOfWork(self.db) as uow:
                 uow.execute(
                     "UPDATE strategy_desired SET desired = 'stopped', action = 'none', action_rev = action_rev + 1, "

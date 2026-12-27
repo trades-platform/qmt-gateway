@@ -204,6 +204,12 @@ def _classify_end_exit_code(end: LiveEndView, *, managed: bool) -> int | None:
     return None
 
 
+_ALLOC_PENDING = {
+    "ENABLING": "alloc_enable_pending: shared allocation on account {acc} is still being enabled",
+    "DISABLING": "alloc_disable_pending: shared allocation on account {acc} is being disabled",
+}
+
+
 def _verify_startup_policy(
     *,
     mode: StrategyMode,
@@ -212,35 +218,45 @@ def _verify_startup_policy(
     accounts: tuple[str, ...],
     policy: SessionPolicyView,
 ) -> str | None:
-    """Fail-closed Step 4 verification; returns error reason string on failure (exit 3), else None."""
+    """Fail-closed Step 4 verification; returns every unmet requirement in one string (exit 3), else None."""
     if mode == "live":
+        errors: list[str] = []
         if not can_trade:
-            return "live mode requires can_trade=true"
+            errors.append("live mode requires can_trade=true")
         if not cfg.gateway_id:
-            return "live mode requires expected gateway_id"
+            errors.append("live mode requires expected gateway_id")
         if cfg.accounts and set(cfg.accounts) != set(accounts):
-            return "session accounts mismatch configured accounts"
+            errors.append("session accounts mismatch configured accounts")
         if not policy.cancel_on_disconnect:
-            return "live mode requires cancel_on_disconnect=true"
+            errors.append("live mode requires cancel_on_disconnect=true")
         if policy.duplicate_session != "reject":
-            return f"live mode requires duplicate_session=reject (got {policy.duplicate_session})"
+            errors.append(f"live mode requires duplicate_session=reject (got {policy.duplicate_session})")
         if not policy.takeover_required:
-            return "live mode requires takeover_required=true"
-        if policy.session_guard != "enforce":
-            return f"live mode requires session_guard=enforce (got {policy.session_guard})"
+            errors.append("live mode requires takeover_required=true")
         if policy.disconnect_grace_ms > cfg.max_disconnect_grace_ms:
-            return (
+            errors.append(
                 f"disconnect_grace_ms {policy.disconnect_grace_ms} exceeds cap {cfg.max_disconnect_grace_ms}"
             )
+        all_shared = True
         for acc in accounts:
+            alloc_state = policy.account_alloc_states.get(acc)
             amode = policy.account_modes.get(acc, "none")
-            if amode != "shared":
-                return f"live mode requires shared allocation on account {acc} (mode={amode}); enable it in the gateway"
-            if not policy.account_self_trade.get(acc, False):
-                return f"account {acc} requires self_trade guard enabled"
+            if alloc_state in _ALLOC_PENDING:
+                all_shared = False
+                errors.append(_ALLOC_PENDING[alloc_state].format(acc=acc))
+            elif amode != "shared":
+                all_shared = False
+                errors.append(
+                    f"live mode requires shared allocation on account {acc} (mode={amode}); enable it in the gateway"
+                )
+            elif not policy.account_self_trade.get(acc, False):
+                errors.append(f"account {acc} requires self_trade guard enabled")
             if not policy.daily_actions_limited.get(acc, False):
-                return f"account {acc} requires daily_actions_limited=true"
-        return None
+                errors.append(f"account {acc} requires daily_actions_limited=true")
+        if policy.session_guard != "enforce" and (all_shared):
+            # Otherwise it follows from an account named above and goes away with it.
+            errors.append(f"live mode requires session_guard=enforce (got {policy.session_guard})")
+        return "; ".join(errors) or None
     if mode == "paper":
         if can_trade:
             return "paper mode requires can_trade=false on Gateway"

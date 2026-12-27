@@ -346,6 +346,8 @@ class GatewayApp:
                 self.alerts,
                 runner=self.strategy_runner,
                 clock=self.clock,
+                redactor=self.redactor,
+                agent_online=lambda agent_id: self.agents.current_link(agent_id) is not None,
             )
             self.cancel_jobs.bind_runtime_blocker_probe(self.spm.shutdown_blockers)
             self.strategy_logs = StrategyLogReader(

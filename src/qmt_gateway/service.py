@@ -68,6 +68,7 @@ from qmt_gateway.core.event_bus import (
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
+from qmt_gateway.core.live_preflight import daily_actions_limited, effective_session_guard, self_trade_guarded
 from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_logs import LogDirection, LogStream
 from qmt_gateway.core.strategy_procs import (
@@ -303,6 +304,10 @@ class GatewayService:
             expected_run_id=expected_run_id,
             actor=actor,
         )
+
+    def strategy_preflight(self, sid: str, *, rev: int | None = None) -> dict[str, Any]:
+        """Read-only: what would keep ``sid`` from starting at ``rev`` (default: the revision "start" would use)."""
+        return self._app.spm.preflight(sid, rev=rev)
 
     async def stop_strategy(
         self,
@@ -2251,6 +2256,10 @@ class GatewayService:
         actor: str,
         note: str | None = None,
     ) -> dict[str, Any]:
+        aa_cur = self._app.strategy_registry.generation.alloc_accounts.get(account_id)
+        if "self_trade" not in alloc_cfg and aa_cur is not None:
+            # The default is for new accounts; an update that leaves the key out must not loosen this one.
+            alloc_cfg = {**alloc_cfg, "self_trade": aa_cur.config.self_trade}
         cfg_obj = self._parse_alloc_cfg(alloc_cfg)
         j_params: dict[str, Any] = {
             "account_id": account_id,
@@ -3026,16 +3035,12 @@ class GatewayService:
             mode: nb_w.AccountPolicyModeLit = "none"
             if aa is not None and aa.state in ("ENABLING", "ACTIVE", "DISABLING"):
                 mode = "shared"
-            acc_risk = risk_cfg.accounts.get(acc_id)
-            is_limited = acc_risk is not None and acc_risk.max_daily_actions is not None
-            self_trade_on = (
-                (aa is not None and aa.state == "ACTIVE" and aa.config.self_trade != "off")
-                or risk_cfg.self_trade.mode != "off"
-            )
+            is_limited = daily_actions_limited(risk_cfg, acc_id)
             account_modes[acc_id] = nb_w.AccountPolicyDTO(
                 mode=mode,
-                self_trade=self_trade_on,
+                self_trade=self_trade_guarded(risk_cfg, aa),
                 daily_actions_limited=is_limited,
+                alloc_state=aa.state if aa is not None else None,
             )
             daily_limited[acc_id] = is_limited
 
@@ -3055,7 +3060,7 @@ class GatewayService:
             duplicate_session=cfg.duplicate_session if cfg is not None else "reject",
             takeover_required=cfg.takeover_required if cfg is not None else False,
             managed=(cfg.kind == "managed") if cfg is not None else False,
-            session_guard=risk_cfg.session_guard,
+            session_guard=effective_session_guard(risk_cfg, gen.alloc_accounts, accounts),
             account_modes=account_modes,
             daily_actions_limited=daily_limited,
             effective_calendar=cal_dto,

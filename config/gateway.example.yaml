@@ -49,7 +49,8 @@ recon:
 risk:
   global: {orders_per_sec: 200, burst: 400, blacklist: []}
   count_buy_to_return_in_daily_buy: false
-  accounts:
+  # session_guard: "enforce"               # 缺省 "off"：只对启用共享分账的账户校验交易时段；enforce 对所有账户校验
+  accounts:                                # 未列出的账户使用缺省值
     htsc_stock_01:
       max_order_qty: 100000
       max_order_notional_yuan: "500000"
@@ -62,6 +63,8 @@ risk:
       max_price_deviation_bp: 500
       market_slippage_bp: 200
       require_position_snapshot: true
+      warn_daily_actions: 12000            # 缺省 12000：当日申报 + 撤单达到后告警
+      max_daily_actions: 15000             # 缺省 15000：达到后拒绝新单，撤单不受限；null 为不限，实盘策略会拒绝启动
     htsc_credit_01:
       max_order_notional_yuan: "300000"
       max_daily_buy_notional_yuan: "3000000"

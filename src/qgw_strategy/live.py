@@ -20,7 +20,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -293,6 +293,7 @@ class SessionPolicyView:
     calendar_ts_us: int
     config_rev: int | None
     config: Mapping[str, Any] | None
+    account_alloc_states: Mapping[str, str | None] = field(default_factory=dict)  # None from older gateways
 
 
 @dataclass(frozen=True, slots=True)
@@ -857,6 +858,7 @@ class LiveClientBridge:
             session_guard=dto.session_guard,
             account_modes={k: v.mode for k, v in dto.account_modes.items()},
             account_self_trade={k: v.self_trade for k, v in dto.account_modes.items()},
+            account_alloc_states={k: v.alloc_state for k, v in dto.account_modes.items()},
             daily_actions_limited=dict(dto.daily_actions_limited),
             trading_day=dto.effective_calendar.trading_day,
             is_trading_day=dto.effective_calendar.is_trading_day,

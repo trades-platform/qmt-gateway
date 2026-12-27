@@ -2359,6 +2359,10 @@ button:disabled {
   border-radius: 50%;
   background: var(--status-color);
 }
+.b10-status-detail {
+  max-width: 48ch;
+  overflow-wrap: anywhere;
+}
 .b10-status-ok {
   --status-color: var(--ok);
 }

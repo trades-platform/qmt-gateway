@@ -31,6 +31,7 @@ import socket
 import stat
 import sys
 from typing import Any, Literal
+import unicodedata
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import STRATEGY_ID_RE, GatewayConfig
@@ -48,6 +49,8 @@ CURSOR_RE = re.compile(r"^(\d{1,8}):(\d{1,12})$")
 MAX_SCAN_BYTES = 256 * 1024  # 256 KiB per request / back-scan / lag cap
 MAX_LINES_PER_REQ = 500
 MAX_RESPONSE_BYTES = 1024 * 1024  # 1 MiB hard cap
+MAX_STATUS_BYTES = 64 * 1024
+MAX_REASON_CHARS = 500
 MAX_SSE_GLOBAL = 8
 MAX_SSE_PER_SID = 2
 HB_STALE_US = 35_000_000  # 35s
@@ -342,6 +345,45 @@ def _safe_stat_file(root: Path, sid: str, filename: str) -> tuple[int, int]:
             os.close(fd)
     finally:
         os.close(sid_fd)
+
+
+# ---------------------------------------------------------------------- Exit reason of a finished run
+
+
+def clean_reason(text: str, *, max_chars: int = MAX_REASON_CHARS) -> str:
+    """One bounded line without control, bidi or surrogate characters."""
+    line = " ".join("".join(" " if unicodedata.category(c)[0] == "C" else c for c in text).split())
+    return line if len(line) <= max_chars else line[: max_chars - 1] + "…"
+
+
+def read_exit_reason(
+    log_root: Path,
+    sid: str,
+    *,
+    run_id: str,
+    exit_code: int,
+    redactor: SecretRedactor | None = None,
+) -> str | None:
+    """Reason that run ``run_id`` left in ``status.json``, or ``None``.
+
+    The file is written by the strategy and kept per strategy, not per run: it only counts when it describes this
+    run and this exit code, and its text is untrusted.
+    """
+    try:
+        data, _start, size, _ino = _safe_read_slice(log_root, sid, "status.json", offset=0, max_bytes=MAX_STATUS_BYTES)
+        if size > MAX_STATUS_BYTES:
+            return None
+        doc = json.loads(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if (doc.get("run_id"), doc.get("state"), doc.get("exit_code")) != (run_id, "exited", exit_code):
+        return None
+    reason = doc.get("exit_reason")
+    if not isinstance(reason, str):
+        return None
+    return clean_reason(redactor.redact_text(reason) if redactor is not None else reason) or None
 
 
 # ---------------------------------------------------------------------- Reader class
@@ -777,7 +819,7 @@ class StrategyLogReader:
             return None, "missing"
         try:
             data, _start, _size, _ino = _safe_read_slice(
-                root, sid, "status.json", offset=0, max_bytes=65536, from_end=False
+                root, sid, "status.json", offset=0, max_bytes=MAX_STATUS_BYTES, from_end=False
             )
         except PermissionError:
             return None, "permission_denied"

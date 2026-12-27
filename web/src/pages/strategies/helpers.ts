@@ -7,6 +7,7 @@ import type {
   LogItemView,
   ParamsFieldSchema,
   ParamsSchemaObject,
+  PreflightIssueView,
   RunnerDisabledReason,
   StrategiesListResp,
   StrategyEntriesResp,
@@ -36,9 +37,11 @@ const EXIT_REASON_TEXT: Readonly<Record<string, string>> = {
 };
 
 function exitDetail(s: StrategySummaryView): string | null {
-  // crash_rc_1、exit_3 只是重复退出码
-  const code = s.last_reason && !/^(crash_rc|exit)_-?\d+$/.test(s.last_reason) ? s.last_reason : null;
-  const reason = code ? (EXIT_REASON_TEXT[code] ?? code) : null;
+  // crash_rc_1、exit_3 只是重复退出码；冒号后是策略进程写下的具体原因
+  const [, kind, cause] = /^(crash_loop|(?:crash_rc|exit)_-?\d+)(?::(.*))?$/.exec(s.last_reason ?? "") ?? [];
+  const reason = kind
+    ? [EXIT_REASON_TEXT[kind], cause].filter(Boolean).join("：")
+    : s.last_reason && (EXIT_REASON_TEXT[s.last_reason] ?? s.last_reason);
   return [reason, s.last_exit_code !== null ? `退出码 ${s.last_exit_code}` : null].filter(Boolean).join(" · ") || null;
 }
 
@@ -134,6 +137,28 @@ export function isPendingRestart(s: StrategySummaryView): boolean {
   return s.effective_rev !== null && s.current_rev !== s.effective_rev;
 }
 
+function preflightIssueText(issue: PreflightIssueView): string {
+  const acc = issue.account_id ?? "";
+  switch (issue.code) {
+    case "alloc_not_enabled":
+      return `账户 ${acc} 未启用共享分账，请先在分账页启用`;
+    case "alloc_enable_pending":
+      return `账户 ${acc} 的共享分账正在启用，请等待启用完成`;
+    case "alloc_disable_pending":
+      return `账户 ${acc} 的共享分账正在停用`;
+    case "not_active_owner":
+      return `策略不是账户 ${acc} 的有效分账成员，请先在分账页添加`;
+    case "daily_actions_unlimited":
+      return `账户 ${acc} 的单日报撤上限被设为不限，请修改网关配置 risk.accounts.${acc}.max_daily_actions`;
+    case "env_missing":
+      return `网关进程缺少环境变量 ${issue.name ?? ""}`;
+    case "no_quote_source":
+      return "网关没有配置行情源，请设置 quotes.source_agents";
+    default:
+      return issue.message;
+  }
+}
+
 export function formatStrategyError(err: unknown): string {
   if (err instanceof ApiHttpError) {
     const d = (err.data && typeof err.data === "object" ? err.data : null) as Record<string, unknown> | null;
@@ -142,6 +167,9 @@ export function formatStrategyError(err: unknown): string {
       if (reason === "stale_rev" || reason === "stale_gen") {
         const res = typeof d?.resource === "string" ? ` (${d.resource})` : "";
         return `版本冲突 (409 ${reason}${res})：配置或状态已被其他操作更新，请刷新后重试。`;
+      }
+      if (reason === "preflight_blocked" && Array.isArray(d?.blockers)) {
+        return `无法启动，请先处理：${(d.blockers as PreflightIssueView[]).map(preflightIssueText).join("；")}。`;
       }
       if (reason === "action_in_progress") return "操作冲突 (409 action_in_progress)：该策略已有动作执行中。";
       if (reason === "not_managed") return "操作拒绝 (409 not_managed)：仅托管策略支持此动作。";

@@ -265,9 +265,8 @@ class RiskEngine:
         self.count_buy_to_return_in_daily_buy: bool = config.count_buy_to_return_in_daily_buy
         self.global_blacklist: frozenset[str] = frozenset(s.upper() for s in config.global_cfg.blacklist)
         self._acct_cfg: dict[str, CompiledAccountRisk] = {
-            acc_id: _compile_account_risk(rc) for acc_id, rc in config.accounts.items()
+            acc_id: _compile_account_risk(config.for_account(acc_id)) for acc_id in config.accounts
         }
-        self._default_acct_cfg = _compile_account_risk(AccountRiskConfig())
 
         # Control groups for Rule 6a self-trade interlock: empty config => all accounts share one group
         self._has_explicit_control_groups: bool = bool(config.self_trade.control_groups)
@@ -329,6 +328,12 @@ class RiskEngine:
         day = trading_day if trading_day is not None else self.today
         self.daily_actions = self.repo.load_daily_actions(day)
         self.breaker_counts = self.repo.load_strategy_breakers(day)
+
+    def _account_cfg(self, account_id: str) -> CompiledAccountRisk:
+        rc = self._acct_cfg.get(account_id)
+        if rc is None:
+            rc = self._acct_cfg[account_id] = _compile_account_risk(self.config.for_account(account_id))
+        return rc
 
     def _index_open_side(self, order: Order) -> None:
         uid = order.order_uid
@@ -405,7 +410,7 @@ class RiskEngine:
         """Persist +1 into ``account_daily_actions`` inside caller's UoW (before dispatch to Agent, §6.3)."""
         day = self.today
         new_n = self.repo.increment_daily_action(uow, account_id, day, kind)
-        rc = self._acct_cfg.get(account_id, self._default_acct_cfg)
+        rc = self._account_cfg(account_id)
 
         def _after_state() -> None:
             if self.today == day:
@@ -719,7 +724,7 @@ class RiskEngine:
 
     def check_cancel_rate(self, account_id: str) -> None:
         """Rule 11: cancel rate limit (transient -> raises E_RISK_CANCEL_RATE, never blocked by Kill Switch)."""
-        rc = self._acct_cfg.get(account_id, self._default_acct_cfg)
+        rc = self._account_cfg(account_id)
         now_m = self._clock.mono()
         bucket = self._acct_cancel_buckets.get(account_id)
         if bucket is None:
@@ -742,7 +747,7 @@ class RiskEngine:
         Rules 0-2 raise GatewayError directly (transient, not persisted, never increment breaker).
         Rules 3-10 (+ 6a) return RiskDecision(ok=False, code=...) for persisted REJECTED + ack.
         """
-        rc = self._acct_cfg.get(acct.account_id, self._default_acct_cfg)
+        rc = self._account_cfg(acct.account_id)
 
         # Rule 0a: Trading session guard (enforce or shared account -> E_MARKET_CLOSED 4017, never blocks cancels)
         if self.config.session_guard == "enforce" or self._is_shared_account(acct.account_id):

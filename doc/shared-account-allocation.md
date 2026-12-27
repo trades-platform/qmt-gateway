@@ -60,8 +60,8 @@ risk:
     control_groups: []                  # 空 = 本 Gateway 全部账户同属一组；非空时，未列出的账户各自独立成组
   accounts:
     acc_main:
-      warn_daily_actions: 15000         # 当日申报 + 撤单只告警
-      max_daily_actions: null           # 达上限拒新单；live 启动核验要求显式设置
+      warn_daily_actions: 12000         # 缺省值；当日申报 + 撤单达到后告警
+      max_daily_actions: 15000          # 缺省值；达上限拒新单。null 为不限，实盘策略会拒绝启动
       warn_cancel_ratio_pct: null       # 仅观测告警，阈值由运营与券商确认
 calendar:
   order_windows: ["09:15-11:30", "13:00-15:00"]       # 左闭右开
@@ -76,7 +76,7 @@ calendar:
 |---|---|---|---|
 | 是否共享 | `alloc_accounts.state` | 无记录或 `DISABLED` = 不共享 | `members_version` |
 | 成员（owner） | `alloc_owners` | — | `members_version` |
-| 自成交模式 `self_trade` | `alloc_config_revs` | `reject_any`（可选 `reject_crossable`，禁止 `off`；普通股与两融账户均在 Web「分账设置」中修改） | `config_rev` |
+| 自成交模式 `self_trade` | `alloc_config_revs` | `reject_crossable`（可选 `reject_any`，禁止 `off`；默认值只用于新启用的账户，已保存的设置不变；普通股与两融账户均在 Web「分账设置」中修改） | `config_rev` |
 | `drift_confirm_runs`、`cash_drift_tolerance_e4` | `alloc_config_revs` | 2、500000（¥50） | `config_rev` |
 | `snapshot_refresh_s`、`snapshot_max_age_s` | `alloc_config_revs` | 60、180 | `config_rev` |
 | `workbench` | `alloc_config_revs` | `forbid`（MVP 唯一取值） | `config_rev` |
@@ -451,7 +451,7 @@ flowchart TB
   IN["place_order<br/>cid 幂等检查通过"]
   T1["瞬态门（抛异常，不落库）<br/>接管门 4018 / 时段日历 4017<br/>日报撤 4019 / 共享就绪门"]
   R16["基础风控规则 1 至 6<br/>KillSwitch / 限流 / 黑名单<br/>参考价 / 单笔 / 价笼"]
-  R6A["6a 自成交互锁 4016<br/>RiskEngine 跨账户 control_groups<br/>默认 reject_any"]
+  R6A["6a 自成交互锁 4016<br/>RiskEngine 跨账户 control_groups<br/>默认 reject_crossable"]
   R6BC["6b 分账 + 6c 零股<br/>冻结 4015 / 现金 4013<br/>可卖与零股 4014"]
   R710["规则 7 至 10 + 每策略限额<br/>日买 4008 / 敞口 / 挂单数 4011"]
   OK["单事务落库 SUBMITTING<br/>account_daily_actions 加 1<br/>写零值 posted，再发 Agent"]
@@ -474,10 +474,10 @@ flowchart TB
 1. **接管门**：无有效接管确认或 `takeover_id` 不符 → `E_TAKEOVER_PENDING`（4018）；
 2. **交易时段**（`session_guard="enforce"` 或共享账户）：非交易日、日历未知或不在 `order_windows` → `E_MARKET_CLOSED`（4017）；
 3. **日报撤上限**：达 `max_daily_actions` → `E_RISK_DAILY_ACTIONS`（4019，撤单永不拦截）；
-4. **共享账户就绪门**（`E_ACCOUNT_NOT_READY{reason}`）：`snapshot_stale`（无当前链路代次完整快照或 `req_start_us` 超 `snapshot_max_age_s`）、`account_day_pending`（`account_day != today`）、`owner_retired`、`alloc_enable_pending`、`alloc_disable_pending`；策略正在切换配置时为 `config_switching`（`doc/strategy-runtime.md` §9.4）。`wb_*` 在共享账户下单返回 `E_FORBIDDEN`，在此处检查而不只依赖 Workbench 预检。Gateway 每 `snapshot_refresh_s` 刷新一次快照，连续失败超最大年龄停止放行新单。
+4. **共享账户就绪门**（`E_ACCOUNT_NOT_READY{reason}`）：`snapshot_stale`（无当前链路代次完整快照或 `req_start_us` 超 `snapshot_max_age_s`）、`account_day_pending`（`account_day != today`）、`owner_retired`、`alloc_enable_pending`、`alloc_disable_pending`；实盘策略（托管与 `external_host`）在未启用或已停用分账的账户下单为 `alloc_disabled`；策略正在切换配置时为 `config_switching`（`doc/strategy-runtime.md` §9.4）。`wb_*` 在共享账户下单返回 `E_FORBIDDEN`，在此处检查而不只依赖 Workbench 预检。Gateway 每 `snapshot_refresh_s` 刷新一次快照，连续失败超最大年龄停止放行新单。
 
 ### 6.2 决策检查（持久化 `REJECTED` + ack，插在风控规则 6 之后）
-- **6a 自成交（`E_RISK_SELF_TRADE` 4016）**：反向挂单索引归属 `RiskEngine`，覆盖全部账户全部未终态 Gateway 订单（含 `wb_*`），按「本账户 + 同 `control_group` 其他账户」查重；两账户模式不同时取更严（`off < reject_crossable < reject_any`）；共享账户默认 `reject_any`，非共享账户取 `risk.self_trade.mode`（默认 `off`）；`reject_crossable` 在任一侧市价单或买价 ≥ 卖价时拒绝。外部手工单仅告警。
+- **6a 自成交（`E_RISK_SELF_TRADE` 4016）**：反向挂单索引归属 `RiskEngine`，覆盖全部账户全部未终态 Gateway 订单（含 `wb_*`），按「本账户 + 同 `control_group` 其他账户」查重；两账户模式不同时取更严（`off < reject_crossable < reject_any`）；共享账户默认 `reject_crossable`，非共享账户取 `risk.self_trade.mode`（默认 `off`）；`reject_crossable` 在任一侧市价单或买价 ≥ 卖价时拒绝。外部手工单仅告警。
 - **6b 分账**：命中 `alloc_freeze` → `E_ALLOC_FROZEN`（4015）；BUY 校验 `cash − Σreserve ≥ ref_price*qty + fee`（否则 `E_ALLOC_CASH` 4013）；SELL 校验 `sellable − Σreserve ≥ qty`（否则 `E_ALLOC_QTY` 4014）。
 - **6c 零股校验**（共享账户 SELL）：非整手卖出时，零股部分必须等于**物理账户**该标的全部零股，否则 `E_ALLOC_QTY` 提示先归集。
 - **每策略限额**：`max_daily_buy_notional_e4` 与 `max_open_orders` 按策略跨账户合计（复用 4008、4011）；修改限额、重启与回滚都不重置用量（`doc/strategy-runtime.md` §9.5）。共享账户只接受 `LIMIT` + `BUY`/`SELL`（否则 `E_INVALID_PARAM`）。
@@ -613,7 +613,7 @@ flowchart TB
 
 - **【VERIFY-1】（`mode: paper` 只读阶段核实）**：`get_trading_dates` 盘前是否已含当日；券商回报 `frozen_cash` 是否总有值；大 QMT 每日登录与弹窗行为。
 - **【VERIFY-2】（单成员共享账户小资金实盘核实）**：收市边界与盘后委托的真实成交日；禁撤窗口内撤单的柜台表现；逐笔 `commission` 是否含印花税/过户费；由运营向券商确认报撤阈值与程序化交易报备口径。
-- **三阶段上线**：① B1–B12 合入 → 用只读 `paper` sid 跑满 ≥1 个完整交易日 → ② 单策略小资金 `live`（账户启用共享分账、仅一个成员，显式配置 `max_daily_actions`/`self_trade`/`control_groups`，核对 EOD/备份/告警/清撤/【VERIFY-2】）→ ③ 增加第二个策略（核平挂单 → Web 分配 → 双策略小资金运行，每日核对 `UNASSIGNED`、冻结与未决占用）。任一步出现 `alloc_ledger_mismatch`、无法解释的漂移或未决占用即停步排查。
+- **三阶段上线**：① B1–B12 合入 → 用只读 `paper` sid 跑满 ≥1 个完整交易日 → ② 单策略小资金 `live`（账户启用共享分账、仅一个成员，核对 `max_daily_actions`/`self_trade`/`control_groups`，核对 EOD/备份/告警/清撤/【VERIFY-2】）→ ③ 增加第二个策略（核平挂单 → Web 分配 → 双策略小资金运行，每日核对 `UNASSIGNED`、冻结与未决占用）。任一步出现 `alloc_ledger_mismatch`、无法解释的漂移或未决占用即停步排查。
 - **后置清单**：首批实盘稳定后补齐「策略健康度（队列年龄/回调进度，无人值守前必填）」「代码版本指纹」「多令牌操作人身份」「Linux 外部模式模板」；更长期项（每策略净值曲线、交割单费用 true-up、公司行为数据源、T+0、自检基线、跨主机托管）按退出条件演进。
 
 ---

@@ -255,6 +255,12 @@ class GlobalRiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     blacklist: list[str] = msgspec.field(default_factory=list)
 
 
+# Orders plus cancels per account and day. Exchanges treat 20000 a day as high-frequency trading, and actions outside
+# the gateway are not counted, hence the margin.
+DEFAULT_MAX_DAILY_ACTIONS = 15_000
+DEFAULT_WARN_DAILY_ACTIONS = 12_000
+
+
 class AccountRiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     max_order_qty: int | None = None
     max_order_notional_yuan: str | None = None
@@ -269,8 +275,8 @@ class AccountRiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     min_maintenance_ratio: str | None = None
     require_position_snapshot: bool = False
     blacklist: list[str] = msgspec.field(default_factory=list)
-    warn_daily_actions: int | None = None
-    max_daily_actions: int | None = None
+    warn_daily_actions: int | None = DEFAULT_WARN_DAILY_ACTIONS
+    max_daily_actions: int | None = DEFAULT_MAX_DAILY_ACTIONS  # null: unlimited, live strategies then refuse to start
     warn_cancel_ratio_pct: int | None = None
 
 
@@ -285,6 +291,10 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     session_guard: str = "off"  # "off" | "enforce"
     self_trade: SelfTradeConfig = msgspec.field(default_factory=SelfTradeConfig)
     accounts: dict[str, AccountRiskConfig] = msgspec.field(default_factory=dict)
+
+    def for_account(self, account_id: str) -> AccountRiskConfig:
+        """Effective limits of an account, including one without an entry in ``risk.accounts``."""
+        return self.accounts.get(account_id) or AccountRiskConfig()
 
 
 class CalendarConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

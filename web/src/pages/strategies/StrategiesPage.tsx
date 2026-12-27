@@ -238,7 +238,7 @@ export function StrategiesView({
                     </td>
                     <td>
                       <div className={`b10-status b10-status-${status.tone}`}>{status.label}</div>
-                      {status.detail && <div className="b10-hint mono">{status.detail}</div>}
+                      {status.detail && <div className="b10-hint b10-status-detail mono">{status.detail}</div>}
                       {isManaged && s.connected && <Tag tone="ok">已连接</Tag>}
                       {s.takeover_confirmed && <Tag tone="ok">已接管</Tag>}
                     </td>

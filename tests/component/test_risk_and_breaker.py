@@ -588,6 +588,15 @@ async def test_daily_action_counts_persist_across_restart_and_include_kill_disco
             )
         assert ei.value.code == E_RISK_DAILY_ACTIONS
 
+        # acc_2 has no entry in risk.accounts and is still capped, by the default.
+        app2.risk.daily_actions[("acc_2", "PLACE")] = 15_000
+        with pytest.raises(GatewayError, match="cap reached .15000") as e_def:
+            app2.oms.place_order(
+                _ctx("s1", "acc_2"),
+                _cmd("s1", "p4", "acc_2", "600002.SH", OrderBiz.BUY, PriceType.LIMIT, 100_000, 100),
+            )
+        assert e_def.value.code == E_RISK_DAILY_ACTIONS
+
         # Claim brk-p2 and send DISCONNECT cancel -> NOT blocked by max_daily_actions and counted!
         with UnitOfWork(app2.db) as uow:
             app2.oms.ingest_order(
