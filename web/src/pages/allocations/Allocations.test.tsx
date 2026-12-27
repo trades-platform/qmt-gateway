@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import type { AccountAllocationsResp, AccountFeesResp, AllocOwnerView, AllocPrecheckResp } from "../../api/allocations";
-import { shouldCloseModalOnBackdrop, shouldCloseModalOnKey } from "../../ui/Modal";
+import { shouldCloseModalOnKey } from "../../ui/Modal";
 import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
@@ -698,9 +698,6 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(enHtml).toContain('class="modal-card modal-xl"');
     expect(shouldCloseModalOnKey("Escape", false)).toBe(true);
     expect(shouldCloseModalOnKey("Escape", true)).toBe(false);
-    expect(shouldCloseModalOnBackdrop(true, false)).toBe(true);
-    expect(shouldCloseModalOnBackdrop(true, true)).toBe(false);
-    expect(shouldCloseModalOnBackdrop(false, false)).toBe(false);
 
     const form = tiersViewToForm(defaultFees.tiers);
     form.stock = { commWan: "1.5", minCommYuan: "5", stampWan: "5", xferWan: "0.1" };

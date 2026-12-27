@@ -42,7 +42,7 @@ export function SystemSettingsDialog({
       title="系统设置"
       size="settings"
       busy={busy}
-      // 确认框打开时 ESC / 遮罩表示「继续编辑」，不会误丢修改
+      // 确认框打开时 ESC / ✕ 表示「继续编辑」，不会误丢修改
       onClose={() => (pending !== null ? setPending(null) : request({ to: "close" }))}
     >
       <div className="settings-layout">
