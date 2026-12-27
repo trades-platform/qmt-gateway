@@ -265,6 +265,14 @@ export function reduceSseLogEvent(state: LogViewerState, name: string, payload: 
   return state;
 }
 
+/** 配置值的只读显示。 */
+export function configValueText(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "-";
+  if (typeof v === "boolean") return v ? "是" : "否";
+  if (Array.isArray(v) && v.every((x) => typeof x !== "object" || x === null)) return v.join("、") || "-";
+  return typeof v === "object" ? JSON.stringify(v) : String(v);
+}
+
 /** B10-03: 消费真实后端 describe 响应 `{"strategies": {<entry>: {...}}}`（兼容旧数组格式）。 */
 export function normalizeDescribeEntries(resp: StrategyEntriesResp | null | undefined): StrategyEntrySchema[] {
   if (!resp || typeof resp !== "object") return [];

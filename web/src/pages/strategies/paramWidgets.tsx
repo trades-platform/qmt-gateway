@@ -63,7 +63,7 @@ export function findWidget(key: string, base: ParamsFieldSchema): ParamWidget | 
   return hasEnum(base) ? WIDGET_REGISTRY.select! : null;
 }
 
-const PERIOD_LABELS: Readonly<Record<string, string>> = {
+export const PERIOD_LABELS: Readonly<Record<string, string>> = {
   tick: "逐笔",
   "1m": "1 分钟",
   "5m": "5 分钟",

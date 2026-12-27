@@ -1,4 +1,4 @@
-/* 概览：收益、运行状态、版本、归属，以及不能启动时的原因。 */
+/* 概览：收益、核心参数、资金与持仓、运行状态、版本、归属，以及不能启动时的原因。 */
 
 import type { ReactNode } from "react";
 
@@ -15,6 +15,8 @@ import {
   strategyRowStatus,
 } from "../helpers";
 
+import { AccountHoldings } from "./AccountHoldings";
+import { CoreParamsPanel } from "./CoreParamsPanel";
 import { PnlCards } from "./PnlCards";
 import type { StrategyTabContext } from "./tabs";
 import { useResource } from "./useResource";
@@ -68,7 +70,9 @@ export function OverviewTab({ s }: StrategyTabContext): ReactNode {
   return (
     <>
       <PnlCards sid={s.sid} />
+      <CoreParamsPanel s={s} />
       {canStart && <PreflightPanel s={s} />}
+      <AccountHoldings s={s} />
       <div className="panel">
         <div className="panel-body flush">
           <KvTable

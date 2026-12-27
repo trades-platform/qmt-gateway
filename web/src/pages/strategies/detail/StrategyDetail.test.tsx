@@ -3,10 +3,12 @@ import { act } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { allocationsApi, type AccountAllocationsResp, type AllocPositionView } from "../../../api/allocations";
 import * as strategies from "../../../api/strategies";
 import type {
   PnlDailyRowView,
   StrategiesPnlResp,
+  StrategyConfigDetailResp,
   StrategyPnlDailyResp,
   StrategyPnlView,
   StrategySummaryView,
@@ -138,6 +140,72 @@ function dailyResp(
   };
 }
 
+function configResp(params: Record<string, unknown>, over: Partial<StrategyConfigDetailResp> = {}): StrategyConfigDetailResp {
+  return {
+    sid: "s1",
+    kind: "managed",
+    state: "ACTIVE",
+    current_rev: 2,
+    effective_rev: 1,
+    restorable_rev: 1,
+    action_rev: 1,
+    run_id: null,
+    action: "none",
+    auto_restore: false,
+    auto_restore_version: 1,
+    limits: { max_daily_buy_notional_e4: null, max_open_orders: null, max_consecutive_rejects: null, version: 1 },
+    credential: { state: null, version: null },
+    current_config: { entry: "strategies.sma:Sma", params },
+    effective_config: { entry: "strategies.sma:Sma", params },
+    ...over,
+  };
+}
+
+function position(symbol: string, over: Partial<AllocPositionView> = {}): AllocPositionView {
+  return {
+    symbol,
+    total_qty: 1000,
+    sellable_qty: 600,
+    reserved_sell_qty: 0,
+    free_sellable_qty: 600,
+    cost_e4: 100_000_000, // 总成本 10,000 元，每股 10 元
+    last_px_e4: 105_000,
+    unrealized_pnl_e4: 5_000_000,
+    pnl_stale: false,
+    ...over,
+  };
+}
+
+function allocResp(positions: AllocPositionView[] | null, over: Partial<AccountAllocationsResp> = {}): AccountAllocationsResp {
+  const owner = {
+    state: "ACTIVE" as const,
+    trade_suspended: false,
+    version: 1,
+    cash_e4: 95_000_000,
+    fin_debt_e4: 30_000_000,
+    reserved_cash_e4: 15_000_000,
+    free_cash_e4: 80_000_000,
+    unrealized_pnl_e4: null,
+    pnl_stale: false,
+  };
+  return {
+    account_id: "acc_a",
+    account_type: "STOCK",
+    enabled: positions !== null,
+    state: positions === null ? "DISABLED" : "ACTIVE",
+    owners:
+      positions === null
+        ? []
+        : [
+            { ...owner, owner: "other", cash_e4: 1, free_cash_e4: 1, positions: [position("999999.SH")] },
+            { ...owner, owner: "s1", positions },
+          ],
+    unassigned: null,
+    deficits: [],
+    ...over,
+  };
+}
+
 const SHELL = { health: null, accounts: [], hasToken: true } as unknown as ShellState;
 
 /** 每条已打开的日志流：断开时 signal 会被 abort。 */
@@ -175,6 +243,8 @@ const liveStreams = (): string[] => streams.filter((s) => !s.signal.aborted).map
 beforeEach(() => {
   streams = [];
   vi.spyOn(strategiesApi, "pnl").mockRejectedValue(new Error("no pnl"));
+  vi.spyOn(strategiesApi, "getConfig").mockResolvedValue(configResp({}));
+  vi.spyOn(allocationsApi, "get").mockResolvedValue(allocResp(null));
   vi.spyOn(strategiesApi, "entries").mockResolvedValue({ strategies: {} });
   vi.spyOn(strategiesApi, "status").mockRejectedValue(new Error("no status"));
   vi.spyOn(strategiesApi, "logs").mockImplementation(async (sid) => ({
@@ -362,6 +432,107 @@ describe("策略列表与详情页路由", () => {
     await open("/strategies/s1", [strategy("s1", { mode: "paper" })]);
     expect(dom!.host.textContent).toContain("模拟盘暂不统计收益");
     expect(dom!.host.querySelector(".b10-alloc-tile")).toBeNull();
+  });
+
+  it("概览的核心参数取生效版本，列出标的、primary 参数和周期；标的过多时折叠", async () => {
+    const symbols = Array.from({ length: 12 }, (_, i) => `6000${String(i).padStart(2, "0")}.SH`);
+    vi.spyOn(strategiesApi, "entries").mockResolvedValue({
+      strategies: {
+        "strategies.sma:Sma": {
+          entry: "strategies.sma:Sma",
+          secret_ref_fields: ["token"],
+          params_schema: {
+            properties: {
+              token: { type: "string", title: "密钥", "x-qgw-group": "primary" },
+              step: { type: "integer", title: "网格间距", "x-qgw-group": "primary", "x-qgw-unit": "元" },
+              bar: { type: "string", title: "K 线周期", enum: ["1m", "5m"], default: "5m", "x-qgw-widget": "period" },
+              qty: { type: "integer", title: "单笔股数" },
+              pool: { type: "array", title: "股票池", items: { type: "string" }, "x-qgw-widget": "symbol-list" },
+            },
+          },
+        },
+      },
+    });
+    const getConfig = vi.spyOn(strategiesApi, "getConfig").mockResolvedValue(
+      configResp(
+        { pool: symbols, step: 2, qty: 100, token: "${ENV:T}" },
+        { current_config: { entry: "strategies.sma:Sma", params: { pool: ["000001.SZ"] } } },
+      ),
+    );
+    const shown = (): (string | null)[] => [...dom!.host.querySelectorAll(".sd-params > div")].map((d) => d.textContent);
+    await open("/strategies/s1", [strategy("s1")]);
+    expect(shown()).toEqual([
+      `股票池（12 只）${symbols.slice(0, 10).join("")}展开全部 12 只`,
+      "网格间距2 元",
+      "K 线周期5 分钟",
+    ]);
+    expect(dom!.host.textContent).toContain("核心参数 · rev 1最新 rev 2 待重启生效");
+    await dom!.click(dom!.button("展开全部"));
+    expect(shown()[0]).toContain("600011.SH收起");
+    await dom!.unmount();
+
+    // 没有策略定义时按常用字段名识别
+    const params = { qty: 100, period: "1d", symbol: "600519.SH" };
+    getConfig.mockResolvedValue(configResp({}, { effective_config: { entry: "gone:Gone", params } }));
+    await open("/strategies/s1", [strategy("s1")]);
+    expect(shown()).toEqual(["symbol600519.SH", "period日线"]);
+  });
+
+  it("概览按账户显示本策略的资金与持仓；缺行情时不给残缺合计，未启用分账时给出入口", async () => {
+    const accounts: Record<string, () => Promise<AccountAllocationsResp>> = {
+      // 已清仓的行仍在账本里，不显示
+      stock: async () => allocResp([position("600000.SH"), position("000001.SZ", { total_qty: 0, sellable_qty: 0 })]),
+      credit: async () =>
+        allocResp(
+          [
+            position("600000.SH", { unrealized_pnl_e4: -5_000_000, last_px_e4: 95_000, reserved_sell_qty: 200 }),
+            position("510300.SH", { last_px_e4: null, unrealized_pnl_e4: null, pnl_stale: true }),
+          ],
+          { account_type: "CREDIT" },
+        ),
+      flat: async () => allocResp([]),
+      plain: async () => allocResp(null),
+      down: async () => Promise.reject(new Error("offline")),
+    };
+    vi.spyOn(allocationsApi, "get").mockImplementation((acc) => accounts[acc]!());
+    await open("/strategies/s1", [strategy("s1", { allowed_accounts: Object.keys(accounts) })]);
+    const panels = Object.fromEntries(
+      [...dom!.host.querySelectorAll<HTMLElement>(".panel")]
+        .filter((p) => p.querySelector(".title")?.textContent === "资金与持仓")
+        .map((p) => [p.querySelector(".panel-head .mono")!.textContent, p]),
+    ) as Record<string, HTMLElement>;
+    const tiles = (acc: string): (string | null)[] =>
+      [...panels[acc]!.querySelectorAll(".b10-alloc-tile")].map((t) => t.textContent);
+    const rows = (acc: string): (string | null)[][] =>
+      [...panels[acc]!.querySelectorAll("tbody tr")].map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent));
+
+    // 权益 9,500 + 10,500；其他策略的持仓不计入
+    expect(tiles("stock")).toEqual([
+      "可用资金（元）8,000.00",
+      "冻结资金（元）1,500.00未成交买单占用",
+      "持仓总市值（元）10,500.00",
+      "策略总权益（元）20,000.00现金 + 市值",
+      "仓位占比52.50%市值 / 总权益",
+    ]);
+    expect(rows("stock")).toEqual([["600000.SH", "1,000", "600", "10.000", "10.50", "10,500.00", "+500.00"]]);
+    expect(panels.stock!.querySelector("tbody .tone-up")?.textContent).toBe("+500.00");
+
+    expect(tiles("credit").slice(2)).toEqual([
+      "持仓总市值（元）—无法计价：510300.SH",
+      "策略总权益（元）—额度 + 市值，不是净资产",
+      "仓位占比—市值 / 总权益",
+      "融资负债（元）3,000.00本金，不含利息",
+    ]);
+    expect(rows("credit")).toEqual([
+      ["510300.SH", "1,000", "600", "10.000", "—缺行情", "—", "—"],
+      ["600000.SH", "1,000", "600卖单占用 200", "10.000", "9.50", "9,500.00", "-500.00"],
+    ]);
+    expect(panels.credit!.querySelector("tbody .tone-down")?.textContent).toBe("-500.00");
+
+    expect(panels.flat!.textContent).toContain("当前空仓");
+    expect(panels.plain!.textContent).toContain("未启用共享分账，无法按策略归属独立资金与持仓");
+    expect(panels.plain!.querySelector('a[href="/allocations"]')).not.toBeNull();
+    expect(panels.down!.textContent).toContain("读取失败，将自动重试：offline");
   });
 
   it("收益序列补上未收盘的今日；合计不受中间缺数影响，首尾缺数才不给数", () => {
