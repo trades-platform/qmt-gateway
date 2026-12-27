@@ -1,6 +1,6 @@
 /* 策略在各授权账户内的资金与持仓，取自共享分账账本。每个账户单独加载，一个出错不影响其他账户。 */
 
-import { useEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import { allocationsApi, type AccountAllocationsResp, type AllocOwnerView } from "../../../api/allocations";
@@ -11,7 +11,7 @@ import { pnlAmount } from "../pnl";
 
 import { heldPositions, summarizeFunds, unitCostE4 } from "./holdings";
 import type { StrategyTabContext } from "./tabs";
-import { useResource } from "./useResource";
+import { useAutoReload, useResource } from "./useResource";
 
 const REFRESH_MS = 10_000;
 
@@ -119,15 +119,9 @@ function AccountBody({ s, data }: StrategyTabContext & { data: AccountAllocation
 }
 
 function AccountPanel({ s, account }: StrategyTabContext & { account: string }): ReactNode {
-  const { data, error, loading, reload } = useResource((signal) => allocationsApi.get(account, signal), "");
-  useEffect(() => {
-    // 上一次返回后才计时，慢请求不会被下一次刷新打断
-    if (loading) return;
-    const t = window.setInterval(() => {
-      if (!document.hidden) reload();
-    }, REFRESH_MS);
-    return () => window.clearInterval(t);
-  }, [loading, reload]);
+  const res = useResource((signal) => allocationsApi.get(account, signal), "");
+  useAutoReload(res, REFRESH_MS);
+  const { data, error } = res;
   const owner = data?.owners.find((o) => o.owner === s.sid);
   return (
     <div className="panel">

@@ -52,6 +52,7 @@ textarea {
 input[type="text"],
 input[type="password"],
 input[type="number"],
+input[type="date"],
 select {
   background: var(--bg);
   border: 1px solid var(--line);
@@ -2512,6 +2513,13 @@ button:disabled {
 .b10-alloc-tiles.sd-funds {
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   margin-bottom: 0;
+}
+.sd-reason {
+  max-width: 36ch;
+  overflow-wrap: anywhere;
+}
+input[type="date"] {
+  color-scheme: dark;
 }
 .sd-params {
   display: flex;

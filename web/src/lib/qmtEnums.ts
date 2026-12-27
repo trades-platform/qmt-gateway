@@ -141,6 +141,43 @@ export const ORDER_STATE: EnumTable = {
   EXPIRED: { label: "已过期", tone: "muted" },
 };
 
+/** 领域委托业务（enums.OrderBiz）。 */
+export const ORDER_BIZ: EnumTable = {
+  BUY: { label: "买入", tone: "up" },
+  SELL: { label: "卖出", tone: "down" },
+  COLLATERAL_BUY: { label: "担保品买入", tone: "up" },
+  COLLATERAL_SELL: { label: "担保品卖出", tone: "down" },
+  MARGIN_BUY: { label: "融资买入", tone: "up" },
+  SHORT_SELL: { label: "融券卖出", tone: "down" },
+  SELL_TO_REPAY: { label: "卖券还款", tone: "down" },
+  BUY_TO_RETURN: { label: "买券还券", tone: "up" },
+  RETURN_STOCK: { label: "直接还券", tone: "muted" },
+  DIRECT_REPAY: { label: "直接还款", tone: "muted" },
+};
+
+/** 领域报价方式（enums.PriceType）。 */
+export const PRICE_TYPE: EnumTable = {
+  LIMIT: { label: "限价", tone: "muted" },
+  LATEST: { label: "最新价", tone: "muted" },
+  SH_BEST5_IOC: { label: "五档即成剩撤", tone: "muted" },
+  SH_BEST5_TO_LIMIT: { label: "五档即成剩转限价", tone: "muted" },
+  COUNTER_BEST: { label: "对手方最优", tone: "muted" },
+  OWN_BEST: { label: "本方最优", tone: "muted" },
+  SZ_IOC: { label: "即成剩撤", tone: "muted" },
+  SZ_BEST5_IOC: { label: "五档即成剩撤", tone: "muted" },
+  SZ_FOK: { label: "全额成交或撤销", tone: "muted" },
+};
+
+/** 撤单进度（enums.CancelState）。 */
+export const CANCEL_STATE: EnumTable = {
+  NONE: { label: "未撤单", tone: "muted" },
+  DEFERRED: { label: "撤单待发送", tone: "warn" },
+  SENT: { label: "撤单已发送", tone: "accent" },
+  ACCEPTED: { label: "撤单已受理", tone: "accent" },
+  FAILED: { label: "撤单失败", tone: "danger" },
+  DONE: { label: "撤单完成", tone: "ok" },
+};
+
 /** Agent DispatchJournal 状态（constants.py JOURNAL_*）。 */
 export const JOURNAL_STATE: EnumTable = {
   RECEIVED: { label: "已接收", tone: "muted" },

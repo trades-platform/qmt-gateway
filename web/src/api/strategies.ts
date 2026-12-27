@@ -172,6 +172,85 @@ export interface StrategyPnlDailyResp {
   notes: { code: string; text: string }[];
 }
 
+/** 委托快照；值为空的可选字段不会出现在响应里。 */
+export interface StrategyOrderView {
+  order_uid: number;
+  account_id: string;
+  symbol: string;
+  biz: string;
+  side: "BUY" | "SELL" | "NONE";
+  price_type: string;
+  price_e4: number;
+  protect_price_e4?: number;
+  qty: number;
+  /** 仅直接还款：委托金额 */
+  amount_e4?: number;
+  state: string;
+  cancel_state: string;
+  filled_qty: number;
+  filled_amount_e4: number;
+  avg_price_e4?: number;
+  broker_order_id?: string;
+  reject_code?: string;
+  reject_msg?: string;
+  created_us: number;
+  updated_us: number;
+}
+
+export interface StrategyTradeView {
+  trade_uid: number;
+  order_uid?: number;
+  account_id: string;
+  symbol: string;
+  trading_day: string;
+  side?: "BUY" | "SELL" | "NONE";
+  biz?: string;
+  price_e4: number;
+  qty: number;
+  amount_e4: number;
+  /** 券商没有回报时缺省 */
+  commission_e4?: number;
+  broker_trade_id: string;
+  trade_time?: string;
+  recv_us: number;
+}
+
+export interface StrategyPageResp<T> {
+  sid: string;
+  /** 只查活跃挂单且未指定日期时为 null（不限日期） */
+  trading_day: string | null;
+  /** 最新的在前 */
+  items: T[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface StrategyRowsQuery {
+  /** YYYYMMDD，省略为今日 */
+  trading_day?: string;
+  account_id?: string;
+  /** 最大 500 */
+  limit?: number;
+  offset?: number;
+}
+
+function strategyRows<T>(
+  sid: string,
+  kind: "orders" | "trades",
+  query: StrategyRowsQuery & { active_only?: boolean },
+  signal?: AbortSignal,
+): Promise<StrategyPageResp<T>> {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== "") q.set(k, String(v));
+  return request<StrategyPageResp<T>>(
+    "GET",
+    `/strategies/${encodeURIComponent(sid)}/${kind}?${q.toString()}`,
+    undefined,
+    signal,
+  ).then((r) => r.data);
+}
+
 export interface StrategyFullStatusResp extends StrategySummaryView {
   status_file: Record<string, unknown> | null;
   derived_state: string;
@@ -379,6 +458,11 @@ export const strategiesApi = {
     request<StrategyFullStatusResp>("GET", `/strategies/${encodeURIComponent(sid)}/status`, undefined, signal).then(
       (r) => r.data,
     ),
+  /** `active_only` 且不指定日期时，包含以前交易日未了结的委托 */
+  orders: (sid: string, query: StrategyRowsQuery & { active_only?: boolean } = {}, signal?: AbortSignal) =>
+    strategyRows<StrategyOrderView>(sid, "orders", query, signal),
+  trades: (sid: string, query: StrategyRowsQuery = {}, signal?: AbortSignal) =>
+    strategyRows<StrategyTradeView>(sid, "trades", query, signal),
   pnl: (signal?: AbortSignal) =>
     request<StrategiesPnlResp>("GET", "/strategies/pnl", undefined, signal).then((r) => r.data),
   /** 日期为 YYYYMMDD，省略时取近一年 */

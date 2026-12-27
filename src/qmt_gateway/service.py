@@ -8,7 +8,7 @@ import json
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from qmt_gateway.app import GatewayApp
@@ -73,6 +73,7 @@ from qmt_gateway.core.event_bus import (
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
+from qmt_gateway.core.pnl_service import check_day
 from qmt_gateway.core.live_preflight import daily_actions_limited, effective_session_guard, self_trade_guarded
 from qmt_gateway.core.ops_journal import OpsJournal as OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_logs import LogDirection, LogStream
@@ -213,6 +214,18 @@ class Health:
     agents_total: int
     unknown_orders: int
     recent_alerts: list[AlertRecord]
+
+
+def _strategy_page(sid: str, day: str | None, rows: Sequence[Any], *, limit: int, offset: int) -> dict[str, Any]:
+    """One page; ``rows`` holds one extra row when there are more."""
+    return {
+        "sid": sid,
+        "trading_day": day,
+        "items": list(rows[:limit]),
+        "limit": limit,
+        "offset": offset,
+        "has_more": len(rows) > limit,
+    }
 
 
 class GatewayService:
@@ -516,6 +529,65 @@ class GatewayService:
         account_id: str | None = None,
     ) -> dict[str, Any]:
         return self._app.pnl.daily(sid, from_day=from_day, to_day=to_day, account_id=account_id)
+
+    def _known_strategy(self, sid: str) -> None:
+        if sid not in self._app.strategy_registry.generation.strategies:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
+
+    async def strategy_orders(
+        self,
+        ctx: CallerContext,
+        sid: str,
+        *,
+        trading_day: str | None = None,
+        active_only: bool = False,
+        account_id: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Orders of one strategy, newest first; ``trading_day`` defaults to today.
+
+        ``active_only`` without a day covers every day, so an order left open earlier is never hidden. It reads the
+        in-memory book: finding open orders in SQL would walk the strategy's whole history on every poll.
+        """
+        self._known_strategy(sid)
+        day = check_day(trading_day, "trading_day")
+        if active_only:
+            rows = [
+                o.snapshot()
+                for o in self._app.oms.open_orders_of(sid)
+                if (day is None or o.trading_day == day) and (account_id is None or o.account_id == account_id)
+            ][offset : offset + limit + 1]
+        else:
+            day = day or self._app.clock.trading_day()
+            rows = await self.query_orders(
+                ctx,
+                OrderQuery(account_id=account_id, strategy_id=sid, trading_day=day, limit=limit + 1, offset=offset),
+            )
+        return _strategy_page(sid, day, rows, limit=limit, offset=offset)
+
+    async def strategy_trades(
+        self,
+        ctx: CallerContext,
+        sid: str,
+        *,
+        trading_day: str | None = None,
+        account_id: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Trades of one strategy on one day (default today), newest first."""
+        self._known_strategy(sid)
+        day = check_day(trading_day, "trading_day") or self._app.clock.trading_day()
+        if account_id is None and ctx.allowed_accounts is None:
+            # Trades are indexed by account and day. Without accounts SQLite walks every order the strategy ever
+            # placed. The table keeps removed accounts, so naming them all hides nothing.
+            rows = self._app.db.conn.execute("SELECT account_id FROM accounts")
+            ctx = replace(ctx, allowed_accounts=frozenset(str(r[0]) for r in rows))
+        trades = await self.query_trades(
+            ctx, TradeQuery(account_id=account_id, strategy_id=sid, trading_day=day, limit=limit + 1, offset=offset)
+        )
+        return _strategy_page(sid, day, trades, limit=limit, offset=offset)
 
     def list_cancel_jobs(self, *, limit: int = 100) -> list[dict[str, Any]]:
         eff_limit = max(1, min(limit, 500))

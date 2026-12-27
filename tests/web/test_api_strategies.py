@@ -17,7 +17,9 @@ from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
 from qmt_gateway.core.strategy_registry import StrategyRevConfig  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
+from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
+from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 import json
 import os
 import stat
@@ -812,5 +814,111 @@ async def test_immediate_disconnect_never_leaks_sse_slots(tmp_path: Path) -> Non
         await ninth.aclose()  # type: ignore[attr-defined]
         assert svc._app.strategy_logs._sse_global == 0
         _ = app
+    finally:
+        await svc.stop(0.2)
+
+
+async def test_strategy_orders_and_trades_are_isolated_paged_and_read_only(tmp_path: Path) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        for sid in ("s1", "s2"):
+            _seed_strategy(svc, sid)
+        db = svc._app.db
+        # (strategy, account, day, state); order_uid follows this order.
+        orders = [
+            ("s1", "acc_a", "20261221", "ACCEPTED"),  # left open since yesterday
+            ("s1", "acc_a", "20261221", "FILLED"),
+            ("s1", "acc_a", "20261222", "FILLED"),
+            ("s1", "acc_b", "20261222", "REJECTED"),
+            ("s1", "acc_b", "20261222", "PARTIALLY_FILLED"),
+            ("s2", "acc_a", "20261222", "ACCEPTED"),
+        ]
+        with UnitOfWork(db) as uow:
+            for uid, (sid, acc, day, state) in enumerate(orders, start=1):
+                uow.execute(
+                    "INSERT INTO orders(order_uid, strategy_id, client_order_id, account_id, account_type, "
+                    "trading_day, exchange, symbol, biz, risk_class, side, price_type, price_e4, qty, op_type, "
+                    "order_type, pr_type, broker_tag, req_fingerprint, state, state_source, cancel_state, version, "
+                    "agent_id, reject_msg, created_us, updated_us) "
+                    "VALUES(?,?,?,?,'STOCK',?,'SH','600000.SH','BUY','OPEN_LONG','BUY','LIMIT',"
+                    "100000,100,23,1101,5,?,'fp',?,'BROKER','NONE',1,'htsc-01',?,1,1)",
+                    (uid, sid, f"c{uid}", acc, day, f"Q{uid}", state, "no funds" if state == "REJECTED" else None),
+                )
+            for uid in (2, 3, 5, 6):
+                _sid, acc, day, _state = orders[uid - 1]
+                uow.execute(
+                    "INSERT INTO trades(trade_uid, account_id, trading_day, exchange, broker_trade_id, "
+                    "broker_order_id, order_uid, link_state, symbol, side, biz, price_e4, qty, amount_e4, "
+                    "commission_e4, trade_time, source, recv_us) "
+                    "VALUES(?,?,?,'SH',?,?,?,'LINKED','600000.SH','BUY','BUY',100000,100,10000000,"
+                    "NULL,'100000','CALLBACK',1)",
+                    (uid, acc, day, f"T{uid}", f"B{uid}", uid),
+                )
+        svc._app.oms.load_from_db()
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+
+                async def get(path: str) -> dict[str, Any]:
+                    r = await client.get(f"/api/v1/strategies/{path}", headers=_headers())
+                    assert r.status_code == 200, (path, r.text)
+                    assert r.headers["cache-control"] == "no-store"
+                    return dict(r.json())
+
+                async def uids(path: str, key: str = "order_uid") -> list[int]:
+                    return [it[key] for it in (await get(path))["items"]]
+
+                today = await get("s1/orders")
+                assert today["trading_day"] == "20261222"
+                assert [(it["order_uid"], it["state"]) for it in today["items"]] == [
+                    (5, "PARTIALLY_FILLED"),
+                    (4, "REJECTED"),
+                    (3, "FILLED"),
+                ]
+                assert today["items"][1]["reject_msg"] == "no funds"
+                assert await uids("s1/orders?trading_day=20261221") == [2, 1]
+                assert await uids("s1/orders?account_id=acc_a") == [3]
+                # Without a day, open orders of earlier days are included.
+                assert await uids("s1/orders?active_only=true") == [5, 1]
+                assert await uids("s1/orders?active_only=true&trading_day=20261222") == [5]
+                assert await uids("s1/orders?active_only=true&account_id=acc_a") == [1]
+
+                assert await uids("s1/trades", "trade_uid") == [5, 3]
+                assert await uids("s1/trades?trading_day=20261221", "trade_uid") == [2]
+                assert await uids("s1/trades?account_id=acc_b", "trade_uid") == [5]
+                assert await uids("s2/trades", "trade_uid") == [6]
+
+                for kind in ("orders", "orders?active_only=true", "trades"):
+                    sep = "&" if "?" in kind else "?"
+                    first = await get(f"s1/{kind}{sep}limit=1")
+                    second = await get(f"s1/{kind}{sep}limit=1&offset=1")
+                    assert first["has_more"] is True and len(first["items"]) == 1, kind
+                    assert first["items"] != second["items"], kind
+                assert (await get("s1/trades?limit=1&offset=1"))["has_more"] is False
+
+                for kind in ("orders", "trades"):
+                    r404 = await client.get(f"/api/v1/strategies/nope/{kind}", headers=_headers())
+                    assert r404.status_code == 404
+                    for bad, field in (
+                        ("trading_day=2026-12-22", "trading_day"),
+                        ("trading_day=20261322", "trading_day"),
+                        ("limit=501", "limit"),
+                        ("limit=0", "limit"),
+                        ("offset=-1", "offset"),
+                    ):
+                        r = await client.get(f"/api/v1/strategies/s1/{kind}?{bad}", headers=_headers())
+                        assert (r.status_code, r.json()["error"]["data"]) == (422, {"field": field}), (kind, bad)
+                r_bool = await client.get("/api/v1/strategies/s1/orders?active_only=maybe", headers=_headers())
+                assert r_bool.status_code == 422
+
+        # The page is polled on the thread that places orders: neither query may walk the strategy's whole history.
+        seen: list[str] = []
+        db.conn.set_trace_callback(seen.append)
+        await svc.strategy_orders(WORKBENCH_CALLER, "s1", active_only=True)
+        assert seen == []
+        await svc.strategy_trades(WORKBENCH_CALLER, "s1")
+        db.conn.set_trace_callback(None)
+        plan = [str(r[3]) for r in db.conn.execute("EXPLAIN QUERY PLAN " + seen[-1])]
+        assert any("ux_trades_key (account_id=? AND trading_day=?)" in step for step in plan), plan
     finally:
         await svc.stop(0.2)
