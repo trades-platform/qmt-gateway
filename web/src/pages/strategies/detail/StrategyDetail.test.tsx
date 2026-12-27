@@ -185,6 +185,7 @@ beforeEach(() => {
     prev_cursor: null,
     has_more: false,
     truncated: false,
+    available_days: [],
   }));
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     streams.push({ url, signal: init.signal! });
@@ -260,6 +261,61 @@ describe("策略列表与详情页路由", () => {
     await open("/strategies/old?tab=logs", [strategy("old", { state: "ARCHIVED", proc_state: "STOPPED" })]);
     expect(dom!.host.textContent).toContain("line of old");
     expect(liveStreams()).toEqual([]);
+  });
+
+  it("按天看日志：历史日期不跟随，今天和全部日期恢复跟随，跨零点不混入新一天", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-12-27T00:30:00+08:00") });
+    try {
+      const logs = vi.spyOn(strategiesApi, "logs").mockImplementation(async (sid, opts) => ({
+        sid,
+        stream: "app",
+        items: opts?.day === "20261225" ? [] : [{ msg: `day ${opts?.day ?? "all"}`, cursor: "1:1" }],
+        next_cursor: "1:1",
+        prev_cursor: null,
+        has_more: false,
+        truncated: false,
+        available_days: ["20261227", "20261225"],
+      }));
+      let push: (text: string) => void = () => undefined;
+      vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+        streams.push({ url, signal: init.signal! });
+        const body = new ReadableStream<Uint8Array>({
+          start: (c) => {
+            push = (text) => c.enqueue(new TextEncoder().encode(text));
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      });
+      await open("/strategies/s1?tab=logs", [strategy("s1")]);
+      const picker = dom!.find<HTMLSelectElement>('select[aria-label="日志日期"]');
+      const pick = async (day: string): Promise<void> => {
+        await dom!.change(picker, day);
+        await settle();
+      };
+      expect([...picker.options].map((o) => o.textContent)).toEqual(["全部日期", "2026-12-27", "2026-12-25"]);
+      expect(logs.mock.lastCall?.[1]?.day).toBeNull();
+      expect(liveStreams()).toHaveLength(1);
+
+      await pick("20261225");
+      expect(logs.mock.lastCall?.[1]?.day).toBe("20261225");
+      expect(liveStreams()).toEqual([]);
+      expect(dom!.button("开启跟随").disabled).toBe(true);
+      expect(dom!.find("pre").textContent).toBe("2026-12-25 没有符合条件的日志");
+
+      await pick("");
+      expect(liveStreams()).toHaveLength(1);
+      await pick("20261227");
+      expect(liveStreams()).toHaveLength(1);
+
+      const line = (msg: string, at: string): string =>
+        `event: log\ndata: ${JSON.stringify({ msg, ts_us: Date.parse(at) * 1000, cursor: "1:9" })}\n\n`;
+      push(line("late", "2026-12-27T23:59:59+08:00") + line("next day", "2026-12-28T00:00:00+08:00"));
+      await settle();
+      expect(dom!.find("pre").textContent).toBe("day 20261227late");
+      expect(liveStreams()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("未知标签显示概览；加载完仍找不到策略时说明并可返回，不自动跳走", async () => {

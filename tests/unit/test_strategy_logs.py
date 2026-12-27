@@ -141,6 +141,90 @@ async def test_pagination_rollover_partial_line_redaction_and_backscan_cap(tmp_p
         await app.stop(0.2)
 
 
+def _cn_us(day: int, hour: int, minute: int = 0, second: int = 0) -> int:
+    tz = datetime.timezone(datetime.timedelta(hours=8))
+    return int(datetime.datetime(2026, 12, day, hour, minute, second, tzinfo=tz).timestamp() * 1_000_000)
+
+
+async def test_day_filter_uses_line_time_not_segment_numbers(tmp_path: Path) -> None:
+    app, log_root = _make_app(tmp_path)
+    logs = app.strategy_logs
+    try:
+        assert (await logs.read_logs("s1")).available_days == []
+        sdir = log_root / "s1"
+        sdir.mkdir()
+        # Segments roll over by size and restart: 22 and 24 span two files, 23 has no lines, one file spans days.
+        days = {
+            1: [21] * 900 + [22] * 700,
+            2: [22] * 300 + [24] * 5,
+            3: [24] * 600,
+        }
+        want: dict[int, list[str]] = {21: [], 22: [], 24: []}
+        n = 0
+        for seg, stamps in days.items():
+            lines = []
+            for d in stamps:
+                n += 1
+                # Both edges of the Beijing day; in UTC the early lines still belong to the day before.
+                first, last = d not in stamps[: len(lines)], len(lines) + 1 == stamps.index(d) + stamps.count(d)
+                ts = _cn_us(d, 0) if first else _cn_us(d, 23, 59, 59) if last else _cn_us(d, 12)
+                level = "ERROR" if n % 100 == 0 else "INFO"
+                lines.append(json.dumps({"ts_us": ts, "level": level, "msg": f"m{n} " + "x" * (n % 7) * 40}))
+                want[d].append(f"m{n}")
+            (sdir / f"app-{seg:08d}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        async def read_all(day: str, direction: str) -> list[str]:
+            got: list[str] = []
+            cursor = None
+            for _ in range(100):
+                p = await logs.read_logs("s1", day=day, direction=direction, cursor=cursor, limit=170)  # type: ignore[arg-type]
+                names = [it["msg"].split()[0] for it in p.items]
+                got = got + names if direction == "forward" else names + got
+                cursor = p.next_cursor if direction == "forward" else p.prev_cursor
+                if not p.has_more:
+                    return got
+            raise AssertionError("paging did not end")
+
+        for d, names in want.items():
+            for direction in ("forward", "backward"):
+                assert await read_all(f"202612{d}", direction) == names, (d, direction)
+
+        page = await logs.read_logs("s1", day="20261222", level="ERROR", limit=500)
+        assert [it["msg"].split()[0] for it in page.items] == [f"m{i}" for i in range(1000, 1901, 100)]
+        assert page.available_days == ["20261224", "20261222", "20261221"]
+
+        # A day without lines is empty instead of falling back to its neighbours.
+        gap = await logs.read_logs("s1", day="20261223")
+        assert (gap.items, gap.next_cursor, gap.has_more) == ([], None, False)
+        assert gap.available_days == ["20261224", "20261222", "20261221"]
+        # Without a day, paging still crosses days.
+        both = await logs.read_logs("s1", limit=500, cursor="2:0", direction="forward")
+        assert {it["msg"].split()[0] for it in both.items} >= {want[22][-1], want[24][0]}
+
+        # A growing file is indexed again.
+        with open(sdir / "app-00000003.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts_us": _cn_us(25, 0, 1), "level": "INFO", "msg": "next"}) + "\n")
+        grown = await logs.read_logs("s1", day="20261225")
+        assert [it["msg"] for it in grown.items] == ["next"]
+        assert grown.available_days[0] == "20261225"
+
+        for bad in ("", "2026-12-22", "2026122", "20261322", "２０２６１２２２", "20261222\n"):
+            with pytest.raises(GatewayError) as ei:
+                await logs.read_logs("s1", day=bad)
+            assert ei.value.code == E_INVALID_PARAM, bad
+
+        # stderr lines carry no time: the whole file counts for the day it was last written.
+        for seq, d in ((1, 21), (2, 22), (3, 22)):
+            err = sdir / f"stderr-{seq:08d}.log"
+            err.write_text(f"run {seq}\n" if seq != 3 else "", encoding="utf-8")
+            os.utime(err, (_cn_us(d, 1) / 1e6, _cn_us(d, 1) / 1e6))
+        err_page = await logs.read_logs("s1", stream="stderr", day="20261221")
+        assert [it["msg"] for it in err_page.items] == ["run 1"]
+        assert err_page.available_days == ["20261222", "20261221"]
+    finally:
+        await app.stop(0.2)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink & FIFO test")
 async def test_symlink_fifo_traversal_and_permission_denied(tmp_path: Path) -> None:
     app, log_root = _make_app(tmp_path)

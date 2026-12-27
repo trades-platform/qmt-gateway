@@ -10,6 +10,9 @@ Invariants:
   ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` + ``stat.S_ISREG`` (eliminates TOCTOU symlinks and FIFO hangs).
 - Windows checks ``FILE_ATTRIBUTE_REPARSE_POINT == 0`` on every path segment + ``realpath`` containment + ``S_ISREG``.
 - Two-layer secret redaction via Gateway ``SecretRedactor`` (incl. ``QGW_WEB_TOKEN`` configured by ``web/__main__.py``).
+- Segment numbers are sequence numbers, not dates: a segment may span days and a day may span segments. Days come
+  from each app line's ``ts_us`` (binary search, never a full scan); stderr has no timestamps, so a whole file
+  counts for the day it was last written.
 - Forward-reads ONLY complete ``\\n``-terminated lines; backward scans capped at 256 KiB / 500 lines; response <= 1 MiB.
 - SSE capped at 8 global / 2 per-sid (``429 E_BUSY``); slots released in ``try/finally``; ``begin_shutdown()``
   immediately wakes every SSE stream to emit ``event: end {reason: "server_stop"}``.
@@ -18,9 +21,10 @@ Invariants:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+import datetime
 import errno
 import json
 import logging
@@ -45,6 +49,7 @@ log = logging.getLogger("qmt_gateway.core.strategy_logs")
 APP_SEG_RE = re.compile(r"^app-(\d{8})\.jsonl$")
 STDERR_SEG_RE = re.compile(r"^stderr-(\d{8})\.log$")
 CURSOR_RE = re.compile(r"^(\d{1,8}):(\d{1,12})$")
+DAY_RE = re.compile(r"[0-9]{8}")
 
 MAX_SCAN_BYTES = 256 * 1024  # 256 KiB per request / back-scan / lag cap
 MAX_LINES_PER_REQ = 500
@@ -56,6 +61,11 @@ MAX_SSE_PER_SID = 2
 HB_STALE_US = 35_000_000  # 35s
 SSE_POLL_INTERVAL_S = 1.0
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+_DAY_US = 86_400_000_000
+_MAX_TS_US = 4_000_000_000_000_000  # year 2096; larger values are not microseconds
+_PROBE_BYTES = 32 * 1024  # two lines of the longest length the writer produces, so one is always complete
+_MAX_DAY_INDEXES = 256
 
 LogStream = Literal["app", "stderr"]
 LogDirection = Literal["backward", "forward"]
@@ -100,6 +110,7 @@ class LogPage:
     prev_cursor: str | None
     has_more: bool
     truncated: bool
+    available_days: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +121,7 @@ class LogPage:
             "prev_cursor": self.prev_cursor,
             "has_more": self.has_more,
             "truncated": self.truncated,
+            "available_days": self.available_days,
         }
 
 
@@ -124,6 +136,31 @@ def parse_cursor(cursor: str | None) -> tuple[int, int] | None:
             data={"field": "cursor"},
         )
     return int(m.group(1)), int(m.group(2))
+
+
+def parse_day(day: str | None) -> str | None:
+    if day is None:
+        return None
+    try:
+        if DAY_RE.fullmatch(day) is None:
+            raise ValueError(day)
+        datetime.date(int(day[:4]), int(day[4:6]), int(day[6:]))
+    except ValueError:
+        raise GatewayError(E_INVALID_PARAM, f"invalid day {day!r}; expected YYYYMMDD", data={"field": "day"}) from None
+    return day
+
+
+def _cn_day(ts_us: int) -> str:
+    return datetime.datetime.fromtimestamp(ts_us // 1_000_000, _CN_TZ).strftime("%Y%m%d")
+
+
+def _line_ts_us(raw: bytes) -> int | None:
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    ts = obj.get("ts_us") if isinstance(obj, dict) else None
+    return ts if type(ts) is int and 0 <= ts <= _MAX_TS_US else None
 
 
 def _is_valid_filename(name: str, *, allow_status: bool = False) -> bool:
@@ -326,8 +363,8 @@ def _safe_read_slice(
         os.close(sid_fd)
 
 
-def _safe_stat_file(root: Path, sid: str, filename: str) -> tuple[int, int]:
-    """Return ``(size, inode)`` for a validated regular file, refusing symlinks/FIFOs."""
+def _safe_stat(root: Path, sid: str, filename: str) -> os.stat_result:
+    """Stat a validated regular file, refusing symlinks/FIFOs."""
     if not _is_valid_filename(filename, allow_status=True):
         raise FileNotFoundError(filename)
     if sys.platform == "win32":
@@ -335,16 +372,73 @@ def _safe_stat_file(root: Path, sid: str, filename: str) -> tuple[int, int]:
         st = os.lstat(fpath)
         if not stat.S_ISREG(st.st_mode):
             raise FileNotFoundError(filename)
-        return int(st.st_size), int(st.st_ino)
+        return st
     sid_fd = _open_safe_dir_fd_posix(root, sid)
     try:
         fd, st = _open_safe_file_posix(sid_fd, filename)
-        try:
-            return int(st.st_size), int(st.st_ino)
-        finally:
-            os.close(fd)
+        os.close(fd)
+        return st
     finally:
         os.close(sid_fd)
+
+
+def _safe_stat_file(root: Path, sid: str, filename: str) -> tuple[int, int]:
+    """Return ``(size, inode)`` for a validated regular file."""
+    st = _safe_stat(root, sid, filename)
+    return int(st.st_size), int(st.st_ino)
+
+
+def _first_line_from(
+    root: Path, sid: str, filename: str, offset: int, end: int, *, since_us: int = 0, max_bytes: int = MAX_SCAN_BYTES
+) -> tuple[int, int] | None:
+    """``(line_start, ts_us)`` of the first line in ``[offset, end)`` stamped ``since_us`` or later.
+
+    ``offset`` must be the start of a line.
+    """
+    limit = min(end, offset + max_bytes)
+    while offset < limit:
+        data, _start, _size, _ino = _safe_read_slice(
+            root, sid, filename, offset=offset, max_bytes=min(_PROBE_BYTES, end - offset)
+        )
+        cut = data.rfind(b"\n") + 1
+        if cut == 0:
+            return None
+        pos = offset
+        for line in data[: cut - 1].split(b"\n"):
+            ts = _line_ts_us(line)
+            if ts is not None and ts >= since_us:
+                return pos, ts
+            pos += len(line) + 1
+        offset += cut
+    return None
+
+
+def _find_since(root: Path, sid: str, filename: str, lo: int, end: int, since_us: int) -> tuple[int, int] | None:
+    """Like :func:`_first_line_from` by binary search; relies on lines being appended in time order."""
+    hi = end
+    while hi - lo > _PROBE_BYTES:
+        mid = (lo + hi) // 2
+        data, _start, _size, _ino = _safe_read_slice(root, sid, filename, offset=mid, max_bytes=_PROBE_BYTES)
+        nl = data.find(b"\n") + 1
+        got = _first_line_from(root, sid, filename, mid + nl, hi, max_bytes=1) if nl else None
+        if got is not None and got[1] < since_us:
+            lo = got[0]
+        else:
+            hi = mid
+    return _first_line_from(root, sid, filename, lo, end, since_us=since_us)
+
+
+def _app_day_starts(root: Path, sid: str, filename: str, size: int) -> list[tuple[str, int]]:
+    """``[(day, offset of its first line), ...]`` in time order for one app segment."""
+    out: list[tuple[str, int]] = []
+    got = _first_line_from(root, sid, filename, 0, size)
+    while got is not None:
+        offset, ts = got
+        out.append((_cn_day(ts), offset if out else 0))
+        # The next Beijing midnight; days without lines are skipped, not probed one by one.
+        midnight = ((ts + 8 * 3_600_000_000) // _DAY_US + 1) * _DAY_US - 8 * 3_600_000_000
+        got = _find_since(root, sid, filename, offset, size, midnight)
+    return out
 
 
 # ---------------------------------------------------------------------- Exit reason of a finished run
@@ -413,6 +507,7 @@ class StrategyLogReader:
         self._shutdown_waiters: set[asyncio.Event] = set()
         self._session_probe: Callable[[str], bool] | None = None
         self._hostname = socket.gethostname()
+        self._day_starts: dict[tuple[str, str], tuple[int, int, list[tuple[str, int]]]] = {}
 
     def bind_session_probe(self, probe: Callable[[str], bool]) -> None:
         """Bind active northbound session check (``sid -> bool``) so ``/status`` never uses ``os.kill``."""
@@ -501,6 +596,24 @@ class StrategyLogReader:
 
     # ------------------------------------------------------------------ Synchronous page reader (runs in executor)
 
+    def _segment_days(self, root: Path, sid: str, stream: LogStream, filename: str) -> list[tuple[str, int]]:
+        """``[(day, start offset), ...]`` of one segment, remembered until the file changes."""
+        st = _safe_stat(root, sid, filename)
+        size, inode = int(st.st_size), int(st.st_ino)
+        if size == 0:
+            return []
+        if stream == "stderr":
+            return [(_cn_day(int(st.st_mtime) * 1_000_000), 0)]
+        key = (sid, filename)
+        known = self._day_starts.get(key)
+        if known is not None and known[:2] == (size, inode):
+            return known[2]
+        days = _app_day_starts(root, sid, filename, size)
+        if len(self._day_starts) >= _MAX_DAY_INDEXES:
+            self._day_starts.clear()
+        self._day_starts[key] = (size, inode, days)
+        return days
+
     def _read_page_sync(
         self,
         sid: str,
@@ -510,10 +623,56 @@ class StrategyLogReader:
         direction: LogDirection,
         limit: int,
         min_level_rank: int | None,
+        day: str | None,
     ) -> LogPage:
         root = self._log_root
-        segs = _safe_list_segments(root, sid, stream) if root is not None else []
-        if root is None or not segs:
+        if root is None:
+            return LogPage(sid, stream, [], next_cursor=None, prev_cursor=None, has_more=False, truncated=False)
+        segs = _safe_list_segments(root, sid, stream)
+        available: set[str] = set()
+        bounds: dict[int, tuple[int, int | None]] = {}
+        for snum, fname in segs:
+            try:
+                days = self._segment_days(root, sid, stream, fname)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                # Without a day the unreadable file only matters if the page reaches it.
+                if day is not None:
+                    raise
+                continue
+            for i, (d, start) in enumerate(days):
+                available.add(d)
+                if d == day:
+                    bounds[snum] = (start, days[i + 1][1] if i + 1 < len(days) else None)
+        page = self._read_segments_sync(
+            root,
+            sid,
+            segs=segs if day is None else [seg for seg in segs if seg[0] in bounds],
+            bounds=bounds,
+            stream=stream,
+            cursor_pair=cursor_pair,
+            direction=direction,
+            limit=limit,
+            min_level_rank=min_level_rank,
+        )
+        return replace(page, available_days=sorted(available, reverse=True))
+
+    def _read_segments_sync(
+        self,
+        root: Path,
+        sid: str,
+        *,
+        segs: list[tuple[int, str]],
+        bounds: Mapping[int, tuple[int, int | None]],
+        stream: LogStream,
+        cursor_pair: tuple[int, int] | None,
+        direction: LogDirection,
+        limit: int,
+        min_level_rank: int | None,
+    ) -> LogPage:
+        """Read one page from ``segs``; ``bounds`` limits a segment to ``[start, end)``, both at line starts."""
+        if not segs:
             return LogPage(
                 sid=sid,
                 stream=stream,
@@ -524,7 +683,10 @@ class StrategyLogReader:
                 truncated=False,
             )
 
-        seg_map = dict(segs)
+        def bounds_of(seg: int, size: int) -> tuple[int, int]:
+            lo, hi = bounds.get(seg, (0, None))
+            return lo, size if hi is None else min(hi, size)
+
         eff_limit = max(1, min(limit, MAX_LINES_PER_REQ))
         bytes_scanned = 0
         resp_bytes = 0
@@ -557,6 +719,7 @@ class StrategyLogReader:
                         last_sz, _ = _safe_stat_file(root, sid, last_fn)
                     except FileNotFoundError:
                         last_sz = 0
+                    last_sz = bounds_of(last_seg, last_sz)[1]
                     return LogPage(
                         sid=sid,
                         stream=stream,
@@ -571,7 +734,8 @@ class StrategyLogReader:
             cur_off = start_off
             for idx in range(start_idx, len(segs)):
                 snum, fname = segs[idx]
-                off = start_off if idx == start_idx else 0
+                lo, hi = bounds.get(snum, (0, None))
+                off = max(lo, start_off) if idx == start_idx else lo
                 budget = MAX_SCAN_BYTES - bytes_scanned
                 if budget <= 0:
                     has_more = True
@@ -579,10 +743,16 @@ class StrategyLogReader:
                     break
                 try:
                     data, actual_start, fsize, _ino = _safe_read_slice(
-                        root, sid, fname, offset=off, max_bytes=budget, from_end=False
+                        root,
+                        sid,
+                        fname,
+                        offset=off,
+                        max_bytes=budget if hi is None else max(0, min(budget, hi - off)),
+                        from_end=False,
                     )
                 except FileNotFoundError:
                     continue
+                fsize = bounds_of(snum, fsize)[1]
                 bytes_scanned += len(data)
                 lines = self._parse_complete_lines(data, actual_start, drop_leading_partial=False)
                 cur_seg = snum
@@ -696,14 +866,15 @@ class StrategyLogReader:
                 fsize, _ino = _safe_stat_file(root, sid, fname)
             except FileNotFoundError:
                 continue
-            stop_at = fsize if (idx != end_idx or end_off is None) else max(0, min(end_off, fsize))
+            lo, fsize = bounds_of(snum, fsize)
+            stop_at = fsize if (idx != end_idx or end_off is None) else max(lo, min(end_off, fsize))
             if tail_cursor is None:
                 tail_cursor = f"{snum}:{stop_at}"
-            read_start = max(0, stop_at - budget)
+            read_start = max(lo, stop_at - budget)
             read_len = stop_at - read_start
             if read_len <= 0:
                 oldest_seg = snum
-                oldest_off = 0
+                oldest_off = lo
                 continue
             try:
                 data, actual_start, _sz, _ino2 = _safe_read_slice(
@@ -712,7 +883,7 @@ class StrategyLogReader:
             except FileNotFoundError:
                 continue
             bytes_scanned += len(data)
-            lines = self._parse_complete_lines(data, actual_start, drop_leading_partial=(actual_start > 0))
+            lines = self._parse_complete_lines(data, actual_start, drop_leading_partial=(actual_start > lo))
             oldest_seg = snum
             oldest_off = actual_start
             hit_limit = False
@@ -739,12 +910,12 @@ class StrategyLogReader:
                 resp_bytes += est
                 oldest_off = lstart
                 if len(rev_collected) >= eff_limit:
-                    has_more = (lstart > 0) or (idx > 0)
+                    has_more = (lstart > lo) or (idx > 0)
                     hit_limit = True
                     break
             if hit_limit:
                 break
-            if actual_start > 0:
+            if actual_start > lo:
                 has_more = True
                 truncated = True
                 break
@@ -757,7 +928,6 @@ class StrategyLogReader:
         prev_cur_b = (
             f"{rev_collected[0].seg}:{rev_collected[0].offset}" if rev_collected else f"{oldest_seg}:{oldest_off}"
         )
-        _ = seg_map
         return LogPage(
             sid=sid,
             stream=stream,
@@ -779,13 +949,16 @@ class StrategyLogReader:
         direction: LogDirection = "backward",
         limit: int = 200,
         level: str | None = None,
+        day: str | None = None,
     ) -> LogPage:
+        """One page of log lines; ``day`` (``YYYYMMDD``, Beijing time) keeps paging inside that day."""
         self._validate_sid(sid)
         if stream not in ("app", "stderr"):
             raise GatewayError(E_INVALID_PARAM, f"invalid log stream: {stream!r}", data={"field": "stream"})
         if direction not in ("backward", "forward"):
             raise GatewayError(E_INVALID_PARAM, f"invalid direction: {direction!r}", data={"field": "direction"})
         cursor_pair = parse_cursor(cursor)
+        parse_day(day)
         min_rank: int | None = None
         if level is not None and level.strip():
             lvl_u = level.strip().upper()
@@ -804,6 +977,7 @@ class StrategyLogReader:
                     direction=direction,
                     limit=limit,
                     min_level_rank=min_rank,
+                    day=day,
                 ),
             )
         except PermissionError as exc:
@@ -1163,4 +1337,5 @@ __all__ = [
     "LogStream",
     "StrategyLogReader",
     "parse_cursor",
+    "parse_day",
 ]

@@ -336,6 +336,8 @@ export interface StrategyLogsPageResp {
   prev_cursor: string | null;
   has_more: boolean;
   truncated: boolean;
+  /** 当前日志流有记录的日期（YYYYMMDD，北京时间），最新的在前 */
+  available_days: string[];
 }
 
 export interface StrategyInitialHoldingInput {
@@ -591,6 +593,8 @@ export const strategiesApi = {
       direction?: "backward" | "forward";
       limit?: number;
       level?: string | null;
+      /** YYYYMMDD；只读这一天，翻页也不跨天 */
+      day?: string | null;
       signal?: AbortSignal;
     },
   ) => {
@@ -600,6 +604,7 @@ export const strategiesApi = {
     if (opts?.direction) qs.set("direction", opts.direction);
     if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
     if (opts?.level) qs.set("level", opts.level);
+    if (opts?.day) qs.set("day", opts.day);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return request<StrategyLogsPageResp>(
       "GET",

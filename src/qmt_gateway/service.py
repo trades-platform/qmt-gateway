@@ -384,6 +384,7 @@ class GatewayService:
         direction: LogDirection = "backward",
         limit: int = 200,
         level: str | None = None,
+        day: str | None = None,
     ) -> dict[str, Any]:
         page = await self._app.strategy_logs.read_logs(
             sid,
@@ -392,6 +393,7 @@ class GatewayService:
             direction=direction,
             limit=limit,
             level=level,
+            day=day,
         )
         return page.to_dict()
 
