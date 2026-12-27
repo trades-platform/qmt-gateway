@@ -1,4 +1,4 @@
-/* 概览：运行状态、版本、归属，以及不能启动时的原因。 */
+/* 概览：收益、运行状态、版本、归属，以及不能启动时的原因。 */
 
 import type { ReactNode } from "react";
 
@@ -15,6 +15,7 @@ import {
   strategyRowStatus,
 } from "../helpers";
 
+import { PnlCards } from "./PnlCards";
 import type { StrategyTabContext } from "./tabs";
 import { useResource } from "./useResource";
 
@@ -66,6 +67,7 @@ export function OverviewTab({ s }: StrategyTabContext): ReactNode {
   const lastExit = [s.last_reason, s.last_exit_code !== null ? `退出码 ${s.last_exit_code}` : null];
   return (
     <>
+      <PnlCards sid={s.sid} />
       {canStart && <PreflightPanel s={s} />}
       <div className="panel">
         <div className="panel-body flush">

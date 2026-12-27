@@ -4,6 +4,7 @@ import { createContext, useContext, type MutableRefObject } from "react";
 
 import type { StrategiesListResp, StrategySummaryView } from "../../api/strategies";
 
+import type { PnlState } from "./pnl";
 import type { ConfirmableAction } from "./StrategyDialogs";
 import type { StrategyEntriesState } from "./strategyEntries";
 
@@ -16,6 +17,7 @@ export interface StrategiesState {
   error: string | null;
   /** 最近一次轮询失败：`data` 是旧数据，不能据此判断能否停机 */
   pollFailed: boolean;
+  pnl: PnlState;
   entries: StrategyEntriesState;
   refresh: () => void;
 
