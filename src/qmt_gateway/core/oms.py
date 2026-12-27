@@ -645,6 +645,16 @@ class OMS:
                         E_FORBIDDEN,
                         f"workbench orders are forbidden on shared account {acct.account_id}",
                     )
+            if aa is None or aa.state == "DISABLED":
+                # The trading-hours, self-trade and allocation limits a live strategy was started with only hold on
+                # an ACTIVE shared account; allocation can be disabled while the strategy keeps running.
+                pub = gen.published_strategies.get(norm.strategy_id)
+                if pub is not None and pub.kind in ("managed", "external_host") and pub.config.mode == "live":
+                    raise GatewayError(
+                        E_ACCOUNT_NOT_READY,
+                        f"live strategy {norm.strategy_id} cannot trade {acct.account_id} without shared allocation",
+                        data={"reason": "alloc_disabled"},
+                    )
             if aa is not None:
                 if aa.state == "ENABLING":
                     raise GatewayError(

@@ -2,6 +2,17 @@
   "$defs": {
     "AccountPolicyDTO": {
       "properties": {
+        "alloc_state": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "daily_actions_limited": {
           "type": "boolean"
         },

@@ -26,6 +26,15 @@ export interface LastRunBannerView {
   auto_restore_gate_reasons: string[];
 }
 
+/** 启动前检查的一项结果；启动、重启被拒绝时在 409 的 `data.blockers` 中返回。 */
+export interface PreflightIssueView {
+  code: string;
+  message: string;
+  account_id?: string;
+  /** 相关的环境变量或 Agent */
+  name?: string;
+}
+
 export interface StrategySummaryView {
   sid: string;
   display_name?: string | null;

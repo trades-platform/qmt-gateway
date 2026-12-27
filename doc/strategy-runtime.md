@@ -121,7 +121,19 @@ strategy_runner:                                  # 整段可省略，等同 ena
 **升级说明**（以前省略 `strategy_runner` 等于关闭）：
 - 省略该段且有本机北向监听的部署，升级后托管变为可用。数据库中已开启自动恢复的托管策略，在满足 §2.3 的条件后会自动启动。不需要托管时，请显式设置 `enabled: false`；
 - **策略独占模式（`exclusive_accounts`）已移除**。以前靠独占运行的实盘策略，升级后会拒绝启动，直到其账户启用共享分账、策略成为成员并划拨资金或持仓；网关不会自动迁移，因为划拨金额须由人决定。启用分账要求账户没有未完成委托，请在盘前或收盘后操作。历史版本中的该字段会被忽略，不必重新保存；新配置传入 `true` 返回 `422`；
+- **账户日报撤上限有了缺省值**：没有配置 `max_daily_actions` 的账户（包括没有策略的账户）当日申报加撤单达到 15000 笔后拒绝新单，12000 笔时告警；撤单不受限。交易所对程序化交易的高频认定线是单日 20000 笔，且网关外的委托不计入，因此留有余量。需要其他数值时在 `risk.accounts.<账户>` 中设置；显式设为 `null` 表示不限，此时实盘策略拒绝启动；
+- **实盘策略不再需要在 YAML 中设置 `session_guard`、`self_trade` 与 `max_daily_actions`**，账户启用共享分账即可满足；
+- **运行中停用分账后，实盘策略在该账户上的新单会被拒绝**（`E_ACCOUNT_NOT_READY`，`reason=alloc_disabled`），即使停用时已在 `confirm_traders` 中确认它继续交易。撤单不受影响；
 - 未配置 `strategy_log_root` 时，Web 改为从 `<数据库所在目录>/strategy_logs` 读取策略日志（以前读 `<logging.dir>/strategies`）。日志仍写在旧位置的外部策略，请显式配置 `strategy_log_root`。
+
+**实盘启动前检查**（`core/live_preflight.py`，仅托管 `live`）：启动、重启、恢复与退避重启都先检查，未通过时返回 `409`（`reason=preflight_blocked`，附全部 `blockers`），不写入 `run_id` 与 `effective_rev`，重启时也不停止旧进程。没有操作者等待结果的退避重启与恢复，把原因显示在策略行上。
+
+| 类别 | 代码 |
+|---|---|
+| 阻止启动（静态配置） | `alloc_not_enabled`、`alloc_enable_pending`、`alloc_disable_pending`、`not_active_owner`、`daily_actions_unlimited`、`env_missing`（`env_passthrough` 中的变量在网关进程中不存在）、`no_quote_source`（`quotes.source_agents` 为空） |
+| 仅警告（会自行变化） | `agent_offline`、`quote_source_offline`、`calendar_unknown`、`no_cash` |
+
+检查通过不代表策略一定能就绪：握手、鉴权、策略自身的异常仍在子进程中发生。
 
 **启动校验（违反抛 `ConfigError`）**：
 - 托管可用时，策略状态目录与日志目录不可相同；
@@ -178,7 +190,7 @@ stateDiagram-v2
     - Gateway `_stopping=True` → 清空 `run_id` 记审计，期望状态保持不变，不退避不重拉；
     - `action=stop` → 不论退出码（含强杀）直接进入 `STOPPED`；
     - `action=restart` → 无论退出码进入 `action=restart_wait`；仅当「旧进程已退出」与「该 sid 的清撤任务均离开 `OPEN`」双条件汇合时，在单 UoW 内写新 `run_id` 并 `action=none`，按点击时固化的 `target_rev` 拉起恰好一次（目标版本移除账户时另须满足 §9.4）；`stop` 可随时打断 `restart`/`restart_wait`；
-    - `action=none`：退出码 `0` → `STOPPED` 且期望改写为 `stopped(exited_clean)`；退出码 `2/3/4` → `FAILED`（退出 4 原因取自本次运行的 stderr 文件，不读 `status.json`），**不重启**且同事务将期望状态改写为 `stopped`；退出码 `1` 或被信号杀死 → 按 `5/10/20/40/60s` 退避（定时器绑定 `(action_rev, run_id)` 过期即作废），300s 内崩溃 5 次 → `FAILED(crash_loop)` + CRITICAL `STRATEGY_CRASH_LOOP` + 期望改写为 `stopped`。
+    - `action=none`：退出码 `0` → `STOPPED` 且期望改写为 `stopped(exited_clean)`；退出码 `2/3/4` → `FAILED`（退出 `2/3` 的原因取自 `status.json.exit_reason`，仅当其中的 `run_id`、`state=exited` 与 `exit_code` 都与本次运行一致时采用，经脱敏、去除控制字符并截断到 500 字，否则记为 `exit_N`；退出 `4` 的原因只取自本次运行的 stderr 文件，因为此时 `status.json` 属于占用锁的另一进程），**不重启**且同事务将期望状态改写为 `stopped`；退出码 `1` 或被信号杀死 → 按 `5/10/20/40/60s` 退避（定时器绑定 `(action_rev, run_id)` 过期即作废），原因同样取自 `status.json`，记为 `crash_rc_1:<原因>`；300s 内崩溃 5 次 → `FAILED(crash_loop:<原因>)` + CRITICAL `STRATEGY_CRASH_LOOP` + 期望改写为 `stopped`。
 - **Gateway 启动（冷启动默认 fail-closed）**：启动时清空全部 `run_id`。未完成的动作按 §9.4 归一：**受限切换**（`start`/`restart`/`restart_wait`）转为 `switch_wait`，保留 `target_rev` 与 `action_rev`；**已经是 `switch_wait` 的原样保留**（含这两个版本号），连续多次重启也不清除；外部策略的 `apply` 同样原样保留。以上各项都继续封锁新单，其余动作才重置为 `action=none`。「可恢复的策略」= `desired=running` ∩ `action=none` ∩ 未归档 ∩ `kind=managed` ∩ `restorable_rev` 非空且仍有效 ∩ 恢复不会扩大权限（§9.3），已手动停止的策略不在其中。默认不自动拉起任何策略，仅生成「上次运行清单」供 Web 一键确认恢复。仅当策略属于可恢复的策略、在 Web 上打开了「自动恢复」（`strategy_configs.auto_restore`，默认关闭）**且**以下 **7 项条件全部满足**时才错峰自动恢复：① `not db.safe_mode`；② 上次停机与当前为同一交易日；③ 上次为清洁停机（`meta.spm_clean_stop_us` 存在，启动时清除）；④ 该 sid 非 `FAILED`；⑤ 无恢复锁（§5.3）；⑥ 今日明确为交易日（未知不算）；⑦ Web 监听已就绪。**两种恢复都使用最后一次成功就绪的版本**（`restorable_rev`，§9.3），不会带入未启用或未能就绪的修改。
 - **Gateway 停机与 `StopReport`**：信号回调中同步注册 `stop_event.add_fence(spm.begin_shutdown)` 与 `nb.begin_shutdown` 并列。`spm.begin_shutdown()` 同步置 `_stopping=True`、取消全部退避定时器，新控制请求一律回 `409 E_CONFLICT{reason:"shutting_down"}`。随后顺序：`await spm.stop_all()`（并行发 `stop:leave`，≤20s）→ `web.stop()` → `nb.stop()` → `svc.stop()`。`GatewayApp.stop()` 收集全部子组件关闭与 WAL 检查点异常返回 `StopReport`，**仅当 `spm`/`web`/`nb`/`app` 均零错误时**才在关库前写入 `meta.spm_clean_stop_us`。
 
@@ -253,7 +265,10 @@ sequenceDiagram
 2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标）、`state.json`（临时文件 → fsync → `os.replace`）、`intents.jsonl`（每行含 `cid`/`seq_epoch`/`trading_day`，追加 + fsync；仅在启动对账后原子压缩保留未终态及近 7 天）、`host.json`（记录上次成功启动的 `seq_epoch`，用于推导 `StartSnapshot.restored`）。
 3. **客户端建连与快失败**：构造 `GatewayClient(..., expected_gateway_id=…, seq_store_path=…/seq.json, initial_replay="live")`；托管模式显式传入配置中的账户，外部模式传 `accounts=None` 由服务端返回（§9.7）。等待 `wait_ready(timeout=60s)` 期间通过 `GatewayClient.last_end` 实时监听连接结束原因：命中退出码 `3` 或 `4` 类别则**立即** `close()` 退出，仅纯传输层不可达超时才退出 `1`。
 4. **启动核验（fail-closed，不通过退出 `3`；每次换代重验）**：外部模式先比较 `config_rev`，与构造策略时不同则以 `5` 退出。
-   - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode = shared`（已启用共享分账）、`self_trade != "off"`、`daily_actions_limited=true`。
+   - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode = shared`（已启用共享分账）、`self_trade != "off"`、`daily_actions_limited=true`。未满足的要求一次全部列出。
+     - `session_guard` 是对本会话实际生效的值：全局为 `enforce`，或会话的全部账户都是 `ACTIVE` 共享账户（共享账户始终校验交易时段）；
+     - 账户正在启用或停用分账时拒绝启动，原因为 `alloc_enable_pending` 或 `alloc_disable_pending`；
+     - 启动之后仍有保护：OMS 对实盘策略（托管与 `external_host`）的每笔新单要求账户分账为 `ACTIVE`。
    - `mode: paper`：要求 `can_trade=false`（服务端硬防实盘误下单）。`mode: observe`：仅要求账户一致。
 5. **按模式启动与对账**：
    - `live`：执行分页对账：①按 `on_start_orders`（默认 `cancel`）清挂单或 `adopt`（无委托号 `UNKNOWN` 单不等待，随 `adopt_uids` 上报）；②以 `query_orders(strategy_id=sid, states=非终态, after_uid=0, limit=1000)` 升序翻页，取首页 `as_of` 为本轮基准（禁止用降序 `OFFSET` 避免翻页漏单）；③按 `client_order_ids`（≤100/批）精确核对 `intents.jsonl` 未结 cid（同 `seq_epoch` 未见标 `ABANDONED`；`seq_epoch` 已变列入 `unresolved` 上报）；④共享账户调 `get_allocation` 记 `owner_version`，未启用分账的账户（仅 `paper`/`observe`）调 `get_asset`/`get_positions(with_req_start=true)` 且要求 `req_start_us > 基准 ts_us`；⑤提交 `confirm_takeover` 成功后调用 `strategy.on_start(ctx, snapshot)` 并更新 `host.json`。
@@ -350,7 +365,7 @@ sequenceDiagram
   ] = "15m"
   ```
 
-- **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。共享账户默认 `self_trade=reject_any`，会拒绝这类策略的反向委托；新建策略时界面会提示，并可在「分账设置」中改为 `reject_crossable`。
+- **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。新启用分账的账户默认 `self_trade=reject_crossable`，允许这类策略双向挂单；设为 `reject_any` 的账户会拒绝其反向委托，新建策略时界面会提示，并可在「分账设置」中修改。
 - **更换标的**：状态目录按策略 ID 保存，更换标的后旧状态仍在。策略应在状态中保存标的代码，启动时发现不一致就报错退出。
 - **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交）；`FakeBroker` 用于无 QMT 的确定性离线单测。
 
@@ -358,7 +373,7 @@ sequenceDiagram
 
 - **SDK 公有属性**：`GatewayClient.session_info -> SessionInfo | None`（G1，取代私有属性 `_gen`/`_book` 访问）；`GatewayClient.last_end -> EndInfo | None`（G1b，供快失败判定）；`GatewayClient(accounts=None)` 协商账户模式（§9.7），现有显式账户用法不变。
 - **新增 3 个北向 RPC**（不改动 `HelloAck` 与握手转录）：
-  1. `get_session_policy`（`any`，可选参数 `with_config: bool = false`，为 true 时附带**本策略自己**已发布的 `config_rev` 与配置，只读，使用 §9.6 的非敏感投影）：返回断线策略、接管策略、托管标记、`session_guard`、各账户 `{mode: shared|none（`exclusive` 已弃用，不再返回）, self_trade, daily_actions_limited}` 与 Gateway 有效日历 `{trading_day, is_trading_day, order_windows, no_cancel_windows, ts_us}`；
+  1. `get_session_policy`（`any`，可选参数 `with_config: bool = false`，为 true 时附带**本策略自己**已发布的 `config_rev` 与配置，只读，使用 §9.6 的非敏感投影）：返回断线策略、接管策略、托管标记、`session_guard`、各账户 `{mode: shared|none（`exclusive` 已弃用，不再返回）, self_trade, daily_actions_limited, alloc_state?}` 与 Gateway 有效日历 `{trading_day, is_trading_day, order_windows, no_cancel_windows, ts_us}`；
   2. `get_allocation`（`read`，`account_id, owner?`）：纯 DB/内存读取共享账户分账视图（详规见 `doc/shared-account-allocation.md` §8）；
   3. `confirm_takeover`（`trade`，归入 SDK 5s `trade` 超时类，有副作用不报 `E_PAYLOAD_TOO_LARGE`）：携带 `session_id`、`takeover_id`、`run_id?`、`basis`、`adopt_uids`（≤2000）、`unresolved`（≤100）、`unresolved_total`，返回 `{accepted, reason?, missing_uids(≤100), missing_count, intents(≤100)}`。
 - **现有 RPC 零破坏兼容扩展**（旧请求不带新参数时响应与现状逐字节一致）：
@@ -386,6 +401,7 @@ sequenceDiagram
 
 - **路由清单**（策略配置的增删改查见 §9.9）：
   - `GET /api/v1/strategies`、`GET /api/v1/strategies/{sid}/status`
+  - `GET /api/v1/strategies/{sid}/preflight?rev=<版本>`：只读的启动前检查，省略 `rev` 时检查「启动」会使用的版本，返回 `{sid, rev, ok, blockers[], warnings[]}`
   - `POST /api/v1/strategies/{sid}/start|stop|restart|pause|resume`
   - `POST /api/v1/strategies/restore-last-run`、`POST /api/v1/strategies/stop-all`
   - `GET /api/v1/cancel-jobs`

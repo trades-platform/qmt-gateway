@@ -695,6 +695,8 @@ class AccountPolicyDTO(msgspec.Struct, kw_only=True, omit_defaults=True):
     mode: AccountPolicyModeLit
     self_trade: bool
     daily_actions_limited: bool
+    # ENABLING / ACTIVE / DISABLING / DISABLED; absent if allocation was never enabled or the gateway is older.
+    alloc_state: str | None = None
 
 
 class EffectiveCalendarDTO(msgspec.Struct, kw_only=True, omit_defaults=True):

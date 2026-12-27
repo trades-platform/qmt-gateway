@@ -62,6 +62,11 @@ def _params_sha256(params: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(params).encode("utf-8")).hexdigest()
 
 
+def _journaled_alloc_config(raw: Any) -> AllocConfig:
+    """Rebuild a journaled config; keys missing from old entries keep the defaults of their time, not today's."""
+    return AllocConfig.from_json(canonical_json({"schema": AllocConfig().schema, **dict(raw or {})}))
+
+
 class RestoreManager:
     """Manages restore-lock initialization, checklist resolution, and R3 rule ① unlock."""
 
@@ -1136,8 +1141,7 @@ class RestoreManager:
             elif op == "update_alloc_config":
                 aa = reg.generation.alloc_accounts.get(acc)
                 exp_crev = int(params.get("expected_alloc_config_rev", aa.config_rev if aa is not None else 0))
-                merged_cfg = {**AllocConfig().to_dict(), **dict(params.get("alloc_cfg") or {})}
-                cfg_obj = AllocConfig.from_json(canonical_json(merged_cfg))
+                cfg_obj = _journaled_alloc_config(params.get("alloc_cfg"))
                 raw_fv = params.get("fee_ver")
                 fv_opt = int(raw_fv) if raw_fv is not None else None
                 new_crev = reg.update_alloc_config(
@@ -1151,8 +1155,7 @@ class RestoreManager:
                 )
                 redo_result = {"account_id": acc, "config_rev": new_crev}
             elif op == "alloc_enable":
-                merged_en = {**AllocConfig().to_dict(), **dict(params.get("config") or {})}
-                cfg_obj = AllocConfig.from_json(canonical_json(merged_en))
+                cfg_obj = _journaled_alloc_config(params.get("config"))
                 raw_en_fv = params.get("fee_ver")
                 fv_en = int(raw_en_fv) if raw_en_fv is not None else None
                 aa_res = reg.enable_allocation(

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import datetime
 import json
 import os
@@ -385,7 +386,7 @@ def test_live_mode_only_starts_on_shared_accounts() -> None:
         accounts=("acc_a",),
     )
 
-    def _verify(mode: Any, account_mode: str) -> str | None:
+    def _verify(mode: Any, account_mode: str, **changes: Any) -> str | None:
         policy = SessionPolicyView(
             cancel_on_disconnect=True,
             disconnect_grace_ms=3000,
@@ -404,6 +405,7 @@ def test_live_mode_only_starts_on_shared_accounts() -> None:
             config_rev=1,
             config=None,
         )
+        policy = dataclasses.replace(policy, **changes)
         return _verify_startup_policy(
             mode=mode, cfg=cfg, can_trade=mode == "live", accounts=("acc_a",), policy=policy
         )
@@ -414,6 +416,22 @@ def test_live_mode_only_starts_on_shared_accounts() -> None:
         reason = _verify("live", account_mode)
         assert reason is not None and "shared allocation on account acc_a" in reason
         assert _verify("paper", account_mode) is None
+
+    # Orders are refused while allocation is changing, even if every other guard already reports as active.
+    for state, code in (("ENABLING", "alloc_enable_pending"), ("DISABLING", "alloc_disable_pending")):
+        assert (_verify("live", "shared", account_alloc_states={"acc_a": state}) or "").startswith(code)
+        reason = _verify(
+            "live", "shared", account_alloc_states={"acc_a": state}, account_self_trade={"acc_a": False},
+            session_guard="off",
+        )
+        assert reason is not None and "self_trade" not in reason and "session_guard" not in reason
+
+    reason = _verify(
+        "live", "shared", session_guard="off", takeover_required=False, disconnect_grace_ms=60_000,
+        daily_actions_limited={},
+    )
+    for part in ("session_guard=enforce", "takeover_required", "disconnect_grace_ms 60000", "daily_actions_limited"):
+        assert part in (reason or ""), "all unmet requirements are reported at once"
 
 
 # ---- 3. CLI describe & check (ref-only Params without needing secret values!) ----

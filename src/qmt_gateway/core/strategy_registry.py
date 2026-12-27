@@ -498,7 +498,7 @@ class AllocConfig:
     """Per-revision shared-account configuration stored in ``alloc_config_revs.config_json`` (§2)."""
 
     schema: int = ALLOC_CONFIG_SCHEMA_VERSION
-    self_trade: str = "reject_any"  # reject_any | reject_crossable (never off)
+    self_trade: str = "reject_crossable"  # reject_any | reject_crossable (never off)
     drift_confirm_runs: int = 2
     cash_drift_tolerance_e4: int = 500_000  # ¥50.0000
     snapshot_refresh_s: int = 60
@@ -530,6 +530,7 @@ class AllocConfig:
             raise ValueError("invalid alloc config_json")
         cfg = cls(
             schema=ALLOC_CONFIG_SCHEMA_VERSION,
+            # Not the default of new accounts: a stored config without the key keeps the stricter rule it ran with.
             self_trade=str(obj.get("self_trade", "reject_any")),
             drift_confirm_runs=int(obj.get("drift_confirm_runs", 2)),
             cash_drift_tolerance_e4=int(obj.get("cash_drift_tolerance_e4", 500_000)),

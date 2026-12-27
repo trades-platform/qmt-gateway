@@ -46,6 +46,7 @@ from qmt_gateway.core.allocation import (
 )
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.credit_snapshot import build_credit_read_snapshot
+from qmt_gateway.core.restore import _journaled_alloc_config
 from qmt_gateway.core.strategy_registry import AllocConfig, FeeSchedule, StrategyRevConfig
 from qmt_gateway.core.takeover import TakeoverConfirmRequest
 from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, PriceType
@@ -1693,6 +1694,31 @@ async def test_enable_fee_ver_matrix_rollback_and_credit_direct_repay_fee(tmp_pa
     finally:
         app.db.close()
 
+
+
+async def test_new_shared_accounts_default_to_reject_crossable_without_loosening_existing_ones(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        _seed_stock_snapshot(app, clock, account_id="acc_stock", available_cash_e4=5_000_000_000, positions=[])
+
+        def _config() -> AllocConfig:
+            return app.strategy_registry.generation.alloc_accounts["acc_stock"].config
+
+        svc.alloc_lifecycle_web("acc_stock", op="enable", payload={"request_id": "en"}, actor="op")
+        assert _config().self_trade == "reject_crossable"
+
+        for i, change in enumerate(({"self_trade": "reject_any"}, {"drift_confirm_runs": 3})):
+            svc.update_alloc_config_web(
+                "acc_stock", alloc_cfg=change, expected_alloc_config_rev=i + 1, request_id=f"upd-{i}", actor="op"
+            )
+            assert _config().self_trade == "reject_any", "an update that does not name self_trade must keep it"
+        assert _config().drift_confirm_runs == 3
+
+        # Rows and journal entries written before the key existed ran with the stricter rule.
+        assert AllocConfig.from_json('{"schema":1}').self_trade == "reject_any"
+        assert _journaled_alloc_config({"drift_confirm_runs": 3}).self_trade == "reject_any"
+    finally:
+        app.db.close()
 
 
 async def test_symbol_change_needs_confirmation_and_reports_what_is_left_behind(tmp_path: Path) -> None:

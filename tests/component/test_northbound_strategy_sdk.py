@@ -187,7 +187,14 @@ async def test_get_session_policy_with_config_and_observe_session(tmp_path: Path
         assert pol0.account_modes["acc_shared"].mode == "shared"
         assert pol0.account_modes["acc_shared"].daily_actions_limited is True
         assert pol0.daily_actions_limited["acc_shared"] is True
-        assert pol0.daily_actions_limited["acc_excl"] is False
+        # Not listed in risk.accounts: limited by the default, exactly as the risk engine does.
+        assert pol0.daily_actions_limited["acc_excl"] is True
+        # acc_excl is not shared, so its orders are not checked against trading hours.
+        assert pol0.session_guard == "off"
+        assert pol0.account_modes["acc_shared"].alloc_state == "ACTIVE"
+        assert pol0.account_modes["acc_excl"].alloc_state is None
+        assert svc.get_session_policy("s1", ["acc_shared"]).session_guard == "enforce"
+        assert svc.get_session_policy("s1", []).session_guard == "off"
         assert pol0.effective_calendar.trading_day == "20261222"
         assert pol0.effective_calendar.is_trading_day is True
         assert pol0.effective_calendar.no_cancel_windows == ["09:20-09:25", "14:57-15:00"]

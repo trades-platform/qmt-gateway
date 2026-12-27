@@ -480,6 +480,91 @@ async def test_member_lifecycle_disable_late_fill_and_discovery_binding(tmp_path
         app2.db.close()
 
 
+async def test_live_strategy_cannot_place_once_its_account_stops_being_shared(tmp_path: Path) -> None:
+    app = GatewayApp(load_config_text(_yaml(tmp_path / "live.db", tmp_path / "bkp")), clock=_clock_at(10, 0))
+    try:
+        reg = app.strategy_registry
+        _attach_ready(app)
+        reg.create_strategy(
+            "s_live",
+            StrategyRevConfig(
+                kind="external_host",
+                mode="live",
+                entry="strategies.demo:Demo",
+                allowed_accounts=("acc_shared",),
+                can_trade=True,
+                cancel_on_disconnect=True,
+                takeover_required=True,
+            ),
+            request_id="cr-live",
+            actor="op",
+            publish=True,
+        )
+        app.takeover.on_session_active("s_live", "sess-live")
+        assert app.takeover.confirm_takeover(
+            TakeoverConfirmRequest(
+                carrying_session_id="sess-live", strategy_id="s_live", session_id="sess-live", takeover_id="tk-s_live"
+            )
+        ).accepted
+        ctx = _ctx("s_live", "acc_shared")
+
+        def _buy(cid: str) -> Any:
+            return app.oms.place_order(ctx, _cmd("s_live", cid, "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100))
+
+        def _assert_refused(cid: str) -> None:
+            with pytest.raises(GatewayError) as ei:
+                _buy(cid)
+            assert ei.value.code == E_ACCOUNT_NOT_READY and ei.value.data == {"reason": "alloc_disabled"}
+
+        _assert_refused("never-shared")
+
+        reg.enable_allocation(
+            "acc_shared", owners=["s_live"], alloc_cfg=AllocConfig(), fee_ver=reg.get_or_create_fee_schedule().fee_ver,
+            account_day=app.clock.trading_day(), request_id="en", actor="op",
+        )
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s_live", amount_e4=1_000_000_000, request_id="fund",
+            actor="op", snap=app.cache.build_physical_snapshot("acc_shared"),
+            has_orphans=False, has_unproven_cash=False,
+        )
+        placed = _buy("while-shared").order
+
+        def _ingest(status: int, seq: int) -> None:
+            with UnitOfWork(app.db) as uow:
+                app.oms.ingest_order(
+                    uow, app.router.get("acc_shared"),
+                    BrokerOrderDTO(
+                        broker_account_id="8880001", order_sys_id="brk-1", exchange="SH", symbol="600000.SH",
+                        status=status, volume=100, traded_volume=0, remark=placed.broker_tag,
+                        insert_date=app.clock.trading_day(),
+                    ),
+                    ObsKey(1, seq, 0), "CALLBACK",
+                )
+
+        def _set_state(state: str) -> None:
+            with UnitOfWork(app.db) as uow:
+                uow.execute("UPDATE alloc_accounts SET state = ? WHERE account_id = 'acc_shared'", (state,))
+                reg.stage_publish(uow)
+
+        # Disabling normally waits for open orders; force it here to show that cancelling stays possible.
+        _ingest(STATUS_REPORTED, 1)
+        _set_state("DISABLED")
+        _assert_refused("disabled-with-open-order")
+        app.oms.cancel_order(ctx, "acc_shared", order_uid=placed.order_uid)
+        assert app.risk.daily_action_counts("acc_shared")[1] == 1
+        _set_state("ACTIVE")
+        _ingest(STATUS_CANCELED, 2)
+
+        # The regular way: the operator even confirmed that the strategy may go on trading.
+        reg.disable_allocation(
+            "acc_shared", expected_members_version=reg.generation.alloc_accounts["acc_shared"].members_version,
+            confirm_traders=("s_live",),
+        )
+        _assert_refused("after-disable")
+    finally:
+        app.db.close()
+
+
 # ---- 5. Startup 5-check SAFE_MODE + OpsJournal intent/outcome/0600 + 2 remaining carry-overs + p99 sanity ----
 
 
@@ -853,6 +938,8 @@ async def test_enable_allocation_enabling_on_open_order_and_reenable_disabled(tm
             account_day=clock.trading_day(), request_id="en-1", actor="op",
         )
         assert aa.state == "ENABLING"
+        managed = StrategyRevConfig(kind="managed", mode="live", allowed_accounts=("acc_shared",), can_trade=True)
+        assert app.spm._run_preflight("s1", managed).blockers[0].code == "alloc_enable_pending"
 
         # New order while ENABLING returns E_ACCOUNT_NOT_READY{reason: "alloc_enable_pending"}
         with pytest.raises(GatewayError) as e_pend:

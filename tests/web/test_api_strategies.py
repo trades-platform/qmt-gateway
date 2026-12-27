@@ -83,11 +83,10 @@ async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
             "s_live",
             StrategyRevConfig(
                 kind="managed",
-                mode="live",
+                mode="paper",
                 entry="strategies.sma_cross:SmaCrossStrategy",
                 allowed_accounts=("acc_a",),
-                can_trade=True,
-                cancel_on_disconnect=True,
+                can_trade=False,
                 takeover_required=True,
                 duplicate_session="reject",
                 stop_orders="cancel",
@@ -168,6 +167,19 @@ async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
                     json={"expected_rev": 99},
                 )
                 assert r_cas.status_code == 409
+
+                # A live strategy that could not run is refused up front; the read-only check gives the same answer.
+                r_pre = await client.get("/api/v1/strategies/s_stopped/preflight", headers=_headers())
+                assert r_pre.status_code == 200 and r_pre.json()["ok"] is False
+                assert [b["code"] for b in r_pre.json()["blockers"]] == ["alloc_not_enabled", "no_quote_source"]
+                r_blk = await client.post(
+                    "/api/v1/strategies/s_stopped/start", headers=_headers(), json={"expected_rev": 0}
+                )
+                assert r_blk.status_code == 409
+                assert r_blk.json()["error"]["data"]["blockers"] == r_pre.json()["blockers"]
+                for query, status in (("rev=x", 422), ("rev=9", 404)):
+                    r_bad = await client.get(f"/api/v1/strategies/s_stopped/preflight?{query}", headers=_headers())
+                    assert r_bad.status_code == status, query
 
                 # 4. Valid start -> 200 with risk_paused=True & Cache-Control: no-store
                 r_st = await client.post(

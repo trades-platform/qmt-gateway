@@ -113,6 +113,14 @@ def build_strategies_router(
         data = await svc.strategy_full_status(sid)
         return json_response(data, status_code=200, headers=NO_STORE)
 
+    async def get_preflight(request: Request, sid: str) -> Response:
+        raw_rev = request.query_params.get("rev")
+        try:
+            rev = int(raw_rev) if raw_rev is not None else None
+        except ValueError as exc:
+            raise GatewayError(E_INVALID_PARAM, "rev must be an integer", data={"field": "rev"}) from exc
+        return json_response(svc.strategy_preflight(sid, rev=rev), status_code=200, headers=NO_STORE)
+
     async def list_cancel_jobs(request: Request) -> Response:
         raw_lim = request.query_params.get("limit", "100")
         try:
@@ -290,6 +298,7 @@ def build_strategies_router(
     router.add_api_route("/api/v1/cancel-jobs", list_cancel_jobs, methods=["GET"], response_model=None)
 
     router.add_api_route("/api/v1/strategies/{sid}/status", get_strategy_status, methods=["GET"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/preflight", get_preflight, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/start", start_strategy, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/stop", stop_strategy, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/restart", restart_strategy, methods=["POST"], response_model=None)

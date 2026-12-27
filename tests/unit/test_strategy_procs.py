@@ -72,14 +72,16 @@ def _managed_rev(
     stop_orders: str = "leave",
     env_passthrough: tuple[str, ...] = (),
     params: dict[str, Any] | None = None,
+    mode: str = "paper",
 ) -> StrategyRevConfig:
+    """``paper`` by default: live strategies need a shared account and a quote source before they may start."""
     return StrategyRevConfig(
         kind="managed",
-        mode="live",
+        mode=mode,
         entry="strategies.sma_cross:SmaCrossStrategy",
         allowed_accounts=accounts,
-        can_trade=True,
-        cancel_on_disconnect=True,
+        can_trade=mode == "live",
+        cancel_on_disconnect=mode == "live",
         takeover_required=True,
         duplicate_session="reject",
         stop_orders=stop_orders,
@@ -269,6 +271,108 @@ async def test_exit_codes_0_2_3_4_and_crash_loop(tmp_path: Path) -> None:
         assert app.spm.view("s_loop").last_reason == "crash_loop"
         assert reg.generation.strategies["s_loop"].desired.desired == "stopped"
         assert any(a.code == "STRATEGY_CRASH_LOOP" and a.level == "CRITICAL" for a in app.alerts.recent(20))
+    finally:
+        await app.stop(0.5)
+
+
+async def test_exit_reason_is_taken_only_from_the_status_file_of_the_same_run(tmp_path: Path) -> None:
+    log_root = tmp_path / "lg"
+    app = GatewayApp(
+        load_config_text(_yaml(tmp_path / "why.db", tmp_path / "st", log_root)), clock=_clock_at(10, 0)
+    )
+    # argv: exit code, then overrides for the status document the child leaves behind.
+    child = (
+        "import json, os, pathlib, sys; sys.stdin.readline(); rc = int(sys.argv[1]); "
+        "doc = {'run_id': os.environ['QGW_RUN_ID'], 'state': 'exited', 'exit_code': rc, "
+        "'exit_reason': 'refused\\x1b[31m by\\n\\u202e policy \\ud800' "
+        "+ os.environ['QGW_STRATEGY_SECRET'] + 'x' * 900}; "
+        "doc.update(json.loads(sys.argv[3])); p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True); "
+        "(p / 'status.json').write_text(json.dumps(doc)); sys.exit(rc)"
+    )
+    cases: list[tuple[int, dict[str, Any], str]] = [
+        (3, {}, "refused [31m by policy "),
+        (2, {"exit_reason": "params.symbol: bad"}, "params.symbol: bad"),
+        (3, {"run_id": "previous-run"}, "exit_3"),
+        (3, {"state": "running"}, "exit_3"),
+        (3, {"exit_code": 0}, "exit_3"),
+        (3, {"exit_reason": ["not text"]}, "exit_3"),
+        (3, {"pad": "x" * 70_000}, "exit_3"),
+        # Another process holds the lock, so the file is not about this run whatever it says.
+        (4, {"exit_reason": "status of the lock holder"}, "exit_4"),
+        (1, {"exit_reason": "no ready quote source agent"}, "crash_rc_1:no ready quote source agent"),
+    ]
+    try:
+        for i, (rc, doc, expected) in enumerate(cases):
+            sid = f"s_why{i}"
+            app.strategy_registry.create_strategy(sid, _managed_rev(), request_id=sid, actor="op", publish=True)
+            argv = [sys.executable, "-c", child, str(rc), str(log_root / sid), json.dumps(doc)]
+            app.spm._command_builder = lambda _s, _l, _st, argv=argv: argv
+            await app.spm.start_strategy(sid, expected_rev=0, expected_run_id=None, actor="op")
+            await _wait_for(lambda sid=sid: app.spm.view(sid).last_exit_code is not None)
+            reason = app.spm.view(sid).last_reason or ""
+            if i == 0:
+                assert reason.startswith(expected) and len(reason) <= 500 and reason.isprintable()
+                assert "***" in reason, "the run's secret must be masked"
+            else:
+                assert reason == expected, (rc, doc if len(str(doc)) < 200 else "oversized")
+            if rc != 1:
+                assert app.strategy_registry.generation.strategies[sid].desired.reason == reason
+    finally:
+        await app.stop(0.5)
+
+
+async def test_preflight_refuses_a_live_start_before_anything_is_written_or_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TICKFLOW_TOKEN", raising=False)
+    unlimited = "risk:\n  accounts:\n    acc_b: {max_daily_actions: null}\n"
+    cfg = load_config_text(_yaml(tmp_path / "pre.db", tmp_path / "st", tmp_path / "lg", extra=unlimited))
+    app = GatewayApp(cfg, clock=_clock_at(10, 0, day=24))  # not in open_days: calendar unknown
+    try:
+        reg = app.strategy_registry
+        app.spm._command_builder = lambda _s, _l, _st: [
+            sys.executable, "-c", "import sys; sys.stdin.readline(); sys.stdin.readline()"
+        ]
+        reg.create_strategy(
+            "s_pre", _managed_rev(accounts=("acc_a", "acc_b")), request_id="c1", actor="op", publish=True
+        )
+        live = _managed_rev(accounts=("acc_a", "acc_b"), mode="live", env_passthrough=("TICKFLOW_TOKEN",))
+        reg.save_config_revision("s_pre", live, expected_config_rev=1, request_id="c2", actor="op")
+
+        # Everything static is reported together; an offline agent or an unknown calendar only warns.
+        report = app.spm.preflight("s_pre", rev=2)
+        assert [(b["code"], b.get("account_id") or b.get("name")) for b in report["blockers"]] == [
+            ("alloc_not_enabled", "acc_a"),
+            ("alloc_not_enabled", "acc_b"),
+            ("daily_actions_unlimited", "acc_b"),
+            ("env_missing", "TICKFLOW_TOKEN"),
+            ("no_quote_source", None),
+        ]
+        assert {w["code"] for w in report["warnings"]} == {"agent_offline", "calendar_unknown"}
+        assert app.spm.preflight("s_pre")["ok"] is True, "the published paper revision has nothing to check"
+
+        async def _refused(call: Any) -> None:
+            with pytest.raises(GatewayError) as ei:
+                await call
+            assert ei.value.code == E_CONFLICT and ei.value.data["reason"] == "preflight_blocked"
+            assert ei.value.data["blockers"] == report["blockers"]
+            assert reg.generation.strategies["s_pre"].effective_rev == 1
+
+        await _refused(app.spm.start_strategy("s_pre", target_rev=2, expected_rev=0, expected_run_id=None, actor="op"))
+        assert reg.generation.strategies["s_pre"].desired.run_id is None
+
+        run = await app.spm.start_strategy("s_pre", expected_rev=0, expected_run_id=None, actor="op")
+        await _refused(
+            app.spm.restart_strategy("s_pre", target_rev=2, expected_rev=1, expected_run_id=run.run_id, actor="op")
+        )
+        assert app.spm.view("s_pre").state == "RUNNING", "a restart that cannot succeed must not stop the old process"
+
+        # An automatic retry has no caller to report to: the row must show the refusal instead of waiting forever.
+        reg.create_strategy("s_retry", live, request_id="c3", actor="op", publish=True)
+        app.spm._rt("s_retry").state = "BACKOFF"
+        await app.spm._start_after_backoff("s_retry", 0, 1)
+        view = app.spm.view("s_retry")
+        assert view.state == "FAILED" and "shared allocation is not enabled on acc_a" in (view.last_reason or "")
     finally:
         await app.stop(0.5)
 
@@ -619,20 +723,12 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
     db_path = tmp_path / "b801.db"
     st_root = tmp_path / "st"
     lg_root = tmp_path / "lg"
-    extra = (
-        'quotes:\n  source_agents: ["htsc-01"]\n'
-        "risk:\n"
-        '  session_guard: "enforce"\n'
-        "  self_trade:\n"
-        '    mode: "reject_any"\n'
-        "  accounts:\n"
-        "    acc_a:\n"
-        "      max_daily_actions: 500\n"
-    )
-    # Without a configured gateway_id: real children must accept the default one in the handshake.
+    # No risk section and no gateway_id: a live strategy must start on the defaults alone.
+    extra = 'quotes:\n  source_agents: ["htsc-01"]\n'
     raw = _yaml(db_path, st_root, lg_root, extra=extra).replace('  gateway_id: "gw-b8"\n', "")
     cfg = load_config_text(raw)
     assert cfg.northbound is not None and cfg.northbound.gateway_id is None
+    assert cfg.risk.session_guard == "off" and cfg.risk.self_trade.mode == "off" and not cfg.risk.accounts
     clock = _clock_at(10, 0)
     svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
     _wire_ready_agent(svc, clock)
@@ -919,7 +1015,8 @@ async def test_start_and_restart_reject_invalid_draft_and_non_owner_shared_rev(t
 
         # (b) Draft rev 3 references shared account acc_b where s_b803 is NOT an owner -> MUST fail!
         app.strategy_registry.save_config_revision(
-            "s_b803", _managed_rev(accounts=("acc_b",)), expected_config_rev=2, request_id="sv-3", actor="op"
+            "s_b803", _managed_rev(accounts=("acc_b",), mode="live"), expected_config_rev=2,
+            request_id="sv-3", actor="op",
         )
         with pytest.raises(GatewayError) as ei:
             await app.spm.start_strategy("s_b803", target_rev=3, expected_rev=0, expected_run_id=None, actor="op")

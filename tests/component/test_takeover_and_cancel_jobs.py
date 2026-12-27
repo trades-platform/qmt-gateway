@@ -38,6 +38,7 @@ from qmt_gateway.constants import (
     STATUS_CANCELED,
     STATUS_REPORTED,
 )
+from qmt_gateway.core.allocation import UNASSIGNED_OWNER
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.cancel_jobs import ShutdownBlocker, enqueue_cancel_job, list_live_cancel_jobs
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
@@ -132,6 +133,19 @@ def _cmd(
     )
 
 
+def _share_acc_a(app: GatewayApp, sid: str) -> None:
+    """Live strategies may only place orders on a shared account."""
+    reg = app.strategy_registry
+    reg.enable_allocation(
+        "acc_a", owners=[sid], alloc_cfg=AllocConfig(), fee_ver=reg.get_or_create_fee_schedule().fee_ver,
+        account_day=app.clock.trading_day(), request_id="en-acc-a", actor="op",
+    )
+    app.allocation.transfer_cash(
+        "acc_a", from_owner=UNASSIGNED_OWNER, to_owner=sid, amount_e4=1_000_000_000, request_id="fund-acc-a",
+        actor="op", snap=app.cache.build_physical_snapshot("acc_a"), has_orphans=False, has_unproven_cash=False,
+    )
+
+
 # ---- 1. R3 sign-off rule ②: invalid/stale confirm NEVER revokes valid confirmation ----
 
 
@@ -157,6 +171,7 @@ async def test_stale_confirm_never_revokes_valid_confirmation(tmp_path: Path) ->
             actor="op",
             publish=True,
         )
+        _share_acc_a(app, "s_m")
         reg.update_desired_action(
             "s_m",
             desired="running",
@@ -653,6 +668,7 @@ async def test_safe_to_shutdown_all_4_conditions_and_stop_all_scans_stopped_sids
             actor="op",
             publish=True,
         )
+        _share_acc_a(app, "s_stopped")
         # Start strategy, confirm takeover, place open order, then set desired='stopped' (simulating exited child)
         reg.update_desired_action(
             "s_stopped", desired="running", action="none", expected_rev=0, expected_run_id=None,

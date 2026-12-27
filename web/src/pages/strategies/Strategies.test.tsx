@@ -230,6 +230,17 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(
       strategyRowStatus(inState("BACKOFF", { last_reason: "crash_rc_1", last_exit_code: 1, crash_count_5m: 2 })).detail,
     ).toBe("退出码 1 · 近 5 分钟崩溃 2 次");
+    // 策略进程写下的原因原样显示，不能只剩退出码
+    const causes: [string, string][] = [
+      ["account acc_a requires self_trade guard", "account acc_a requires self_trade guard · 退出码 3"],
+      ["exit_4:run.lock held by pid 99", "run.lock held by pid 99 · 退出码 3"],
+      ["crash_rc_1:no quote source: htsc-01", "no quote source: htsc-01 · 退出码 3"],
+      ["crash_loop:no quote source", "短时间内多次崩溃，已停止自动重启：no quote source · 退出码 3"],
+      ["exit_3", "退出码 3"],
+    ];
+    for (const [last_reason, detail] of causes) {
+      expect(strategyRowStatus({ ...SAMPLE_FAILED, last_reason }).detail).toBe(detail);
+    }
     const external = inState("STOPPED", { kind: "external_host" });
     expect(strategyRowStatus(external)).toMatchObject({ tone: "ok", running: true });
     expect(strategyRowStatus({ ...external, connected: false }).label).toContain("未连接");
@@ -261,6 +272,20 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     );
     expect(casMsg).toContain("409 stale_rev");
     expect(casMsg).toContain("strategy_desired");
+
+    const blocked = formatStrategyError(
+      new ApiHttpError(409, "E_CONFLICT", "cannot start", {
+        reason: "preflight_blocked",
+        blockers: [
+          { code: "alloc_enable_pending", message: "m1", account_id: "acc_a" },
+          { code: "env_missing", message: "m2", name: "TICKFLOW_TOKEN" },
+          { code: "added_later", message: "raw text of a newer gateway" },
+        ],
+      }, ""),
+    );
+    for (const part of ["账户 acc_a 的共享分账正在启用", "环境变量 TICKFLOW_TOKEN", "raw text of a newer gateway"]) {
+      expect(blocked).toContain(part);
+    }
 
     const html = renderToStaticMarkup(
       <ConfirmActionDialog

@@ -83,12 +83,12 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
 const SELF_TRADE_OPTIONS: readonly { value: string; label: string; hint: string }[] = [
   {
     value: "reject_any",
-    label: "禁止任何反向委托（默认）",
+    label: "禁止任何反向委托",
     hint: "同一代码只要有反向挂单，新委托就会被拒绝，包括同一策略自己的挂单。网格等双向挂单策略无法运行。",
   },
   {
     value: "reject_crossable",
-    label: "仅禁止可能成交的反向委托",
+    label: "仅禁止可能成交的反向委托（默认）",
     hint: "只拒绝买价不低于卖价，或任一方为市价单的反向委托。买单和卖单可以同时挂着。",
   },
 ];
@@ -115,7 +115,7 @@ export function AllocActionDialog({
   // Unified STOCK + CREDIT account-level enable state (0 members; allocations happen in 新建策略 / 划拨)
   const [rMinPct, setRMinPct] = useState(bpToPctInput(initThresholds.r_min_bp));
   const [warnPct, setWarnPct] = useState(bpToPctInput(initThresholds.warn_bp));
-  const [selfTrade, setSelfTrade] = useState(String(alloc?.config?.self_trade ?? "reject_any"));
+  const [selfTrade, setSelfTrade] = useState(String(alloc?.config?.self_trade ?? "reject_crossable"));
   const [dueWarnDays, setDueWarnDays] = useState(String(initThresholds.due_warn_days));
   const [precheckRes, setPrecheckRes] = useState<AllocPrecheckResp | null>(initialPrecheck);
   const [prechecking, setPrechecking] = useState(false);
