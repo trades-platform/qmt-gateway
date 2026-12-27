@@ -3,18 +3,71 @@
 import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
-import type { StrategySummaryView } from "../../api/strategies";
+import type { PnlMetric, StrategiesPnlResp, StrategySummaryView } from "../../api/strategies";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 
 import { formatStrategyLabel, isPendingRestart, runnerDisabledText, strategyRowStatus } from "./helpers";
+import { fmtPnlDay, pnlAmount, pnlText, untrackedText, type PnlState } from "./pnl";
 import { shutdownStatus } from "./shutdown";
 import { ShutdownBadge, ShutdownBanner } from "./ShutdownStatus";
 import { strategyPath, useStrategies } from "./strategiesContext";
 import { StrategyRunActions } from "./StrategyActions";
 
-function StrategyRow({ s }: { s: StrategySummaryView }): ReactNode {
+function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
+  const it = pnl.data?.items.find((x) => x.sid === sid);
+  const untracked = it ? untrackedText(it) : null;
+  if (!it || untracked) {
+    return (
+      <td colSpan={2} className="b10-num muted" title={untracked?.long}>
+        {untracked?.short ?? (pnl.data ? "—" : pnl.failed ? "加载失败" : "加载中")}
+      </td>
+    );
+  }
+  return (["today", "total"] as const).map((metric) => {
+    const v = pnlText(it, metric);
+    return (
+      <td key={metric} className="b10-num" title={v.title}>
+        <div className={`mono ${v.cls}`}>{v.text}</div>
+        {v.note && <div className="b10-hint pnl-note">{v.note}</div>}
+      </td>
+    );
+  });
+}
+
+function PnlTotals({ pnl, nameOf }: { pnl: PnlState; nameOf: (sid: string) => string }): ReactNode {
+  if (!pnl.data) return pnl.failed && <Tag tone="warn">收益加载失败</Tag>;
+  const { items, totals }: StrategiesPnlResp = pnl.data;
+  const tracked = items.filter((it) => it.status !== "not_tracked");
+  if (tracked.length === 0) return null;
+  const total = (metric: PnlMetric, label: string): ReactNode => {
+    const v = pnlAmount(totals[`${metric}_e4`]);
+    const excluded = totals[`${metric}_excluded_sids`];
+    const notes = [
+      tracked.some((it) => it[`${metric}_e4`] !== null && it.estimated.includes(metric)) && "含估算",
+      excluded.length > 0 && `不含 ${excluded.length} 个`,
+    ].filter(Boolean);
+    return (
+      <span title={excluded.length > 0 ? `暂时算不出收益：${excluded.map(nameOf).join("、")}` : undefined}>
+        {label} <strong className={`mono ${v.cls}`}>{v.text}</strong>
+        {notes.length > 0 && <span className="muted">（{notes.join("，")}）</span>}
+      </span>
+    );
+  };
+  // 各账户换日时间可能不同，取最早的一天，不夸大数据的新旧
+  const asOf = tracked.flatMap((it) => it.as_of_day ?? []).sort()[0];
+  return (
+    <span className="pnl-totals">
+      {total("today", "今日合计")}
+      {total("total", "累计合计")}
+      {asOf && <span className="muted">截至 {fmtPnlDay(asOf, null)}</span>}
+      {pnl.failed && <Tag tone="warn">收益数据可能过期</Tag>}
+    </span>
+  );
+}
+
+function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): ReactNode {
   const navigate = useNavigate();
   const status = strategyRowStatus(s);
   const name = s.display_name?.trim();
@@ -52,15 +105,13 @@ function StrategyRow({ s }: { s: StrategySummaryView }): ReactNode {
         {status.detail && <div className="b10-hint b10-status-detail mono">{status.detail}</div>}
         {s.kind === "managed" && s.connected && <Tag tone="ok">已连接</Tag>}
         {s.takeover_confirmed && <Tag tone="ok">已接管</Tag>}
-      </td>
-      <td className="mono">
-        {s.current_rev} / {s.effective_rev ?? "-"} / {s.restorable_rev ?? "-"}
         {isPendingRestart(s) && (
-          <div>
+          <div title={`生效版本 rev ${s.effective_rev}，最新版本 rev ${s.current_rev}`}>
             <Tag tone="warn">待重启生效</Tag>
           </div>
         )}
       </td>
+      <PnlCells sid={s.sid} pnl={pnl} />
       <td className="mono">{s.allowed_accounts.join(", ") || "-"}</td>
       <td>
         <div className="b10-actions">
@@ -82,6 +133,7 @@ export function StrategiesPage(): ReactNode {
     busySid,
     error,
     pollFailed,
+    pnl,
     refresh,
     selectedRestoreSids,
     toggleRestoreSid,
@@ -170,8 +222,9 @@ export function StrategiesPage(): ReactNode {
       {error && <div className="banner banner-danger">{error}</div>}
 
       <div className="panel">
-        <div className="panel-head">
+        <div className="panel-head pnl-head">
           <span className="title">策略列表 ({data?.items.length ?? 0})</span>
+          <PnlTotals pnl={pnl} nameOf={(sid) => formatStrategyLabel(sid, displayNameBySid.get(sid))} />
           <span className="spacer" />
           <span className="muted mono">gen #{data?.gen_id ?? "-"}</span>
         </div>
@@ -182,18 +235,19 @@ export function StrategiesPage(): ReactNode {
                 <th>策略名称 / ID</th>
                 <th>类型 / 模式</th>
                 <th>状态</th>
-                <th>版本指针 (cur / eff / rest)</th>
+                <th className="b10-num">今日收益（元）</th>
+                <th className="b10-num">累计收益（元）</th>
                 <th>账户</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {(data?.items ?? []).map((s) => (
-                <StrategyRow key={s.sid} s={s} />
+                <StrategyRow key={s.sid} s={s} pnl={pnl} />
               ))}
               {(!data || data.items.length === 0) && (
                 <tr>
-                  <td colSpan={6} className="muted">
+                  <td colSpan={7} className="muted">
                     {data ? "暂无策略配置" : "正在加载策略列表..."}
                   </td>
                 </tr>

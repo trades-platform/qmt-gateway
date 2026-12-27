@@ -4,7 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as strategies from "../../../api/strategies";
-import type { StrategySummaryView } from "../../../api/strategies";
+import type { StrategiesPnlResp, StrategyPnlView, StrategySummaryView } from "../../../api/strategies";
 import { NAV } from "../../../nav";
 import { ShellContext, type ShellState } from "../../../shell/context";
 import { mountDom, type MountedDom } from "../../../test/dom";
@@ -49,13 +49,50 @@ function strategy(sid: string, over: Partial<StrategySummaryView> = {}): Strateg
   };
 }
 
+function pnlResp(over: Partial<StrategyPnlView>): StrategiesPnlResp {
+  const item: StrategyPnlView = {
+    sid: "s1",
+    status: "ok",
+    today_e4: 10_000,
+    month_e4: -20_000,
+    year_e4: 30_000,
+    total_e4: 40_000,
+    reasons: [],
+    missing_symbols: [],
+    ex_rights_symbols: [],
+    estimated: [],
+    since_limited: [],
+    as_of_day: "20261225",
+    since_day: "20251103",
+    equity_e4: 0,
+    basis: "cash",
+    accounts: [{ account_id: "acc_a" }],
+    ...over,
+  };
+  const { today_e4, month_e4, year_e4, total_e4 } = item;
+  return {
+    ts_us: 0,
+    items: [item],
+    totals: {
+      today_e4,
+      month_e4,
+      year_e4,
+      total_e4,
+      today_excluded_sids: [],
+      month_excluded_sids: [],
+      year_excluded_sids: [],
+      total_excluded_sids: [],
+    },
+  };
+}
+
 const SHELL = { health: null, accounts: [], hasToken: true } as unknown as ShellState;
 
 /** 每条已打开的日志流：断开时 signal 会被 abort。 */
 let streams: { url: string; signal: AbortSignal }[];
 let dom: MountedDom | null = null;
 
-async function open(path: string, items: StrategySummaryView[]): Promise<ReturnType<typeof createMemoryRouter>> {
+async function open(path: string, items: StrategySummaryView[], shell = SHELL): Promise<ReturnType<typeof createMemoryRouter>> {
   vi.spyOn(strategiesApi, "list").mockResolvedValue({
     gen_id: 1,
     runner_enabled: true,
@@ -70,7 +107,7 @@ async function open(path: string, items: StrategySummaryView[]): Promise<ReturnT
     initialEntries: [path],
   });
   dom = await mountDom(
-    <ShellContext.Provider value={SHELL}>
+    <ShellContext.Provider value={shell}>
       <RouterProvider router={router} />
     </ShellContext.Provider>,
   );
@@ -85,6 +122,7 @@ const liveStreams = (): string[] => streams.filter((s) => !s.signal.aborted).map
 
 beforeEach(() => {
   streams = [];
+  vi.spyOn(strategiesApi, "pnl").mockRejectedValue(new Error("no pnl"));
   vi.spyOn(strategiesApi, "entries").mockResolvedValue({ strategies: {} });
   vi.spyOn(strategiesApi, "status").mockRejectedValue(new Error("no status"));
   vi.spyOn(strategiesApi, "logs").mockImplementation(async (sid) => ({
@@ -201,6 +239,54 @@ describe("策略列表与详情页路由", () => {
     } finally {
       overview.Component = original;
     }
+  });
+
+  it("概览顶部显示四项收益、数据日期与口径；不统计的策略只说明原因", async () => {
+    const pnl = vi.spyOn(strategiesApi, "pnl").mockResolvedValue(pnlResp({ basis: "credit_limit" }));
+    await open("/strategies/s1", [strategy("s1")]);
+    const tiles = [...dom!.host.querySelectorAll(".b10-alloc-tile")].map((t) => t.textContent);
+    expect(tiles).toEqual(["今日收益+1.00", "本月收益-2.00", "今年收益+3.00", "累计收益+4.00自 2025-11-03 起"]);
+    expect(dom!.host.textContent).toContain("截至 12-25");
+    expect(dom!.host.textContent).toContain("未扣融资利息");
+    await dom!.unmount();
+
+    pnl.mockResolvedValue(pnlResp({ status: "not_tracked", reasons: ["paper"], basis: null, as_of_day: null }));
+    await open("/strategies/s1", [strategy("s1", { mode: "paper" })]);
+    expect(dom!.host.textContent).toContain("模拟盘暂不统计收益");
+    expect(dom!.host.querySelector(".b10-alloc-tile")).toBeNull();
+  });
+
+  it("收益单独每 10 秒轮询：晚到的旧响应不覆盖新值，失败保留旧值且不影响列表，未登录不请求", async () => {
+    const pending: { resolve: (r: StrategiesPnlResp) => void; reject: (e: Error) => void }[] = [];
+    const pnl = vi
+      .spyOn(strategiesApi, "pnl")
+      .mockImplementation(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
+    const later: (() => void)[] = [];
+    const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: () => void, ms: number) => {
+      if (ms === 10_000) later.push(fn);
+      return 0;
+    }) as unknown as typeof window.setInterval);
+
+    await open("/strategies", [strategy("s1")]);
+    expect(pnl).toHaveBeenCalledTimes(1);
+    expect(setIntervalSpy.mock.calls.map((c) => c[1])).toEqual(expect.arrayContaining([4000, 10_000]));
+    // 收益还没返回时，策略列表已经可用
+    expect(dom!.host.textContent).toContain("策略列表 (1)");
+    later[0]!();
+    await act(async () => pending[1]!.resolve(pnlResp({ today_e4: 20_000 })));
+    await act(async () => pending[0]!.resolve(pnlResp({ today_e4: 10_000 })));
+    const today = (): string | null | undefined => dom!.host.querySelector("tbody td.b10-num")?.textContent;
+    expect(today()).toBe("+2.00");
+    later[0]!();
+    await act(async () => pending[2]!.reject(new Error("down")));
+    expect(today()).toBe("+2.00");
+    expect(dom!.host.textContent).toContain("收益数据可能过期");
+    expect(dom!.host.querySelector(".banner-danger")).toBeNull();
+    await dom!.unmount();
+
+    pnl.mockClear();
+    await open("/strategies", [], { ...SHELL, hasToken: false });
+    expect(pnl).not.toHaveBeenCalled();
   });
 
   it("概览列出不能启动的原因；配置页显示未知字段并可回滚", async () => {

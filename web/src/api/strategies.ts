@@ -90,6 +90,88 @@ export interface StrategiesListResp {
   items: StrategySummaryView[];
 }
 
+export type PnlMetric = "today" | "month" | "year" | "total";
+
+/** 收益金额，单位 e4 元；null 表示算不出来，原因在 `reasons`。 */
+export type PnlAmounts = Record<`${PnlMetric}_e4`, number | null>;
+
+export interface PnlFigures extends PnlAmounts {
+  status: "ok" | "estimated" | "partial" | "unavailable" | "not_tracked";
+  /** 缺数或不统计的原因，如 no_price、backfilling、not_shared、paper、observe */
+  reasons: string[];
+  missing_symbols: string[];
+  /** 疑似除权但还没有录入公司行为的标的 */
+  ex_rights_symbols: string[];
+  /** 含估算价格的指标 */
+  estimated: PnlMetric[];
+  /** 因缺少历史价格，只能从 `since_day` 起算的指标 */
+  since_limited: PnlMetric[];
+  /** 「今日」对应的交易日，YYYYMMDD */
+  as_of_day: string | null;
+  since_day: string | null;
+  equity_e4: number | null;
+  /** 两融（credit_limit）的权益按买入额度计，收益未扣融资利息 */
+  basis: "cash" | "credit_limit" | "mixed" | null;
+}
+
+export interface StrategyPnlView extends PnlFigures {
+  sid: string;
+  /** 只有一个账户时仅含 `account_id` */
+  accounts: ({ account_id: string } & Partial<PnlFigures>)[];
+}
+
+export interface StrategiesPnlResp {
+  ts_us: number;
+  items: StrategyPnlView[];
+  /** 只合计算得出来的策略；未计入的列在 `*_excluded_sids`，不含本来就不统计的策略 */
+  totals: PnlAmounts & Record<`${PnlMetric}_excluded_sids`, string[]>;
+}
+
+export interface PnlDailyRowView {
+  trading_day: string;
+  pnl_e4: number | null;
+  cum_pnl_e4: number | null;
+  equity_e4: number | null;
+  cash_e4: number | null;
+  mv_e4: number | null;
+  inflow_e4: number | null;
+  outflow_e4: number | null;
+  quality: "OK" | "EST" | null;
+  finalized: boolean;
+}
+
+/** 一笔本金进出：资金划拨、持仓划拨或人工调整。 */
+export interface PnlFlowView {
+  jid: number;
+  account_id: string;
+  trading_day: string;
+  ts_us: number;
+  kind: "TRANSFER" | "ADJUST";
+  symbol: string | null;
+  qty: number;
+  cash_e4: number | null;
+  price_e4: number | null;
+  amount_e4: number | null;
+  estimated: boolean;
+  request_id: string | null;
+  note: string | null;
+}
+
+export interface StrategyPnlDailyResp {
+  ts_us: number;
+  sid: string;
+  from: string;
+  to: string;
+  summary: StrategyPnlView;
+  /** 按交易日升序 */
+  rows: PnlDailyRowView[];
+  rows_truncated: boolean;
+  /** 最新的在前 */
+  flows: PnlFlowView[];
+  flows_truncated: boolean;
+  notes: { code: string; text: string }[];
+}
+
 export interface StrategyFullStatusResp extends StrategySummaryView {
   status_file: Record<string, unknown> | null;
   derived_state: string;
@@ -295,6 +377,18 @@ export const strategiesApi = {
     request<StrategyFullStatusResp>("GET", `/strategies/${encodeURIComponent(sid)}/status`, undefined, signal).then(
       (r) => r.data,
     ),
+  pnl: (signal?: AbortSignal) =>
+    request<StrategiesPnlResp>("GET", "/strategies/pnl", undefined, signal).then((r) => r.data),
+  /** 日期为 YYYYMMDD，省略时取近一年 */
+  pnlDaily: (sid: string, range: { from?: string; to?: string; account_id?: string } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams(Object.entries(range).filter(([, v]) => v)).toString();
+    return request<StrategyPnlDailyResp>(
+      "GET",
+      `/strategies/${encodeURIComponent(sid)}/pnl/daily${q ? `?${q}` : ""}`,
+      undefined,
+      signal,
+    ).then((r) => r.data);
+  },
   preflight: (sid: string, rev: number, signal?: AbortSignal) =>
     request<StrategyPreflightResp>(
       "GET",

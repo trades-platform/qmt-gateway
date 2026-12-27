@@ -1,4 +1,4 @@
-/* 策略页外层：4s 列表轮询、共享操作与弹窗。列表页和详情页在其中切换，不会重复轮询。 */
+/* 策略页外层：4s 列表轮询、10s 收益轮询、共享操作与弹窗。列表页和详情页在其中切换，不会重复轮询。 */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Outlet, useLocation } from "react-router-dom";
@@ -14,6 +14,7 @@ import { useShell } from "../../shell/context";
 import { toast } from "../../ui/Toast";
 
 import { formatStrategyError, reconcileRestoreSelection } from "./helpers";
+import { useStrategiesPnl } from "./pnl";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
 import {
   ConfirmActionDialog,
@@ -41,6 +42,7 @@ export function StrategiesLayout(): ReactNode {
   const { health, accounts, hasToken } = useShell();
   const { pathname } = useLocation();
   const [data, setData] = useState<StrategiesListResp | null>(null);
+  const { pnl, reload: reloadPnl } = useStrategiesPnl(hasToken);
   const { state: entries, reload: reloadEntries } = useStrategyEntries();
   const [selectedRestoreSids, setSelectedRestoreSids] = useState<Set<string>>(new Set());
   const [busySid, setBusySid] = useState<string | null>(null);
@@ -143,10 +145,12 @@ export function StrategiesLayout(): ReactNode {
     busySid,
     error: actionError ?? pollError,
     pollFailed: pollError !== null,
+    pnl,
     entries,
     refresh: () => {
       setActionError(null);
       void refresh();
+      reloadPnl();
     },
 
     selectedRestoreSids,

@@ -10,7 +10,9 @@ import {
   newRequestId,
   shouldReconnectLogSse,
   type StrategiesListResp,
+  type StrategiesPnlResp,
   type StrategyEntrySchema,
+  type StrategyPnlView,
   type StrategySummaryView,
 } from "../../api/strategies";
 import {
@@ -32,6 +34,7 @@ import {
 } from "./helpers";
 import { mountDom } from "../../test/dom";
 import { ParamsForm } from "./ParamsForm";
+import { pnlAmount, pnlText } from "./pnl";
 import { StrategiesPage } from "./StrategiesPage";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
 import { StrategyRunActions } from "./StrategyActions";
@@ -128,6 +131,7 @@ function withStrategies(over: Partial<StrategiesState>, children: ReactNode): JS
     busySid: null,
     error: null,
     pollFailed: false,
+    pnl: { data: null, failed: false },
     entries: LOADING_ENTRIES,
     refresh: NOOP,
     selectedRestoreSids: new Set(["s_live"]),
@@ -327,6 +331,89 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(onStopAll).toHaveBeenCalledOnce();
     expect(dom.host.querySelector('[aria-label="停机清单"]')).toBeNull();
     await dom.unmount();
+  });
+
+  const pnlOf = (sid: string, over: Partial<StrategyPnlView> = {}): StrategyPnlView => ({
+    sid,
+    status: "ok",
+    today_e4: 12_305_000,
+    month_e4: 0,
+    year_e4: 0,
+    total_e4: -3_200_000,
+    reasons: [],
+    missing_symbols: [],
+    ex_rights_symbols: [],
+    estimated: [],
+    since_limited: [],
+    as_of_day: "20261225",
+    since_day: "20261201",
+    equity_e4: 0,
+    basis: "cash",
+    accounts: [{ account_id: "acc_a" }],
+    ...over,
+  });
+  const NO_FIGURES = { today_e4: null, month_e4: null, year_e4: null, total_e4: null };
+
+  it("收益带正负号并红涨绿跌，估算与缺数说明原因", () => {
+    expect(pnlAmount(12_305_000)).toEqual({ text: "+1,230.50", cls: "tone-up" });
+    expect(pnlAmount(-3_200_000)).toEqual({ text: "-320.00", cls: "tone-down" });
+    // 不足一分钱时显示为 0，不能是红色的 +0.00
+    for (const v of [0, 49, -49]) expect(pnlAmount(v), String(v)).toEqual({ text: "0.00", cls: "" });
+
+    const note = (over: Partial<StrategyPnlView>): string | null => pnlText(pnlOf("s", over), "today").note;
+    expect(note({})).toBeNull();
+    expect(note({ estimated: ["today"] })).toBe("估算");
+    expect(note({ estimated: ["total"] })).toBeNull();
+    expect(note({ ex_rights_symbols: ["600000.SH"], estimated: ["today"] })).toBe("疑似除权未录入");
+    expect(note({ since_limited: ["today"], since_day: "20251231" })).toBe("自 2025-12-31 起");
+    expect(note({ ...NO_FIGURES, reasons: ["no_price"], missing_symbols: ["600000.SH"] })).toBe("缺行情：600000.SH");
+    expect(note({ ...NO_FIGURES, reasons: ["backfilling"] })).toBe("历史收盘价补算中");
+    expect(note({ ...NO_FIGURES, reasons: ["added_later"] })).toContain("added_later");
+  });
+
+  it("列表显示今日与累计两列及合计；不统计或算不出的策略说明原因，不计作 0", () => {
+    const sids = ["s_ok", "s_gap", "s_none", "s_paper", "s_obs"];
+    const data: StrategiesPnlResp = {
+      ts_us: 0,
+      items: [
+        pnlOf("s_ok", { estimated: ["today"] }),
+        pnlOf("s_gap", { ...NO_FIGURES, status: "unavailable", reasons: ["no_price"], missing_symbols: ["600000.SH"] }),
+        ...["not_shared", "paper", "observe"].map((reason, i) =>
+          pnlOf(sids[i + 2]!, { ...NO_FIGURES, status: "not_tracked", reasons: [reason], as_of_day: null }),
+        ),
+      ],
+      totals: {
+        today_e4: 12_305_000,
+        month_e4: 0,
+        year_e4: 0,
+        total_e4: -3_200_000,
+        today_excluded_sids: ["s_gap"],
+        month_excluded_sids: [],
+        year_excluded_sids: [],
+        total_excluded_sids: ["s_gap"],
+      },
+    };
+    const list = { ...LIST_DATA, items: sids.map((sid) => ({ ...SAMPLE_LIVE, sid })) };
+    const render = (failed: boolean): HTMLElement => {
+      const el = document.createElement("div");
+      el.innerHTML = renderToStaticMarkup(withStrategies({ data: list, pnl: { data, failed } }, <StrategiesPage />));
+      return el;
+    };
+    const el = render(false);
+    const cells = [...el.querySelectorAll("tbody tr")].map((tr) =>
+      [...tr.querySelectorAll("td.b10-num")].map((td) => td.textContent),
+    );
+    expect(cells).toEqual([
+      ["+1,230.50估算", "-320.00"],
+      ["—缺行情：600000.SH", "—缺行情：600000.SH"],
+      ["— 未启用分账"],
+      ["模拟盘暂不统计"],
+      ["—"],
+    ]);
+    expect(el.querySelector(".pnl-totals")?.textContent).toBe(
+      "今日合计 +1,230.50（含估算，不含 1 个）累计合计 -320.00（不含 1 个）截至 12-25",
+    );
+    expect(render(true).querySelector(".pnl-totals")?.textContent).toContain("收益数据可能过期");
   });
 
   it("行状态用中文区分运行与停止，启停按钮随状态变化", () => {
