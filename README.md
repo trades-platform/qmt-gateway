@@ -269,7 +269,7 @@ Host baseline before live trading:
 - **Disable sleep & automatic reboot**: set Windows Power Plan to High Performance (sleep = Never; Gateway also calls `SetThreadExecutionState` while running) and disable Windows Update active-hours automatic restarts.
 - **Exclude DB/WAL from antivirus real-time scanning**: add `gateway.db`, `-wal`, `-shm`, `backup_dir`, and `strategy_log_root` to Windows Defender exclusions to prevent `SQLITE_BUSY` / lock stalls.
 - **Clock sync (`w32time`)**: verify NTP sync (`w32tm /query /status`) so trading-session guards, EOD rollover, and log timestamps stay accurate.
-- **Planned shutdown**: in Web `/strategies`, click **STOP-ALL**, wait until `safe_to_shutdown` reports safe, then press `Ctrl+C` (Windows) or `systemctl stop` (Linux).
+- **Planned shutdown**: in Web `/strategies`, click **STOP-ALL**, wait until the shutdown badge at the top of the page turns green (`可安全停机`, i.e. `safe_to_shutdown=true`), then press `Ctrl+C` (Windows) or `systemctl stop` (Linux).
 
 ### B12 Live Windows QMT Manual Verification Checklist (Requires Real Windows QMT Terminal)
 

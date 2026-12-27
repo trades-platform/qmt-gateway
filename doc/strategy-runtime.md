@@ -210,7 +210,7 @@ NSSM 为第三方包装器，已从本仓库彻底移除（`773ed34`）。Window
 | 方式 B：开机即启动 | `Register-ScheduledTask`（`-AtStartup` + 重启策略 + QMT 用户身份） | 需先于桌面登录启动 Gateway 时使用 | **注意**：`Stop-ScheduledTask` 等价强杀（不触发优雅停机），按崩溃语义恢复（WAL + Job 回收 + 接管期限清撤） |
 
 - **Linux Gateway**：继续使用 `deploy/linux/qmt-gateway.service`（启用 Web 控制时 `ExecStart` 运行 `qmt-gateway-web`，`TimeoutStopSec` 调整为 `45`）。
-- **计划停机标准规程**：先在 Web 点击「全部停止」（`POST /api/v1/strategies/stop-all`），**等待页面显示 `safe_to_shutdown=true`（挂单已清零，可以停机）**，再对 Gateway 发 `Ctrl+C`（Windows 方式 A）或 `systemctl stop`（Linux）。
+- **计划停机标准规程**：先在 Web 点击「全部停止」（`POST /api/v1/strategies/stop-all`），**等待页面顶部的停机状态变为绿色「可安全停机」（即 `safe_to_shutdown=true`，挂单已清零）**，再对 Gateway 发 `Ctrl+C`（Windows 方式 A）或 `systemctl stop`（Linux）。
 
 ---
 
@@ -304,7 +304,7 @@ sequenceDiagram
 - 由 Gateway 100ms ticker 每秒推进，每账户限速 `cancel_job_per_sec`：SENT/ACCEPTED/DEFERRED 不重发；FAILED 退避 2s 换新请求（不带旧 `client_cancel_id`）；ACCEPTED 超 30s 先向柜台核实再重试。
 - 状态：`OPEN`（有可撤目标）→ `WAITING_BROKER`（仅剩无委托号 `UNKNOWN` 单，已登记 DEFERRED；不阻塞策略重启但**禁止停机**）→ `DONE`（全部目标终态）。
 - **统一禁撤窗口**：`session_guard="enforce"` 或共享账户在 `no_cancel_windows` 内，所有撤单路径（策略直撤、DEFERRED 补发、启动核验、清撤任务，含 `flush_deferred_cancels_for_order`）一律只登记为 DEFERRED，窗口结束后由 `cancel_tick` 补发。
-- **`safe_to_shutdown=true` 四项充分条件**（全满足才允许停机，否则 Web 逐项列阻因）：
+- **`safe_to_shutdown=true` 四项充分条件**（全满足才允许停机，否则 Web 在停机清单中逐项列阻因；策略正常运行只作中性提示，异常或未收尾的事项才显示黄色横幅）：
   1. 无非 `DONE` 的清撤任务；
   2. 所有托管及 `takeover_required` 的 sid（含已停止）均无非终态订单；
   3. 无正在计时的接管期限；
