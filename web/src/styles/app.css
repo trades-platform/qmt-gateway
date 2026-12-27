@@ -2506,6 +2506,31 @@ button:disabled {
   flex-direction: column;
   gap: 8px;
 }
+.b10-alloc-tiles.sd-funds {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  margin-bottom: 0;
+}
+.sd-params {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin: 0;
+}
+.sd-params dt {
+  font-size: 11px;
+  color: var(--fg2);
+  margin-bottom: 3px;
+}
+.sd-params dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sd-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
 .sd-pad {
   padding: 10px;
 }

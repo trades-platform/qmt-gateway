@@ -6,6 +6,7 @@ import { strategiesApi, type StrategyEntrySchema } from "../../../api/strategies
 import { KvTable, type KvRow } from "../../../ui/KvTable";
 import { Segmented } from "../../../ui/Segmented";
 import {
+  configValueText,
   DUPLICATE_SESSION_OPTIONS,
   findSelectOption,
   ON_START_ORDERS_OPTIONS,
@@ -38,19 +39,12 @@ const FIELDS: Readonly<Record<string, { label: string; options?: readonly Strate
   allowed_ips: { label: "允许的来源 IP" },
 };
 
-function valueText(v: unknown): string {
-  if (v === null || v === undefined || v === "") return "-";
-  if (typeof v === "boolean") return v ? "是" : "否";
-  if (Array.isArray(v) && v.every((x) => typeof x !== "object" || x === null)) return v.join("、") || "-";
-  return typeof v === "object" ? JSON.stringify(v) : String(v);
-}
-
 function configRows(config: Record<string, unknown>): KvRow[] {
   return Object.entries(config)
     .filter(([k]) => k !== "params" && k !== "schema")
     .map(([k, v]) => ({
       k: FIELDS[k]?.label ?? k,
-      v: (FIELDS[k]?.options && findSelectOption(FIELDS[k].options, String(v))?.label) || valueText(v),
+      v: (FIELDS[k]?.options && findSelectOption(FIELDS[k].options, String(v))?.label) || configValueText(v),
       title: k,
     }));
 }
@@ -59,7 +53,7 @@ function paramRows(config: Record<string, unknown>, entry: StrategyEntrySchema |
   const params = config.params;
   if (!params || typeof params !== "object") return [];
   const props = resolveParamsProperties(entry?.params_schema);
-  return Object.entries(params).map(([k, v]) => ({ k: props[k]?.title ?? k, v: valueText(v), title: k }));
+  return Object.entries(params).map(([k, v]) => ({ k: props[k]?.title ?? k, v: configValueText(v), title: k }));
 }
 
 export function ConfigTab({ s }: StrategyTabContext): ReactNode {
