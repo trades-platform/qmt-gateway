@@ -280,13 +280,15 @@ async def test_exit_reason_is_taken_only_from_the_status_file_of_the_same_run(tm
     app = GatewayApp(
         load_config_text(_yaml(tmp_path / "why.db", tmp_path / "st", log_root)), clock=_clock_at(10, 0)
     )
-    # argv: exit code, then overrides for the status document the child leaves behind.
+    # argv: exit code, status directory, then overrides for the status document the child leaves behind. The child
+    # pads the oversized document itself: Windows limits a command line to 32767 characters.
     child = (
         "import json, os, pathlib, sys; sys.stdin.readline(); rc = int(sys.argv[1]); "
         "doc = {'run_id': os.environ['QGW_RUN_ID'], 'state': 'exited', 'exit_code': rc, "
         "'exit_reason': 'refused\\x1b[31m by\\n\\u202e policy \\ud800' "
         "+ os.environ['QGW_STRATEGY_SECRET'] + 'x' * 900}; "
-        "doc.update(json.loads(sys.argv[3])); p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True); "
+        "doc.update(json.loads(sys.argv[3])); doc['pad'] = 'x' * doc.pop('pad_len', 0); "
+        "p = pathlib.Path(sys.argv[2]); p.mkdir(parents=True, exist_ok=True); "
         "(p / 'status.json').write_text(json.dumps(doc)); sys.exit(rc)"
     )
     cases: list[tuple[int, dict[str, Any], str]] = [
@@ -296,7 +298,7 @@ async def test_exit_reason_is_taken_only_from_the_status_file_of_the_same_run(tm
         (3, {"state": "running"}, "exit_3"),
         (3, {"exit_code": 0}, "exit_3"),
         (3, {"exit_reason": ["not text"]}, "exit_3"),
-        (3, {"pad": "x" * 70_000}, "exit_3"),
+        (3, {"pad_len": 70_000}, "exit_3"),
         # Another process holds the lock, so the file is not about this run whatever it says.
         (4, {"exit_reason": "status of the lock holder"}, "exit_4"),
         (1, {"exit_reason": "no ready quote source agent"}, "crash_rc_1:no ready quote source agent"),
@@ -314,7 +316,7 @@ async def test_exit_reason_is_taken_only_from_the_status_file_of_the_same_run(tm
                 assert reason.startswith(expected) and len(reason) <= 500 and reason.isprintable()
                 assert "***" in reason, "the run's secret must be masked"
             else:
-                assert reason == expected, (rc, doc if len(str(doc)) < 200 else "oversized")
+                assert reason == expected, (rc, doc)
             if rc != 1:
                 assert app.strategy_registry.generation.strategies[sid].desired.reason == reason
     finally:
