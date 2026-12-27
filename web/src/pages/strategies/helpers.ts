@@ -190,6 +190,7 @@ export function formatStrategyError(err: unknown): string {
       const retry = typeof d?.retry_after_s === "number" ? `，请 ${d.retry_after_s}s 后重试` : "";
       return `请求限流 (429 ${err.code})${retry}：${err.message}`;
     }
+    if (reason === "pnl_initializing") return "网关正在加载收益账本，请稍候。";
     if (d?.field === "disconnect_grace_ms") {
       // 也会在启动时出现：旧版本可能保存了超出实盘上限的值
       return `断线宽限超出允许范围，请在「配置 → 高级设置」中修改后重新保存。（${err.message}）`;

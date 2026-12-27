@@ -10,6 +10,7 @@ import { ConfigTab } from "./ConfigTab";
 import { LimitsTab } from "./LimitsTab";
 import { LogsTab } from "./LogsTab";
 import { OverviewTab } from "./OverviewTab";
+import { PnlTab } from "./PnlTab";
 
 /** 标签组件的入参；共享数据和操作用 `useStrategies()` 取。 */
 export interface StrategyTabContext {
@@ -30,6 +31,7 @@ export interface StrategyTab {
 
 export const STRATEGY_TABS: readonly StrategyTab[] = [
   { id: "overview", label: "概览", Component: OverviewTab },
+  { id: "pnl", label: "收益", Component: PnlTab },
   { id: "logs", label: "日志", fill: true, Component: LogsTab },
   {
     id: "config",

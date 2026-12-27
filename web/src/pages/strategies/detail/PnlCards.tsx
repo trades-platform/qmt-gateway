@@ -1,11 +1,12 @@
 /* 概览顶部的四项收益：今日、本月、今年、累计。 */
 
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import type { PnlMetric, StrategyPnlView } from "../../../api/strategies";
 import { Tag } from "../../../ui/Tag";
 import { fmtPnlDay, pnlText, untrackedText } from "../pnl";
-import { useStrategies } from "../strategiesContext";
+import { strategyPath, useStrategies } from "../strategiesContext";
 
 const CARDS: readonly [PnlMetric, string][] = [
   ["today", "今日收益"],
@@ -41,6 +42,10 @@ export function PnlCards({ sid }: { sid: string }): ReactNode {
         <span className="title">收益（元）</span>
         {it?.as_of_day && <span className="muted">截至 {fmtPnlDay(it.as_of_day, null)}</span>}
         {it && pnl.failed && <Tag tone="warn">数据可能过期</Tag>}
+        <span className="spacer" />
+        <Link to={strategyPath(sid, "pnl")} replace>
+          曲线与明细
+        </Link>
       </div>
       <div className="panel-body">
         {!it || empty !== null ? (
