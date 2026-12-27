@@ -47,6 +47,6 @@ export function useStrategies(): StrategiesState {
   return ctx;
 }
 
-export function strategyPath(sid: string): string {
-  return `/strategies/${encodeURIComponent(sid)}`;
+export function strategyPath(sid: string, tab?: string): string {
+  return `/strategies/${encodeURIComponent(sid)}${tab ? `?tab=${tab}` : ""}`;
 }

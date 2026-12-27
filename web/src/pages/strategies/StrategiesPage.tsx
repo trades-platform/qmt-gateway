@@ -29,8 +29,10 @@ function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
     const v = pnlText(it, metric);
     return (
       <td key={metric} className="b10-num" title={v.title}>
-        <div className={`mono ${v.cls}`}>{v.text}</div>
-        {v.note && <div className="b10-hint pnl-note">{v.note}</div>}
+        <Link to={strategyPath(sid, "pnl")} className="pnl-link">
+          <div className={`mono ${v.cls}`}>{v.text}</div>
+          {v.note && <div className="b10-hint pnl-note">{v.note}</div>}
+        </Link>
       </td>
     );
   });

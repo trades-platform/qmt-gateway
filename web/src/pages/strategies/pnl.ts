@@ -84,7 +84,7 @@ const REASON_TEXT: Record<string, string> = {
   internal_error: "统计出错，请查看网关日志",
 };
 
-function reasonText(it: StrategyPnlView): string {
+export function reasonText(it: StrategyPnlView): string {
   const texts = it.reasons.map((r) =>
     r === "no_price" && it.missing_symbols.length > 0
       ? `缺行情：${symbolList(it.missing_symbols)}`
