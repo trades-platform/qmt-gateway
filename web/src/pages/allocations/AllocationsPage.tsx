@@ -344,18 +344,39 @@ export function AllocationsView({
           </div>
           <div className="panel-body">
             <div className="b10-alloc-tiles">
+              {data.account_type === "CREDIT" ? (
+                <>
+                  <div className="b10-alloc-tile">
+                    <span className="b10-alloc-tile-label">剩余可分配额度（元）</span>
+                    <strong className="b10-alloc-tile-val mono">{fmtE4OrPending(data.unassigned.cash_e4)}</strong>
+                    <span className="b10-alloc-tile-sub">含可融资额度，不能银证转出</span>
+                  </div>
+                  <div className="b10-alloc-tile">
+                    <span className="b10-alloc-tile-label">实际现金（元）</span>
+                    <strong className="b10-alloc-tile-val mono">
+                      {fmtE4OrPending(credit?.account.available_cash_e4)}
+                    </strong>
+                    <span className="b10-alloc-tile-sub">银证转出参考，以券商可取金额为准</span>
+                  </div>
+                </>
+              ) : (
+                <div className="b10-alloc-tile">
+                  <span className="b10-alloc-tile-label">未归属空闲资金（元）</span>
+                  <strong className="b10-alloc-tile-val mono">{fmtE4(data.unassigned.cash_e4)}</strong>
+                  <span className="b10-alloc-tile-sub">可手工动用 / 银证转出参考</span>
+                </div>
+              )}
               <div className="b10-alloc-tile">
-                <span className="b10-alloc-tile-label">未归属空闲资金（元）</span>
-                <strong className="b10-alloc-tile-val mono">{fmtE4(data.unassigned.cash_e4)}</strong>
-                <span className="b10-alloc-tile-sub">可手工动用 / 银证转出参考</span>
-              </div>
-              <div className="b10-alloc-tile">
-                <span className="b10-alloc-tile-label">成员正权益现金合计（元）</span>
+                <span className="b10-alloc-tile-label">
+                  {data.account_type === "CREDIT" ? "成员正份额合计（元）" : "成员正权益现金合计（元）"}
+                </span>
                 <strong className="b10-alloc-tile-val mono">{fmtE4(positiveClaimsCashE4)}</strong>
                 <span className="b10-alloc-tile-sub mono">
-                  {data.unassigned.cash_e4 !== null
-                    ? `账户现金守恒合计 ${fmtE4(positiveClaimsCashE4 + data.unassigned.cash_e4)} 元`
-                    : "仅计正向认领"}
+                  {data.account_type === "CREDIT"
+                    ? `账户可分配容量 ${fmtE4OrPending(credit?.account.capacity_e4)} 元`
+                    : data.unassigned.cash_e4 !== null
+                      ? `账户现金守恒合计 ${fmtE4(positiveClaimsCashE4 + data.unassigned.cash_e4)} 元`
+                      : "仅计正向认领"}
                 </span>
               </div>
               <div className="b10-alloc-tile">

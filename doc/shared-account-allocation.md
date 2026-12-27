@@ -503,6 +503,8 @@ U_sell[s]     = min(U_qty[s], phys.available_qty - claims_sell[s])
 U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qty[s] - claims_sell[s]))
 ```
 
+资金部分以上为 `STOCK` 口径；`CREDIT` 用可分配容量代替 `phys_cash`，偏差处理与告警以 §10 为准（只告警，不冻结）。
+
 - **缺口判定**（仅当完整快照前置采样 **`req_start_us > last_post_us`** 时执行）：
   - 现金缺口：`phys_cash + Σ open BUY reserve < claims_cash − tol`；
   - 数量缺口：`phys.total_qty + Σ open SELL qty < claims_qty[s]`；
@@ -533,7 +535,7 @@ U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qt
 
 | 操作 | 核心约束 |
 |---|---|
-| 现金 `UNASSIGNED → sid` | `amount ≤ min(U_cash, available_cash_e4 − Σ max(0, owner 可用现金))`；无未认领 ORPHAN 及该维未决占用 |
+| 现金 `UNASSIGNED → sid` | `STOCK`：`amount ≤ min(U_cash, available_cash_e4 − Σ max(0, owner 可用现金))`；`CREDIT`：`amount ≤ 容量 − claims_cash`（§10），容量未知时拒绝；无未认领 ORPHAN 及该维未决占用 |
 | 现金 `sid → UNASSIGNED` / `sid → sid'` | `amount ≤ cash − Σreserve` |
 | 持仓 `UNASSIGNED → sid` | 分别指定可卖 `x ≤ U_sell`、不可卖 `y ≤ U_locked`、`x + y ≤ U_qty`（均 ≥0）；须提供成本或柜台 `cost_price`，均无则拒绝 |
 | 持仓 `sid → UNASSIGNED` / `sid → sid'` | `x ≤ sellable − Σreserve`、`y ≤ total − sellable`；按 `cost_out` 结转，双边守恒 |
@@ -633,5 +635,12 @@ flowchart TB
   - 实时维持担保比例由自算 `A × 10000 // L` 判定：跌破 `r_min_bp`（或资产/负债未知、快照陈旧）时**仅拦截新买入（33/27）**，继续放行卖出与还款（34/31/32）；`L = 0` 直接放行；通过 `PUT .../allocations/config` 修改阈值立即生效。
 - **零运行时全局冻结与随时停用**：
   - 彻底移除 `alloc_freeze` 与 `alloc_credit_*` 全局阻断表/触发器；现金/持仓/负债偏差、柜台拒单、维保预警、存量合约临期、融券提示均仅记录日志并推送 `AlertSink` 告警，绝不冻结其他策略。
+  - **资金核对口径**（`derive_budget`，漂移检查、划拨、`ADJUST`、恢复重做、Web 与北向 `UNASSIGNED` 共用）：`STOCK` 用实际资金（可用 + 冻结）；`CREDIT` 用上述「容量」，从不退回纯现金。`CREDIT` 依次判断：
+    1. 维持担保比低于 `r_min_bp`：只报 `ALLOC_MAINT_BELOW_R_MIN`，资金核对暂停，已有告警状态保持不变；
+    2. 总资产、总负债、可融资额度或可用资金缺失：报 `ALLOC_CREDIT_CAPACITY_UNKNOWN`。只缺可融资额度时，仍可按可用资金分配（与启用前校验一致）；
+    3. `容量 + 在途买单 < 份额合计 − max(¥50, 份额合计 × 5%)`：报 `ALLOC_CREDIT_BUDGET_EXCEEDED`。
+  - 后两项连续 `drift_confirm_runs` 次才报；`STOCK` 与持仓偏差（`ALLOC_DRIFT_ALERT`）首次即报。保证金可用余额只写入告警数据，不限制容量。
+  - **重复与恢复**：同一问题每 30 分钟重报一次。差额比已报过的最大值再扩大 `max(容差, 10%)` 时提前重报，最短间隔 5 分钟。连续 `drift_confirm_runs` 次正常后清除状态，并记一条 INFO `ALLOC_DRIFT_RECOVERED`。融券、负债偏差与合约临期提醒也是每 30 分钟一次。
+  - 券商主动推送的两融资产若缺少可融资额度、总资产或总负债，沿用上次的值；主动查询的结果不沿用。
   - 停用共享分账仅要求当前无未终结共享单即可随时执行（自动清零各策略虚拟台账，不影响柜台存量持仓与融资合约）。
 

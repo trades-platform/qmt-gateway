@@ -22,6 +22,7 @@ class AlertRecord:
     msg: str
     data: dict[str, Any] | None = None
     notify: bool = False  # always push to webhooks, bypassing their level filter and cooldown
+    dedupe_key: str | None = None  # webhook cooldown key; None = the code alone
 
 
 class AlertSink:
@@ -51,8 +52,12 @@ class AlertSink:
         msg: str = "",
         data: dict[str, Any] | None = None,
         notify: bool = False,
+        dedupe_key: str | None = None,
     ) -> AlertRecord:
-        """``notify=True`` is for rare state changes the user must see; the caller is responsible for not repeating."""
+        """``notify=True`` is for rare state changes the user must see; the caller is responsible for not repeating.
+
+        ``dedupe_key`` separates alerts of one code that concern different things, such as accounts or symbols.
+        """
         red = self._redactor
         if red:
             msg = red.redact_text(msg)
@@ -65,6 +70,7 @@ class AlertSink:
             msg=msg,
             data=dict(data) if data is not None else None,
             notify=notify,
+            dedupe_key=dedupe_key,
         )
         self._recent.append(rec)
         lvl = getattr(logging, level.upper(), logging.WARNING)

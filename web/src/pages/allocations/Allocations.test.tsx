@@ -471,6 +471,44 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(pageHtml).not.toContain("融资债务主");
     expect(FORBIDDEN_JARGON.test(pageHtml)).toBe(false);
 
+    // 可融资额度不能当作可转出的现金展示
+    const budgetHtml = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_credit"]}
+        selectedAcc="acc_credit"
+        onSelectAcc={NOOP}
+        data={{
+          ...creditAlloc,
+          unassigned: { owner: "UNASSIGNED", cash_e4: 1_234_560_000, positions: [] },
+          credit: {
+            ...creditAlloc.credit!,
+            deviation_alerts: [
+              {
+                code: "ALLOC_CREDIT_BUDGET_EXCEEDED",
+                level: "WARNING",
+                claims_e4: 1_000_000_000,
+                actual_e4: 880_006_100,
+                inflight_buy_e4: 0,
+                gap_e4: 119_993_900,
+              },
+              { code: "ALLOC_CREDIT_CAPACITY_UNKNOWN", level: "WARNING", claims_e4: 1_000_000_000 },
+            ],
+          },
+        }}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+      />,
+    );
+    expect(budgetHtml).toMatch(/剩余可分配额度（元）.*?123,456\.00.*?不能银证转出.*?实际现金（元）.*?100,000\.00.*?银证转出参考/s);
+    expect(budgetHtml).not.toContain("未归属空闲资金（元）");
+    expect(budgetHtml).not.toContain("账户现金守恒合计");
+    expect(budgetHtml).toContain("（100,000.00 元）超过账户可分配容量（88,000.61 元），差额 11,999.39 元");
+    expect(budgetHtml).toContain("暂时无法核对策略份额合计");
+    expect(budgetHtml).not.toContain("ALLOC_CREDIT_");
+
     // 修改担保比弹窗
     const cfgHtml = renderToStaticMarkup(
       <AllocActionDialog

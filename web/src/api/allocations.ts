@@ -40,6 +40,7 @@ export interface AllocUnassignedPosView {
 
 export interface AllocUnassignedView {
   owner: "UNASSIGNED";
+  /** 还能分给策略的金额：普通账户为剩余现金；两融账户含可融资额度，不等于可转出的现金 */
   cash_e4: number | null;
   positions: AllocUnassignedPosView[];
 }
@@ -79,6 +80,11 @@ export interface CreditDeviationAlertView {
   warn_bp?: number | null;
   strategy_fin_debt_e4?: number | null;
   broker_fin_debt_e4?: number | null;
+  claims_e4?: number | null;
+  actual_e4?: number | null;
+  inflight_buy_e4?: number | null;
+  gap_e4?: number | null;
+  tolerance_e4?: number | null;
   count?: number;
 }
 

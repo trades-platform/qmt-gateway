@@ -822,7 +822,7 @@ class AgentManager(ServerHandler):
                 acct_dto = decode_payload(env.p, codec, BrokerAccountDTO)
                 acct = self.route_inbound(link, acct_dto.broker_account_id, acct_dto.account_type)
                 if acct is not None:
-                    self.cache.update_asset(acct, acct_dto)
+                    self.cache.update_asset(acct, acct_dto, pushed=True)
             elif t == MSG_POSITION_UPDATE:
                 pos_dto = decode_payload(env.p, codec, BrokerPositionDTO)
                 acct = self.route_inbound(link, pos_dto.broker_account_id, pos_dto.account_type)

@@ -5,7 +5,7 @@ Architecture constraints:
 - NEVER imports ``threading`` (preserves static boundary ``test_sta_03_no_threading_in_core_domain_storage``).
 - Never blocks the asyncio event loop: ``AlertSink`` hooks enqueue into a bounded 256-item ``queue.Queue``
   drained by a single background worker thread in ``ThreadPoolExecutor(max_workers=1)``.
-- Per-code cooldown deduplication (default 300s / 5 min) per webhook; webhook URLs are redacted by
+- Cooldown deduplication (default 300s / 5 min) per webhook and `dedupe_key` (or code); webhook URLs are redacted by
   ``GatewayConfig.secret_values()``.
 """
 
@@ -159,7 +159,7 @@ class OpsNotifier:
             self.dropped_count += 1
 
     def on_alert(self, rec: AlertRecord) -> None:
-        """``AlertSink`` hook: non-blocking level filter + 5-min per-code dedup + bounded enqueue.
+        """``AlertSink`` hook: non-blocking level filter + 5-min dedup per ``dedupe_key`` + bounded enqueue.
 
         Records with ``notify=True`` skip the filter and the dedup (state changes such as "recovered").
         """
@@ -174,7 +174,7 @@ class OpsNotifier:
             min_rank = _LEVEL_RANK.get(wh.min_level.upper(), 40)
             if rec_rank < min_rank:
                 continue
-            key = (idx, rec.code)
+            key = (idx, rec.dedupe_key or rec.code)
             last_m = self._last_sent_mono.get(key)
             if last_m is not None and (now_m - last_m) < self._cooldown_s:
                 continue

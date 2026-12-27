@@ -33,8 +33,9 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentLink, AgentManager
 from qmt_gateway.core.alerts import AlertSink
-from qmt_gateway.core.allocation import AllocationEngine
+from qmt_gateway.core.allocation import ALERT_REPEAT_S, AllocationEngine
 from qmt_gateway.core.calendar import TradingCalendar
+from qmt_gateway.core.credit_snapshot import CreditReadSnapshot
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS, broker_order_digest
 from qmt_gateway.core.quotes import QuoteHub
@@ -982,14 +983,17 @@ class Reconciler:
                 self.strategy_registry.load_from_db(raise_on_shared_mismatch=False)
             except Exception as exc:
                 log.warning("allocation rollover failed for %s: %s", acct.account_id, exc)
+        credit_snap = (
+            self.cache.build_credit_read_snapshot(acct.account_id) if aa.account_type == "CREDIT" else None
+        )
         try:
-            self.allocation.evaluate_drift(acct.account_id, phys_snap)
+            self.allocation.evaluate_drift(acct.account_id, phys_snap, credit_snap=credit_snap)
         except Exception as exc:
             log.warning("allocation drift evaluation failed for %s: %s", acct.account_id, exc)
-        if aa.account_type == "CREDIT":
-            self._emit_credit_monitor_alerts(acct.account_id, aa, today)
+        if credit_snap is not None:
+            self._emit_credit_monitor_alerts(acct.account_id, aa, today, credit_snap)
 
-    def _emit_credit_monitor_alerts(self, account_id: str, aa: Any, today: str) -> None:
+    def _emit_credit_monitor_alerts(self, account_id: str, aa: Any, today: str, snap: CreditReadSnapshot) -> None:
         """Read-only account-level CREDIT deviation & risk alerts (v2: alert-only, NEVER freezes)."""
         if self.allocation is None:
             return
@@ -998,7 +1002,6 @@ class Reconciler:
         from qmt_gateway.core.strategy_registry import CreditAllocThresholds
 
         ct = aa.config.credit if aa.config.credit is not None else CreditAllocThresholds()
-        snap = self.cache.build_credit_read_snapshot(account_id)
         asset = snap.asset
         if snap.has_slo:
             self.allocation._emit_throttled_alert(
@@ -1008,6 +1011,7 @@ class Reconciler:
                 level="WARNING",
                 msg=f"shared CREDIT account {account_id} has SLO exposure on broker",
                 data={"account_id": account_id},
+                throttle_s=ALERT_REPEAT_S,
             )
         if asset is not None and asset.fin_debt_e4 is not None:
             sum_strat_debt = sum(o.fin_debt_e4 for o in self.allocation.list_owners(account_id))
@@ -1026,6 +1030,7 @@ class Reconciler:
                         "strategy_fin_debt_e4": sum_strat_debt,
                         "broker_fin_debt_e4": asset.fin_debt_e4,
                     },
+                    throttle_s=ALERT_REPEAT_S,
                 )
         if snap.computed_maint_bp is not None:
             if snap.computed_maint_bp < ct.r_min_bp:
@@ -1062,6 +1067,7 @@ class Reconciler:
                     level="WARNING",
                     msg=f"shared CREDIT {account_id} has {len(due_ids)} compact(s) due on or before {cutoff}",
                     data={"account_id": account_id, "compact_ids": due_ids[:20], "count": len(due_ids)},
+                    throttle_s=ALERT_REPEAT_S,
                 )
 
     async def _refresh_alloc_snapshot(self, acct: AccountRef) -> None:

@@ -1053,6 +1053,7 @@ class RestoreManager:
             alloc = self.allocation
             acc = str(params.get("account_id") or "")
             phys_snap = self.cache.build_physical_snapshot(acc) if (self.cache is not None and acc) else None
+            credit_snap = self.cache.build_credit_read_snapshot(acc) if (self.cache is not None and acc) else None
 
             if op == "TRANSFER_CASH":
                 redo_result = alloc.transfer_cash(
@@ -1063,6 +1064,7 @@ class RestoreManager:
                     request_id=req_id,
                     actor=actor,
                     snap=phys_snap,
+                    credit_snap=credit_snap,
                     note=params.get("note"),
                     has_orphans=False,
                     has_unproven_cash=False,
@@ -1090,6 +1092,7 @@ class RestoreManager:
                     owner=str(params["owner"]),
                     symbol=str(params["symbol"]) if params.get("symbol") else None,
                     cash_delta_e4=int(params.get("cash_delta_e4", 0)),
+                    debt_delta_e4=int(params.get("debt_delta_e4", 0)),
                     qty_delta=int(params.get("qty_delta", 0)),
                     sellable_delta=int(params.get("sellable_delta", 0)),
                     cost_delta_e4=int(params.get("cost_delta_e4", 0)),
@@ -1097,6 +1100,7 @@ class RestoreManager:
                     actor=actor,
                     note=str(params.get("note") or note or "restore_redo"),
                     snap=phys_snap,
+                    credit_snap=credit_snap,
                     has_open_orders=False,
                     now_us=now_us,
                 )

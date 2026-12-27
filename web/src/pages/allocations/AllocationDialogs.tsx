@@ -195,9 +195,9 @@ export function AllocActionDialog({
         ? parsedCashE4 !== null && parsedCashE4 > 0
         : symbol.trim().length > 0 && totalPosQty > 0 && !posCostError));
 
-  const uCashE4 = alloc?.unassigned?.cash_e4 ?? null;
+  const assignableE4 = alloc?.unassigned?.cash_e4 ?? null;
   const batchPlan =
-    kind === "batch_target" ? computeBatchTargetPlan(alloc?.owners ?? [], batchTargets, uCashE4) : null;
+    kind === "batch_target" ? computeBatchTargetPlan(alloc?.owners ?? [], batchTargets, assignableE4) : null;
   const pendingBatchTransfers = batchPlan
     ? batchPlan.orderedTransfers.filter((t) => batchResults[t.owner]?.status !== "succeeded")
     : [];
@@ -891,7 +891,8 @@ export function AllocActionDialog({
                   </span>
                 </div>
                 <div>
-                  当前可划拨上限：<strong>{fmtE4(uCashE4)}</strong> 元
+                  {isCreditAcc ? "剩余可分配额度（含可融资额度）" : "当前可划拨上限"}：
+                  <strong>{fmtE4OrPending(assignableE4)}</strong> 元
                 </div>
                 {batchPlan.exceedsUnassigned && (
                   <span className="b10-hint warn">

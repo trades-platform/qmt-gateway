@@ -18,8 +18,9 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import (
@@ -40,6 +41,7 @@ from qmt_gateway.core.credit_snapshot import (
     CreditReadSnapshot,
     calc_maint_ratio_bp,
     compute_credit_capacity_e4,
+    derive_credit_capacity,
     safe_js_int,
 )
 from qmt_gateway.core.strategy_registry import AllocConfig, FeeSchedule, canonical_json
@@ -61,6 +63,12 @@ log = logging.getLogger("qmt_gateway.core.allocation")
 UNASSIGNED_OWNER = "UNASSIGNED"
 CASH_SYMBOL = "*"
 LOT_SIZE = 100
+
+ALERT_REPEAT_S: float = 1800.0  # unchanged drift and monitoring alerts repeat every 30 minutes
+ALERT_WORSENED_MIN_S: float = 300.0  # a growing gap may repeat sooner, but no faster than webhooks forward it
+# CREDIT capacity moves with prices, amplified by 1/(R-1), so the STOCK cash tolerance would alert constantly.
+CREDIT_BUDGET_TOL_MIN_E4: int = 500_000
+CREDIT_BUDGET_TOL_PCT: int = 5
 
 
 # ------------------------------------------------------------------------------------- pure formulas (INV-13)
@@ -456,14 +464,12 @@ def derive_unassigned(
     owners: Iterable[OwnerLedger],
     positions: Iterable[PosLedger],
     snap: PhysicalSnapshot,
-    *,
-    cash_formula: str | None = None,
 ) -> UnassignedView:
     """Derive ``UNASSIGNED`` and positive claims / isolated deficits (§7.1).
 
     Negative owner balances are isolated into ``deficit_*`` and NEVER net against positive claims.
-    STOCK branch (``cash_formula is None`` or ``"available_plus_frozen"``) uses ``avail + frozen`` unchanged;
-    CREDIT may pass ``cash_formula="available"`` per verified VC-1 (``None`` cash fields stay fail-closed).
+    Cash here is physical cash (``available + frozen``) for every account type; ``derive_budget`` decides how much
+    may be assigned to strategies.
     """
     claims_cash = 0
     deficit_cash = 0
@@ -490,14 +496,7 @@ def derive_unassigned(
 
     phys_cash: int | None
     u_cash: int | None
-    if cash_formula == "available":
-        if snap.available_cash_e4 is not None:
-            phys_cash = snap.available_cash_e4
-            u_cash = phys_cash - claims_cash
-        else:
-            phys_cash = None
-            u_cash = None
-    elif snap.available_cash_e4 is not None and snap.frozen_cash_e4 is not None:
+    if snap.available_cash_e4 is not None and snap.frozen_cash_e4 is not None:
         phys_cash = snap.available_cash_e4 + snap.frozen_cash_e4
         u_cash = phys_cash - claims_cash
     else:
@@ -533,6 +532,124 @@ def derive_unassigned(
         u_sell=MappingProxyType(u_sell),
         u_locked=MappingProxyType(u_locked),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetView:
+    """What strategies hold against what the account can back: physical cash (STOCK) or capacity (CREDIT)."""
+
+    account_type: str
+    claims_cash_e4: int
+    capacity_e4: int | None  # None = unknown
+    assignable_e4: int | None  # may be negative; None = unknown, nothing may be assigned
+    unassigned: UnassignedView
+    delta_l_max_e4: int | None = None
+    missing: tuple[str, ...] = ()
+    maint_below_r_min: bool = False
+
+
+def config_r_min_bp(cfg: AllocConfig) -> int:
+    return cfg.credit.r_min_bp if cfg.credit is not None else DEFAULT_R_MIN_BP
+
+
+def derive_budget(
+    account_type: str,
+    owners: Iterable[OwnerLedger],
+    positions: Iterable[PosLedger],
+    snap: PhysicalSnapshot,
+    *,
+    credit_snap: CreditReadSnapshot | None = None,
+    r_min_bp: int = DEFAULT_R_MIN_BP,
+) -> BudgetView:
+    """The one budget rule shared by drift checks, transfers, ADJUST, Web and northbound.
+
+    CREDIT never falls back to physical cash: without a usable ``credit_snap`` the capacity is unknown. When only
+    the quota is missing, the account can still back its cash, so amounts within that stay assignable, as in the
+    precheck.
+    """
+    uv = derive_unassigned(owners, positions, snap)
+    claims = uv.claims_cash_e4
+    if account_type != "CREDIT":
+        return BudgetView(account_type, claims, uv.phys_cash_e4, uv.u_cash_e4, uv)
+    cc = derive_credit_capacity(credit_snap, r_min_bp)
+    assignable: int | None = None
+    if cc.capacity_e4 is not None:
+        assignable = cc.capacity_e4 - claims
+    elif cc.floor_e4 is not None and cc.floor_e4 > claims:
+        assignable = cc.floor_e4 - claims
+    return BudgetView(
+        account_type=account_type,
+        claims_cash_e4=claims,
+        capacity_e4=cc.capacity_e4,
+        assignable_e4=assignable,
+        unassigned=uv,
+        delta_l_max_e4=cc.delta_l_max_e4,
+        missing=cc.missing,
+        maint_below_r_min=cc.maint_below_r_min,
+    )
+
+
+def _require_assignable(budget: BudgetView) -> int:
+    if budget.assignable_e4 is not None:
+        return budget.assignable_e4
+    if budget.account_type != "CREDIT":
+        raise GatewayError(E_CONFLICT, "physical cash is unknown")
+    raise GatewayError(
+        E_CONFLICT,
+        f"CREDIT capacity is unknown (missing: {', '.join(budget.missing)}); refresh the account and retry",
+        data={"reason": "credit_capacity_unknown", "missing": list(budget.missing)},
+    )
+
+
+def credit_budget_tolerance_e4(claims_e4: int) -> int:
+    return max(CREDIT_BUDGET_TOL_MIN_E4, claims_e4 * CREDIT_BUDGET_TOL_PCT // 100)
+
+
+CreditBudgetVerdict = Literal["maint_low", "unknown", "exceeded", "ok"]
+
+
+def judge_credit_budget(budget: BudgetView, open_buy_e4: int) -> tuple[CreditBudgetVerdict, int]:
+    """Return ``(verdict, gap_e4)``. Below r_min nothing can be financed, so that verdict comes first."""
+    if budget.maint_below_r_min:
+        return "maint_low", 0
+    if budget.capacity_e4 is None:
+        return "unknown", 0
+    gap = budget.claims_cash_e4 - budget.capacity_e4 - open_buy_e4
+    return ("exceeded" if gap > credit_budget_tolerance_e4(budget.claims_cash_e4) else "ok"), gap
+
+
+_CREDIT_FIELD_NAMES: Mapping[str, str] = {
+    "asset": "信用账户资产",
+    "total_asset_e4": "总资产",
+    "total_debt_e4": "总负债",
+    "fin_quota_available_e4": "可融资额度",
+    "available_cash_e4": "可用资金",
+}
+
+
+def _yuan(v_e4: int | None) -> str:
+    return "未知" if v_e4 is None else f"{Decimal(v_e4) / 10_000:,.2f}"
+
+
+def _inflight_text(open_buy_e4: int) -> str:
+    return f"，在途买单 {_yuan(open_buy_e4)} 元" if open_buy_e4 > 0 else ""
+
+
+def _top_owners(owners: Sequence[OwnerLedger]) -> list[dict[str, Any]]:
+    top = sorted((o for o in owners if o.cash_e4 > 0), key=lambda o: -o.cash_e4)[:5]
+    return [{"owner": o.owner, "cash_e4": o.cash_e4} for o in top]
+
+
+@dataclass(slots=True)
+class _AlertEpisode:
+    """One ongoing drift condition, from the first bad check until it has recovered."""
+
+    first_seen_us: int
+    bad_runs: int = 0
+    ok_runs: int = 0
+    last_mono: float | None = None  # None until the first alert
+    peak_gap: int = 0  # largest gap already alerted
+    alert_count: int = 0
 
 
 def _params_digest(params: Mapping[str, Any]) -> str:
@@ -574,8 +691,10 @@ class AllocationEngine:
         self._cash_reserve: dict[tuple[str, str], int] = {}  # (account_id, owner) -> cash_e4
         self._sell_reserve: dict[tuple[str, str, str], int] = {}  # (account_id, owner, symbol) -> qty
         self._repay32_reserve: dict[tuple[str, str], int] = {}  # (account_id, owner) -> pending DIRECT_REPAY amt_e4
-        # Alert deduplication throttle: (account_id, code, dimension) -> last monotonic timestamp (5 min)
+        # Alert deduplication throttle: (account_id, code, dimension) -> last monotonic timestamp
         self._alert_last_mono: dict[tuple[str, str, str], float] = {}
+        # Ongoing drift conditions, same key
+        self._episodes: dict[tuple[str, str, str], _AlertEpisode] = {}
         # Optional hook invoked in after_commit_state when settle_order commits (keeps OMS/Risk in sync)
         self._on_order_settled: Callable[[Order, Order], None] | None = None
 
@@ -597,9 +716,78 @@ class AllocationEngine:
         if last is not None and (now_m - last) < throttle_s:
             return False
         self._alert_last_mono[key] = now_m
-        if self._alerts is not None:
-            self._alerts.emit(code, level=level, msg=msg, data=data)
+        self._emit_alert(key, level, msg, data)
         return True
+
+    def _emit_alert(self, key: tuple[str, str, str], level: str, msg: str, data: dict[str, Any]) -> None:
+        if self._alerts is not None:
+            account_id, code, dimension = key
+            self._alerts.emit(code, level=level, msg=msg, data=data, dedupe_key=f"{code}:{account_id}:{dimension}")
+
+    def _raise_condition(
+        self,
+        *,
+        account_id: str,
+        code: str,
+        dimension: str,
+        gap: int,
+        step: int,
+        confirm_runs: int,
+        msg: str,
+        data: dict[str, Any],
+    ) -> bool:
+        """Record one bad check and alert when due: once confirmed, then every 30 minutes.
+
+        A gap that outgrows the largest one already alerted by ``max(step, 10%)`` is reported sooner. Comparing with
+        that peak, not the last gap, keeps a capacity that swings with prices from alerting on every swing.
+        """
+        key = (account_id, code, dimension)
+        now_m = self._clock.mono()
+        ep = self._episodes.get(key)
+        if ep is None:
+            ep = self._episodes[key] = _AlertEpisode(first_seen_us=self._clock.now_us())
+        ep.bad_runs += 1
+        ep.ok_runs = 0
+        if ep.last_mono is None:
+            if ep.bad_runs < confirm_runs:
+                return False
+        else:
+            worsened = gap > ep.peak_gap + max(step, ep.peak_gap // 10)
+            if now_m - ep.last_mono < (ALERT_WORSENED_MIN_S if worsened else ALERT_REPEAT_S):
+                return False
+        ep.last_mono = now_m
+        ep.peak_gap = max(ep.peak_gap, gap)
+        ep.alert_count += 1
+        self._emit_alert(
+            key, "WARNING", msg, {**data, "first_seen_us": ep.first_seen_us, "alert_count": ep.alert_count}
+        )
+        return True
+
+    def _clear_condition(self, account_id: str, code: str, dimension: str, confirm_runs: int) -> None:
+        """Record one good check; after ``confirm_runs`` in a row forget the condition and log the recovery."""
+        key = (account_id, code, dimension)
+        ep = self._episodes.get(key)
+        if ep is None:
+            return
+        ep.ok_runs += 1
+        if ep.last_mono is not None and ep.ok_runs < confirm_runs:
+            return
+        del self._episodes[key]
+        if ep.last_mono is None:
+            return
+        what = "资金" if dimension == CASH_SYMBOL else f" {dimension} 持仓"
+        self._emit_alert(
+            (account_id, "ALLOC_DRIFT_RECOVERED", f"{code}:{dimension}"),
+            "INFO",
+            f"共享账户 {account_id} 的{what}核对已恢复正常（{code}）。",
+            {
+                "account_id": account_id,
+                "recovered_code": code,
+                "dimension": dimension,
+                "first_seen_us": ep.first_seen_us,
+                "alert_count": ep.alert_count,
+            },
+        )
 
     def bind_order_settled_hook(self, fn: Callable[[Order, Order], None]) -> None:
         self._on_order_settled = fn
@@ -715,6 +903,12 @@ class AllocationEngine:
         if row is None:
             raise GatewayError(E_NOT_FOUND, f"shared account {account_id} not found")
         return str(row[0]), int(row[1]), int(row[2]), AllocConfig.from_json(str(row[3]))
+
+    def account_type(self, account_id: str) -> str:
+        row = self.db.conn.execute(
+            "SELECT account_type FROM alloc_accounts WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        return str(row[0]) if row is not None else "STOCK"
 
     def list_owners(self, account_id: str, conn: sqlite3.Connection | None = None) -> list[OwnerLedger]:
         c = conn if conn is not None else self.db.conn
@@ -1429,96 +1623,267 @@ class AllocationEngine:
         account_id: str,
         snap: PhysicalSnapshot,
         *,
+        credit_snap: CreditReadSnapshot | None = None,
         now_us: int | None = None,
     ) -> DriftResult:
-        """Compare physical snapshot against derived claims; emit throttled alerts ONLY (never freezes)."""
+        """Compare the physical snapshot against derived claims; emit alerts ONLY (never freezes).
+
+        STOCK compares claims with physical cash, CREDIT with the financing capacity of ``credit_snap``.
+        """
         _acct_day, last_post_us, _fv, acfg = self.read_account_meta(self.db.conn, account_id)
         if snap.req_start_us <= last_post_us:
             return DriftResult(skipped_stale=True)
 
         _ = now_us
         owners = self.list_owners(account_id)
-        positions = self.list_positions(account_id)
-        uv = derive_unassigned(owners, positions, snap)
-        open_buy_res = self.total_open_buy_reserve_e4(account_id)
-        open_sell_by_sym = self.total_open_sell_reserve_by_symbol(account_id)
-        tol = acfg.cash_drift_tolerance_e4
-
-        cash_unknown = uv.phys_cash_e4 is None
-        cash_warn_tol = False
+        budget = derive_budget(
+            self.account_type(account_id),
+            owners,
+            self.list_positions(account_id),
+            snap,
+            credit_snap=credit_snap,
+            r_min_bp=config_r_min_bp(acfg),
+        )
+        uv = budget.unassigned
+        runs = acfg.drift_confirm_runs
         drifted: list[str] = []
         alerts_emitted: list[str] = []
-
-        if cash_unknown:
-            if self._emit_throttled_alert(
-                account_id=account_id,
-                code="ALLOC_CASH_UNKNOWN",
-                dimension=CASH_SYMBOL,
-                level="WARNING",
-                msg=f"shared account {account_id} physical cash unknown",
-                data={"account_id": account_id},
-            ):
-                alerts_emitted.append("ALLOC_CASH_UNKNOWN")
+        cash_warn_tol = False
+        if budget.account_type == "CREDIT":
+            self._check_credit_budget(account_id, budget, credit_snap, owners, runs, drifted, alerts_emitted)
         else:
-            assert uv.phys_cash_e4 is not None and uv.u_cash_e4 is not None
-            if uv.phys_cash_e4 + open_buy_res < uv.claims_cash_e4 - tol:
-                drifted.append(CASH_SYMBOL)
-                if self._emit_throttled_alert(
-                    account_id=account_id,
-                    code="ALLOC_DRIFT_ALERT",
-                    dimension=CASH_SYMBOL,
-                    level="WARNING",
-                    msg=f"shared account {account_id} cash drift detected (U_cash={uv.u_cash_e4})",
-                    data={"account_id": account_id, "dimension": CASH_SYMBOL, "u_cash_e4": uv.u_cash_e4},
-                ):
-                    alerts_emitted.append("ALLOC_DRIFT_ALERT")
-            elif -tol <= uv.u_cash_e4 < 0:
-                cash_warn_tol = True
-                if self._emit_throttled_alert(
-                    account_id=account_id,
-                    code="ALLOC_CASH_DRIFT_WARN",
-                    dimension=CASH_SYMBOL,
-                    level="WARNING",
-                    msg=f"shared account {account_id} U_cash={uv.u_cash_e4} within tolerance -{tol}",
-                    data={"account_id": account_id, "u_cash_e4": uv.u_cash_e4, "tol_e4": tol},
-                ):
-                    alerts_emitted.append("ALLOC_CASH_DRIFT_WARN")
+            cash_warn_tol = self._check_stock_cash(
+                account_id, budget, snap, owners, acfg.cash_drift_tolerance_e4, runs, drifted, alerts_emitted
+            )
 
-        all_syms = sorted(set(uv.claims_qty.keys()) | set(uv.claims_sell.keys()) | set(snap.positions.keys()))
-        for sym in all_syms:
+        open_sell_by_sym = self.total_open_sell_reserve_by_symbol(account_id)
+        bad_syms: set[str] = set()
+        for sym in sorted(set(uv.claims_qty) | set(uv.claims_sell) | set(snap.positions)):
             p_phys = snap.positions.get(sym)
             ptot = p_phys.total_qty if p_phys is not None else 0
             pavail = p_phys.available_qty if p_phys is not None else 0
             osell = open_sell_by_sym.get(sym, 0)
-            qty_bad = (ptot + osell) < uv.claims_qty.get(sym, 0)
-            sell_bad = (pavail + osell) < uv.claims_sell.get(sym, 0)
-            if qty_bad or sell_bad:
-                drifted.append(sym)
-                if self._emit_throttled_alert(
-                    account_id=account_id,
-                    code="ALLOC_DRIFT_ALERT",
-                    dimension=sym,
-                    level="WARNING",
-                    msg=f"shared account {account_id} position drift on {sym} "
-                    f"(phys={ptot}/{pavail}, claims={uv.claims_qty.get(sym, 0)}/{uv.claims_sell.get(sym, 0)})",
-                    data={
-                        "account_id": account_id,
-                        "dimension": sym,
-                        "phys_total": ptot,
-                        "phys_avail": pavail,
-                        "claims_qty": uv.claims_qty.get(sym, 0),
-                        "claims_sell": uv.claims_sell.get(sym, 0),
-                    },
-                ):
-                    alerts_emitted.append("ALLOC_DRIFT_ALERT")
+            cqty, csell = uv.claims_qty.get(sym, 0), uv.claims_sell.get(sym, 0)
+            gap = max(cqty - ptot - osell, csell - pavail - osell)
+            if gap <= 0:
+                continue
+            drifted.append(sym)
+            bad_syms.add(sym)
+            pending = f"，在途卖单 {osell} 股" if osell > 0 else ""
+            if self._raise_condition(
+                account_id=account_id,
+                code="ALLOC_DRIFT_ALERT",
+                dimension=sym,
+                gap=gap,
+                step=LOT_SIZE,
+                confirm_runs=1,
+                msg=(
+                    f"共享账户 {account_id} 的 {sym} 实际持仓少于策略份额：份额 总 {cqty} / 可卖 {csell} 股，"
+                    f"实际 总 {ptot} / 可卖 {pavail} 股{pending}，差额 {gap} 股。"
+                    "请核对是否有手工卖出或公司行为，并用人工调整校准。"
+                ),
+                data={
+                    "account_id": account_id,
+                    "account_type": budget.account_type,
+                    "dimension": sym,
+                    "phys_total": ptot,
+                    "phys_avail": pavail,
+                    "claims_qty": cqty,
+                    "claims_sell": csell,
+                    "inflight_sell_qty": osell,
+                    "gap_qty": gap,
+                    "suggested_actions": ["核对手工卖出或公司行为", "用人工调整校准策略持仓"],
+                },
+            ):
+                alerts_emitted.append("ALLOC_DRIFT_ALERT")
+        for acc, code, dim in list(self._episodes):
+            if acc == account_id and code == "ALLOC_DRIFT_ALERT" and dim != CASH_SYMBOL and dim not in bad_syms:
+                self._clear_condition(account_id, code, dim, runs)
 
         return DriftResult(
             skipped_stale=False,
-            cash_unknown=cash_unknown,
+            cash_unknown=budget.capacity_e4 is None,
             cash_warn_tolerance=cash_warn_tol,
             drifted_dims=tuple(drifted),
             alerts_emitted=tuple(alerts_emitted),
         )
+
+    def _check_stock_cash(
+        self,
+        account_id: str,
+        budget: BudgetView,
+        snap: PhysicalSnapshot,
+        owners: Sequence[OwnerLedger],
+        tol: int,
+        runs: int,
+        drifted: list[str],
+        emitted: list[str],
+    ) -> bool:
+        """Check physical cash against claims; True when it is short but within ``tol``."""
+        claims, cash, u_cash = budget.claims_cash_e4, budget.capacity_e4, budget.unassigned.u_cash_e4
+        if cash is None or u_cash is None:
+            if self._raise_condition(
+                account_id=account_id,
+                code="ALLOC_CASH_UNKNOWN",
+                dimension=CASH_SYMBOL,
+                gap=0,
+                step=0,
+                confirm_runs=1,
+                msg=(
+                    f"共享账户 {account_id} 的券商资金未知，无法核对策略份额合计 {_yuan(claims)} 元。"
+                    "请检查交易端连接并执行全量对账。"
+                ),
+                data={
+                    "account_id": account_id,
+                    "account_type": budget.account_type,
+                    "claims_e4": claims,
+                    "suggested_actions": ["检查交易端连接", "执行全量对账"],
+                },
+            ):
+                emitted.append("ALLOC_CASH_UNKNOWN")
+            return False
+        self._clear_condition(account_id, "ALLOC_CASH_UNKNOWN", CASH_SYMBOL, runs)
+
+        open_buy = self.total_open_buy_reserve_e4(account_id)
+        gap = claims - cash - open_buy
+        if gap > tol:
+            drifted.append(CASH_SYMBOL)
+            if self._raise_condition(
+                account_id=account_id,
+                code="ALLOC_DRIFT_ALERT",
+                dimension=CASH_SYMBOL,
+                gap=gap,
+                step=tol,
+                confirm_runs=1,
+                msg=(
+                    f"共享账户 {account_id} 的实际资金少于策略份额：份额合计 {_yuan(claims)} 元，"
+                    f"实际资金 {_yuan(cash)} 元{_inflight_text(open_buy)}，差额 {_yuan(gap)} 元。"
+                    "请核对是否有出金或手工交易，并调减份额或补足资金。"
+                ),
+                data={
+                    "account_id": account_id,
+                    "account_type": budget.account_type,
+                    "dimension": CASH_SYMBOL,
+                    "claims_e4": claims,
+                    "actual_e4": cash,
+                    "available_cash_e4": snap.available_cash_e4,
+                    "frozen_cash_e4": snap.frozen_cash_e4,
+                    "inflight_buy_e4": open_buy,
+                    "gap_e4": gap,
+                    "tolerance_e4": tol,
+                    "u_cash_e4": u_cash,
+                    "top_owners": _top_owners(owners),
+                    "suggested_actions": ["核对出金或手工交易", "调减策略份额", "补足账户资金"],
+                },
+            ):
+                emitted.append("ALLOC_DRIFT_ALERT")
+            return False
+        self._clear_condition(account_id, "ALLOC_DRIFT_ALERT", CASH_SYMBOL, runs)
+        if not -tol <= u_cash < 0:
+            return False
+        if self._emit_throttled_alert(
+            account_id=account_id,
+            code="ALLOC_CASH_DRIFT_WARN",
+            dimension=CASH_SYMBOL,
+            level="WARNING",
+            msg=(
+                f"共享账户 {account_id} 的实际资金 {_yuan(cash)} 元略少于策略份额合计 {_yuan(claims)} 元，"
+                f"差额 {_yuan(-u_cash)} 元，仍在容差 {_yuan(tol)} 元内，暂不需处理。"
+            ),
+            data={
+                "account_id": account_id,
+                "account_type": budget.account_type,
+                "claims_e4": claims,
+                "actual_e4": cash,
+                "u_cash_e4": u_cash,
+                "tol_e4": tol,
+            },
+            throttle_s=ALERT_REPEAT_S,
+        ):
+            emitted.append("ALLOC_CASH_DRIFT_WARN")
+        return True
+
+    def _check_credit_budget(
+        self,
+        account_id: str,
+        budget: BudgetView,
+        credit_snap: CreditReadSnapshot | None,
+        owners: Sequence[OwnerLedger],
+        runs: int,
+        drifted: list[str],
+        emitted: list[str],
+    ) -> None:
+        open_buy = self.total_open_buy_reserve_e4(account_id)
+        verdict, gap = judge_credit_budget(budget, open_buy)
+        if verdict == "maint_low":
+            # ALLOC_MAINT_BELOW_R_MIN already reports this; both conditions stay as they are until it recovers.
+            return
+        claims, cap = budget.claims_cash_e4, budget.capacity_e4
+        asset = credit_snap.asset if credit_snap is not None else None
+        cash = asset.available_cash_e4 if asset is not None else None
+        data: dict[str, Any] = {
+            "account_id": account_id,
+            "account_type": budget.account_type,
+            "dimension": CASH_SYMBOL,
+            "claims_e4": claims,
+            "actual_e4": cap,
+            "available_cash_e4": cash,
+            "delta_l_max_e4": budget.delta_l_max_e4,
+            "fin_quota_available_e4": asset.fin_quota_available_e4 if asset is not None else None,
+            "available_margin_e4": asset.available_margin_e4 if asset is not None else None,
+            "total_asset_e4": asset.total_asset_e4 if asset is not None else None,
+            "total_debt_e4": asset.total_debt_e4 if asset is not None else None,
+            "inflight_buy_e4": open_buy,
+        }
+        if verdict == "unknown":
+            names = "、".join(_CREDIT_FIELD_NAMES.get(m, m) for m in budget.missing)
+            if self._raise_condition(
+                account_id=account_id,
+                code="ALLOC_CREDIT_CAPACITY_UNKNOWN",
+                dimension=CASH_SYMBOL,
+                gap=0,
+                step=0,
+                confirm_runs=runs,
+                msg=(
+                    f"两融账户 {account_id} 的可分配容量未知（券商未返回：{names}），"
+                    f"无法核对策略份额合计 {_yuan(claims)} 元。请检查交易端信用账户查询并执行全量对账。"
+                ),
+                data={
+                    **data,
+                    "missing": list(budget.missing),
+                    "suggested_actions": ["检查交易端信用账户查询", "执行全量对账"],
+                },
+            ):
+                emitted.append("ALLOC_CREDIT_CAPACITY_UNKNOWN")
+            return
+        self._clear_condition(account_id, "ALLOC_CREDIT_CAPACITY_UNKNOWN", CASH_SYMBOL, runs)
+        if verdict == "ok":
+            self._clear_condition(account_id, "ALLOC_CREDIT_BUDGET_EXCEEDED", CASH_SYMBOL, runs)
+            return
+        drifted.append(CASH_SYMBOL)
+        tol = credit_budget_tolerance_e4(claims)
+        if self._raise_condition(
+            account_id=account_id,
+            code="ALLOC_CREDIT_BUDGET_EXCEEDED",
+            dimension=CASH_SYMBOL,
+            gap=gap,
+            step=tol,
+            confirm_runs=runs,
+            msg=(
+                f"两融账户 {account_id} 的策略份额超过可分配容量：份额合计 {_yuan(claims)} 元，"
+                f"当前容量 {_yuan(cap)} 元（现金 {_yuan(cash)} 元 + "
+                f"可新增融资 {_yuan(budget.delta_l_max_e4)} 元）{_inflight_text(open_buy)}，差额 {_yuan(gap)} 元。"
+                "请调减策略份额，或还款、补充担保品。"
+            ),
+            data={
+                **data,
+                "gap_e4": gap,
+                "tolerance_e4": tol,
+                "top_owners": _top_owners(owners),
+                "suggested_actions": ["调减策略份额", "偿还融资负债", "补充担保品"],
+            },
+        ):
+            emitted.append("ALLOC_CREDIT_BUDGET_EXCEEDED")
 
     # ------------------------------------------------------------------ transfers, ADJUST, CORP_ACTION (§8.1)
 
@@ -1532,6 +1897,7 @@ class AllocationEngine:
         request_id: str,
         actor: str,
         snap: PhysicalSnapshot | None = None,
+        credit_snap: CreditReadSnapshot | None = None,
         note: str | None = None,
         has_orphans: bool = True,
         has_unproven_cash: bool = True,
@@ -1566,7 +1932,7 @@ class AllocationEngine:
             if replay2 is not None:
                 return replay2
 
-            acct_day, last_post_us, _fv, _acfg = self.read_account_meta(self.db.conn, account_id)
+            acct_day, last_post_us, _fv, acfg = self.read_account_meta(self.db.conn, account_id)
 
             if from_owner == UNASSIGNED_OWNER:
                 if snap is None or snap.req_start_us <= last_post_us:
@@ -1576,18 +1942,27 @@ class AllocationEngine:
                 if has_orphans or has_unproven_cash:
                     raise GatewayError(E_CONFLICT, "cannot claim UNASSIGNED cash with orphans or unproven cash orders")
                 owners = self.list_owners(account_id, conn=self.db.conn)
-                uv = derive_unassigned(owners, (), snap)
-                if uv.u_cash_e4 is None or snap.available_cash_e4 is None:
-                    raise GatewayError(E_CONFLICT, "physical cash is unknown")
-                sum_free_owners = sum(
-                    max(0, o.cash_e4 - self.reserved_cash_e4(account_id, o.owner)) for o in owners
+                budget = derive_budget(
+                    self.account_type(account_id),
+                    owners,
+                    (),
+                    snap,
+                    credit_snap=credit_snap,
+                    r_min_bp=config_r_min_bp(acfg),
                 )
-                cap = min(uv.u_cash_e4, snap.available_cash_e4 - sum_free_owners)
+                cap = _require_assignable(budget)
+                if budget.account_type != "CREDIT":
+                    if snap.available_cash_e4 is None:
+                        raise GatewayError(E_CONFLICT, "physical cash is unknown")
+                    sum_free_owners = sum(
+                        max(0, o.cash_e4 - self.reserved_cash_e4(account_id, o.owner)) for o in owners
+                    )
+                    cap = min(cap, snap.available_cash_e4 - sum_free_owners)
                 if amount_e4 > cap:
                     raise GatewayError(
                         E_ALLOC_CASH,
-                        f"transfer {amount_e4} exceeds UNASSIGNED cash cap {cap}",
-                        data={"cap_e4": cap, "u_cash_e4": uv.u_cash_e4},
+                        f"transfer {amount_e4} exceeds UNASSIGNED cap {cap}",
+                        data={"cap_e4": cap, "u_cash_e4": budget.assignable_e4},
                     )
             else:
                 src = self.get_owner(account_id, from_owner, conn=self.db.conn)
@@ -1905,11 +2280,6 @@ class AllocationEngine:
                 return replay2
 
             acct_day, last_post_us, _fv, acfg = self.read_account_meta(self.db.conn, account_id)
-            at_row = uow.execute(
-                "SELECT account_type FROM alloc_accounts WHERE account_id = ?",
-                (account_id,),
-            ).fetchone()
-            acct_type = str(at_row[0]) if at_row is not None else "STOCK"
             own = self.get_owner(account_id, owner, conn=self.db.conn)
             if own is None:
                 raise GatewayError(E_NOT_FOUND, f"owner {owner} not found on {account_id}")
@@ -1928,29 +2298,23 @@ class AllocationEngine:
             if cash_delta_e4 > 0:
                 cash_claim_inc = max(0, own.cash_e4 + cash_delta_e4) - max(0, own.cash_e4)
                 if cash_claim_inc > 0:
-                    if acct_type == "CREDIT" and credit_snap is not None and credit_snap.asset is not None:
-                        r_min = acfg.credit.r_min_bp if acfg.credit is not None else DEFAULT_R_MIN_BP
-                        _dl, cap_cr = compute_credit_capacity_e4(
-                            available_cash_e4=credit_snap.asset.available_cash_e4,
-                            total_asset_e4=credit_snap.asset.total_asset_e4,
-                            total_debt_e4=credit_snap.asset.total_debt_e4,
-                            r_min_bp=r_min,
-                            fin_quota_available_e4=credit_snap.asset.fin_quota_available_e4,
+                    if snap is None or snap.req_start_us <= last_post_us:
+                        raise GatewayError(E_CONFLICT, "fresh physical snapshot required for positive cash ADJUST")
+                    cap_cash = _require_assignable(
+                        derive_budget(
+                            self.account_type(account_id),
+                            owners,
+                            (),
+                            snap,
+                            credit_snap=credit_snap,
+                            r_min_bp=config_r_min_bp(acfg),
                         )
-                        cur_claims = sum(max(0, o.cash_e4) for o in owners)
-                        if cur_claims + cash_claim_inc > cap_cr:
-                            raise GatewayError(
-                                E_ALLOC_CASH,
-                                f"CREDIT budget ADJUST {cur_claims + cash_claim_inc} exceeds capacity {cap_cr}",
-                            )
-                    else:
-                        if snap is None or snap.req_start_us <= last_post_us or uv is None or uv.u_cash_e4 is None:
-                            raise GatewayError(E_CONFLICT, "fresh physical snapshot required for positive cash ADJUST")
-                        if cash_claim_inc > uv.u_cash_e4:
-                            raise GatewayError(
-                                E_ALLOC_CASH,
-                                f"cash ADJUST positive-claim increase +{cash_claim_inc} exceeds U_cash {uv.u_cash_e4}",
-                            )
+                    )
+                    if cash_claim_inc > cap_cash:
+                        raise GatewayError(
+                            E_ALLOC_CASH,
+                            f"cash ADJUST positive-claim increase +{cash_claim_inc} exceeds UNASSIGNED cap {cap_cash}",
+                        )
             elif cash_delta_e4 < 0:
                 if own.cash_e4 < 0:
                     raise GatewayError(
