@@ -81,6 +81,14 @@ async def _wait_for(pred: Any, *, timeout_s: float = 5.0) -> None:
     assert pred(), "condition not met within timeout"
 
 
+async def _wait_for_backup(svc: GatewayService) -> None:
+    """Wait for the scheduled backup to end instead of a fixed time: it flushes to disk about 20 times, which takes
+    over 5 s on a slow CI disk. The backup executor has one thread, so a task queued now runs after the backup."""
+    barrier = svc._app._backup_executor.submit(lambda: None)
+    await asyncio.wait_for(asyncio.wrap_future(barrier), timeout=120.0)
+    assert svc._app.last_backup_us is not None, [f"{a.code}: {a.msg}" for a in svc._app.alerts.recent(50)]
+
+
 def test_webhook_nonblocking_dedup_selfcheck_and_low_disk_guard(tmp_path: Path) -> None:
     clock = _clock_at(8, 59, day=22)
     sink = AlertSink(clock=clock)
@@ -152,7 +160,7 @@ async def test_eod_backup_skipped_under_restore_lock_and_caught_up_on_unlock(tmp
     try:
         # 1. Normal EOD reconciliation triggers off-loop locked EOD backup automatically!
         await svc._app.reconciler.run_eod()
-        await _wait_for(lambda: svc._app.last_backup_us is not None, timeout_s=5.0)
+        await _wait_for_backup(svc)
         bkps = sorted(bkp_dir.glob("qgw-backup-*-eod-*.db"))
         assert len(bkps) == 1
         ver = verify_backup(bkps[0])
@@ -178,7 +186,7 @@ async def test_eod_backup_skipped_under_restore_lock_and_caught_up_on_unlock(tmp
         # Unlock -> immediately schedules post-restore catch-up backup!
         res = svc2.unlock_restore(confirm="RESTORE-OK", actor="op", batch_id=batch_id)
         assert res["unlocked"] is True
-        await _wait_for(lambda: svc2._app.last_backup_us is not None, timeout_s=5.0)
+        await _wait_for_backup(svc2)
         post_bkps = sorted(bkp_dir.glob("qgw-backup-*-post-restore-*.db"))
         assert len(post_bkps) == 1
     finally:
