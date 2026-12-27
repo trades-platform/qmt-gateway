@@ -156,6 +156,13 @@ export function deviationAlertLabel(a: CreditDeviationAlertView): string {
   if (a.code === "ALLOC_MAINT_WARN") {
     return `账户维持担保比例（${bpToPctLabel(a.maint_bp)}）已进入预警区间（低于 ${bpToPctLabel(a.warn_bp)}），请注意补仓或降低负债`;
   }
+  if (a.code === "ALLOC_CREDIT_BUDGET_EXCEEDED") {
+    const inflight = a.inflight_buy_e4 ? `，在途买单 ${fmtE4OrPending(a.inflight_buy_e4)} 元` : "";
+    return `策略份额合计（${fmtE4OrPending(a.claims_e4)} 元）超过账户可分配容量（${fmtE4OrPending(a.actual_e4)} 元${inflight}），差额 ${fmtE4OrPending(a.gap_e4)} 元。请调减策略份额，或还款、补充担保品`;
+  }
+  if (a.code === "ALLOC_CREDIT_CAPACITY_UNKNOWN") {
+    return `券商未返回完整的资产、负债或可融资额度，暂时无法核对策略份额合计（${fmtE4OrPending(a.claims_e4)} 元）。请检查交易端信用账户查询并执行全量对账`;
+  }
   if (a.code === "ALLOC_COMPACT_DUE_SOON") {
     return `账户内有 ${a.count ?? 0} 笔券商存量融资合约临近或已过到期日，请在券商端及时展期或还款`;
   }
@@ -440,11 +447,11 @@ export interface BatchTargetPlan {
   canExecute: boolean;
 }
 
-/** 计算「批量设置目标金额」计划（仅针对活跃成员）。 */
+/** 计算「批量设置目标金额」计划（仅针对活跃成员）。上限与后端划拨一致：普通账户为剩余现金，两融账户为剩余可分配额度。 */
 export function computeBatchTargetPlan(
   owners: readonly AllocOwnerView[],
   targets: Readonly<Record<string, string>>,
-  unassignedCashE4: number | null,
+  assignableE4: number | null,
 ): BatchTargetPlan {
   const rows: BatchTargetRowPlan[] = [];
   const clawbacks: BatchTargetTransferItem[] = [];
@@ -569,7 +576,7 @@ export function computeBatchTargetPlan(
   }
 
   const netDrawE4 = totalDrawE4 - totalClawbackE4;
-  const exceedsUnassigned = netDrawE4 > 0 && (unassignedCashE4 === null || netDrawE4 > unassignedCashE4);
+  const exceedsUnassigned = netDrawE4 > 0 && (assignableE4 === null || netDrawE4 > assignableE4);
   const orderedTransfers = [...clawbacks, ...draws];
   const canExecute = !hasRowError && !exceedsUnassigned && orderedTransfers.length > 0;
 

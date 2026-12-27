@@ -251,10 +251,27 @@ class AccountCache:
             self._entries[account_id] = e
         return e
 
-    def update_asset(self, acct: AccountRef, dto: BrokerAccountDTO) -> StockAsset | CreditAsset:
+    def update_asset(
+        self, acct: AccountRef, dto: BrokerAccountDTO, *, pushed: bool = False
+    ) -> StockAsset | CreditAsset:
+        """Replace the cached asset. ``pushed`` marks broker pushes, which may omit CREDIT fields a query returns.
+
+        Those fields then keep their last value: taken as missing, they would hide the financing capacity until the
+        next query. Queries never do this, so a field the broker really stopped reporting becomes unknown.
+        """
         obs_us = self._clock.now_us()
         asset = broker_account_to_domain(acct, dto, obs_us)
         e = self._entry(acct.account_id)
+        prev = e.asset
+        if pushed and isinstance(asset, CreditAsset) and isinstance(prev, CreditAsset) and not e.asset_is_placeholder:
+            if asset.fin_quota_available_e4 is None:
+                asset.fin_quota_available_e4 = prev.fin_quota_available_e4
+            if asset.total_asset_e4 is None:
+                asset.total_asset_e4 = prev.total_asset_e4
+            # A total summed from only one of the two debts would understate it.
+            partial = dto.total_debt is None and (dto.fin_debt is None or dto.slo_debt is None)
+            if prev.total_debt_e4 is not None and (asset.total_debt_e4 is None or partial):
+                asset.total_debt_e4 = prev.total_debt_e4
         e.asset = asset
         e.asset_obs_us = obs_us
         return asset

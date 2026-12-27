@@ -16,6 +16,7 @@ from qmt_gateway.clock import Clock
 from qmt_gateway.config import GatewayConfig, YamlStrategiesImportPlan
 from qmt_gateway.core.strategy_registry import (
     DEFAULT_FEE_TIERS,
+    AllocAccountSnapshot,
     AllocConfig,
     ConfigGeneration as ConfigGeneration,
     FeeSchedule,
@@ -47,8 +48,12 @@ from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.allocation import (
     UNASSIGNED_OWNER,
     AllocationEngine as AllocationEngine,
+    BudgetView,
     PhysicalSnapshot,
-    derive_unassigned,
+    config_r_min_bp,
+    credit_budget_tolerance_e4,
+    derive_budget,
+    judge_credit_budget,
 )
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.cancel_jobs import (
@@ -2053,7 +2058,8 @@ class GatewayService:
 
         unassigned_out: dict[str, Any] | None = None
         if phys_snap is not None:
-            uv = derive_unassigned(owners_list, all_positions, phys_snap)
+            budget = self._account_budget(aa, phys_snap)
+            uv = budget.unassigned
             u_pos = []
             for sym in sorted(set(uv.u_qty) | set(uv.u_sell)):
                 last_px, stale = self._quote_price_for_pnl(sym)
@@ -2069,7 +2075,7 @@ class GatewayService:
                 )
             unassigned_out = {
                 "owner": UNASSIGNED_OWNER,
-                "cash_e4": uv.u_cash_e4,
+                "cash_e4": budget.assignable_e4,
                 "positions": u_pos,
             }
 
@@ -2099,26 +2105,27 @@ class GatewayService:
             "default_confirm_traders": default_confirm_traders,
         }
 
+    def _account_budget(self, aa: AllocAccountSnapshot, phys_snap: PhysicalSnapshot) -> BudgetView:
+        acc = aa.account_id
+        return derive_budget(
+            aa.account_type,
+            self._app.allocation.list_owners(acc),
+            self._app.allocation.list_positions(acc),
+            phys_snap,
+            credit_snap=self._app.cache.build_credit_read_snapshot(acc) if aa.account_type == "CREDIT" else None,
+            r_min_bp=config_r_min_bp(aa.config),
+        )
+
     def _build_credit_web_summary(self, account_id: str, aa: Any) -> dict[str, Any]:
         from datetime import date, timedelta
 
-        from qmt_gateway.core.credit_snapshot import compute_credit_capacity_e4, safe_js_int
+        from qmt_gateway.core.credit_snapshot import derive_credit_capacity, safe_js_int
         from qmt_gateway.core.strategy_registry import CreditAllocThresholds
 
         ct = aa.config.credit if aa.config.credit is not None else CreditAllocThresholds()
         snap = self._app.cache.build_credit_read_snapshot(account_id)
         asset = snap.asset
-        dl_max, capacity = (
-            compute_credit_capacity_e4(
-                available_cash_e4=asset.available_cash_e4,
-                total_asset_e4=asset.total_asset_e4,
-                total_debt_e4=asset.total_debt_e4,
-                r_min_bp=ct.r_min_bp,
-                fin_quota_available_e4=asset.fin_quota_available_e4,
-            )
-            if asset is not None
-            else (0, 0)
-        )
+        cap = derive_credit_capacity(snap, ct.r_min_bp)
         owners_list = self._app.allocation.list_owners(account_id)
         sum_strat_debt = sum(ol.fin_debt_e4 for ol in owners_list)
         owners_credit: dict[str, dict[str, Any]] = {
@@ -2184,6 +2191,24 @@ class GatewayService:
                     "warn_bp": ct.warn_bp,
                 }
             )
+        phys_snap = self._app.cache.build_physical_snapshot(account_id)
+        if phys_snap is not None:
+            budget = self._account_budget(aa, phys_snap)
+            open_buy = self._app.allocation.total_open_buy_reserve_e4(account_id)
+            verdict, gap = judge_credit_budget(budget, open_buy)
+            if verdict in ("unknown", "exceeded"):
+                exceeded = verdict == "exceeded"
+                deviation_alerts.append(
+                    {
+                        "code": "ALLOC_CREDIT_BUDGET_EXCEEDED" if exceeded else "ALLOC_CREDIT_CAPACITY_UNKNOWN",
+                        "level": "WARNING",
+                        "claims_e4": safe_js_int(budget.claims_cash_e4),
+                        "actual_e4": safe_js_int(budget.capacity_e4),
+                        "inflight_buy_e4": safe_js_int(open_buy),
+                        "gap_e4": safe_js_int(gap) if exceeded else None,
+                        "tolerance_e4": safe_js_int(credit_budget_tolerance_e4(budget.claims_cash_e4)),
+                    }
+                )
         if due_soon_compacts:
             deviation_alerts.append(
                 {"code": "ALLOC_COMPACT_DUE_SOON", "level": "WARNING", "count": len(due_soon_compacts)}
@@ -2203,8 +2228,8 @@ class GatewayService:
                 "available_margin_e4": safe_js_int(asset.available_margin_e4) if asset is not None else None,
                 "maintenance_ratio_bp": safe_js_int(snap.computed_maint_bp),
                 "broker_maintenance_ratio_bp": safe_js_int(asset.maintenance_ratio_bp) if asset is not None else None,
-                "delta_l_max_e4": safe_js_int(dl_max),
-                "capacity_e4": safe_js_int(capacity),
+                "delta_l_max_e4": safe_js_int(cap.delta_l_max_e4),
+                "capacity_e4": safe_js_int(cap.capacity_e4),
                 "sum_strategy_fin_debt_e4": safe_js_int(sum_strat_debt),
                 "has_slo": snap.has_slo,
                 "fin_compact_count": snap.fin_compact_count,
@@ -2399,6 +2424,7 @@ class GatewayService:
             if (replay := self._lookup_alloc_request_replay(req_id, op, h_params)) is not None:
                 return replay
             snap = await self._fresh_physical_snapshot(account_id)
+            credit_snap = self._app.cache.build_credit_read_snapshot(account_id)
             _open, has_unproven, has_orphans = self._alloc_order_flags(account_id)
             self._journal_intent(request_id=req_id, op=op, actor=actor, params=h_params)
             try:
@@ -2410,6 +2436,7 @@ class GatewayService:
                     request_id=req_id,
                     actor=actor,
                     snap=snap,
+                    credit_snap=credit_snap,
                     note=note,
                     has_orphans=has_orphans,
                     has_unproven_cash=has_unproven,
@@ -3177,8 +3204,9 @@ class GatewayService:
                     positions=[],
                     credit=self._build_nb_credit_dto(account_id, UNASSIGNED_OWNER, aa),
                 )
-            uv = derive_unassigned(alloc.list_owners(account_id), alloc.list_positions(account_id), phys_snap)
-            cash_e4 = uv.u_cash_e4 if uv.u_cash_e4 is not None else 0
+            budget = self._account_budget(aa, phys_snap)
+            uv = budget.unassigned
+            cash_e4 = budget.assignable_e4 if budget.assignable_e4 is not None else 0
             pos_dtos = [
                 nb_w.AllocPositionDTO(
                     symbol=sym,

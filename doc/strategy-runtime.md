@@ -341,7 +341,7 @@ sequenceDiagram
 
 ### 5.4 站外告警、每日自检与主机护栏（`core/notify.py`）
 
-- **Webhook 推送**：经 `AlertSink.add_hook` 注册（内容已脱敏），守护线程 + 256 有界队列 + stdlib `urllib`，支持 `wecom`/`dingtalk`/`feishu`/`generic`，URL 纳入脱敏集合，同告警码 5 分钟合并，丢弃/失败计数入 `health`。
+- **Webhook 推送**：经 `AlertSink.add_hook` 注册（内容已脱敏），守护线程 + 256 有界队列 + stdlib `urllib`，支持 `wecom`/`dingtalk`/`feishu`/`generic`，URL 纳入脱敏集合，同告警码 5 分钟合并（分账告警按告警码、账户、标的分别合并），丢弃/失败计数入 `health`。
 - **每日 09:00 自检**：交易日 09:00 自动推送系统摘要（Agent、账户、分账就绪、策略、冻结、未决撤单、最近备份时间）；未收到须立即人工排查。
 - **磁盘与休眠**：60s 巡检 DB 与日志卷剩余空间，`< 1 GiB` 发 CRITICAL `LOW_DISK_SPACE`；Windows 主线程运行期调用 `SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED)` 防系统自动休眠（电源计划仍须按手册关闭睡眠与自动重启）。
 

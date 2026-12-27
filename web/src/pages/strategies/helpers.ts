@@ -173,6 +173,7 @@ export function formatStrategyError(err: unknown): string {
       }
       if (reason === "action_in_progress") return "操作冲突 (409 action_in_progress)：该策略已有动作执行中。";
       if (reason === "not_managed") return "操作拒绝 (409 not_managed)：仅托管策略支持此动作。";
+      if (reason === "credit_capacity_unknown") return "两融账户的可分配容量未知，暂不能增加份额。请执行全量对账后重试。";
       if (reason === "shutting_down") return "操作拒绝 (409 shutting_down)：网关正在停机。";
       if (reason === "request_id_reused") return "幂等冲突 (409 request_id_reused)：相同 request_id 参数不一致。";
       return `冲突 (${err.code}${reason ? `/${reason}` : ""}): ${err.message}`;

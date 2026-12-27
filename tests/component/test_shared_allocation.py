@@ -32,6 +32,7 @@ from qmt_gateway.constants import (
     E_INVALID_PARAM,
     E_NOT_FOUND,
     E_RISK_MARGIN_RATIO,
+    MSG_ACCOUNT_UPDATE,
     STATUS_CANCELED,
     STATUS_JUNK,
     STATUS_PART_SUCC,
@@ -53,7 +54,8 @@ from qmt_gateway.domain.enums import AccountReadiness, OrderBiz, OrderState, Pri
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, ObsKey, Position, StockAsset
 from qmt_gateway.errors import GatewayError
-from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
+from qmt_gateway.protocol.codec import encode_envelope
+from qmt_gateway.protocol.dto import BrokerAccountDTO, BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.web.app import create_app
@@ -1898,4 +1900,182 @@ async def test_symbol_change_needs_confirmation_and_reports_what_is_left_behind(
             assert (await _save("s_draft", 1, other)).status_code == 200
     finally:
         app.spm._executor.shutdown(wait=True)
+        app.db.close()
+
+
+# ---- CREDIT budgets are checked against financing capacity, never against physical cash ----
+
+_WAN = 100_000_000  # 10,000 CNY
+
+
+def _seed_thin_cash_credit(app: GatewayApp, clock: FakeClock, asset_wan: float, **over: Any) -> None:
+    """0.61 CNY cash, 100k debt: total assets of 200k back a capacity of 100k at R=150%."""
+    clock.advance(1.0)
+    _seed_credit_snapshot(
+        app,
+        clock,
+        **{
+            "total_asset_e4": round(asset_wan * _WAN),
+            "available_cash_e4": 6_100,
+            "total_debt_e4": 10 * _WAN,
+            "fin_debt_e4": 10 * _WAN,
+            **over,
+        },
+    )
+
+
+def _enable_thin_cash_credit(app: GatewayApp, clock: FakeClock, svc: GatewayService) -> None:
+    _seed_thin_cash_credit(app, clock, 20)
+    svc.alloc_lifecycle_web(
+        "acc_credit", op="enable", payload={"request_id": "en-thin", "owners": ["s1"], "fee_ver": 1}, actor="op"
+    )
+    clock.advance(1.0)
+
+
+def _transfer_credit(app: GatewayApp, amount_e4: int, request_id: str, *, with_credit: bool = True) -> None:
+    app.allocation.transfer_cash(
+        "acc_credit",
+        from_owner="UNASSIGNED",
+        to_owner="s1",
+        amount_e4=amount_e4,
+        request_id=request_id,
+        actor="op",
+        snap=app.cache.build_physical_snapshot("acc_credit"),
+        credit_snap=app.cache.build_credit_read_snapshot("acc_credit") if with_credit else None,
+        has_orphans=False,
+        has_unproven_cash=False,
+    )
+
+
+def _check_credit(app: GatewayApp) -> list[str]:
+    """Run the post-snapshot checks once and return the codes they alerted."""
+    before = len(app.alerts.recent(1000))
+    app.reconciler._run_alloc_post_snapshot_checks(app.router.get("acc_credit"), app.clock.trading_day())
+    return [a.code for a in app.alerts.recent(1000)[before:]]
+
+
+def test_credit_budget_follows_capacity_with_tolerance_confirmation_and_peak(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    exceeded = "ALLOC_CREDIT_BUDGET_EXCEEDED"
+    try:
+        _enable_thin_cash_credit(app, clock, svc)
+        with pytest.raises(GatewayError) as no_credit:
+            _transfer_credit(app, 1_000, "tc-no-credit", with_credit=False)
+        assert no_credit.value.code == E_CONFLICT
+        with pytest.raises(GatewayError) as over:
+            _transfer_credit(app, 11 * _WAN, "tc-over")
+        assert over.value.code == E_ALLOC_CASH
+        _transfer_credit(app, 10 * _WAN, "tc-ok")
+
+        _seed_thin_cash_credit(app, clock, 20)
+        web = svc.get_account_allocations_web("acc_credit")
+        assert web["unassigned"]["cash_e4"] == 6_100
+        assert web["credit"]["deviation_alerts"] == []
+        assert [_check_credit(app) for _ in range(3)] == [[], [], []]
+
+        # -1% leaves a gap of 4% of the budget, -3% one of 12%.
+        _seed_thin_cash_credit(app, clock, 19.8)
+        assert [_check_credit(app) for _ in range(3)] == [[], [], []]
+        _seed_thin_cash_credit(app, clock, 19.4)
+        assert [_check_credit(app) for _ in range(3)] == [[], [exceeded], []]
+        rec = app.alerts.recent(1)[0]
+        assert rec.data is not None
+        assert (rec.data["claims_e4"], rec.data["actual_e4"]) == (10 * _WAN, 88_000 * 10_000 + 6_100)
+        assert rec.data["gap_e4"] == 12_000 * 10_000 - 6_100
+        assert "100,000.00 元" in rec.msg and "88,000.61 元" in rec.msg and "11,999.39 元" in rec.msg
+        dev = svc.get_account_allocations_web("acc_credit")["credit"]["deviation_alerts"]
+        assert [d["code"] for d in dev] == [exceeded]
+
+        # Worse than the alerted peak: reported early. Swinging back below it: silent until 30 minutes have passed.
+        clock.advance(301.0)
+        _seed_thin_cash_credit(app, clock, 18)
+        assert _check_credit(app) == [exceeded]
+        clock.advance(1_000.0)
+        _seed_thin_cash_credit(app, clock, 19.4)
+        assert _check_credit(app) == []
+        clock.advance(400.0)
+        _seed_thin_cash_credit(app, clock, 18)
+        assert _check_credit(app) == []
+        clock.advance(400.0)
+        _seed_thin_cash_credit(app, clock, 18)
+        assert _check_credit(app) == [exceeded]
+
+        # Below r_min only the maintenance alert speaks, and it does not count as a recovery.
+        _seed_thin_cash_credit(app, clock, 20)
+        assert _check_credit(app) == []
+        _seed_thin_cash_credit(app, clock, 14)
+        assert _check_credit(app) == ["ALLOC_MAINT_BELOW_R_MIN"]
+        dev = svc.get_account_allocations_web("acc_credit")["credit"]["deviation_alerts"]
+        assert [d["code"] for d in dev] == ["ALLOC_MAINT_BELOW_R_MIN"]
+        _seed_thin_cash_credit(app, clock, 20)
+        assert _check_credit(app) == ["ALLOC_DRIFT_RECOVERED"]
+        assert app.alerts.recent(1)[0].level == "INFO"
+    finally:
+        app.db.close()
+
+
+def test_credit_push_without_quota_keeps_capacity_but_query_makes_it_unknown(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        _enable_thin_cash_credit(app, clock, svc)
+        _transfer_credit(app, 10 * _WAN, "tc-push")
+        _seed_thin_cash_credit(app, clock, 20)
+
+        partial = {"broker_account_id": "9990001", "account_type": "CREDIT", "available": 0.61}
+        app.agents._on_active_frame(
+            app.agents._links["htsc-01"],
+            encode_envelope(t=MSG_ACCOUNT_UPDATE, ts_us=clock.now_us(), p=partial),
+        )
+        assert [_check_credit(app) for _ in range(3)] == [[], [], []]
+        assert svc.get_account_allocations_web("acc_credit")["unassigned"]["cash_e4"] == 6_100
+
+        # A push that knows only one of the two debts must not lower the total.
+        acct = app.router.get("acc_credit")
+        app.cache.update_asset(acct, BrokerAccountDTO(**partial, fin_debt=1.0), pushed=True)
+        assert app.cache.build_credit_read_snapshot("acc_credit").asset.total_debt_e4 == 10 * _WAN  # type: ignore[union-attr]
+
+        app.cache.update_asset(acct, BrokerAccountDTO(**partial, total_asset=200_000.0, total_debt=100_000.0))
+        assert [_check_credit(app) for _ in range(3)] == [[], ["ALLOC_CREDIT_CAPACITY_UNKNOWN"], []]
+        assert svc.get_account_allocations_web("acc_credit")["unassigned"]["cash_e4"] is None
+        with pytest.raises(GatewayError) as unknown:
+            _transfer_credit(app, 1_000, "tc-unknown")
+        assert unknown.value.code == E_CONFLICT
+    finally:
+        app.db.close()
+
+
+def test_restore_redo_replays_credit_transfer_and_adjust_with_debt(tmp_path: Path) -> None:
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        _enable_thin_cash_credit(app, clock, svc)
+        batch_id = "restore-credit"
+        ops: list[tuple[str, dict[str, Any]]] = [
+            ("TRANSFER_CASH", {"from_owner": "UNASSIGNED", "to_owner": "s1", "amount_e4": 6 * _WAN, "note": None}),
+            ("ADJUST", {"owner": "s1", "cash_delta_e4": _WAN, "debt_delta_e4": 2 * _WAN, "note": "mixed"}),
+            ("ADJUST", {"owner": "s1", "debt_delta_e4": -_WAN, "note": "debt only"}),
+            ("TRANSFER_CASH", {"from_owner": "UNASSIGNED", "to_owner": "s1", "amount_e4": 4 * _WAN, "note": None}),
+        ]
+        with UnitOfWork(app.db) as uow:
+            for key, value in (
+                ("restore_pending", batch_id),
+                ("restore_target_global", json.dumps({"batch_id": batch_id, "paused": False})),
+            ):
+                uow.execute("INSERT INTO meta(key, value) VALUES(?, ?)", (key, value))
+            for i, (op, params) in enumerate(ops):
+                detail = {"request_id": f"redo-{i}", "op": op, "params": {"account_id": "acc_credit", **params}}
+                uow.execute(
+                    "INSERT INTO restore_items(batch_id, kind, item_key, ord, state, detail_json, updated_us) "
+                    "VALUES(?, 'OP', ?, ?, 'OPEN', ?, ?)",
+                    (batch_id, f"redo-{i}", i, json.dumps(detail), clock.now_us()),
+                )
+        for i in range(3):
+            res = app.restore.resolve_item(f"OP:redo-{i}", action="REDO", actor="op", batch_id=batch_id)
+            assert res["state"] == "REDONE"
+        with pytest.raises(GatewayError) as over:
+            app.restore.resolve_item("OP:redo-3", action="REDO", actor="op", batch_id=batch_id)
+        assert over.value.code == E_ALLOC_CASH
+        own = app.allocation.get_owner("acc_credit", "s1")
+        assert own is not None and (own.cash_e4, own.fin_debt_e4) == (7 * _WAN, _WAN)
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+    finally:
         app.db.close()

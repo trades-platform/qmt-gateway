@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from pathlib import Path
 
 import pytest
 
 from qmt_gateway.clock import FakeClock
-from qmt_gateway.config import load_config_text
+from qmt_gateway.config import AlertsConfig, AlertWebhookConfig, load_config_text
 from qmt_gateway.constants import (
     E_ALLOC_QTY,
     E_CONFLICT,
@@ -35,6 +36,7 @@ from qmt_gateway.core.allocation import (
     fee_for_schedule,
     order_reserve,
 )
+from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.strategy_registry import (
     AllocConfig,
     FeeSchedule,
@@ -529,7 +531,7 @@ def test_pos_epoch_closeout_isolates_old_reprice_from_reopened_position(tmp_path
 
 
 def test_drift_alert_only_never_freezes_trading(tmp_path: Path) -> None:
-    db, _repo, _reg, eng, _clock, alerts = _setup_env(tmp_path, "freeze.db")
+    db, _repo, _reg, eng, clock, alerts = _setup_env(tmp_path, "freeze.db")
     try:
         # Fund s1 with ¥100,000
         snap0 = PhysicalSnapshot("acc_s", 1000, 1_000_000_000, 0)
@@ -551,11 +553,43 @@ def test_drift_alert_only_never_freezes_trading(tmp_path: Path) -> None:
         )
         assert ok and code is None
 
-        # Immediate repeat within 5-minute throttle window is deduplicated
-        d2 = eng.evaluate_drift("acc_s", PhysicalSnapshot("acc_s", 3200, 500_000_000, 0), now_us=3300)
-        assert d2.drifted_dims == (CASH_SYMBOL,)
-        assert d2.alerts_emitted == ()
+        # An unchanged gap repeats every 30 minutes
+        for advance_s, expected in ((0.0, ()), (1799.0, ()), (1.0, ("ALLOC_DRIFT_ALERT",))):
+            clock.advance(advance_s)
+            d2 = eng.evaluate_drift("acc_s", PhysicalSnapshot("acc_s", 3200, 500_000_000, 0), now_us=3300)
+            assert d2.drifted_dims == (CASH_SYMBOL,)
+            assert d2.alerts_emitted == expected
     finally:
+        db.close()
+
+
+def test_two_drifting_symbols_in_one_check_both_reach_the_webhook(tmp_path: Path) -> None:
+    db, _repo, _reg, eng, clock, alerts = _setup_env(tmp_path, "two_syms.db")
+    sent: list[str] = []
+    notifier = OpsNotifier(
+        AlertsConfig(webhooks=[AlertWebhookConfig(type="generic", url="https://hook.example/x", min_level="WARNING")]),
+        alerts,
+        clock=clock,
+        post_fn=lambda _url, payload, _timeout: sent.append(payload["data"]["dimension"]),
+    )
+    try:
+        syms = ("600000.SH", "000001.SZ")
+        full = PhysicalSnapshot(
+            "acc_s", 1000, 0, 0, {s: PhysicalPosition(s, 100, 100, cost_price_e4=100_000) for s in syms}
+        )
+        for s in syms:
+            eng.transfer_position(
+                "acc_s", symbol=s, from_owner=UNASSIGNED_OWNER, to_owner="s1", sellable_qty=100,
+                request_id=f"tp-{s}", actor="op", snap=full, has_open_orders=False, now_us=2000,
+            )
+        for req_start in (3000, 3100):
+            eng.evaluate_drift("acc_s", PhysicalSnapshot("acc_s", req_start, 0, 0))
+        deadline = time.monotonic() + 3.0
+        while len(sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert sorted(sent) == sorted(syms)
+    finally:
+        notifier.close(wait=True)
         db.close()
 
 

@@ -98,6 +98,44 @@ def has_slo_exposure(asset: CreditAsset | None, debts: Sequence[CreditDebt] = ()
 
 
 @dataclass(frozen=True, slots=True)
+class CreditCapacity:
+    """Budget capacity of a CREDIT account; every field derives from one broker snapshot."""
+
+    capacity_e4: int | None  # None while any input is unknown
+    floor_e4: int | None  # proven lower bound: an unknown quota or cash counts as 0; None without assets and debt
+    delta_l_max_e4: int | None
+    missing: tuple[str, ...]
+    maint_below_r_min: bool
+
+
+def derive_credit_capacity(credit_snap: CreditReadSnapshot | None, r_min_bp: int) -> CreditCapacity:
+    asset = credit_snap.asset if credit_snap is not None else None
+    if credit_snap is None or asset is None:
+        return CreditCapacity(None, None, None, ("asset",), False)
+    missing = tuple(
+        name
+        for name in ("total_asset_e4", "total_debt_e4", "fin_quota_available_e4", "available_cash_e4")
+        if getattr(asset, name) is None
+    )
+    dl, floor = compute_credit_capacity_e4(
+        available_cash_e4=asset.available_cash_e4,
+        total_asset_e4=asset.total_asset_e4,
+        total_debt_e4=asset.total_debt_e4,
+        r_min_bp=r_min_bp,
+        fin_quota_available_e4=asset.fin_quota_available_e4,
+    )
+    balance_known = asset.total_asset_e4 is not None and asset.total_debt_e4 is not None
+    maint = credit_snap.computed_maint_bp
+    return CreditCapacity(
+        capacity_e4=None if missing else floor,
+        floor_e4=floor if balance_known else None,
+        delta_l_max_e4=dl if balance_known and asset.fin_quota_available_e4 is not None else None,
+        missing=missing,
+        maint_below_r_min=maint is not None and maint < r_min_bp,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class CreditReadSnapshot:
     """Read-only account-level CREDIT overview derived from ``AccountCache``."""
 
