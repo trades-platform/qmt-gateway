@@ -559,6 +559,11 @@ class OMS:
             counts[o.strategy_id] = counts.get(o.strategy_id, 0) + 1
         return counts
 
+    def open_orders_of(self, strategy_id: str) -> list[Order]:
+        """Non-terminal orders of one owner, newest first: exactly what ``cancel_all`` would act on."""
+        mine = [o for o in self.orders.values() if o.strategy_id == strategy_id and not o.is_terminal]
+        return sorted(mine, key=lambda o: -o.order_uid)
+
     # ---- Place Order (§7.4) ----
 
     def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:

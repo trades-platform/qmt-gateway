@@ -77,6 +77,30 @@ class _StopAllReq(msgspec.Struct, forbid_unknown_fields=True):
     actor: str = "web:operator"
 
 
+MAX_PAGE_ROWS = 500
+MAX_PAGE_OFFSET = 1_000_000
+
+
+def _int_param(request: Request, name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        val = lo - 1
+    if not lo <= val <= hi:
+        raise GatewayError(E_INVALID_PARAM, f"{name} must be an integer from {lo} to {hi}", data={"field": name})
+    return val
+
+
+def _bool_param(request: Request, name: str) -> bool:
+    raw = request.query_params.get(name, "false").lower()
+    if raw not in ("true", "false", "1", "0"):
+        raise GatewayError(E_INVALID_PARAM, f"{name} must be true or false", data={"field": name})
+    return raw in ("true", "1")
+
+
 def _proc_view_dict(pv: Any) -> dict[str, Any]:
     return {
         "sid": pv.sid,
@@ -130,6 +154,31 @@ def build_strategies_router(
             sid, from_day=q.get("from"), to_day=q.get("to"), account_id=q.get("account_id") or None
         )
         return json_response(data, status_code=200, headers=NO_STORE)
+
+    async def get_strategy_orders(request: Request, sid: str) -> Response:
+        q = request.query_params
+        page = await svc.strategy_orders(
+            WORKBENCH_CALLER,
+            sid,
+            trading_day=q.get("trading_day"),
+            active_only=_bool_param(request, "active_only"),
+            account_id=q.get("account_id") or None,
+            limit=_int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
+            offset=_int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
+        )
+        return json_response(page, status_code=200, headers=NO_STORE)
+
+    async def get_strategy_trades(request: Request, sid: str) -> Response:
+        q = request.query_params
+        page = await svc.strategy_trades(
+            WORKBENCH_CALLER,
+            sid,
+            trading_day=q.get("trading_day"),
+            account_id=q.get("account_id") or None,
+            limit=_int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
+            offset=_int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
+        )
+        return json_response(page, status_code=200, headers=NO_STORE)
 
     async def list_cancel_jobs(request: Request) -> Response:
         raw_lim = request.query_params.get("limit", "100")
@@ -312,6 +361,8 @@ def build_strategies_router(
     router.add_api_route(
         "/api/v1/strategies/{sid}/pnl/daily", get_strategy_pnl_daily, methods=["GET"], response_model=None
     )
+    router.add_api_route("/api/v1/strategies/{sid}/orders", get_strategy_orders, methods=["GET"], response_model=None)
+    router.add_api_route("/api/v1/strategies/{sid}/trades", get_strategy_trades, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/status", get_strategy_status, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/preflight", get_preflight, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/start", start_strategy, methods=["POST"], response_model=None)

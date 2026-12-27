@@ -9,9 +9,12 @@ import type {
   PnlDailyRowView,
   StrategiesPnlResp,
   StrategyConfigDetailResp,
+  StrategyOrderView,
+  StrategyPageResp,
   StrategyPnlDailyResp,
   StrategyPnlView,
   StrategySummaryView,
+  StrategyTradeView,
 } from "../../../api/strategies";
 import { NAV } from "../../../nav";
 import { ShellContext, type ShellState } from "../../../shell/context";
@@ -206,6 +209,30 @@ function allocResp(positions: AllocPositionView[] | null, over: Partial<AccountA
   };
 }
 
+function order(over: Partial<StrategyOrderView> = {}): StrategyOrderView {
+  return {
+    order_uid: 1,
+    account_id: "acc_a",
+    symbol: "600000.SH",
+    biz: "BUY",
+    side: "BUY",
+    price_type: "LIMIT",
+    price_e4: 105_000,
+    qty: 1000,
+    state: "ACCEPTED",
+    cancel_state: "NONE",
+    filled_qty: 0,
+    filled_amount_e4: 0,
+    created_us: Date.parse("2026-12-22T09:31:05+08:00") * 1000,
+    updated_us: 0,
+    ...over,
+  };
+}
+
+function pageOf<T>(items: T[], over: Partial<StrategyPageResp<T>> = {}): StrategyPageResp<T> {
+  return { sid: "s1", trading_day: "20261222", items, limit: 200, offset: 0, has_more: false, ...over };
+}
+
 const SHELL = { health: null, accounts: [], hasToken: true } as unknown as ShellState;
 
 /** 每条已打开的日志流：断开时 signal 会被 abort。 */
@@ -278,7 +305,7 @@ describe("策略列表与详情页路由", () => {
 
     await dom!.click(dom!.find('a[href="/strategies/s.one"]'));
     expect(dom!.find("h2").textContent).toBe("均线");
-    expect(tabNames()).toEqual(["概览", "收益", "日志", "配置与版本 待重启生效", "限额与凭证"]);
+    expect(tabNames()).toEqual(["概览", "收益", "委托与成交", "日志", "配置与版本 待重启生效", "限额与凭证"]);
     expect(activeTab()).toBe("概览");
     await dom!.click(dom!.button("限额与凭证"));
     expect(router.state.location.search).toBe("?tab=limits");
@@ -533,6 +560,88 @@ describe("策略列表与详情页路由", () => {
     expect(panels.plain!.textContent).toContain("未启用共享分账，无法按策略归属独立资金与持仓");
     expect(panels.plain!.querySelector('a[href="/allocations"]')).not.toBeNull();
     expect(panels.down!.textContent).toContain("读取失败，将自动重试：offline");
+  });
+
+  it("委托与成交：分别显示活跃挂单、委托与成交；换日期后丢弃晚到的旧响应", async () => {
+    const trade: StrategyTradeView = {
+      trade_uid: 7,
+      account_id: "acc_a",
+      symbol: "600000.SH",
+      trading_day: "20261222",
+      side: "SELL",
+      biz: "SELL_TO_REPAY",
+      price_e4: 105_000,
+      qty: 300,
+      amount_e4: 31_500_000,
+      broker_trade_id: "T1",
+      trade_time: "93110",
+      recv_us: 1,
+    };
+    let releaseToday: (r: StrategyPageResp<StrategyOrderView>) => void = () => undefined;
+    const orders = vi.spyOn(strategiesApi, "orders").mockImplementation((_sid, q) => {
+      if (q?.active_only) return Promise.resolve(pageOf([order({ cancel_state: "SENT" })], { trading_day: null }));
+      if (!q?.trading_day) return new Promise((resolve) => (releaseToday = resolve));
+      return Promise.resolve(
+        pageOf([
+          order({ order_uid: 2, state: "REJECTED", reject_msg: "资金不足" }),
+          order({ order_uid: 3, biz: "SELL", side: "SELL", price_type: "SH_BEST5_IOC", state: "FILLED", filled_qty: 1000 }),
+        ]),
+      );
+    });
+    const trades = vi
+      .spyOn(strategiesApi, "trades")
+      .mockImplementation((_sid, q) => Promise.resolve(pageOf(q?.trading_day ? [trade, { ...trade, trade_uid: 6, commission_e4: 50_000 }] : [])));
+    await open("/strategies/s1?tab=orders", [strategy("s1")]);
+    const panels = (): HTMLElement[] => [...dom!.host.querySelectorAll<HTMLElement>(".panel")];
+    const rows = (i: number): (string | null)[][] =>
+      [...panels()[i]!.querySelectorAll("tbody tr")].map((r) => [...r.querySelectorAll("td")].map((td) => td.textContent));
+
+    expect(panels()[0]!.textContent).toContain("当前活跃挂单（1）");
+    expect(rows(0)).toEqual([
+      ["2026-12-22 09:31:05", "acc_a", "600000.SH", "买入", "10.50", "1,000", "0", "已受理撤单已发送", ""],
+    ]);
+    expect(panels()[1]!.textContent).toContain("正在加载");
+    expect(panels()[2]!.textContent).toContain("这一天没有成交");
+
+    await dom!.change(dom!.find('input[type="date"]'), "2026-12-22");
+    await settle();
+    await act(async () => releaseToday(pageOf([order({ symbol: "999999.SH" })])));
+    expect(dom!.host.textContent).not.toContain("999999.SH");
+    expect(orders.mock.lastCall![1]).toEqual({ trading_day: "20261222", account_id: "", limit: 200, offset: 0 });
+    expect(trades.mock.lastCall![1]?.trading_day).toBe("20261222");
+    expect(rows(1)).toEqual([
+      ["09:31:05", "acc_a", "600000.SH", "买入", "10.50", "1,000", "0", "已拒单", "资金不足"],
+      ["09:31:05", "acc_a", "600000.SH", "卖出", "五档即成剩撤", "1,000", "1,000", "全部成交", ""],
+    ]);
+    // 券商没有回报费用时不能显示为 0
+    expect(rows(2).map((r) => r.slice(0, 1).concat(r.slice(3)))).toEqual([
+      ["09:31:10", "卖券还款", "10.50", "300", "3,150.00", "—"],
+      ["09:31:10", "卖券还款", "10.50", "300", "3,150.00", "5.00"],
+    ]);
+  });
+
+  it("全部撤单须确认并说明会暂停策略；安全模式或没有挂单时不可用", async () => {
+    const orders = vi.spyOn(strategiesApi, "orders").mockResolvedValue(pageOf([order()]));
+    vi.spyOn(strategiesApi, "trades").mockResolvedValue(pageOf([]));
+    const pause = vi.spyOn(strategiesApi, "pause").mockResolvedValue({ sid: "s1", paused: true, reason: "" });
+    await open("/strategies/s1?tab=orders", [strategy("s1")]);
+    await dom!.click(dom!.button("暂停并全部撤单"));
+    expect(pause).not.toHaveBeenCalled();
+    expect(dom!.host.textContent).toContain("包括卖出平仓");
+    expect(dom!.button("确认执行").disabled).toBe(true);
+    await dom!.change(dom!.find('input[placeholder="s1"]'), "s1");
+    await dom!.submit(dom!.find("form"));
+    expect(pause).toHaveBeenCalledWith("s1", expect.objectContaining({ confirm_sid: "s1", cancel_open: true }));
+    await dom!.unmount();
+
+    await open("/strategies/s1?tab=orders", [strategy("s1")], { ...SHELL, health: { safe_mode: true } } as ShellState);
+    expect(dom!.button("暂停并全部撤单").disabled).toBe(true);
+    await dom!.unmount();
+
+    orders.mockResolvedValue(pageOf([]));
+    await open("/strategies/s1?tab=orders", [strategy("s1")]);
+    expect(dom!.host.textContent).toContain("当前没有活跃挂单");
+    expect(dom!.button("暂停并全部撤单").disabled).toBe(true);
   });
 
   it("收益序列补上未收盘的今日；合计不受中间缺数影响，首尾缺数才不给数", () => {

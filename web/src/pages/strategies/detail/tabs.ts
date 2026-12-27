@@ -9,6 +9,7 @@ import { isPendingRestart } from "../helpers";
 import { ConfigTab } from "./ConfigTab";
 import { LimitsTab } from "./LimitsTab";
 import { LogsTab } from "./LogsTab";
+import { OrdersTab } from "./OrdersTab";
 import { OverviewTab } from "./OverviewTab";
 import { PnlTab } from "./PnlTab";
 
@@ -32,6 +33,7 @@ export interface StrategyTab {
 export const STRATEGY_TABS: readonly StrategyTab[] = [
   { id: "overview", label: "概览", Component: OverviewTab },
   { id: "pnl", label: "收益", Component: PnlTab },
+  { id: "orders", label: "委托与成交", Component: OrdersTab },
   { id: "logs", label: "日志", fill: true, Component: LogsTab },
   {
     id: "config",

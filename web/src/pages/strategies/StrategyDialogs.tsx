@@ -70,7 +70,8 @@ import { ParamsFields, ParamsForm } from "./ParamsForm";
 import type { StrategyEntriesState } from "./strategyEntries";
 import { checkSymbol } from "./symbolInput";
 
-export type ConfirmableAction = "start" | "stop" | "restart" | "pause" | "archive" | "apply";
+/** `cancel_all`：撤销全部挂单。网关只在暂停策略风控时提供这项操作，因此会同时暂停。 */
+export type ConfirmableAction = "start" | "stop" | "restart" | "pause" | "cancel_all" | "archive" | "apply";
 
 export function ConfirmActionDialog({
   strategy,
@@ -92,6 +93,7 @@ export function ConfirmActionDialog({
     stop: "manual_stop",
     restart: "manual_restart",
     pause: "manual_pause",
+    cancel_all: "manual_cancel_all",
     archive: "manual_archive",
     apply: "manual_apply",
   };
@@ -112,6 +114,7 @@ export function ConfirmActionDialog({
     stop: `停止策略 ${strategy.sid}`,
     restart: `重启策略 ${strategy.sid}`,
     pause: `风控暂停策略 ${strategy.sid}`,
+    cancel_all: `暂停并撤销全部挂单 ${strategy.sid}`,
     archive: `归档策略 ${strategy.sid}`,
     apply: `应用外部策略配置 ${strategy.sid}`,
   };
@@ -161,15 +164,18 @@ export function ConfirmActionDialog({
           actor: operator.trim(),
         });
         toast(`${titleMap[action]} 已提交`, "ok");
-      } else if (action === "pause") {
+      } else if (action === "pause" || action === "cancel_all") {
         await strategiesApi.pause(strategy.sid, {
           confirm_sid: confirmSid,
           reason: reason.trim(),
-          cancel_open: cancelOpen,
+          cancel_open: action === "cancel_all" || cancelOpen,
           request_id: reqId,
           actor: operator.trim(),
         });
-        toast(`${titleMap[action]} 已提交`, "ok");
+        toast(
+          action === "cancel_all" ? "策略已暂停，撤单请求已提交，结果以挂单列表为准" : `${titleMap[action]} 已提交`,
+          "ok",
+        );
       } else if (action === "archive") {
         await strategiesApi.archive(strategy.sid, {
           confirm_sid: confirmSid,
@@ -206,6 +212,12 @@ export function ConfirmActionDialog({
           {action === "archive" && (
             <div className="banner banner-warn">
               归档将关闭自动恢复并<strong>立即吊销</strong>外部策略口令，归档后不可启动或登录。
+            </div>
+          )}
+          {action === "cancel_all" && (
+            <div className="banner banner-warn">
+              将撤销该策略在<strong>全部账户</strong>的未完成挂单，并<strong>暂停该策略的风控</strong>
+              ：之后它的新委托都会被拒绝，<strong>包括卖出平仓</strong>，直到手动点「恢复风控」。策略进程不会停止。
             </div>
           )}
           <div className="muted">
@@ -257,7 +269,7 @@ export function ConfirmActionDialog({
             </Button>
             <Button
               type="submit"
-              variant={action === "stop" || action === "pause" || action === "archive" ? "danger" : "primary"}
+              variant={["stop", "pause", "cancel_all", "archive"].includes(action) ? "danger" : "primary"}
               disabled={!canSubmit}
             >
               {submitting ? "提交中..." : "确认执行"}

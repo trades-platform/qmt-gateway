@@ -780,8 +780,8 @@ class StrategyPnlService:
     ) -> dict[str, Any]:
         if sid not in self._registry.generation.strategies:
             raise GatewayError(E_NOT_FOUND, f"strategy {sid!r} not found")
-        to = _check_day(to_day, "to") or self._clock.trading_day()
-        frm = _check_day(from_day, "from") or shift_day(to, -DEFAULT_DAILY_RANGE_DAYS)
+        to = check_day(to_day, "to") or self._clock.trading_day()
+        frm = check_day(from_day, "from") or shift_day(to, -DEFAULT_DAILY_RANGE_DAYS)
         if frm > to:
             raise GatewayError(E_INVALID_PARAM, "from must not be later than to", data={"field": "from"})
         if not self._ready():
@@ -910,7 +910,7 @@ class StrategyPnlService:
         return out[:MAX_FLOW_ROWS], len(out) > MAX_FLOW_ROWS
 
 
-def _check_day(raw: str | None, name: str) -> str | None:
+def check_day(raw: str | None, name: str) -> str | None:
     if raw is None or raw == "":
         return None
     try:

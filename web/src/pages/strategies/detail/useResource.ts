@@ -9,6 +9,17 @@ export interface Resource<T> {
   reload: () => void;
 }
 
+/** 定时重新加载；上一次返回后才计时，慢请求不会被下一次打断。`everyMs` 为 null 时不刷新。 */
+export function useAutoReload({ loading, reload }: Pick<Resource<unknown>, "loading" | "reload">, everyMs: number | null): void {
+  useEffect(() => {
+    if (loading || everyMs === null) return;
+    const t = window.setInterval(() => {
+      if (!document.hidden) reload();
+    }, everyMs);
+    return () => window.clearInterval(t);
+  }, [loading, reload, everyMs]);
+}
+
 /** 标签内按需加载的数据。`version` 变化时重新加载，期间保留旧数据；为 null 时不加载。 */
 export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, version: string | null): Resource<T> {
   const [state, setState] = useState<Omit<Resource<T>, "reload">>({ data: null, error: null, loading: true });
