@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type MouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, type ReactNode } from "react";
 
 import { Button } from "./Button";
 
@@ -8,9 +8,9 @@ export interface ModalProps {
   title: ReactNode;
   ariaLabel?: string;
   size?: ModalSize;
-  /** 提交中禁止通过 ESC、遮罩点击或右上角关闭按钮误关闭。 */
+  /** 提交中禁止通过 ESC 或右上角关闭按钮误关闭。 */
   busy?: boolean;
-  /** 为 false 时禁止 ESC/遮罩关闭并隐藏右上角 ✕，仅允许内容区显式按钮退出（如一次性口令）。 */
+  /** 为 false 时禁止 ESC 关闭并隐藏右上角 ✕，仅允许内容区显式按钮退出（如一次性口令）。 */
   dismissible?: boolean;
   onClose: () => void;
   children: ReactNode;
@@ -20,11 +20,10 @@ export function shouldCloseModalOnKey(key: string, busy: boolean, dismissible = 
   return key === "Escape" && !busy && dismissible;
 }
 
-export function shouldCloseModalOnBackdrop(isSelf: boolean, busy: boolean, dismissible = true): boolean {
-  return isSelf && !busy && dismissible;
-}
-
-/** 通用居中模态对话框：半透明遮罩、ESC/点击遮罩关闭、busy/dismissible 保护、超长内容内部滚动。 */
+/**
+ * 通用居中模态对话框：半透明遮罩、ESC 关闭、busy/dismissible 保护、超长内容内部滚动。
+ * 点击遮罩不关闭：误触或拖选文本越界会丢失已填写的内容。
+ */
 export function Modal({
   title,
   ariaLabel,
@@ -48,12 +47,6 @@ export function Modal({
     return () => document.removeEventListener("keydown", onKey);
   }, [busy, dismissible, onClose]);
 
-  const handleMaskClick = (e: MouseEvent<HTMLDivElement>): void => {
-    if (shouldCloseModalOnBackdrop(e.target === e.currentTarget, busy, dismissible)) {
-      onClose();
-    }
-  };
-
   const cardCls = size === "md" ? "modal-card" : `modal-card modal-${size}`;
 
   return (
@@ -62,7 +55,6 @@ export function Modal({
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel ?? (typeof title === "string" ? title : undefined)}
-      onClick={handleMaskClick}
     >
       <div className={cardCls}>
         <div className="modal-head">
