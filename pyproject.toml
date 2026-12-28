@@ -231,6 +231,7 @@ forbidden_modules = [
   "qgw_strategy.logsink",
   "qgw_strategy.cli",
   "qgw_strategy.config",
+  "qgw_strategy.statedb",
 ]
 
 [[tool.importlinter.contracts]]
@@ -247,6 +248,7 @@ layers = [
   "qgw_strategy.cli",
   "qgw_strategy.host",
   "qgw_strategy.live | qgw_strategy.testing | qgw_strategy.logsink",
+  "qgw_strategy.statedb",
   "qgw_strategy.config",
   "qgw_strategy.api",
   "qgw_strategy._money",

@@ -63,6 +63,7 @@ from qgw_strategy.api import (
     Side,
     StartSnapshot,
 )
+from qgw_strategy.statedb import IntentRecord
 
 OPEN_ORDER_STATES: tuple[OrderState, ...] = (
     OrderState.SUBMITTING,
@@ -85,20 +86,6 @@ current_generation_var: contextvars.ContextVar[tuple[str, int] | None] = context
 
 
 # ------------------------------------------------------------------ IntentLog (intents.jsonl)
-
-
-@dataclass(frozen=True, slots=True)
-class IntentRecord:
-    cid: str
-    seq_epoch: str
-    trading_day: str
-    account_id: str
-    symbol: str
-    side: Side
-    qty: int
-    price_e4: int
-    ts_us: int
-    state: str = "SENT"  # SENT | ABANDONED | DONE
 
 
 class IntentLog:
