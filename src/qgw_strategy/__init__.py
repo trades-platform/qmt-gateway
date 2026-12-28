@@ -32,6 +32,7 @@ from qgw_strategy.api import (
     Symbol,
     SymbolList,
     param_meta,
+    round_price,
 )
 
 __all__ = [
@@ -62,4 +63,5 @@ __all__ = [
     "Symbol",
     "SymbolList",
     "param_meta",
+    "round_price",
 ]

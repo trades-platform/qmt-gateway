@@ -234,6 +234,13 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
+name = "strategies-no-internal-money"
+type = "forbidden"
+allow_indirect_imports = "True"
+source_modules = ["strategies"]
+forbidden_modules = ["qgw_strategy._money"]
+
+[[tool.importlinter.contracts]]
 name = "qgw-strategy-layers"
 type = "layers"
 layers = [
@@ -242,6 +249,7 @@ layers = [
   "qgw_strategy.live | qgw_strategy.testing | qgw_strategy.logsink",
   "qgw_strategy.config",
   "qgw_strategy.api",
+  "qgw_strategy._money",
 ]
 
 [[tool.importlinter.contracts]]
