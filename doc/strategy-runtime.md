@@ -224,7 +224,7 @@ CLI 入口：`qgw-strategy run <sid> --managed`（由 SPM 拉起，从 `stdin` �
 |---|---|---|
 | `0` | 正常停止 | 否 |
 | `1` | 运行期异常崩溃，或纯传输层不可达超时 | **是**（指数退避，防风暴上限） |
-| `2` | 配置/导入/Params 错误、`--managed` 下发现明文 secret、`seq.json` 损坏或身份不符、本地状态库不可用或旧文件无法导入、状态无法保存（含启动提交不可序列化与正常停机保存失败） | 否 |
+| `2` | 配置/导入/Params 错误、`--managed` 下发现明文 secret、`seq.json` 损坏或身份不符、本地状态库不可用、状态无法保存（含启动提交不可序列化与正常停机保存失败） | 否 |
 | `3` | 安全拒启：启动核验失败，或鉴权类快失败（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_INVALID_PARAM`/`E_UNSUPPORTED_VERSION`/`E_UNAUTHENTICATED`/`E_BAD_FRAME`/`server_auth_failed`/`gateway_id_mismatch`/`bye:revoked`/`SeqStoreFailedError`）；SDK 内部已重试的旧游标拒绝不算（§9.7） | 否（防止反复鉴权失败触发 `auth_fail_ban` 封禁 `127.0.0.1`）。`bye:revoked` 仅托管模式归入此类，外部模式见 `5` |
 | `4` | 已有实例：`run.lock` 被占用，或跨机 `auth_fail:E_DUPLICATE_SESSION` | 否 |
 | `5` | 仅外部模式：已发布的配置版本变化，或会话被 `bye:revoked` 断开，需要重新加载（§9.7） | **是**（systemd）；托管模式不产生此码，若出现按 `1` 处理 |
@@ -263,7 +263,7 @@ sequenceDiagram
    - 托管模式：立即读取 `QGW_STRATEGY_SECRET`（+ 计算 6 种派生形式，与 `redaction.py:36-42` 一致）及 `QGW_REDACT_ENV_KEYS` 对应变量值注入脱敏器，随即从 `os.environ` 删除 `QGW_STRATEGY_SECRET`；启动独立读线程读取 `stdin`：首行为配置，其后监听停止指令/EOF；不重复 `dup2` stderr。外部模式新建 `stderr-<seq:08d>.log` 并 `dup2` 至 fd 2。
    - 启用 `faulthandler.enable()`，替换 `sys.stderr` 为脱敏包装文本流，`sys.excepthook` 改为脱敏后写入分段 JSONL（段号从 `max_seg + 1` 开始），并写 `status.json{state:"starting"}`。
 1. **配置加载与策略导入**：托管模式从 `stdin` 首行读取配置 JSON（10s 内未收到或格式错误退出 `2`）；外部模式先执行第 3 步，握手后经 `get_session_policy(with_config=true)` 取得配置，再执行本步其余内容。随后展开其中的 `${ENV:…}` 引用（只能引用本策略已声明的变量），校验 Params（失败退出 `2`；配置错误消息只含字段路径、绝不回显值）。秘钥只从 `QGW_STRATEGY_SECRET` 读取，配置中出现 `secret` 字段即退出 `2`。在 `import` 用户策略模块前把全部 `${ENV:…}` 展开值注入脱敏器；导入失败写脱敏 traceback 到 JSONL 后退出 `2`。
-2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标及 `seq.json.lock`）、`state.db`（每策略独立的 SQLite WAL + `synchronous=FULL` 状态库，收拢策略键值状态、发单前本地意图与上次成功启动的 `seq_epoch` 等宿主恢复元数据；在连网关前完成自检与写探测，不可用时退出 `2`；升级首次启动自动把历史旧文件一次性导入并归档至 `legacy-imported-*/`）。
+2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标及 `seq.json.lock`）、`state.db`（每策略独立的 SQLite WAL + `synchronous=FULL` 状态库，收拢策略键值状态、发单前本地意图与上次成功启动的 `seq_epoch` 等宿主恢复元数据；在连网关前完成自检与写探测，不可用时退出 `2`）。
 3. **客户端建连与快失败**：构造 `GatewayClient(..., expected_gateway_id=…, seq_store_path=…/seq.json, initial_replay="live")`；托管模式显式传入配置中的账户，外部模式传 `accounts=None` 由服务端返回（§9.7）。等待 `wait_ready(timeout=60s)` 期间通过 `GatewayClient.last_end` 实时监听连接结束原因：命中退出码 `3` 或 `4` 类别则**立即** `close()` 退出，仅纯传输层不可达超时才退出 `1`。
 4. **启动核验（fail-closed，不通过退出 `3`；每次换代重验）**：外部模式先比较 `config_rev`，与构造策略时不同则以 `5` 退出。
    - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode = shared`（已启用共享分账）、`self_trade != "off"`、`daily_actions_limited=true`。未满足的要求一次全部列出。
@@ -282,17 +282,14 @@ sequenceDiagram
 
 ### 4.3 策略本地状态库运维（`qgw-strategy state`）
 
-策略状态库 `<state_root>/<sid>/state.db` **不在网关日终备份范围之内**（网关 `core/backup.py` 只备份 `gateway.db`），需由运维自行通过 `qgw-strategy state backup` 安排定时在线备份。所有子命令均通过 `--state-root`（或环境变量 `QGW_STATE_ROOT`，缺省 `.qgw_state`）定位状态目录，同一策略下三个运维命令通过 `<state_dir>/ops.lock` 互斥，失败时退出码为 `2`：
+策略状态库 `<state_root>/<sid>/state.db` **不在网关日终备份范围之内**（网关 `core/backup.py` 只备份 `gateway.db`），需由运维自行通过 `qgw-strategy state backup` 安排定时在线备份。所有子命令均通过 `--state-root`（或环境变量 `QGW_STATE_ROOT`，缺省 `.qgw_state`）定位状态目录，同一策略下运维命令通过 `<state_dir>/ops.lock` 互斥，失败时退出码为 `2`：
 
 ```bash
-# 只读查看当前已保存的状态、意图、宿主恢复元数据与导入记录（策略运行中可用）
+# 只读查看当前已保存的状态、意图与宿主恢复元数据（策略运行中可用）
 qgw-strategy state dump <sid> --state-root /var/lib/qgw/strategies
 
 # 在线一致性备份（策略运行中可用；目标文件不得已存在，内部经临时文件与 quick_check 原子落位）
 qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw/strategies
-
-# 导出为旧格式文件以便回滚到升级前的旧版本（仅策略停机时可用）
-qgw-strategy state export-legacy <sid> --state-root /var/lib/qgw/strategies
 ```
 
 - **严禁事项**：
@@ -300,17 +297,8 @@ qgw-strategy state export-legacy <sid> --state-root /var/lib/qgw/strategies
   2. 禁止对运行中的 `state.db` 开启写事务；
   3. 禁止将状态目录放在 NFS/SMB 等网络文件系统上（锁与 WAL 共享内存均要求本机文件系统）；
   4. 禁止在策略运行期间用 `qgw-strategy state` 以外的工具（如外部 `sqlite3` 客户端）打开状态库。
-- **升级自动导入与归档清理**：升级后首次启动自动校验并导入历史旧格式文件（`state.json`、`intents.jsonl`、`host.json`），核对记录数无误后将原件及旧临时文件移入同目录的 `legacy-imported-<ts_us>/`，日志中出现 `ev:"state_import"`。确认策略运行无误后可人工删除该归档子目录。
-- **回滚到旧版本（硬性前置）**：
-  1. **先在网关 / Web 上停止该策略并确认期望状态为 `stopped`**（切勿跳过：网关重启时会自动拉起 `desired=running` 的策略；未经导出直接切回旧版本，旧版本会从空状态启动并交易）；
-  2. 执行 `qgw-strategy state export-legacy <sid> --state-root <状态根目录>`，写出旧格式文件并将原库改名为 `state.db.exported-<ts_us>`；
-  3. 换回旧版本代码后再启动策略。
-- **导出中断处理与放弃回滚**：`export-legacy` 在任意中断点均可直接重新执行完成；导出未完成期间新版本宿主会拒绝启动并提示重新执行导出。若中断后决定放弃回滚，先重新执行 `export-legacy` 完成导出，再直接用新版本启动，新版本会自动从导出的旧文件重新导入。
-- **回滚后再升级**：用旧版本运行一段时间后再次升级到新版本，直接停止旧版本并启动新版本即可，新版本会自动重新导入旧版本运行期间产生的最新文件。
-- **两份状态并存时的取舍**：若在归档完成后目录中再次出现旧格式文件（例如未经导出运行过旧版本），新版本会以退出码 `2` 拒绝启动且不改动任何文件。运维应先通过 `qgw-strategy state dump <sid>` 对比库内容与旧文件内容：保留新库则把多余旧文件移走；以旧文件为准（须确认库中没有更新的未结意图）则先停止策略、将 `state.db` 及全部附属文件一起移走保全，再由新版本从旧文件重新导入。
 - **状态库损坏或为零字节时的人工处理**：宿主以退出码 `2` 拒启且不自动重建。先停止策略，**务必把 `state.db`、`state.db-wal`、`state.db-shm`、`state.db-journal` 全部一起移走保全**（只移走 `state.db` 留下附属文件会被孤立附属文件检查拒启，防止旧 WAL 静默覆盖新库），对照网关委托核对并处理所有未完成委托后再启动（空状态启动，`restored=False`）。
 - **从备份恢复与固有风险**：先停止策略 → 将原目录中的 `state.db`、`state.db-wal`、`state.db-shm`、`state.db-journal` 全部移走清空（**目标位置不得残留任何旧附属文件**）→ 复制备份文件为 `state.db` 并保持 `0600` 权限 → 启动。**固有风险**：备份时间点之后发出的下单意图在备份库中不存在，恢复前必须人工对照网关中的当日委托与持仓核对，确认无未决重复下单风险。
-- **旧意图文件有坏行时的人工处理**：升级导入若因 `intents.jsonl` 中间坏行或字段不全以退出码 `2` 拒启（错误指明文件名与行号），应按该行内容对照网关委托记录确认该笔委托是否已到达柜台，再手工修正或剔除该行后重新启动。**切勿换回旧版本启动来“修复”**：旧版本接管后会静默跳过坏行并整体重写文件，导致可能已发出的委托记录永久消失。
 
 ---
 
