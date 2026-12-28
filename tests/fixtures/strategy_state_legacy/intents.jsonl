@@ -1,4 +1,0 @@
-{"cid":"cid-2","seq_epoch":"db-11111111111111111111111111111111","trading_day":"20261227","account_id":"acc_a","symbol":"510300.SH","side":"BUY","qty":3900,"price_e4":12680,"ts_us":1766370002000000,"state":"SENT"}
-{"cid":"cid-1","seq_epoch":"db-11111111111111111111111111111111","trading_day":"20261227","account_id":"acc_a","symbol":"600000.SH","side":"BUY","qty":100,"price_e4":100000,"ts_us":1766370001000000,"state":"SENT"}
-{"cid":"cid-1","seq_epoch":"db-11111111111111111111111111111111","trading_day":"20261227","account_id":"acc_a","symbol":"600000.SH","side":"BUY","qty":100,"price_e4":100000,"ts_us":1766370001000000,"state":"ABANDONED"}
-{"cid":"cid-3","seq_epoch":"db-00000000000000000000000000000000","trading_day":"20261226","account_id":"acc_a","symbol":"510300.SH","side":"SELL","qty":2000,"price_e4":13330,"ts_us":1766370002000000,"state":"SENT"}

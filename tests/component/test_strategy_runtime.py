@@ -23,7 +23,6 @@ import datetime
 import decimal
 import json
 import os
-import shutil
 import signal
 import sqlite3
 import stat
@@ -55,7 +54,6 @@ from qgw_strategy.live import (
     current_generation_var,
 )
 from qgw_strategy.statedb import (
-    LEGACY_FILES,
     STATE_DB_APPLICATION_ID,
     STATE_DB_FILENAME,
     StateDb,
@@ -960,7 +958,7 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
                 dctx.prec = 4
                 r3 = await bridge.broker.place("acc_shared", "510301.SH", "BUY", 100, price=12.3456)
 
-            # Invalid price: rejected before writing intents.jsonl or hitting Gateway!
+            # Invalid price: rejected before writing state.db intents or hitting Gateway!
             intents_before = len(intent_log.load_all())
             orders_before = int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
             for bad_px in (1.23456, 1e-8):
@@ -1111,7 +1109,7 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
     assert book2.records["acc_removed"].active is True
 
 
-# ---- 7. Local state.db host integration (exit 2, restored, start/stop save, legacy upgrade, reconnect) ----
+# ---- 7. Local state.db host integration (exit 2, restored, start/stop save, reconnect) ----
 
 
 def _write_probe_strategy_pkg(root: Path) -> Path:
@@ -1160,11 +1158,10 @@ def _write_probe_strategy_pkg(root: Path) -> Path:
     return root
 
 
-async def test_statedb_host_exit2_legacy_upgrade_and_clean_state_dir(tmp_path: Path) -> None:
+async def test_statedb_host_exit2_and_clean_state_dir(tmp_path: Path) -> None:
     svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
     pkg_root = _write_probe_strategy_pkg(tmp_path / "probe_pkg")
     marker = tmp_path / "on_start_marker.txt"
-    fixture_dir = REPO_ROOT / "tests" / "fixtures" / "strategy_state_legacy"
 
     def _payload(behavior: str = "ok") -> bytes:
         return (
@@ -1235,41 +1232,7 @@ async def test_statedb_host_exit2_legacy_upgrade_and_clean_state_dir(tmp_path: P
                     os.chmod(db_p, 0o600)
         assert not marker.exists(), "on_start must never be called when state.db is unusable"
 
-        # 2. Legacy fixture upgrade -> auto-imports, emits state_import, archives old files.
-        sr_leg = tmp_path / "st_leg"
-        lr_leg = tmp_path / "lg_leg"
-        (sr_leg / "s_paper").mkdir(parents=True)
-        for name in LEGACY_FILES:
-            shutil.copy2(fixture_dir / name, sr_leg / "s_paper" / name)
-        p_leg = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", "qgw_strategy", "run", "s_paper", "--managed",
-            "--strategies-dir", str(pkg_root / "strategies"),
-            "--state-root", str(sr_leg), "--log-dir", str(lr_leg),
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=pkg_root, env=env,
-        )
-        assert p_leg.stdin is not None
-        p_leg.stdin.write(_payload("ok"))
-        await p_leg.stdin.drain()
-        st_leg = lr_leg / "s_paper" / "status.json"
-        for _ in range(150):
-            if st_leg.is_file() and json.loads(st_leg.read_text(encoding="utf-8")).get("state") == "running":
-                break
-            await asyncio.sleep(0.05)
-        p_leg.stdin.write(b"stop:leave\n")
-        await p_leg.stdin.drain()
-        p_leg.stdin.close()
-        await asyncio.wait_for(p_leg.wait(), timeout=10.0)
-        assert p_leg.returncode == 0
-        all_leg_logs = "".join(lf.read_text(encoding="utf-8") for lf in (lr_leg / "s_paper").glob("app-*.jsonl"))
-        assert '"ev":"state_import"' in all_leg_logs
-        for name in LEGACY_FILES:
-            assert not (sr_leg / "s_paper" / name).exists()
-        assert list((sr_leg / "s_paper").glob("legacy-imported-*"))
-        with StateDb.open(sr_leg / "s_paper", "s_paper") as check_db:
-            assert check_db.state.get("anchor") == 1.3 and check_db.state.get("version") == 2
-
-        # 3. Fresh strategy clean start & stop -> state dir has ONLY run.lock, seq.json, seq.json.lock, state.db.
+        # 2. Fresh strategy clean start & stop -> state dir has ONLY run.lock, seq.json, seq.json.lock, state.db.
         sr_fresh = tmp_path / "st_fresh"
         lr_fresh = tmp_path / "lg_fresh"
         p_fr = await asyncio.create_subprocess_exec(

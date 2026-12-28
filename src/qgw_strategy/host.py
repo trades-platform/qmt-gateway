@@ -490,26 +490,6 @@ class StrategyHost:
             _check_seq_json_integrity(seq_path, self.sid)
             state_db = StateDb.open(self.state_dir, self.sid)
             state_db_box[0] = state_db
-            rep = state_db.import_report
-            if rep.imported or rep.archive_resumed:
-                lvl = "WARNING" if rep.skipped_trailing_fragments > 0 else "INFO"
-                self._sink.emit(
-                    level=lvl,
-                    ev="state_import",
-                    msg=(
-                        f"imported legacy state (keys={rep.state_keys}, intents={rep.intents_count}, "
-                        f"skipped_fragments={rep.skipped_trailing_fragments}, archive={rep.archive_dir})"
-                    ),
-                    fields={
-                        "imported": rep.imported,
-                        "archive_resumed": rep.archive_resumed,
-                        "state_keys": rep.state_keys,
-                        "intents_count": rep.intents_count,
-                        "host_meta_imported": rep.host_meta_imported,
-                        "skipped_trailing_fragments": rep.skipped_trailing_fragments,
-                        "archive_dir": rep.archive_dir,
-                    },
-                )
             if not secret:
                 raise ConfigValidationError("missing required environment variable 'QGW_STRATEGY_SECRET'")
 

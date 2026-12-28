@@ -28,7 +28,6 @@ from qgw_strategy.statedb import (
     StateDbError,
     backup_state_db,
     dump_state_db,
-    export_legacy,
 )
 
 
@@ -137,28 +136,22 @@ def _cmd_describe(args: argparse.Namespace) -> int:
 
 
 def _cmd_state(args: argparse.Namespace) -> int:
-    """Execute ``qgw-strategy state dump|backup|export-legacy`` with D10 pre-check and locking."""
+    """Execute ``qgw-strategy state dump|backup`` with zero-side-effect existence check and ``ops.lock``."""
     state_root = Path(args.state_root or os.environ.get("QGW_STATE_ROOT", ".qgw_state"))
     state_dir = state_root / args.sid
     db_path = state_dir / STATE_DB_FILENAME
 
-    # D10 step 1: check existence without creating any directory or lock file.
+    # Check existence before taking ops.lock so missing directories/DBs create zero files.
     if not db_path.is_file():
         print(f"error: state database not found: {db_path}", file=sys.stderr)
         return EXIT_CONFIG
 
     action: str = args.state_action
-    run_lock: ProcessLock | None = None
     ops_lock: ProcessLock | None = None
     try:
-        # D10 step 2: export-legacy takes run.lock FIRST, then ops.lock; dump/backup take ops.lock only.
-        if action == "export-legacy":
-            run_lock = ProcessLock(state_dir / "run.lock")
-            run_lock.acquire()
         ops_lock = ProcessLock(state_dir / "ops.lock")
         ops_lock.acquire()
 
-        # D10 step 3: re-check state.db exists under lock.
         if not db_path.is_file():
             print(f"error: state database not found: {db_path}", file=sys.stderr)
             return EXIT_CONFIG
@@ -171,20 +164,6 @@ def _cmd_state(args: argparse.Namespace) -> int:
             dest = backup_state_db(state_dir, args.sid, Path(args.dest))
             print(json.dumps({"ok": True, "sid": args.sid, "backup": str(dest)}, ensure_ascii=False))
             return EXIT_OK
-        if action == "export-legacy":
-            res = export_legacy(state_dir, args.sid)
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "sid": args.sid,
-                        "exported_files": list(res.exported_files),
-                        "archived_db": str(res.archived_db_path),
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            return EXIT_OK
         print(f"error: unknown state action: {action}", file=sys.stderr)
         return EXIT_CONFIG
     except (ProcessLockError, StateDbError, OSError) as exc:
@@ -193,8 +172,6 @@ def _cmd_state(args: argparse.Namespace) -> int:
     finally:
         if ops_lock is not None:
             ops_lock.release()
-        if run_lock is not None:
-            run_lock.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -221,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_desc.add_argument("--strategies-dir", default="strategies", help="Path to strategies/ directory")
     p_desc.set_defaults(func=_cmd_describe)
 
-    p_state = sub.add_parser("state", help="Inspect, back up, or export a strategy's local state database")
+    p_state = sub.add_parser("state", help="Inspect or back up a strategy's local state database")
     state_sub = p_state.add_subparsers(dest="state_action", required=True)
 
     p_dump = state_sub.add_parser("dump", help="Print a consistent read-only JSON snapshot of state.db")
@@ -234,11 +211,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_bkp.add_argument("dest", help="Destination backup file path (must not already exist)")
     p_bkp.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
     p_bkp.set_defaults(func=_cmd_state)
-
-    p_exp = state_sub.add_parser("export-legacy", help="Export state.db back to legacy JSON/JSONL files for rollback")
-    p_exp.add_argument("sid", help="Strategy ID")
-    p_exp.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
-    p_exp.set_defaults(func=_cmd_state)
     return p
 
 
