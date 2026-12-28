@@ -281,7 +281,7 @@ class StrategyLogger(Protocol):
 
 @runtime_checkable
 class StateStore(Protocol):
-    """Simple key-value JSON state persisted atomically to ``state.json``."""
+    """Simple key-value JSON state persisted atomically to the strategy's local state store."""
 
     @property
     def data(self) -> dict[str, Any]: ...

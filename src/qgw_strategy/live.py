@@ -1,7 +1,6 @@
 """Live Gateway adapter — THE ONLY module in ``qgw_strategy`` allowed to import ``qmt_gateway.sdk`` (R§6.1, §8, B7).
 
 Provides:
-- ``IntentLog``: append + ``fsync`` ``intents.jsonl`` before ``place_order``, atomic compaction after startup recon;
 - ``GenerationVar`` (``contextvars.ContextVar``): binds ``(takeover_id, round)`` captured at signal enqueue time so
   stale callbacks executing after a round change are rejected with ``NotLive``;
 - ``LiveClientBridge``: wraps ``GatewayClient`` with fast-fail ``last_end`` polling, ``get_session_policy``,
@@ -14,15 +13,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import datetime
-import json
-import os
-import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from qmt_gateway.sdk import (
     ClientHandlers,
@@ -85,113 +81,13 @@ current_generation_var: contextvars.ContextVar[tuple[str, int] | None] = context
 )
 
 
-# ------------------------------------------------------------------ IntentLog (intents.jsonl)
+# ------------------------------------------------------------------ IntentStore protocol
 
 
-class IntentLog:
-    """Append + fsync ``intents.jsonl`` written BEFORE ``place_order``; atomically compacted post-recon (§4.2)."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-
-    def append_sync(self, rec: IntentRecord) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        obj = {
-            "cid": rec.cid,
-            "seq_epoch": rec.seq_epoch,
-            "trading_day": rec.trading_day,
-            "account_id": rec.account_id,
-            "symbol": rec.symbol,
-            "side": rec.side,
-            "qty": rec.qty,
-            "price_e4": rec.price_e4,
-            "ts_us": rec.ts_us,
-            "state": rec.state,
-        }
-        raw = (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
-        if sys.platform == "win32":
-            flags |= os.O_BINARY
-        fd = os.open(self.path, flags, 0o600)
-        try:
-            view = memoryview(raw)
-            written = 0
-            while written < len(raw):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write to intents.jsonl")
-                written += n
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-    def load_all(self) -> list[IntentRecord]:
-        if not self.path.is_file():
-            return []
-        latest: dict[str, IntentRecord] = {}
-        for raw_line in self.path.read_bytes().splitlines():
-            s = raw_line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if not isinstance(obj, dict) or not isinstance(obj.get("cid"), str):
-                continue
-            side_raw = str(obj.get("side", "BUY"))
-            side: Side = "SELL" if side_raw == "SELL" else "BUY"
-            latest[obj["cid"]] = IntentRecord(
-                cid=obj["cid"],
-                seq_epoch=str(obj.get("seq_epoch", "")),
-                trading_day=str(obj.get("trading_day", "")),
-                account_id=str(obj.get("account_id", "")),
-                symbol=str(obj.get("symbol", "")),
-                side=side,
-                qty=int(obj.get("qty", 0)),
-                price_e4=int(obj.get("price_e4", 0)),
-                ts_us=int(obj.get("ts_us", 0)),
-                state=str(obj.get("state", "SENT")),
-            )
-        return list(latest.values())
-
-    def compact_atomic(self, keep: Sequence[IntentRecord]) -> None:
-        """Atomically rewrite ``intents.jsonl`` via ``tmp -> fsync -> os.replace`` (§4.2)."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lines: list[bytes] = []
-        for rec in keep:
-            obj = {
-                "cid": rec.cid,
-                "seq_epoch": rec.seq_epoch,
-                "trading_day": rec.trading_day,
-                "account_id": rec.account_id,
-                "symbol": rec.symbol,
-                "side": rec.side,
-                "qty": rec.qty,
-                "price_e4": rec.price_e4,
-                "ts_us": rec.ts_us,
-                "state": rec.state,
-            }
-            lines.append((json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-        blob = b"".join(lines)
-        tmp = self.path.parent / f".intents.{os.getpid()}.{time.monotonic_ns()}.tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if sys.platform == "win32":
-            flags |= os.O_BINARY
-        fd = os.open(tmp, flags, 0o600)
-        try:
-            if blob:
-                view = memoryview(blob)
-                written = 0
-                while written < len(blob):
-                    n = os.write(fd, view[written:])
-                    if n <= 0:
-                        raise OSError("short write to intents tmp")
-                    written += n
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, self.path)
+class IntentStore(Protocol):
+    def append_sync(self, rec: IntentRecord) -> None: ...
+    def load_all(self) -> list[IntentRecord]: ...
+    def compact_atomic(self, keep: Sequence[IntentRecord]) -> None: ...
 
 
 # ------------------------------------------------------------------ Converters
@@ -368,7 +264,7 @@ class GatewayBroker(BrokerAdapter):
         *,
         client: GatewayClient,
         strategy_id: str,
-        intent_log: IntentLog,
+        intent_log: IntentStore,
     ) -> None:
         self._client = client
         self._sid = strategy_id
@@ -720,7 +616,7 @@ class LiveClientBridge:
         accounts: Sequence[str] | None,
         expected_gateway_id: str | None,
         seq_store_path: Path,
-        intent_log: IntentLog,
+        intent_log: IntentStore,
         on_quote_cb: Callable[[QuoteView], None],
         on_order_event_cb: Callable[[str, int, OrderView], None],
         on_resync_cb: Callable[[str, int, str], None],
@@ -1062,8 +958,8 @@ class LiveClientBridge:
         assert last_res is not None
 
         if last_res.accepted:
-            self.broker.set_confirmed(takeover_id, last_res.round)
             self._intent_log.compact_atomic(keep_intents)
+            self.broker.set_confirmed(takeover_id, last_res.round)
             snap = StartSnapshot(
                 mode="live",
                 accounts=accounts,
@@ -1095,8 +991,8 @@ class LiveClientBridge:
 
 __all__ = [
     "GatewayBroker",
-    "IntentLog",
     "IntentRecord",
+    "IntentStore",
     "LiveClientBridge",
     "LiveEndView",
     "LiveSessionView",
