@@ -825,7 +825,7 @@ class LiveClientBridge:
         owner_seqs = {acc: as_of[acc][0] for acc in as_of}
         as_of_ts = {acc: as_of[acc][1] for acc in as_of}
 
-        # ③ Verify local intents.jsonl cids in batches of <=100
+        # ③ Verify local stored intent cids in batches of <=100
         intents = self._intent_log.load_all()
         unresolved_dtos: list[TakeoverUnresolvedItemDTO] = []
         keep_intents: list[IntentRecord] = []

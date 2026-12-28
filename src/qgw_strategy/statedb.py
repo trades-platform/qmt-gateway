@@ -1359,6 +1359,226 @@ def export_legacy(
     )
 
 
+def _verify_identity_and_schema_readonly(
+    conn: sqlite3.Connection,
+    db_path: Path,
+    strategy_id: str,
+) -> int:
+    aid_row = conn.execute("PRAGMA application_id").fetchone()
+    aid = int(aid_row[0]) if aid_row is not None else 0
+    if aid != STATE_DB_APPLICATION_ID:
+        raise StateDbUnusableError(
+            f"{db_path}: unrecognized application_id 0x{aid:08x} (expected 0x{STATE_DB_APPLICATION_ID:08x})"
+        )
+    uv_row = conn.execute("PRAGMA user_version").fetchone()
+    uv = int(uv_row[0]) if uv_row is not None else 0
+    if uv < 1 or uv > STATE_DB_SCHEMA_VERSION:
+        raise StateDbUnusableError(f"{db_path}: unsupported schema version {uv}")
+    for tbl, expected_cols in _EXPECTED_TABLES.items():
+        cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+        if not cols or any(col not in cols for col in expected_cols):
+            raise StateDbUnusableError(f"{db_path}: schema incomplete for table {tbl!r}")
+    sid_row = conn.execute("SELECT value FROM meta WHERE key = 'strategy_id'").fetchone()
+    got_sid = sid_row[0] if sid_row is not None else None
+    if got_sid != strategy_id:
+        raise StateDbUnusableError(
+            f"{db_path}: strategy_id mismatch (expected {strategy_id!r}, got {got_sid!r})"
+        )
+    return uv
+
+
+def dump_state_db(
+    state_dir: Path,
+    strategy_id: str,
+    *,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+    _after_snapshot_hook: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """Read a consistent single-transaction snapshot of ``state.db`` under ``query_only=ON`` (D10)."""
+    db_path = Path(state_dir) / STATE_DB_FILENAME
+    if not db_path.is_file():
+        raise StateDbUnusableError(f"{db_path}: state database does not exist")
+    if db_path.stat().st_size == 0:
+        raise StateDbUnusableError(f"{db_path}: database file is empty (0 bytes)")
+
+    try:
+        conn = sqlite3.connect(
+            _file_uri(db_path, mode="rw"),
+            uri=True,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+    except sqlite3.Error as exc:
+        raise StateDbUnusableError(f"{db_path}: cannot open database: {exc}") from exc
+
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        uv = _verify_identity_and_schema_readonly(conn, db_path, strategy_id)
+        if _after_snapshot_hook is not None:
+            _after_snapshot_hook()
+        state_dict: dict[str, Any] = {}
+        for k, raw_val in conn.execute("SELECT key, value FROM state_kv ORDER BY key").fetchall():
+            try:
+                state_dict[str(k)] = json.loads(str(raw_val))
+            except ValueError as exc:
+                raise StateDbUnusableError(f"{db_path}: corrupt JSON in state_kv for key {k!r}: {exc}") from exc
+        intents = _load_intents_from_conn(conn, db_path)
+        host_meta = _load_host_meta_from_conn(conn, db_path)
+        legacy_import = _parse_meta_json(conn, db_path, "legacy_import")
+        conn.execute("COMMIT")
+        return {
+            "schema_version": uv,
+            "strategy_id": strategy_id,
+            "state": state_dict,
+            "intents": [
+                {
+                    "cid": r.cid,
+                    "seq_epoch": r.seq_epoch,
+                    "trading_day": r.trading_day,
+                    "account_id": r.account_id,
+                    "symbol": r.symbol,
+                    "side": r.side,
+                    "qty": r.qty,
+                    "price_e4": r.price_e4,
+                    "ts_us": r.ts_us,
+                    "state": r.state,
+                }
+                for r in intents
+            ],
+            "host": (
+                {
+                    "seq_epoch": host_meta.seq_epoch,
+                    "config_rev": host_meta.config_rev,
+                    "run_id": host_meta.run_id,
+                    "ts_us": host_meta.ts_us,
+                }
+                if host_meta is not None
+                else None
+            ),
+            "legacy_import": legacy_import,
+        }
+    except BaseException as exc:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        if isinstance(exc, StateDbError):
+            raise
+        if isinstance(exc, (sqlite3.Error, OSError)):
+            raise StateDbUnusableError(f"{db_path}: dump failed: {exc}") from exc
+        raise
+    finally:
+        conn.close()
+
+
+def _fsync_file(path: Path) -> None:
+    flags = os.O_RDWR if sys.platform == "win32" else os.O_RDONLY
+    if sys.platform == "win32":
+        flags |= os.O_BINARY
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def backup_state_db(
+    state_dir: Path,
+    strategy_id: str,
+    dest_path: Path,
+    *,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+    _after_backup_hook: Callable[[Path], None] | None = None,
+) -> Path:
+    """Create an online consistent backup of ``state.db`` via ``sqlite3.Connection.backup`` (D10)."""
+    db_path = Path(state_dir) / STATE_DB_FILENAME
+    dest = Path(dest_path)
+    if not db_path.is_file():
+        raise StateDbUnusableError(f"{db_path}: state database does not exist")
+    if db_path.stat().st_size == 0:
+        raise StateDbUnusableError(f"{db_path}: database file is empty (0 bytes)")
+    if os.path.lexists(dest):
+        raise StateDbUnusableError(f"{dest}: backup destination already exists")
+
+    try:
+        src_conn = sqlite3.connect(
+            _file_uri(db_path, mode="rw"),
+            uri=True,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+    except sqlite3.Error as exc:
+        raise StateDbUnusableError(f"{db_path}: cannot open database: {exc}") from exc
+
+    tmp = dest.parent / f"{dest.name}.tmp-{os.getpid()}"
+    tmp_created = False
+    try:
+        src_conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        src_conn.execute("PRAGMA query_only = ON")
+        _verify_identity_and_schema_readonly(src_conn, db_path, strategy_id)
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(tmp):
+            tmp.unlink(missing_ok=True)
+        _precreate_private_file(tmp)
+        tmp_created = True
+
+        dst_conn = sqlite3.connect(
+            _file_uri(tmp, mode="rw"),
+            uri=True,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+
+        if _after_backup_hook is not None:
+            _after_backup_hook(tmp)
+
+        chk_conn = sqlite3.connect(
+            _file_uri(tmp, mode="rw"),
+            uri=True,
+            timeout=busy_timeout_ms / 1000.0,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+        try:
+            chk_conn.execute("PRAGMA query_only = ON")
+            qc_rows = chk_conn.execute("PRAGMA quick_check").fetchall()
+            if qc_rows != [("ok",)]:
+                raise StateDbUnusableError(f"{dest}: backup integrity check failed: {qc_rows!r}")
+        finally:
+            chk_conn.close()
+
+        _fsync_file(tmp)
+        _atomic_replace_retry(tmp, dest)
+        tmp_created = False
+        return dest
+    except BaseException as exc:
+        if tmp_created:
+            for suffix in ("", *_SIDECAR_SUFFIXES):
+                p = Path(f"{tmp}{suffix}")
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if isinstance(exc, StateDbError):
+            raise
+        if isinstance(exc, (sqlite3.Error, OSError)):
+            raise StateDbUnusableError(f"{dest}: online backup failed: {exc}") from exc
+        raise
+    finally:
+        src_conn.close()
+
+
 __all__ = [
     "DEFAULT_BUSY_TIMEOUT_MS",
     "DEFAULT_JOURNAL_SIZE_LIMIT",
@@ -1375,5 +1595,7 @@ __all__ = [
     "StateDb",
     "StateDbError",
     "StateDbUnusableError",
+    "backup_state_db",
+    "dump_state_db",
     "export_legacy",
 ]

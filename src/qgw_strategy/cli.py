@@ -1,4 +1,4 @@
-"""CLI entry point ``qgw-strategy`` (``run``, ``check``, ``describe``; R§4, B7)."""
+"""CLI entry point ``qgw-strategy`` (``run``, ``check``, ``describe``, ``state``; R§4, B7)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,14 @@ from qgw_strategy.config import (
     validate_entry_spec,
 )
 from qgw_strategy.host import EXIT_CONFIG, EXIT_OK, run_host
+from qgw_strategy.logsink import ProcessLock, ProcessLockError
+from qgw_strategy.statedb import (
+    STATE_DB_FILENAME,
+    StateDbError,
+    backup_state_db,
+    dump_state_db,
+    export_legacy,
+)
 
 
 def _ensure_strategies_root_on_sys_path(strategies_dir: str | Path | None = None) -> None:
@@ -128,6 +136,67 @@ def _cmd_describe(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_state(args: argparse.Namespace) -> int:
+    """Execute ``qgw-strategy state dump|backup|export-legacy`` with D10 pre-check and locking."""
+    state_root = Path(args.state_root or os.environ.get("QGW_STATE_ROOT", ".qgw_state"))
+    state_dir = state_root / args.sid
+    db_path = state_dir / STATE_DB_FILENAME
+
+    # D10 step 1: check existence without creating any directory or lock file.
+    if not db_path.is_file():
+        print(f"error: state database not found: {db_path}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    action: str = args.state_action
+    run_lock: ProcessLock | None = None
+    ops_lock: ProcessLock | None = None
+    try:
+        # D10 step 2: export-legacy takes run.lock FIRST, then ops.lock; dump/backup take ops.lock only.
+        if action == "export-legacy":
+            run_lock = ProcessLock(state_dir / "run.lock")
+            run_lock.acquire()
+        ops_lock = ProcessLock(state_dir / "ops.lock")
+        ops_lock.acquire()
+
+        # D10 step 3: re-check state.db exists under lock.
+        if not db_path.is_file():
+            print(f"error: state database not found: {db_path}", file=sys.stderr)
+            return EXIT_CONFIG
+
+        if action == "dump":
+            payload = dump_state_db(state_dir, args.sid)
+            print(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2))
+            return EXIT_OK
+        if action == "backup":
+            dest = backup_state_db(state_dir, args.sid, Path(args.dest))
+            print(json.dumps({"ok": True, "sid": args.sid, "backup": str(dest)}, ensure_ascii=False))
+            return EXIT_OK
+        if action == "export-legacy":
+            res = export_legacy(state_dir, args.sid)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "sid": args.sid,
+                        "exported_files": list(res.exported_files),
+                        "archived_db": str(res.archived_db_path),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return EXIT_OK
+        print(f"error: unknown state action: {action}", file=sys.stderr)
+        return EXIT_CONFIG
+    except (ProcessLockError, StateDbError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        if ops_lock is not None:
+            ops_lock.release()
+        if run_lock is not None:
+            run_lock.release()
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="qgw-strategy", description="QMT Gateway thin strategy runtime host")
     sub = p.add_subparsers(dest="command", required=True)
@@ -151,6 +220,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_desc = sub.add_parser("describe", help="Describe available strategies and Params JSON schemas")
     p_desc.add_argument("--strategies-dir", default="strategies", help="Path to strategies/ directory")
     p_desc.set_defaults(func=_cmd_describe)
+
+    p_state = sub.add_parser("state", help="Inspect, back up, or export a strategy's local state database")
+    state_sub = p_state.add_subparsers(dest="state_action", required=True)
+
+    p_dump = state_sub.add_parser("dump", help="Print a consistent read-only JSON snapshot of state.db")
+    p_dump.add_argument("sid", help="Strategy ID")
+    p_dump.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
+    p_dump.set_defaults(func=_cmd_state)
+
+    p_bkp = state_sub.add_parser("backup", help="Create an online consistent backup of state.db")
+    p_bkp.add_argument("sid", help="Strategy ID")
+    p_bkp.add_argument("dest", help="Destination backup file path (must not already exist)")
+    p_bkp.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
+    p_bkp.set_defaults(func=_cmd_state)
+
+    p_exp = state_sub.add_parser("export-legacy", help="Export state.db back to legacy JSON/JSONL files for rollback")
+    p_exp.add_argument("sid", help="Strategy ID")
+    p_exp.add_argument("--state-root", "--state-dir", dest="state_root", default=None, help="State root directory")
+    p_exp.set_defaults(func=_cmd_state)
     return p
 
 

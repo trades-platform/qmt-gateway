@@ -16,7 +16,9 @@ from typing import Any
 
 import pytest
 
+from qgw_strategy.cli import main as cli_main
 from qgw_strategy.live import IntentRecord as LiveIntentRecord
+from qgw_strategy.logsink import ProcessLock
 from qgw_strategy.statedb import (
     LEGACY_FILES,
     STATE_DB_APPLICATION_ID,
@@ -27,6 +29,8 @@ from qgw_strategy.statedb import (
     StateDbError,
     StateDbUnusableError,
     _run_tx,
+    backup_state_db,
+    dump_state_db,
     export_legacy,
 )
 
@@ -768,3 +772,144 @@ def test_export_legacy_roundtrip_wal_kill_exclusivity_and_interruptions(tmp_path
         with pytest.raises(StateDbUnusableError, match="does not exist"):
             export_legacy(d_int, f"exp_int_{stage_hit}")
         assert sorted(p.name for p in d_int.iterdir()) == before_names
+
+
+def test_cli_state_dump_backup_export_locking_and_zero_side_effects(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sr = tmp_path / "state_root"
+
+    # 1. Missing state dir & existing dir without state.db -> all 3 actions fail with exit 2 & create NOTHING.
+    missing_sid = "no_dir_sid"
+    for argv in (
+        ["state", "dump", missing_sid, "--state-root", str(sr)],
+        ["state", "backup", missing_sid, str(tmp_path / "b1.db"), "--state-root", str(sr)],
+        ["state", "export-legacy", missing_sid, "--state-root", str(sr)],
+    ):
+        assert cli_main(argv) == 2
+        capsys.readouterr()
+    assert not (sr / missing_sid).exists()
+
+    empty_dir = sr / "empty_sid"
+    empty_dir.mkdir(parents=True)
+    for argv in (
+        ["state", "dump", "empty_sid", "--state-root", str(sr)],
+        ["state", "backup", "empty_sid", str(tmp_path / "b2.db"), "--state-root", str(sr)],
+        ["state", "export-legacy", "empty_sid", "--state-root", str(sr)],
+    ):
+        assert cli_main(argv) == 2
+        capsys.readouterr()
+    assert list(empty_dir.iterdir()) == []
+
+    # 2. Live open connection: dump succeeds without blocking writer, rejects wrong sid, leaves only ops.lock.
+    sdir = sr / "s_ops"
+    with StateDb.open(sdir, "s_ops") as db:
+        db.state.set("step", 1)
+        db.commit_start(seq_epoch="db-1111", config_rev=2, run_id="r1", ts_us=10)
+        db.intents.append_sync(_intent("cid-1", ts_us=10))
+
+        assert cli_main(["state", "dump", "s_ops", "--state-root", str(sr)]) == 0
+        dumped = json.loads(capsys.readouterr().out)
+        assert dumped["schema_version"] == 1 and dumped["strategy_id"] == "s_ops"
+        assert dumped["state"] == {"step": 1}
+        assert [x["cid"] for x in dumped["intents"]] == ["cid-1"]
+        assert dumped["host"]["seq_epoch"] == "db-1111"
+
+        # Writer can still write immediately after dump.
+        db.intents.append_sync(_intent("cid-2", ts_us=20))
+
+        # Wrong strategy_id -> exit 2, empty stdout.
+        wrong_dir = sr / "wrong_name"
+        wrong_dir.mkdir()
+        shutil.copy2(sdir / STATE_DB_FILENAME, wrong_dir / STATE_DB_FILENAME)
+        # Ensure clean closed copy for wrong-sid check.
+        assert cli_main(["state", "dump", "s_ops", "--state-root", str(sr)]) == 0
+        capsys.readouterr()
+
+        # 3. Single-snapshot consistency: concurrent commit AFTER dump pins its read snapshot must not tear output!
+        def _commit_newer() -> None:
+            db.state.set("step", 2)
+            db.state.save()
+            db.intents.append_sync(_intent("cid-3", ts_us=30))
+
+        snap = dump_state_db(sdir, "s_ops", _after_snapshot_hook=_commit_newer)
+        assert snap["state"] == {"step": 1}
+        assert [x["cid"] for x in snap["intents"]] == ["cid-1", "cid-2"]
+
+        # 4. Online backup while writer is active -> quick_check passes, contains saved data; existing dest refused.
+        bkp_path = tmp_path / "out" / "s_ops.bkp.db"
+        assert cli_main(["state", "backup", "s_ops", str(bkp_path), "--state-root", str(sr)]) == 0
+        capsys.readouterr()
+        assert bkp_path.is_file()
+        bc = sqlite3.connect(bkp_path, isolation_level=None)
+        try:
+            assert bc.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+            assert bc.execute("SELECT value FROM state_kv WHERE key = 'step'").fetchone() == ("2",)
+            assert len(bc.execute("SELECT cid FROM intents").fetchall()) == 3
+        finally:
+            bc.close()
+        assert cli_main(["state", "backup", "s_ops", str(bkp_path), "--state-root", str(sr)]) == 2
+        capsys.readouterr()
+
+        # Mid-backup failure leaves no dest file and cleans temp file.
+        bkp_fail = tmp_path / "out" / "fail.bkp.db"
+        with pytest.raises(StateDbUnusableError, match="abort_bkp"):
+            backup_state_db(
+                sdir,
+                "s_ops",
+                bkp_fail,
+                _after_backup_hook=lambda _p: (_ for _ in ()).throw(OSError("abort_bkp")),
+            )
+        assert not bkp_fail.exists()
+        assert list(bkp_fail.parent.glob("fail.bkp.db.tmp-*")) == []
+
+    # 5. Wrong sid dump on cleanly closed DB -> exit 2, empty stdout.
+    shutil.copy2(sdir / STATE_DB_FILENAME, sr / "wrong_name" / STATE_DB_FILENAME)
+    assert cli_main(["state", "dump", "wrong_name", "--state-root", str(sr)]) == 2
+    out_w, err_w = capsys.readouterr()
+    assert out_w == "" and "mismatch" in err_w
+
+    # 6. Host closes BEFORE dump closes -> dump close cleans -wal/-shm, leaving only state.db (+ ops.lock).
+    sdir_cross = sr / "s_cross"
+    host_db = StateDb.open(sdir_cross, "s_cross")
+    host_db.intents.append_sync(_intent("cid-x", ts_us=1))
+    dump_state_db(sdir_cross, "s_cross", _after_snapshot_hook=host_db.close)
+    assert sorted(p.name for p in sdir_cross.iterdir()) == [STATE_DB_FILENAME]
+
+    # 7. Lock mutual exclusion: ops.lock blocks all 3; run.lock blocks export-legacy WITHOUT creating ops.lock!
+    sdir_lock = sr / "s_lock"
+    with StateDb.open(sdir_lock, "s_lock") as db_l:
+        db_l.state.set("v", 1)
+        db_l.state.save()
+    rlock = ProcessLock(sdir_lock / "run.lock")
+    rlock.acquire()
+    try:
+        assert cli_main(["state", "export-legacy", "s_lock", "--state-root", str(sr)]) == 2
+        capsys.readouterr()
+        assert not (sdir_lock / "ops.lock").exists()
+        assert (sdir_lock / STATE_DB_FILENAME).is_file()
+    finally:
+        rlock.release()
+
+    olock = ProcessLock(sdir_lock / "ops.lock")
+    olock.acquire()
+    try:
+        for argv in (
+            ["state", "dump", "s_lock", "--state-root", str(sr)],
+            ["state", "backup", "s_lock", str(tmp_path / "b3.db"), "--state-root", str(sr)],
+            ["state", "export-legacy", "s_lock", "--state-root", str(sr)],
+        ):
+            assert cli_main(argv) == 2
+            capsys.readouterr()
+        assert (sdir_lock / STATE_DB_FILENAME).is_file()
+    finally:
+        olock.release()
+
+    # 8. CLI export-legacy completes cleanly when unlocked.
+    assert cli_main(["state", "export-legacy", "s_lock", "--state-root", str(sr)]) == 0
+    exp_out = json.loads(capsys.readouterr().out)
+    assert exp_out["ok"] is True and exp_out["exported_files"] == ["state.json"]
+    assert not (sdir_lock / STATE_DB_FILENAME).exists()
+    assert not (sdir_lock / f"{STATE_DB_FILENAME}-wal").exists()
+    assert not (sdir_lock / f"{STATE_DB_FILENAME}-shm").exists()
+    assert (sdir_lock / "state.json").read_text(encoding="utf-8") == '{"v":1}\n'
