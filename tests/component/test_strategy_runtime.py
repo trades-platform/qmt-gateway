@@ -23,7 +23,9 @@ import datetime
 import decimal
 import json
 import os
+import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -43,15 +45,21 @@ from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
 from qmt_gateway.service import GatewayService
-from qgw_strategy.api import NotLive, OrderRejected
+from qgw_strategy.api import NotLive, OrderOutcomeUnknown, OrderRejected, RiskPausedError
 from qgw_strategy.config import RuntimeConfig
 from qgw_strategy.host import _verify_startup_policy
 from qgw_strategy.live import (
-    IntentLog,
     IntentRecord,
     LiveClientBridge,
     SessionPolicyView,
     current_generation_var,
+)
+from qgw_strategy.statedb import (
+    LEGACY_FILES,
+    STATE_DB_APPLICATION_ID,
+    STATE_DB_FILENAME,
+    StateDb,
+    StateDbError,
 )
 from qgw_strategy.logsink import (
     MAX_LINE_BYTES,
@@ -846,7 +854,8 @@ async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Pat
 
 async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tmp_path: Path) -> None:
     svc, handle, nb_url, clock = await _start_gateway(tmp_path)
-    intent_log = IntentLog(tmp_path / "intents.jsonl")
+    state_db = StateDb.open(tmp_path / "s_live_state", "s_live")
+    intent_log = state_db.intents
     # Pre-seed 2 intents from a PRIOR seq_epoch -> reconcile_and_confirm_takeover reports them as unresolved!
     for idx in (1, 2):
         intent_log.append_sync(
@@ -967,6 +976,18 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
                 await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100_000, price=10.0)
             assert rej_gw.value.code == "E_ALLOC_CASH"
             assert "insufficient alloc cash" in rej_gw.value.msg
+
+            # Intent write failure -> zero wire request & raises StateDbError (not business reject exceptions).
+            orders_before_err = int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+            orig_append = intent_log.append_sync
+            intent_log.append_sync = lambda _rec: (_ for _ in ()).throw(StateDbError("disk full"))  # type: ignore[method-assign]
+            try:
+                with pytest.raises(StateDbError) as exc_io:
+                    await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
+                assert not isinstance(exc_io.value, (OrderRejected, RiskPausedError, NotLive, OrderOutcomeUnknown))
+            finally:
+                intent_log.append_sync = orig_append  # type: ignore[method-assign]
+            assert int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]) == orders_before_err
         finally:
             current_generation_var.reset(tok_a)
 
@@ -1030,8 +1051,25 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
         assert out_unshared.snapshot.assets["acc_shared"] == av_direct
         assert list(out_unshared.snapshot.positions["acc_shared"]) == pos_direct
         assert pos_direct[0].cost_price == 10.0 and pos_direct[0].cost == 10_000.0
+
+        # compact_atomic failure on accepted takeover leaves broker NOT live and DB intents intact (D6).
+        bridge.broker.set_policy(pol)
+        bridge.broker.mark_resync_required()
+        intents_before_c = intent_log.load_all()
+        orig_compact = intent_log.compact_atomic
+        intent_log.compact_atomic = lambda _keep: (_ for _ in ()).throw(StateDbError("compact io fail"))  # type: ignore[method-assign]
+        try:
+            with pytest.raises(StateDbError, match="compact io fail"):
+                await bridge.reconcile_and_confirm_takeover(
+                    policy=pol, run_id=None, on_start_orders="adopt", restored=False
+                )
+            assert bridge.broker.live is False
+            assert intent_log.load_all() == intents_before_c
+        finally:
+            intent_log.compact_atomic = orig_compact  # type: ignore[method-assign]
     finally:
         await bridge.close()
+        state_db.close()
         await handle.stop()
         await svc.stop(0.2)
 
@@ -1071,6 +1109,411 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
     resync2 = book2.adopt_negotiated_accounts(["acc_shared", "acc_removed"])
     assert ("acc_removed", 10) in resync2
     assert book2.records["acc_removed"].active is True
+
+
+# ---- 7. Local state.db host integration (exit 2, restored, start/stop save, legacy upgrade, reconnect) ----
+
+
+def _write_probe_strategy_pkg(root: Path) -> Path:
+    sdir = root / "strategies"
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "__init__.py").write_text("", encoding="utf-8")
+    (sdir / "state_probe.py").write_text(
+        "import os\n"
+        "from qgw_strategy.api import Params, Strategy, StartSnapshot, Context\n"
+        "class ProbeParams(Params, frozen=True):\n"
+        "    account: str\n"
+        "    behavior: str = 'ok'\n"
+        "class StateProbeStrategy(Strategy):\n"
+        "    Params = ProbeParams\n"
+        "    async def on_start(self, ctx: Context, snapshot: StartSnapshot) -> None:\n"
+        "        marker = os.environ.get('PROBE_START_MARKER')\n"
+        "        if marker:\n"
+        "            with open(marker, 'a', encoding='utf-8') as f:\n"
+        "                f.write(f'restored={snapshot.restored} seen={ctx.state.get(\"k\")}\\n')\n"
+        "        b = ctx.params.behavior\n"
+        "        if b == 'crash_after_mutate':\n"
+        "            ctx.state.set('k', 'half_baked')\n"
+        "            raise RuntimeError('on_start boom')\n"
+        "        if b == 'bad_serialize':\n"
+        "            ctx.state.set('bad_key', object())\n"
+        "            return\n"
+        "        if b == 'mutate_no_save':\n"
+        "            ctx.state.set('k', 'from_on_start')\n"
+        "            return\n"
+        "        if b == 'bad_stop_save':\n"
+        "            ctx.state.set('k', 'good_start')\n"
+        "            return\n"
+        "        if b == 'crash_worker_bad_stop':\n"
+        "            ctx.state.set('k', 'good_start')\n"
+        "            ctx.call_every(0.05, 'boom', non_trading_day=True)\n"
+        "            return\n"
+        "    async def on_timer(self, ctx: Context, name: str) -> None:\n"
+        "        if ctx.params.behavior == 'crash_worker_bad_stop':\n"
+        "            ctx.state.set('stop_bad', object())\n"
+        "            raise RuntimeError('worker boom')\n"
+        "    async def on_stop(self, ctx: Context) -> None:\n"
+        "        if ctx.params.behavior == 'bad_stop_save':\n"
+        "            ctx.state.set('stop_bad', object())\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+async def test_statedb_host_exit2_legacy_upgrade_and_clean_state_dir(tmp_path: Path) -> None:
+    svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    pkg_root = _write_probe_strategy_pkg(tmp_path / "probe_pkg")
+    marker = tmp_path / "on_start_marker.txt"
+    fixture_dir = REPO_ROOT / "tests" / "fixtures" / "strategy_state_legacy"
+
+    def _payload(behavior: str = "ok") -> bytes:
+        return (
+            json.dumps(
+                {
+                    "type": "config",
+                    "config_rev": 1,
+                    "gateway": {"url": nb_url, "gateway_id": "gw-b7"},
+                    "config": {
+                        "entry": "strategies.state_probe:StateProbeStrategy",
+                        "mode": "paper",
+                        "allowed_accounts": ["acc_shared"],
+                        "params": {"account": "acc_shared", "behavior": behavior},
+                    },
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+
+    env = _sub_env({"QGW_STRATEGY_SECRET": SEC_PAPER, "PROBE_START_MARKER": str(marker)})
+    env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{pkg_root}"
+
+    try:
+        # 1. Unusable state.db variants (corrupt, zero-byte, v99, foreign sid, readonly) -> exit 2 before connecting!
+        bad_variants = ["corrupt", "zero", "v99", "wrong_sid"]
+        if os.name == "posix" and getattr(os, "geteuid", lambda: 1)() != 0:
+            bad_variants.append("readonly")
+
+        for variant in bad_variants:
+            sr = tmp_path / f"st_{variant}"
+            lr = tmp_path / f"lg_{variant}"
+            sdir = sr / "s_paper"
+            sdir.mkdir(parents=True)
+            db_p = sdir / STATE_DB_FILENAME
+            if variant == "corrupt":
+                db_p.write_bytes(b"corrupt_db_payload" * 10)
+            elif variant == "zero":
+                db_p.write_bytes(b"")
+            elif variant == "v99":
+                c = sqlite3.connect(db_p, isolation_level=None)
+                c.execute(f"PRAGMA application_id = {STATE_DB_APPLICATION_ID}")
+                c.execute("PRAGMA user_version = 99")
+                c.execute("CREATE TABLE t(x INT)")
+                c.close()
+            elif variant == "wrong_sid":
+                with StateDb.open(sdir, "other_sid"):
+                    pass
+            elif variant == "readonly":
+                with StateDb.open(sdir, "s_paper"):
+                    pass
+                os.chmod(db_p, 0o400)
+            before_bytes = db_p.read_bytes()
+            try:
+                p = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "qgw_strategy", "run", "s_paper", "--managed",
+                    "--strategies-dir", str(pkg_root / "strategies"),
+                    "--state-root", str(sr), "--log-dir", str(lr),
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    cwd=pkg_root, env=env,
+                )
+                await asyncio.wait_for(p.communicate(_payload()), timeout=8.0)
+                assert p.returncode == 2, f"{variant} returned {p.returncode}"
+                st_j = json.loads((lr / "s_paper" / "status.json").read_text(encoding="utf-8"))
+                assert st_j["exit_code"] == 2 and "state.db" in st_j["exit_reason"]
+                assert db_p.read_bytes() == before_bytes, f"{variant} modified bytes"
+            finally:
+                if variant == "readonly":
+                    os.chmod(db_p, 0o600)
+        assert not marker.exists(), "on_start must never be called when state.db is unusable"
+
+        # 2. Legacy fixture upgrade -> auto-imports, emits state_import, archives old files.
+        sr_leg = tmp_path / "st_leg"
+        lr_leg = tmp_path / "lg_leg"
+        (sr_leg / "s_paper").mkdir(parents=True)
+        for name in LEGACY_FILES:
+            shutil.copy2(fixture_dir / name, sr_leg / "s_paper" / name)
+        p_leg = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "qgw_strategy", "run", "s_paper", "--managed",
+            "--strategies-dir", str(pkg_root / "strategies"),
+            "--state-root", str(sr_leg), "--log-dir", str(lr_leg),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=pkg_root, env=env,
+        )
+        assert p_leg.stdin is not None
+        p_leg.stdin.write(_payload("ok"))
+        await p_leg.stdin.drain()
+        st_leg = lr_leg / "s_paper" / "status.json"
+        for _ in range(150):
+            if st_leg.is_file() and json.loads(st_leg.read_text(encoding="utf-8")).get("state") == "running":
+                break
+            await asyncio.sleep(0.05)
+        p_leg.stdin.write(b"stop:leave\n")
+        await p_leg.stdin.drain()
+        p_leg.stdin.close()
+        await asyncio.wait_for(p_leg.wait(), timeout=10.0)
+        assert p_leg.returncode == 0
+        all_leg_logs = "".join(lf.read_text(encoding="utf-8") for lf in (lr_leg / "s_paper").glob("app-*.jsonl"))
+        assert '"ev":"state_import"' in all_leg_logs
+        for name in LEGACY_FILES:
+            assert not (sr_leg / "s_paper" / name).exists()
+        assert list((sr_leg / "s_paper").glob("legacy-imported-*"))
+        with StateDb.open(sr_leg / "s_paper", "s_paper") as check_db:
+            assert check_db.state.get("anchor") == 1.3 and check_db.state.get("version") == 2
+
+        # 3. Fresh strategy clean start & stop -> state dir has ONLY run.lock, seq.json, seq.json.lock, state.db.
+        sr_fresh = tmp_path / "st_fresh"
+        lr_fresh = tmp_path / "lg_fresh"
+        p_fr = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "qgw_strategy", "run", "s_paper", "--managed",
+            "--strategies-dir", str(pkg_root / "strategies"),
+            "--state-root", str(sr_fresh), "--log-dir", str(lr_fresh),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=pkg_root, env=env,
+        )
+        assert p_fr.stdin is not None
+        p_fr.stdin.write(_payload("ok"))
+        await p_fr.stdin.drain()
+        st_fr = lr_fresh / "s_paper" / "status.json"
+        for _ in range(150):
+            if st_fr.is_file() and json.loads(st_fr.read_text(encoding="utf-8")).get("state") == "running":
+                break
+            await asyncio.sleep(0.05)
+        p_fr.stdin.write(b"stop:leave\n")
+        await p_fr.stdin.drain()
+        p_fr.stdin.close()
+        await asyncio.wait_for(p_fr.wait(), timeout=10.0)
+        assert p_fr.returncode == 0
+        assert sorted(p.name for p in (sr_fresh / "s_paper").iterdir()) == [
+            "run.lock",
+            "seq.json",
+            "seq.json.lock",
+            "state.db",
+        ]
+    finally:
+        await handle.stop()
+        await svc.stop(0.2)
+
+
+async def test_statedb_restored_start_stop_failures_and_reconnect_fail(tmp_path: Path) -> None:
+    svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    pkg_root = _write_probe_strategy_pkg(tmp_path / "probe_pkg2")
+    marker = tmp_path / "marker2.txt"
+    sr = tmp_path / "st_r"
+    lr = tmp_path / "lg_r"
+
+    def _payload(behavior: str) -> bytes:
+        return (
+            json.dumps(
+                {
+                    "type": "config",
+                    "config_rev": 1,
+                    "gateway": {"url": nb_url, "gateway_id": "gw-b7"},
+                    "config": {
+                        "entry": "strategies.state_probe:StateProbeStrategy",
+                        "mode": "paper",
+                        "allowed_accounts": ["acc_shared"],
+                        "params": {"account": "acc_shared", "behavior": behavior},
+                    },
+                }
+            )
+            + "\n"
+        ).encode("utf-8")
+
+    env = _sub_env({"QGW_STRATEGY_SECRET": SEC_PAPER, "PROBE_START_MARKER": str(marker)})
+    env["PYTHONPATH"] = f"{REPO_ROOT / 'src'}{os.pathsep}{pkg_root}"
+
+    # Pre-seed prior seq_epoch + state "before" -> restored must be True until on_start + commit_start succeed!
+    with StateDb.open(sr / "s_paper", "s_paper") as db:
+        db.state.set("k", "before")
+        db.commit_start(seq_epoch="db-00000000000000000000000000000000", config_rev=1, run_id="prev", ts_us=1)
+
+    try:
+        async def _run_until_exit(cmd: list[str], behavior: str) -> int:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                cwd=pkg_root, env=env,
+            )
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(_payload(behavior))
+                await proc.stdin.drain()
+                return await asyncio.wait_for(proc.wait(), timeout=10.0)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        # 1. on_start mutates state then crashes -> exit 1, state NOT saved, host_meta unchanged (restored stays True).
+        sdir_arg = ["--strategies-dir", str(pkg_root / "strategies")]
+        base_cmd = [
+            sys.executable, "-m", "qgw_strategy", "run", "s_paper", "--managed", *sdir_arg,
+            "--state-root", str(sr), "--log-dir", str(lr),
+        ]
+        rc1 = await _run_until_exit(base_cmd, "crash_after_mutate")
+        assert rc1 == 1
+        with StateDb.open(sr / "s_paper", "s_paper") as db:
+            assert db.state.get("k") == "before"
+            hm = db.load_host_meta()
+            assert hm is not None and hm.seq_epoch == "db-00000000000000000000000000000000"
+
+        # 2. on_start returns with unserializable state -> exit 2 naming 'bad_key', restored still True!
+        rc2 = await _run_until_exit(base_cmd, "bad_serialize")
+        assert rc2 == 2
+        st2 = json.loads((lr / "s_paper" / "status.json").read_text(encoding="utf-8"))
+        assert st2["exit_code"] == 2 and "bad_key" in st2["exit_reason"]
+        with StateDb.open(sr / "s_paper", "s_paper") as db:
+            assert db.state.get("k") == "before"
+            hm2 = db.load_host_meta()
+            assert hm2 is not None and hm2.seq_epoch == "db-00000000000000000000000000000000"
+
+        # 3. on_start mutates state without save() -> running -> kill -9 -> persisted & next restart restored=False!
+        p3 = await asyncio.create_subprocess_exec(
+            *base_cmd,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=pkg_root, env=env,
+        )
+        assert p3.stdin is not None
+        p3.stdin.write(_payload("mutate_no_save"))
+        await p3.stdin.drain()
+        st_f = lr / "s_paper" / "status.json"
+        for _ in range(150):
+            if st_f.is_file():
+                d = json.loads(st_f.read_text(encoding="utf-8"))
+                if d.get("state") == "running" and d.get("pid") == p3.pid:
+                    break
+            await asyncio.sleep(0.05)
+        p3.kill()
+        await p3.wait()
+
+        # 4. Restart on same epoch -> restored=False, sees 'from_on_start'; clean stop with bad_stop_save -> exit 2!
+        p4 = await asyncio.create_subprocess_exec(
+            *base_cmd,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            cwd=pkg_root, env=env,
+        )
+        assert p4.stdin is not None
+        p4.stdin.write(_payload("bad_stop_save"))
+        await p4.stdin.drain()
+        for _ in range(150):
+            if st_f.is_file():
+                d = json.loads(st_f.read_text(encoding="utf-8"))
+                if d.get("state") == "running" and d.get("pid") == p4.pid:
+                    break
+            await asyncio.sleep(0.05)
+        p4.stdin.write(b"stop:leave\n")
+        await p4.stdin.drain()
+        p4.stdin.close()
+        await asyncio.wait_for(p4.wait(), timeout=10.0)
+        assert p4.returncode == 2
+        st4 = json.loads(st_f.read_text(encoding="utf-8"))
+        assert st4["exit_code"] == 2 and st4["exit_reason"] == "state_save_failed"
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        assert lines == [
+            "restored=True seen=before",
+            "restored=True seen=before",
+            "restored=True seen=before",
+            "restored=False seen=from_on_start",
+        ]
+
+        # 5. Strategy exception + failing shutdown save -> exit 1 & original reason kept, state_save_error logged.
+        rc5 = await _run_until_exit(base_cmd, "crash_worker_bad_stop")
+        assert rc5 == 1
+        st5 = json.loads(st_f.read_text(encoding="utf-8"))
+        assert st5["exit_code"] == 1 and "strategy_exception:RuntimeError" in st5["exit_reason"]
+        latest_log = sorted((lr / "s_paper").glob("app-*.jsonl"))[-1].read_text(encoding="utf-8")
+        assert '"ev":"state_save_error"' in latest_log
+
+        # 6. commit_start write failure (StateDbError) -> exit 1 & only 1 state_save_error (no duplicate in stop).
+        sr_wf = tmp_path / "st_wf"
+        lr_wf = tmp_path / "lg_wf"
+        wf_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "sys.path.insert(0, sys.argv[3])\n"
+            "from qgw_strategy.host import run_host\n"
+            "from qgw_strategy.statedb import StateDb, StateDbError\n"
+            "def _fail_commit(self, **kw):\n"
+            "    raise StateDbError('disk write fail')\n"
+            "StateDb.commit_start = _fail_commit\n"
+            "raise SystemExit(run_host(sid='s_paper', managed=True, "
+            "state_root=Path(sys.argv[1]), log_dir=Path(sys.argv[2])))\n"
+        )
+        rc_wf = await _run_until_exit(
+            [sys.executable, "-c", wf_code, str(sr_wf), str(lr_wf), str(pkg_root)],
+            "ok",
+        )
+        assert rc_wf == 1
+        wf_log = "".join(lf.read_text(encoding="utf-8") for lf in (lr_wf / "s_paper").glob("app-*.jsonl"))
+        assert wf_log.count('"ev":"state_save_error"') == 1
+
+        # 7. Reconnect takeover StateDbError (compact_atomic and load_all) -> exit 1, zero reconnect_retry!
+        for fail_method in ("compact_atomic", "load_all"):
+            sr_rc = tmp_path / f"st_rc_{fail_method}"
+            lr_rc = tmp_path / f"lg_rc_{fail_method}"
+            rc_code = (
+                "import sys\n"
+                "from pathlib import Path\n"
+                "from qgw_strategy.host import run_host\n"
+                "from qgw_strategy.statedb import StateDb, StateDbError\n"
+                "fm = sys.argv[3]\n"
+                "orig_open = StateDb.open\n"
+                "calls = [0]\n"
+                "def _wrapped_open(cls, sdir, sid, **kw):\n"
+                "    db = orig_open(sdir, sid, **kw)\n"
+                "    orig_fn = getattr(db.intents, fm)\n"
+                "    def _boom(*a, **k):\n"
+                "        calls[0] += 1\n"
+                "        if calls[0] >= 2:\n"
+                "            raise StateDbError(f'injected {fm} fail on reconnect')\n"
+                "        return orig_fn(*a, **k)\n"
+                "    setattr(db.intents, fm, _boom)\n"
+                "    return db\n"
+                "StateDb.open = classmethod(_wrapped_open)\n"
+                "raise SystemExit(run_host(sid='s_live', managed=False, "
+                "state_root=Path(sys.argv[1]), log_dir=Path(sys.argv[2])))\n"
+            )
+            env_rc = _sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE})
+            p_rc = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", rc_code, str(sr_rc), str(lr_rc), fail_method,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                cwd=REPO_ROOT, env=env_rc,
+            )
+            try:
+                st_rc = lr_rc / "s_live" / "status.json"
+                for _ in range(150):
+                    if st_rc.is_file() and json.loads(st_rc.read_text(encoding="utf-8")).get("state") == "running":
+                        break
+                    await asyncio.sleep(0.05)
+                assert json.loads(st_rc.read_text(encoding="utf-8")).get("state") == "running"
+                for sess in handle.hub.sessions():
+                    if sess.strategy_id == "s_live":
+                        handle.hub.close_internal(sess)
+                await asyncio.wait_for(p_rc.wait(), timeout=12.0)
+            finally:
+                if p_rc.returncode is None:
+                    p_rc.kill()
+                    await p_rc.wait()
+            assert p_rc.returncode == 1
+            rc_logs = "".join(lf.read_text(encoding="utf-8") for lf in (lr_rc / "s_live").glob("app-*.jsonl"))
+            assert '"ev":"state_db_error"' in rc_logs
+            assert '"ev":"reconnect_retry"' not in rc_logs
+    finally:
+        await handle.stop()
+        await svc.stop(0.2)
 
 
 # ---- B7 R1 fix regression tests (B7-01, B7-02, B7-03, B7-05, B7-06, N2, N3) ----

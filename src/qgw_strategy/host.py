@@ -45,7 +45,6 @@ from qgw_strategy.config import (
     runtime_config_from_dict,
 )
 from qgw_strategy.live import (
-    IntentLog,
     LiveClientBridge,
     LiveEndView,
     SessionPolicyView,
@@ -63,7 +62,8 @@ from qgw_strategy.logsink import (
     install_step0_redaction,
     write_status_json,
 )
-from qgw_strategy.testing import JsonFileStateStore, PaperBroker
+from qgw_strategy.statedb import StateDb, StateDbError, StateDbUnusableError
+from qgw_strategy.testing import PaperBroker
 
 HOST_VERSION = "0.2.0"
 WORKER_QUEUE_MAX = 10_000
@@ -268,54 +268,6 @@ def _verify_startup_policy(
     return None
 
 
-def _derive_restored(host_json_path: Path, seq_epoch: str) -> bool:
-    """Derive ``StartSnapshot.restored`` locally from ``host.json`` (§4.2, §5.3, B7-02).
-
-    Returns ``True`` ONLY when ``host.json`` exists from a previous run AND its recorded ``seq_epoch``
-    differs from the current Gateway ``seq_epoch`` (indicating DB restore / epoch rotation).
-    Plain restarts on the same DB epoch return ``False``.
-    """
-    if not host_json_path.is_file():
-        return False
-    try:
-        obj = json.loads(host_json_path.read_text(encoding="utf-8"))
-        if not isinstance(obj, dict):
-            return False
-        prev = obj.get("seq_epoch")
-        return isinstance(prev, str) and bool(prev) and prev != seq_epoch
-    except Exception:
-        return False
-
-
-def _write_host_json(host_json_path: Path, *, seq_epoch: str, config_rev: int | None, run_id: str) -> None:
-    host_json_path.parent.mkdir(parents=True, exist_ok=True)
-    raw = (
-        json.dumps(
-            {
-                "seq_epoch": seq_epoch,
-                "config_rev": config_rev,
-                "run_id": run_id,
-                "ts_us": int(time.time() * 1_000_000),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode("utf-8")
-    tmp = host_json_path.parent / f".host.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if sys.platform == "win32":
-        flags |= os.O_BINARY
-    fd = os.open(tmp, flags, 0o600)
-    try:
-        os.write(fd, raw)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, host_json_path)
-
-
 class StrategyHost:
     """Full Step 0->8 single-strategy host controller."""
 
@@ -512,19 +464,52 @@ class StrategyHost:
 
     async def _run_async_inner(self, secret: str | None, loop: asyncio.AbstractEventLoop) -> int:
         assert self._sink is not None
+        state_db: StateDb | None = None
+        try:
+            return await self._run_async_with_db(secret, loop, state_db_box := [state_db])
+        finally:
+            if state_db_box[0] is not None:
+                state_db_box[0].close()
+
+    async def _run_async_with_db(
+        self,
+        secret: str | None,
+        loop: asyncio.AbstractEventLoop,
+        state_db_box: list[StateDb | None],
+    ) -> int:
+        assert self._sink is not None
         self._stop_evt = asyncio.Event()
         cmd_q: queue.Queue[str | None] | None = None
         bridge: LiveClientBridge | None = None
         strategy: Strategy | None = None
         ctx: _HostContext | None = None
-        state_store = JsonFileStateStore(self.state_dir / "state.json")
-        intent_log = IntentLog(self.state_dir / "intents.jsonl")
-        host_json_path = self.state_dir / "host.json"
         seq_path = self.state_dir / "seq.json"
 
-        # ---- STEP 1 & 2: Validate seq.json + parse config ----
+        # ---- STEP 1 & 2: Validate seq.json, open state.db, and parse config ----
         try:
             _check_seq_json_integrity(seq_path, self.sid)
+            state_db = StateDb.open(self.state_dir, self.sid)
+            state_db_box[0] = state_db
+            rep = state_db.import_report
+            if rep.imported or rep.archive_resumed:
+                lvl = "WARNING" if rep.skipped_trailing_fragments > 0 else "INFO"
+                self._sink.emit(
+                    level=lvl,
+                    ev="state_import",
+                    msg=(
+                        f"imported legacy state (keys={rep.state_keys}, intents={rep.intents_count}, "
+                        f"skipped_fragments={rep.skipped_trailing_fragments}, archive={rep.archive_dir})"
+                    ),
+                    fields={
+                        "imported": rep.imported,
+                        "archive_resumed": rep.archive_resumed,
+                        "state_keys": rep.state_keys,
+                        "intents_count": rep.intents_count,
+                        "host_meta_imported": rep.host_meta_imported,
+                        "skipped_trailing_fragments": rep.skipped_trailing_fragments,
+                        "archive_dir": rep.archive_dir,
+                    },
+                )
             if not secret:
                 raise ConfigValidationError("missing required environment variable 'QGW_STRATEGY_SECRET'")
 
@@ -575,7 +560,7 @@ class StrategyHost:
                 gw_url = ext.gateway_url
                 gw_id = ext.gateway_id
                 env_allowlist = ext.env_allowlist
-        except (ConfigValidationError, OSError, json.JSONDecodeError) as exc:
+        except (ConfigValidationError, StateDbUnusableError, OSError, json.JSONDecodeError) as exc:
             self._sink.emit(level="ERROR", ev="config_error", msg=str(exc))
             self._sink.flush()
             self._write_status("exited", exit_code=EXIT_CONFIG, exit_reason=str(exc))
@@ -619,7 +604,7 @@ class StrategyHost:
             accounts=cfg.accounts if cfg is not None else None,
             expected_gateway_id=gw_id,
             seq_store_path=seq_path,
-            intent_log=intent_log,
+            intent_log=state_db.intents,
             on_quote_cb=lambda q: _enqueue(_WorkItem("quote", bridge.broker.current_generation if bridge else None, q)),
             on_order_event_cb=lambda acc, seq, ov: _enqueue(
                 _WorkItem("order", bridge.broker.current_generation if bridge else None, (acc, seq, ov))
@@ -716,7 +701,17 @@ class StrategyHost:
         # ---- STEP 5: Mode-specific start & reconciliation ----
         assert strat_cls is not None
         strategy = strat_cls()
-        self._restored = _derive_restored(host_json_path, si.seq_epoch)
+        try:
+            prev_host = state_db.load_host_meta()
+        except StateDbError as exc:
+            await self._safe_close_bridge(bridge)
+            if stdin_task is not None:
+                stdin_task.cancel()
+            self._sink.emit(level="ERROR", ev="state_db_error", msg=str(exc))
+            self._sink.flush()
+            self._write_status("exited", exit_code=EXIT_CRASH, exit_reason="state_db_error")
+            return EXIT_CRASH
+        self._restored = prev_host is not None and bool(prev_host.seq_epoch) and prev_host.seq_epoch != si.seq_epoch
         logger = SinkLogger(self._sink)
 
         active_broker: BrokerAdapter
@@ -724,13 +719,22 @@ class StrategyHost:
         start_snap: StartSnapshot
 
         if cfg.mode == "live":
-            outcome = await self._reconcile_until_accepted(
-                bridge,
-                policy=policy,
-                run_id=self._run_id if self.managed else None,
-                on_start_orders=cfg.on_start_orders,
-                restored=self._restored,
-            )
+            try:
+                outcome = await self._reconcile_until_accepted(
+                    bridge,
+                    policy=policy,
+                    run_id=self._run_id if self.managed else None,
+                    on_start_orders=cfg.on_start_orders,
+                    restored=self._restored,
+                )
+            except StateDbError as exc:
+                await self._safe_close_bridge(bridge)
+                if stdin_task is not None:
+                    stdin_task.cancel()
+                self._sink.emit(level="ERROR", ev="state_db_error", msg=str(exc))
+                self._sink.flush()
+                self._write_status("exited", exit_code=EXIT_CRASH, exit_reason="state_db_error")
+                return EXIT_CRASH
             if outcome is None or outcome.snapshot is None:
                 code = self._exit_code if self._stop_evt.is_set() else EXIT_REFUSED
                 reason = self._stop_reason if self._stop_evt.is_set() else "takeover_not_accepted"
@@ -771,8 +775,6 @@ class StrategyHost:
             )
             active_broker = bridge.broker
 
-        _write_host_json(host_json_path, seq_epoch=si.seq_epoch, config_rev=self._config_rev, run_id=self._run_id)
-
         timer_tasks: list[asyncio.Task[None]] = []
 
         def _register_timer(
@@ -803,26 +805,55 @@ class StrategyHost:
             accounts=si.accounts,
             params=validated_params,
             broker=active_broker,
-            state=state_store,
+            state=state_db.state,
             log=logger,
             bridge=bridge,
             register_timer=_register_timer,
         )
 
-        # Invoke strategy.on_start under current generation binding
+        # Invoke strategy.on_start under current generation binding; commit state + host_meta only after success (D7).
         gen_tok = current_generation_var.set(bridge.broker.current_generation)
         try:
             await strategy.on_start(ctx, start_snap)
         except Exception as exc:
             current_generation_var.reset(gen_tok)
             self._sink.emit(level="ERROR", ev="strategy_error", msg=traceback.format_exc())
-            await self._budgeted_stop(bridge, strategy, ctx, state_store, cfg, EXIT_CRASH, str(exc))
+            final_rc = await self._budgeted_stop(
+                bridge, strategy, ctx, state_db.state, cfg, EXIT_CRASH, str(exc), save_state=False
+            )
             if stdin_task is not None:
                 stdin_task.cancel()
             for tt in timer_tasks:
                 tt.cancel()
-            return EXIT_CRASH
+            return final_rc
         current_generation_var.reset(gen_tok)
+
+        try:
+            state_db.commit_start(
+                seq_epoch=si.seq_epoch,
+                config_rev=self._config_rev,
+                run_id=self._run_id,
+            )
+        except (TypeError, ValueError) as exc:
+            self._sink.emit(level="ERROR", ev="state_save_error", msg=str(exc))
+            final_rc = await self._budgeted_stop(
+                bridge, strategy, ctx, state_db.state, cfg, EXIT_CONFIG, str(exc), save_state=False
+            )
+            if stdin_task is not None:
+                stdin_task.cancel()
+            for tt in timer_tasks:
+                tt.cancel()
+            return final_rc
+        except StateDbError as exc:
+            self._sink.emit(level="ERROR", ev="state_save_error", msg=str(exc))
+            final_rc = await self._budgeted_stop(
+                bridge, strategy, ctx, state_db.state, cfg, EXIT_CRASH, f"state_save_failed:{exc}", save_state=False
+            )
+            if stdin_task is not None:
+                stdin_task.cancel()
+            for tt in timer_tasks:
+                tt.cancel()
+            return final_rc
 
         self._write_status("running")
         self._sink.emit(level="INFO", ev="running", msg=f"strategy {self.sid} live (mode={cfg.mode})")
@@ -952,6 +983,14 @@ class StrategyHost:
                             retry_backoff_s = 0.25
                         except asyncio.CancelledError:
                             raise
+                        except StateDbError as exc:
+                            sink.emit(
+                                level="ERROR",
+                                ev="state_db_error",
+                                msg=f"post-reconnect state db failed: {exc}",
+                            )
+                            self._request_stop(EXIT_CRASH, "state_db_error", None)
+                            return
                         except Exception as exc:
                             sink.emit(
                                 level="WARNING",
@@ -1019,8 +1058,9 @@ class StrategyHost:
             stdin_task.cancel()
         await asyncio.gather(*timer_tasks, hb_t, monitor_t, worker_t, return_exceptions=True)
 
-        await self._budgeted_stop(bridge, strategy, ctx, state_store, cfg, self._exit_code, self._stop_reason)
-        return self._exit_code
+        return await self._budgeted_stop(
+            bridge, strategy, ctx, state_db.state, cfg, self._exit_code, self._stop_reason
+        )
 
     def _request_stop(self, exit_code: int, reason: str, stop_orders: str | None) -> None:
         if self._stop_evt is not None and not self._stop_evt.is_set():
@@ -1130,11 +1170,13 @@ class StrategyHost:
         bridge: LiveClientBridge,
         strategy: Strategy,
         ctx: _HostContext,
-        state_store: JsonFileStateStore,
+        state_store: StateStore,
         cfg: RuntimeConfig,
         exit_code: int,
         reason: str,
-    ) -> None:
+        *,
+        save_state: bool = True,
+    ) -> int:
         """Bounded <=12s shutdown: <=8s cursor cancel (external only / stop:cancel) + <=4s on_stop/flush/close."""
         stop_orders = self._stop_orders_override or cfg.stop_orders
         if (
@@ -1152,15 +1194,23 @@ class StrategyHost:
         except Exception:
             if self._sink is not None:
                 self._sink.emit(level="ERROR", ev="on_stop_error", msg=traceback.format_exc())
-        try:
-            state_store.save()
-        except Exception:
-            pass
+        final_code = exit_code
+        final_reason = reason
+        if save_state:
+            try:
+                state_store.save()
+            except Exception as exc:
+                if self._sink is not None:
+                    self._sink.emit(level="ERROR", ev="state_save_error", msg=str(exc))
+                if final_code == EXIT_OK:
+                    final_code = EXIT_CONFIG
+                    final_reason = "state_save_failed"
         await self._safe_close_bridge(bridge, timeout_s=max(0.5, flush_deadline - time.monotonic()))
         if self._sink is not None:
-            self._sink.emit(level="INFO", ev="exit", msg=reason, fields={"exit_code": exit_code})
+            self._sink.emit(level="INFO", ev="exit", msg=final_reason, fields={"exit_code": final_code})
             self._sink.flush()
-        self._write_status("exited", exit_code=exit_code, exit_reason=reason)
+        self._write_status("exited", exit_code=final_code, exit_reason=final_reason)
+        return final_code
 
     @staticmethod
     async def _safe_close_bridge(bridge: LiveClientBridge, *, timeout_s: float = 2.0) -> None:

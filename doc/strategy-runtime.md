@@ -49,7 +49,7 @@ flowchart TB
 
   subgraph FS["本机隔离目录（按 sid 分目录）"]
     LG["共享日志目录 log_root<br/>app-seg.jsonl / stderr-seq.log<br/>status.json"]
-    ST["状态目录 state_root<br/>run.lock / seq.json<br/>state.json / intents.jsonl"]
+    ST["状态目录 state_root<br/>run.lock / seq.json<br/>state.db"]
   end
 
   subgraph WIN["Windows 交互式桌面"]
@@ -224,7 +224,7 @@ CLI 入口：`qgw-strategy run <sid> --managed`（由 SPM 拉起，从 `stdin` �
 |---|---|---|
 | `0` | 正常停止 | 否 |
 | `1` | 运行期异常崩溃，或纯传输层不可达超时 | **是**（指数退避，防风暴上限） |
-| `2` | 配置/导入/Params 错误、`--managed` 下发现明文 secret、`seq.json` 损坏或身份不符 | 否 |
+| `2` | 配置/导入/Params 错误、`--managed` 下发现明文 secret、`seq.json` 损坏或身份不符、本地状态库不可用或旧文件无法导入、状态无法保存（含启动提交不可序列化与正常停机保存失败） | 否 |
 | `3` | 安全拒启：启动核验失败，或鉴权类快失败（`E_AUTH_FAILED`/`E_FORBIDDEN`/`E_INVALID_PARAM`/`E_UNSUPPORTED_VERSION`/`E_UNAUTHENTICATED`/`E_BAD_FRAME`/`server_auth_failed`/`gateway_id_mismatch`/`bye:revoked`/`SeqStoreFailedError`）；SDK 内部已重试的旧游标拒绝不算（§9.7） | 否（防止反复鉴权失败触发 `auth_fail_ban` 封禁 `127.0.0.1`）。`bye:revoked` 仅托管模式归入此类，外部模式见 `5` |
 | `4` | 已有实例：`run.lock` 被占用，或跨机 `auth_fail:E_DUPLICATE_SESSION` | 否 |
 | `5` | 仅外部模式：已发布的配置版本变化，或会话被 `bye:revoked` 断开，需要重新加载（§9.7） | **是**（systemd）；托管模式不产生此码，若出现按 `1` 处理 |
@@ -249,12 +249,13 @@ sequenceDiagram
   Host->>NB: 第 4 步 get_session_policy 启动核验<br/>不通过退出 3
   Host->>NB: 第 5 步 游标分页 query_orders<br/>再取 get_allocation 或 get_asset
   Host->>NB: confirm_takeover<br/>session_id、takeover_id、run_id、basis
-  NB-->>Host: accepted = true，接管门放行新单
+  NB-->>Host: accepted = true<br/>先清理本地意图再开放下单
   Host->>Strat: on_start(ctx, snapshot)
+  Host->>Host: 同事务提交策略状态与宿主元数据
   NB-->>Host: quote / event<br/>SDK 回调仅入队并标 takeover_id
   Host->>Strat: 串行 worker 派发回调<br/>换代丢弃旧信号
   SPM->>Host: stdin 写 stop:leave 并关闭管道<br/>（同事务已封单并建清撤）
-  Host->>Strat: on_stop（内部限时 12s）<br/>刷 state.json 与游标后退出 0
+  Host->>Strat: on_stop（内部限时 12s）<br/>刷 state.db 与游标后退出 0
 ```
 
 0. **先抢实例锁，再开日志与脱敏**：
@@ -262,7 +263,7 @@ sequenceDiagram
    - 托管模式：立即读取 `QGW_STRATEGY_SECRET`（+ 计算 6 种派生形式，与 `redaction.py:36-42` 一致）及 `QGW_REDACT_ENV_KEYS` 对应变量值注入脱敏器，随即从 `os.environ` 删除 `QGW_STRATEGY_SECRET`；启动独立读线程读取 `stdin`：首行为配置，其后监听停止指令/EOF；不重复 `dup2` stderr。外部模式新建 `stderr-<seq:08d>.log` 并 `dup2` 至 fd 2。
    - 启用 `faulthandler.enable()`，替换 `sys.stderr` 为脱敏包装文本流，`sys.excepthook` 改为脱敏后写入分段 JSONL（段号从 `max_seg + 1` 开始），并写 `status.json{state:"starting"}`。
 1. **配置加载与策略导入**：托管模式从 `stdin` 首行读取配置 JSON（10s 内未收到或格式错误退出 `2`）；外部模式先执行第 3 步，握手后经 `get_session_policy(with_config=true)` 取得配置，再执行本步其余内容。随后展开其中的 `${ENV:…}` 引用（只能引用本策略已声明的变量），校验 Params（失败退出 `2`；配置错误消息只含字段路径、绝不回显值）。秘钥只从 `QGW_STRATEGY_SECRET` 读取，配置中出现 `secret` 字段即退出 `2`。在 `import` 用户策略模块前把全部 `${ENV:…}` 展开值注入脱敏器；导入失败写脱敏 traceback 到 JSONL 后退出 `2`。
-2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标）、`state.json`（临时文件 → fsync → `os.replace`）、`intents.jsonl`（每行含 `cid`/`seq_epoch`/`trading_day`，追加 + fsync；仅在启动对账后原子压缩保留未终态及近 7 天）、`host.json`（记录上次成功启动的 `seq_epoch`，用于推导 `StartSnapshot.restored`）。
+2. **状态文件隔离**：`<state_root>/<sid>/` 含 `run.lock`、`seq.json`（SDK 游标及 `seq.json.lock`）、`state.db`（每策略独立的 SQLite WAL + `synchronous=FULL` 状态库，收拢策略键值状态、发单前本地意图与上次成功启动的 `seq_epoch` 等宿主恢复元数据；在连网关前完成自检与写探测，不可用时退出 `2`；升级首次启动自动把历史旧文件一次性导入并归档至 `legacy-imported-*/`）。
 3. **客户端建连与快失败**：构造 `GatewayClient(..., expected_gateway_id=…, seq_store_path=…/seq.json, initial_replay="live")`；托管模式显式传入配置中的账户，外部模式传 `accounts=None` 由服务端返回（§9.7）。等待 `wait_ready(timeout=60s)` 期间通过 `GatewayClient.last_end` 实时监听连接结束原因：命中退出码 `3` 或 `4` 类别则**立即** `close()` 退出，仅纯传输层不可达超时才退出 `1`。
 4. **启动核验（fail-closed，不通过退出 `3`；每次换代重验）**：外部模式先比较 `config_rev`，与构造策略时不同则以 `5` 退出。
    - `mode: live`：要求 `session_info.can_trade=True`、账户集匹配、`expected_gateway_id` 已配，且 `get_session_policy()` 返回 `cancel_on_disconnect=true`、`duplicate_session="reject"`、`takeover_required=true`、`session_guard="enforce"`、`disconnect_grace_ms ≤ 配置上限`（默认 10000；网关在保存、发布和启动时先按 10000 校验，返回 `data.field=disconnect_grace_ms`），每个账户 `mode = shared`（已启用共享分账）、`self_trade != "off"`、`daily_actions_limited=true`。未满足的要求一次全部列出。
@@ -271,13 +272,13 @@ sequenceDiagram
      - 启动之后仍有保护：OMS 对实盘策略（托管与 `external_host`）的每笔新单要求账户分账为 `ACTIVE`。
    - `mode: paper`：要求 `can_trade=false`（服务端硬防实盘误下单）。`mode: observe`：仅要求账户一致。
 5. **按模式启动与对账**：
-   - `live`：执行分页对账：①按 `on_start_orders`（默认 `cancel`）清挂单或 `adopt`（无委托号 `UNKNOWN` 单不等待，随 `adopt_uids` 上报）；②以 `query_orders(strategy_id=sid, states=非终态, after_uid=0, limit=1000)` 升序翻页，取首页 `as_of` 为本轮基准（禁止用降序 `OFFSET` 避免翻页漏单）；③按 `client_order_ids`（≤100/批）精确核对 `intents.jsonl` 未结 cid（同 `seq_epoch` 未见标 `ABANDONED`；`seq_epoch` 已变列入 `unresolved` 上报）；④共享账户调 `get_allocation` 记 `owner_version`，未启用分账的账户（仅 `paper`/`observe`）调 `get_asset`/`get_positions(with_req_start=true)` 且要求 `req_start_us > 基准 ts_us`；⑤提交 `confirm_takeover` 成功后调用 `strategy.on_start(ctx, snapshot)` 并更新 `host.json`。
+   - `live`：执行分页对账：①按 `on_start_orders`（默认 `cancel`）清挂单或 `adopt`（无委托号 `UNKNOWN` 单不等待，随 `adopt_uids` 上报）；②以 `query_orders(strategy_id=sid, states=非终态, after_uid=0, limit=1000)` 升序翻页，取首页 `as_of` 为本轮基准（禁止用降序 `OFFSET` 避免翻页漏单）；③按 `client_order_ids`（≤100/批）精确核对 `state.db` 中的未结意图（同 `seq_epoch` 未见标 `ABANDONED`；`seq_epoch` 已变列入 `unresolved` 上报）；④共享账户调 `get_allocation` 记 `owner_version`，未启用分账的账户（仅 `paper`/`observe`）调 `get_asset`/`get_positions(with_req_start=true)` 且要求 `req_start_us > 基准 ts_us`；⑤提交 `confirm_takeover` 被接受后，**先原子清理本地意图再开放下单**（读取或清理失败则保持不可下单并停机以 `1` 退出，重连亦不重试）；随后调用 `strategy.on_start(ctx, snapshot)`，仅在 `on_start` 成功返回后把当前策略状态与新的宿主恢复元数据同事务提交到 `state.db`（`restored=True` 至少送达一次成功的 `on_start`，策略对恢复的处理须可重复执行，`on_start` 中已发出的委托不会因本地未提交而撤回）。宿主除 `on_start` 成功后与正常停机两处外，不自行自动保存状态。
    - `paper`/`observe`：跳过撤单与接管确认，`paper` 由进程内 `PaperBroker` 提供初始快照。
 6. **串行 worker 派发与代次绑定**：
    - SDK 回调（`on_event`/`on_quote`/`on_resync`/`on_account_status`）**只做非阻塞入队或置位，绝不抛异常回 SDK consumer**（防客户端进入 `FAILED(handler_error)`）。
    - 串行 worker 执行策略回调；每条入队事件/行情/定时器均打上当时的 `takeover_id`，取出时若已换代直接丢弃；回调开始时把该条目代次写入 `contextvars`，派生任务继承它，`place` 发现代次不符立即抛 `NotLive`。
    - `on_order` 为尽力通知语义（worker 丢弃 `seq ≤ 快照 owner_seq` 的事件、只派发本 sid 事件）；队列上限 10000，溢出时封锁下单并触发同会话新一轮换代对账。
-7. **限时停机（内部上限 12s < 外部 20s）**：停接收新回调 → 外部模式按 `stop_orders` 在 ≤8s 内游标撤单（托管模式跳过，由 Gateway 清撤）→ ≤4s 内 `on_stop` + 刷盘 `state.json` + `client.close()` → 写 `ev:"exit"` 与 `status.json{state:"exited"}` 后退出（信号停机为 `0`，策略异常为 `1`）。
+7. **限时停机（内部上限 12s < 外部 20s）**：停接收新回调 → 外部模式按 `stop_orders` 在 ≤8s 内游标撤单（托管模式跳过，由 Gateway 清撤）→ ≤4s 内 `on_stop` + 刷盘 `state.db`（`on_start` 失败或启动提交失败进入停机时跳过自动保存；停机保存失败写 `ev:"state_save_error"`，且原本为 `0` 的退出码改为 `2`、原因为 `state_save_failed`，避免自动拉起后用旧状态交易）+ `client.close()` + 关闭 `state.db` → 写 `ev:"exit"` 与 `status.json{state:"exited"}` 后退出（信号停机为 `0`，策略异常为 `1`）。
 
 ---
 
@@ -324,10 +325,10 @@ sequenceDiagram
   2. 带本网关 tag 但 DB 缺失的委托/成交逐笔确认并 ADJUST；
   3. `ops-journal.jsonl` 中 DB 缺失的操作逐条处理：`committed` 选择 `REDO`（复用原 `request_id`）或 `DISCARD`（写 `DISCARDED` 请求头）；仅 `intent` 结局未定项必须人工核实后再决断。**按日志原顺序处理**，前一项未决时不能处理后一项，从而依次重建版本、成员、限额与已发布版本；配置版本须正好等于 `current_rev + 1`，否则转人工。重做「发布」与「就绪」只恢复各自的版本指针（见下），**不启动任何策略**。口令签发不走 `REDO`，归入第 6 步；
   4. 未决 cid（`intent_checks`）：恢复锁期间允许启动策略（但禁下单），策略上报 `unresolved` 后运维逐条标 `NOT_SENT`/`ACCOUNTED`，全部标记后策略每 5s 重试确认即通过；
-  5. 逐个核对 `PARTICIPANT`（`state.json` 可能新于 DB），范围为本批次中未归档且曾经就绪或在操作日志中发布过的策略：
-     - `managed`、`external_host`：`status.json` 的 `restored=true` 即通过；没有 `host.json`（状态目录丢失）时为 `false`，由运维核对后填写依据并确认；
+  5. 逐个核对 `PARTICIPANT`（策略本地状态库可能新于 DB），范围为本批次中未归档且曾经就绪或在操作日志中发布过的策略：
+     - `managed`、`external_host`：`status.json` 的 `restored=true` 即通过；状态库中没有宿主恢复元数据（状态目录丢失）时为 `false`，由运维核对后填写依据并确认；
      - 从未运行或已归档：标为 `NA`；
-     - `unmanaged_sdk`：没有 `host.json`，由运维确认其已重新对账；
+     - `unmanaged_sdk`：没有宿主恢复元数据，由运维确认其已重新对账；
      - 离线或暂不启动的策略：标为 `DEFERRED`，解锁事务同时写入该策略的 `STRATEGY` 暂停（`RESTORE_DEFERRED`），以后首次启动并核对后再由运维恢复；
   6. 核对暂停开关状态，以及各策略的配置版本：旧备份中的参数、限额可能不是最新，缺失的变更已列在第 3 步。每个外部策略须重新签发口令（可在第 4、5 步之前进行，否则无法连接），或标为 `DEFERRED`、归档。
 - **【R7.2+R3 签核定稿 ①】恢复期间重做 GLOBAL 暂停/恢复时的最终态规则**：
@@ -457,17 +458,22 @@ flowchart TB
     HOST["host / logsink"]
     LIVE["live（GatewayBroker）"]
     TEST["testing<br/>FakeBroker / PaperBroker"]
+    STDB["statedb<br/>本地 SQLite 状态库"]
     CFG["config"]
     API["api<br/>Strategy / BrokerAdapter / DTO / round_price"]
     MONEY["_money<br/>内部单位换算与对齐"]
     CLI --> HOST
+    CLI --> STDB
     HOST --> LIVE
     HOST --> TEST
+    HOST --> STDB
     HOST --> MONEY
+    LIVE --> STDB
     LIVE --> CFG
     LIVE --> MONEY
     TEST --> CFG
     TEST --> MONEY
+    STDB --> API
     CFG --> API
     API --> MONEY
   end
@@ -492,7 +498,7 @@ flowchart TB
 
 ```text
 src/qgw_strategy/                              # 框架（进 qmt-gateway wheel，依赖仅 stdlib/msgspec/qmt_gateway.sdk）
-  api.py  _money.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
+  api.py  _money.py  statedb.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
 strategies/                                    # 用户策略（仓顶层，不进 wheel；只允许 import qgw_strategy.api / .testing）
   sma_cross.py
 src/qmt_gateway/core/                          # strategy_registry.py / strategy_procs.py / winjob.py / takeover.py / cancel_jobs.py / strategy_logs.py / backup.py / notify.py / calendar.py
@@ -503,9 +509,9 @@ deploy/linux/qgw-strategy@.service             # 可选外部模式（仅 Linux�
 
 - **打包与 `import-linter`（5 条策略侧契约，全仓共 12 条 + SDK 防护）**：
   1. `strategy-runtime-sdk-only`：`qgw_strategy` 禁导 Gateway 核心/服务端/Web 模块与 `fastapi`/`starlette`/`uvicorn`/`pydantic`/`zmq`；
-  2. `strategies-api-only`：`strategies` 禁导 `qmt_gateway` 及 `qgw_strategy.{live,host,logsink,cli,config}`；
+  2. `strategies-api-only`：`strategies` 禁导 `qmt_gateway` 及 `qgw_strategy.{live,host,logsink,cli,config,statedb}`；
   3. `strategies-no-internal-money`：`strategies` 禁止直接导入 `qgw_strategy._money`（开启 `allow_indirect_imports = "True"` 允许经 `api` 间接依赖）；
-  4. `qgw-strategy-layers`：`cli > host > live | testing | logsink > config > api > _money`，且仅 `live` 允许导入 `qmt_gateway.sdk`；
+  4. `qgw-strategy-layers`：`cli > host > live | testing | logsink > statedb > config > api > _money`，且仅 `live` 允许导入 `qmt_gateway.sdk`；
   5. `gateway-no-strategy`：`qmt_gateway` 禁导 `qgw_strategy` 与 `strategies`（保护 INV-13）；
   6. `tools/package_sdk.py` 的 `FORBIDDEN_MODULE_PREFIXES` 加入 `qgw_strategy` 与 `strategies`；策略重依赖仅放 `[project.optional-dependencies] strategy = []`，永不混装 `qmt-gateway` 与 `qmt-gateway-sdk` 于同一 venv。
 - **架构退出条件**（触发任一条即评估独立仓或外置执行层）：
