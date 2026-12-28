@@ -44,6 +44,7 @@ from qmt_gateway.sdk import (
     TakeoverUnresolvedItemDTO,
 )
 
+from qgw_strategy import _money
 from qgw_strategy.api import (
     MAX_BARS_BATCH_SYMBOLS,
     AssetView,
@@ -219,10 +220,10 @@ def _order_snapshot_to_view(o: OrderSnapshot) -> OrderView:
         symbol=o.symbol,
         side=side,
         qty=o.qty,
-        price_e4=o.price_e4,
+        price=_money.e4_to_yuan(o.price_e4),
         state=o.state.value,
         filled_qty=o.filled_qty,
-        filled_amount_e4=o.filled_amount_e4,
+        filled_amount=_money.e4_to_yuan(o.filled_amount_e4),
         unproven_qty=unproven,
         broker_order_id=o.broker_order_id,
         reject_code=o.reject_code,
@@ -239,17 +240,57 @@ def _quote_snapshot_to_view(q: QuoteSnapshot) -> QuoteView:
     ask1_vol = q.ask_vol[0] if q.ask_vol else 0
     return QuoteView(
         symbol=q.symbol,
-        last_price_e4=q.last_e4 or 0,
-        bid1_e4=bid1,
-        ask1_e4=ask1,
+        last_price=_money.e4_to_yuan(q.last_e4 or 0),
+        bid1=_money.e4_to_yuan(bid1) if bid1 is not None else None,
+        ask1=_money.e4_to_yuan(ask1) if ask1 is not None else None,
         bid1_vol=bid1_vol,
         ask1_vol=ask1_vol,
         volume=q.volume or 0,
-        amount_e4=q.amount_e4 or 0,
+        amount=_money.e4_to_yuan(q.amount_e4 or 0),
         ts_us=(q.exch_ts_ms * 1000) if q.exch_ts_ms > 0 else q.recv_us,
         source=q.source or "qmt",
         stale=q.stale,
     )
+
+
+def _unshared_asset_to_view(account: str, res: Any) -> AssetView:
+    if res.stock is not None:
+        avail_c = res.stock.available_cash_e4 or 0
+        froz_c = res.stock.frozen_cash_e4 or 0
+        return AssetView(
+            account=account,
+            cash=_money.e4_to_yuan(avail_c + froz_c),
+            reserved_cash=_money.e4_to_yuan(froz_c),
+            free_cash=_money.e4_to_yuan(avail_c),
+            ready=not bool(res.stale),
+            ts_us=res.stock.obs_us,
+        )
+    if res.credit is not None:
+        avail_cr = res.credit.available_cash_e4 or 0
+        return AssetView(
+            account=account,
+            cash=_money.e4_to_yuan(avail_cr),
+            free_cash=_money.e4_to_yuan(avail_cr),
+            ready=not bool(res.stale),
+            ts_us=res.credit.obs_us,
+        )
+    return AssetView(account=account, cash=0.0, ready=False)
+
+
+def _unshared_positions_to_views(account: str, positions: Sequence[Any]) -> list[PositionView]:
+    return [
+        PositionView(
+            account=account,
+            symbol=p.symbol,
+            total_qty=p.total_qty,
+            sellable_qty=p.available_qty,
+            reserved_sell_qty=max(0, p.total_qty - p.available_qty),
+            free_sellable_qty=p.available_qty,
+            cost=_money.e4_to_yuan(p.cost_price_e4 * p.total_qty) if p.cost_price_e4 is not None else 0.0,
+            cost_price=_money.e4_to_yuan(p.cost_price_e4) if p.cost_price_e4 is not None else None,
+        )
+        for p in positions
+    ]
 
 
 def _parse_hhmm(hhmm: str) -> int:
@@ -457,8 +498,8 @@ class GatewayBroker(BrokerAdapter):
         symbol: str,
         side: Side,
         qty: int,
-        price_e4: int,
         *,
+        price: float,
         cid: str | None = None,
     ) -> OrderRef:
         if not self._live or self._resync_required:
@@ -467,6 +508,10 @@ class GatewayBroker(BrokerAdapter):
         cur_gen = self.current_generation
         if ctx_gen is not None and cur_gen is not None and ctx_gen != cur_gen:
             raise NotLive(f"stale generation {ctx_gen} != {cur_gen}")
+        try:
+            price_e4 = _money.yuan_to_e4(price)
+        except ValueError as exc:
+            raise OrderRejected("E_INVALID_PARAM", str(exc)) from None
 
         c = cid or uuid.uuid4().hex
         si = self._client.session_info
@@ -573,25 +618,13 @@ class GatewayBroker(BrokerAdapter):
                     sellable_qty=p.sellable_qty,
                     reserved_sell_qty=p.reserved_sell_qty,
                     free_sellable_qty=p.free_sellable_qty,
-                    cost_e4=p.cost_e4,
-                    cost_price_e4=(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
+                    cost=_money.e4_to_yuan(p.cost_e4),
+                    cost_price=_money.e4_to_yuan(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
                 )
                 for p in dto.positions
             ]
         res = await self._client.get_positions(account_id=account, with_req_start=True)
-        return [
-            PositionView(
-                account=account,
-                symbol=p.symbol,
-                total_qty=p.total_qty,
-                sellable_qty=p.available_qty,
-                reserved_sell_qty=max(0, p.total_qty - p.available_qty),
-                free_sellable_qty=p.available_qty,
-                cost_e4=(p.cost_price_e4 * p.total_qty) if p.cost_price_e4 is not None else 0,
-                cost_price_e4=p.cost_price_e4,
-            )
-            for p in res.positions
-        ]
+        return _unshared_positions_to_views(account, res.positions)
 
     async def asset(self, account: str) -> AssetView:
         if self.is_shared_account(account):
@@ -599,36 +632,16 @@ class GatewayBroker(BrokerAdapter):
             self._alloc_cache[account] = dto
             return AssetView(
                 account=account,
-                cash_e4=dto.cash_e4,
-                reserved_cash_e4=dto.reserved_cash_e4,
-                free_cash_e4=dto.free_cash_e4,
+                cash=_money.e4_to_yuan(dto.cash_e4),
+                reserved_cash=_money.e4_to_yuan(dto.reserved_cash_e4),
+                free_cash=_money.e4_to_yuan(dto.free_cash_e4),
                 owner_version=dto.owner_version,
                 ready=dto.ready,
                 not_ready_reason=dto.not_ready_reason,
                 ts_us=dto.ts_us,
             )
         res = await self._client.get_asset(account_id=account, with_req_start=True)
-        if res.stock is not None:
-            avail_c = res.stock.available_cash_e4 or 0
-            froz_c = res.stock.frozen_cash_e4 or 0
-            return AssetView(
-                account=account,
-                cash_e4=avail_c + froz_c,
-                reserved_cash_e4=froz_c,
-                free_cash_e4=avail_c,
-                ready=not bool(res.stale),
-                ts_us=res.stock.obs_us,
-            )
-        if res.credit is not None:
-            avail_cr = res.credit.available_cash_e4 or 0
-            return AssetView(
-                account=account,
-                cash_e4=avail_cr,
-                free_cash_e4=avail_cr,
-                ready=not bool(res.stale),
-                ts_us=res.credit.obs_us,
-            )
-        return AssetView(account=account, cash_e4=0, ready=False)
+        return _unshared_asset_to_view(account, res)
 
     async def bars(self, symbol: str, period: str, count: int) -> list[Bar]:
         res = await self.bars_batch([symbol], period, count)
@@ -649,11 +662,11 @@ class GatewayBroker(BrokerAdapter):
             cols = {c: idx for idx, c in enumerate(tbl.columns)}
             sym_bars: list[Bar] = []
             for r_idx, row in enumerate(tbl.rows):
-                def _e4(col: str) -> int:
+                def _yuan(col: str) -> float:
                     i = cols.get(col)
-                    if i is None or i >= len(row) or row[i] is None:
-                        return 0
-                    return int(round(float(row[i]) * 10_000))
+                    if i is None or i >= len(row):
+                        return 0.0
+                    return _money.observed_yuan(row[i])
 
                 def _i(col: str) -> int:
                     i = cols.get(col)
@@ -668,12 +681,12 @@ class GatewayBroker(BrokerAdapter):
                         symbol=sym,
                         period=period,
                         ts_us=ts_us,
-                        open_e4=_e4("open"),
-                        high_e4=_e4("high"),
-                        low_e4=_e4("low"),
-                        close_e4=_e4("close"),
+                        open=_yuan("open"),
+                        high=_yuan("high"),
+                        low=_yuan("low"),
+                        close=_yuan("close"),
                         volume=_i("volume"),
-                        amount_e4=_e4("amount"),
+                        amount=_yuan("amount"),
                     )
                 )
             out[sym] = sym_bars
@@ -682,14 +695,15 @@ class GatewayBroker(BrokerAdapter):
     async def instrument(self, symbol: str) -> InstrumentView:
         res = await self._client.get_instrument_detail(symbol=symbol)
         d = res.detail
+        tick = _money.e4_to_yuan(d.price_tick_e4) if (d.price_tick_e4 is not None and d.price_tick_e4 > 0) else None
         return InstrumentView(
             symbol=d.symbol,
             exchange=d.exchange,
             name=d.name,
-            price_tick_e4=d.price_tick_e4 if d.price_tick_e4 is not None else 100,
-            up_limit_e4=d.up_limit_e4,
-            down_limit_e4=d.down_limit_e4,
-            pre_close_e4=d.pre_close_e4,
+            price_tick=tick,
+            up_limit=_money.e4_to_yuan(d.up_limit_e4) if d.up_limit_e4 is not None else None,
+            down_limit=_money.e4_to_yuan(d.down_limit_e4) if d.down_limit_e4 is not None else None,
+            pre_close=_money.e4_to_yuan(d.pre_close_e4) if d.pre_close_e4 is not None else None,
             suspended=bool(d.suspended),
         )
 
@@ -1025,41 +1039,8 @@ class LiveClientBridge:
                             snapshot=None,
                             owner_seqs=owner_seqs,
                         )
-                if a_res.stock is not None:
-                    avail_c = a_res.stock.available_cash_e4 or 0
-                    froz_c = a_res.stock.frozen_cash_e4 or 0
-                    assets_map[acc] = AssetView(
-                        account=acc,
-                        cash_e4=avail_c + froz_c,
-                        reserved_cash_e4=froz_c,
-                        free_cash_e4=avail_c,
-                        ready=not bool(a_res.stale),
-                        ts_us=a_res.stock.obs_us,
-                    )
-                elif a_res.credit is not None:
-                    avail_cr = a_res.credit.available_cash_e4 or 0
-                    assets_map[acc] = AssetView(
-                        account=acc,
-                        cash_e4=avail_cr,
-                        free_cash_e4=avail_cr,
-                        ready=not bool(a_res.stale),
-                        ts_us=a_res.credit.obs_us,
-                    )
-                else:
-                    assets_map[acc] = AssetView(account=acc, cash_e4=0, ready=False)
-                positions_map[acc] = tuple(
-                    PositionView(
-                        account=acc,
-                        symbol=p.symbol,
-                        total_qty=p.total_qty,
-                        sellable_qty=p.available_qty,
-                        reserved_sell_qty=max(0, p.total_qty - p.available_qty),
-                        free_sellable_qty=p.available_qty,
-                        cost_e4=(p.cost_price_e4 * p.total_qty) if p.cost_price_e4 is not None else 0,
-                        cost_price_e4=p.cost_price_e4,
-                    )
-                    for p in p_res.positions
-                )
+                assets_map[acc] = _unshared_asset_to_view(acc, a_res)
+                positions_map[acc] = tuple(_unshared_positions_to_views(acc, p_res.positions))
 
         # ⑤ Multi-batch confirm_takeover (<=100 unresolved per batch, exact unresolved_total)
         takeover_id = f"tk-{uuid.uuid4().hex[:16]}"

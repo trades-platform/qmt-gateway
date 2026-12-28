@@ -1,4 +1,4 @@
-"""Thin strategy contract: fixed-point integer DTOs, BrokerAdapter, Context, and Strategy ABC (R§6.1, B7).
+"""Thin strategy contract: yuan-denominated DTOs, BrokerAdapter, Context, and Strategy ABC (R§6.1, B7).
 
 Pure stdlib + ``msgspec`` only — zero ``qmt_gateway`` imports. User strategies under ``strategies/``
 may ONLY import from ``qgw_strategy.api`` (and ``qgw_strategy.testing`` in tests).
@@ -159,7 +159,7 @@ class OrderOutcomeUnknown(StrategyError):
         self.cid = cid
 
 
-# ------------------------------------------------------------------ fixed-point DTOs (*_e4, *_us)
+# ------------------------------------------------------------------ DTOs (yuan prices/amounts, *_us timestamps)
 
 
 class Params(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -179,10 +179,10 @@ class OrderView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     symbol: str
     side: Side
     qty: int
-    price_e4: int
+    price: float
     state: str
     filled_qty: int = 0
-    filled_amount_e4: int = 0
+    filled_amount: float = 0.0
     unproven_qty: int = 0
     broker_order_id: str | None = None
     reject_code: str | None = None
@@ -205,15 +205,15 @@ class PositionView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True
     sellable_qty: int
     reserved_sell_qty: int = 0
     free_sellable_qty: int = 0
-    cost_e4: int = 0
-    cost_price_e4: int | None = None
+    cost: float = 0.0
+    cost_price: float | None = None
 
 
 class AssetView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     account: str
-    cash_e4: int
-    reserved_cash_e4: int = 0
-    free_cash_e4: int = 0
+    cash: float
+    reserved_cash: float = 0.0
+    free_cash: float = 0.0
     owner_version: int = 0
     ready: bool = True
     not_ready_reason: str | None = None
@@ -222,13 +222,13 @@ class AssetView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
 
 class QuoteView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     symbol: str
-    last_price_e4: int
-    bid1_e4: int | None = None
-    ask1_e4: int | None = None
+    last_price: float
+    bid1: float | None = None
+    ask1: float | None = None
     bid1_vol: int = 0
     ask1_vol: int = 0
     volume: int = 0
-    amount_e4: int = 0
+    amount: float = 0.0
     ts_us: int = 0
     source: str = "qmt"
     stale: bool = False
@@ -238,22 +238,22 @@ class Bar(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     symbol: str
     period: str
     ts_us: int
-    open_e4: int
-    high_e4: int
-    low_e4: int
-    close_e4: int
+    open: float
+    high: float
+    low: float
+    close: float
     volume: int = 0
-    amount_e4: int = 0
+    amount: float = 0.0
 
 
 class InstrumentView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     symbol: str
     exchange: str
     name: str | None = None
-    price_tick_e4: int = 100
-    up_limit_e4: int | None = None
-    down_limit_e4: int | None = None
-    pre_close_e4: int | None = None
+    price_tick: float | None = None
+    up_limit: float | None = None
+    down_limit: float | None = None
+    pre_close: float | None = None
     suspended: bool = False
 
 
@@ -304,8 +304,8 @@ class BrokerAdapter(ABC):
         symbol: str,
         side: Side,
         qty: int,
-        price_e4: int,
         *,
+        price: float,
         cid: str | None = None,
     ) -> OrderRef: ...
 

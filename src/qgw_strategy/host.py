@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from qgw_strategy import _money
 from qgw_strategy.api import (
     BrokerAdapter,
     MarketPhase,
@@ -748,7 +749,7 @@ class StrategyHost:
         elif cfg.mode == "paper":
             paper_broker = PaperBroker(
                 accounts=si.accounts,
-                initial_cash_e4=cfg.paper_initial_cash_e4,
+                initial_cash=_money.e4_to_yuan(cfg.paper_initial_cash_e4),
                 subscribe_fn=bridge.broker.subscribe,
                 unsubscribe_fn=bridge.broker.unsubscribe,
                 bars_batch_fn=bridge.broker.bars_batch,

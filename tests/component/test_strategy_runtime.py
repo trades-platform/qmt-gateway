@@ -20,6 +20,7 @@ import ast
 import asyncio
 import dataclasses
 import datetime
+import decimal
 import json
 import os
 import signal
@@ -42,7 +43,7 @@ from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
 from qmt_gateway.service import GatewayService
-from qgw_strategy.api import NotLive
+from qgw_strategy.api import NotLive, OrderRejected
 from qgw_strategy.config import RuntimeConfig
 from qgw_strategy.host import _verify_startup_policy
 from qgw_strategy.live import (
@@ -113,6 +114,24 @@ class _FakeRpc:
             return {"subscribed": list(params.get("symbols", [])), "failed": []}
         if method in ("unsubscribe_quote", "unsubscribe_quotes"):
             return {"unsubscribed": list(params.get("symbols", []))}
+        if method == "get_instrument_detail":
+            sym = params.get("symbol", "")
+            tick = 0.0001 if sym == "510301.SH" else 0
+            return {"detail": {"symbol": sym, "PriceTick": tick}}
+        if method == "get_market_data":
+            return {
+                "data": {
+                    sym: {
+                        "columns": ["open", "high", "low", "close", "volume", "amount"],
+                        "index": [1766370000000000, 1766370060000000],
+                        "rows": [
+                            [1.2999999523, 1.31, 1.29, 1.2999999523, 100, 129.99995],
+                            [None, None, None, None, 0, None],
+                        ],
+                    }
+                    for sym in params.get("symbols", [])
+                }
+            }
         return {}
 
     def fail_all(self, *_a: Any, **_kw: Any) -> None:
@@ -862,15 +881,38 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
         await bridge.start()
         await bridge.wait_ready(timeout_s=5.0)
         pol = await bridge.get_session_policy(with_config=False)
+        assert bridge.session_info is not None
 
-        # Round 1 reports the 2 prior-epoch intents -> unresolved_intents!
+        # Also seed a same-epoch absent intent -> must be marked ABANDONED (not unresolved) on confirm!
+        intent_log.append_sync(
+            IntentRecord(
+                cid="same-epoch-absent-cid",
+                seq_epoch=bridge.session_info.seq_epoch,
+                trading_day=clock.trading_day(),
+                account_id="acc_shared",
+                symbol="600000.SH",
+                side="BUY",
+                qty=100,
+                price_e4=100_000,
+                ts_us=clock.now_us(),
+            )
+        )
+
+        # Round 1 reports the 2 prior-epoch intents -> unresolved_intents with original integer price_e4!
         out1 = await bridge.reconcile_and_confirm_takeover(
             policy=pol, run_id=None, on_start_orders="adopt", restored=False
         )
         assert out1.accepted is False and out1.reason == "unresolved_intents"
         assert sorted(out1.unresolved_cids) == ["old-epoch-cid-1", "old-epoch-cid-2"]
+        unres_prices = [
+            int(r[0])
+            for r in svc._app.db.conn.execute(
+                "SELECT price_e4 FROM intent_checks WHERE strategy_id = 's_live' ORDER BY client_order_id"
+            ).fetchall()
+        ]
+        assert unres_prices == [100_000, 100_000]
 
-        # Resolve both in intent_checks -> Round A confirms!
+        # Resolve both in intent_checks -> Round A confirms and compacts same-epoch absent intent to ABANDONED!
         svc._app.db.conn.execute(
             "UPDATE intent_checks SET state = 'NOT_SENT', actor = 'op', resolved_us = ? WHERE strategy_id = 's_live'",
             (clock.now_us(),),
@@ -882,22 +924,61 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
         assert out_a.accepted is True
         gen_a = bridge.broker.current_generation
         assert gen_a is not None
+        compacted = {r.cid: r for r in intent_log.load_all()}
+        assert compacted["same-epoch-absent-cid"].state == "ABANDONED"
 
-        # Shared account adapter reads get_allocation transparently!
+        # Shared account adapter reads get_allocation transparently in yuan!
         av = await bridge.broker.asset("acc_shared")
-        assert av.cash_e4 == 1_000_000_000 and av.ready is True
+        assert av.cash == 100_000.0 and av.ready is True
 
-        # Place 3 orders under Round A, then verify paginated after_uid with page_size=2 returns all 3 ascending!
+        # Missing/non-positive price_tick from gateway maps to None (never guessed as 0.01); bars normalize noise/None.
+        inst_view = await bridge.broker.instrument("510300.SH")
+        assert inst_view.price_tick is None
+        inst_fine = await bridge.broker.instrument("510301.SH")
+        assert inst_fine.price_tick == 0.0001
+        bars_map = await bridge.broker.bars_batch(["510300.SH"], "1m", 2)
+        assert [(b.open, b.close, b.amount) for b in bars_map["510300.SH"]] == [
+            (1.3, 1.3, 130.0),
+            (0.0, 0.0, 0.0),
+        ]
+
+        # Place 3 orders under Round A (including prec=4 decimal context check + wire integer price check).
         tok_a = current_generation_var.set(gen_a)
         try:
-            r1 = await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, 100_000)
-            r2 = await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, 100_000)
-            r3 = await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, 100_000)
+            r1 = await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
+            r2 = await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
+            with decimal.localcontext() as dctx:
+                dctx.prec = 4
+                r3 = await bridge.broker.place("acc_shared", "510301.SH", "BUY", 100, price=12.3456)
+
+            # Invalid price: rejected before writing intents.jsonl or hitting Gateway!
+            intents_before = len(intent_log.load_all())
+            orders_before = int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+            for bad_px in (1.23456, 1e-8):
+                with pytest.raises(OrderRejected) as rej_bad:
+                    await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=bad_px)
+                assert rej_bad.value.code == "E_INVALID_PARAM"
+                assert "e4" not in rej_bad.value.msg.lower()
+            assert len(intent_log.load_all()) == intents_before
+            assert int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]) == orders_before
+
+            # Gateway rejection passes through code & raw reject_msg untouched (D8).
+            with pytest.raises(OrderRejected) as rej_gw:
+                await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100_000, price=10.0)
+            assert rej_gw.value.code == "E_ALLOC_CASH"
+            assert "insufficient alloc cash" in rej_gw.value.msg
         finally:
             current_generation_var.reset(tok_a)
 
+        db_prices = {
+            int(uid): int(px)
+            for uid, px in svc._app.db.conn.execute("SELECT order_uid, price_e4 FROM orders").fetchall()
+        }
+        assert db_prices[r1.order_uid] == 100_000 and db_prices[r3.order_uid] == 123_456
+
         paged, _as_of = await bridge.broker.query_open_orders_paginated(page_size=2)
         assert [o.order_uid for o in paged] == [r1.order_uid, r2.order_uid, r3.order_uid]
+        assert paged[2].price == 12.3456
 
         # Confirm Round B -> signal captured under Round A MUST be discarded (raises NotLive, zero stale order)!
         out_b = await bridge.reconcile_and_confirm_takeover(
@@ -908,9 +989,47 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
         tok_stale = current_generation_var.set(gen_a)
         try:
             with pytest.raises(NotLive, match="stale generation"):
-                await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, 100_000)
+                await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
         finally:
             current_generation_var.reset(tok_stale)
+
+        # Unshared account asset()/positions() matches reconcile_and_confirm_takeover unshared snapshot.
+        clock.advance(1.0)
+        svc._app.cache.set_snapshot_direct(
+            "acc_shared",
+            asset=StockAsset(
+                account_id="acc_shared",
+                account_type="STOCK",
+                available_cash_e4=5_000_000_000,
+                frozen_cash_e4=0,
+                obs_us=clock.now_us(),
+            ),
+            positions=[
+                Position(
+                    account_id="acc_shared",
+                    symbol="600000.SH",
+                    total_qty=1000,
+                    available_qty=1000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+            req_start_us=clock.now_us() + 1000,
+            link_epoch=1,
+        )
+        excl_pol = dataclasses.replace(pol, account_modes={"acc_shared": "none"})
+        av_unshared = await bridge.broker.asset("acc_shared")
+        bridge.broker.set_policy(excl_pol)
+        av_direct = await bridge.broker.asset("acc_shared")
+        pos_direct = await bridge.broker.positions("acc_shared")
+        out_unshared = await bridge.reconcile_and_confirm_takeover(
+            policy=excl_pol, run_id=None, on_start_orders="adopt", restored=False
+        )
+        assert out_unshared.accepted is True and out_unshared.snapshot is not None
+        assert av_direct.cash == 500_000.0 and av_unshared.cash == 100_000.0
+        assert out_unshared.snapshot.assets["acc_shared"] == av_direct
+        assert list(out_unshared.snapshot.positions["acc_shared"]) == pos_direct
+        assert pos_direct[0].cost_price == 10.0 and pos_direct[0].cost == 10_000.0
     finally:
         await bridge.close()
         await handle.stop()

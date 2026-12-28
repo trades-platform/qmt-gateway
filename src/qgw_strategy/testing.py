@@ -1,12 +1,13 @@
 """Deterministic offline ``FakeBroker``, live-quote in-process ``PaperBroker``, and state stores (R§6.1, B7).
 
-Depends ONLY on ``qgw_strategy.api`` (and ``config``) + stdlib — zero ``qmt_gateway`` imports.
+Depends ONLY on ``qgw_strategy.api`` (and ``_money``) + stdlib — zero ``qmt_gateway`` imports.
 """
 
 from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import sys
 import time
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from qgw_strategy import _money
 from qgw_strategy.api import (
     MAX_BARS_BATCH_SYMBOLS,
     AssetView,
@@ -133,6 +135,48 @@ class _SimPos:
     cost_e4: int = 0
 
 
+@dataclass(slots=True)
+class _SimOrder:
+    order_uid: int
+    account: str
+    cid: str
+    symbol: str
+    side: Side
+    qty: int
+    price_e4: int
+    state: str
+    filled_qty: int = 0
+    filled_amount_e4: int = 0
+    broker_order_id: str | None = None
+    created_us: int = 0
+    updated_us: int = 0
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")
+
+    @property
+    def ref(self) -> OrderRef:
+        return OrderRef(account=self.account, cid=self.cid, order_uid=self.order_uid)
+
+    def to_view(self) -> OrderView:
+        return OrderView(
+            order_uid=self.order_uid,
+            account=self.account,
+            cid=self.cid,
+            symbol=self.symbol,
+            side=self.side,
+            qty=self.qty,
+            price=_money.e4_to_yuan(self.price_e4),
+            state=self.state,
+            filled_qty=self.filled_qty,
+            filled_amount=_money.e4_to_yuan(self.filled_amount_e4),
+            broker_order_id=self.broker_order_id,
+            created_us=self.created_us,
+            updated_us=self.updated_us,
+        )
+
+
 class FakeBroker(BrokerAdapter):
     """Deterministic in-memory broker for QMT-free strategy unit tests (R§6.1)."""
 
@@ -140,12 +184,13 @@ class FakeBroker(BrokerAdapter):
         self,
         *,
         accounts: Sequence[str] = ("acc_sim",),
-        initial_cash_e4: int = 1_000_000_000,
+        initial_cash: float = 100_000.0,
         commission_bp: int = 3,
         stamp_tax_bp: int = 5,
         auto_fill: bool = True,
         now_us: int = 1_766_370_000_000_000,
     ) -> None:
+        initial_cash_e4 = _money.yuan_to_e4(initial_cash, allow_zero=True)
         self._accounts = tuple(accounts)
         self._live = True
         self._now_us = now_us
@@ -155,7 +200,7 @@ class FakeBroker(BrokerAdapter):
         self._next_uid = 1
         self._cash: dict[str, int] = {a: initial_cash_e4 for a in self._accounts}
         self._pos: dict[tuple[str, str], _SimPos] = {}
-        self._orders: dict[int, OrderView] = {}
+        self._orders: dict[int, _SimOrder] = {}
         self._by_cid: dict[str, int] = {}
         self._quotes: dict[str, QuoteView] = {}
         self._bars: dict[tuple[str, str], list[Bar]] = {}
@@ -180,7 +225,8 @@ class FakeBroker(BrokerAdapter):
     def advance_us(self, delta_us: int) -> None:
         self._now_us += delta_us
 
-    def set_position(self, account: str, symbol: str, *, total_qty: int, sellable_qty: int, cost_e4: int = 0) -> None:
+    def set_position(self, account: str, symbol: str, *, total_qty: int, sellable_qty: int, cost: float = 0.0) -> None:
+        cost_e4 = _money.yuan_to_e4(cost, allow_zero=True)
         self._pos[(account, symbol)] = _SimPos(total_qty=total_qty, sellable_qty=sellable_qty, cost_e4=cost_e4)
 
     def set_quote(self, quote: QuoteView) -> None:
@@ -208,8 +254,8 @@ class FakeBroker(BrokerAdapter):
         symbol: str,
         side: Side,
         qty: int,
-        price_e4: int,
         *,
+        price: float,
         cid: str | None = None,
     ) -> OrderRef:
         if not self._live:
@@ -218,8 +264,12 @@ class FakeBroker(BrokerAdapter):
             raise self.inject_error
         if account not in self._cash:
             raise OrderRejected("E_FORBIDDEN", f"unknown account {account}")
-        if qty <= 0 or price_e4 <= 0:
-            raise OrderRejected("E_INVALID_PARAM", "qty and price_e4 must be positive")
+        if isinstance(qty, bool) or qty <= 0:
+            raise OrderRejected("E_INVALID_PARAM", "qty must be positive")
+        try:
+            price_e4 = _money.yuan_to_e4(price)
+        except ValueError as exc:
+            raise OrderRejected("E_INVALID_PARAM", str(exc)) from None
         c = cid or uuid.uuid4().hex
         if c in self._by_cid:
             ex = self._orders[self._by_cid[c]]
@@ -238,7 +288,7 @@ class FakeBroker(BrokerAdapter):
 
         uid = self._next_uid
         self._next_uid += 1
-        ov = OrderView(
+        sim_ord = _SimOrder(
             order_uid=uid,
             account=account,
             cid=c,
@@ -251,20 +301,26 @@ class FakeBroker(BrokerAdapter):
             created_us=self._now_us,
             updated_us=self._now_us,
         )
-        self._orders[uid] = ov
+        self._orders[uid] = sim_ord
         self._by_cid[c] = uid
-        self.placed_orders.append(ov)
+        self.placed_orders.append(sim_ord.to_view())
 
         if self._auto_fill:
-            await self.fill_order(uid, fill_price_e4=price_e4)
-        return ov.ref
+            await self._fill_order_e4(uid, price_e4)
+        return sim_ord.ref
 
-    async def fill_order(self, order_uid: int, *, fill_price_e4: int | None = None) -> OrderView:
+    async def fill_order(self, order_uid: int, *, fill_price: float | None = None) -> OrderView:
         o = self._orders[order_uid]
         if o.is_terminal:
-            return o
-        px = fill_price_e4 if fill_price_e4 is not None else o.price_e4
-        amt = px * o.qty
+            return o.to_view()
+        px_e4 = _money.yuan_to_e4(fill_price) if fill_price is not None else o.price_e4
+        return await self._fill_order_e4(order_uid, px_e4)
+
+    async def _fill_order_e4(self, order_uid: int, px_e4: int) -> OrderView:
+        o = self._orders[order_uid]
+        if o.is_terminal:
+            return o.to_view()
+        amt = px_e4 * o.qty
         fee = self._fee_e4(o.side, amt)
         pos = self._pos.setdefault((o.account, o.symbol), _SimPos())
         if o.side == "BUY":
@@ -280,22 +336,11 @@ class FakeBroker(BrokerAdapter):
                 pos.cost_e4 = 0
             elif old_total > 0:
                 pos.cost_e4 -= (pos.cost_e4 * o.qty) // old_total
-        filled = OrderView(
-            order_uid=o.order_uid,
-            account=o.account,
-            cid=o.cid,
-            symbol=o.symbol,
-            side=o.side,
-            qty=o.qty,
-            price_e4=o.price_e4,
-            state="FILLED",
-            filled_qty=o.qty,
-            filled_amount_e4=amt,
-            broker_order_id=o.broker_order_id,
-            created_us=o.created_us,
-            updated_us=self._now_us,
-        )
-        self._orders[order_uid] = filled
+        o.state = "FILLED"
+        o.filled_qty = o.qty
+        o.filled_amount_e4 = amt
+        o.updated_us = self._now_us
+        filled = o.to_view()
         if self.on_order_cb is not None:
             r = self.on_order_cb(filled)
             if r is not None:
@@ -307,25 +352,12 @@ class FakeBroker(BrokerAdapter):
         if o is None or o.is_terminal:
             return
         self.cancelled_uids.append(o.order_uid)
-        self._orders[o.order_uid] = OrderView(
-            order_uid=o.order_uid,
-            account=o.account,
-            cid=o.cid,
-            symbol=o.symbol,
-            side=o.side,
-            qty=o.qty,
-            price_e4=o.price_e4,
-            state="CANCELLED",
-            filled_qty=o.filled_qty,
-            filled_amount_e4=o.filled_amount_e4,
-            broker_order_id=o.broker_order_id,
-            created_us=o.created_us,
-            updated_us=self._now_us,
-        )
+        o.state = "CANCELLED"
+        o.updated_us = self._now_us
 
     async def open_orders(self, account: str | None = None) -> list[OrderView]:
         return [
-            o
+            o.to_view()
             for o in sorted(self._orders.values(), key=lambda x: x.order_uid)
             if not o.is_terminal and (account is None or o.account == account)
         ]
@@ -348,8 +380,8 @@ class FakeBroker(BrokerAdapter):
                     sellable_qty=p.sellable_qty,
                     reserved_sell_qty=res_sell,
                     free_sellable_qty=p.sellable_qty - res_sell,
-                    cost_e4=p.cost_e4,
-                    cost_price_e4=(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
+                    cost=_money.e4_to_yuan(p.cost_e4),
+                    cost_price=_money.e4_to_yuan(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
                 )
             )
         return out
@@ -363,9 +395,9 @@ class FakeBroker(BrokerAdapter):
         )
         return AssetView(
             account=account,
-            cash_e4=cash,
-            reserved_cash_e4=res_buy,
-            free_cash_e4=cash - res_buy,
+            cash=_money.e4_to_yuan(cash),
+            reserved_cash=_money.e4_to_yuan(res_buy),
+            free_cash=_money.e4_to_yuan(cash - res_buy),
             ready=self._ready.get(account, True),
             ts_us=self._now_us,
         )
@@ -383,7 +415,7 @@ class FakeBroker(BrokerAdapter):
         if symbol in self._instruments:
             return self._instruments[symbol]
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
-        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=100)
+        return InstrumentView(symbol=symbol, exchange=exch, price_tick=0.01)
 
     def account_ready(self, account: str) -> bool:
         return self._ready.get(account, False)
@@ -402,7 +434,7 @@ class FakeBroker(BrokerAdapter):
 class PaperBroker(BrokerAdapter):
     """In-process paper broker backed by a read-only Gateway market-data delegate (``can_trade=False``, §6.1).
 
-    Matches limit orders against live L1 ``bid1``/``ask1`` (falling back to ``last_price_e4`` when L1 book is
+    Matches limit orders against live L1 ``bid1``/``ask1`` (falling back to ``last_price`` when L1 book is
     absent), enforcing T+1, fees, and limit-up (no ask1 -> no fill) / limit-down (no bid1 -> no fill).
     NEVER sends any order or cancel to the real Gateway!
     """
@@ -411,7 +443,7 @@ class PaperBroker(BrokerAdapter):
         self,
         *,
         accounts: Sequence[str],
-        initial_cash_e4: int = 1_000_000_000,
+        initial_cash: float = 100_000.0,
         subscribe_fn: Callable[[Sequence[str]], Awaitable[None]] | None = None,
         unsubscribe_fn: Callable[[Sequence[str]], Awaitable[None]] | None = None,
         bars_batch_fn: Callable[[Sequence[str], str, int], Awaitable[dict[str, list[Bar]]]] | None = None,
@@ -422,6 +454,7 @@ class PaperBroker(BrokerAdapter):
         commission_bp: int = 3,
         stamp_tax_bp: int = 5,
     ) -> None:
+        initial_cash_e4 = _money.yuan_to_e4(initial_cash, allow_zero=True)
         self._accounts = tuple(accounts)
         self._live = True
         self._subscribe_fn = subscribe_fn
@@ -436,7 +469,7 @@ class PaperBroker(BrokerAdapter):
         self._next_uid = 1
         self._cash: dict[str, int] = {a: initial_cash_e4 for a in self._accounts}
         self._pos: dict[tuple[str, str], _SimPos] = {}
-        self._orders: dict[int, OrderView] = {}
+        self._orders: dict[int, _SimOrder] = {}
         self._by_cid: dict[str, int] = {}
         self._quotes: dict[str, QuoteView] = {}
         self._trading_day: str = self._current_trading_day()
@@ -510,24 +543,32 @@ class PaperBroker(BrokerAdapter):
         return filled_now
 
     @staticmethod
-    def _match_price_e4(o: OrderView, q: QuoteView) -> int | None:
+    def _match_price_e4(o: _SimOrder, q: QuoteView) -> int | None:
         if o.side == "BUY":
             # Limit-up (ask1 absent/0 while bid1 present) -> no sellers, cannot fill (§6.1)
-            if q.ask1_e4 is not None:
-                if q.ask1_e4 <= 0:
+            if q.ask1 is not None:
+                if not math.isfinite(q.ask1) or q.ask1 <= 0:
                     return None
-                return q.ask1_e4 if o.price_e4 >= q.ask1_e4 else None
-            if q.bid1_e4 is not None and q.bid1_e4 > 0:
+                ask1_e4 = _money.yuan_to_e4(q.ask1)
+                return ask1_e4 if o.price_e4 >= ask1_e4 else None
+            if q.bid1 is not None and math.isfinite(q.bid1) and q.bid1 > 0:
                 return None  # bid1 exists but ask1 is None -> limit-up
-            return q.last_price_e4 if (q.last_price_e4 > 0 and o.price_e4 >= q.last_price_e4) else None
+            if not math.isfinite(q.last_price) or q.last_price <= 0:
+                return None
+            last_e4 = _money.yuan_to_e4(q.last_price)
+            return last_e4 if o.price_e4 >= last_e4 else None
         else:
-            if q.bid1_e4 is not None:
-                if q.bid1_e4 <= 0:
+            if q.bid1 is not None:
+                if not math.isfinite(q.bid1) or q.bid1 <= 0:
                     return None
-                return q.bid1_e4 if o.price_e4 <= q.bid1_e4 else None
-            if q.ask1_e4 is not None and q.ask1_e4 > 0:
+                bid1_e4 = _money.yuan_to_e4(q.bid1)
+                return bid1_e4 if o.price_e4 <= bid1_e4 else None
+            if q.ask1 is not None and math.isfinite(q.ask1) and q.ask1 > 0:
                 return None  # ask1 exists but bid1 is None -> limit-down
-            return q.last_price_e4 if (q.last_price_e4 > 0 and o.price_e4 <= q.last_price_e4) else None
+            if not math.isfinite(q.last_price) or q.last_price <= 0:
+                return None
+            last_e4 = _money.yuan_to_e4(q.last_price)
+            return last_e4 if o.price_e4 <= last_e4 else None
 
     async def _execute_fill(self, order_uid: int, fill_px_e4: int) -> OrderView:
         o = self._orders[order_uid]
@@ -548,22 +589,11 @@ class PaperBroker(BrokerAdapter):
                 pos.cost_e4 = 0
             elif old_t > 0:
                 pos.cost_e4 -= (pos.cost_e4 * o.qty) // old_t
-        filled = OrderView(
-            order_uid=o.order_uid,
-            account=o.account,
-            cid=o.cid,
-            symbol=o.symbol,
-            side=o.side,
-            qty=o.qty,
-            price_e4=o.price_e4,
-            state="FILLED",
-            filled_qty=o.qty,
-            filled_amount_e4=amt,
-            broker_order_id=o.broker_order_id,
-            created_us=o.created_us,
-            updated_us=now_us,
-        )
-        self._orders[order_uid] = filled
+        o.state = "FILLED"
+        o.filled_qty = o.qty
+        o.filled_amount_e4 = amt
+        o.updated_us = now_us
+        filled = o.to_view()
         if self._on_order_cb is not None:
             r = self._on_order_cb(filled)
             if r is not None:
@@ -576,8 +606,8 @@ class PaperBroker(BrokerAdapter):
         symbol: str,
         side: Side,
         qty: int,
-        price_e4: int,
         *,
+        price: float,
         cid: str | None = None,
     ) -> OrderRef:
         self._maybe_rollover()
@@ -585,8 +615,12 @@ class PaperBroker(BrokerAdapter):
             raise NotLive("paper broker is not live")
         if account not in self._cash:
             raise OrderRejected("E_FORBIDDEN", f"unknown paper account {account}")
-        if qty <= 0 or price_e4 <= 0:
-            raise OrderRejected("E_INVALID_PARAM", "qty and price_e4 must be positive")
+        if isinstance(qty, bool) or qty <= 0:
+            raise OrderRejected("E_INVALID_PARAM", "qty must be positive")
+        try:
+            price_e4 = _money.yuan_to_e4(price)
+        except ValueError as exc:
+            raise OrderRejected("E_INVALID_PARAM", str(exc)) from None
         c = cid or uuid.uuid4().hex
         if c in self._by_cid:
             return self._orders[self._by_cid[c]].ref
@@ -606,7 +640,7 @@ class PaperBroker(BrokerAdapter):
         now_us = self._now_us_fn()
         uid = self._next_uid
         self._next_uid += 1
-        ov = OrderView(
+        sim_ord = _SimOrder(
             order_uid=uid,
             account=account,
             cid=c,
@@ -619,39 +653,26 @@ class PaperBroker(BrokerAdapter):
             created_us=now_us,
             updated_us=now_us,
         )
-        self._orders[uid] = ov
+        self._orders[uid] = sim_ord
         self._by_cid[c] = uid
         # Attempt immediate match if we already have an L1 quote for symbol
         q = self._quotes.get(symbol)
         if q is not None:
-            exec_px = self._match_price_e4(ov, q)
+            exec_px = self._match_price_e4(sim_ord, q)
             if exec_px is not None:
                 await self._execute_fill(uid, exec_px)
-        return ov.ref
+        return sim_ord.ref
 
     async def cancel(self, ref: OrderRef) -> None:
         o = self._orders.get(ref.order_uid)
         if o is None or o.is_terminal:
             return
-        self._orders[o.order_uid] = OrderView(
-            order_uid=o.order_uid,
-            account=o.account,
-            cid=o.cid,
-            symbol=o.symbol,
-            side=o.side,
-            qty=o.qty,
-            price_e4=o.price_e4,
-            state="CANCELLED",
-            filled_qty=o.filled_qty,
-            filled_amount_e4=o.filled_amount_e4,
-            broker_order_id=o.broker_order_id,
-            created_us=o.created_us,
-            updated_us=self._now_us_fn(),
-        )
+        o.state = "CANCELLED"
+        o.updated_us = self._now_us_fn()
 
     async def open_orders(self, account: str | None = None) -> list[OrderView]:
         return [
-            o
+            o.to_view()
             for o in sorted(self._orders.values(), key=lambda x: x.order_uid)
             if not o.is_terminal and (account is None or o.account == account)
         ]
@@ -671,8 +692,8 @@ class PaperBroker(BrokerAdapter):
                     sellable_qty=p.sellable_qty,
                     reserved_sell_qty=res_sell,
                     free_sellable_qty=p.sellable_qty - res_sell,
-                    cost_e4=p.cost_e4,
-                    cost_price_e4=(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
+                    cost=_money.e4_to_yuan(p.cost_e4),
+                    cost_price=_money.e4_to_yuan(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
                 )
             )
         return out
@@ -682,9 +703,9 @@ class PaperBroker(BrokerAdapter):
         res_buy = self._reserved_buy_e4(account)
         return AssetView(
             account=account,
-            cash_e4=cash,
-            reserved_cash_e4=res_buy,
-            free_cash_e4=cash - res_buy,
+            cash=_money.e4_to_yuan(cash),
+            reserved_cash=_money.e4_to_yuan(res_buy),
+            free_cash=_money.e4_to_yuan(cash - res_buy),
             ready=True,
             ts_us=self._now_us_fn(),
         )
@@ -704,7 +725,7 @@ class PaperBroker(BrokerAdapter):
         if self._instrument_fn is not None:
             return await self._instrument_fn(symbol)
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
-        return InstrumentView(symbol=symbol, exchange=exch, price_tick_e4=100)
+        return InstrumentView(symbol=symbol, exchange=exch, price_tick=0.01)
 
     def account_ready(self, account: str) -> bool:
         return account in self._cash and self._live
