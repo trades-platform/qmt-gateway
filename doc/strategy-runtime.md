@@ -351,8 +351,20 @@ sequenceDiagram
 
 ### 6.1 策略接口（`src/qgw_strategy/api.py`）
 
-- **DTO 全整数定点（`*_e4`、时间 `*_us`）**：`OrderRef(account, cid, order_uid)`、`OrderView`、`PositionView`、`AssetView`、`Bar`、`InstrumentView`（涨跌停、最小价位、停牌标记）。
-- **`BrokerAdapter`**：`live`、`place(account, symbol, side, qty, price_e4)`、`cancel(ref: OrderRef)`、`open_orders()`（内部分页全量）、`positions(account)`、`asset(account)`、`bars(symbols, period, count)`（批量 ≤50 标的，减少 `heavy_concurrency=2` 争用）、`instrument(symbol)`、`account_ready(account)`、`subscribe(symbols)`；异常：`NotLive`、`RiskPausedError`、`OrderRejected(code)`。
+- **价格与金额统一用元（`float`）**：行情、K 线、合约、委托、持仓与资产中的所有价格与金额均为以元为单位的 `float`（时间戳仍为微秒 `*_us`、数量为股、费率/偏离为基点 `*_bp`）。100 亿元以内的同一价格在各视图中具有完全相同的浮点值，可以直接比较；策略层不暴露内部整数单位。DTO 包含 `OrderRef(account, cid, order_uid)`、`OrderView`、`PositionView`、`AssetView`、`QuoteView`、`Bar`、`InstrumentView`（涨跌停、最小价位、停牌标记；网关未提供或给出非正最小价位时 `price_tick` 为 `None`，策略须显式处理缺失，离线 broker 默认仍返回 `0.01`）。
+- **`BrokerAdapter`**：`live`、`place(account, symbol, side, qty, *, price, cid=None)`、`cancel(ref: OrderRef)`、`open_orders()`（内部分页全量）、`positions(account)`、`asset(account)`、`bars(symbol, period, count)` / `bars_batch(symbols, period, count)`（批量 ≤50 标的，减少 `heavy_concurrency=2` 争用）、`instrument(symbol)`、`account_ready(account)`、`subscribe(symbols)`、`unsubscribe(symbols)`。
+  - `place()` 的 `price` 必须按关键字传入（单位元），拒绝 NaN、无穷大、非正数、换算后归零的极小正数以及超过 4 位小数的价格（允许不超过 `1e-7` 元的浮点运算噪声），不静默改价；价格非法时抛出 `OrderRejected("E_INVALID_PARAM", …)`，既不写意图记录也不发送请求。
+  - 异常：`NotLive`、`RiskPausedError`、`OrderRejected`、`OrderOutcomeUnknown`。策略**必须按 `exc.code` 判断处理**；网关与券商返回的 `exc.msg` 原样透传供人工排查，不保证文本格式与数值单位。
+- **`round_price(price, tick, direction)`**：从 `qgw_strategy.api` 导出，`direction` 必填 `"down"` 或 `"up"`，用于把计算价精确对齐到最小价位（常见做法为买入向下、卖出向上）；价格、最小价位、方向非法或对齐后为 0 / 超出范围时抛 `ValueError`：
+
+  ```python
+  from qgw_strategy.api import round_price
+
+  buy_px = round_price(1.3 / 1.025, 0.001, "down")   # 1.268
+  sell_px = round_price(1.3 * 1.025, 0.001, "up")    # 1.333
+  ```
+
+- **浮点比较注意事项**：来自行情、委托、持仓等边界的同一价格可直接比较；经过算术计算得到的浮点值不要直接用 `==`，也不要用固定容差判断均线交叉（长周期下微小真实差会被固定容差误判为相等）。需要精确比较时，可参照 `strategies/sma_cross.py` 用 `Fraction(repr(float(price)))` 做整数/有理数交叉相乘比较，或确认容差严格小于业务可能出现的最小真实差。
 - **`Context`**：`strategy_id`、`accounts`、`params`、`broker`、`state`、`log`、`now_us()`、`is_trading_day() -> bool | None`、`market_phase() -> MarketPhase`、`call_every(seconds, name, *, jitter_s=0)`（默认仅交易日触发，可显式声明非交易日运行）。
 - **`Strategy`**：`Params`、`on_start`、`on_quote`（可选）、`on_timer`（可选；K 线策略用 `on_timer + broker.bars()`）、`on_order`、`on_resync`、`on_stop`。
 - **Params 语义类型**：`Symbol`（大写 `600519.SH` / `000001.SZ`）、`SymbolList`（非空、不重复、最多 500 个，可用 `max_length` 收紧）、`BarPeriod`（`1m/5m/15m/30m/60m/1d/1w/1mon`；`15m/30m/60m` 由本地 `1m/5m` 数据合成，需先有相应数据）。策略也可以直接使用自己的 `Literal` 或枚举，无需修改网关。
@@ -367,7 +379,21 @@ sequenceDiagram
 
 - **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。新启用分账的账户默认 `self_trade=reject_crossable`，允许这类策略双向挂单；设为 `reject_any` 的账户会拒绝其反向委托，新建策略时界面会提示，并可在「分账设置」中修改。
 - **更换标的**：状态目录按策略 ID 保存，更换标的后旧状态仍在。策略应在状态中保存标的代码，启动时发现不一致就报错退出。
-- **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交）；`FakeBroker` 用于无 QMT 的确定性离线单测。
+- **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交，对外接口为元、内部仍用整数记账）；`FakeBroker` 用于无 QMT 的确定性离线单测。
+- **从旧整数接口升级（对照表与 `sma_cross` 配置迁移）**：
+
+  | 位置 | 旧名称 | 新名称（元） |
+  |---|---|---|
+  | `QuoteView` | `last_price_e4` / `bid1_e4` / `ask1_e4` / `amount_e4` | `last_price` / `bid1` / `ask1` / `amount` |
+  | `Bar` | `open_e4` / `high_e4` / `low_e4` / `close_e4` / `amount_e4` | `open` / `high` / `low` / `close` / `amount` |
+  | `InstrumentView` | `price_tick_e4` / `up_limit_e4` / `down_limit_e4` / `pre_close_e4` | `price_tick`（可 `None`） / `up_limit` / `down_limit` / `pre_close` |
+  | `OrderView` | `price_e4` / `filled_amount_e4` | `price` / `filled_amount` |
+  | `PositionView` | `cost_e4` / `cost_price_e4` | `cost` / `cost_price` |
+  | `AssetView` | `cash_e4` / `reserved_cash_e4` / `free_cash_e4` | `cash` / `reserved_cash` / `free_cash` |
+  | `BrokerAdapter.place` | 位置参数 `price_e4` | 仅关键字参数 `*, price: float` |
+  | `FakeBroker` / `PaperBroker` | `initial_cash_e4` / `cost_e4` / `fill_price_e4` | `initial_cash` / `cost` / `fill_price` |
+
+  已保存的 `sma_cross` 配置升级步骤：记下当前配置版本号 → 停止策略 → 升级代码 → 在策略编辑界面删除 `price_offset_e4` 并按元填写 `price_offset`（旧值除以 10000）→ 重新发布 → 启动（未修改直接启动会因未知参数 `price_offset_e4` 报错退出，不会下单）。如需回滚：停止策略 → 恢复旧版本 → 回滚到升级前记下的配置版本 → 启动（不能只改回参数名）。
 
 ### 6.2 SDK 公有化与北向 RPC（一次定型，方法数 29 → 32）
 
@@ -432,13 +458,18 @@ flowchart TB
     LIVE["live（GatewayBroker）"]
     TEST["testing<br/>FakeBroker / PaperBroker"]
     CFG["config"]
-    API["api<br/>Strategy / BrokerAdapter / DTO"]
+    API["api<br/>Strategy / BrokerAdapter / DTO / round_price"]
+    MONEY["_money<br/>内部单位换算与对齐"]
     CLI --> HOST
     HOST --> LIVE
     HOST --> TEST
+    HOST --> MONEY
     LIVE --> CFG
+    LIVE --> MONEY
     TEST --> CFG
+    TEST --> MONEY
     CFG --> API
+    API --> MONEY
   end
 
   subgraph GW["src/qmt_gateway/（网关核心与 SDK）"]
@@ -454,13 +485,14 @@ flowchart TB
   US --> TEST
   LIVE --> SDK
   US -.->|"import-linter 禁止导入"| SDK
+  US -.->|"strategies-no-internal-money 禁止直导"| MONEY
   CORE -.->|"仅 subprocess 字符串启动，禁止导入"| CLI
   CORE -.->|"gateway-no-strategy 禁止导入"| US
 ```
 
 ```text
 src/qgw_strategy/                              # 框架（进 qmt-gateway wheel，依赖仅 stdlib/msgspec/qmt_gateway.sdk）
-  api.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
+  api.py  _money.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
 strategies/                                    # 用户策略（仓顶层，不进 wheel；只允许 import qgw_strategy.api / .testing）
   sma_cross.py
 src/qmt_gateway/core/                          # strategy_registry.py / strategy_procs.py / winjob.py / takeover.py / cancel_jobs.py / strategy_logs.py / backup.py / notify.py / calendar.py
@@ -469,12 +501,13 @@ deploy/windows/install_gateway_task.ps1        # Windows 自带 schtasks 安装�
 deploy/linux/qgw-strategy@.service             # 可选外部模式（仅 Linux）
 ```
 
-- **打包与 `import-linter`（4 条新增契约 + SDK 防护）**：
+- **打包与 `import-linter`（5 条策略侧契约，全仓共 12 条 + SDK 防护）**：
   1. `strategy-runtime-sdk-only`：`qgw_strategy` 禁导 Gateway 核心/服务端/Web 模块与 `fastapi`/`starlette`/`uvicorn`/`pydantic`/`zmq`；
   2. `strategies-api-only`：`strategies` 禁导 `qmt_gateway` 及 `qgw_strategy.{live,host,logsink,cli,config}`；
-  3. `qgw-strategy-layers`：`cli > host > live | testing > config > api`，且仅 `live` 允许导入 `qmt_gateway.sdk`；
-  4. `gateway-no-strategy`：`qmt_gateway` 禁导 `qgw_strategy` 与 `strategies`（保护 INV-13）；
-  5. `tools/package_sdk.py` 的 `FORBIDDEN_MODULE_PREFIXES` 加入 `qgw_strategy` 与 `strategies`；策略重依赖仅放 `[project.optional-dependencies] strategy = []`，永不混装 `qmt-gateway` 与 `qmt-gateway-sdk` 于同一 venv。
+  3. `strategies-no-internal-money`：`strategies` 禁止直接导入 `qgw_strategy._money`（开启 `allow_indirect_imports = "True"` 允许经 `api` 间接依赖）；
+  4. `qgw-strategy-layers`：`cli > host > live | testing | logsink > config > api > _money`，且仅 `live` 允许导入 `qmt_gateway.sdk`；
+  5. `gateway-no-strategy`：`qmt_gateway` 禁导 `qgw_strategy` 与 `strategies`（保护 INV-13）；
+  6. `tools/package_sdk.py` 的 `FORBIDDEN_MODULE_PREFIXES` 加入 `qgw_strategy` 与 `strategies`；策略重依赖仅放 `[project.optional-dependencies] strategy = []`，永不混装 `qmt-gateway` 与 `qmt-gateway-sdk` 于同一 venv。
 - **架构退出条件**（触发任一条即评估独立仓或外置执行层）：
   1. 需支持 CREDIT 账户共享、T+0 品种共享或隔夜委托；
   2. 策略依赖冲突需不同 Python 版本或独立发版（先用独立 venv 装完整 `qmt-gateway`，再视需要拆 `qgw-strategy` wheel）；

@@ -133,6 +133,8 @@ TLS 1.3 is the default (`TLSv1_2` is allowed for `exposure: lan` only); `exposur
 
 ### 5. Minimal SDK client
 
+> **Price unit note:** The low-level northbound client SDK (`qmt_gateway.sdk`) uses fixed-point integers in 1e-4 CNY (`*_e4`, matching the wire protocol). By contrast, strategies written on the `qgw_strategy` runtime framework (`qgw_strategy.api`) use floating-point yuan (`float`); see [doc/strategy-runtime.md §6.1](doc/strategy-runtime.md).
+
 <!-- T-NB-DOC-04 executes the python block below verbatim against a loopback test gateway (scripted QMT Agent).
      Substitution rule: the URL literal "tcp://127.0.0.1:7201" is replaced by the test listener's ephemeral
      tcp://127.0.0.1:<port>, QGW_STRAT_ALPHA1_SECRET is set to the test secret and the working directory is a temporary
