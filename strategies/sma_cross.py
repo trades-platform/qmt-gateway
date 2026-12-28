@@ -1,14 +1,16 @@
 """Sample SMA crossover strategy using ONLY ``qgw_strategy.api`` (R§6.1, B7).
 
 Demonstrates:
-- Pure integer fixed-point pricing (``*_e4``)
+- Yuan-denominated pricing with exact rational SMA crossover comparison and ``round_price`` alignment
 - Golden-cross BUY / death-cross SELL with open-order & position deduplication
 - Exponential backoff on ``RiskPausedError``
 """
 
 from __future__ import annotations
 
+import math
 from collections import deque
+from fractions import Fraction
 from typing import Annotated
 
 import msgspec
@@ -26,10 +28,11 @@ from qgw_strategy.api import (
     Strategy,
     Symbol,
     param_meta,
+    round_price,
 )
 
 
-class SmaCrossParams(Params):
+class SmaCrossParams(Params, frozen=True):
     account: Annotated[
         str,
         msgspec.Meta(
@@ -70,13 +73,13 @@ class SmaCrossParams(Params):
             ge=1,
         ),
     ] = 100
-    price_offset_e4: Annotated[
-        int,
+    price_offset: Annotated[
+        float,
         msgspec.Meta(
-            title="委托价格偏移（万分之一元）",
-            description="限价单相对最新价的偏移量，10000 表示 1.0000 元，0 表示按最新价",
+            title="委托价格偏移（元）",
+            description="限价单相对对手价的偏移量（元），0 表示按对手价，非 0 时按最小价位对齐",
         ),
-    ] = 0
+    ] = 0.0
     backoff_base_us: Annotated[
         int,
         msgspec.Meta(
@@ -101,9 +104,9 @@ class SmaCrossStrategy(Strategy):
     Params = SmaCrossParams
 
     def __init__(self) -> None:
-        self._prices: deque[int] = deque()
-        self._prev_fast: float | None = None
-        self._prev_slow: float | None = None
+        self._prices: deque[Fraction] = deque()
+        self._prev_sign: int | None = None
+        self._price_tick: float | None = None
         self._paused_until_us: int = 0
         self._backoff_step: int = 0
         self._pending_cids: set[str] = set()
@@ -112,8 +115,14 @@ class SmaCrossStrategy(Strategy):
         p: SmaCrossParams = ctx.params
         if p.fast_window < 1 or p.slow_window <= p.fast_window:
             raise ValueError("require 1 <= fast_window < slow_window")
+        if not math.isfinite(p.price_offset):
+            raise ValueError("price_offset must be finite")
         self._prices = deque(maxlen=p.slow_window)
+        self._prev_sign = None
+        self._price_tick = None
         self._pending_cids = {o.cid for o in snapshot.orders if not o.is_terminal and o.symbol == p.symbol}
+        if p.price_offset != 0.0:
+            await self._resolve_price_tick(ctx, p.symbol)
         await ctx.broker.subscribe([p.symbol])
         ctx.log.info(
             "sma_cross started",
@@ -124,6 +133,20 @@ class SmaCrossStrategy(Strategy):
             restored=snapshot.restored,
         )
 
+    async def _resolve_price_tick(self, ctx: Context, symbol: str) -> float | None:
+        if self._price_tick is not None:
+            return self._price_tick
+        try:
+            inst = await ctx.broker.instrument(symbol)
+        except Exception as exc:
+            ctx.log.warning("failed to fetch instrument price_tick", symbol=symbol, error=str(exc))
+            return None
+        if inst.price_tick is None or not math.isfinite(inst.price_tick) or inst.price_tick <= 0:
+            ctx.log.warning("instrument price_tick unavailable", symbol=symbol)
+            return None
+        self._price_tick = inst.price_tick
+        return self._price_tick
+
     async def on_order(self, ctx: Context, order: OrderView) -> None:
         if order.is_terminal:
             self._pending_cids.discard(order.cid)
@@ -132,23 +155,25 @@ class SmaCrossStrategy(Strategy):
 
     async def on_quote(self, ctx: Context, quote: QuoteView) -> None:
         p: SmaCrossParams = ctx.params
-        if quote.symbol != p.symbol or quote.last_price_e4 <= 0:
+        if quote.symbol != p.symbol or not math.isfinite(quote.last_price) or quote.last_price <= 0:
             return
 
-        self._prices.append(quote.last_price_e4)
+        self._prices.append(Fraction(repr(float(quote.last_price))))
         if len(self._prices) < p.slow_window:
             return
 
-        fast = sum(list(self._prices)[-p.fast_window :]) / p.fast_window
-        slow = sum(self._prices) / p.slow_window
-        prev_f, prev_s = self._prev_fast, self._prev_slow
-        self._prev_fast, self._prev_slow = fast, slow
+        fast_sum = sum(list(self._prices)[-p.fast_window :], Fraction(0))
+        slow_sum = sum(self._prices, Fraction(0))
+        diff = fast_sum * p.slow_window - slow_sum * p.fast_window
+        sign = 1 if diff > 0 else (-1 if diff < 0 else 0)
+        prev_sign = self._prev_sign
+        self._prev_sign = sign
 
-        if prev_f is None or prev_s is None:
+        if prev_sign is None:
             return
 
-        golden_cross = prev_f <= prev_s and fast > slow
-        death_cross = prev_f >= prev_s and fast < slow
+        golden_cross = prev_sign <= 0 and sign > 0
+        death_cross = prev_sign >= 0 and sign < 0
         if not (golden_cross or death_cross):
             return
 
@@ -170,13 +195,39 @@ class SmaCrossStrategy(Strategy):
         if golden_cross:
             if pos is not None and pos.total_qty >= p.qty:
                 return  # already long; avoid duplicate buy
-            px = (quote.ask1_e4 or quote.last_price_e4) + p.price_offset_e4
-            await self._try_place(ctx, p.account, p.symbol, "BUY", p.qty, max(100, px))
+            ask1 = quote.ask1
+            ref_px = ask1 if (ask1 is not None and math.isfinite(ask1) and ask1 > 0) else quote.last_price
+            if p.price_offset == 0.0:
+                order_px = max(0.01, ref_px)
+            else:
+                tick = await self._resolve_price_tick(ctx, p.symbol)
+                if tick is None:
+                    return
+                raw_px = ref_px + p.price_offset
+                try:
+                    order_px = round_price(raw_px, tick, "down")
+                except ValueError as exc:
+                    ctx.log.warning("skipping order: invalid price", side="BUY", symbol=p.symbol, error=str(exc))
+                    return
+            await self._try_place(ctx, p.account, p.symbol, "BUY", p.qty, order_px)
         elif death_cross:
             if pos is None or pos.free_sellable_qty < p.qty:
                 return
-            px = (quote.bid1_e4 or quote.last_price_e4) - p.price_offset_e4
-            await self._try_place(ctx, p.account, p.symbol, "SELL", p.qty, max(100, px))
+            bid1 = quote.bid1
+            ref_px = bid1 if (bid1 is not None and math.isfinite(bid1) and bid1 > 0) else quote.last_price
+            if p.price_offset == 0.0:
+                order_px = max(0.01, ref_px)
+            else:
+                tick = await self._resolve_price_tick(ctx, p.symbol)
+                if tick is None:
+                    return
+                raw_px = ref_px - p.price_offset
+                try:
+                    order_px = round_price(raw_px, tick, "up")
+                except ValueError as exc:
+                    ctx.log.warning("skipping order: invalid price", side="SELL", symbol=p.symbol, error=str(exc))
+                    return
+            await self._try_place(ctx, p.account, p.symbol, "SELL", p.qty, order_px)
 
     async def _try_place(
         self,
@@ -185,7 +236,7 @@ class SmaCrossStrategy(Strategy):
         symbol: str,
         side: str,
         qty: int,
-        price_e4: int,
+        price: float,
     ) -> None:
         p: SmaCrossParams = ctx.params
         try:
@@ -194,12 +245,12 @@ class SmaCrossStrategy(Strategy):
                 symbol,
                 "SELL" if side == "SELL" else "BUY",
                 qty,
-                price_e4,
+                price=price,
             )
             self._pending_cids.add(ref.cid)
             self._backoff_step = 0
             self._paused_until_us = 0
-            ctx.log.info("order placed", side=side, symbol=symbol, qty=qty, price_e4=price_e4, cid=ref.cid)
+            ctx.log.info("order placed", side=side, symbol=symbol, qty=qty, price=price, cid=ref.cid)
         except RiskPausedError as exc:
             delay = min(p.backoff_max_us, p.backoff_base_us * (2**self._backoff_step))
             self._backoff_step += 1

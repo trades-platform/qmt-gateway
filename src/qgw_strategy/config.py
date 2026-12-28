@@ -26,6 +26,7 @@ from qgw_strategy.api import MAX_SYMBOL_LIST, Params, SecretRefMarker, Strategy,
 
 MAX_STDIN_CONFIG_BYTES = 256 * 1024  # 256 KiB (§9.7)
 STDIN_CONFIG_TIMEOUT_S = 10.0
+MAX_PAPER_INITIAL_CASH_E4 = 10**14  # 100 亿元 (exact yuan roundtrip cap)
 
 ENTRY_RE = re.compile(r"^strategies\.[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$")
 ENV_REF_RE = re.compile(r"^\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -197,8 +198,11 @@ def runtime_config_from_dict(
         raise ConfigValidationError("invalid field 'config.max_disconnect_grace_ms'")
 
     paper_cash = cfg.get("paper_initial_cash_e4", 1_000_000_000)
-    if type(paper_cash) is not int or paper_cash <= 0:
-        raise ConfigValidationError("invalid field 'config.paper_initial_cash_e4'")
+    if type(paper_cash) is not int or paper_cash <= 0 or paper_cash > MAX_PAPER_INITIAL_CASH_E4:
+        raise ConfigValidationError(
+            "invalid field 'config.paper_initial_cash_e4'",
+            field="config.paper_initial_cash_e4",
+        )
 
     # B7 R2 N6: accept config.env_passthrough as declared allowlist alongside env_allowlist
     passthrough_raw = cfg.get("env_passthrough") or []
@@ -632,6 +636,7 @@ __all__ = [
     "ENV_REF_RE",
     "EnvRefError",
     "ExternalEnvConfig",
+    "MAX_PAPER_INITIAL_CASH_E4",
     "MAX_STDIN_CONFIG_BYTES",
     "PlaintextSecretError",
     "RuntimeConfig",

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import decimal
+import inspect
 import math
 import sys
 from decimal import Decimal
 from typing import Any, Literal
 
+import msgspec
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -15,7 +17,15 @@ from hypothesis import strategies as st
 import qgw_strategy
 from qgw_strategy import _money, api
 from qgw_strategy._money import e4_to_yuan, observed_yuan, round_price, yuan_to_e4
+from qgw_strategy.config import (
+    MAX_PAPER_INITIAL_CASH_E4,
+    ConfigValidationError,
+    expand_and_validate_params,
+    runtime_config_from_dict,
+)
+from qgw_strategy.testing import FakeBroker, PaperBroker
 from qmt_gateway.domain.money import INT64_MAX, float_to_e4
+from strategies.sma_cross import SmaCrossParams
 
 MAX_COMMITTED_E4 = 10**14  # 100 亿元
 
@@ -266,3 +276,72 @@ def test_public_exports_and_round_price_error_messages() -> None:
             round_price(p, t, d)
         msg = str(exc_info.value).lower()
         assert "e4" not in msg and "10000" not in msg, f"leaked internal unit in {msg!r}"
+
+    # Full public contract audit (Task 2.6): zero "e4" in exported names, DTO fields, or broker params.
+    for mod in (api, qgw_strategy):
+        for name in mod.__all__:
+            assert "e4" not in name.lower(), f"leaked public name {mod.__name__}.{name}"
+
+    for name in api.__all__:
+        obj = getattr(api, name)
+        if isinstance(obj, type) and issubclass(obj, msgspec.Struct):
+            for field in msgspec.structs.fields(obj):
+                assert "e4" not in field.name.lower(), f"leaked DTO field {obj.__name__}.{field.name}"
+
+    for cls in (api.BrokerAdapter, FakeBroker, PaperBroker):
+        for mname, fn in inspect.getmembers(cls, predicate=inspect.isfunction):
+            if mname.startswith("_") and mname != "__init__":
+                continue
+            for pname in inspect.signature(fn).parameters:
+                assert "e4" not in pname.lower(), f"leaked param {cls.__name__}.{mname}({pname})"
+
+
+async def test_place_rejects_positional_and_legacy_price_e4_and_config_caps() -> None:
+    fb = FakeBroker()
+    pb = PaperBroker(accounts=("acc_p",))
+    for broker, acc in ((fb, "acc_sim"), (pb, "acc_p")):
+        with pytest.raises(TypeError):
+            await broker.place(acc, "600000.SH", "BUY", 100, 13_000)  # type: ignore[misc]
+        with pytest.raises(TypeError):
+            await broker.place(acc, "600000.SH", "BUY", 100, price_e4=13_000)  # type: ignore[call-arg]
+    assert fb.placed_orders == [] and await pb.open_orders() == []
+
+    # Saved sma_cross config containing legacy price_offset_e4 must fail validation naming the field.
+    with pytest.raises(ConfigValidationError) as exc_info:
+        expand_and_validate_params(
+            SmaCrossParams,
+            {"account": "acc_sim", "symbol": "600000.SH", "price_offset_e4": 100},
+        )
+    assert "price_offset_e4" in str(exc_info.value)
+    assert exc_info.value.field == "params.price_offset_e4"
+
+    # paper_initial_cash_e4 keeps its name/default and caps at 10**14 (100 亿元).
+    base_cfg = {"entry": "strategies.sma_cross:SmaCrossStrategy", "mode": "paper"}
+    rc_default = runtime_config_from_dict(
+        sid="s_p", gateway_url="tcp://127.0.0.1:7201", gateway_id=None, managed=False, config_rev=1, cfg=base_cfg
+    )
+    assert rc_default.paper_initial_cash_e4 == 1_000_000_000
+    pb_default = PaperBroker(accounts=("a",), initial_cash=_money.e4_to_yuan(rc_default.paper_initial_cash_e4))
+    assert (await pb_default.asset("a")).cash == 100_000.0
+
+    rc_max = runtime_config_from_dict(
+        sid="s_p",
+        gateway_url="tcp://127.0.0.1:7201",
+        gateway_id=None,
+        managed=False,
+        config_rev=1,
+        cfg={**base_cfg, "paper_initial_cash_e4": MAX_PAPER_INITIAL_CASH_E4},
+    )
+    pb_max = PaperBroker(accounts=("a",), initial_cash=_money.e4_to_yuan(rc_max.paper_initial_cash_e4))
+    assert _money.yuan_to_e4((await pb_max.asset("a")).cash) == MAX_PAPER_INITIAL_CASH_E4
+
+    with pytest.raises(ConfigValidationError) as cap_err:
+        runtime_config_from_dict(
+            sid="s_p",
+            gateway_url="tcp://127.0.0.1:7201",
+            gateway_id=None,
+            managed=False,
+            config_rev=1,
+            cfg={**base_cfg, "paper_initial_cash_e4": MAX_PAPER_INITIAL_CASH_E4 + 1},
+        )
+    assert "paper_initial_cash_e4" in str(cap_err.value)
