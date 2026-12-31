@@ -372,10 +372,34 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
 
 ### 6.1 策略接口（`src/qgw_strategy/api.py`）
 
-- **价格与金额统一用元（`float`）**：行情、K 线、合约、委托、持仓与资产中的所有价格与金额均为以元为单位的 `float`（时间戳仍为微秒 `*_us`、数量为股、费率/偏离为基点 `*_bp`）。100 亿元以内的同一价格在各视图中具有完全相同的浮点值，可以直接比较；策略层不暴露内部整数单位。DTO 包含 `OrderRef(account, cid, order_uid)`、`OrderView`、`PositionView`、`AssetView`、`QuoteView`、`Bar`、`InstrumentView`（涨跌停、最小价位、停牌标记；网关未提供或给出非正最小价位时 `price_tick` 为 `None`，策略须显式处理缺失，离线 broker 默认仍返回 `0.01`）。
-- **`BrokerAdapter`**：`live`、`place(account, symbol, side, qty, *, price, cid=None)`、`cancel(ref: OrderRef)`、`open_orders()`（内部分页全量）、`positions(account)`、`asset(account)`、`bars(symbol, period, count)` / `bars_batch(symbols, period, count)`（批量 ≤50 标的，减少 `heavy_concurrency=2` 争用）、`instrument(symbol)`、`account_ready(account)`、`subscribe(symbols)`、`unsubscribe(symbols)`。
+- **价格与金额统一用元（`float`）**：行情、K 线、合约、委托、持仓与资产中的所有价格与金额均为以元为单位的 `float`（时间戳仍为微秒 `*_us`、数量为股、费率/偏离为基点 `*_bp`）。100 亿元以内的同一价格在各视图中具有完全相同的浮点值，可以直接比较；策略层不暴露内部整数单位。DTO 包含 `OrderRef(account, cid, order_uid)`、`OrderView`、`PositionView`、`AssetView`、`QuoteView`、`Bar`、`InstrumentView`（涨跌停、最小价位、停牌标记；网关未提供或给出非正最小价位时 `price_tick` 为 `None`，策略须显式处理缺失；模拟盘与离线 broker 同样不补缺省值，测试须用 `set_instrument` 显式配置）。
+- **`BrokerAdapter`**：`live`、`place(account, symbol, side, qty, *, price, cid=None)`、`cancel(ref: OrderRef)`、`open_orders()`（内部分页全量）、`positions(account)`、`asset(account)`、`bars(symbol, period, count, *, dividend_type="none")` / `bars_batch(…)`（批量 ≤50 标的，减少 `heavy_concurrency=2` 争用）、`instrument(symbol, *, fresh=False)`（`fresh=True` 不接受任何缓存）、`account_ready(account)`、`subscribe(symbols)`、`unsubscribe(symbols)`。
   - `place()` 的 `price` 必须按关键字传入（单位元），拒绝 NaN、无穷大、非正数、换算后归零的极小正数以及超过 4 位小数的价格（允许不超过 `1e-7` 元的浮点运算噪声），不静默改价；价格非法时抛出 `OrderRejected("E_INVALID_PARAM", …)`，既不写意图记录也不发送请求。
-  - 异常：`NotLive`、`RiskPausedError`、`OrderRejected`、`OrderOutcomeUnknown`。策略**必须按 `exc.code` 判断处理**；网关与券商返回的 `exc.msg` 原样透传供人工排查，不保证文本格式与数值单位。
+  - 下单与撤单的异常：`NotLive`、`RiskPausedError`、`OrderRejected`、`OrderOutcomeUnknown`、`OrderNotSent`。带错误码的异常**必须按 `exc.code` 判断处理**；网关与券商返回的 `exc.msg` 原样透传供人工排查，不保证文本格式与数值单位。
+  - 容易混淆的三种异常：
+
+    | 异常 | 含义 | 策略应做 |
+    |---|---|---|
+    | `OrderNotSent` | 下单前写本地意图失败，请求没有发出 | 可以回滚自己的意图；只有这一种可以 |
+    | `OrderOutcomeUnknown` | 下单或撤单超时、连接中断，结果不明 | 不得换编号重发，按编号查询确认 |
+    | `QueryFailed`（带 `code`） | 查询失败 | 不得当作空结果；查询成功但没有数据时返回空，不抛异常 |
+
+- **供实盘策略核对用的只读方法**（在 `BrokerAdapter` 中非抽象，自定义 broker 未实现时抛 `NotImplementedError`）：
+
+  | 方法 | 返回 |
+  |---|---|
+  | `query_open_orders(account)` | 本策略在该账户的全部未完成委托，带水位 |
+  | `query_orders_by_cids(account, cids)` | 按编号查询，含终态委托，带水位；不存在的编号不出现。编号须为 1～100 个，否则抛 `ValueError` 且不发请求 |
+  | `has_order_history(account)` | 本策略在该账户是否有过任何委托（含终态） |
+  | `account_snapshot(account)` | 同一时点的资产、持仓、未核销、冻结、交易日、就绪、水位与版本；实盘取自分账快照，只适用于已启用分账的账户 |
+  | `corporate_actions(symbol, *, start_day, end_day)` | 区间内的除权事件（每股现金、送股、转增、配股比例与配股价）；不含除权系数 |
+  | `trading_dates(start_day, end_day)`、`trading_day()` | 升序交易日；当前交易日 |
+  | `session_generation()`、`request_resync()` | 见下文「会话代次与重同步」 |
+
+- **水位**：本策略在该账户的委托事件序号，委托查询与账户快照同源。几次读取的水位相同，说明期间没有委托事件，可以当作同一时点使用；不同则应整轮丢弃重读。不经成交的持仓变更（如公司行为登记）不改变水位，只改变账户快照的 `version`。`OrderQueryResult.watermark` 为 `None` 表示 broker 不提供水位。
+- **会话代次与重同步**：`session_generation()` 返回数据代次 `seq_epoch`、接管标识与轮次，只能比较是否相等，不能比较大小（网关重启后轮次从 1 重新计）。`request_resync()` 立即返回，由宿主重新执行接管核对；完成前下单抛 `NotLive`，完成后接管标识或轮次改变、数据代次不变，并对每个账户回调一次 `on_resync(reason="requested")`。期间的委托回报可能被丢弃，策略应在该回调里重读委托与持仓。携带旧接管代次的下单会被网关拒绝。
+- **K 线时间**：`Bar.ts_us` 是该根 K 线的结束时刻；日线及更长周期取当日 15:00。时间索引无法识别时为 0，分钟线只给出日期时也为 0。
+- **行情的两种时间**：`exch_ts_us` 是交易所时间，行情源未提供时为 `None`；`recv_ts_us` 是接收时间。`ts_us` 含义不变：有交易所时间取交易所时间，否则取接收时间，不能用来判断行情属于哪一天。`pre_close` 为昨收，缺失时为 `None`。
 - **`round_price(price, tick, direction)`**：从 `qgw_strategy.api` 导出，`direction` 必填 `"down"` 或 `"up"`，用于把计算价精确对齐到最小价位（常见做法为买入向下、卖出向上）；价格、最小价位、方向非法或对齐后为 0 / 超出范围时抛 `ValueError`：
 
   ```python
@@ -401,6 +425,18 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
 - **`two_sided_orders`**：策略类属性，默认 `False`；同一标的会同时挂买单和卖单的策略（如网格）应设为 `True`。新启用分账的账户默认 `self_trade=reject_crossable`，允许这类策略双向挂单；设为 `reject_any` 的账户会拒绝其反向委托，新建策略时界面会提示，并可在「分账设置」中修改。
 - **更换标的**：状态目录按策略 ID 保存，更换标的后旧状态仍在。策略应在状态中保存标的代码，启动时发现不一致就报错退出。
 - **`mode: paper` 与 `FakeBroker`**：`paper` 使用独立只读 sid（`can_trade: false`，与实盘 sid 并存）连接真实 Gateway，消费实时行情与有效日历，走完整托管/日志/Web 链路，但交易委托路由至进程内 `PaperBroker`（按 `bid1`/`ask1` 撮合、遵守 T+1 与费用，涨停无卖盘不成交，对外接口为元、内部仍用整数记账）；`FakeBroker` 用于无 QMT 的确定性离线单测。
+  - **两者共同的委托规则**：在途买单占用资金（含费用），在途卖单占用可卖数量，不足时拒绝；撤单成功产生一次 `CANCELLED` 回报（含已成交数量），对终态委托撤单不再产生回报。
+  - **模拟盘换日**：未完成委托当日有效。交易日切换时，旧委托置为 `EXPIRED` 并回报，清除上一日行情，持仓变为可卖，然后才接受新行情。回报与其他回调经同一队列派发，不会与正在执行的回调并发。
+  - **模拟盘与实盘的偏差**：触价即全部成交，不模拟排队与部分成交，结果偏乐观；不按公司行为调整持仓；账本只在内存中，进程重启后清空，因此每次启动的数据代次都不同。
+  - **`FakeBroker` 注入**：数据用 `set_*` 与 `push_quote`，部分成交用 `fill_order(uid, qty=…)`，换日用 `start_trading_day`，重同步用 `complete_resync`；故障用 `fail_next_place` / `fail_next_cancel` / `fail_next_query`、`before_next_query`（在两次读取之间插入动作）、`late_fill`、`revive_order` 与 `inject_error`（风控暂停类错误码）。`asset()` 报告的冻结资金沿用旧口径，不含费用。
+- **适配层兼容性例外**（其余行为与此前相同）：
+  1. 模拟盘委托在交易日切换时过期，上一日行情不再用于撮合；
+  2. 撤单超时或结果不明改抛 `OrderOutcomeUnknown`（原为 `OrderRejected` 或 `NotLive`）；
+  3. 下单前写本地意图失败改抛 `OrderNotSent`（原为 `StateDbError`，现为其 `__cause__`）；
+  4. 模拟盘与离线 broker 不再为缺失的最小价位补 `0.01`；
+  5. 离线 broker 在途占用不足时拒绝委托；
+  6. 实盘既有查询方法（`open_orders`、`positions`、`asset`、`bars`、`bars_batch`、`instrument`）失败时改抛 `QueryFailed`（原为 SDK 的 `GatewayError`）；
+  7. 模拟盘与离线 broker 的撤单会触发 `on_order` 回报（原先没有）。
 - **从旧整数接口升级（对照表与 `sma_cross` 配置迁移）**：
 
   | 位置 | 旧名称 | 新名称（元） |

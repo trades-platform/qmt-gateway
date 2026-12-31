@@ -744,8 +744,12 @@ class StrategyHost:
                 unsubscribe_fn=bridge.broker.unsubscribe,
                 bars_batch_fn=bridge.broker.bars_batch,
                 instrument_fn=bridge.broker.instrument,
+                corporate_actions_fn=bridge.broker.corporate_actions,
+                trading_dates_fn=bridge.broker.trading_dates,
                 trading_day_fn=bridge.broker.trading_day,
+                # Every report, including expiries on a day change, reaches the strategy through the worker queue.
                 on_order_cb=lambda ov: _enqueue(_WorkItem("order", None, (ov.account, 10**12, ov))),
+                on_resync_cb=lambda acc, nseq, rsn: _enqueue(_WorkItem("resync", None, (acc, nseq, rsn))),
             )
             start_snap = await paper_broker.build_start_snapshot(restored=self._restored)
             active_broker = paper_broker
@@ -972,7 +976,7 @@ class StrategyHost:
                                             )
                                         )
                             if paper_broker is not None:
-                                paper_broker.on_trading_day(new_pol.trading_day)
+                                await paper_broker.on_trading_day(new_pol.trading_day)
                             last_session_gen = cur_si.gen
                             resync_evt.clear()
                             last_policy_refresh_mono = time.monotonic()
@@ -1007,7 +1011,7 @@ class StrategyHost:
                         try:
                             ref_pol = await bridge.get_session_policy(with_config=False)
                             if paper_broker is not None:
-                                paper_broker.on_trading_day(ref_pol.trading_day)
+                                await paper_broker.on_trading_day(ref_pol.trading_day)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
