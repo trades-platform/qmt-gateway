@@ -183,7 +183,8 @@ class _Event(msgspec.Struct, kw_only=True):
     pre_close: float
     book_qty: int  # own holding record when the event was found
     unabsorbed: int = 0  # ledger minus ``book_qty`` at that moment
-    # ``deltas[first:last]`` were seen between the previous check and this event: before or after the record date.
+    # ``deltas[first:last]`` were seen between the previous check and this event. The ledger books an event's shares
+    # on its ex-day at the earliest, so only those seen from then on may date from after the record date.
     first: int = 0
     last: int = 0
     new_shares: tuple[int, int] | None = None  # drop: ratio of shares credited per share, None while undetermined
@@ -431,19 +432,14 @@ class ExRightTracker:
             return
         merge = st.events[i]
         total, sellable = _held(snapshot, symbol)
-        worlds = self._worlds(st)
-        known = all(len(w) > i for w in worlds)
-        records = {w[i].record for w in worlds} if known else {merge.book_qty, merge.book_qty + merge.unabsorbed}
-        if known and records == {0} and total == 0:
+        if total == 0 and all(len(w) > i and w[i].record == 0 for w in self._worlds(st)):
             levelled[merge.day] = 0
             return
         if ack is None or ack.day != merge.day or ack.qty is None or ack.qty != total or sellable > total:
             return
         if any(f.symbol == symbol for f in snapshot.frozen):
             return
-        # A merge always leaves fewer shares; an equal number is the old holding typed in before the adjustment.
-        if ack.qty < max(records) if known else ack.qty not in records:
-            levelled[merge.day] = ack.qty
+        levelled[merge.day] = ack.qty
 
     @staticmethod
     def _worlds(st: _Symbol) -> list[list[_Stake]]:
@@ -460,7 +456,8 @@ class ExRightTracker:
                     longer.append(world)
                     continue
                 earlier = st.events[:i]
-                cuts = range(e.first, e.last + (2 if e.unabsorbed else 1))
+                earliest = next((k for k in range(e.first, e.last) if st.deltas[k][0] >= e.day), e.last)
+                cuts = range(earliest, e.last + (2 if e.unabsorbed else 1))
                 for cut in cuts if e.settled is None else [e.last]:
                     if world and cut < world[-1].cut and earlier[-1].settled is None:
                         continue  # record dates are in order
