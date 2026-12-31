@@ -505,6 +505,9 @@ function defaultForFieldSchema(
 ): unknown {
   if (depth > 6) return null;
   const { base, nullable, isComplexUnion } = unwrapFieldSchema(rawSpec, defs);
+  if (base.const !== undefined) {
+    return base.const;
+  }
   if (rawSpec.default !== undefined) {
     return rawSpec.default;
   }
@@ -550,6 +553,31 @@ export function buildDefaultParamsFromSchema(entry: StrategyEntrySchema | undefi
     out[k] = defaultForFieldSchema(k, spec, resolved.defs, secretFields);
   }
   return out;
+}
+
+/** 把 Schema 以 `const` 固定的字段（含嵌套对象内的）改为固定值；`fillMissing` 为 false 时不补上缺少的字段。 */
+export function pinConstFields(
+  params: Record<string, unknown>,
+  entry: StrategyEntrySchema | undefined,
+  fillMissing = true,
+): Record<string, unknown> {
+  const resolved = resolveParamsSchema(entry?.params_schema);
+  const pin = (obj: Record<string, unknown>, props: Record<string, ParamsFieldSchema>): Record<string, unknown> => {
+    let out = obj;
+    for (const [k, spec] of Object.entries(props)) {
+      const { base } = unwrapFieldSchema(spec, resolved.defs);
+      const cur = obj[k];
+      let next = cur;
+      if (base.const !== undefined) {
+        if (cur !== undefined || fillMissing) next = base.const;
+      } else if (base.properties && typeof cur === "object" && cur !== null && !Array.isArray(cur)) {
+        next = pin(cur as Record<string, unknown>, base.properties);
+      }
+      if (next !== cur) out = { ...out, [k]: next };
+    }
+    return out;
+  };
+  return pin(params, resolved.properties);
 }
 
 export function isValueCompatibleWithField(

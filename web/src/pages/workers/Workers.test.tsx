@@ -4,9 +4,12 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiHttpError } from "../../api/client";
+import type { ParamsFieldSchema } from "../../api/strategies";
+import type { AccountView } from "../../api/types";
 import {
   workersApi,
   type SchedulePreview,
+  type WorkerEntry,
   type WorkerRunView,
   type WorkersResp,
   type WorkerTaskView,
@@ -116,8 +119,8 @@ const flush = (ms = 0): Promise<unknown> => act(() => vi.advanceTimersByTimeAsyn
 const text = (dom: MountedDom): string => dom.host.textContent ?? "";
 const input = (dom: MountedDom, label: string): HTMLInputElement => dom.find(`[aria-label="${label}"]`);
 
-async function open(path: string): Promise<MountedDom> {
-  const shell = { hasToken: true, health: null, accounts: [] } as unknown as ShellState;
+async function open(path: string, accounts: AccountView[] = []): Promise<MountedDom> {
+  const shell = { hasToken: true, health: null, accounts } as unknown as ShellState;
   const node: ReactNode = (
     <ShellContext.Provider value={shell}>
       <MemoryRouter initialEntries={[path]}>
@@ -278,6 +281,118 @@ it("日志中的 HTML 按文本显示，日志已清理时给出说明", async (
   expect(logs.mock.calls[0]![1]).toMatchObject({ run_id: "run-1" });
   expect(text(dom)).toContain("日志已被清理");
   await dom.unmount();
+});
+
+describe("网关访问范围", () => {
+  const account = (account_id: string, account_type: AccountView["account_type"]): AccountView => ({
+    account_id, account_type, agent_id: "a1", provider: "htsc", broker_account_mask: "888***01", readiness: "READY",
+  });
+  const ACCOUNTS = [account("stock_a", "STOCK"), account("credit_a", "CREDIT"), account("credit_b", "CREDIT")];
+  const DOWNLOAD = '[aria-label="允许下载历史数据"]';
+
+  function entry(accounts: ParamsFieldSchema = {}, download: ParamsFieldSchema = {}): WorkerEntry {
+    const access: ParamsFieldSchema = {
+      type: "object",
+      required: ["accounts"],
+      properties: {
+        accounts: {
+          title: "账户", type: "array", items: { type: "string" }, minItems: 1, "x-qgw-widget": "account-list", ...accounts,
+        },
+        allow_download: { title: "允许下载历史数据", type: "boolean", default: false, ...download },
+      },
+    };
+    return {
+      title: "巡检", doc: "", max_parallel: 1, tasks: [],
+      params_schema: {
+        $ref: "#/$defs/P",
+        $defs: {
+          P: { type: "object", required: ["gateway_access"], properties: { gateway_access: { $ref: "#/$defs/A" } } },
+          A: access,
+        },
+      },
+    };
+  }
+  const CREDIT_ONLY = entry({ "x-qgw-account-type": "CREDIT" }, { const: false });
+
+  const mockEntry = (spec: WorkerEntry): unknown =>
+    vi.mocked(workersApi.entries).mockResolvedValue({ entries: { "workers.demo:Demo": spec }, errors: {}, env_allowlist: [] });
+  const options = (dom: MountedDom): string[] =>
+    [...dom.find<HTMLSelectElement>('[aria-label="添加 账户"]').options].map((o) => o.value).filter(Boolean);
+
+  async function openCreate(accounts: AccountView[]): Promise<MountedDom> {
+    vi.spyOn(workersApi, "list").mockResolvedValue(resp(null));
+    const dom = await open("/workers", accounts);
+    await dom.click(dom.button("新建服务"));
+    await flush();
+    await dom.change(input(dom, "服务入口"), "workers.demo:Demo");
+    await dom.change(input(dom, "服务标识"), "rates");
+    return dom;
+  }
+
+  it("只限信用账户的服务：新建时从信用账户中选择，不显示下载开关并提交 false", async () => {
+    mockEntry(CREDIT_ONLY);
+    const create = vi.spyOn(workersApi, "create").mockResolvedValue(worker());
+    const dom = await openCreate(ACCOUNTS);
+    expect(dom.host.querySelector(DOWNLOAD)).toBeNull();
+    expect(options(dom)).toEqual(["credit_a", "credit_b"]);
+    expect(dom.find('[aria-label="添加 账户"]').textContent).toContain("credit_a · 888***01 · 信用账户（CREDIT）");
+
+    await dom.submit(dom.find('[role="dialog"] form'));
+    expect(create).not.toHaveBeenCalled();
+    await dom.change(input(dom, "添加 账户"), "credit_a");
+    await dom.change(input(dom, "添加 账户"), "credit_b");
+    expect(options(dom)).toEqual([]);
+    await dom.click(input(dom, "移除 credit_a"));
+    await dom.submit(dom.find('[role="dialog"] form'));
+    expect(create.mock.lastCall![0].params).toEqual({ gateway_access: { accounts: ["credit_b"], allow_download: false } });
+    await dom.unmount();
+  });
+
+  it("没有信用账户时给出提示；没有这些限制的服务仍可选择普通账户并允许下载", async () => {
+    mockEntry(CREDIT_ONLY);
+    let dom = await openCreate([ACCOUNTS[0]!]);
+    expect(text(dom)).toContain("网关中没有可用的信用账户");
+    await dom.unmount();
+
+    mockEntry(entry());
+    const create = vi.spyOn(workersApi, "create").mockResolvedValue(worker());
+    dom = await openCreate(ACCOUNTS);
+    await dom.change(input(dom, "添加 账户"), "stock_a");
+    await dom.click(dom.find(DOWNLOAD));
+    await dom.submit(dom.find('[role="dialog"] form'));
+    expect(create.mock.lastCall![0].params).toEqual({ gateway_access: { accounts: ["stock_a"], allow_download: true } });
+    await dom.unmount();
+  });
+
+  it("编辑时保留不在列表中的账户，可以移除；以前保存的 true 改为 false，JSON 中也不能改回", async () => {
+    mockEntry(CREDIT_ONLY);
+    const saved = worker({ params: { gateway_access: { accounts: ["gone", "credit_a"], allow_download: true } } });
+    vi.spyOn(workersApi, "list").mockResolvedValue(resp(saved));
+    const save = vi.spyOn(workersApi, "saveParams").mockResolvedValue(saved);
+    const dom = await open("/workers/w1?tab=params", ACCOUNTS);
+    const submitted = async (): Promise<unknown> => {
+      await dom.submit(dom.button("保存为新版本").closest("form")!);
+      return save.mock.lastCall![1].params;
+    };
+    expect(dom.host.querySelector(DOWNLOAD)).toBeNull();
+    expect(text(dom)).toContain("不在网关账户列表中");
+    expect(options(dom)).toEqual(["credit_b"]);
+    expect(await submitted()).toEqual({ gateway_access: { accounts: ["gone", "credit_a"], allow_download: false } });
+
+    await dom.click(input(dom, "移除 gone"));
+    expect(await submitted()).toEqual({ gateway_access: { accounts: ["credit_a"], allow_download: false } });
+
+    await dom.click(dom.button("JSON 源码"));
+    const area = dom.find<HTMLTextAreaElement>("textarea");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+        area, '{"gateway_access": {"accounts": ["credit_b"], "allow_download": true}}',
+      );
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(await submitted()).toEqual({ gateway_access: { accounts: ["credit_b"], allow_download: false } });
+    await dom.unmount();
+  });
 });
 
 describe("编辑触发规则", () => {

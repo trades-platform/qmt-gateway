@@ -35,16 +35,30 @@ class Params(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tr
 SecretRef = Annotated[str, msgspec.Meta(extra_json_schema={SECRET_REF_KEY: True})]
 
 
+# Accounts picked from those of the gateway. Add ``x-qgw-account-type`` to offer only one type, see ``GatewayAccess``.
+AccountList = Annotated[
+    tuple[str, ...],
+    msgspec.Meta(
+        title="账户",
+        description="可以读取的账户，至少一个",
+        min_length=1,
+        extra_json_schema={"x-qgw-widget": "account-list", "uniqueItems": True},
+    ),
+]
+
+
 class GatewayAccess(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     """Type of the optional service parameter ``gateway_access``, which lets the service read from the gateway.
 
     It gives read access to ``accounts``, including the orders and trades of all strategies there, and to market data.
     Trading is never possible. The gateway only looks at the configured value, not at a default in the code.
+
+    A service can narrow the form in a subclass: ``{"x-qgw-account-type": "CREDIT"}`` as ``extra_json_schema`` of
+    ``accounts`` offers only such accounts, and ``{"const": False}`` for ``allow_download`` hides the switch and always
+    saves ``false``. Both only affect the form.
     """
 
-    accounts: Annotated[
-        tuple[str, ...], msgspec.Meta(title="账户", description="可以读取的账户标识，至少一个", min_length=1)
-    ]
+    accounts: AccountList
     allow_download: Annotated[
         bool, msgspec.Meta(title="允许下载历史数据", description="可下单时段内始终不能下载")
     ] = False
@@ -422,6 +436,7 @@ class Worker:
 
 
 __all__ = [
+    "AccountList",
     "AccountStatus",
     "AfterEod",
     "Asset",

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { ParamsOwner } from "../../api/workers";
 import { useShell } from "../../shell/context";
-import { validateParamsAgainstSchema } from "../strategies/helpers";
+import { pinConstFields, validateParamsAgainstSchema } from "../strategies/helpers";
 import { ParamsForm } from "../strategies/ParamsForm";
 
 export function ParamsEditor({
@@ -45,6 +45,14 @@ export function ParamsEditor({
   reportRef.current = onInvalid;
   useEffect(() => reportRef.current(invalid), [invalid]);
 
+  // 代码中固定的字段不在表单中显示，已保存的其他值在打开时改正
+  useEffect(() => {
+    const pinned = pinConstFields(value, entrySchema, false);
+    if (pinned !== value) onChange(pinned);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在打开时检查，之后每次修改都会固定
+  }, []);
+  const change = (next: Record<string, unknown>): void => onChange(pinConstFields(next, entrySchema));
+
   return (
     <ParamsForm
       subject={subject}
@@ -53,6 +61,7 @@ export function ParamsEditor({
       rawJsonText={raw}
       mode={mode}
       allowedAccounts={accounts.map((a) => a.account_id)}
+      accountInfos={accounts}
       envPassthrough={envNames}
       isEditMode={isEditMode}
       submitAttempted={submitAttempted}
@@ -60,7 +69,7 @@ export function ParamsEditor({
       onChangeValue={(next, json) => {
         setRaw(json);
         setBadJson(false);
-        onChange(next);
+        change(next);
       }}
       onChangeRawJson={(text) => {
         setRaw(text);
@@ -68,7 +77,7 @@ export function ParamsEditor({
           const parsed: unknown = JSON.parse(text);
           const isObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
           setBadJson(!isObject);
-          if (isObject) onChange(parsed as Record<string, unknown>);
+          if (isObject) change(parsed as Record<string, unknown>);
         } catch {
           setBadJson(true);
         }

@@ -3,6 +3,7 @@
 import { Fragment, useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
 
 import type { ParamsFieldSchema, StrategyEntrySchema } from "../../api/strategies";
+import type { AccountView } from "../../api/types";
 import { Button } from "../../ui/Button";
 import { Tag } from "../../ui/Tag";
 
@@ -40,6 +41,8 @@ export interface ParamsFormProps {
   submitAttempted?: boolean;
   heldSymbols?: readonly HeldSymbol[];
   followedAccount?: FollowedAccount | null;
+  /** 账户的名称与类型，供账户列表控件显示和筛选 */
+  accountInfos?: readonly AccountView[];
   /** 参数属于什么，用于界面文字 */
   subject?: string;
 }
@@ -129,6 +132,8 @@ export interface ParamsFieldsProps {
   /** 所选账户的未分配持仓，供代码控件选择 */
   heldSymbols?: readonly HeldSymbol[];
   followedAccount?: FollowedAccount | null;
+  /** 账户的名称与类型，供账户列表控件显示和筛选 */
+  accountInfos?: readonly AccountView[];
   subject?: string;
 }
 
@@ -153,6 +158,7 @@ export function ParamsFields({
   submitAttempted = false,
   heldSymbols = [],
   followedAccount = null,
+  accountInfos = [],
   subject = "策略",
 }: ParamsFieldsProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
@@ -200,6 +206,8 @@ export function ParamsFields({
     const isRequired = requiredSet.has(key) && !nullable;
     const isSecret = isSecretFieldSchema(key, rawSpec, secretFields);
     const curVal = containerObj[key];
+    // 固定值不需要用户填写；已有的值不同时仍然显示
+    if (base.const !== undefined && (curVal === undefined || curVal === base.const)) return null;
     const isUnsetNull = nullable && (curVal === null || curVal === undefined);
     const hasDefault = rawSpec.default !== undefined;
     const revealed = isEditMode || submitAttempted || touchedPaths.has(path);
@@ -378,6 +386,7 @@ export function ParamsFields({
         invalidItems: new Set(itemErrors.map((e) => e.index)),
         allowedAccounts,
         heldSymbols,
+        accountInfos,
       });
     } else if (!isComplexUnion && base.type === "boolean") {
       control = (
@@ -653,6 +662,7 @@ export function ParamsForm({
   submitAttempted,
   heldSymbols,
   followedAccount,
+  accountInfos,
   subject = "策略",
 }: ParamsFormProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
@@ -760,6 +770,7 @@ export function ParamsForm({
               submitAttempted={submitAttempted}
               heldSymbols={heldSymbols}
               followedAccount={followedAccount}
+              accountInfos={accountInfos}
               subject={subject}
             />
 

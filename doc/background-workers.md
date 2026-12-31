@@ -83,7 +83,7 @@ class DailyReport(Worker):
 
 ### 读取网关数据
 
-服务可以只读访问网关的账户、行情与历史数据，**永远不能交易**。在参数类中加入 `gateway_access` 字段，用户在页面上填写账户后生效：
+服务可以只读访问网关的账户、行情与历史数据，**永远不能交易**。在参数类中加入 `gateway_access` 字段，用户在页面上选择账户后生效：
 
 ```python
 # workers/holdings_demo.py
@@ -129,6 +129,11 @@ class Holdings(Worker):
 - **可下单时段内不能查询 K 线、下载数据或查询板块**，返回 `E_FORBIDDEN`，`reason` 为 `market_hours`，避免占用下单线程。当天是否开市未知时按开市处理。时段取自 `calendar.order_windows`；资产、持仓、合约与下载进度不受限制。
 - 只能读取声明的账户，在这些账户内可以看到全部策略的委托与成交。`accounts` 中有未配置的账户、写了 `can_trade` 等其他字段，保存时返回 `422`。
 - 网关只看页面上保存的参数，不看代码中的默认值；没有填写时，使用 `self.gateway` 会抛出 `RuntimeError`。
+
+服务可以继承 `GatewayAccess` 来收窄表单，两项都只影响页面，不改变校验：
+
+- `accounts: Annotated[AccountList, msgspec.Meta(extra_json_schema={"x-qgw-account-type": "CREDIT"})]`：下拉框只列出信用账户，普通账户为 `STOCK`。
+- `allow_download: Annotated[bool, msgspec.Meta(extra_json_schema={"const": False})] = False`：不显示下载开关，页面始终保存 `false`。`const` 也可用于其他字段。
 
 身份名为 `wk_<服务标识>`，口令每次启动重新生成，进程结束即失效，只经标准输入传给服务。它只能在本机使用：网关须有回环 `tcp://`、`unix://` 或 `npipe://` 北向监听，否则服务为 `FAILED`（`no_local_northbound`）；`ws://` 不算，因为经反向代理的连接看起来也来自本机。名称与已有策略相同时，服务同样为 `FAILED`（`identity_conflict`）。
 
@@ -374,11 +379,11 @@ calendar:
 
 | 参数 | 说明 |
 |---|---|
-| `gateway_access.accounts` | 要巡检的信用账户 |
-| `gateway_access.allow_download` | 不需要，保持关闭 |
+| `gateway_access.accounts` | 要巡检的信用账户，从网关的信用账户中选择 |
+| `gateway_access.allow_download` | 不需要，页面不显示并固定为 `false` |
 | `min_year_rate` | 年利率阈值，小数，0～1，默认 `0.05`（5%） |
 
-使用步骤：在 `/workers` 新建服务并选择该入口，填写账户，启动；再编辑任务「检查合约年利率」，确认触发规则并启用。默认建议为交易日 15:45，可以改成多个定点、周期或日终对账后。该查询不受可下单时段限制。
+使用步骤：在 `/workers` 新建服务并选择该入口，选择账户，启动；再编辑任务「检查合约年利率」，确认触发规则并启用。默认建议为交易日 15:45，可以改成多个定点、周期或日终对账后。该查询不受可下单时段限制。
 
 - 运行结果的数据含 `accounts_checked`、`total_compacts`、`high_rate_count`、`high_rate_compacts`（至多列出 40 笔，日志中是全部）、`unknown_rate_count` 与 `failed_accounts`。
 - 某个账户查询失败或不是信用账户时，其余账户照常检查，本次运行记为失败。
