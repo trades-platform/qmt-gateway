@@ -30,7 +30,7 @@ from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
-from qmt_gateway.core.exchange_calendar import ExchangeCalendar, szse_fetcher
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, szse_fetcher
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -67,7 +67,7 @@ from qmt_gateway.transport.spi import ServerTransport, TransportOptions
 
 log = logging.getLogger("qmt_gateway.app")
 
-# "off" keeps the gateway from asking the exchange for its trading calendar, as in tests.
+# "off" keeps the gateway from asking the exchanges for their trading calendar, as in tests.
 CALENDAR_SYNC_ENV = "QGW_CALENDAR_SYNC"
 
 
@@ -215,7 +215,10 @@ class GatewayApp:
             self.bus = EventBus(self.db, self.repo, clock=self.clock)
             online = str(db_path) != ":memory:" and os.environ.get(CALENDAR_SYNC_ENV) != "off"
             self.exchange_calendar = ExchangeCalendar(
-                self.db, clock=self.clock, fetch=szse_fetcher() if online else None
+                self.db,
+                clock=self.clock,
+                fetch=szse_fetcher() if online else None,
+                backup_fetch=hkex_fetcher() if online else None,
             )
             self.calendar = TradingCalendar(
                 config.calendar, clock=self.clock, alerts=self.alerts, exchange=self.exchange_calendar

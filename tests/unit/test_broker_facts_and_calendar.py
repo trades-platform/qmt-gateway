@@ -22,7 +22,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
-from qmt_gateway.core.exchange_calendar import ExchangeCalendar, parse_month
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, parse_hkex_year, parse_month
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.risk import RiskEngine
@@ -56,7 +56,7 @@ from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.migrate import migrate
 from qmt_gateway.storage.repos import GatewayRepo
-from qmt_gateway.transport.http_json import HttpJsonError
+from qmt_gateway.transport.http_json import HttpJsonError, HttpsJsonClient
 
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 
@@ -877,3 +877,98 @@ async def test_official_calendar_that_cannot_be_stored_never_enters_safe_mode(tm
         assert db.conn.execute(stored).fetchone()[0] == 1
     finally:
         db.close()
+
+
+def _hkex_file(year: int) -> str:
+    """As published: weekdays only, lone carriage returns, notes on top, and Hong Kong's own holidays."""
+    lines = [
+        f"Trading Calendar of Stock Connect (Jan {year} - Dec {year})",
+        "^: Non-trading day in respective markets, see the calendar of SSE & SZSE",
+        "Date,Day of Week,Hong Kong,Shanghai & Shenzhen,Northbound Trading,Southbound Trading",
+    ]
+    for day in (datetime.date(year, 1, 1) + datetime.timedelta(days=i) for i in range(365)):
+        if day.weekday() < 5:
+            shut = f"{day:%m-%d}" in _HOLIDAYS
+            mainland = ("Non-trading Day^" if day.month == 2 else "Holiday") if shut else ""
+            hong_kong = "Holiday" if f"{day:%m-%d}" == "12-25" else ""
+            lines.append(f"{day},{day:%a},{hong_kong},{mainland},{'Closed' if shut or hong_kong else ''},")
+    return "\r".join(lines) + "\r"
+
+
+async def test_hkex_file_is_read_like_the_primary_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+
+    async def exchange(_self: Any, _method: str, path: str, *_a: Any) -> tuple[int, dict[str, str], bytes]:
+        asked.append(path.rsplit("/", 1)[1])
+        if "2028" in path:
+            return 404, {}, b""
+        if "2029" in path:
+            return 503, {}, b""
+        return 200, {}, b"\xef\xbb\xbf" + _hkex_file(2026).encode()
+
+    monkeypatch.setattr(HttpsJsonClient, "_exchange", exchange)
+    fetch = hkex_fetcher()
+    for month in (f"2026-{m:02}" for m in range(1, 13)):
+        assert parse_month(await fetch(month), month) == parse_month(_official_month(month), month), month
+    assert [parse_month(await fetch(month), month) for month in ("2028-01", "2028-02")] == [None, None]
+    assert asked == ["2026-Calendar_csv_e.csv", "2028-Calendar_csv_e.csv"]  # one download per year
+    with pytest.raises(HttpJsonError):
+        await fetch("2029-01")
+
+    for bad in ("", "<html></html>", _hkex_file(2026).replace("Shanghai", "SH"), _hkex_file(2026)[:-3]):
+        with pytest.raises(ValueError):
+            parse_hkex_year(bad)
+
+
+async def test_backup_source_only_fills_what_the_primary_left_missing(tmp_path: Path) -> None:
+    clock, web, backup = FakeClock(), _Exchange(), _Exchange()
+    _beijing(clock, "2026-10-20 09:00")
+    db = Database(tmp_path / "gw.db")
+    try:
+        migrate(db, node_id="1")
+        official = ExchangeCalendar(db, clock=clock, fetch=web, backup_fetch=backup)
+        # The current month comes from the primary source, with a closure the backup knows nothing about.
+        web.months = {"2026-10": _official_month("2026-10", closed=["10-22"]), "2026-01": HttpJsonError("offline")}
+        await _run_sync(official)
+        assert backup.asked == [f"2026-{m:02}" for m in range(1, 13) if m != 10]
+        assert official.is_open("20260217") is False and official.is_open("20261022") is False
+
+        # Nothing is missing now: a failing refresh keeps the closure and does not even ask the backup.
+        backup.asked.clear()
+        web.asked.clear()
+        web.months["2026-10"] = HttpJsonError("offline")
+        await _run_sync(official)
+        assert web.asked == []  # the primary source is only tried again after an hour
+        clock.advance(3600)
+        await _run_sync(official)
+        assert web.asked == ["2026-10"] and backup.asked == [] and official.is_open("20261022") is False
+
+        # A next year that is just not announced is no failure.
+        clock.advance(3600)
+        _beijing(clock, "2026-11-02 08:00")
+        web.months = {"2027-01": {"data": []}}
+        await _run_sync(official)
+        assert backup.asked == [] and official.is_open("20270104") is None
+    finally:
+        db.close()
+
+
+async def test_backup_source_covers_an_unreachable_or_empty_primary(tmp_path: Path) -> None:
+    for i, answer in enumerate((HttpJsonError("offline"), {"data": []})):
+        clock, web, backup = FakeClock(), _Exchange(), _Exchange()
+        _beijing(clock, "2026-12-01 09:00")
+        web.months["2026-12"] = answer
+        backup.months["2027-01"] = {"data": []}
+        db = Database(tmp_path / f"{i}.db")
+        try:
+            migrate(db, node_id="1")
+            official = ExchangeCalendar(db, clock=clock, fetch=web, backup_fetch=backup)
+            await _run_sync(official)
+            assert web.asked == ["2026-12"] and official.settled()
+            assert [official.is_open(d) for d in ("20261001", "20261201", "20270104")] == [False, True, None]
+            clock.advance(3600)
+            web.months.clear()
+            await _run_sync(official)
+            assert official.is_open("20270104") is True
+        finally:
+            db.close()

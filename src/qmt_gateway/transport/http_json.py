@@ -1,4 +1,4 @@
-"""Minimal stdlib asyncio HTTPS/1.1 JSON client for outbound data-source polling.
+"""Minimal stdlib asyncio HTTPS/1.1 client, for JSON and plain text, for outbound data-source polling.
 
 One verified TLS connection per request, no redirects (credentials in headers must never follow one), and a bounded
 response size. Errors carry only the failure category, HTTP status and path: never headers, query or response bodies.
@@ -62,9 +62,26 @@ class HttpsJsonClient:
         query: Mapping[str, str] | None = None,
         body: Any = None,
     ) -> Any:
+        raw = await self._request(method, path, query, body, accept="application/json")
+        try:
+            return json.loads(raw)
+        except (ValueError, RecursionError):
+            raise HttpJsonError(f"{method} {path}: response is not valid JSON") from None
+
+    async def request_text(self, method: str, path: str, *, query: Mapping[str, str] | None = None) -> str:
+        """The UTF-8 response as is, apart from a byte order mark."""
+        raw = await self._request(method, path, query, None, accept="*/*")
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise HttpJsonError(f"{method} {path}: response is not valid UTF-8") from None
+
+    async def _request(
+        self, method: str, path: str, query: Mapping[str, str] | None, body: Any, *, accept: str
+    ) -> bytes:
         try:
             async with asyncio.timeout(self._timeout_s):
-                status, headers, raw = await self._exchange(method, path, query, body)
+                status, headers, raw = await self._exchange(method, path, query, body, accept)
         except TimeoutError:
             raise HttpJsonError(f"{method} {path}: timeout") from None
         except (OSError, EOFError, ValueError, asyncio.LimitOverrunError) as exc:
@@ -75,20 +92,17 @@ class HttpsJsonClient:
                 status=status,
                 retry_after_s=_retry_after(headers.get("retry-after")),
             )
-        try:
-            return json.loads(raw)
-        except (ValueError, RecursionError):
-            raise HttpJsonError(f"{method} {path}: response is not valid JSON") from None
+        return raw
 
     async def _exchange(
-        self, method: str, path: str, query: Mapping[str, str] | None, body: Any
+        self, method: str, path: str, query: Mapping[str, str] | None, body: Any, accept: str
     ) -> tuple[int, dict[str, str], bytes]:
         target = path + ("?" + urlencode(query) if query else "")
         payload = b"" if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
         lines = [
             f"{method} {target} HTTP/1.1",
             f"Host: {self._netloc}",
-            "Accept: application/json",
+            f"Accept: {accept}",
             "Accept-Encoding: identity",
             "Connection: close",
             *(f"{k}: {v}" for k, v in self._headers.items()),
