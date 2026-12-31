@@ -454,7 +454,9 @@ async def test_unknown_order_that_shows_up_is_managed_or_settled() -> None:
     await late.ready()
     late.broker.fail_next_place("timeout_late", after_queries=3)
     await late.buy()
-    assert [(await late.round()).ready for _ in range(3)] == [False, False, True]
+    # The symbol was cleared while the outcome was unknown, which includes this order once it is found.
+    assert [(await late.round()).ready for _ in range(4)] == [False, False, False, True]
+    assert late.order_of("t-1-1").state == "CANCELLED"
     assert late.broker.sent == ["t-1-1"]
 
 
@@ -775,6 +777,19 @@ async def test_after_a_protective_cancel_both_sides_wait_for_every_order_to_end(
         rig.broker.fail_next_cancel("timeout_lost")
         await rig.desk.cancel(replaced)
         await rig.ready()
+
+
+async def test_order_found_after_a_protective_cancel_is_cancelled_too() -> None:
+    rig = _Rig(1000)
+    await rig.ready()
+    rig.broker.fail_next_place("timeout_accepted")
+    await rig.buy()
+    await rig.desk.cancel_all()  # nothing known to cancel yet
+    r = await rig.round()
+    assert not r.ready and (await rig.sell()).cid is None
+    assert rig.order_of("t-1-1").state == "CANCELLED"
+    await rig.ready()
+    assert (await rig.sell()).cid is not None
 
 
 async def test_reconnect_clears_open_orders_before_new_ones() -> None:

@@ -494,7 +494,8 @@ class Desk:
             else:
                 book.gen = r.gen
         if book.clearing:
-            if any(it.state == "cancelling" for it in self._intents.orders):
+            # "working": its id was not known yet when everything was pulled.
+            if any(it.state in ("working", "cancelling") for it in self._intents.orders):
                 waits.append("cancelled orders have not all ended yet")
             else:
                 book.clearing = False
