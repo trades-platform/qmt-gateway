@@ -67,7 +67,7 @@ class DailyReport(Worker):
 - `times("09:00", "15:10")`：一天中的多个时刻。
 - `every(300, windows=["09:30-11:30"])`：每 300 秒，从时段起点推算，两端都包含；省略时段表示全天。
 - 两者都可加 `days="trading"`（仅交易日）或 `"closed"`（仅休市日），以及 `weekdays=[1, 5]` 或 `month_days=[1, -1]`，后两者不能同时使用。
-- `after_eod()`：交易日的日终对账完成，且至少一个账户对账成功后触发，每天最多一次。`run.slot` 为当天零点，`run.failed_accounts` 是没有对账成功的账户，由任务决定如何处理。全部账户失败、当天是否开市未知，或网关在对账时间之后才启动而没有执行对账时，不触发。
+- `after_eod()`：交易日的日终对账完成，且至少一个账户对账成功后触发，每天最多一次。`run.slot` 为当天零点，`run.failed_accounts` 是没有对账成功的账户，由任务决定如何处理。全部账户失败、当天休市，或网关在对账时间之后才启动而没有执行对账时，不触发。
 
 ### `run.slot`：该处理哪一天的数据
 
@@ -245,7 +245,7 @@ echo '{"entry": "workers.report_demo:DailyReport", "params": {"keep": 7}}' | uv 
 | `missed` | 网关没有运行而错过 |
 | `busy`、`already_queued`、`parallel_limit` | 上次未完成；已有等待项；并行数已满 |
 | `superseded` | 被新的时刻或手动运行取代 |
-| `calendar_unknown` | 到截止时间仍不知道当天是否开市 |
+| `calendar_unknown` | 截止时间落在启动后等待首次日历同步的期间，仍不知道当天是否开市 |
 | `service_unavailable`、`service_failed` | 服务未就绪；服务为 `FAILED` |
 | `dispatch_timeout`、`not_dispatched` | 服务没有在限期内开始；网关没有在截止时间前派发（例如记录暂时写不进去） |
 | `rule_changed`、`task_disabled`、`sched_paused`、`task_missing` | 规则已修改；任务已停用；定时已暂停；代码中已没有该任务 |
@@ -256,16 +256,21 @@ echo '{"entry": "workers.report_demo:DailyReport", "params": {"keep": 7}}' | uv 
 
 同一天内连续、原因相同且没有经过等待的跳过合并为一条，带次数与最近时刻。每个任务保留最近 2000 条且不超过 30 天，最近一次成功与失败始终保留。
 
-## 8. 休市日维护
+## 8. 交易日历
 
-`days="trading"` 与 `"closed"` 依赖交易日历。周末按休市处理，工作日以 `calendar.closed_days` 和 `open_days` 为准，没有写明的向券商查询。查询只能确认已经开市的日子，因此**节假日如果没有写入 `closed_days`，当天会一直未知**：任务不会执行，每个时刻在截止时间记为 `calendar_unknown`，并告警一次。
+`days="trading"` 与 `"closed"` 依赖交易日历。日历自动维护，不需要配置，也不需要每年更新。按以下顺序判断：
 
-每年交易所公布休市安排后，把次年的休市日写入配置并重启网关：
+1. 周末休市。
+2. 深交所官网公布的日历（沪深北休市安排相同），同步后保存在网关数据库中，重启和断网时仍可用。
+3. 所在月份没有同步过时，向券商查询当天。查询只能确认已经开市的日子，因此节假日会一直未知。
 
-```yaml
-calendar:
-  closed_days: ["20270101"]
-```
+网关启动后先读取当月，再补齐当年；11 月起同时读取次年，未公布则次日再试。每天 06:00 重新读取当月，以跟上临时休市。内容不完整或明显不合理时不采用，保留已有日历。失败后每小时重试，当月也没有时每 5 分钟重试。同步需要网关主机能直接访问 `https://www.szse.cn`（不支持代理）；不能访问时退回第 3 步。环境变量 `QGW_CALENDAR_SYNC=off` 可关闭同步。
+
+**到点时仍不知道是否开市，按交易日处理**：`"trading"` 的任务照常执行，`"closed"` 的不执行，两者不会同时执行，日志中有一条说明；页面与预览仍显示未知。日终对账后的任务同样如此。网关刚启动时最多等待首次同步 30 秒，期间到点的任务显示为等待交易日历。因此有外部影响的任务（如推送）须能承受在节假日多执行一次。
+
+这一放宽只针对后台任务。日历未知时，共享账户或启用了 `session_guard` 的下单仍会被拒绝，账日不推进，策略也不自动恢复。
+
+> **升级**：配置项 `calendar.closed_days` 与 `calendar.open_days` 已移除。升级前须从 `gateway.yaml` 中删除，否则网关会因未知字段拒绝启动。
 
 手动运行不受日历限制。
 
@@ -297,7 +302,7 @@ calendar:
 | `WORKER_FAILED` | CRITICAL | 进入 `FAILED` | 按原因修正参数、环境变量或代码，然后启动 |
 | `WORKER_UNHEALTHY` | ERROR | 连续 60 秒 `UNHEALTHY` | 自报异常查外部依赖；无响应查是否有阻塞调用 |
 | `WORKER_TASK_FAILED` | ERROR | 某时刻最后一次尝试失败，或重试没能开始 | 查看该次运行的日志；持续失败每 24 小时至多再告警一次 |
-| `WORKER_TASK_SKIPPED` | WARNING | 定点时刻被跳过，或日历未知；每个任务每天至多一次 | 按原因调整时刻、截止时间或休市日 |
+| `WORKER_TASK_SKIPPED` | WARNING | 定点时刻被跳过，或日历未知；每个任务每天至多一次 | 按原因调整时刻或截止时间 |
 | `WORKER_TASK_MISSING` | WARNING | 代码中已没有该任务 | 确认是有意删除；配置与历史保留 |
 | `WORKER_STORE_FAILED` | ERROR | 记录写不进数据库，或数据表不可用 | 检查磁盘空间与数据库；60 秒后自动重试，已完成的结果会补写 |
 | `WORKER_RECOVERED` | INFO | 前述失败或异常恢复 | 无需处理；不受 Webhook 级别与冷却限制 |

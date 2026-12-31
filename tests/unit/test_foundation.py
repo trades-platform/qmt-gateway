@@ -558,8 +558,6 @@ risk:
 calendar:
   order_windows: ["09:15-11:30", "13:00-15:00"]
   no_cancel_windows: ["09:20-09:25", "14:57-15:00"]
-  closed_days: ["20261001"]
-  open_days: ["20261009"]
 strategy_runner:
   enabled: true
   state_root: "{(tmp_path / 'state').as_posix()}"
@@ -580,7 +578,6 @@ northbound:
     assert cfg.strategy_runner.enabled is True
     assert cfg.risk.session_guard == "enforce"
     assert cfg.risk.self_trade.mode == "reject_any"
-    assert cfg.calendar.closed_days == ["20261001"]
     assert any("supersecretkey12345" in s for s in cfg.secret_values())
 
     # Bare YAML `off` (parsed as False by PyYAML) MUST be rejected!

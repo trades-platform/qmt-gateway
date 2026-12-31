@@ -72,7 +72,7 @@ export function SchedulePreviewPanel({
           {preview.upcoming.map((f) => (
             <span key={f.slot_us} className="mono">
               {timeText(f.slot_us, tz)}
-              {!f.confirmed && <Tag tone="warn" title="当天是否开市未知，到时按交易日历决定">待确认</Tag>}
+              {!f.confirmed && <Tag tone="warn" title="当天是否开市未知；到时仍未知则按交易日处理">待确认</Tag>}
             </span>
           ))}
         </div>

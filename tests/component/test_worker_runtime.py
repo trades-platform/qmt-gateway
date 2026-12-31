@@ -1577,6 +1577,7 @@ async def test_service_connects_over_loopback_and_again_after_a_crash(tmp_path: 
 # ---------------------------------------------------------------------- End-of-day reconciliation
 
 
+@pytest.mark.trading_days("20261202")
 async def test_reconciliation_starts_tasks_only_if_an_account_was_reconciled_on_a_trading_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1586,7 +1587,6 @@ async def test_reconciliation_starts_tasks_only_if_an_account_was_reconciled_on_
         "accounts:\n"
         "  a: {agent_id: ag, broker_account_id: '1', account_type: STOCK}\n"
         "  b: {agent_id: ag, broker_account_id: '2', account_type: STOCK}\n"
-        "calendar: {open_days: ['20261202']}\n"
     )
     offline, stale, ok = AccountReadiness.OFFLINE, "STALE", "OK"
     for i, (day, outcome, told) in enumerate(
@@ -1597,7 +1597,7 @@ async def test_reconciliation_starts_tasks_only_if_an_account_was_reconciled_on_
             (2, {"a": ok, "b": stale}, ["b"]),
             (2, {"a": RuntimeError("lost"), "b": ok}, ["a"]),
             (2, {"a": offline, "b": ok}, ["a"]),
-            (3, {"a": ok, "b": ok}, None),  # the calendar does not know this Thursday
+            (3, {"a": ok, "b": ok}, []),  # unknown, which counts as a trading day
         )
     ):
         path = tmp_path / str(i)
@@ -1635,10 +1635,11 @@ async def test_reconciliation_starts_tasks_only_if_an_account_was_reconciled_on_
             await app.stop()
 
 
+@pytest.mark.trading_days("20261202")
 async def test_gateway_started_after_the_reconciliation_time_starts_nothing_that_day(tmp_path: Path) -> None:
     clock = FakeClock()
     clock.set_dt(datetime.datetime(2026, 12, 2, 16, 0))
-    app = GatewayApp(_gateway_config(tmp_path, extra="calendar: {open_days: ['20261202']}\n"), clock=clock)
+    app = GatewayApp(_gateway_config(tmp_path), clock=clock)
     try:
         _seed_eod_task(app)
         for _ in range(5):

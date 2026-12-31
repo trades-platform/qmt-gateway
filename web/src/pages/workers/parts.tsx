@@ -25,12 +25,6 @@ export function Notices(): ReactNode {
         </div>
       )}
       {blocked && <div className="banner banner-warn">{blocked}</div>}
-      {data?.calendar.closed_days_missing && (
-        <div className="banner banner-warn">
-          {data.calendar.day.slice(0, 4)} 年未配置休市日，节假日当天依赖日历的任务不会执行。请补充{" "}
-          <code className="mono">calendar.closed_days</code> 并重启网关。
-        </div>
-      )}
     </>
   );
 }

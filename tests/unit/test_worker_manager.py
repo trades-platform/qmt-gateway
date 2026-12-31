@@ -12,9 +12,8 @@ from typing import Any
 import pytest
 
 from qmt_gateway.clock import FakeClock
-from qmt_gateway.config import CalendarConfig, load_config_text, resolve_worker_runner
+from qmt_gateway.config import load_config_text, resolve_worker_runner
 from qmt_gateway.core.alerts import AlertSink
-from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.worker_identity import WorkerIdentities
 from qmt_gateway.core.worker_manager import WorkerManager
 from qmt_gateway.core.worker_pipe import LaunchSpec, ProcEvents
@@ -74,7 +73,7 @@ class FakeService:
 class Env:
     """One service ``w1`` whose code declares the tasks it was seeded with."""
 
-    def __init__(self, tmp: Path, *, closed_days: tuple[str, ...] = (), calendar_known: bool = True) -> None:
+    def __init__(self, tmp: Path, *, trading_day: bool | None = True) -> None:
         self.cfg = load_config_text(
             f'node_id: "1"\ndatabase: {{path: "{(tmp / "gw.db").as_posix()}"}}\n'
             "worker_runner: {crash_loop: {max_crashes: 2, window_s: 300}}\n"
@@ -84,8 +83,8 @@ class Env:
         self.clock = FakeClock()
         self.db = Database(tmp / "gw.db")
         migrate(self.db, node_id="1")
-        calendar = TradingCalendar(CalendarConfig(closed_days=list(closed_days)), clock=self.clock)
-        self.is_trading_day = calendar.is_trading_day if not calendar_known else lambda _day: True
+        self.trading_day = trading_day
+        self.calendar_settled = True
         self.alerts = AlertSink(clock=self.clock)
         self.app_redactor = SecretRedactor(())
         self.nb_url: str | None = "tcp://127.0.0.1:7201"
@@ -138,7 +137,8 @@ class Env:
             self.alerts,
             self.app_redactor,
             runner=resolve_worker_runner(self.cfg),
-            is_trading_day=self.is_trading_day,
+            is_trading_day=lambda _day: self.trading_day,
+            calendar_settled=lambda: self.calendar_settled,
             clock=self.clock,
             launcher=self,
             identities=self.identities,
@@ -680,25 +680,38 @@ async def test_clock_set_back_does_not_repeat_a_time(env: Env) -> None:
     assert env.summary() == [("09:00", "SUCCEEDED", None), ("09:02", "RUNNING", None)]
 
 
-def test_holiday_missing_from_the_configuration(tmp_path: Path) -> None:
-    for closed, records in (((), 2), (("20270101",), 0)):
-        path = tmp_path / str(records)
+def test_unknown_day_counts_as_a_trading_day_once_the_first_sync_is_over(tmp_path: Path) -> None:
+    for trading, ran in ((None, "on"), (True, "on"), (False, "off")):
+        path = tmp_path / str(trading)
         path.mkdir()
-        env = Env(path, closed_days=closed, calendar_known=False)
+        env = Env(path, trading_day=trading)
+        env.calendar_settled = False
         env.clock.set_now_us(env.at("2027-01-01 08:50"))
-        env.seed(a={"triggers": [fixed("09:00", "15:10", days="trading")]})
+        env.seed(on={"triggers": [fixed("09:00", days="trading")]}, off={"triggers": [fixed("09:00", days="closed")]})
         env.boot()
-        env.to("2027-01-01 09:05")
-        view = env.mgr.view("w1").tasks[0]
-        assert view.waiting_calendar_until_us == (None if closed else env.at("2027-01-01 09:10"))
-        assert view.queued is None and env.runs() == []
         assert env.mgr.needs_calendar()
-        env.to("2027-01-01 23:00", 30)
-        assert sum(r.skip_count for r in env.runs()) == records
-        assert {r.reason for r in env.runs()} <= {"calendar_unknown"}
-        assert env.sent("run") == []
-        assert env.codes() == (["WORKER_TASK_SKIPPED"] if records else [])
+        env.to("2027-01-01 09:00")
+        env.wait(5)
+        if trading is None:
+            assert env.mgr.store.runs("w1") == []
+            assert [t.waiting_calendar_until_us for t in env.mgr.view("w1").tasks] == [env.at("2027-01-01 09:10")] * 2
+        env.calendar_settled = True
+        env.wait(5)
+        assert [(r.task, env.hhmm(r.slot_us)) for r in env.mgr.store.runs("w1")] == [(ran, "09:00")], trading
+        assert env.codes() == []
+        # What the user sees stays honest.
+        assert env.mgr.overview()["calendar"] == {"day": "20270101", "trading_day": trading}
+        assert {t.next_confirmed for t in env.mgr.view("w1").tasks if t.next_fire_us} == {trading is not None}
         env.db.close()
+
+
+def test_next_time_follows_a_changed_calendar(env: Env) -> None:
+    env.seed(a={"triggers": [fixed("09:00", days="closed")]})
+    env.boot()
+    assert env.mgr.view("w1").tasks[0].next_fire_us is None
+    env.trading_day = False
+    env.mgr.on_calendar_changed()
+    assert env.mgr.view("w1").tasks[0].next_fire_us == env.at("09:00")
 
 
 async def test_changed_rules_drop_what_waits_and_leave_what_runs(env: Env) -> None:
@@ -879,16 +892,16 @@ def test_runs_once_a_day_after_the_reconciliation_next_to_a_fixed_time_at_midnig
 
 
 async def test_reconciliation_that_starts_nothing(tmp_path: Path) -> None:
-    for i, (day, known, ok, settings) in enumerate(
+    for i, (day, trading, ok, settings) in enumerate(
         (
             ("20261202", True, [], {}),  # no account was reconciled
-            ("20270101", False, ["acc"], {}),  # a weekday the calendar does not know
+            ("20270101", False, ["acc"], {}),  # a holiday
             ("20261202", True, ["acc"], {"enabled": False}),
         )
     ):
         path = tmp_path / str(i)
         path.mkdir()
-        env = Env(path, calendar_known=known)
+        env = Env(path, trading_day=trading)
         env.clock.set_now_us(env.at(f"{day[:4]}-{day[4:6]}-{day[6:]} 15:42"))
         env.seed(a={"triggers": [EOD]})
         env.boot()

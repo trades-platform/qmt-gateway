@@ -5,9 +5,13 @@ overnight unproven_qty retention across reload & rollover, and three-state Tradi
 
 from __future__ import annotations
 
+import asyncio
 import datetime
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import CalendarConfig, load_config_text
@@ -18,6 +22,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar, parse_month
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.reconciler import Reconciler
 from qmt_gateway.core.risk import RiskEngine
@@ -51,6 +56,7 @@ from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.migrate import migrate
 from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.transport.http_json import HttpJsonError
 
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 
@@ -468,10 +474,10 @@ def test_overnight_unproven_qty_preserved_across_reload_and_rollover(tmp_path: P
         db.close()
 
 
-# ---- 5. Three-state TradingCalendar: empty response NOT cached, overrides win, left-closed right-open windows ----
+# ---- 5. Three-state TradingCalendar: empty response NOT cached, left-closed right-open windows ----
 
 
-async def test_trading_calendar_three_state_overrides_and_windows() -> None:
+async def test_trading_calendar_three_state_and_windows() -> None:
     # 2026-12-22 is a Tuesday
     tue_open = datetime.datetime(2026, 12, 22, 9, 15, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
     clock = FakeClock(now_us=int(tue_open.timestamp() * 1_000_000))
@@ -493,8 +499,6 @@ async def test_trading_calendar_three_state_overrides_and_windows() -> None:
         CalendarConfig(
             order_windows=["09:15-11:30", "13:00-15:00"],
             no_cancel_windows=["09:20-09:25", "14:57-15:00"],
-            closed_days=["20261223"],
-            open_days=["20261226"],  # Saturday overridden to OPEN!
         ),
         clock=clock,
         alerts=alerts,
@@ -502,10 +506,7 @@ async def test_trading_calendar_three_state_overrides_and_windows() -> None:
         source_selector=lambda: "htsc-01",
     )
 
-    # Overrides always win (even Saturday in open_days and Wednesday in closed_days)
-    assert cal.is_trading_day("20261226") is True
-    assert cal.is_trading_day("20261223") is False
-    assert cal.is_trading_day("20261227") is False  # Sunday without override
+    assert cal.is_trading_day("20261227") is False  # Sunday
 
     # Initially unknown on Tuesday -> fail-closed
     assert cal.is_trading_day("20261222") is None
@@ -672,3 +673,207 @@ async def test_calendar_unknown_alerts_once_per_day_and_silent_when_guard_off() 
         clock.advance(60.0)
     cal_alerts = [a for a in alerts.recent(50) if a.code == "CALENDAR_UNKNOWN"]
     assert len(cal_alerts) == 1
+
+
+# ---- 7. Official calendar synced from the exchange, cached in ``meta`` ----
+
+_HOLIDAYS = {"01-01", "02-16", "02-17", "02-18", "02-19", "02-20", "05-01"} | {f"10-0{d}" for d in range(1, 8)}
+
+
+def _official_month(month: str, *, closed: Iterable[str] = ()) -> dict[str, Any]:
+    first = datetime.date.fromisoformat(f"{month}-01")
+    days = [first + datetime.timedelta(days=i) for i in range(31)]
+    shut = _HOLIDAYS | set(closed)
+    return {
+        "data": [
+            {"jyrq": d.isoformat(), "jybz": "0" if d.weekday() >= 5 or f"{d:%m-%d}" in shut else "1"}
+            for d in days
+            if d.month == first.month
+        ]
+    }
+
+
+class _Exchange:
+    """The exchange's website; ``months`` overrides single answers, an exception is raised instead."""
+
+    def __init__(self) -> None:
+        self.months: dict[str, Any] = {}
+        self.asked: list[str] = []
+
+    async def __call__(self, month: str) -> Any:
+        self.asked.append(month)
+        answer = self.months.get(month, _official_month(month))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+async def _run_sync(cal: ExchangeCalendar) -> None:
+    cal.tick()
+    if cal._task is not None:
+        await cal._task
+
+
+def _beijing(clock: FakeClock, text: str) -> None:
+    clock.set_dt(datetime.datetime.strptime(text, "%Y-%m-%d %H:%M"))
+
+
+async def test_official_calendar_is_synced_cached_and_refreshed_every_morning(tmp_path: Path) -> None:
+    clock, web = FakeClock(), _Exchange()
+    _beijing(clock, "2026-10-20 09:00")
+    db = Database(tmp_path / "gw.db")
+    try:
+        migrate(db, node_id="1")
+        official = ExchangeCalendar(db, clock=clock, fetch=web)
+        changes: list[bool | None] = []
+        official.on_change = lambda: changes.append(official.is_open("20261001"))
+        assert official.is_open("20261020") is None and not official.settled()
+        await _run_sync(official)
+        assert web.asked == ["2026-10", *(f"2026-{m:02}" for m in range(1, 13) if m != 10)]
+        assert official.settled() and changes == [False, False]
+        await _run_sync(official)
+        assert len(web.asked) == 12  # nothing is due
+
+        # The broker is not asked about a covered day, not even one it would call a trading day.
+        cal = TradingCalendar(CalendarConfig(), clock=clock, exchange=official)
+        cal._confirmed_trading_days.add("20261001")
+        assert [cal.is_trading_day(d) for d in ("20261001", "20261010", "20261020")] == [False, False, True]
+
+        # A short-notice closure arrives with the refresh at 06:00, which reads just the current month.
+        web.asked.clear()
+        web.months["2026-10"] = _official_month("2026-10", closed=["10-22"])
+        _beijing(clock, "2026-10-21 05:59")
+        await _run_sync(official)
+        assert web.asked == [] and official.is_open("20261022") is True
+        _beijing(clock, "2026-10-21 06:00")
+        await _run_sync(official)
+        assert web.asked == ["2026-10"] and official.is_open("20261022") is False
+
+        # From November on the next year is looked for daily until it is announced.
+        web.months["2027-01"] = {"data": []}
+        for day, known in (("2026-11-02", None), ("2026-11-03", False)):
+            web.asked.clear()
+            _beijing(clock, f"{day} 08:00")
+            await _run_sync(official)
+            assert web.asked[:2] == ["2026-11", "2027-01"] and official.is_open("20270101") is known
+            web.months["2027-01"] = _official_month("2027-01")
+
+        # A restart without network has everything.
+        offline = ExchangeCalendar(db, clock=clock, fetch=None)
+        assert offline.settled()
+        assert [offline.is_open(d) for d in ("20261022", "20270101", "20270104", "20280103")] == [
+            False, False, True, None,
+        ]  # fmt: skip
+    finally:
+        db.close()
+
+
+async def test_implausible_official_data_is_refused_and_the_cache_kept(tmp_path: Path) -> None:
+    def every_weekday_open(month: str) -> dict[str, Any]:
+        rows = _official_month(month)["data"]
+        return {"data": [r | {"jybz": str(int(datetime.date.fromisoformat(r["jyrq"]).weekday() < 5))} for r in rows]}
+
+    good = _official_month("2026-10")["data"]
+    for bad in (
+        "<html>",
+        {"data": None},
+        every_weekday_open("2026-10"),
+        {"data": [r | {"jybz": "0"} for r in good]},
+        {"data": [r | {"jybz": "1"} for r in good]},
+        {"data": good[:-3]},
+        {"data": [*good, good[0]]},
+        {"data": _official_month("2026-12")["data"]},
+        {"data": [good[0] | {"jybz": 1}, *good[1:]]},
+    ):
+        with pytest.raises(ValueError):
+            parse_month(bad, "2026-10")
+    assert parse_month({"data": [r for r in good if r["jyrq"] != "2026-10-04"]}, "2026-10")  # just a Sunday
+
+    clock, web = FakeClock(), _Exchange()
+    _beijing(clock, "2026-10-20 09:00")
+    db = Database(tmp_path / "gw.db")
+    try:
+        migrate(db, node_id="1")
+        # Each of these months looks fine alone, but a year without the Spring Festival is not the real calendar.
+        web.months["2026-02"] = every_weekday_open("2026-02")
+        official = ExchangeCalendar(db, clock=clock, fetch=web)
+        await _run_sync(official)
+        assert official.is_open("20261020") is True and official.is_open("20260217") is None
+
+        web.months = {"2026-10": {"data": []}}
+        clock.advance(3600)
+        await _run_sync(official)
+        assert official.is_open("20261020") is True
+        web.months.clear()
+        clock.advance(3600)
+        await _run_sync(official)
+        assert official.is_open("20260217") is False
+    finally:
+        db.close()
+
+
+async def test_unreachable_exchange_falls_back_to_the_broker_and_unknown_still_blocks_orders(tmp_path: Path) -> None:
+    clock, web = FakeClock(), _Exchange()
+    _beijing(clock, "2026-10-20 10:00")
+    web.months["2026-10"] = HttpJsonError("offline")
+    answers: list[list[str]] = [[], ["20261019", "20261020"]]
+    spawned: list[Any] = []
+
+    async def broker(_a: str, _m: str, _p: dict[str, Any], *, timeout_s: float | None = None) -> dict[str, Any]:
+        return {"dates": answers.pop(0)}
+
+    db = Database(tmp_path / "gw.db")
+    try:
+        migrate(db, node_id="1")
+        official = ExchangeCalendar(db, clock=clock, fetch=web)
+        cal = TradingCalendar(
+            CalendarConfig(), clock=clock, rpc_caller=broker, source_selector=lambda: "a",
+            spawn=lambda coro, _name: spawned.append(coro), exchange=official,
+        )  # fmt: skip
+        official.tick()
+        cal.tick()
+        assert spawned == []  # the first sync is still running
+        await _run_sync(official)
+        cal.tick()
+        await spawned.pop()
+        assert cal.is_trading_day() is None and cal.can_place_order()[0] is False
+        clock.advance(61)
+        cal.tick()
+        await spawned.pop()
+        assert cal.is_trading_day() is True and cal.can_place_order()[0] is True
+
+        # A hanging first request holds nothing up for more than 30 seconds.
+        async def hang(_month: str) -> Any:
+            await asyncio.Event().wait()
+
+        slow = ExchangeCalendar(db, clock=clock, fetch=hang)
+        slow.tick()
+        clock.advance(29)
+        assert not slow.settled()
+        clock.advance(1)
+        assert slow.settled()
+        await slow.shutdown()
+    finally:
+        db.close()
+
+
+async def test_official_calendar_that_cannot_be_stored_never_enters_safe_mode(tmp_path: Path) -> None:
+    clock, web = FakeClock(), _Exchange()
+    _beijing(clock, "2026-10-20 10:00")
+    safe_mode: list[str] = []
+    db = Database(tmp_path / "gw.db", on_safe_mode=safe_mode.append)
+    try:
+        migrate(db, node_id="1")
+        db.conn.execute("CREATE TRIGGER full BEFORE INSERT ON meta BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        official = ExchangeCalendar(db, clock=clock, fetch=web)
+        await _run_sync(official)
+        assert official.is_open("20261020") is True
+        assert safe_mode == [] and not db.safe_mode and not db.in_tx
+        stored = "SELECT COUNT(*) FROM meta WHERE key = 'trading_calendar'"
+        assert db.conn.execute(stored).fetchone()[0] == 0
+        db.conn.execute("DROP TRIGGER full")
+        clock.advance(61)
+        official.tick()
+        assert db.conn.execute(stored).fetchone()[0] == 1
+    finally:
+        db.close()

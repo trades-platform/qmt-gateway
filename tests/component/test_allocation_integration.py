@@ -50,6 +50,8 @@ from qmt_gateway.web.views import WORKBENCH_CALLER, WORKBENCH_STRATEGY_ID, LoopS
 from tests.helpers.b_series_kit import FakeLink as _FakeLink
 from tests.helpers.b_series_kit import clock_at as _clock_at
 
+pytestmark = pytest.mark.trading_days("20261222", "20261223")
+
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 
 
@@ -65,7 +67,6 @@ def _yaml(db_path: Path, backup_dir: Path | None = None, *, extra: str = "") -> 
         "accounts:\n"
         '  acc_shared: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_excl:   {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222", "20261223"]\n'
         f"{extra}"
     )
 

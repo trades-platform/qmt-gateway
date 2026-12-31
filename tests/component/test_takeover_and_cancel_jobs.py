@@ -53,6 +53,8 @@ from qmt_gateway.storage.db import UnitOfWork
 from tests.helpers.b_series_kit import FakeLink as _FakeLink
 from tests.helpers.b_series_kit import clock_at as _clock_at
 
+pytestmark = pytest.mark.trading_days("20261222", "20261223")
+
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 
 
@@ -69,7 +71,6 @@ def _yaml(db_path: Path, backup_dir: Path, *, extra: str = "") -> str:
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_b: {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222", "20261223"]\n'
         "strategy_runner:\n"
         "  takeover_timeout_s: 60\n"
         "  cancel_job_per_sec: 20\n"

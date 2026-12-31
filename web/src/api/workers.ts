@@ -116,7 +116,7 @@ export interface WorkersResp {
   restore_pending: boolean;
   now_us: number;
   timezone: string;
-  calendar: { day: string; trading_day: boolean | null; closed_days_missing: boolean };
+  calendar: { day: string; trading_day: boolean | null };
   items: WorkerView[];
 }
 

@@ -261,7 +261,7 @@ Non-trading jobs such as data sync, reports, and backups run as separate residen
 
 - A service may read accounts, market data and history from the Gateway through `self.gateway` (read-only, declared per account; it can never trade). `workers/credit_rate_watch.py` uses it to report credit contracts whose annual rate exceeds a threshold (5% by default), for now as `WARNING` log lines.
 - Writing a service, scheduling rules, configuration, alerts, and the full API: [doc/background-workers.md](doc/background-workers.md).
-- Tasks limited to trading days need this year's holidays in `calendar.closed_days`; otherwise they do not run on days whose status is unknown.
+- The trading calendar maintains itself: it is synced from the Shenzhen Stock Exchange website, cached in the database, and backed by a broker query. While a weekday is still unknown, tasks limited to trading days run, whereas guarded orders stay blocked. **Upgrading:** remove `calendar.closed_days` and `calendar.open_days` from `gateway.yaml` first; they no longer exist and are rejected as unknown fields.
 
 ### Windows Zero-NSSM Resident Deployment & Host Baseline
 
