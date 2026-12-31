@@ -16,6 +16,9 @@ from qgw_strategy.api import Side
 from strategies._common.ticks import LOT, floor_lot, order_ticks
 
 MICRO = 1_000_000
+# Each partly filled order leaves the coordinate up to one micro-rung short of the exact fraction. This much more
+# distance is assumed when converting back to shares, so that a remainder of exactly one lot still counts as one.
+_ROUNDING = 50
 
 
 class Binding(msgspec.Struct, frozen=True, kw_only=True):
@@ -70,6 +73,11 @@ class Ladder:
         """Shares of one rung. Depends on the line only, not on the price an order is sent at."""
         return floor_lot(self.rung_amount / self.line(j))
 
+    def _lots(self, distance: int, j: int) -> int:
+        """Whole-lot shares worth ``distance`` micro-rungs of rung ``j``."""
+        qty = self.rung_qty(j)
+        return min(qty, floor_lot(Fraction((distance + _ROUNDING) * qty, MICRO)))
+
     def scaled(self, ratio: Fraction) -> Ladder:
         """The same grid after an ex-right price ratio; coordinates stay valid."""
         return Ladder(self.anchor * ratio, self.grid_bp, self.rung_amount, self.down, self.up)
@@ -85,7 +93,7 @@ class Ladder:
         distance = abs(target * MICRO - x)
         if not -self.down <= target <= self.up:
             return None
-        full = floor_lot(Fraction(distance * self.rung_qty(target), MICRO))
+        full = self._lots(distance, target)
         if full < LOT and distance < MICRO:
             target += step
             if not -self.down <= target <= self.up:
@@ -96,5 +104,4 @@ class Ladder:
     def snap(self, x: int) -> int:
         """Drop a remainder worth less than a lot to the nearest rung. Only valid with no order in flight."""
         nearest = (x + MICRO // 2) // MICRO
-        left = abs(nearest * MICRO - x)
-        return nearest * MICRO if Fraction(left * self.rung_qty(nearest), MICRO) < LOT else x
+        return nearest * MICRO if self._lots(abs(nearest * MICRO - x), nearest) < LOT else x

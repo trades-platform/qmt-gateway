@@ -35,7 +35,7 @@ Trading = Literal["open", "no_buy", "wait"]
 
 STATE_KEY = "exright"
 STATE_VERSION = 1
-SPARE_BARS = 10  # today's unfinished bar plus days the source may skip while a symbol is suspended
+SPARE_BARS = 10  # room for today's unfinished bar; every trading day to check still needs a bar of its own
 CALENDAR_LOOKBACK_DAYS = 30  # longer than any holiday, so the previous trading day is always inside
 KEEP_DONE = 50
 
@@ -94,8 +94,13 @@ def theoretical_price(prev_close: float, action: CorporateActionView) -> Fractio
     return (exact(prev_close) - exact(action.cash_per_share) + paid_in) / shares
 
 
+def new_shares_ratio(action: CorporateActionView) -> Fraction:
+    """Shares credited per share held; rights are left out because they must be subscribed."""
+    return exact(action.bonus_ratio) + exact(action.transfer_ratio)
+
+
 def entitled_shares(record_qty: int, action: CorporateActionView) -> int:
-    return int(record_qty * (exact(action.bonus_ratio) + exact(action.transfer_ratio)) // 1)
+    return int(record_qty * new_shares_ratio(action) // 1)
 
 
 def days_to_check(dates: Sequence[str], last_checked: str, today: str) -> list[str]:
@@ -124,6 +129,26 @@ def bars_needed(days: Sequence[str]) -> int:
 
 def closes_by_day(bars: Sequence[Bar]) -> dict[str, float]:
     return {exchange_day(b.ts_us): b.close for b in bars if b.ts_us > 0 and b.close > 0}
+
+
+def require_calendar_covers(days: Sequence[str], raw: Mapping[str, float], today: str) -> None:
+    """Refuse a calendar that lacks a day the symbol traded on, which would merge two days' moves into one step."""
+    extra = sorted(d for d in raw if days[0] < d < today and d not in days)
+    if extra:
+        raise EvidenceMissing(f"trading calendar lacks {extra[0]}, which has a daily bar")
+
+
+def require_within_limit(
+    steps: Sequence[tuple[str, float, float]], raw: Mapping[str, float], tick: float, limit: Fraction | None
+) -> None:
+    """Refuse a close beyond the daily limit from its own previous close: the adjusted series missed an event."""
+    for day, _before, pre_close in steps:
+        if limit is None:
+            raise EvidenceMissing("limit price is missing, so past daily moves cannot be verified")
+        if abs(exact(raw[day]) - exact(pre_close)) > exact(pre_close) * limit + exact(tick):
+            raise EvidenceMissing(
+                f"close {raw[day]} on {day} is beyond the daily limit from {pre_close}: adjusted prices miss an event"
+            )
 
 
 def split_by_day(
@@ -156,9 +181,14 @@ class _Event(msgspec.Struct, kw_only=True):
     merge: bool
     prev_close: float
     pre_close: float
-    book_qty: int  # own holding when the event was found, without changes seen since the last check
-    shares: int | None = None  # drop: shares due, None while undetermined; merge: confirmed holding
-    credited: bool = False
+    book_qty: int  # own holding record when the event was found
+    unabsorbed: int = 0  # ledger minus ``book_qty`` at that moment
+    # ``deltas[first:last]`` were seen between the previous check and this event: before or after the record date.
+    first: int = 0
+    last: int = 0
+    new_shares: tuple[int, int] | None = None  # drop: ratio of shares credited per share, None while undetermined
+    settled: int | None = None  # drop: shares that arrived, None while still due
+    used: list[int] = []  # the ``deltas`` they arrived in
     looked_up: str = ""
     applied: bool = False
 
@@ -171,7 +201,8 @@ class _Symbol(msgspec.Struct, kw_only=True):
     checked_day: str = ""
     events: list[_Event] = []
     done: list[str] = []
-    deltas: list[tuple[str, int]] = []  # holding changes without a fill: (trading day seen, shares)
+    deltas: list[tuple[str, int]] = []  # holding changes without a fill, in order: (trading day seen, shares)
+    seen: int = 0  # how many of ``deltas`` were already there at the last completed check
 
 
 class _Document(msgspec.Struct, kw_only=True):
@@ -185,6 +216,15 @@ class MergeAck:
 
     day: str
     qty: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Stake:
+    """One event under one assumption about which holding changes came before its record date."""
+
+    cut: int  # deltas from here on came after the record date
+    record: int
+    due: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +250,7 @@ class ExRightTracker:
         self._doc = msgspec.convert(raw, _Document) if raw is not None else _Document()
         self._blocked: dict[str, str] = {}
         # Kept out of the saved state: a merge goes from waiting to done in the caller's single save.
-        self._levelled: dict[str, set[str]] = {}
+        self._levelled: dict[str, dict[str, int]] = {}  # symbol -> merge day -> confirmed holding
 
     async def check(
         self,
@@ -226,22 +266,25 @@ class ExRightTracker:
         """Bring ``symbol`` up to date. Call before trading each day and again while anything is outstanding.
 
         ``book_qty`` is the strategy's own holding record: its fills plus every change already passed to
-        ``absorb``. Missing data never raises; it shows up as ``trading="wait"``. The caller paces retries.
+        ``absorb``. Pass known changes to ``absorb`` first; what the ledger shows beyond them is treated as of
+        unknown date. Missing data never raises; it shows up as ``trading="wait"``. The caller paces retries.
         """
         st = self._doc.symbols.setdefault(symbol, _Symbol())
         today = broker.trading_day()
         if st.checked_day != today:
             try:
-                events = await self._find_events(broker, symbol, st, today, quote, tick, book_qty, ack)
+                unabsorbed = _held(snapshot, symbol)[0] - book_qty
+                events = await self._find_events(broker, symbol, st, today, quote, tick, book_qty, unabsorbed, ack)
             except (EvidenceMissing, QueryFailed) as exc:
                 self._blocked[symbol] = str(exc)
             else:
                 st.events.extend(events)
                 st.checked_day = today
+                st.seen = len(st.deltas)
                 self._blocked.pop(symbol, None)
-        self._level(symbol, st, snapshot, ack)
-        await self._determine_shares(broker, symbol, st, today, tick)
+        await self._look_up_shares(broker, symbol, st, today, tick)
         self._match_credits(st)
+        self._level(symbol, st, snapshot, ack)
         self._tidy(st)
         self._store()
         return self.status(symbol, today)
@@ -252,10 +295,8 @@ class ExRightTracker:
         Save together with the caller's own holding record, which must include ``delta`` from now on.
         """
         st = self._doc.symbols.setdefault(symbol, _Symbol())
-        before = sum(e.credited for e in st.events)
         st.deltas.append((trading_day, delta))
-        self._match_credits(st)
-        settled = sum(e.credited for e in st.events) > before
+        settled = self._match_credits(st)
         self._tidy(st)
         self._store()
         return settled
@@ -264,8 +305,7 @@ class ExRightTracker:
         st = self._doc.symbols.get(symbol) or _Symbol()
         offered = self._offered(symbol, st)
         ratio = _product(offered) if offered else None
-        due = [e.shares for e in st.events if not e.merge and not e.credited]
-        pending = None if None in due else sum(q for q in due if q is not None)
+        pending = self._pending(st)
         waiting = self._open_merge(symbol, st)
         if st.checked_day != trading_day:
             reason = self._blocked.get(symbol, "today's ex-right check has not run")
@@ -290,15 +330,19 @@ class ExRightTracker:
         offered = self._offered(symbol, st)
         if not offered or _product(offered) != ratio:
             raise ValueError(f"{ratio} is not the outstanding price ratio of {symbol}")
-        last_merge = max((i for i, e in enumerate(offered) if e.merge), default=-1)
-        for i, e in enumerate(offered):
+        for e in offered:
             e.applied = True
             st.done.append(e.day)
-            if i < last_merge:
-                e.credited = True  # the confirmed holding already includes these shares
-        if last_merge >= 0:
-            st.deltas.clear()
         del st.done[:-KEEP_DONE]
+        merges = [e for e in offered if e.merge]
+        if merges:
+            # The confirmed holding is the new starting point: nothing before the merge is owed any more.
+            held = self._levelled[symbol][merges[-1].day]
+            st.events = [e for e in st.events if e.day > merges[-1].day]
+            st.deltas, st.seen = [], 0
+            for e in st.events:
+                e.book_qty, e.unabsorbed, e.first, e.last = held, 0, 0, 0
+        self._match_credits(st)
         self._tidy(st)
         self._store()
 
@@ -313,6 +357,7 @@ class ExRightTracker:
         quote: QuoteView | None,
         tick: float,
         book_qty: int,
+        unabsorbed: int,
         ack: MergeAck | None,
     ) -> list[_Event]:
         instrument = await broker.instrument(symbol, fresh=True)
@@ -322,17 +367,20 @@ class ExRightTracker:
         days = days_to_check(await broker.trading_dates(since.strftime("%Y%m%d"), today), st.checked_day, today)
         count = bars_needed(days)
         raw = closes_by_day(await broker.bars(symbol, "1d", count))
+        require_calendar_covers(days, raw, today)
+        limit_up = limit_up_ratio(instrument)
         steps: list[tuple[str, float, float]] = []
         if len(days) > 1:
             adjusted = closes_by_day(await broker.bars(symbol, "1d", count, dividend_type="front_ratio"))
             steps = split_by_day(days, raw, adjusted, tick)
+            # Limit prices are whole ticks themselves, which matters once a split has made the price small.
+            limit = None if limit_up is None else limit_up + exact(tick) / exact(pre_close)
+            require_within_limit(steps, raw, tick, limit)
         if days[-1] not in raw:
             raise EvidenceMissing(f"no daily bar for {days[-1]}")
         steps.append((today, raw[days[-1]], pre_close))
 
         known = {e.day for e in st.events} | set(st.done)
-        unseen = sum(delta for day, delta in st.deltas if day > st.checked_day)
-        limit_up = limit_up_ratio(instrument)
         found: list[_Event] = []
         for day, prev, pre in steps:
             kind = classify(prev, pre, tick, limit_up)
@@ -346,97 +394,152 @@ class ExRightTracker:
                     )
                 kind = "merge"
             found.append(
-                _Event(day=day, merge=kind == "merge", prev_close=prev, pre_close=pre, book_qty=book_qty - unseen)
+                _Event(
+                    day=day,
+                    merge=kind == "merge",
+                    prev_close=prev,
+                    pre_close=pre,
+                    book_qty=book_qty,
+                    unabsorbed=unabsorbed,
+                    first=st.seen,
+                    last=len(st.deltas),
+                )
             )
         return found
 
-    def _level(self, symbol: str, st: _Symbol, snapshot: AccountSnapshot, ack: MergeAck | None) -> None:
-        held = next((p for p in snapshot.positions if p.symbol == symbol), None)
-        total, sellable = (held.total_qty, held.sellable_qty) if held is not None else (0, 0)
-        frozen = any(f.symbol == symbol for f in snapshot.frozen)
-        before, levelled = self._levelled.get(symbol, set()), set[str]()
-        self._levelled[symbol] = levelled
-        for i in range(len(st.events)):
-            e, record = self._with_record_qty(symbol, st)[i]
-            if not e.merge or e.applied:
-                continue
-            if record == 0:
-                e.shares = 0
-            elif ack is not None and ack.day == e.day and ack.qty == total and sellable <= total and not frozen:
-                e.shares = ack.qty
-            else:
-                continue
-            levelled.add(e.day)
-            if e.day not in before:
-                for later in st.events[i + 1 :]:
-                    later.looked_up = ""  # its record holding is known only now
-
-    def _with_record_qty(self, symbol: str, st: _Symbol) -> list[tuple[_Event, int | None]]:
-        """Each event with the shares held going into it, counting earlier ones that are due but not credited."""
-        out: list[tuple[_Event, int | None]] = []
-        previous: tuple[_Event, int | None] | None = None
-        for e in st.events:
-            record: int | None = e.book_qty
-            if previous is not None:
-                before, held = previous
-                if before.merge:
-                    settled = before.applied or before.day in self._levelled.get(symbol, ())
-                    record = before.shares if settled else None
-                elif held is None or before.shares is None:
-                    record = None
-                else:
-                    record = held + before.shares + e.book_qty - before.book_qty
-            previous = (e, record)
-            out.append(previous)
-        return out
-
-    async def _determine_shares(
+    async def _look_up_shares(
         self, broker: BrokerAdapter, symbol: str, st: _Symbol, today: str, tick: float
     ) -> None:
-        open_days = [e.day for e in st.events if not e.merge and e.shares is None and e.looked_up != today]
-        if not open_days:
+        wanted = [e for e in st.events if not e.merge and e.new_shares is None and e.looked_up != today]
+        if not wanted:
             return
         try:
-            actions = await broker.corporate_actions(symbol, start_day=open_days[0], end_day=open_days[-1])
+            actions = await broker.corporate_actions(symbol, start_day=wanted[0].day, end_day=wanted[-1].day)
         except QueryFailed:
             return
-        for i in range(len(st.events)):
-            e, record = self._with_record_qty(symbol, st)[i]
-            if e.day not in open_days:
-                continue
-            action = _combined(symbol, e.day, actions)
+        for e in wanted:
             e.looked_up = today  # if still undetermined, ask again on the next trading day
-            if action is None or abs(theoretical_price(e.prev_close, action) - exact(e.pre_close)) > exact(tick):
-                continue
-            if record is not None:
-                e.shares = entitled_shares(record, action)
+            action = _combined(symbol, e.day, actions)
+            if action and abs(theoretical_price(e.prev_close, action) - exact(e.pre_close)) <= exact(tick):
+                e.new_shares = new_shares_ratio(action).as_integer_ratio()
 
-    def _match_credits(self, st: _Symbol) -> None:
-        """Settle shares due against increases of exactly that size, each increase counting once."""
-        due = [e for e in st.events if not e.merge and not e.credited and e.shares is not None]
-        for e in due:
-            if e.shares == 0 or self._consume(st, e.day, e.shares or 0):
-                e.credited = True
-        left = [e for e in due if not e.credited]
-        if len(left) > 1 and self._consume(st, left[-1].day, sum(e.shares or 0 for e in left)):
-            for e in left:
-                e.credited = True
+    def _level(self, symbol: str, st: _Symbol, snapshot: AccountSnapshot, ack: MergeAck | None) -> None:
+        """Settle the first merge if nothing was held, or if the ledger equals the confirmed holding."""
+        self._levelled[symbol] = levelled = {}
+        i = next((i for i, e in enumerate(st.events) if e.merge), None)
+        if i is None:
+            return
+        merge = st.events[i]
+        total, sellable = _held(snapshot, symbol)
+        worlds = self._worlds(st)
+        known = all(len(w) > i for w in worlds)
+        records = {w[i].record for w in worlds} if known else {merge.book_qty, merge.book_qty + merge.unabsorbed}
+        if known and records == {0} and total == 0:
+            levelled[merge.day] = 0
+            return
+        if ack is None or ack.day != merge.day or ack.qty is None or ack.qty != total or sellable > total:
+            return
+        if any(f.symbol == symbol for f in snapshot.frozen):
+            return
+        # A merge always leaves fewer shares; an equal number is the old holding typed in before the adjustment.
+        if ack.qty < max(records) if known else ack.qty not in records:
+            levelled[merge.day] = ack.qty
 
     @staticmethod
-    def _consume(st: _Symbol, since: str, shares: int) -> bool:
-        gains = [(i, delta) for i, (day, delta) in enumerate(st.deltas) if day >= since and delta > 0]
-        used: list[int] = [i for i, delta in gains if delta == shares][:1]
-        if not used:
-            totals = list(accumulate(delta for _i, delta in gains))
-            if shares not in totals:
-                return False
-            used = [i for i, _delta in gains[: totals.index(shares) + 1]]
-        for i in reversed(used):
-            del st.deltas[i]
-        return True
+    def _worlds(st: _Symbol) -> list[list[_Stake]]:
+        """Every consistent reading of when unexplained holding changes happened, one stake per event.
+
+        A reading stops short at the first merge or at the first event whose shares due are undetermined: later
+        record holdings depend on it.
+        """
+        worlds: list[list[_Stake]] = [[]]
+        for i, e in enumerate(st.events):
+            longer: list[list[_Stake]] = []
+            for world in worlds:
+                if len(world) < i or (world and world[-1].due is None):
+                    longer.append(world)
+                    continue
+                earlier = st.events[:i]
+                cuts = range(e.first, e.last + (2 if e.unabsorbed else 1))
+                for cut in cuts if e.settled is None else [e.last]:
+                    if world and cut < world[-1].cut and earlier[-1].settled is None:
+                        continue  # record dates are in order
+                    if cut > e.last:
+                        book = e.book_qty + e.unabsorbed
+                    else:
+                        book = e.book_qty - sum(delta for _day, delta in st.deltas[cut : e.last])
+                    # Shares owed from earlier events count too, unless the book already contains them by then.
+                    owed = sum(stake.due or 0 for stake in world)
+                    arrived = sum(st.deltas[k][1] for before in earlier for k in before.used if k < cut)
+                    record = max(0, book + owed - arrived)
+                    due: int | None = None
+                    if e.settled is not None:
+                        due = e.settled
+                    elif not e.merge and (record == 0 or e.new_shares is not None):
+                        due = int(record * Fraction(*(e.new_shares or (0, 1))) // 1)
+                    longer.append([*world, _Stake(cut, record, due)])
+            worlds = longer
+        return worlds
+
+    def _pending(self, st: _Symbol) -> int | None:
+        """Shares still due under the reading that owes most, or None while any event is undetermined."""
+        totals: list[int] = []
+        for world in self._worlds(st):
+            if len(world) < len(st.events) or any(stake.due is None for stake in world):
+                return None
+            totals.append(sum(s.due or 0 for s, e in zip(world, st.events, strict=True) if e.settled is None))
+        return max(totals)
+
+    def _match_credits(self, st: _Symbol) -> bool:
+        """Settle events whose shares due, under any reading, equal an increase seen since; each counts once."""
+        any_settled = False
+        while self._match_one(st):
+            any_settled = True
+        return any_settled
+
+    def _match_one(self, st: _Symbol) -> bool:
+        worlds = self._worlds(st)
+        open_events: list[int] = []
+        for i, e in enumerate(st.events):
+            if any(len(w) <= i or w[i].due is None for w in worlds):
+                break
+            if e.settled is not None:
+                continue
+            open_events.append(i)
+            stakes = {(w[i].due or 0, w[i].cut) for w in worlds}
+            if max(stakes)[0] == 0:
+                e.settled = 0
+                return True
+            # The earliest arrival wins, as if matched on the day: a later one may belong to the next event.
+            found = [(used[-1], -due, used) for due, cut in stakes if (used := self._arrival(st, cut, due))]
+            if found:
+                _last, negative_due, e.used = min(found)
+                e.settled = -negative_due
+                return True
+        if len(open_events) > 1:
+            for world in worlds:
+                dues = [world[i].due or 0 for i in open_events]
+                used = self._arrival(st, world[open_events[-1]].cut, sum(dues))
+                if used:
+                    for i, due in zip(open_events, dues, strict=True):
+                        st.events[i].settled = due
+                    st.events[open_events[-1]].used = used
+                    return True
+        return False
+
+    @staticmethod
+    def _arrival(st: _Symbol, cut: int, shares: int) -> list[int]:
+        """Unused increases from ``cut`` on that make up exactly ``shares``: a single one, or all up to some point."""
+        taken = {k for e in st.events for k in e.used}
+        gains = [(k, delta) for k, (_day, delta) in enumerate(st.deltas) if k >= cut and delta > 0 and k not in taken]
+        single = [k for k, delta in gains if delta == shares][:1]
+        if single or shares <= 0:
+            return single
+        totals = list(accumulate(delta for _k, delta in gains))
+        return [k for k, _delta in gains[: totals.index(shares) + 1]] if shares in totals else []
 
     def _open_merge(self, symbol: str, st: _Symbol) -> _Event | None:
-        levelled = self._levelled.get(symbol, set())
+        levelled = self._levelled.get(symbol, {})
         return next((e for e in st.events if e.merge and not e.applied and e.day not in levelled), None)
 
     def _offered(self, symbol: str, st: _Symbol) -> list[_Event]:
@@ -447,15 +550,20 @@ class ExRightTracker:
 
     @staticmethod
     def _tidy(st: _Symbol) -> None:
-        # An undetermined event still needs the ones before it to work out its record holding.
-        if all(e.merge or e.shares is not None for e in st.events):
-            st.events = [e for e in st.events if not (e.applied and (e.merge or e.credited))]
-        if not st.events:
-            st.deltas = [(day, delta) for day, delta in st.deltas if day > st.checked_day]
+        """Forget finished events, and the holding changes that can no longer matter to a later one."""
+        if all(e.applied and e.settled is not None for e in st.events):
+            taken = {k for e in st.events for k in e.used}
+            st.deltas = [d for k, d in enumerate(st.deltas) if k >= st.seen and k not in taken]
+            st.events, st.seen = [], 0
 
     def _store(self) -> None:
         payload: dict[str, Any] = msgspec.to_builtins(self._doc)
         self._state.set(STATE_KEY, payload)
+
+
+def _held(snapshot: AccountSnapshot, symbol: str) -> tuple[int, int]:
+    held = next((p for p in snapshot.positions if p.symbol == symbol), None)
+    return (held.total_qty, held.sellable_qty) if held is not None else (0, 0)
 
 
 def _product(events: Sequence[_Event]) -> Fraction:

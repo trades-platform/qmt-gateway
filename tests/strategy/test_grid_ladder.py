@@ -67,13 +67,30 @@ def test_remainders_below_a_lot_are_snapped_or_absorbed() -> None:
     assert x == -100_000 and grid.snap(x) == 0
     assert grid.snap(-300_000) == -300_000  # worth a sell order of its own
 
-    # 12/13 of the way down, the rest is just under a lot, and the sell leg in flight rules out snapping.
-    grid = _ladder(anchor=3.7, amount=5000)
+    # 12/13 of the way down, the rest is 92 shares, and the sell leg in flight rules out snapping.
+    grid = _ladder()
     x = round(-12 / 13 * MICRO)
     leg = grid.plan("BUY", x)
     assert leg is not None and (leg.target, leg.full) == (-2, grid.rung_qty(-2))
     assert coordinate(x, [(leg, leg.full)]) == -2 * MICRO
-    assert _ladder(anchor=3.7, down=1).plan("BUY", x) is None
+    assert _ladder(down=1).plan("BUY", x) is None
+
+
+def test_a_whole_lot_is_never_lost_to_rounding() -> None:
+    grid = _ladder(amount=1200)  # 300 shares per rung; a third of a rung has no exact micro-rung value
+    x = coordinate(0, [(Binding(target=-1, base=0, full=300), 100)])
+    assert x == -333_333 and grid.snap(x) == x
+    sell = grid.plan("SELL", x)
+    assert sell is not None and (sell.target, sell.full) == (0, 100)
+
+    for lots in range(2, 60):  # one lot done, or one lot left, out of every rung size
+        grid = Ladder(anchor=Fraction(1), grid_bp=1, rung_amount=Fraction(lots * 100 + 50), down=5, up=5)
+        full = grid.rung_qty(-1)
+        for filled, side, target in ((100, "SELL", 0), (full - 100, "BUY", -1)):
+            x = coordinate(0, [(Binding(target=-1, base=0, full=full), filled)])
+            leg = grid.plan(side, x)  # type: ignore[arg-type]
+            assert grid.snap(x) == x and leg is not None, f"{filled}/{full}"
+            assert (leg.target, leg.full) == (target, 100), f"{filled}/{full}"
 
 
 @settings(max_examples=300, deadline=None)
