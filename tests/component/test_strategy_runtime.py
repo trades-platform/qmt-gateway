@@ -23,12 +23,14 @@ import datetime
 import decimal
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,11 +38,14 @@ import pytest
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
+from qmt_gateway.constants import STATUS_CANCELED, STATUS_PART_SUCC, STATUS_REPORTED
 from qmt_gateway.core.allocation import UNASSIGNED_OWNER
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.domain.enums import AccountReadiness
-from qmt_gateway.domain.models import Position, StockAsset
+from qmt_gateway.domain.models import ObsKey, Position, StockAsset
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.protocol.dto import BrokerOrderDTO
+from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
@@ -169,7 +174,9 @@ def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
     return FakeClock(now_us=int(dt.timestamp() * 1_000_000))
 
 
-def _yaml(db_path: Path, backup_dir: Path, *, session_guard: str = "enforce") -> str:
+def _yaml(
+    db_path: Path, backup_dir: Path, *, session_guard: str = "enforce", self_trade: str = "reject_any"
+) -> str:
     return (
         'node_id: "1"\n'
         "database:\n"
@@ -191,7 +198,7 @@ def _yaml(db_path: Path, backup_dir: Path, *, session_guard: str = "enforce") ->
         "risk:\n"
         f'  session_guard: "{session_guard}"\n'
         "  self_trade:\n"
-        '    mode: "reject_any"\n'
+        f'    mode: "{self_trade}"\n'
         "  accounts:\n"
         "    acc_shared:\n"
         "      max_daily_actions: 500\n"
@@ -200,7 +207,13 @@ def _yaml(db_path: Path, backup_dir: Path, *, session_guard: str = "enforce") ->
     )
 
 
-def _seed_strategies(svc: GatewayService, clock: FakeClock) -> None:
+_SMA_LIVE: dict[str, Any] = {
+    "entry": "strategies.sma_cross:SmaCrossStrategy",
+    "params": {"account": "acc_shared", "symbol": "600000.SH", "fast_window": 2, "slow_window": 4, "qty": 100},
+}
+
+
+def _seed_strategies(svc: GatewayService, clock: FakeClock, live: dict[str, Any] = _SMA_LIVE) -> None:
     app = svc._app
     reg = svc.strategy_registry
     fs = reg.get_or_create_fee_schedule()
@@ -209,14 +222,14 @@ def _seed_strategies(svc: GatewayService, clock: FakeClock) -> None:
         StrategyRevConfig(
             kind="external_host",
             mode="live",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry=live["entry"],
             allowed_accounts=("acc_shared",),
             can_trade=True,
             cancel_on_disconnect=True,
             disconnect_grace_ms=2000,
             takeover_required=True,
             duplicate_session="reject",
-            params={"account": "acc_shared", "symbol": "600000.SH", "fast_window": 2, "slow_window": 4, "qty": 100},
+            params=live["params"],
         ),
         request_id="cr-live",
         actor="op",
@@ -282,11 +295,11 @@ def _seed_strategies(svc: GatewayService, clock: FakeClock) -> None:
 
 
 async def _start_gateway(
-    tmp_path: Path, *, seed: bool = True
+    tmp_path: Path, *, seed: bool = True, live: dict[str, Any] = _SMA_LIVE, self_trade: str = "reject_any"
 ) -> tuple[GatewayService, NorthboundHandle, str, FakeClock]:
     """``seed=False`` restarts on the database an earlier call left in ``tmp_path``."""
     clock = _clock_at(10, 0)
-    cfg = load_config_text(_yaml(tmp_path / "b7.db", tmp_path / "bkp"))
+    cfg = load_config_text(_yaml(tmp_path / "b7.db", tmp_path / "bkp", self_trade=self_trade))
     svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
     app = svc._app
     link = _FakeLink("htsc-01", link_epoch=1)
@@ -317,7 +330,7 @@ async def _start_gateway(
         )
 
     if seed:
-        _seed_strategies(svc, clock)
+        _seed_strategies(svc, clock, live)
 
     handle = await start_northbound(svc, cfg, clock=clock, run_ticker=True)
     assert handle is not None
@@ -1328,6 +1341,204 @@ async def test_paper_day_change_reports_expiry_after_the_running_callback(tmp_pa
 
 
 # ---- 7. Local state.db host integration (exit 2, restored, start/stop save, reconnect) ----
+
+
+class _Exchange:
+    """Answers what the gateway sends to the agent: accepts orders, confirms cancels, fills on request."""
+
+    def __init__(self, svc: GatewayService) -> None:
+        self.app = svc._app
+        self.rpc = self.app.agents._links["htsc-01"].rpc  # type: ignore[attr-defined]
+        self.done = 0
+        self.seq = 10
+
+    def report(self, uid: int, status: int, filled: int) -> None:
+        order = self.app.oms.get_or_load(uid)
+        assert order is not None
+        self.seq += 1
+        dto = BrokerOrderDTO(
+            broker_account_id="8880001",
+            order_sys_id=f"SYS-{uid}",
+            exchange="SH",
+            symbol=order.symbol,
+            status=status,
+            traded_volume=filled,
+            traded_amount=filled * order.price_e4 / 10_000,
+            broker_op_type=23 if order.side.value == "BUY" else 24,
+            remark=order.broker_tag,
+        )
+        with UnitOfWork(self.app.db) as uow:
+            ref = self.app.router.get("acc_shared")
+            self.app.oms.ingest_order(uow, ref, dto, ObsKey(1, self.seq, 0), source="CALLBACK")
+
+    def step(self) -> None:
+        sent, self.done = self.rpc.sent[self.done :], len(self.rpc.sent)
+        for method, params in sent:
+            if method == "place_order":
+                order = next(o for o in self.app.oms.orders.values() if o.broker_tag == params["broker_tag"])
+                self.report(order.order_uid, STATUS_REPORTED, 0)
+            elif method == "cancel_order":
+                uid = int(params["broker_order_id"].removeprefix("SYS-"))
+                self.report(uid, STATUS_CANCELED, self.app.oms.orders[uid].filled_qty)
+
+    def orders(self) -> list[Any]:
+        return sorted((o for o in self.app.oms.orders.values() if o.strategy_id == "s_live"), key=lambda o: o.order_uid)
+
+    def open(self) -> dict[str, Any]:
+        return {o.side.value: o for o in self.orders() if not o.is_terminal and o.broker_order_id}
+
+
+_GRID_LIVE: dict[str, Any] = {
+    "entry": "strategies.grid:GridStrategy",
+    "params": {
+        "account": "acc_shared",
+        "symbol": "600000.SH",
+        "capital_yuan": 60_000.0,
+        "base_mode": "adopt",
+        "keep_pct": 0,
+        "anchor_price": 10.0,
+        "cooldown_s": 0,
+        "reconcile_s": 1,
+    },
+}
+
+# Real host, session, takeover and ledger; only the wall clock's market phase and the reference data are made up.
+_GRID_HOST = """
+import sys
+from pathlib import Path
+from qgw_strategy.api import Bar, InstrumentView
+from qgw_strategy.host import run_host
+from qgw_strategy.live import GatewayBroker as B
+
+async def instrument(self, symbol, *, fresh=False):
+    return InstrumentView(symbol=symbol, exchange="SH", price_tick=0.01, pre_close=10.0, up_limit=11.0, down_limit=9.0)
+
+async def bars(self, symbol, period, count, *, dividend_type="none"):
+    close = int(sys.argv[3])
+    return [Bar(symbol=symbol, period=period, ts_us=close, open=10.0, high=10.0, low=10.0, close=10.0)]
+
+async def trading_dates(self, start_day, end_day):
+    return ["20261221", "20261222", "20261223"]
+
+async def corporate_actions(self, symbol, *, start_day, end_day):
+    return []
+
+B.instrument, B.bars, B.trading_dates, B.corporate_actions = instrument, bars, trading_dates, corporate_actions
+B.market_phase = lambda self, now_dt=None: "CONTINUOUS"
+raise SystemExit(run_host(sid="s_live", managed=False, state_root=Path(sys.argv[1]), log_dir=Path(sys.argv[2])))
+"""
+
+
+async def test_grid_recovers_from_kill_and_reconnect_and_halts_when_records_are_gone(tmp_path: Path) -> None:
+    state_root, log_root = tmp_path / "st", tmp_path / "lg"
+    ms = _clock_at(10, 0).now_us() // 1000
+    prev_close_us = (ms - 19 * 3600 * 1000) * 1000
+
+    async def gateway(root: Path, *, seed: bool = True) -> tuple[GatewayService, NorthboundHandle, str, _Exchange]:
+        root.mkdir(exist_ok=True)
+        svc, handle, nb_url, _clock = await _start_gateway(
+            root, seed=seed, live=_GRID_LIVE, self_trade="reject_crossable"
+        )
+        snap = svc._app.cache.build_physical_snapshot("acc_shared")
+        svc._app.allocation.transfer_position(
+            "acc_shared", symbol="600000.SH", from_owner=UNASSIGNED_OWNER, to_owner="s_live", sellable_qty=1000,
+            request_id="hand-over", actor="op", snap=snap, has_open_orders=False,
+        )  # fmt: skip
+        return svc, handle, nb_url, _Exchange(svc)
+
+    async def launch(nb_url: str) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _GRID_HOST, str(state_root), str(log_root), str(prev_close_us),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, cwd=REPO_ROOT,
+            env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE}),
+        )  # fmt: skip
+
+    def saved() -> dict[str, Any]:
+        db = state_root / "s_live" / STATE_DB_FILENAME
+        if not db.is_file():
+            return {}
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = conn.execute("SELECT value FROM state_kv WHERE key = 'grid'").fetchone()
+        finally:
+            conn.close()
+        return dict(json.loads(row[0])) if row is not None else {}
+
+    async def until(what: str, done: Callable[[], bool]) -> None:
+        nonlocal ms
+        for _ in range(300):
+            ms += 1
+            book = [[9.79] * 5, [1000] * 5, [9.81] * 5, [1000] * 5]
+            row = ["600000.SH", ms, 9.8, 9.8, 9.8, 9.8, 10.0, 1000, 9800.0, *book, 0]
+            svc._app.quotes.ingest_rows("htsc-01", [row], svc._app.clock.now_us())
+            exchange.step()
+            if done():
+                return
+            assert proc.returncode is None, f"host exited while waiting for: {what}"
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"timed out waiting for: {what}; saved={saved()}")
+
+    async def kill() -> None:
+        proc.kill()
+        await proc.wait()
+
+    svc, handle, nb_url, exchange = await gateway(tmp_path / "gw")
+    proc = await launch(nb_url)
+    try:
+        await until("the first buy", lambda: "BUY" in exchange.open())
+        first = exchange.open()["BUY"]
+        assert (first.qty, first.price_e4, saved()["phase"], saved()["start_qty"]) == (300, 97_000, "running", 1000)
+
+        # Killed with an order out, which fills in part before anyone is back.
+        await kill()
+        exchange.report(first.order_uid, STATUS_PART_SUCC, 100)
+        proc = await launch(nb_url)
+        await until("settling after the kill", lambda: saved()["x"] == -333_333 and "BUY" in exchange.open())
+        second = exchange.open()["BUY"]
+        assert (second.qty, second.price_e4) == (200, 97_000) and second.client_order_id != first.client_order_id
+
+        # The connection drops within the grace period: the same process clears its order and quotes again.
+        for session in handle.hub.sessions():
+            if session.strategy_id == "s_live":
+                handle.hub.close_internal(session)
+        await until(
+            "quoting after the reconnect",
+            lambda: exchange.open().get("BUY", second).client_order_id != second.client_order_id,
+        )
+        cids = [o.client_order_id for o in exchange.orders()]
+        assert len(set(cids)) == len(cids) == 3 and [o.filled_qty for o in exchange.orders()] == [100, 0, 0]
+        assert saved()["x"] == -333_333 and saved()["phase"] == "running"
+        await kill()
+
+        # The state directory is gone, the orders are not.
+        kept = tmp_path / "kept"
+        state_root.rename(kept)
+        proc = await launch(nb_url)
+        await until("halting without state", lambda: saved().get("phase") == "halted" and not exchange.open())
+        assert saved()["anchor"] is None
+        assert len(exchange.orders()) == 3
+        await kill()
+        await handle.stop()
+        await svc.stop(0.2)
+
+        # The state is back, but the gateway's data is a different one that never saw the open order.
+        shutil.rmtree(state_root)
+        kept.rename(state_root)
+        svc, handle, nb_url, exchange = await gateway(tmp_path / "other-gw")
+        proc = await launch(nb_url)
+        # The takeover itself asks an operator about the orders it cannot find. Even if they are declared unsent, the
+        # strategy has seen them accepted and must not go on.
+        db = svc._app.db.conn
+        await until("the takeover's question", lambda: db.execute("SELECT 1 FROM intent_checks").fetchone() is not None)
+        for (cid,) in db.execute("SELECT client_order_id FROM intent_checks").fetchall():
+            svc._app.restore.resolve_intent("s_live", cid, state="NOT_SENT", actor="op")
+        await until("halting on other data", lambda: saved()["phase"] == "halted")
+        assert cids[-1] in saved()["waiting"] and exchange.orders() == []
+    finally:
+        if proc.returncode is None:
+            await kill()
+        await handle.stop()
+        await svc.stop(0.2)
 
 
 def _write_probe_strategy_pkg(root: Path) -> Path:
