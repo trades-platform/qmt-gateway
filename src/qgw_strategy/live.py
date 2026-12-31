@@ -15,7 +15,8 @@ import contextvars
 import datetime
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -33,6 +34,7 @@ from qmt_gateway.sdk import (
     OrderSnapshot,
     OrderState,
     PriceType,
+    QueryOrdersResultDTO,
     QuoteSnapshot,
     SeqStoreError,
     SeqStoreFailedError,
@@ -43,21 +45,31 @@ from qmt_gateway.sdk import (
 from qgw_strategy import _money
 from qgw_strategy.api import (
     MAX_BARS_BATCH_SYMBOLS,
+    MAX_QUERY_CIDS,
+    AccountSnapshot,
     AssetView,
     Bar,
     BrokerAdapter,
+    CorporateActionView,
+    DividendType,
+    FreezeView,
     InstrumentView,
     MarketPhase,
     NotLive,
+    OrderNotSent,
     OrderOutcomeUnknown,
+    OrderQueryResult,
     OrderRef,
     OrderRejected,
     OrderView,
     PositionView,
+    QueryFailed,
     QuoteView,
     RiskPausedError,
+    SessionGeneration,
     Side,
     StartSnapshot,
+    UnprovenView,
 )
 from qgw_strategy.statedb import IntentRecord
 
@@ -75,6 +87,10 @@ _NOT_LIVE_CODES = frozenset(
     {"E_TAKEOVER_PENDING", "E_SESSION_CLOSED", "E_SESSION_REPLACED", "E_ACCOUNT_NOT_READY", "E_AGENT_OFFLINE"}
 )
 
+_EXCHANGE_TZ = datetime.timezone(datetime.timedelta(hours=8))
+_DAILY_OR_LONGER = frozenset({"1d", "1w", "1mon", "1q", "1hy", "1y"})
+_OPEN_ORDERS_READ_ATTEMPTS = 3
+
 # ContextVar set by Host serial worker before invoking strategy callback: (takeover_id, round)
 current_generation_var: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar(
     "qgw_strategy_generation", default=None
@@ -91,6 +107,49 @@ class IntentStore(Protocol):
 
 
 # ------------------------------------------------------------------ Converters
+
+
+@contextmanager
+def _query_errors() -> Iterator[None]:
+    try:
+        yield
+    except GatewayError as exc:
+        raise QueryFailed(exc.code, exc.msg) from exc
+
+
+def _outcome_unknown(exc: GatewayError) -> bool:
+    return exc.code == "E_TIMEOUT" or (isinstance(exc.data, Mapping) and exc.data.get("outcome") == "unknown")
+
+
+def _bar_end_us(raw: Any, period: str) -> int:
+    """Bar end time from a table index: ``YYYYMMDD``, ``YYYYMMDDHHMMSS``, epoch ms or epoch us (str or int).
+
+    Returns 0 when unrecognized, including a bare date on an intraday bar, which does not identify the bar.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        return 0
+    digits = str(raw).strip()
+    if not (digits.isascii() and digits.isdigit()):
+        return 0
+    daily = period in _DAILY_OR_LONGER
+    try:
+        if len(digits) == 8 and daily:
+            dt = datetime.datetime.strptime(digits, "%Y%m%d")
+        elif len(digits) == 14:
+            dt = datetime.datetime.strptime(digits, "%Y%m%d%H%M%S")
+        elif len(digits) in (13, 16):
+            us = int(digits) * (1000 if len(digits) == 13 else 1)
+            if not daily:
+                return us
+            dt = datetime.datetime.fromtimestamp(us // 1_000_000, tz=_EXCHANGE_TZ)
+        else:
+            return 0
+    except (ValueError, OverflowError, OSError):
+        return 0
+    dt = dt.replace(tzinfo=_EXCHANGE_TZ)
+    if daily:
+        dt = dt.replace(hour=15, minute=0, second=0)
+    return max(0, int(dt.timestamp()) * 1_000_000)
 
 
 def _order_snapshot_to_view(o: OrderSnapshot) -> OrderView:
@@ -133,7 +192,49 @@ def _quote_snapshot_to_view(q: QuoteSnapshot) -> QuoteView:
         ts_us=(q.exch_ts_ms * 1000) if q.exch_ts_ms > 0 else q.recv_us,
         source=q.source or "qmt",
         stale=q.stale,
+        pre_close=_money.e4_to_yuan(q.pre_close_e4) if q.pre_close_e4 is not None and q.pre_close_e4 > 0 else None,
+        exch_ts_us=q.exch_ts_ms * 1000 if q.exch_ts_ms > 0 else None,
+        recv_ts_us=q.recv_us if q.recv_us > 0 else None,
     )
+
+
+def _open_order_views(page: QueryOrdersResultDTO) -> list[OrderView]:
+    views = [_order_snapshot_to_view(o) for o in page.orders]
+    return [v for v in views if not v.is_terminal or v.unproven_qty > 0]
+
+
+def _watermark(page: QueryOrdersResultDTO, account: str) -> int | None:
+    as_of = page.as_of.get(account) if page.as_of else None
+    return as_of.owner_seq if as_of is not None else None
+
+
+def _allocation_asset(account: str, dto: GetAllocationResultDTO) -> AssetView:
+    return AssetView(
+        account=account,
+        cash=_money.e4_to_yuan(dto.cash_e4),
+        reserved_cash=_money.e4_to_yuan(dto.reserved_cash_e4),
+        free_cash=_money.e4_to_yuan(dto.free_cash_e4),
+        owner_version=dto.owner_version,
+        ready=dto.ready,
+        not_ready_reason=dto.not_ready_reason,
+        ts_us=dto.ts_us,
+    )
+
+
+def _allocation_positions(account: str, dto: GetAllocationResultDTO) -> list[PositionView]:
+    return [
+        PositionView(
+            account=account,
+            symbol=p.symbol,
+            total_qty=p.total_qty,
+            sellable_qty=p.sellable_qty,
+            reserved_sell_qty=p.reserved_sell_qty,
+            free_sellable_qty=p.free_sellable_qty,
+            cost=_money.e4_to_yuan(p.cost_e4),
+            cost_price=_money.e4_to_yuan(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
+        )
+        for p in dto.positions
+    ]
 
 
 def _unshared_asset_to_view(account: str, res: Any) -> AssetView:
@@ -265,14 +366,17 @@ class GatewayBroker(BrokerAdapter):
         client: GatewayClient,
         strategy_id: str,
         intent_log: IntentStore,
+        on_resync_request: Callable[[], None] | None = None,
     ) -> None:
         self._client = client
+        self._on_resync_request = on_resync_request
         self._sid = strategy_id
         self._intent_log = intent_log
         self._live = False
         self._resync_required = False
         self._takeover_id: str | None = None
         self._round: int = 0
+        self._confirmed_epoch: str = ""
         self._policy: SessionPolicyView | None = None
         self._alloc_cache: dict[str, GetAllocationResultDTO] = {}
         self._alloc_poll_task: asyncio.Task[None] | None = None
@@ -299,9 +403,27 @@ class GatewayBroker(BrokerAdapter):
         self._resync_required = True
         self._live = False
 
-    def set_confirmed(self, takeover_id: str, round_num: int) -> None:
+    def session_generation(self) -> SessionGeneration:
+        # The epoch belongs to the confirmed takeover, so a reconnect in progress never yields a mixed pair.
+        if self._takeover_id is not None:
+            return SessionGeneration(
+                seq_epoch=self._confirmed_epoch, takeover_id=self._takeover_id, round=self._round
+            )
+        si = self._client.session_info
+        return SessionGeneration(seq_epoch=si.seq_epoch if si is not None else "")
+
+    def request_resync(self) -> None:
+        if self._on_resync_request is None:
+            raise NotImplementedError("request_resync needs a strategy host")
+        if self._takeover_id is None:
+            raise NotLive("no confirmed takeover to renew")
+        self.mark_resync_required()
+        self._on_resync_request()
+
+    def set_confirmed(self, takeover_id: str, round_num: int, *, seq_epoch: str) -> None:
         self._takeover_id = takeover_id
         self._round = round_num
+        self._confirmed_epoch = seq_epoch
         self._resync_required = False
         self._live = True
 
@@ -401,19 +523,22 @@ class GatewayBroker(BrokerAdapter):
         seq_epoch = si.seq_epoch if si is not None else ""
         tday = self._policy.trading_day if self._policy is not None else time.strftime("%Y%m%d")
         # Persist client_order_id + fsync BEFORE sending RPC (§4.2)
-        self._intent_log.append_sync(
-            IntentRecord(
-                cid=c,
-                seq_epoch=seq_epoch,
-                trading_day=tday,
-                account_id=account,
-                symbol=symbol,
-                side=side,
-                qty=qty,
-                price_e4=price_e4,
-                ts_us=int(time.time() * 1_000_000),
+        try:
+            self._intent_log.append_sync(
+                IntentRecord(
+                    cid=c,
+                    seq_epoch=seq_epoch,
+                    trading_day=tday,
+                    account_id=account,
+                    symbol=symbol,
+                    side=side,
+                    qty=qty,
+                    price_e4=price_e4,
+                    ts_us=int(time.time() * 1_000_000),
+                )
             )
-        )
+        except Exception as exc:
+            raise OrderNotSent(f"intent not persisted: {exc}", cid=c) from exc
         biz = OrderBiz.BUY if side == "BUY" else OrderBiz.SELL
         try:
             res = await self._client.place_order(
@@ -429,7 +554,7 @@ class GatewayBroker(BrokerAdapter):
             )
         except GatewayError as exc:
             # N2: NEVER map E_TIMEOUT / outcome=='unknown' to OrderRejected (order may have reached broker!)
-            if exc.code == "E_TIMEOUT" or (isinstance(exc.data, Mapping) and exc.data.get("outcome") == "unknown"):
+            if _outcome_unknown(exc):
                 raise OrderOutcomeUnknown(exc.code, exc.msg, cid=c) from exc
             if exc.code in _NOT_LIVE_CODES:
                 raise NotLive(f"{exc.code}: {exc.msg}") from exc
@@ -447,14 +572,33 @@ class GatewayBroker(BrokerAdapter):
         try:
             await self._client.cancel_order(account_id=ref.account, order_uid=ref.order_uid)
         except GatewayError as exc:
+            if _outcome_unknown(exc):
+                raise OrderOutcomeUnknown(exc.code, exc.msg, cid=ref.cid) from exc
             if exc.code in _NOT_LIVE_CODES:
                 raise NotLive(f"{exc.code}: {exc.msg}") from exc
             raise OrderRejected(exc.code, exc.msg) from exc
 
     async def open_orders(self, account: str | None = None) -> list[OrderView]:
         """Paginated ``query_orders`` using ascending ``after_uid`` cursor (NEVER ``OFFSET``, §4.2)."""
-        orders, _as_of = await self.query_open_orders_paginated(account=account)
+        with _query_errors():
+            orders, _as_of = await self.query_open_orders_paginated(account=account)
         return orders
+
+    async def _open_order_pages(self, account: str | None, page_size: int) -> AsyncIterator[QueryOrdersResultDTO]:
+        cursor = 0
+        while True:
+            page = await self._client.query_orders(
+                account_id=account,
+                strategy_id=self._sid,
+                states=OPEN_ORDER_STATES,
+                after_uid=cursor,
+                include_unproven=True,
+                limit=page_size,
+            )
+            yield page
+            if len(page.orders) < page_size or page.orders[-1].order_uid <= cursor:
+                return
+            cursor = page.orders[-1].order_uid
 
     async def query_open_orders_paginated(
         self,
@@ -465,77 +609,124 @@ class GatewayBroker(BrokerAdapter):
         """Ascending ``after_uid`` pagination returning ``(orders, {acc: (owner_seq, ts_us)})`` from first page."""
         out: list[OrderView] = []
         first_as_of: dict[str, tuple[int, int]] = {}
-        cursor = 0
-        while True:
+        async for page in self._open_order_pages(account, page_size):
+            if not first_as_of and page.as_of:
+                first_as_of = {acc: (v.owner_seq, v.ts_us) for acc, v in page.as_of.items()}
+            out.extend(_open_order_views(page))
+        return out, first_as_of
+
+    async def query_open_orders(self, account: str) -> OrderQueryResult:
+        for _attempt in range(_OPEN_ORDERS_READ_ATTEMPTS):
+            orders: list[OrderView] = []
+            marks: set[int | None] = set()
+            with _query_errors():
+                async for page in self._open_order_pages(account, 1000):
+                    marks.add(_watermark(page, account))
+                    orders.extend(_open_order_views(page))
+            # Pages at different watermarks are not one consistent read.
+            if len(marks) == 1:
+                return OrderQueryResult(account=account, orders=tuple(orders), watermark=marks.pop())
+        raise QueryFailed("E_UNSTABLE_READ", "open orders kept changing while being paged")
+
+    async def query_orders_by_cids(self, account: str, cids: Sequence[str]) -> OrderQueryResult:
+        if not 1 <= len(cids) <= MAX_QUERY_CIDS:
+            raise ValueError(f"query_orders_by_cids needs 1 to {MAX_QUERY_CIDS} cids, got {len(cids)}")
+        with _query_errors():
             res = await self._client.query_orders(
                 account_id=account,
                 strategy_id=self._sid,
-                states=OPEN_ORDER_STATES,
-                after_uid=cursor,
-                include_unproven=True,
-                limit=page_size,
+                client_order_ids=list(cids),
+                limit=len(cids),
             )
-            if not first_as_of and res.as_of:
-                first_as_of = {acc: (v.owner_seq, v.ts_us) for acc, v in res.as_of.items()}
-            if not res.orders:
-                break
-            for o in res.orders:
-                ov = _order_snapshot_to_view(o)
-                if not ov.is_terminal or ov.unproven_qty > 0:
-                    out.append(ov)
-            last_uid = res.orders[-1].order_uid
-            if last_uid <= cursor or len(res.orders) < page_size:
-                break
-            cursor = last_uid
-        return out, first_as_of
+        return OrderQueryResult(
+            account=account,
+            orders=tuple(_order_snapshot_to_view(o) for o in res.orders),
+            watermark=_watermark(res, account),
+        )
+
+    async def has_order_history(self, account: str) -> bool:
+        with _query_errors():
+            res = await self._client.query_orders(account_id=account, strategy_id=self._sid, limit=1)
+        return bool(res.orders)
+
+    async def _allocation(self, account: str) -> GetAllocationResultDTO:
+        with _query_errors():
+            dto = await self._client.get_allocation(account_id=account)
+        self._alloc_cache[account] = dto
+        return dto
+
+    async def account_snapshot(self, account: str) -> AccountSnapshot:
+        dto = await self._allocation(account)
+        return AccountSnapshot(
+            account=account,
+            asset=_allocation_asset(account, dto),
+            positions=tuple(_allocation_positions(account, dto)),
+            unproven=tuple(
+                UnprovenView(order_uid=u.order_uid, symbol=u.symbol, side=u.side, qty=u.unproven_qty, reason=u.reason)
+                for u in dto.unproven
+            ),
+            frozen=tuple(FreezeView(symbol=f.symbol, side=f.side, reason=f.reason, ts_us=f.ts_us) for f in dto.frozen),
+            trading_day=dto.account_day,
+            ready=dto.ready,
+            not_ready_reason=dto.not_ready_reason,
+            watermark=dto.owner_seq,
+            version=dto.owner_version,
+            ts_us=dto.ts_us,
+        )
+
+    async def corporate_actions(self, symbol: str, *, start_day: str, end_day: str) -> list[CorporateActionView]:
+        with _query_errors():
+            res = await self._client.get_divid_factors(symbol=symbol, start_date=start_day, end_date=end_day)
+        return [
+            CorporateActionView(
+                symbol=symbol,
+                ex_day=f.ex_date,
+                cash_per_share=_money.e4_to_yuan(f.interest_e4),
+                bonus_ratio=f.stock_bonus_bp / 10_000,
+                transfer_ratio=f.stock_gift_bp / 10_000,
+                allot_ratio=f.allot_num_bp / 10_000,
+                allot_price=_money.e4_to_yuan(f.allot_price_e4),
+            )
+            for f in res.factors
+        ]
+
+    async def trading_dates(self, start_day: str, end_day: str) -> list[str]:
+        # Shanghai and Shenzhen share one trading calendar.
+        with _query_errors():
+            res = await self._client.get_trading_dates(market="SH", start_date=start_day, end_date=end_day)
+        return sorted(res.dates)
 
     async def positions(self, account: str) -> list[PositionView]:
         if self.is_shared_account(account):
-            dto = await self._client.get_allocation(account_id=account)
-            self._alloc_cache[account] = dto
-            return [
-                PositionView(
-                    account=account,
-                    symbol=p.symbol,
-                    total_qty=p.total_qty,
-                    sellable_qty=p.sellable_qty,
-                    reserved_sell_qty=p.reserved_sell_qty,
-                    free_sellable_qty=p.free_sellable_qty,
-                    cost=_money.e4_to_yuan(p.cost_e4),
-                    cost_price=_money.e4_to_yuan(p.cost_e4 // p.total_qty) if p.total_qty > 0 else None,
-                )
-                for p in dto.positions
-            ]
-        res = await self._client.get_positions(account_id=account, with_req_start=True)
+            return _allocation_positions(account, await self._allocation(account))
+        with _query_errors():
+            res = await self._client.get_positions(account_id=account, with_req_start=True)
         return _unshared_positions_to_views(account, res.positions)
 
     async def asset(self, account: str) -> AssetView:
         if self.is_shared_account(account):
-            dto = await self._client.get_allocation(account_id=account)
-            self._alloc_cache[account] = dto
-            return AssetView(
-                account=account,
-                cash=_money.e4_to_yuan(dto.cash_e4),
-                reserved_cash=_money.e4_to_yuan(dto.reserved_cash_e4),
-                free_cash=_money.e4_to_yuan(dto.free_cash_e4),
-                owner_version=dto.owner_version,
-                ready=dto.ready,
-                not_ready_reason=dto.not_ready_reason,
-                ts_us=dto.ts_us,
-            )
-        res = await self._client.get_asset(account_id=account, with_req_start=True)
+            return _allocation_asset(account, await self._allocation(account))
+        with _query_errors():
+            res = await self._client.get_asset(account_id=account, with_req_start=True)
         return _unshared_asset_to_view(account, res)
 
-    async def bars(self, symbol: str, period: str, count: int) -> list[Bar]:
-        res = await self.bars_batch([symbol], period, count)
+    async def bars(
+        self, symbol: str, period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> list[Bar]:
+        res = await self.bars_batch([symbol], period, count, dividend_type=dividend_type)
         return res.get(symbol, [])
 
-    async def bars_batch(self, symbols: Sequence[str], period: str, count: int) -> dict[str, list[Bar]]:
+    async def bars_batch(
+        self, symbols: Sequence[str], period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> dict[str, list[Bar]]:
         if len(symbols) > MAX_BARS_BATCH_SYMBOLS:
             raise ValueError(f"bars_batch supports at most {MAX_BARS_BATCH_SYMBOLS} symbols")
         if not symbols:
             return {}
-        res = await self._client.get_market_data(symbols=list(symbols), period=period, count=count)
+        with _query_errors():
+            res = await self._client.get_market_data(
+                symbols=list(symbols), period=period, count=count, dividend_type=dividend_type
+            )
         out: dict[str, list[Bar]] = {}
         for sym in symbols:
             tbl = res.data.get(sym)
@@ -557,8 +748,7 @@ class GatewayBroker(BrokerAdapter):
                         return 0
                     return int(row[i])
 
-                ts_raw = tbl.index[r_idx] if r_idx < len(tbl.index) else 0
-                ts_us = int(ts_raw) if isinstance(ts_raw, int) else 0
+                ts_us = _bar_end_us(tbl.index[r_idx], period) if r_idx < len(tbl.index) else 0
                 sym_bars.append(
                     Bar(
                         symbol=sym,
@@ -575,8 +765,12 @@ class GatewayBroker(BrokerAdapter):
             out[sym] = sym_bars
         return out
 
-    async def instrument(self, symbol: str) -> InstrumentView:
-        res = await self._client.get_instrument_detail(symbol=symbol)
+    async def instrument(self, symbol: str, *, fresh: bool = False) -> InstrumentView:
+        with _query_errors():
+            if fresh:
+                res = await self._client.get_instrument_detail(symbol=symbol, max_age_s=0)
+            else:
+                res = await self._client.get_instrument_detail(symbol=symbol)
         d = res.detail
         tick = _money.e4_to_yuan(d.price_tick_e4) if (d.price_tick_e4 is not None and d.price_tick_e4 > 0) else None
         return InstrumentView(
@@ -622,6 +816,7 @@ class LiveClientBridge:
         on_resync_cb: Callable[[str, int, str], None],
         on_account_status_cb: Callable[[str, bool], None],
         on_state_cb: Callable[[str, str | None], None],
+        on_resync_request_cb: Callable[[], None] | None = None,
     ) -> None:
         self._sid = strategy_id
         self._intent_log = intent_log
@@ -686,7 +881,12 @@ class LiveClientBridge:
                 on_connection_state=_safe_state,
             ),
         )
-        self.broker = GatewayBroker(client=self._client, strategy_id=strategy_id, intent_log=intent_log)
+        self.broker = GatewayBroker(
+            client=self._client,
+            strategy_id=strategy_id,
+            intent_log=intent_log,
+            on_resync_request=on_resync_request_cb,
+        )
 
     @property
     def state(self) -> str:
@@ -959,7 +1159,7 @@ class LiveClientBridge:
 
         if last_res.accepted:
             self._intent_log.compact_atomic(keep_intents)
-            self.broker.set_confirmed(takeover_id, last_res.round)
+            self.broker.set_confirmed(takeover_id, last_res.round, seq_epoch=si.seq_epoch)
             snap = StartSnapshot(
                 mode="live",
                 accounts=accounts,

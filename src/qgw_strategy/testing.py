@@ -24,6 +24,7 @@ from qgw_strategy.api import (
     Bar,
     BrokerAdapter,
     Context,
+    DividendType,
     InstrumentView,
     MarketPhase,
     NotLive,
@@ -402,16 +403,22 @@ class FakeBroker(BrokerAdapter):
             ts_us=self._now_us,
         )
 
-    async def bars(self, symbol: str, period: str, count: int) -> list[Bar]:
+    async def bars(
+        self, symbol: str, period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> list[Bar]:
+        if dividend_type != "none":
+            raise NotImplementedError("FakeBroker has no adjusted bars")
         rows = self._bars.get((symbol, period), [])
         return list(rows[-count:]) if count > 0 else list(rows)
 
-    async def bars_batch(self, symbols: Sequence[str], period: str, count: int) -> dict[str, list[Bar]]:
+    async def bars_batch(
+        self, symbols: Sequence[str], period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> dict[str, list[Bar]]:
         if len(symbols) > MAX_BARS_BATCH_SYMBOLS:
             raise ValueError(f"bars_batch supports at most {MAX_BARS_BATCH_SYMBOLS} symbols")
-        return {sym: await self.bars(sym, period, count) for sym in symbols}
+        return {sym: await self.bars(sym, period, count, dividend_type=dividend_type) for sym in symbols}
 
-    async def instrument(self, symbol: str) -> InstrumentView:
+    async def instrument(self, symbol: str, *, fresh: bool = False) -> InstrumentView:
         if symbol in self._instruments:
             return self._instruments[symbol]
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
@@ -446,8 +453,8 @@ class PaperBroker(BrokerAdapter):
         initial_cash: float = 100_000.0,
         subscribe_fn: Callable[[Sequence[str]], Awaitable[None]] | None = None,
         unsubscribe_fn: Callable[[Sequence[str]], Awaitable[None]] | None = None,
-        bars_batch_fn: Callable[[Sequence[str], str, int], Awaitable[dict[str, list[Bar]]]] | None = None,
-        instrument_fn: Callable[[str], Awaitable[InstrumentView]] | None = None,
+        bars_batch_fn: Callable[..., Awaitable[dict[str, list[Bar]]]] | None = None,
+        instrument_fn: Callable[..., Awaitable[InstrumentView]] | None = None,
         now_us_fn: Callable[[], int] | None = None,
         trading_day_fn: Callable[[], str] | None = None,
         on_order_cb: Callable[[OrderView], Awaitable[None] | None] | None = None,
@@ -710,20 +717,26 @@ class PaperBroker(BrokerAdapter):
             ts_us=self._now_us_fn(),
         )
 
-    async def bars(self, symbol: str, period: str, count: int) -> list[Bar]:
-        res = await self.bars_batch([symbol], period, count)
+    async def bars(
+        self, symbol: str, period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> list[Bar]:
+        res = await self.bars_batch([symbol], period, count, dividend_type=dividend_type)
         return res.get(symbol, [])
 
-    async def bars_batch(self, symbols: Sequence[str], period: str, count: int) -> dict[str, list[Bar]]:
+    async def bars_batch(
+        self, symbols: Sequence[str], period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> dict[str, list[Bar]]:
         if len(symbols) > MAX_BARS_BATCH_SYMBOLS:
             raise ValueError(f"bars_batch supports at most {MAX_BARS_BATCH_SYMBOLS} symbols")
         if self._bars_batch_fn is None:
             return {s: [] for s in symbols}
-        return await self._bars_batch_fn(symbols, period, count)
+        if dividend_type == "none":
+            return await self._bars_batch_fn(symbols, period, count)
+        return await self._bars_batch_fn(symbols, period, count, dividend_type=dividend_type)
 
-    async def instrument(self, symbol: str) -> InstrumentView:
+    async def instrument(self, symbol: str, *, fresh: bool = False) -> InstrumentView:
         if self._instrument_fn is not None:
-            return await self._instrument_fn(symbol)
+            return await (self._instrument_fn(symbol, fresh=True) if fresh else self._instrument_fn(symbol))
         exch = symbol.split(".")[-1] if "." in symbol else "SH"
         return InstrumentView(symbol=symbol, exchange=exch, price_tick=0.01)
 

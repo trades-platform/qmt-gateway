@@ -1712,7 +1712,8 @@ class QuoteHub:
         canon, _, _ = normalize_symbol(symbol)
         now_us = self._clock.now_us()
         cached = self._instruments.get(canon)
-        if cached is not None and (now_us - cached[1]) <= max_age_s * 1_000_000:
+        # max_age_s=0 means "no cache", even within the same clock tick.
+        if cached is not None and max_age_s > 0 and (now_us - cached[1]) <= max_age_s * 1_000_000:
             return cached[0]
         src = self._require_source_agent()
         assert self._rpc_caller is not None

@@ -40,11 +40,12 @@ from qmt_gateway.core.allocation import UNASSIGNED_OWNER
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.domain.enums import AccountReadiness
 from qmt_gateway.domain.models import Position, StockAsset
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.northbound.runtime import NorthboundHandle, start_northbound
 from qmt_gateway.sdk.cursor import CursorBook
 from qmt_gateway.sdk.seqstore import AccountRecord, StoreState
 from qmt_gateway.service import GatewayService
-from qgw_strategy.api import NotLive, OrderOutcomeUnknown, OrderRejected, RiskPausedError
+from qgw_strategy.api import NotLive, OrderNotSent, OrderRejected, SessionGeneration
 from qgw_strategy.config import RuntimeConfig
 from qgw_strategy.host import _verify_startup_policy
 from qgw_strategy.live import (
@@ -199,38 +200,8 @@ def _yaml(db_path: Path, backup_dir: Path, *, session_guard: str = "enforce") ->
     )
 
 
-async def _start_gateway(tmp_path: Path) -> tuple[GatewayService, NorthboundHandle, str, FakeClock]:
-    clock = _clock_at(10, 0)
-    cfg = load_config_text(_yaml(tmp_path / "b7.db", tmp_path / "bkp"))
-    svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
+def _seed_strategies(svc: GatewayService, clock: FakeClock) -> None:
     app = svc._app
-    link = _FakeLink("htsc-01", link_epoch=1)
-    app.agents._links["htsc-01"] = link  # type: ignore[assignment]
-    for acc_id in ("acc_shared", "acc_excl"):
-        app.agents.set_account_state(acc_id, AccountReadiness.READY, reason="test")
-        app.cache.set_snapshot_direct(
-            acc_id,
-            asset=StockAsset(
-                account_id=acc_id,
-                account_type="STOCK",
-                available_cash_e4=5_000_000_000,
-                frozen_cash_e4=0,
-                obs_us=clock.now_us(),
-            ),
-            positions=[
-                Position(
-                    account_id=acc_id,
-                    symbol="600000.SH",
-                    total_qty=1000,
-                    available_qty=1000,
-                    cost_price_e4=100_000,
-                    obs_us=clock.now_us(),
-                )
-            ],
-            req_start_us=clock.now_us() - 1000,
-            link_epoch=1,
-        )
-
     reg = svc.strategy_registry
     fs = reg.get_or_create_fee_schedule()
     reg.create_strategy(
@@ -308,6 +279,45 @@ async def _start_gateway(tmp_path: Path) -> tuple[GatewayService, NorthboundHand
         has_orphans=False,
         has_unproven_cash=False,
     )
+
+
+async def _start_gateway(
+    tmp_path: Path, *, seed: bool = True
+) -> tuple[GatewayService, NorthboundHandle, str, FakeClock]:
+    """``seed=False`` restarts on the database an earlier call left in ``tmp_path``."""
+    clock = _clock_at(10, 0)
+    cfg = load_config_text(_yaml(tmp_path / "b7.db", tmp_path / "bkp"))
+    svc = await GatewayService.start(cfg, clock=clock, run_ticker=False)
+    app = svc._app
+    link = _FakeLink("htsc-01", link_epoch=1)
+    app.agents._links["htsc-01"] = link  # type: ignore[assignment]
+    for acc_id in ("acc_shared", "acc_excl"):
+        app.agents.set_account_state(acc_id, AccountReadiness.READY, reason="test")
+        app.cache.set_snapshot_direct(
+            acc_id,
+            asset=StockAsset(
+                account_id=acc_id,
+                account_type="STOCK",
+                available_cash_e4=5_000_000_000,
+                frozen_cash_e4=0,
+                obs_us=clock.now_us(),
+            ),
+            positions=[
+                Position(
+                    account_id=acc_id,
+                    symbol="600000.SH",
+                    total_qty=1000,
+                    available_qty=1000,
+                    cost_price_e4=100_000,
+                    obs_us=clock.now_us(),
+                )
+            ],
+            req_start_us=clock.now_us() - 1000,
+            link_epoch=1,
+        )
+
+    if seed:
+        _seed_strategies(svc, clock)
 
     handle = await start_northbound(svc, cfg, clock=clock, run_ticker=True)
     assert handle is not None
@@ -901,7 +911,7 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
                 side="BUY",
                 qty=100,
                 price_e4=100_000,
-                ts_us=clock.now_us(),
+                ts_us=int(time.time() * 1_000_000),  # retention is measured on the wall clock
             )
         )
 
@@ -975,14 +985,14 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
             assert rej_gw.value.code == "E_ALLOC_CASH"
             assert "insufficient alloc cash" in rej_gw.value.msg
 
-            # Intent write failure -> zero wire request & raises StateDbError (not business reject exceptions).
+            # Intent write failure -> zero wire request & raises OrderNotSent.
             orders_before_err = int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
             orig_append = intent_log.append_sync
             intent_log.append_sync = lambda _rec: (_ for _ in ()).throw(StateDbError("disk full"))  # type: ignore[method-assign]
             try:
-                with pytest.raises(StateDbError) as exc_io:
+                with pytest.raises(OrderNotSent) as exc_io:
                     await bridge.broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
-                assert not isinstance(exc_io.value, (OrderRejected, RiskPausedError, NotLive, OrderOutcomeUnknown))
+                assert isinstance(exc_io.value.__cause__, StateDbError)
             finally:
                 intent_log.append_sync = orig_append  # type: ignore[method-assign]
             assert int(svc._app.db.conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]) == orders_before_err
@@ -1107,6 +1117,151 @@ async def test_generation_binding_multibatch_pagination_shared_adapter_and_n6(tm
     resync2 = book2.adopt_negotiated_accounts(["acc_shared", "acc_removed"])
     assert ("acc_removed", 10) in resync2
     assert book2.records["acc_removed"].active is True
+
+
+# ---- Session generation, watermarks and strategy-requested resync ----
+
+
+async def test_resync_changes_takeover_and_gateway_rejects_old_generation(tmp_path: Path) -> None:
+    async def _bridge(nb_url: str) -> LiveClientBridge:
+        b = LiveClientBridge(
+            url=nb_url,
+            strategy_id="s_live",
+            secret=SEC_LIVE,
+            accounts=["acc_shared"],
+            expected_gateway_id="gw-b7",
+            seq_store_path=tmp_path / "seq.json",
+            intent_log=state_db.intents,
+            on_quote_cb=lambda _q: None,
+            on_order_event_cb=lambda _a, _s, _o: None,
+            on_resync_cb=lambda _a, _s, _r: None,
+            on_account_status_cb=lambda _a, _r: None,
+            on_state_cb=lambda _s, _d: None,
+        )
+        await b.start()
+        await b.wait_ready(timeout_s=5.0)
+        await _confirm(b)
+        return b
+
+    async def _confirm(b: LiveClientBridge) -> None:
+        pol = await b.get_session_policy()
+        out = await b.reconcile_and_confirm_takeover(
+            policy=pol, run_id=None, on_start_orders="adopt", restored=False
+        )
+        assert out.accepted is True
+
+    async def _place_with(b: LiveClientBridge, gen: SessionGeneration, cid: str) -> None:
+        await b._client.place_order(
+            account_id="acc_shared",
+            client_order_id=cid,
+            biz="BUY",
+            symbol="600000.SH",
+            qty=100,
+            price_e4=100_000,
+            takeover_id=gen.takeover_id,
+            round=gen.round,
+        )
+
+    state_db = StateDb.open(tmp_path / "s_live_state", "s_live")
+    svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    bridge = await _bridge(nb_url)
+    try:
+        broker = bridge.broker
+        gen_a = broker.session_generation()
+        assert await broker.has_order_history("acc_shared") is False
+        before = await broker.query_open_orders("acc_shared")
+        ref = await broker.place("acc_shared", "600000.SH", "BUY", 100, price=10.0)
+        after = await broker.query_open_orders("acc_shared")
+        assert before.orders == () and [o.cid for o in after.orders] == [ref.cid]
+        assert before.watermark is not None and after.watermark is not None and after.watermark > before.watermark
+        by_cid = await broker.query_orders_by_cids("acc_shared", [ref.cid, "never-sent"])
+        snap = await broker.account_snapshot("acc_shared")
+        assert [o.cid for o in by_cid.orders] == [ref.cid]
+        assert by_cid.watermark == after.watermark == snap.watermark
+        assert snap.asset.reserved_cash > 0 and await broker.has_order_history("acc_shared") is True
+
+        await _confirm(bridge)
+        gen_b = broker.session_generation()
+        assert gen_b.seq_epoch == gen_a.seq_epoch
+        assert (gen_b.takeover_id, gen_b.round) != (gen_a.takeover_id, gen_a.round)
+        with pytest.raises(GatewayError) as stale:
+            await _place_with(bridge, gen_a, "stale-gen")
+        assert stale.value.code == "E_TAKEOVER_PENDING"
+        assert (await broker.query_orders_by_cids("acc_shared", ["stale-gen"])).orders == ()
+    finally:
+        await bridge.close()
+        await handle.stop()
+        await svc.stop(0.2)
+
+    # A gateway restart keeps the data epoch and counts rounds from 1 again, yet the generation still differs.
+    svc, handle, nb_url, _clock = await _start_gateway(tmp_path, seed=False)
+    try:
+        bridge = await _bridge(nb_url)
+        try:
+            gen_c = bridge.broker.session_generation()
+            assert gen_c.seq_epoch == gen_a.seq_epoch and gen_c.round == gen_a.round
+            assert gen_c not in (gen_a, gen_b)
+        finally:
+            await bridge.close()
+    finally:
+        await handle.stop()
+        await svc.stop(0.2)
+        state_db.close()
+
+
+async def test_host_runs_takeover_again_when_strategy_requests_resync(tmp_path: Path) -> None:
+    svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    out_file = tmp_path / "resync.json"
+    code = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from qgw_strategy.api import NotLive\n"
+        "from qgw_strategy.host import run_host\n"
+        "from strategies.sma_cross import SmaCrossStrategy as S\n"
+        "rec = {}\n"
+        "def gen(ctx):\n"
+        "    g = ctx.broker.session_generation()\n"
+        "    return [g.seq_epoch, g.takeover_id, g.round]\n"
+        "async def on_start(self, ctx, snapshot):\n"
+        "    ctx.call_every(0.05, 'ask', non_trading_day=True)\n"
+        "async def on_timer(self, ctx, name):\n"
+        "    if rec:\n"
+        "        return\n"
+        "    rec['before'] = gen(ctx)\n"
+        "    ctx.broker.request_resync()\n"
+        "    try:\n"
+        "        await ctx.broker.place('acc_shared', '600000.SH', 'BUY', 100, price=10.0, cid='too-early')\n"
+        "    except NotLive:\n"
+        "        rec['blocked'] = True\n"
+        "async def on_resync(self, ctx, account, next_seq, reason):\n"
+        "    rec.update(after=gen(ctx), account=account, reason=reason)\n"
+        "    await ctx.broker.place(account, '600000.SH', 'BUY', 100, price=10.0, cid='after-resync')\n"
+        "    Path(sys.argv[3]).write_text(json.dumps(rec), encoding='utf-8')\n"
+        "S.on_start, S.on_timer, S.on_resync = on_start, on_timer, on_resync\n"
+        "raise SystemExit(run_host(sid='s_live', managed=False, "
+        "state_root=Path(sys.argv[1]), log_dir=Path(sys.argv[2])))\n"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, str(tmp_path / "st"), str(tmp_path / "lg"), str(out_file),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        cwd=REPO_ROOT, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE}),
+    )
+    try:
+        for _ in range(200):
+            if (out_file.is_file() and out_file.stat().st_size) or proc.returncode is not None:
+                break
+            await asyncio.sleep(0.05)
+        rec = json.loads(out_file.read_text(encoding="utf-8"))
+        assert rec["blocked"] is True and (rec["account"], rec["reason"]) == ("acc_shared", "requested")
+        assert rec["after"][0] == rec["before"][0] and rec["after"][1:] != rec["before"][1:]
+        cids = [r[0] for r in svc._app.db.conn.execute("SELECT client_order_id FROM orders").fetchall()]
+        assert cids == ["after-resync"]
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        await handle.stop()
+        await svc.stop(0.2)
 
 
 # ---- 7. Local state.db host integration (exit 2, restored, start/stop save, reconnect) ----

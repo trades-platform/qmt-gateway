@@ -561,6 +561,7 @@ class StrategyHost:
         # ---- STEP 3: Start GatewayClient & wait_ready with fast-fail via last_end ----
         work_q: asyncio.Queue[_WorkItem] = asyncio.Queue(maxsize=WORKER_QUEUE_MAX)
         resync_evt = asyncio.Event()
+        resync_requested = asyncio.Event()  # asked for by the strategy; also set in resync_evt
         snapshot_owner_seqs: dict[str, int] = {}
 
         def _enqueue(item: _WorkItem) -> None:
@@ -577,6 +578,10 @@ class StrategyHost:
             resync_evt.set()
             _enqueue(_WorkItem("resync", bridge.broker.current_generation if bridge else None, (acc, nseq, rsn)))
 
+        def _on_resync_request() -> None:
+            resync_requested.set()
+            resync_evt.set()
+
         bridge = LiveClientBridge(
             url=gw_url,
             strategy_id=self.sid,
@@ -592,6 +597,7 @@ class StrategyHost:
             on_resync_cb=_on_resync_signal,
             on_account_status_cb=lambda _acc, _rdy: None,
             on_state_cb=lambda _st, _det: None,
+            on_resync_request_cb=_on_resync_request,
         )
 
         # Start managed stdin stop-command monitor immediately if present
@@ -954,6 +960,17 @@ class StrategyHost:
                                         f"reconcile not accepted: {out2.reason if out2 is not None else 'stopped'}"
                                     )
                                 snapshot_owner_seqs.update(out2.owner_seqs)
+                                if resync_requested.is_set():
+                                    resync_requested.clear()
+                                    for acc in cur_si.accounts:
+                                        next_seq = snapshot_owner_seqs.get(acc, 0) + 1
+                                        _enqueue(
+                                            _WorkItem(
+                                                "resync",
+                                                bridge.broker.current_generation,
+                                                (acc, next_seq, "requested"),
+                                            )
+                                        )
                             if paper_broker is not None:
                                 paper_broker.on_trading_day(new_pol.trading_day)
                             last_session_gen = cur_si.gen
