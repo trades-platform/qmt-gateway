@@ -105,6 +105,7 @@ async def _run(
             )
             svc.configure_strategy_logs(extra_secrets=(token,))
             stop_event.add_fence(svc.begin_spm_shutdown)
+            stop_event.add_fence(svc.workers.begin_shutdown)
             nb = await start_northbound(svc, cfg)
             if nb is not None:
                 # The stop-signal callback fences the northbound layer before `web.stop()` starts draining (D20).
@@ -137,6 +138,7 @@ async def _run(
             await svc.run_auto_restore(web_ready=True)
         except Exception:
             log.exception("auto-restore on startup failed")
+        svc.workers.allow_start()
         await stop_event.wait()
     finally:
         log.info("qmt-gateway-web shutting down...")
@@ -147,7 +149,8 @@ async def _run(
             nb.begin_shutdown()  # also on error paths: fenced before any await below
         if svc is not None:
             try:
-                spm_rep = await svc.stop_all_strategies()
+                # Workers stop in parallel; how that ends is logged but is no error of the gateway.
+                spm_rep, _ = await asyncio.gather(svc.stop_all_strategies(), svc.workers.stop_all())
                 ext_errors.extend(spm_rep.errors)
             except Exception as exc:
                 log.exception("error stopping strategies")

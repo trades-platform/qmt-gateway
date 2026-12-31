@@ -19,6 +19,7 @@ from qmt_gateway.config import (
     GatewayConfig,
     YamlStrategiesImportPlan,
     resolve_strategy_runner,
+    resolve_worker_runner,
 )
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentManager
@@ -45,6 +46,8 @@ from qmt_gateway.core.system_settings import SystemSettingsStore
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.tickflow import TickflowSource
 from qmt_gateway.core.winjob import set_windows_anti_sleep
+from qmt_gateway.core.worker_manager import WorkerManager
+from qmt_gateway.core.worker_store import WorkerStore
 from qmt_gateway.domain.accounts import AccountRouter
 from qmt_gateway.redaction import (
     LogRedactionInstall,
@@ -143,6 +146,7 @@ class GatewayApp:
         try:
             # Raises ConfigError for configs that were built without going through load_config.
             self.strategy_runner = resolve_strategy_runner(config)
+            self.worker_runner = resolve_worker_runner(config)
             self.db = Database(
                 db_path if str(db_path) == ":memory:" else canonical_db_path(db_path),
                 on_safe_mode=self._on_safe_mode,
@@ -359,6 +363,15 @@ class GatewayApp:
                 clock=self.clock,
             )
             self.strategy_logs.bind_session_probe(self.takeover.has_active_session)
+            self.workers = WorkerManager(
+                config,
+                WorkerStore(self.db),
+                self.alerts,
+                self.redactor,
+                runner=self.worker_runner,
+                is_trading_day=self.calendar.is_trading_day,
+                clock=self.clock,
+            )
             self._backup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qgw-backup")
             self._eod_backup_deferred: bool = False
             self.last_backup_us: int | None = None
@@ -367,6 +380,8 @@ class GatewayApp:
                 disk_paths.append(self.db.path)
             if self.strategy_runner.log_root is not None:
                 disk_paths.append(self.strategy_runner.log_root)
+            if self.worker_runner.log_root is not None:
+                disk_paths.append(self.worker_runner.log_root)
             if config.logging.dir.strip():
                 disk_paths.append(Path(config.logging.dir))
             self.notifier = OpsNotifier(
@@ -424,6 +439,7 @@ class GatewayApp:
             self.takeover.arm_startup_deadlines()
             self.allocation.run_self_audit(enter_safe_mode_on_failure=True)
             self.restore.on_gateway_startup()
+            self.workers.on_gateway_startup(restore_pending=self.restore.is_restore_pending())
             if self.ops_journal is not None:
                 self.ops_journal.reconcile_unresolved_intents(self.db.conn)
         except BaseException:
@@ -434,6 +450,7 @@ class GatewayApp:
         self.servers: list[ServerTransport] = []
         self._ticker_task: asyncio.Task[None] | None = None
         self._running: bool = False
+        self._stop_report: StopReport | None = None
         self._log_listener: logging.handlers.QueueListener | None = None
         self._log_handler: logging.Handler | None = None
         self._log_file_handler: logging.Handler | None = None
@@ -482,6 +499,8 @@ class GatewayApp:
             return True
         if self.config.alerts.webhooks:
             return True
+        if self.workers.needs_calendar():
+            return True
         return any(
             aa.state in ("ENABLING", "ACTIVE", "DISABLING")
             for aa in self.strategy_registry.generation.alloc_accounts.values()
@@ -528,6 +547,7 @@ class GatewayApp:
             if self.agents.account_state(acct.account_id).value == "READY"
         )
         gen = self.strategy_registry.generation
+        workers = self.workers.counts()
         open_jobs = int(
             self.db.conn.execute("SELECT COUNT(*) FROM cancel_jobs WHERE state != 'DONE'").fetchone()[0]
         )
@@ -539,6 +559,8 @@ class GatewayApp:
             "accounts_total": len(self.router.all_accounts()),
             "strategies_total": len(gen.strategies),
             "strategies_running": sum(1 for s in gen.strategies if self.spm.has_live_run(s)),
+            "workers_expected": workers["expected"],
+            "workers_running": workers["running"],
             "open_cancel_jobs": open_jobs,
             "restore_pending": self.restore.is_restore_pending(),
             "last_backup_us": self.last_backup_us,
@@ -583,6 +605,7 @@ class GatewayApp:
 
     def _on_restore_unlocked(self) -> None:
         """Immediately catch up a deferred EOD backup once restore lock is released (§5.3)."""
+        self.workers.on_restore_unlocked()
         if self._eod_backup_deferred or str(self.db.path) != ":memory:":
             self.trigger_eod_backup(tag="post-restore")
 
@@ -708,6 +731,7 @@ class GatewayApp:
                     ("quotes.tick", self.quotes.tick),
                     ("quote_fallback.tick", self.quote_fallback.tick),
                     ("calendar.tick", self.calendar.tick),
+                    ("workers.tick", self.workers.tick),
                     ("takeover.tick", self.takeover.tick),
                     ("cancel_jobs.tick", self.cancel_jobs.tick),
                     ("switches.tick", self._tick_config_switches),
@@ -733,20 +757,26 @@ class GatewayApp:
         return [s.bound_address for s in self.servers]
 
     async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport:
-        """Stop in reverse order: SPM -> Ticker -> Agent sessions (bye) -> Listeners -> DB (§2.3, §7.10).
+        """Stop in reverse order: SPM and workers -> Ticker -> Agent sessions (bye) -> Listeners -> DB (§2.3, §7.10).
 
         Collects all component shutdown errors into ``StopReport`` and writes ``meta.spm_clean_stop_us``
-        ONLY when every component (spm/web/nb/app) stopped with zero errors.
+        ONLY when every component (spm/web/nb/app) stopped with zero errors. Background workers stop next to the
+        strategies, but their outcome is only logged: it says nothing about trading. A repeated call returns the
+        first report.
         """
+        if self._stop_report is not None:
+            return self._stop_report
         errors: list[str] = list(external_errors)
         self._running = False
         self.spm.begin_shutdown()
+        self.workers.begin_shutdown()
         self.strategy_logs.begin_shutdown()
         if self._ticker_task is not None:
             self._ticker_task.cancel()
             await asyncio.gather(self._ticker_task, return_exceptions=True)
             self._ticker_task = None
 
+        workers_stopped = asyncio.ensure_future(self.workers.stop_all())
         try:
             spm_rep = await self.spm.stop_all()
             errors.extend(spm_rep.errors)
@@ -754,6 +784,8 @@ class GatewayApp:
             log.exception("error stopping strategy process manager")
             errors.append(f"spm_stop:{type(exc).__name__}")
         finally:
+            await workers_stopped
+            self.workers.close()
             self.strategy_logs.close()
             self.notifier.close(wait=False)
             self._backup_executor.shutdown(wait=False)
@@ -802,7 +834,8 @@ class GatewayApp:
         self.db.close()
         self._db_lock.release()
         self._teardown_logging()
-        return StopReport(ok=(len(errors) == 0), errors=tuple(errors))
+        self._stop_report = StopReport(ok=(len(errors) == 0), errors=tuple(errors))
+        return self._stop_report
 
     def _teardown_logging(self) -> None:
         if self._log_listener is not None:

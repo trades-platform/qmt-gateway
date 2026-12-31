@@ -184,6 +184,7 @@ flowchart LR
 * 只读大查询（历史订单/成交/事件分页导出 >10k 行）经 `asyncio.to_thread` 在只读连接执行，不触碰领域内存对象。
 * 日志：`QueueHandler` → 后台 `QueueListener` 落盘。
 * 定时：单个 `Ticker` 协程（100ms）负责 RPC 超时扫描、心跳判活、宽限期跟进、日切；令牌桶惰性补充无需定时器。
+* 后台服务（`core/worker_manager.py`，说明见 [background-workers.md](background-workers.md)）：服务代码在各自的进程中运行，loop 只做状态判断与调度，由 `Ticker` 的 `workers.tick` 驱动，触发时刻每秒比较一次。拉起与终止进程用专属 2 线程池，参数校验用另一个线程池，卡住的校验不会堵住启停；管道的读、写、等待用 `_thread` 线程，孙进程占住管道时不影响网关退出。控制消息经 `call_soon_threadsafe` 回到 loop，每轮最多处理 100 条，队列满时读线程等待。运行记录走 `WorkerStore` 的独立事务，写入失败不会进入 `SAFE_MODE`。
 
 ---
 
@@ -2787,6 +2788,8 @@ class GatewayService:
     def cancel_jobs(self) -> CancelJobExecutor: ...        # 持久清撤执行器与停机检查（v3）
     @property
     def spm(self) -> StrategyProcessManager: ...           # 内置策略进程托管器（v3）
+    @property
+    def workers(self) -> WorkerManager: ...                # 后台服务的进程、任务与日志
     def begin_spm_shutdown(self) -> None: ...              # 同步停机围栏（v3）
     def strategy_procs_overview(self) -> list[StrategyProcView]: ...  # 托管策略运行概览（v3）
     async def start_strategy(self, sid: str, *, target_rev: int | None = None, expected_rev: int, expected_run_id: str | None, actor: str) -> StrategyProcView: ...  # 启动托管策略（v3）

@@ -1,26 +1,44 @@
-"""``qgw_worker`` host over real pipes and processes: output isolation, runs, cancellation, exit, describe/check."""
+"""``qgw_worker`` over real pipes and processes: the host by itself, then managed by the gateway."""
 
 from __future__ import annotations
 
 import _thread
-from collections.abc import Callable, Iterator
+import asyncio
+from collections.abc import AsyncIterator, Callable, Iterator
+import contextlib
 import json
 import logging
 import os
 from pathlib import Path
 import queue
 import re
+import signal
+import sqlite3
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from typing import Any
 
+import msgspec
 import pytest
 
 from qgw_strategy.logsink import ProcessLock
 from qgw_worker.api import every, times
+from qmt_gateway.app import GatewayApp
+from qmt_gateway.clock import FakeClock
+from qmt_gateway.config import GatewayConfig, load_config_text, resolve_worker_runner
+from qmt_gateway.core import worker_manager
+from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.childproc import kill_process_tree, open_exclusive_stderr, spawn_process
+from qmt_gateway.core.worker_manager import WorkerManager, WorkerView
+from qmt_gateway.core.worker_store import WorkerRevRow, WorkerRow, WorkerStore, WorkerTaskRow
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.redaction import SecretRedactor
+from qmt_gateway.service import GatewayService
+from qmt_gateway.storage.db import Database
+from qmt_gateway.storage.migrate import migrate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SECRET = "feed-token-0123456789"
@@ -611,3 +629,685 @@ def test_invalid_trigger_declarations_are_rejected() -> None:
     ):
         with pytest.raises(ValueError):
             bad()
+
+
+# ---------------------------------------------------------------------- Managed by the gateway
+
+QUOTED_SECRET = 'pa"ss\\word-0123'
+
+SVC = '''
+import asyncio, json, os, subprocess, sys, time
+from qgw_worker.api import Params, Result, SecretRef, Worker, task, times
+
+class SvcParams(Params):
+    token: SecretRef | None = None
+    label: str = "v1"
+    keep: int = 1
+    ticker: str = ""
+
+class Secs(Params):
+    secs: float = 60.0
+
+class Svc(Worker):
+    """Managed service"""
+    Params = SvcParams
+    max_parallel = 2
+
+    def setup(self):
+        if self.params.ticker:
+            subprocess.Popen([sys.executable, "-c", self.params.ticker, str(self.state_dir / "tick")])
+
+    @task(title="Quick", triggers=[times("09:00")])
+    async def quick(self, run):
+        self.log.info("one", n=1, debug=os.environ.get("DEBUG"))
+        return Result(self.params.label)
+
+    @task
+    async def sleeper(self, run):
+        await asyncio.sleep(60)
+
+    @task(params=Secs)
+    async def block_loop(self, run):
+        time.sleep(run.params.secs)
+
+    @task
+    def talk(self, run):
+        self.log.info("token is " + os.environ["FEED_TOKEN"], quoted=os.environ["QUOTED"])
+        print("env", sorted(os.environ))
+        subprocess.run([sys.executable, "-c", "import os; print(os.environ['FEED_TOKEN'])"], check=True)
+        raise RuntimeError("failed with " + os.environ["FEED_TOKEN"])
+
+    @task
+    async def flood(self, run):
+        fd = self._ctx.health.__self__._out_fd
+        fake = json.dumps({"type": "finished", "run_id": run.id, "status": "succeeded"}).encode()
+        data = memoryview(b"x" * 5_000_000 + fake + b"\\n")
+        while data:
+            data = data[os.write(fd, data):]
+        raise RuntimeError("not succeeded")
+
+    @task
+    async def sick(self, run):
+        self.health("source lost")
+
+    @task
+    async def well(self, run):
+        self.health(None)
+
+class Ends(Worker):
+    async def serve(self):
+        pass
+'''
+# Says it is ready and never reads or writes again.
+DEAF_HOST = "import time; print('{\"type\": \"ready\", \"tasks\": []}', flush=True); time.sleep(60)"
+
+
+def _gateway_config(tmp: Path, *, extra: str = "", **runner: Any) -> GatewayConfig:
+    options = {"env_allowlist": ["FEED_TOKEN", "SHORT", "DEBUG", "QUOTED", "UNSET_VAR"], "stop_grace_s": 5} | runner
+    return load_config_text(
+        'node_id: "1"\nagent_listen: {endpoints: ["tcp://127.0.0.1:0"]}\n'
+        f'database: {{path: "{(tmp / "gw.db").as_posix()}"}}\nworker_runner: {json.dumps(options)}\n{extra}'
+    )
+
+
+def _write_workers(tmp: Path) -> Path:
+    workers = tmp / "workers"
+    workers.mkdir(exist_ok=True)
+    (workers / "__init__.py").touch()
+    (workers / "svc.py").write_text(SVC, encoding="utf-8")
+    return workers
+
+
+def _seed(store: WorkerStore, worker_id: str, *, desired: str = "running", **config: Any) -> None:
+    config = {"entry": "workers.svc:Svc", "params": {}, "env_passthrough": []} | config
+    with store.tx() as tx:
+        tx.insert(
+            WorkerRow(
+                worker_id=worker_id, worker_id_norm=worker_id, current_rev=1, effective_rev=1, created_us=1,
+                updated_us=1, desired=desired,  # type: ignore[arg-type]
+            )
+        )  # fmt: skip
+        tx.insert(
+            WorkerRevRow(worker_id=worker_id, rev=1, config_json=json.dumps(config), actor="op", created_us=1)
+        )
+
+
+class Managed:
+    """A manager with real processes. Its clock only moves when told to; processes run in real time."""
+
+    def __init__(self, tmp: Path, **runner: Any) -> None:
+        self.cfg = _gateway_config(tmp, **runner)
+        self.clock = FakeClock(now_us=time.time_ns() // 1000)
+        self.db = Database(tmp / "gw.db")
+        migrate(self.db, node_id="1")
+        self.alerts = AlertSink(clock=self.clock)
+        self.app_redactor = SecretRedactor(["strategy-secret"])
+        self.mgr = WorkerManager(
+            self.cfg,
+            WorkerStore(self.db),
+            self.alerts,
+            self.app_redactor,
+            runner=resolve_worker_runner(self.cfg),
+            is_trading_day=lambda _day: True,
+            clock=self.clock,
+            workers_dir=_write_workers(tmp),
+        )
+        self.mgr.heartbeat_s = 0.1
+        self.state = tmp / "worker_state"
+
+    async def boot(self, *seeds: str, **config: Any) -> WorkerView:
+        for worker_id in seeds or ("w1",):
+            _seed(self.mgr.store, worker_id, **config)
+        self.mgr.on_gateway_startup(restore_pending=False)
+        self.mgr.allow_start()
+        return await self.until("RUNNING")
+
+    async def until(self, want: str | Callable[[WorkerView], bool], worker_id: str = "w1") -> WorkerView:
+        def met(view: WorkerView) -> bool:
+            return view.state == want if isinstance(want, str) else want(view)
+
+        async with asyncio.timeout(15):
+            while not met(view := self.mgr.view(worker_id)):
+                self.mgr.tick()
+                await asyncio.sleep(0.01)
+        return view
+
+    def advance(self, seconds: float) -> WorkerView:
+        self.clock.advance(seconds)
+        self.mgr.tick()
+        return self.mgr.view("w1")
+
+    def request(self, task: str, worker_id: str = "w1") -> str:
+        # The service compares the start limit and stamps its log lines with the real time.
+        self.clock.set_now_us(time.time_ns() // 1000)
+        return self.mgr.run_now(worker_id, task, actor="op").run.run_id
+
+    async def run(self, task: str, worker_id: str = "w1") -> tuple[str, dict[str, Any]]:
+        run_id = self.request(task, worker_id)
+        await self.until(lambda _v: self.mgr.run_view(run_id).run.finished_us is not None, worker_id)
+        run = self.mgr.run_view(run_id).run
+        return run.state, json.loads(run.result_json or "{}") | {"run_id": run_id}
+
+    async def started(self, task: str) -> str:
+        run_id = self.request(task)
+        await self.until(lambda _v: self.mgr.run_view(run_id).run.started_us is not None)
+        return run_id
+
+    def exits(self) -> list[tuple[str, int | None, str | None]]:
+        """``(why started, exit code, reason)``, oldest first."""
+        return [(p.start_reason, p.exit_code, p.exit_reason) for p in reversed(self.mgr.store.procs("w1"))]
+
+    def codes(self) -> list[str]:
+        return [a.code for a in self.alerts.recent(1000)]
+
+
+@contextlib.asynccontextmanager
+async def _managed(tmp: Path, **runner: Any) -> AsyncIterator[Managed]:
+    gw = Managed(tmp, **runner)
+    try:
+        yield gw
+    finally:
+        await gw.mgr.stop_all()
+        gw.mgr.close()
+        gw.db.close()
+
+
+@pytest.fixture(autouse=True)
+def _service_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, value in (("FEED_TOKEN", SECRET), ("SHORT", "abc12"), ("DEBUG", "1"), ("QUOTED", QUOTED_SECRET)):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("QGW_WEB_TOKEN", "web-token-that-must-not-leak-0123456789")
+
+
+def _end_process(view: WorkerView) -> None:
+    assert view.pid is not None
+    os.kill(view.pid, signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL)
+
+
+def _conflict(exc: pytest.ExceptionInfo[GatewayError]) -> str:
+    return str(exc.value.data["reason"])
+
+
+async def test_unexpected_exits_restart_with_growing_delays_until_there_are_too_many(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        first = await gw.boot()
+        _end_process(first)
+        for delay in (5, 10, 20, 40):
+            view = await gw.until("BACKOFF")
+            assert view.restart_in_s == delay and view.proc_id is None
+            assert gw.advance(delay - 1).state == "BACKOFF"
+            assert gw.advance(1).state == "STARTING"
+            view = await gw.until("RUNNING")
+            assert view.pid != first.pid
+            _end_process(view)
+        view = await gw.until("FAILED")
+        assert (view.reason, view.desired, view.crashes) == ("crash_loop", "running", 5)
+        assert [start for start, _code, _why in gw.exits()] == ["boot"] + ["recover"] * 4
+        assert gw.codes() == ["WORKER_CRASHED"] * 4 + ["WORKER_FAILED"]
+        gw.advance(3600)
+        assert gw.mgr.view("w1").state == "FAILED"
+
+        # Starting by hand counts anew, and is reported as the end of the failure.
+        gw.mgr.start("w1", actor="op")
+        assert (await gw.until("RUNNING")).crashes == 0
+        assert gw.codes()[-1] == "WORKER_RECOVERED"
+
+
+async def test_leaving_with_exit_code_zero_is_unexpected_too(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        _seed(gw.mgr.store, "w1", entry="workers.svc:Ends")
+        gw.mgr.on_gateway_startup(restore_pending=False)
+        gw.mgr.allow_start()
+        view = await gw.until("BACKOFF")
+        assert (view.reason, view.detail) == ("exited", "serve returned")
+        assert gw.exits() == [("boot", 0, "exited: serve returned")]
+
+
+async def test_configuration_errors_fail_at_once_without_revealing_values(tmp_path: Path) -> None:
+    cases = {
+        "missing": ({"entry": "workers.gone:Gone"}, "cannot load workers.gone:Gone"),
+        "type": ({"params": {"keep": "abc"}}, "params.keep"),
+        "unset": ({"params": {"token": "${ENV:UNSET_VAR}"}}, "environment variable UNSET_VAR is not set"),
+        "refused": ({"env_passthrough": ["HOME"]}, "HOME is not in worker_runner.env_allowlist"),
+        "short": ({"params": {"token": "${ENV:SHORT}"}}, "environment variable SHORT must have at least 8"),
+    }
+    async with _managed(tmp_path) as gw:
+        for name, (config, _reason) in cases.items():
+            _seed(gw.mgr.store, name, **config)
+        gw.mgr.on_gateway_startup(restore_pending=False)
+        gw.mgr.allow_start()
+        gw.mgr.tick()
+        for _ in cases:  # One start per second.
+            gw.clock.advance(1)
+            gw.mgr.tick()
+        for name, (_config, reason) in cases.items():
+            view = await gw.until("FAILED", name)
+            assert view.reason == "config_error" and reason in (view.detail or ""), view
+            assert "abc12" not in (view.detail or "")
+            assert view.desired == "running"
+        assert gw.codes() == ["WORKER_FAILED"] * len(cases)
+
+
+async def test_automatic_restart_keeps_the_parameters_of_the_last_start(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        view = await gw.boot()
+        view = await gw.mgr.save_params("w1", base_rev=1, params={"label": "v2"}, env_passthrough=[], actor="op")
+        assert (view.current_rev, view.effective_rev, view.unapplied_changes) == (2, 1, True)
+        with pytest.raises(GatewayError) as stale:
+            await gw.mgr.save_params("w1", base_rev=1, params={"label": "v3"}, env_passthrough=[], actor="op")
+        assert _conflict(stale) == "stale_rev"
+        with pytest.raises(GatewayError) as bad:
+            await gw.mgr.save_params("w1", base_rev=2, params={"keep": "abc"}, env_passthrough=[], actor="op")
+        assert bad.value.data["field"] == "params.keep"
+
+        _end_process(gw.mgr.view("w1"))
+        await gw.until("BACKOFF")
+        gw.advance(5)
+        await gw.until("RUNNING")
+        assert (await gw.run("quick"))[1]["summary"] == "v1"
+        gw.mgr.restart("w1", expected_proc_id=gw.mgr.view("w1").proc_id, actor="op")
+        view = await gw.until("RUNNING")
+        assert (await gw.run("quick"))[1]["summary"] == "v2" and not view.unapplied_changes
+
+
+async def test_unresponsive_service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker_manager, "LOOP_BLOCKED_S", 0.3)
+    settings = {"params": {"secs": 1.0}, "timeout_s": 86400}
+    async with _managed(tmp_path) as gw:
+        pid = (await gw.boot()).pid
+        [task] = [t for t in gw.mgr.view("w1").tasks if t.task == "block_loop"]
+        await gw.mgr.save_task("w1", "block_loop", base_version=task.version, settings=settings, actor="op")
+        # The loop is busy for a while and comes back.
+        run_id = await gw.started("block_loop")
+        assert (await gw.until("UNHEALTHY")).reason == "loop_blocked"
+        assert (await gw.until("RUNNING")).pid == pid
+        assert gw.mgr.run_view(run_id).run.state == "SUCCEEDED" and gw.codes() == []
+
+        # Its own complaint never restarts it, however long it lasts.
+        await gw.run("sick")
+        view = await gw.until("UNHEALTHY")
+        assert (view.reason, view.detail) == ("self_reported", "source lost")
+        gw.advance(61)
+        await gw.until(lambda v: v.reason == "self_reported")
+        gw.advance(3600)
+        await gw.until(lambda v: v.reason == "self_reported")
+        assert gw.codes() == ["WORKER_UNHEALTHY"]
+        assert gw.mgr.view("w1").pid == pid
+
+    settings["params"] = {"secs": 60.0}
+    for limit, restarts in ((300, True), (0, False)):
+        path = tmp_path / str(limit)
+        path.mkdir()
+        async with _managed(path, unresponsive_restart_s=limit) as gw:
+            pid = (await gw.boot()).pid
+            await gw.mgr.save_task("w1", "block_loop", base_version=1, settings=settings, actor="op")
+            await gw.started("block_loop")
+            await gw.until("UNHEALTHY")
+            gw.advance(299)
+            assert gw.mgr.view("w1").pid == pid and gw.codes() == ["WORKER_UNHEALTHY"]
+            view = gw.advance(2)
+            if not restarts:
+                assert (view.state, view.pid) == ("UNHEALTHY", pid)
+                continue
+            # While the old process is being ended no other can start.
+            assert view.state == "STOPPING"
+            with pytest.raises(GatewayError) as busy:
+                gw.mgr.start("w1", actor="op")
+            assert _conflict(busy) == "already_active"
+            await gw.until("BACKOFF")
+            gw.advance(5)
+            assert (await gw.until("RUNNING")).pid != pid
+            assert gw.exits()[0][2] == "unresponsive"
+            assert gw.codes() == ["WORKER_UNHEALTHY", "WORKER_CRASHED", "WORKER_RECOVERED"]
+
+
+async def test_start_timeout_and_a_full_stderr_file_restart_the_service(tmp_path: Path) -> None:
+    async with _managed(tmp_path, stderr_max_mb=1) as gw:
+        await gw.boot()
+        [stderr] = (tmp_path / "worker_logs" / "w1").glob("stderr-*.log")
+        with stderr.open("ab") as f:
+            f.write(b"x" * 1_100_000)
+        gw.advance(61)
+        await gw.until("BACKOFF")
+        gw.mgr._argv = lambda *_a: [sys.executable, "-c", "import time; time.sleep(60)"]  # type: ignore[method-assign]
+        gw.advance(5)
+        await gw.until(lambda v: v.pid is not None)
+        assert gw.advance(59).state == "STARTING"
+        assert gw.advance(1).state == "STOPPING"
+        await gw.until("BACKOFF")
+        assert [why for _start, _code, why in gw.exits()] == ["stderr_flood", "start_timeout"]
+
+
+async def test_stopping_and_starting_by_the_user(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        view = await gw.boot(params={"ticker": TICKER})
+        first = view.proc_id
+        tick = gw.state / "w1" / "tick"
+        _until(tick.exists)
+        await gw.started("sleeper")
+        gw.advance(1)
+        gw.mgr.restart("w1", expected_proc_id=first, actor="op")
+        with pytest.raises(GatewayError) as busy:
+            gw.mgr.start("w1", actor="op")
+        assert _conflict(busy) == "already_active"
+        second = (await gw.until("RUNNING")).proc_id
+        for call in (gw.mgr.stop, gw.mgr.restart, gw.mgr.kill):
+            with pytest.raises(GatewayError) as stale:
+                call("w1", expected_proc_id=first, actor="op")
+            assert _conflict(stale) == "stale_proc"
+
+        # A restart that becomes a stop starts nothing.
+        gw.mgr.restart("w1", expected_proc_id=second, actor="op")
+        gw.mgr.stop("w1", expected_proc_id=second, actor="op")
+        view = await gw.until("STOPPED")
+        assert view.desired == "stopped" and not view.archived
+        gw.advance(120)
+        assert gw.mgr.view("w1").state == "STOPPED"
+        with pytest.raises(GatewayError) as idle:
+            gw.mgr.restart("w1", expected_proc_id=None, actor="op")
+        assert _conflict(idle) == "not_running"
+        assert gw.exits() == [("boot", 0, "user_restart"), ("user", 0, "user_restart")]
+        [run] = gw.mgr.store.runs("w1")
+        assert (run.state, run.reason) == ("INTERRUPTED", "service_restarted")
+        _assert_ticker_dead(tick)
+
+        # Waiting to be restarted: stop cancels it, start does it right away.
+        for ending in ("stop", "start"):
+            gw.mgr.start("w1", actor="op")
+            _end_process(await gw.until("RUNNING"))
+            await gw.until("BACKOFF")
+            if ending == "stop":
+                gw.mgr.stop("w1", expected_proc_id=None, actor="op")
+                assert gw.advance(60).state == "STOPPED"
+            else:
+                gw.mgr.start("w1", actor="op")
+                await gw.until("RUNNING")
+        assert gw.advance(60).crashes == 0
+        assert gw.codes() == ["WORKER_CRASHED"] * 2
+
+
+async def test_service_that_reads_nothing_is_killed_after_the_grace_period(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        gw.mgr._argv = lambda *_a: [sys.executable, "-c", DEAF_HOST]  # type: ignore[method-assign]
+        await gw.boot()
+        proc = gw.mgr._services["w1"].proc
+        assert proc is not None and proc.link is not None
+        for _ in range(100):
+            proc.link.send(b"x" * 100_000 + b"\n")
+        assert proc.link.send(b"\n") is False
+        gw.mgr.stop("w1", expected_proc_id=proc.proc_id, actor="op")
+        assert gw.advance(4).state == "STOPPING"
+        t0 = time.monotonic()
+        gw.advance(1)
+        await gw.until("STOPPED")
+        assert time.monotonic() - t0 < 3
+
+        # Or at once if the user does not want to wait.
+        gw.mgr.start("w1", actor="op")
+        view = await gw.until("RUNNING")
+        with pytest.raises(GatewayError) as early:
+            gw.mgr.kill("w1", expected_proc_id=view.proc_id, actor="op")
+        assert _conflict(early) == "not_stopping"
+        gw.mgr.stop("w1", expected_proc_id=view.proc_id, actor="op")
+        gw.mgr.kill("w1", expected_proc_id=view.proc_id, actor="op")
+        await gw.until("STOPPED")
+
+
+async def test_oversized_message_is_dropped_whole_and_reading_goes_on(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        await gw.boot()
+        state, result = await gw.run("flood")
+        assert (state, result["error"]) == ("FAILED", "RuntimeError: not succeeded")
+        assert gw.mgr.view("w1").bad_messages == 1
+        gw.advance(40)
+        assert (await gw.until("RUNNING")).state == "RUNNING"  # Heartbeats still arrive.
+        assert (await gw.run("quick"))[0] == "SUCCEEDED"
+
+
+async def test_creating_a_service_and_validation_that_hangs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with _managed(tmp_path) as gw:
+        await gw.boot()
+        params = {"token": "${ENV:FEED_TOKEN}"}
+        view = await gw.mgr.create("New.1", entry="workers.svc:Svc", params=params, actor="op")
+        assert (view.state, view.desired, view.tasks[0].enabled) == ("STOPPED", "stopped", False)
+        assert view.tasks[0].settings["triggers"][0]["times"] == ["09:00"]
+        for worker_id, entry, more, reason in (
+            ("new.1.", "workers.svc:Svc", {}, "exists"),
+            ("../x", "workers.svc:Svc", {}, "worker_id"),
+            ("con", "workers.svc:Svc", {}, "worker_id"),
+            ("n" * 62, "workers.svc:Svc", {}, "worker_id"),
+            ("n", "os:system", {}, "entry"),
+            ("n", "workers.svc:Nope", {}, "entry"),
+            ("n", "workers.svc:Svc", {"env_passthrough": ["QGW_WEB_TOKEN"]}, "env_passthrough"),
+        ):
+            with pytest.raises(GatewayError) as bad:
+                await gw.mgr.create(worker_id, entry=entry, params={}, actor="op", **more)
+            assert reason in bad.value.data.values(), (worker_id, entry, bad.value)
+        assert len(gw.mgr.views()) == 2
+
+        monkeypatch.setattr(worker_manager, "TOOL_TIMEOUT_S", 1.5)
+        tick = tmp_path / "hang-tick"
+        (tmp_path / "workers" / "svc.py").write_text(
+            "import subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {TICKER!r}, {str(tick)!r}])\ntime.sleep(60)\n",
+            encoding="utf-8",
+        )
+        checks = [
+            asyncio.create_task(
+                gw.mgr.save_params("w1", base_rev=1, params={"keep": i}, env_passthrough=[], actor="op")
+            )
+            for i in range(4)
+        ]
+        await gw.until(lambda _v: tick.exists())
+        view = gw.mgr.view("w1")
+        gw.mgr.stop("w1", expected_proc_id=view.proc_id, actor="op")
+        await gw.until("STOPPED")
+        assert not any(check.done() for check in checks)
+        for outcome in await asyncio.gather(*checks, return_exceptions=True):
+            assert isinstance(outcome, GatewayError) and outcome.data["reason"] == "check_timeout"
+        _assert_ticker_dead(tick)
+        assert gw.mgr.view("w1").current_rev == 1
+
+
+async def test_logs_hide_secrets_without_touching_ordinary_values_or_the_gateway_redactor(tmp_path: Path) -> None:
+    async with _managed(tmp_path) as gw:
+        await gw.boot("w1", "w2", env_passthrough=["FEED_TOKEN", "DEBUG", "QUOTED"])
+        # What a service writes past its host, for example from a child process, is only hidden when read.
+        (state, talk), (_ok, quick) = await asyncio.gather(gw.run("talk"), gw.run("quick"))
+        assert state == "FAILED" and talk["error"] == "RuntimeError: failed with ***"
+        log_dir = tmp_path / "worker_logs" / "w1"
+        [segment] = log_dir.glob("app-*.jsonl")
+        leaked = {"ts_us": gw.clock.now_us(), "level": "ERROR", "msg": QUOTED_SECRET, "n": 1, "run_id": "other"}
+        with segment.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(leaked | {"theirs": "strategy-secret"}) + "\n")
+
+        page = (await gw.mgr.logs.read_logs("w1", limit=500)).to_dict()
+        assert all("level" in item for item in page["items"])
+        text = json.dumps(page) + json.dumps((await gw.mgr.logs.read_logs("w1", stream="stderr")).to_dict())
+        for hidden in (SECRET, json.dumps(QUOTED_SECRET)[1:-1], "strategy-secret", "QGW_WEB_TOKEN"):
+            assert hidden not in text
+        assert page["items"][-1]["msg"] == "***" and page["items"][-1]["n"] == 1
+        [one] = [item for item in page["items"] if item["msg"] == "one"]
+        assert (one["n"], one["debug"]) == (1, "1")
+        assert gw.app_redactor.redact_text(f"1 {SECRET}") == f"1 {SECRET}"
+        assert SECRET not in json.dumps([[a.msg, a.data] for a in gw.alerts.recent()])
+
+        errors = await gw.mgr.logs.read_logs("w1", level="ERROR", day=gw.clock.trading_day())
+        assert {item["level"] for item in errors.items} == {"ERROR"}
+        mine = await gw.mgr.logs.read_run_logs("w1", talk["run_id"])
+        assert {item["run_id"] for item in mine["items"]} == {talk["run_id"]} and not mine["pruned"]
+        assert any(item["ev"] == "run_finished" for item in mine["items"])
+
+        # Following a run ends by itself, and the limits are its own.
+        events = [name async for name, _data in gw.mgr.logs.follow_run("w1", quick["run_id"], cursor="1:0",
+                                                                       poll_interval_s=0.05)]  # fmt: skip
+        assert events[-1] == "end" and "log" in events
+        streams = [gw.mgr.logs.open_log_stream(w) for w in ("w1", "w1", "w2", "w2")]
+        with pytest.raises(GatewayError) as full:
+            gw.mgr.logs.open_log_stream("w2")
+        assert full.value.data["limit"] == 4
+        for stream in streams:
+            stream.release()  # type: ignore[attr-defined]
+
+        segment.rename(log_dir / "gone")
+        (log_dir / "app-00000009.jsonl").write_text(
+            json.dumps({"ts_us": gw.clock.now_us() + 3_600_000_000, "level": "INFO", "msg": "later"}) + "\n"
+        )
+        gone = await gw.mgr.logs.read_run_logs("w1", talk["run_id"])
+        assert gone["items"] == [] and gone["pruned"]
+        with pytest.raises(GatewayError):
+            await gw.mgr.logs.read_logs("../w1")
+
+
+# ---------------------------------------------------------------------- Inside the gateway
+
+
+@contextlib.asynccontextmanager
+async def _gateway(tmp: Path, *, seed: bool = True, **runner: Any) -> AsyncIterator[GatewayService]:
+    cfg = _gateway_config(tmp, **runner)
+    if seed:
+        db = Database(tmp / "gw.db")
+        migrate(db, node_id="1")
+        _seed(WorkerStore(db), "w1")
+        db.close()
+    svc = await GatewayService.start(cfg)
+    svc.workers.workers_dir = _write_workers(tmp)
+    try:
+        svc.workers.allow_start()
+        async with asyncio.timeout(15):
+            while svc.workers.view("w1").state != "RUNNING":
+                await asyncio.sleep(0.02)
+        yield svc
+    finally:
+        await svc.stop()
+
+
+async def test_killing_a_worker_at_shutdown_still_counts_as_a_clean_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _gateway(tmp_path, stop_grace_s=1) as svc:
+        ready = svc._safe_to_shutdown_dict()
+        assert (ready["safe"], ready["blockers"]) == (True, [])
+        assert ready["notices"][0]["code"] == "background_workers_running"
+        assert ready["notices"][0]["data"] == {"workers": ["w1"]}
+        summary = svc._app._build_daily_selfcheck_summary()
+        assert (summary["workers_expected"], summary["workers_running"]) == (1, 1)
+
+        run_id = svc.workers.run_now("w1", "block_loop", actor="op").run.run_id
+        while svc.workers.run_view(run_id).run.started_us is None:
+            await asyncio.sleep(0.02)
+        stop_strategies = svc._app.spm.stop_all
+
+        async def slow_strategies() -> Any:
+            await asyncio.sleep(1.5)
+            return await stop_strategies()
+
+        monkeypatch.setattr(svc._app.spm, "stop_all", slow_strategies)
+        t0 = time.monotonic()
+        report = await svc.stop()
+        assert report.ok and time.monotonic() - t0 < 3  # Side by side, not one after the other.
+        assert await svc.stop() is report
+        assert svc.workers.view("w1").proc_id is None
+    db = sqlite3.connect(tmp_path / "gw.db")
+    try:
+        assert db.execute("SELECT value FROM meta WHERE key = 'spm_clean_stop_us'").fetchone() is not None
+        assert db.execute("SELECT exit_reason, exit_code FROM worker_procs").fetchall()[0][0] == "gateway_stop"
+        assert db.execute("SELECT state, reason FROM worker_runs").fetchall() == [("INTERRUPTED", "gateway_stopped")]
+        assert db.execute("SELECT desired FROM workers").fetchone()[0] == "running"
+    finally:
+        db.close()
+
+
+def test_restore_lock_is_released_without_an_event_loop(tmp_path: Path) -> None:
+    cfg = _gateway_config(tmp_path)
+    db = Database(tmp_path / "gw.db")
+    migrate(db, node_id="1")
+    _seed(WorkerStore(db), "w1")
+    with WorkerStore(db).tx() as tx:
+        tx.insert(
+            WorkerTaskRow(
+                worker_id="w1", task="quick", enabled=True, actor="op", updated_us=1, cursors_json="[1]",
+                config_json=json.dumps({"triggers": [{"kind": "times", "times": ["09:00"], "days": "trading"}]}),
+            )
+        )  # fmt: skip
+    db.conn.execute("INSERT INTO meta(key, value) VALUES('restore_pending', 'b-1')")
+    db.close()
+    app = GatewayApp(cfg)
+    try:
+        assert app._is_calendar_enforced()
+        with pytest.raises(GatewayError) as locked:
+            app.workers.start("w1", actor="op")
+        assert _conflict(locked) == "restore_pending"
+        app._on_restore_unlocked()
+        [cursor] = json.loads(app.workers.store.tasks("w1")[0].cursors_json)
+        assert abs(cursor - app.clock.now_us()) < 60_000_000
+        assert app.workers._writable(app.clock.mono())
+    finally:
+        asyncio.run(app.stop())
+
+
+async def test_failed_gateway_start_leaves_nothing_behind(tmp_path: Path) -> None:
+    async with _gateway(tmp_path) as svc:
+        port = svc._app.bound_addresses[0].rsplit(":", 1)[1]
+        other = tmp_path / "other"
+        other.mkdir()
+        cfg = _gateway_config(other)
+        listen = msgspec.structs.replace(cfg.agent_listen, endpoints=[f"tcp://127.0.0.1:{port}"])
+        before = set(threading.enumerate())
+        with pytest.raises(OSError):
+            await GatewayService.start(msgspec.structs.replace(cfg, agent_listen=listen))
+        assert not [t.name for t in set(threading.enumerate()) - before if t.name.startswith("qgw-worker")]
+
+
+def _until_row(path: Path, sql: str, timeout: float = 20) -> list[Any]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(path)) as db:
+            rows = db.execute(sql).fetchall()
+            if rows:
+                return rows
+        time.sleep(0.05)
+    raise AssertionError(f"no row for {sql}")
+
+
+def test_both_entry_points_run_workers_and_recover_from_being_killed(tmp_path: Path) -> None:
+    _write_workers(tmp_path)
+    db_path = tmp_path / "gw.db"
+    db = Database(db_path)
+    migrate(db, node_id="1")
+    _seed(WorkerStore(db), "w1", params={"ticker": TICKER})
+    _seed(WorkerStore(db), "gone", entry="workers.gone:Gone")
+    db.close()
+    (tmp_path / "gw.yaml").write_text(
+        'node_id: "1"\nagent_listen: {endpoints: ["tcp://127.0.0.1:0"]}\n'
+        f'database: {{path: "{db_path.as_posix()}"}}\nworker_runner: {{stop_grace_s: 3}}\n',
+        encoding="utf-8",
+    )
+    tick = tmp_path / "worker_state" / "w1" / "tick"
+    web_port = ["--port", "0"]
+    running = "SELECT proc_id FROM worker_procs WHERE worker_id = 'w1' AND ready_us IS NOT NULL AND exited_us IS NULL"
+    failed = "SELECT exit_reason FROM worker_procs WHERE worker_id = 'gone' AND exit_code = 2 AND started_us > {}"
+    seen: list[str] = []
+    for module, args in (("qmt_gateway", []), ("qmt_gateway.web", web_port)):
+        began = time.time_ns() // 1000
+        gateway = subprocess.Popen(
+            [sys.executable, "-m", module, "-c", str(tmp_path / "gw.yaml"), *args], cwd=tmp_path,
+            env=dict(os.environ) | {"PYTHONPATH": str(REPO_ROOT / "src")}, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        try:
+            _until_row(db_path, failed.format(began))
+            _until(lambda: _until_row(db_path, running)[0][0] not in seen, 20)
+            seen.append(_until_row(db_path, running)[0][0])
+            _until(tick.exists)
+        finally:
+            if module == "qmt_gateway" or sys.platform == "win32":
+                gateway.kill()
+            else:
+                gateway.terminate()
+            gateway.wait(15)
+        _assert_ticker_dead(tick)
+    rows = dict(_until_row(db_path, "SELECT proc_id, exit_reason FROM worker_procs WHERE worker_id = 'w1'"))
+    assert rows[seen[0]] == "gateway_crashed"
+    if sys.platform != "win32":
+        assert rows[seen[1]] == "gateway_stop"
+        assert _until_row(db_path, "SELECT value FROM meta WHERE key = 'spm_clean_stop_us'")

@@ -14,6 +14,8 @@ import signal
 import stat
 import subprocess
 import sys
+from collections import deque
+from collections.abc import Sequence
 from typing import IO, Any
 
 from qmt_gateway.constants import E_INVALID_PARAM
@@ -126,6 +128,28 @@ def kill_process_tree(proc: subprocess.Popen[bytes], job: WindowsProcessJob) -> 
         pass
 
 
+def reap_process_group(pid: int) -> None:
+    """POSIX: end what an exited process left behind in its group. On Windows closing the job does this."""
+    if sys.platform != "win32":
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def backoff_delay_s(delays_s: Sequence[int], failures: int) -> float:
+    """Wait before the next start after ``failures`` (>= 1) failures in a row; the last delay repeats."""
+    return float(delays_s[min(failures, len(delays_s)) - 1])
+
+
+def note_crash(crashes: deque[float], now: float, window_s: float) -> int:
+    """Record a crash at ``now`` and return how many happened within ``window_s``."""
+    crashes.append(now)
+    while now - crashes[0] > window_s:
+        crashes.popleft()
+    return len(crashes)
+
+
 def write_stop_command_sync(stdin: IO[bytes] | None, command: str) -> None:
     """Send ``command`` as one line + EOF off the asyncio loop thread (swallows BrokenPipe)."""
     if stdin is None:
@@ -185,6 +209,8 @@ def spawn_process(
         except WinJobError as jexc:
             if job_required:
                 kill_process_tree(proc, job)
+                if proc.stdout is not None:
+                    proc.stdout.close()
                 job.close()
                 raise
             logger.warning("best_effort Windows Job Object assign failed for %s: %s", name, jexc)
