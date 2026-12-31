@@ -5,7 +5,9 @@ All A-share exchanges share one calendar. The exchange answers one month per req
 not look like a complete month, so a changed interface or placeholder data leaves the cache as it was.
 
 A sync reads the current month first, then what is missing of this year and, from November on, of the next. The current
-month is read again every day at 06:00, because the exchange may still change it. Writes use a transaction of their own:
+month is read again every day at 06:00, because the exchange may still change it. If any of this fails, the calendar the
+Hong Kong exchange publishes for Stock Connect fills what is still missing. It never replaces a cached month: its file
+may be older and not know a closure announced at short notice. Writes use a transaction of their own:
 ``UnitOfWork`` is avoided on purpose, its failed COMMIT puts the whole gateway into SAFE_MODE.
 """
 
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import csv
 import datetime
 import json
 import logging
@@ -22,13 +25,20 @@ from typing import Any
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.storage.db import Database
-from qmt_gateway.transport.http_json import HttpsJsonClient
+from qmt_gateway.transport.http_json import HttpJsonError, HttpsJsonClient
 
 log = logging.getLogger("qmt_gateway.core.exchange_calendar")
 
 BASE_URL = "https://www.szse.cn"
 MONTH_PATH = "/api/report/exchange/onepersistenthour/monthList"
 REQUEST_TIMEOUT_S = 5.0
+HKEX_BASE_URL = "https://www.hkex.com.hk"
+HKEX_YEAR_PATH = (
+    "/-/media/HKEX-Market/Mutual-Market/Stock-Connect/Reference-Materials/"
+    "Trading-Hour,-Trading-and-Settlement-Calendar/{year}-Calendar_csv_e.csv"
+)
+HKEX_TIMEOUT_S = 10.0
+HKEX_REUSE_S = 60.0  # long enough for one sync, and shorter than any retry
 META_KEY = "trading_calendar"
 REFRESH_HOUR = 6
 NEXT_YEAR_FROM_MONTH = 11
@@ -57,6 +67,56 @@ def szse_fetcher() -> FetchMonth:
         if client is None:
             client = HttpsJsonClient(BASE_URL, headers={}, timeout_s=REQUEST_TIMEOUT_S)
         return await client.request("GET", MONTH_PATH, query={"month": month})
+
+    return fetch
+
+
+def parse_hkex_year(text: str) -> dict[str, list[dict[str, str]]]:
+    """Days by month, in the form of the Shenzhen exchange, out of a file that lists the weekdays of one year.
+
+    Mainland markets are open where their column is blank; closures are worded differently ("Holiday",
+    "Non-trading Day^"). Lines end with a lone carriage return.
+    """
+    rows = csv.reader(text.splitlines())
+    for header in rows:
+        names = [name.strip() for name in header]
+        if "Date" in names and "Shanghai & Shenzhen" in names:
+            break
+    else:
+        raise CalendarDataError("HKEX: no column for Shanghai & Shenzhen")
+    day_at, state_at = names.index("Date"), names.index("Shanghai & Shenzhen")
+    months: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        if not any(row):
+            continue
+        if len(row) != len(names):  # A cut-off line must not pass for a blank, open day.
+            raise CalendarDataError("HKEX: malformed line")
+        day = row[day_at].strip()
+        months.setdefault(day[:7], []).append({"jyrq": day, "jybz": "0" if row[state_at].strip() else "1"})
+    if not months:
+        raise CalendarDataError("HKEX: no days")
+    return months
+
+
+def hkex_fetcher() -> FetchMonth:
+    """Answers like :func:`szse_fetcher`; the months of a year come from one download."""
+    client: HttpsJsonClient | None = None
+    latest: tuple[str, float, dict[str, list[dict[str, str]]]] | None = None  # year, good until, months
+
+    async def fetch(month: str) -> Any:
+        nonlocal client, latest
+        year, now = month[:4], asyncio.get_running_loop().time()
+        if latest is None or latest[0] != year or now >= latest[1]:
+            if client is None:
+                client = HttpsJsonClient(HKEX_BASE_URL, headers={}, timeout_s=HKEX_TIMEOUT_S)
+            try:
+                months = parse_hkex_year(await client.request_text("GET", HKEX_YEAR_PATH.format(year=year)))
+            except HttpJsonError as exc:
+                if exc.status != 404:
+                    raise
+                months = {}  # not announced yet
+            latest = (year, now + HKEX_REUSE_S, months)
+        return {"data": latest[2].get(month, [])}
 
     return fetch
 
@@ -121,12 +181,14 @@ class ExchangeCalendar:
         *,
         clock: Clock,
         fetch: FetchMonth | None,
+        backup_fetch: FetchMonth | None = None,
         first_sync_wait_s: float = FIRST_SYNC_WAIT_S,
     ) -> None:
         self.on_change: Callable[[], None] = lambda: None
         self._db = db
         self._clock = clock
         self._fetch = fetch
+        self._backup_fetch = backup_fetch
         self._first_sync_wait_s = first_sync_wait_s
         self._months = self._load()  # "YYYY-MM" -> flags
         self._unsaved = False
@@ -177,32 +239,35 @@ class ExchangeCalendar:
         """Never raises: whatever goes wrong is logged and tried again later, and the cache stays valid."""
         now = self._clock.now_dt()
         month, sync_day = f"{now:%Y-%m}", self._sync_day(now)
-        try:
+        errors: list[str] = []
+        for name, fetch in (("SZSE", self._fetch), ("HKEX", self._backup_fetch)):
+            if fetch is None:
+                continue
             try:
-                flags = await self._month(month)
-                if flags is None:
-                    raise CalendarDataError(f"{month}: empty")
-                self._store({month: flags})
-            finally:
+                if fetch is self._fetch or month not in self._months:
+                    flags = parse_month(await fetch(month), month)
+                    if flags is None:
+                        raise CalendarDataError(f"{month}: empty")
+                    self._store({month: flags})
                 self._first_done = True
-            await self._complete_year(now.year)
-            if now.month >= NEXT_YEAR_FROM_MONTH:
-                await self._complete_year(now.year + 1, announced=False)
-        except Exception as exc:
-            covered = month in self._months
-            self._next_try_m = self._clock.mono() + (RETRY_S if covered else RETRY_UNCOVERED_S)
-            level = logging.DEBUG if self._warned_day == sync_day else logging.WARNING
-            self._warned_day = sync_day
-            fallback = "using the cached one" if covered else "asking the broker instead"
-            log.log(level, "syncing the trading calendar failed, %s: %s: %s", fallback, type(exc).__name__, exc)
-        else:
+                await self._complete_year(now.year, fetch)
+                if now.month >= NEXT_YEAR_FROM_MONTH:
+                    await self._complete_year(now.year + 1, fetch, announced=False)
+                break
+            except Exception as exc:
+                errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        self._first_done = True
+        if not errors:
             self._synced_day = sync_day
+            return
+        covered = month in self._months
+        self._next_try_m = self._clock.mono() + (RETRY_S if covered else RETRY_UNCOVERED_S)
+        level = logging.DEBUG if self._warned_day == sync_day else logging.WARNING
+        self._warned_day = sync_day
+        state = "this month is known anyway" if covered else "asking the broker instead"
+        log.log(level, "syncing the trading calendar failed, %s: %s", state, "; ".join(errors))
 
-    async def _month(self, month: str) -> str | None:
-        assert self._fetch is not None
-        return parse_month(await self._fetch(month), month)
-
-    async def _complete_year(self, year: int, *, announced: bool = True) -> None:
+    async def _complete_year(self, year: int, fetch: FetchMonth, *, announced: bool = True) -> None:
         """Add the missing months, all or none: only a whole year shows whether its holidays are in."""
         names = [f"{year}-{m:02}" for m in range(1, 13)]
         months = {name: self._months[name] for name in names if name in self._months}
@@ -210,7 +275,7 @@ class ExchangeCalendar:
         if not missing:
             return
         for name in missing:
-            flags = await self._month(name)
+            flags = parse_month(await fetch(name), name)
             if flags is None:
                 if announced:
                     raise CalendarDataError(f"{name}: empty")
