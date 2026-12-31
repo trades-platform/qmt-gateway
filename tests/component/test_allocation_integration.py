@@ -178,7 +178,7 @@ async def test_dual_owner_same_symbol_isolation_fills_and_paper_coexistence(tmp_
                 kind="managed",
                 allowed_accounts=("acc_shared",),
                 can_trade=False,
-                entry="strategies.sma_cross:SmaCross",
+                entry="strategies.grid:GridStrategy",
                 mode="paper",
             ),
             request_id="cr-paper",

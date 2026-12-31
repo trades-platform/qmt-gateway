@@ -409,7 +409,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
   sell_px = round_price(1.3 * 1.025, 0.001, "up")    # 1.333
   ```
 
-- **浮点比较注意事项**：来自行情、委托、持仓等边界的同一价格可直接比较；经过算术计算得到的浮点值不要直接用 `==`，也不要用固定容差判断均线交叉（长周期下微小真实差会被固定容差误判为相等）。需要精确比较时，可参照 `strategies/sma_cross.py` 用 `Fraction(repr(float(price)))` 做整数/有理数交叉相乘比较，或确认容差严格小于业务可能出现的最小真实差。
+- **浮点比较注意事项**：来自行情、委托、持仓等边界的同一价格可直接比较；经过算术计算得到的浮点值不要直接用 `==`，也不要用固定容差判断两个计算值的大小（多次累加后，微小的真实差会被固定容差误判为相等）。需要精确比较时，可用 `Fraction(repr(float(price)))` 做有理数运算（参照 `strategies/_common/ticks.py` 的 `exact`），或确认容差严格小于业务可能出现的最小真实差。
 - **`Context`**：`strategy_id`、`accounts`、`params`、`broker`、`state`、`log`、`now_us()`、`is_trading_day() -> bool | None`、`market_phase() -> MarketPhase`、`call_every(seconds, name, *, jitter_s=0)`（默认仅交易日触发，可显式声明非交易日运行）。
 - **`Strategy`**：`Params`、`on_start`、`on_quote`（可选）、`on_timer`（可选；K 线策略用 `on_timer + broker.bars()`）、`on_order`、`on_resync`、`on_stop`。
 - **Params 语义类型**：`Symbol`（大写 `600519.SH` / `000001.SZ`）、`SymbolList`（非空、不重复、最多 500 个，可用 `max_length` 收紧）、`BarPeriod`（`1m/5m/15m/30m/60m/1d/1w/1mon`；`15m/30m/60m` 由本地 `1m/5m` 数据合成，需先有相应数据）。策略也可以直接使用自己的 `Literal` 或枚举，无需修改网关。
@@ -437,7 +437,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
   5. 离线 broker 在途占用不足时拒绝委托；
   6. 实盘既有查询方法（`open_orders`、`positions`、`asset`、`bars`、`bars_batch`、`instrument`）失败时改抛 `QueryFailed`（原为 SDK 的 `GatewayError`）；
   7. 模拟盘与离线 broker 的撤单会触发 `on_order` 回报（原先没有）。
-- **从旧整数接口升级（对照表与 `sma_cross` 配置迁移）**：
+- **从旧整数接口升级（对照表）**：
 
   | 位置 | 旧名称 | 新名称（元） |
   |---|---|---|
@@ -449,8 +449,6 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
   | `AssetView` | `cash_e4` / `reserved_cash_e4` / `free_cash_e4` | `cash` / `reserved_cash` / `free_cash` |
   | `BrokerAdapter.place` | 位置参数 `price_e4` | 仅关键字参数 `*, price: float` |
   | `FakeBroker` / `PaperBroker` | `initial_cash_e4` / `cost_e4` / `fill_price_e4` | `initial_cash` / `cost` / `fill_price` |
-
-  已保存的 `sma_cross` 配置升级步骤：记下当前配置版本号 → 停止策略 → 升级代码 → 在策略编辑界面删除 `price_offset_e4` 并按元填写 `price_offset`（旧值除以 10000）→ 重新发布 → 启动（未修改直接启动会因未知参数 `price_offset_e4` 报错退出，不会下单）。如需回滚：停止策略 → 恢复旧版本 → 回滚到升级前记下的配置版本 → 启动（不能只改回参数名）。
 
 ### 6.2 SDK 公有化与北向 RPC（一次定型，方法数 29 → 32）
 
@@ -638,7 +636,7 @@ flowchart TB
 src/qgw_strategy/                              # 框架（进 qmt-gateway wheel，依赖仅 stdlib/msgspec/qmt_gateway.sdk）
   api.py  _money.py  statedb.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
 strategies/                                    # 用户策略（仓顶层，不进 wheel；只允许 import qgw_strategy.api / .testing）
-  sma_cross.py
+  grid.py  _grid/  _common/
 src/qmt_gateway/core/                          # strategy_registry.py / strategy_procs.py / winjob.py / takeover.py / cancel_jobs.py / strategy_logs.py / backup.py / notify.py / calendar.py
 src/qmt_gateway/web/                           # guards.py / api_strategies.py / api_strategy_config.py / api_strategy_logs.py / api_allocations.py / api_restore.py
 deploy/windows/install_gateway_task.ps1        # Windows 自带 schtasks 安装脚本（零 NSSM）

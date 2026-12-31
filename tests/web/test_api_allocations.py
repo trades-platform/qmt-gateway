@@ -72,7 +72,7 @@ async def test_allocations_5step_transfer_adjust_unfreeze_corp_action_lifecycle_
                 StrategyRevConfig(
                     kind="managed",
                     mode="live",
-                    entry="strategies.sma_cross:SmaCrossStrategy",
+                    entry="strategies.grid:GridStrategy",
                     allowed_accounts=("acc_s",),
                     can_trade=True,
                     cancel_on_disconnect=True,

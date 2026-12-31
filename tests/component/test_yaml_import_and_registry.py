@@ -353,7 +353,7 @@ async def test_live_generation_swap_and_safe_mode_rebuild(tmp_path: Path) -> Non
                 kind="managed",
                 allowed_accounts=("acc_stock",),
                 can_trade=False,
-                entry="strategies.sma_cross:SmaCross",
+                entry="strategies.grid:GridStrategy",
                 mode="paper",
             ),
             request_id="req-m1",

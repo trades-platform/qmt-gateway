@@ -23,6 +23,7 @@ from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 
 WEB_TOKEN = "b9_restore_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b9_restore_agent_htsc01_token_at_least_32_characters"
+_GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
 
 
 def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
@@ -78,7 +79,7 @@ async def _create_backup_db(
                 StrategyRevConfig(
                     kind="external_host",
                     mode="paper",
-                    entry="strategies.sma_cross:SmaCrossStrategy",
+                    entry="strategies.grid:GridStrategy",
                     allowed_accounts=("acc_a",),
                     can_trade=False,
                 ),
@@ -393,10 +394,10 @@ async def test_backup_after_ops_zero_missing_and_replay_aborted_safety(tmp_path:
         base_cfg = {
             "kind": "external_host",
             "mode": "paper",
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "entry": "strategies.grid:GridStrategy",
             "allowed_accounts": ["acc_a"],
             "can_trade": False,
-            "params": {"account": "acc_a", "symbol": "600519.SH"},
+            "params": _GRID_PARAMS,
         }
         r1 = await svc.create_strategy_web(
             sid="s_ops", config=base_cfg, request_id="req-cr-1", actor="op", publish=True
@@ -409,7 +410,7 @@ async def test_backup_after_ops_zero_missing_and_replay_aborted_safety(tmp_path:
 
         cfg2 = {
             **base_cfg,
-            "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 4, "slow_window": 8},
+            "params": {**_GRID_PARAMS, "grid_bp": 400},
         }
         await svc.save_strategy_config_web(
             "s_ops", config=cfg2, expected_config_rev=1, request_id="req-sv-2", actor="op"
@@ -528,15 +529,15 @@ async def test_redo_adjust_and_rollback(tmp_path: Path) -> None:
         base_cfg = {
             "kind": "external_host",
             "mode": "paper",
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "entry": "strategies.grid:GridStrategy",
             "allowed_accounts": ["acc_a"],
             "can_trade": False,
-            "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 3, "slow_window": 5},
+            "params": _GRID_PARAMS,
         }
         await svc.create_strategy_web(sid="s_rb", config=base_cfg, request_id="n2-cr", actor="op", publish=True)
         cfg2 = {
             **base_cfg,
-            "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 4, "slow_window": 8},
+            "params": {**_GRID_PARAMS, "grid_bp": 400},
         }
         await svc.save_strategy_config_web(
             "s_rb", config=cfg2, expected_config_rev=1, request_id="n2-sv2", actor="op"

@@ -28,6 +28,7 @@ from qmt_gateway.web.server import serve_web  # noqa: E402
 
 WEB_TOKEN = "b9_strat_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b9_strat_agent_htsc01_token_at_least_32_characters"
+_GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
 
 
 def _clock_at(hour: int = 10, minute: int = 0) -> FakeClock:
@@ -86,7 +87,7 @@ async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
             StrategyRevConfig(
                 kind="managed",
                 mode="paper",
-                entry="strategies.sma_cross:SmaCrossStrategy",
+                entry="strategies.grid:GridStrategy",
                 allowed_accounts=("acc_a",),
                 can_trade=False,
                 takeover_required=True,
@@ -102,7 +103,7 @@ async def test_strategy_control_guards_cas_idempotency_rate_limit_and_stop_all(
             StrategyRevConfig(
                 kind="managed",
                 mode="live",
-                entry="strategies.sma_cross:SmaCrossStrategy",
+                entry="strategies.grid:GridStrategy",
                 allowed_accounts=("acc_b",),
                 can_trade=True,
                 cancel_on_disconnect=True,
@@ -286,9 +287,9 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 # 1. GET /api/v1/strategy-entries runs `qgw-strategy describe`
                 r_desc = await client.get("/api/v1/strategy-entries", headers=_headers())
                 assert r_desc.status_code == 200
-                entry = r_desc.json()["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
-                symbol_spec = entry["params_schema"]["$defs"]["SmaCrossParams"]["properties"]["symbol"]
-                assert entry["two_sided_orders"] is False
+                entry = r_desc.json()["strategies"]["strategies.grid:GridStrategy"]
+                symbol_spec = entry["params_schema"]["$defs"]["GridParams"]["properties"]["symbol"]
+                assert entry["two_sided_orders"] is True
                 assert (symbol_spec["x-qgw-widget"], symbol_spec["x-qgw-group"]) == ("symbol", "primary")
                 assert r_desc.json()["errors"] == {}
 
@@ -310,11 +311,11 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                     "config": {
                         "kind": "managed",
                         "mode": "paper",
-                        "entry": "strategies.sma_cross:SmaCrossStrategy",
+                        "entry": "strategies.grid:GridStrategy",
                         "allowed_accounts": ["acc_a"],
                         "can_trade": False,
                         "env_passthrough": ["QGW_WEB_TOKEN"],
-                        "params": {"account": "acc_a", "symbol": "600519.SH"},
+                        "params": _GRID_PARAMS,
                     },
                 }
                 assert (await client.post("/api/v1/strategies", headers=_headers(), json=bad_env)).status_code == 422
@@ -323,12 +324,12 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 live = {
                     "kind": "managed",
                     "mode": "live",
-                    "entry": "strategies.sma_cross:SmaCrossStrategy",
+                    "entry": "strategies.grid:GridStrategy",
                     "allowed_accounts": ["acc_a"],
                     "can_trade": True,
                     "cancel_on_disconnect": True,
                     "takeover_required": True,
-                    "params": {"account": "acc_a", "symbol": "600519.SH"},
+                    "params": _GRID_PARAMS,
                 }
                 for sid, over, expected in (
                     ("s_grace_default", {}, 201),
@@ -348,10 +349,10 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
                 ext_cfg = {
                     "kind": "external_host",
                     "mode": "paper",
-                    "entry": "strategies.sma_cross:SmaCrossStrategy",
+                    "entry": "strategies.grid:GridStrategy",
                     "allowed_accounts": ["acc_a"],
                     "can_trade": False,
-                    "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 3, "slow_window": 5},
+                    "params": _GRID_PARAMS,
                 }
                 r_cr = await client.post(
                     "/api/v1/strategies",
@@ -362,7 +363,7 @@ async def test_strategy_config_crud_credential_once_concurrent_limits_and_archiv
 
                 ext_cfg2 = {
                     **ext_cfg,
-                    "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 4, "slow_window": 8},
+                    "params": {**_GRID_PARAMS, "grid_bp": 400},
                 }
                 r_sv = await client.put(
                     "/api/v1/strategies/s_ext/config",
@@ -522,7 +523,7 @@ async def test_strategy_display_name_create_rename_clear_validation_and_allocati
                     headers=_headers(),
                     json={
                         "sid": "s_named",
-                        "display_name": "  沪深300双均线  ",
+                        "display_name": "  沪深300网格  ",
                         "request_id": "cr-named-1",
                         "publish": True,
                         "config": {
@@ -535,12 +536,12 @@ async def test_strategy_display_name_create_rename_clear_validation_and_allocati
                     },
                 )
                 assert r_cr.status_code == 201, r_cr.text
-                assert r_cr.json()["display_name"] == "沪深300双均线"
+                assert r_cr.json()["display_name"] == "沪深300网格"
 
                 # 2. Verify /strategies list & /config return display_name
                 r_lst = await client.get("/api/v1/strategies", headers=_headers())
                 item = next(x for x in r_lst.json()["items"] if x["sid"] == "s_named")
-                assert item["display_name"] == "沪深300双均线"
+                assert item["display_name"] == "沪深300网格"
                 rev_before = (item["current_rev"], item["effective_rev"], item["action_rev"])
                 revs_count_before = int(
                     svc._app.db.conn.execute(
@@ -564,7 +565,7 @@ async def test_strategy_display_name_create_rename_clear_validation_and_allocati
                 r_al1 = await client.get("/api/v1/accounts/acc_a/allocations", headers=_headers())
                 assert r_al1.status_code == 200
                 own1 = next(o for o in r_al1.json()["owners"] if o["owner"] == "s_named")
-                assert own1["display_name"] == "沪深300双均线"
+                assert own1["display_name"] == "沪深300网格"
 
                 # 3. Rename via PUT /display-name -> NO rev bump, NO new strategy_config_revs row!
                 r_ren = await client.put(
@@ -667,7 +668,7 @@ def _seed_strategy(svc: GatewayService, sid: str) -> None:
         StrategyRevConfig(
             kind="managed",
             mode="paper",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry="strategies.grid:GridStrategy",
             allowed_accounts=("acc_a",),
             can_trade=False,
         ),

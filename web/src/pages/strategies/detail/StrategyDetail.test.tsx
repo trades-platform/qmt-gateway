@@ -63,7 +63,7 @@ function strategy(sid: string, over: Partial<StrategySummaryView> = {}): Strateg
     crash_count_5m: 0,
     allowed_accounts: ["acc_a"],
     can_trade: true,
-    entry: "strategies.sma:Sma",
+    entry: "strategies.grid:GridStrategy",
     ...over,
   };
 }
@@ -158,8 +158,8 @@ function configResp(params: Record<string, unknown>, over: Partial<StrategyConfi
     auto_restore_version: 1,
     limits: { max_daily_buy_notional_e4: null, max_open_orders: null, max_consecutive_rejects: null, version: 1 },
     credential: { state: null, version: null },
-    current_config: { entry: "strategies.sma:Sma", params },
-    effective_config: { entry: "strategies.sma:Sma", params },
+    current_config: { entry: "strategies.grid:GridStrategy", params },
+    effective_config: { entry: "strategies.grid:GridStrategy", params },
     ...over,
   };
 }
@@ -299,12 +299,12 @@ afterEach(async () => {
 
 describe("策略列表与详情页路由", () => {
   it("列表不连接日志；点策略名或空白处进入详情，切换标签后后退一次即回列表", async () => {
-    const router = await open("/strategies", [strategy("s.one", { display_name: "均线" }), strategy("s2")]);
+    const router = await open("/strategies", [strategy("s.one", { display_name: "网格" }), strategy("s2")]);
     expect(strategiesApi.logs).not.toHaveBeenCalled();
     expect(streams).toEqual([]);
 
     await dom!.click(dom!.find('a[href="/strategies/s.one"]'));
-    expect(dom!.find("h2").textContent).toBe("均线");
+    expect(dom!.find("h2").textContent).toBe("网格");
     expect(tabNames()).toEqual(["概览", "收益", "委托与成交", "日志", "配置与版本 待重启生效", "限额与凭证"]);
     expect(activeTab()).toBe("概览");
     await dom!.click(dom!.button("限额与凭证"));
@@ -465,8 +465,8 @@ describe("策略列表与详情页路由", () => {
     const symbols = Array.from({ length: 12 }, (_, i) => `6000${String(i).padStart(2, "0")}.SH`);
     vi.spyOn(strategiesApi, "entries").mockResolvedValue({
       strategies: {
-        "strategies.sma:Sma": {
-          entry: "strategies.sma:Sma",
+        "strategies.grid:GridStrategy": {
+          entry: "strategies.grid:GridStrategy",
           secret_ref_fields: ["token"],
           params_schema: {
             properties: {
@@ -483,7 +483,7 @@ describe("策略列表与详情页路由", () => {
     const getConfig = vi.spyOn(strategiesApi, "getConfig").mockResolvedValue(
       configResp(
         { pool: symbols, step: 2, qty: 100, token: "${ENV:T}" },
-        { current_config: { entry: "strategies.sma:Sma", params: { pool: ["000001.SZ"] } } },
+        { current_config: { entry: "strategies.grid:GridStrategy", params: { pool: ["000001.SZ"] } } },
       ),
     );
     const shown = (): (string | null)[] => [...dom!.host.querySelectorAll(".sd-params > div")].map((d) => d.textContent);

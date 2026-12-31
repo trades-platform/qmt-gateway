@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from qgw_strategy import _money
 from qgw_strategy.api import (
     Bar,
     CorporateActionView,
@@ -21,7 +22,9 @@ from qgw_strategy.api import (
     SessionGeneration,
     UnprovenView,
 )
+from qgw_strategy.live import _quote_snapshot_to_view
 from qgw_strategy.testing import FakeBroker, PaperBroker
+from qmt_gateway.domain.models import QuoteSnapshot
 
 ACC = "acc_sim"
 SYM = "510300.SH"
@@ -323,3 +326,145 @@ async def test_fake_terminal_order_gains_fills_or_comes_back() -> None:
     assert reports[-1].state == "PARTIALLY_FILLED"
     assert [o.order_uid for o in await fb.open_orders(ACC)] == [ref.order_uid]
     assert (await fb.asset(ACC)).reserved_cash == 2800.0
+
+
+async def test_fake_broker_bars_batch_50_symbol_cap_and_paper_broker_limit_up() -> None:
+    fb = FakeBroker()
+    with pytest.raises(ValueError, match="at most 50"):
+        await fb.bars_batch([f"{600000 + i}.SH" for i in range(51)], "1m", 10)
+
+    pb = PaperBroker(accounts=("acc_p",), initial_cash=100_000.0)
+    ref = await pb.place("acc_p", "600000.SH", "BUY", 100, price=10.0)
+    # Limit-up quote (bid1 present, ask1 absent) -> MUST NOT fill!
+    filled_lu = await pb.on_quote(QuoteView(symbol="600000.SH", last_price=10.0, bid1=10.0, ask1=None))
+    assert filled_lu == []
+    assert len(await pb.open_orders("acc_p")) == 1
+
+    # Normal quote with ask1 <= limit price -> fills at ask1!
+    filled_ok = await pb.on_quote(QuoteView(symbol="600000.SH", last_price=9.95, bid1=9.94, ask1=9.95))
+    assert len(filled_ok) == 1 and filled_ok[0].order_uid == ref.order_uid and filled_ok[0].state == "FILLED"
+    pos = await pb.positions("acc_p")
+    assert len(pos) == 1 and pos[0].total_qty == 100 and pos[0].sellable_qty == 0  # T+1 enforced!
+
+
+async def test_paper_broker_fills_at_last_price_without_depth_but_not_at_limit_up() -> None:
+    def view(asks: list[int], bids: list[int]) -> QuoteView:
+        snap = QuoteSnapshot(
+            symbol="600000.SH",
+            level="LEVEL_1",
+            exch_ts_ms=1,
+            recv_us=1,
+            last_e4=99_500,
+            stale=False,
+            bid_px_e4=bids,
+            bid_vol=bids,
+            ask_px_e4=asks,
+            ask_vol=asks,
+            source="tickflow",
+        )
+        return _quote_snapshot_to_view(snap)
+
+    pb = PaperBroker(accounts=("acc_p",), initial_cash=100_000.0)
+    await pb.place("acc_p", "600000.SH", "BUY", 100, price=10.0)
+    limit_up = view([0] * 5, [99_500] * 5)
+    assert limit_up.ask1 == 0.0  # 0.0 != None
+    assert await pb.on_quote(limit_up) == []  # real empty ask side
+
+    no_depth = view([], [])
+    assert (no_depth.bid1, no_depth.ask1, no_depth.source) == (None, None, "tickflow")
+    filled = await pb.on_quote(no_depth)
+    assert [o.filled_amount for o in filled] == [995.0]
+
+
+async def test_paper_broker_cross_day_t_plus_1_rollover() -> None:
+    """Shares bought on day D cannot be sold on day D, then roll sellable automatically on day D+1."""
+    day_box = ["20261222"]
+    pb = PaperBroker(
+        accounts=("acc_p",),
+        initial_cash=100_000.0,
+        trading_day_fn=lambda: day_box[0],
+    )
+    q = QuoteView(symbol="600000.SH", last_price=10.0, bid1=10.0, ask1=10.0)
+    await pb.on_quote(q)
+    await pb.place("acc_p", "600000.SH", "BUY", 100, price=10.0)
+
+    # Same day D: sellable_qty == 0 -> SELL rejected E_ALLOC_QTY
+    with pytest.raises(OrderRejected) as e_d0:
+        await pb.place("acc_p", "600000.SH", "SELL", 100, price=10.0)
+    assert e_d0.value.code == "E_ALLOC_QTY"
+
+    # Next trading day D+1: sellable_qty -> 100; yesterday's quote is gone, so SELL rests until a new one arrives.
+    day_box[0] = "20261223"
+    pos_d1 = await pb.positions("acc_p")
+    assert len(pos_d1) == 1 and pos_d1[0].sellable_qty == 100
+    s_ref = await pb.place("acc_p", "600000.SH", "SELL", 100, price=10.0)
+    assert [o.order_uid for o in await pb.open_orders("acc_p")] == [s_ref.order_uid]
+    assert [o.state for o in await pb.on_quote(q)] == ["FILLED"]
+    assert await pb.positions("acc_p") == []
+
+
+async def test_offline_brokers_match_pre_migration_golden_baseline_and_reject_negatives() -> None:
+    def _e4(val: float) -> int:
+        return _money.yuan_to_e4(val, allow_zero=True)
+
+    # Negative cash/cost rejected; zero allowed.
+    for bad in (-0.01, -100.0):
+        with pytest.raises(ValueError):
+            FakeBroker(initial_cash=bad)
+        with pytest.raises(ValueError):
+            PaperBroker(accounts=("a",), initial_cash=bad)
+        with pytest.raises(ValueError):
+            FakeBroker().set_position("acc_sim", "600000.SH", total_qty=100, sellable_qty=100, cost=bad)
+    fb_zero = FakeBroker(initial_cash=0.0)
+    fb_zero.set_position("acc_sim", "600000.SH", total_qty=100, sellable_qty=100, cost=0.0)
+    assert (await fb_zero.asset("acc_sim")).cash == 0.0
+
+    def _asset_t(a: object) -> tuple[int, int, int]:
+        return (_e4(a.cash), _e4(a.reserved_cash), _e4(a.free_cash))  # type: ignore[attr-defined]
+
+    def _pos_t(p: object) -> tuple[int, int, int, int]:
+        return (p.total_qty, p.sellable_qty, _e4(p.cost), _e4(p.cost_price or 0.0))  # type: ignore[attr-defined]
+
+    # Golden baseline captured on pre-migration integer FakeBroker / PaperBroker.
+    fb = FakeBroker(accounts=("acc_sim",), initial_cash=100_000.0, commission_bp=3, stamp_tax_bp=5, auto_fill=False)
+    r1 = await fb.place("acc_sim", "600000.SH", "BUY", 1000, price=12.345)
+    assert _asset_t(await fb.asset("acc_sim")) == (1_000_000_000, 123_450_000, 876_550_000)
+    f1 = await fb.fill_order(r1.order_uid, fill_price=12.34)
+    assert _e4(f1.filled_amount) == 123_400_000
+    assert _asset_t(await fb.asset("acc_sim")) == (876_562_980, 0, 876_562_980)
+    assert _pos_t((await fb.positions("acc_sim"))[0]) == (1000, 0, 123_437_020, 123_437)
+
+    fb.rollover_t_plus_1()
+    r2 = await fb.place("acc_sim", "600000.SH", "SELL", 400, price=13.0)
+    p_open_sell = (await fb.positions("acc_sim"))[0]
+    assert (p_open_sell.reserved_sell_qty, p_open_sell.free_sellable_qty) == (400, 600)
+    f2 = await fb.fill_order(r2.order_uid, fill_price=13.125)
+    assert _e4(f2.filled_amount) == 52_500_000
+    assert _asset_t(await fb.asset("acc_sim")) == (929_020_980, 0, 929_020_980)
+    assert _pos_t((await fb.positions("acc_sim"))[0]) == (600, 600, 74_062_212, 123_437)
+
+    r3 = await fb.place("acc_sim", "600000.SH", "SELL", 600, price=12.8)
+    f3 = await fb.fill_order(r3.order_uid)
+    assert _e4(f3.filled_amount) == 76_800_000
+    assert _asset_t(await fb.asset("acc_sim")) == (1_005_759_540, 0, 1_005_759_540)
+    assert await fb.positions("acc_sim") == []
+
+    day = ["20261222"]
+    pb = PaperBroker(
+        accounts=("acc_p",), initial_cash=100_000.0, trading_day_fn=lambda: day[0], commission_bp=3, stamp_tax_bp=5
+    )
+    await pb.place("acc_p", "510300.SH", "BUY", 3900, price=1.268)
+    assert _asset_t(await pb.asset("acc_p")) == (1_000_000_000, 49_466_835, 950_533_165)
+    assert await pb.on_quote(QuoteView(symbol="510300.SH", last_price=1.268, bid1=1.268, ask1=0.0)) == []
+    pf1 = await pb.on_quote(QuoteView(symbol="510300.SH", last_price=1.265, bid1=1.264, ask1=1.265))
+    assert _e4(pf1[0].filled_amount) == 49_335_000
+    assert _asset_t(await pb.asset("acc_p")) == (950_650_200, 0, 950_650_200)
+    assert _pos_t((await pb.positions("acc_p"))[0]) == (3900, 0, 49_349_800, 12_653)
+
+    day[0] = "20261223"
+    await pb.place("acc_p", "510300.SH", "SELL", 1500, price=1.31)
+    assert await pb.on_quote(QuoteView(symbol="510300.SH", last_price=1.31, bid1=0.0, ask1=1.31)) == []
+    pf2 = await pb.on_quote(QuoteView(symbol="510300.SH", last_price=1.315, bid1=1.315, ask1=1.316))
+    assert _e4(pf2[0].filled_amount) == 19_725_000
+    assert _asset_t(await pb.asset("acc_p")) == (970_359_421, 0, 970_359_421)
+    assert _pos_t((await pb.positions("acc_p"))[0]) == (2400, 2400, 30_369_108, 12_653)

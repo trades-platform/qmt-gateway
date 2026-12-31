@@ -1740,12 +1740,12 @@ async def test_symbol_change_needs_confirmation_and_reports_what_is_left_behind(
         return {
             "kind": "managed",
             "mode": "live",
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "entry": "strategies.grid:GridStrategy",
             "allowed_accounts": [account],
             "can_trade": True,
             "cancel_on_disconnect": True,
             "takeover_required": True,
-            "params": {"account": account, "symbol": symbol},
+            "params": {"account": account, "symbol": symbol, "capital_yuan": 60_000, "base_mode": "buy"},
             **extra,
         }
 
@@ -1885,9 +1885,9 @@ async def test_symbol_change_needs_confirmation_and_reports_what_is_left_behind(
                 app.strategy_registry.create_strategy(
                     sid, svc._parse_rev_cfg(legacy), request_id=f"cr-{sid}", actor="op", publish=publish
                 )
-            fixed = {**legacy, "params": {"account": "acc_credit_excl", "symbol": "600519.SH"}}
+            fixed = {**legacy, "params": {**legacy["params"], "symbol": "600519.SH"}}
             assert (await _save("s_ext", 1, fixed)).status_code == 200
-            other = {**legacy, "params": {"account": "acc_credit_excl", "symbol": "000001.SZ"}}
+            other = {**legacy, "params": {**legacy["params"], "symbol": "000001.SZ"}}
             r = await _save("s_ext", 2, other)
             assert r.status_code == 422
             # Holdings of an unshared account cannot be attributed, so they are marked as the account's.
