@@ -90,6 +90,10 @@ class _Desk:
         self.saved = json.loads(json.dumps(dict(self.state.data)))
         return status
 
+    async def next_day(self, day: str, prev_close: float, pre_close: float) -> None:
+        await self.broker.start_trading_day(day)
+        self.market(prev_close, pre_close, day=day)
+
     def credit(self, delta: int) -> bool:
         self.book += delta
         self.ledger(self.book)
@@ -282,6 +286,69 @@ async def test_credit_booked_before_the_morning_check_still_counts() -> None:
     assert (await desk.check()).pending_shares == 0
 
 
+async def test_credited_shares_of_an_earlier_event_are_not_added_twice() -> None:
+    # The first split's record is late: its shares arrive that afternoon, both records only the next morning.
+    for second, due in ((0.5, 1000), (1.0, 2000)):
+        desk = _Desk(1000)
+        desk.market(4.0, 2.0)
+        assert (await desk.check()).pending_shares is None
+        desk.credit(1000)
+        await desk.next_day("20261225", 2.0, round(2.0 / (1 + second), 3))
+        desk.broker.set_corporate_actions(SYM, [_action(bonus_ratio=1.0), _action("20261225", bonus_ratio=second)])
+        assert (await desk.check()).pending_shares == due
+        assert desk.credit(due) is True
+        assert desk.tracker.status(SYM, "20261225").pending_shares == 0
+
+
+async def test_transfers_of_unknown_date_limit_by_the_larger_holding() -> None:
+    # 500 shares moved in around the record date, seen either that evening or the next morning.
+    for seen_next_morning in (False, True):
+        for arrives in (1500, 1000):  # what the ledger owes if the transfer came before or after the record date
+            desk = _Desk(1000)
+            desk.market(4.0, 4.0)
+            await desk.check()
+            if not seen_next_morning:
+                desk.credit(500)
+            await desk.next_day("20261225", 4.0, 2.0)
+            if seen_next_morning:
+                desk.credit(500)
+            desk.broker.set_corporate_actions(SYM, [_action("20261225", bonus_ratio=1.0)])
+            assert (await desk.check()).pending_shares == 1500
+            assert desk.credit(arrives) is True, f"{seen_next_morning} {arrives}"
+            assert desk.tracker.status(SYM, "20261225").pending_shares == 0
+
+    # The due shares themselves may show up before the next check, too.
+    early = _Desk(1000)
+    early.market(4.0, 4.0)
+    await early.check()
+    early.credit(1000)
+    await early.next_day("20261225", 4.0, 2.0)
+    early.broker.set_corporate_actions(SYM, [_action("20261225", bonus_ratio=1.0)])
+    assert (await early.check()).pending_shares == 0
+
+    # Two equal bonuses in a row: the first one's shares came before its record did, the second one's after. Read
+    # as a transfer, the first arrival would let the first event claim the second one's shares.
+    pair = _Desk(1000)
+    pair.market(4.0, 4.0)
+    await pair.check()
+    await pair.next_day("20261225", 4.0, 3.077)
+    pair.credit(300)
+    assert (await pair.check()).pending_shares is None
+    await pair.next_day("20261228", 4.0, 3.077)
+    pair.broker.set_corporate_actions(SYM, [_action("20261228", bonus_ratio=0.3)])
+    await pair.check()
+    pair.credit(390)
+    pair.broker.set_trading_dates([*DAYS, "20261229"])
+    await pair.next_day("20261229", 4.0, 4.0)
+    pair.broker.set_corporate_actions(SYM, [_action(d, bonus_ratio=0.3) for d in ("20261225", "20261228")])
+    assert (await pair.check()).pending_shares == 0
+
+    # A credit that already settled one event says nothing about the next.
+    await early.next_day("20261228", 2.0, 1.0)
+    early.broker.set_corporate_actions(SYM, [_action("20261228", bonus_ratio=1.0)])
+    assert (await early.check()).pending_shares == 2000
+
+
 # ------------------------------------------------------------------ tracker: merges
 
 
@@ -327,6 +394,50 @@ async def test_merge_with_nothing_held_or_nothing_left() -> None:
     assert (await cashed_out.check()).trading == "wait"
     cashed_out.ledger(0)
     assert (await cashed_out.check(MergeAck(TODAY, 0))).trading == "open" and cashed_out.anchor == 8
+
+
+async def test_settled_merge_closes_everything_before_it() -> None:
+    # A split still owing shares (or without a record) the day before the merge.
+    for records in ([_action(bonus_ratio=1.0)], []):
+        desk = _Desk(1000)
+        desk.market(4.0, 2.0)
+        desk.broker.set_corporate_actions(SYM, records)
+        await desk.check()
+        await desk.next_day("20261225", 2.0, 8.0)
+        assert (await desk.check()).trading == "wait"
+        desk.book = 500
+        desk.ledger(500)
+        status = await desk.check(MergeAck("20261225", 500))
+        assert (status.trading, status.pending_shares) == ("open", 0), records
+
+        # Later events count from what is held by then, not from the confirmed quantity.
+        desk.book = 2000
+        desk.ledger(2000)
+        await desk.next_day("20261228", 8.0, 4.0)
+        desk.broker.set_corporate_actions(SYM, [_action("20261228", bonus_ratio=1.0)])
+        assert (await desk.check()).pending_shares == 2000, records
+
+
+async def test_merge_is_not_waived_when_shares_moved_in_after_an_empty_check() -> None:
+    for absorbed in (True, False):
+        desk = await _stopped_since("20261214", 0)
+        days = [d for d in DAYS if "20261214" <= d < TODAY]
+        _history(desk, {d: 4.0 for d in days}, {d: 4.0 for d in days})
+        desk.pre_close(8.0)
+        desk.ledger(10_000)
+        if absorbed:
+            desk.credit(10_000)
+        status = await desk.check()
+        assert (status.trading, desk.anchor) == ("wait", 4), absorbed
+        desk.ledger(5000)
+        assert (await desk.check(MergeAck(TODAY, 5000))).trading == "open" and desk.anchor == 8
+
+
+async def test_merge_confirmation_must_be_below_the_record_holding() -> None:
+    desk = _Desk(10_000)
+    desk.market(4.0, 8.0)
+    # The operator typed the old quantity and the ledger has not been adjusted: both agree, both are wrong.
+    assert (await desk.check(MergeAck(TODAY, 10_000))).trading == "wait" and desk.anchor == 4
 
 
 async def test_small_rise_is_a_conflict_until_confirmed_as_a_merge() -> None:
@@ -397,6 +508,32 @@ async def test_events_while_stopped_combine_with_todays() -> None:
     _history(gap, {d: p for d, p in raw.items() if d != "20261216"}, {d: 2.0 for d in days})
     gap.pre_close(1.9)
     assert (await gap.check()).trading == "wait" and gap.anchor == 4
+
+
+async def test_step_missing_from_the_adjusted_series_blocks_the_check() -> None:
+    days = [d for d in DAYS if "20261214" <= d < TODAY]
+    for after in (2.0, 8.0):  # a split or a merge on the 17th that the source has not adjusted for
+        desk = await _stopped_since("20261214", 1000)
+        raw = {d: 4.0 if d < "20261217" else after for d in days}
+        _history(desk, raw, raw)
+        desk.pre_close(after)
+        status = await desk.check()
+        assert (status.trading, status.ratio, desk.anchor) == ("wait", None, 4)
+
+    limit_down = await _stopped_since("20261214", 1000)
+    raw = {d: 4.0 if d < "20261217" else 3.6 for d in days}
+    _history(limit_down, raw, raw)
+    limit_down.pre_close(3.6)
+    assert (await limit_down.check()).trading == "open" and limit_down.anchor == 4
+
+
+async def test_bar_on_a_day_the_calendar_lacks_blocks_the_check() -> None:
+    desk = await _stopped_since("20261222", 1000)
+    desk.broker.set_trading_dates([d for d in DAYS if d != PREV])
+    _history(desk, {"20261222": 4.0, PREV: 3.8}, {"20261222": 4.0, PREV: 3.8})
+    desk.pre_close(3.8)  # an ordinary fall yesterday, no event
+    status = await desk.check()
+    assert (status.trading, status.ratio) == ("wait", None) and PREV in status.reason
 
 
 async def test_merge_while_stopped_is_not_hidden_by_a_later_drop() -> None:
