@@ -33,6 +33,7 @@ const TABS: readonly { id: string; label: string; Component: (p: WorkerTabProps)
 function WorkerDetail({ w, data }: WorkerTabProps): ReactNode {
   const { busy, confirm, resume } = useWorkers();
   const [search, setSearch] = useSearchParams();
+  const access = accessText(w);
   const pageRef = useRef<HTMLDivElement>(null);
   const tab = TABS.find((t) => t.id === search.get("tab")) ?? TABS[0]!;
 
@@ -57,11 +58,11 @@ function WorkerDetail({ w, data }: WorkerTabProps): ReactNode {
           {w.started_us !== null && (
             <span className="muted">
               已运行 {durationText(data.now_us - w.started_us)}
-              {w.pid !== null && <span className="mono">，PID {w.pid}</span>}
-              {w.rss_bytes !== null && `，内存 ${memoryText(w.rss_bytes)}`}
+              {w.pid !== null && ` · PID ${w.pid}`}
+              {w.rss_bytes !== null && <span title="进程常驻内存"> · {memoryText(w.rss_bytes)}</span>}
             </span>
           )}
-          <span className="muted">{accessText(w)}</span>
+          {access && <span className="muted">{access}</span>}
           <CalendarTag />
           <span className="spacer" />
           <ProcessActions w={w} all />
@@ -71,7 +72,12 @@ function WorkerDetail({ w, data }: WorkerTabProps): ReactNode {
                 恢复定时
               </Button>
             ) : (
-              <Button size="sm" disabled={busy} onClick={() => confirm(w, { type: "pause" })}>
+              <Button
+                size="sm"
+                disabled={busy}
+                title="全部任务不再自动触发，进程继续运行"
+                onClick={() => confirm(w, { type: "pause" })}
+              >
                 暂停定时
               </Button>
             ))}
@@ -80,7 +86,7 @@ function WorkerDetail({ w, data }: WorkerTabProps): ReactNode {
       </header>
       <Notices />
       {w.bad_messages > 0 && (
-        <div className="banner banner-warn">服务发来 {w.bad_messages} 条无法识别的控制消息，请检查它使用的 qgw_worker 版本。</div>
+        <div className="banner banner-warn">收到 {w.bad_messages} 条无法识别的消息，请检查服务的 qgw_worker 版本</div>
       )}
       {/* 只挂载当前标签：离开日志页即断开日志流 */}
       <ErrorBoundary key={tab.id} name={tab.label}>
@@ -105,11 +111,11 @@ export function WorkerDetailPage(): ReactNode {
       <Notices />
       {data ? (
         <div className="banner banner-warn">
-          没有标识为 <code className="mono">{workerId}</code> 的服务。 <Link to="/workers">返回列表</Link>
+          服务 <code className="mono">{workerId}</code> 不存在 <Link to="/workers">返回列表</Link>
         </div>
       ) : (
         <div className="muted">
-          <Spinner /> 正在加载…
+          <Spinner /> 加载中…
         </div>
       )}
     </div>

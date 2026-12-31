@@ -12,12 +12,12 @@ const PROC_STATES: Record<WorkerState, { label: string; tone: string }> = {
   UNHEALTHY: { label: "异常", tone: "warn" },
   STOPPING: { label: "停止中", tone: "warn" },
   BACKOFF: { label: "等待重启", tone: "warn" },
-  FAILED: { label: "失败，不再自动重启", tone: "danger" },
+  FAILED: { label: "失败，不再重启", tone: "danger" },
 };
 
 const PROC_REASONS: Record<string, string> = {
   user: "用户启动",
-  boot: "网关启动时拉起",
+  boot: "随网关启动",
   recover: "自动重启",
   user_stop: "用户停止",
   user_restart: "用户重启",
@@ -25,58 +25,58 @@ const PROC_REASONS: Record<string, string> = {
   gateway_stopped: "网关停止",
   gateway_crashed: "网关异常退出",
   start_timeout: "启动超时",
-  start_error: "启动时出错",
-  spawn_failed: "进程无法创建",
-  config_error: "配置错误，请修正入口、参数或环境变量后启动",
-  no_local_northbound: "参数要求访问网关，但网关没有本机北向监听",
-  identity_conflict: "连接网关所用的名称与已有策略冲突",
-  crash_loop: "短时间内多次异常退出",
-  crashed: "进程异常退出",
-  exited: "进程自行退出",
-  locked: "同一数据目录已有进程在运行",
-  unresponsive: "长时间无响应，已强制重启",
-  task_stuck: "任务超时后仍不结束，已强制重启",
-  stderr_flood: "标准错误文件过大，已重启",
-  no_heartbeat: "没有收到心跳",
-  loop_blocked: "事件循环被占住",
+  start_error: "启动出错",
+  spawn_failed: "无法创建进程",
+  config_error: "配置错误，修正后再启动",
+  no_local_northbound: "网关没有本机北向监听",
+  identity_conflict: "名称与已有策略冲突",
+  crash_loop: "反复异常退出",
+  crashed: "异常退出",
+  exited: "自行退出",
+  locked: "数据目录已被占用",
+  unresponsive: "无响应，已强制重启",
+  task_stuck: "超时任务不结束，已强制重启",
+  stderr_flood: "错误输出过大，已重启",
+  no_heartbeat: "没有心跳",
+  loop_blocked: "事件循环阻塞",
   self_reported: "服务自报异常",
 };
 
 const RUN_REASONS: Record<string, string> = {
-  missed: "网关没有运行，错过了该时刻",
-  busy: "上次还没有结束",
+  missed: "网关未运行，已错过",
+  busy: "上次未结束",
   already_queued: "已有一次在等待",
-  parallel_limit: "同时执行的任务数已满",
-  superseded: "被更新的时刻或手动运行取代",
-  calendar_unknown: "到截止时间仍不知道当天是否开市",
-  service_unavailable: "服务没有就绪",
-  service_failed: "服务为失败状态",
-  dispatch_timeout: "服务没有在限期内开始",
-  not_dispatched: "网关没有在截止时间前派发",
-  rule_changed: "触发规则已修改",
+  parallel_limit: "并行数已满",
+  superseded: "被新的运行取代",
+  calendar_unknown: "截止前仍不知是否开市",
+  service_unavailable: "服务未就绪",
+  service_failed: "服务已失败",
+  dispatch_timeout: "服务未按时开始",
+  not_dispatched: "网关未按时派发",
+  rule_changed: "规则已修改",
   task_disabled: "任务已停用",
   sched_paused: "定时已暂停",
-  task_missing: "服务代码中已没有该任务",
+  task_missing: "代码中已移除",
   user_cancel: "用户取消",
-  cancelled_before_start: "开始前已取消",
+  cancelled_before_start: "开始前取消",
   timeout: "执行超时",
-  service_stopped: "用户停止了服务",
-  service_restarted: "用户重启了服务",
-  service_crashed: "服务进程异常退出",
-  service_unresponsive: "服务无响应，被网关重启",
-  service_task_stuck: "有任务超时后不结束，服务被网关重启",
-  service_stderr_flood: "标准错误文件过大，服务被网关重启",
+  service_stopped: "用户停止服务",
+  service_restarted: "用户重启服务",
+  service_crashed: "服务异常退出",
+  service_unresponsive: "服务无响应，已重启",
+  service_task_stuck: "超时任务不结束，服务已重启",
+  service_stderr_flood: "错误输出过大，服务已重启",
   service_start_timeout: "服务启动超时",
   gateway_stopped: "网关停止",
   gateway_crashed: "网关异常退出",
-  restored: "来自恢复的备份，不再执行",
+  restored: "来自备份，不再执行",
   retry: "等待重试",
 };
 
 const UNAVAILABLE: Record<string, string> = {
-  disabled_by_config: "配置 worker_runner.enabled 为 false。",
-  memory_db: "网关使用内存数据库，无法保存服务与运行记录。",
-  store_unavailable: "数据库中的后台服务表无法使用，请查看网关日志。策略与交易不受影响。",
+  disabled_by_config: "worker_runner.enabled 为 false",
+  memory_db: "内存数据库无法保存记录",
+  store_unavailable: "数据表不可用，请查看网关日志；交易不受影响",
 };
 
 const RUN_STATES: Record<RunState, { label: string; tone: TagTone }> = {
@@ -116,9 +116,9 @@ export function workerStatus(w: WorkerView): { label: string; tone: string; deta
   return { label, tone, detail: parts.filter(Boolean).join("：") || null };
 }
 
-export function accessText({ gateway_access: a }: WorkerView): string {
-  if (a === null) return "不访问网关数据";
-  return `只读访问 ${a.accounts.join("、")}，${a.allow_download ? "可" : "不可"}下载历史数据`;
+/** 声明的网关访问范围；不访问时为 null。 */
+export function accessText({ gateway_access: a }: WorkerView): string | null {
+  return a && `只读 ${a.accounts.join("、")}${a.allow_download ? "，可下载历史" : ""}`;
 }
 
 export const memoryText = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -137,28 +137,28 @@ export const startReasonText = (proc: WorkerProcView): string => PROC_REASONS[pr
 // ---------------------------------------------------------------- 错误
 
 const CONFLICTS: Record<string, string> = {
-  stale_rev: "内容已被他人修改，请重新加载后再保存。",
-  stale_proc: "服务进程已经更换（例如刚自动重启过），请确认当前状态后重试。",
-  already_active: "服务已在运行或正在停止，请等待当前操作完成。",
-  not_running: "服务没有在运行，请使用启动。",
-  not_stopping: "服务不在停止过程中。",
-  not_stopped: "请先停止服务再归档。",
-  archived: "服务已归档，不能再操作。",
-  exists: "服务标识已被使用（包括已归档的服务，不区分大小写）。",
-  too_many_workers: "后台服务数量已达上限，请先归档不用的服务。",
-  service_not_running: "服务没有运行，不能立即执行任务。",
-  task_missing: "服务代码中已没有该任务。",
-  busy: "该任务还在执行，请等待结束或先取消。",
-  already_queued: "该任务已在等待执行。",
-  run_ended: "该次运行已经结束。",
-  request_id_reused: "请求标识重复，请重试。",
-  shutting_down: "网关正在停止。",
-  restore_pending: "网关处于恢复锁定，请先在「备份恢复清单」中解锁。",
-  safe_mode: "网关处于 SAFE_MODE，暂不能启动或修改。",
-  store_failed: "运行记录暂时无法写入数据库，请稍后重试。",
-  check_timeout: "服务代码加载超时，请检查导入时是否有耗时操作。",
-  sse_sid_limit: "每个服务最多同时打开 2 个实时日志，请关闭其他日志页面后重新开启跟随。",
-  sse_global_limit: "同时打开的实时日志太多（最多 4 个），请关闭其他日志页面后重新开启跟随。",
+  stale_rev: "内容已被他人修改，请重新加载",
+  stale_proc: "服务进程已更换，请确认状态后重试",
+  already_active: "服务已在运行或正在停止",
+  not_running: "服务未运行",
+  not_stopping: "服务不在停止中",
+  not_stopped: "请先停止服务",
+  archived: "服务已归档",
+  exists: "标识已被使用（含已归档，不分大小写）",
+  too_many_workers: "服务数量已达上限，请先归档",
+  service_not_running: "服务未运行，不能执行任务",
+  task_missing: "代码中已没有该任务",
+  busy: "任务正在执行，请等待或先取消",
+  already_queued: "任务已在等待",
+  run_ended: "该次运行已结束",
+  request_id_reused: "请求重复，请重试",
+  shutting_down: "网关正在停止",
+  restore_pending: "恢复锁定中，请先在「备份恢复清单」解锁",
+  safe_mode: "SAFE_MODE 中，不能启动或修改",
+  store_failed: "暂时无法写入数据库，请稍后重试",
+  check_timeout: "服务代码加载超时，请检查导入耗时",
+  sse_sid_limit: "每个服务最多 2 路实时日志，请先关闭其他日志页",
+  sse_global_limit: "实时日志最多 4 路，请先关闭其他日志页",
 };
 
 export function errorReason(err: unknown): string | null {
@@ -167,12 +167,12 @@ export function errorReason(err: unknown): string | null {
 }
 
 const RULE_MESSAGES: readonly [RegExp, string][] = [
-  [/expected a time as HH:MM/, "时刻应写成 HH:MM，从 00:00 到 23:59"],
-  [/needs 1 to (\d+) times/, "请填写 1～$1 个时刻"],
-  [/must be (\d+) to (\d+) seconds/, "间隔须为 $1～$2 秒"],
-  [/must start before it ends/, "开始须早于结束，且不能跨过零点"],
-  [/windows must not overlap or touch/, "时段不能重叠，也不能首尾相接"],
-  [/never fires within the next \d+ days/, "这条规则永远不会触发，请检查日期条件（例如仅交易日却只选了周六）"],
+  [/expected a time as HH:MM/, "须为 00:00～23:59"],
+  [/needs 1 to (\d+) times/, "须有 1～$1 个"],
+  [/must be (\d+) to (\d+) seconds/, "须为 $1～$2 秒"],
+  [/must start before it ends/, "开始须早于结束，不能跨零点"],
+  [/windows must not overlap or touch/, "不能重叠或相接"],
+  [/never fires within the next \d+ days/, "永远不会触发，请检查日期条件"],
   [/at most (\d+) (?:windows|rules)/, "最多 $1 条"],
   [/must be (\d+) to (\d+)$/, "须为 $1～$2"],
 ];
@@ -182,7 +182,7 @@ const FIELD_NAMES: Record<string, string> = {
   every_s: "间隔",
   timeout_s: "执行超时",
   start_deadline_s: "启动截止时间",
-  max_attempts: "总尝试次数",
+  max_attempts: "尝试次数",
   retry_interval_s: "重试间隔",
   worker_id: "服务标识",
   entry: "服务入口",
@@ -193,20 +193,20 @@ function invalidText(field: string, message: string): string {
   const rule = /^triggers\[(\d+)\](?:\.(\w+)(?:\[(\d+)\])?)?/.exec(field);
   const name = rule ? rule[2] : field;
   const where = [
-    rule && `第 ${Number(rule[1]) + 1} 条规则`,
+    rule && `规则 ${Number(rule[1]) + 1}`,
     name && (FIELD_NAMES[name] ?? name) + (rule?.[3] ? ` ${Number(rule[3]) + 1}` : ""),
   ].filter(Boolean);
   const raw = message.startsWith(`${field}: `) ? message.slice(field.length + 2) : message;
   const known = RULE_MESSAGES.find(([re]) => re.test(raw));
   const text = known ? raw.match(known[0])![0].replace(known[0], known[1]) : raw;
-  return `${where.join("，")}：${text}`;
+  return `${where.join(" ")}：${text}`;
 }
 
 export function workerErrorText(err: unknown): string {
   if (!(err instanceof ApiHttpError)) return err instanceof Error ? err.message : String(err);
   const reason = errorReason(err);
   const data = err.data as { field?: unknown; retry_after_s?: unknown } | null;
-  if (reason === "rate_limited") return `操作太频繁，请 ${String(data?.retry_after_s ?? 60)} 秒后重试。`;
+  if (reason === "rate_limited") return `操作太频繁，请 ${String(data?.retry_after_s ?? 60)} 秒后重试`;
   if (reason !== null && CONFLICTS[reason]) return CONFLICTS[reason];
   if (reason !== null && UNAVAILABLE[reason]) return UNAVAILABLE[reason];
   if (err.status === 422 && typeof data?.field === "string") return invalidText(data.field, err.message);

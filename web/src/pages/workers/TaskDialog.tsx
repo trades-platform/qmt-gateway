@@ -84,7 +84,7 @@ export function TaskDialog({
       <form className="modal-body" onSubmit={(e) => void onSubmit(e)}>
         <label className="b10-check">
           <input type="checkbox" checked={draft.enabled} onChange={(e) => set({ enabled: e.target.checked })} />
-          <span>启用：按下面的规则自动执行</span>
+          <span>启用自动触发</span>
         </label>
         <h4 className="b10-section-title">触发规则</h4>
         <RulesEditor rules={draft.rules} onChange={(rules) => set({ rules })} />
@@ -97,7 +97,7 @@ export function TaskDialog({
         <h4 className="b10-section-title">执行设置</h4>
         <div className="b10-grid-2 wk-grid">
           {NUMBER_FIELDS.map((f) => (
-            <label key={f.key} className="b10-field">
+            <label key={f.key} className="b10-field" title={f.tip}>
               <span>{f.label}</span>
               <input
                 type="text"
@@ -132,19 +132,19 @@ export function TaskDialog({
               {workerErrorText(failure)}
               {stale && (
                 <>
-                  {" "}你填写的内容仍保留在这里。{" "}
+                  {" "}
                   <Button size="sm" onClick={reload}>
-                    重新加载（放弃我的修改）
+                    放弃修改并重新加载
                   </Button>
                 </>
               )}
             </div>
           )}
           {attempted && (problem !== null || badNumber || badParams) && (
-            <div className="b10-hint warn">{problem ?? (badNumber ? `「${badNumber.label}」请输入整数` : "任务参数有误，请检查标出的字段")}</div>
+            <div className="b10-hint warn">{problem ?? (badNumber ? `「${badNumber.label}」请输入整数` : "请检查标出的字段")}</div>
           )}
           <div className="modal-foot">
-            <span className="b10-hint b10-grow">保存后立即生效，不会重启服务。正在执行的运行不受影响，按旧规则等待的运行会取消。</span>
+            <span className="b10-hint b10-grow">立即生效，按旧规则等待的运行会取消</span>
             <Button disabled={busy} onClick={onClose}>
               取消
             </Button>

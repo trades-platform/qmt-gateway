@@ -132,18 +132,19 @@ export function draftProblem(rules: readonly RuleDraft[]): string | null {
   for (const [i, d] of rules.entries()) {
     if (d.kind === "eod") continue;
     if ((d.dateMode === "weekdays" && d.weekdays.length === 0) || (d.dateMode === "month_days" && d.monthDays.length === 0)) {
-      return `第 ${i + 1} 条规则：请至少选择一天，或改为不限日期`;
+      return `规则 ${i + 1}：请至少选择一天`;
     }
   }
   return null;
 }
 
+/** `hint` 为取值范围，`tip` 为悬停说明 */
 export const NUMBER_FIELDS = [
-  { key: "timeout_s", label: "执行超时（秒）", hint: "超时后取消；10 秒内仍不结束则重启服务。10～86400" },
-  { key: "start_deadline_s", label: "启动截止时间（秒）", hint: "晚于计划时刻多久就不再执行，也用于补跑。60～86400" },
-  { key: "max_attempts", label: "总尝试次数", hint: "1 表示不重试。大于 1 时，任务须可以安全地重复执行。1～5" },
-  { key: "retry_interval_s", label: "重试间隔（秒）", hint: "失败后等待多久再试。1～86400" },
-] as const satisfies readonly { key: keyof TaskSettings; label: string; hint: string }[];
+  { key: "timeout_s", label: "执行超时（秒）", hint: "10～86400", tip: "超时后取消；10 秒内仍不结束则重启服务" },
+  { key: "start_deadline_s", label: "启动截止时间（秒）", hint: "60～86400", tip: "晚于计划时刻多久就不再执行，也用于补跑" },
+  { key: "max_attempts", label: "尝试次数", hint: "1～5，1 为不重试", tip: "大于 1 时，任务须能安全地重复执行" },
+  { key: "retry_interval_s", label: "重试间隔（秒）", hint: "1～86400", tip: "失败后等待多久再试" },
+] as const satisfies readonly { key: keyof TaskSettings; label: string; hint: string; tip: string }[];
 export type NumberField = (typeof NUMBER_FIELDS)[number]["key"];
 
 export interface TaskDraft {

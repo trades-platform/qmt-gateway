@@ -22,51 +22,51 @@ function textsOf(w: WorkerView, action: ConfirmAction): Texts {
   switch (action.type) {
     case "stop":
       return {
-        title: `停止服务「${name}」`,
-        effect: "进程会结束，全部任务不再触发，直到再次启动；停止期间的时刻不会补跑。",
-        button: "停止服务",
+        title: `停止「${name}」`,
+        effect: "进程结束，任务不再触发；停止期间错过的不补跑。",
+        button: "停止",
         done: "已请求停止",
       };
     case "restart":
       return {
-        title: `重启服务「${name}」`,
-        effect: "先停止再启动，并使用最新保存的参数。重启期间到点的时刻，在启动截止时间内会补跑。",
-        button: "重启服务",
+        title: `重启「${name}」`,
+        effect: "使用最新保存的参数；重启期间到点的任务，在启动截止时间内补跑。",
+        button: "重启",
         done: "已请求重启",
       };
     case "kill":
       return {
         title: `强制终止「${name}」`,
-        effect: "不再等待服务自行退出，立即结束它和全部子进程。正在写入的数据可能不完整。",
+        effect: "立即结束进程和全部子进程，正在写入的数据可能不完整。",
         button: "强制终止",
         done: "已请求强制终止",
       };
     case "archive":
       return {
-        title: `归档服务「${name}」`,
-        effect: "归档后不能再启动，标识也不能再次使用；历史与日志仍可查看。",
+        title: `归档「${name}」`,
+        effect: "不能再启动，标识不能再用；历史与日志保留。",
         button: "归档",
         done: "已归档",
       };
     case "pause":
       return {
         title: `暂停「${name}」的定时`,
-        effect: "全部任务不再按规则触发，暂停期间的时刻不会补跑。进程继续运行，正在执行的任务不受影响，仍可手动运行。",
+        effect: "全部任务不再自动触发，错过的不补跑；正在执行的不受影响，仍可手动运行。",
         button: "暂停定时",
         done: "定时已暂停",
       };
     case "disable":
       return {
-        title: `停用任务「${taskTitle(w, action.task)}」`,
-        effect: "只有这个任务不再按规则触发，停用期间的时刻不会补跑。正在执行的这一次不受影响，仍可手动运行。",
-        button: "停用任务",
+        title: `停用「${taskTitle(w, action.task)}」`,
+        effect: "不再自动触发，错过的不补跑；正在执行的不受影响，仍可手动运行。",
+        button: "停用",
         done: "任务已停用",
       };
     case "cancel":
       return {
-        title: `取消「${taskTitle(w, action.task)}」的这一次运行`,
-        effect: "只结束这一次，之后的时刻照常触发。任务需要自行响应取消，可能不会立即停止。",
-        button: "取消本次运行",
+        title: `取消「${taskTitle(w, action.task)}」本次运行`,
+        effect: "之后照常触发；任务可能不会立即停止。",
+        button: "取消运行",
         done: "已请求取消",
       };
   }
@@ -129,7 +129,7 @@ export function ConfirmDialog({
         <div>{texts.effect}</div>
         {interrupted.length > 0 && (
           <div className="banner banner-warn" role="alert">
-            以下正在执行的任务将被中断：
+            以下任务将被中断：
             <ul className="b10-list">
               {interrupted.map((t) => (
                 <li key={t.task}>「{t.title}」</li>
@@ -138,7 +138,7 @@ export function ConfirmDialog({
           </div>
         )}
         {waiting.length > 0 && (
-          <div className="banner banner-warn">以下等待中的运行不再执行：{waiting.map((t) => `「${t.title}」`).join("、")}</div>
+          <div className="banner banner-warn">等待中的不再执行：{waiting.map((t) => `「${t.title}」`).join("、")}</div>
         )}
         {error && <div className="banner banner-danger">{error}</div>}
         <div className="modal-foot">

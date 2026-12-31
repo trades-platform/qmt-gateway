@@ -27,10 +27,10 @@ export function EnvPicker({
   const names = [...new Set([...allowed, ...value])];
   return (
     <div className="b10-field">
-      <span>传给服务的环境变量</span>
+      <span>环境变量</span>
       {names.length === 0 ? (
         <span className="b10-hint">
-          没有可用的变量。需要时在 gateway.yaml 的 <code className="mono">worker_runner.env_allowlist</code> 中添加。
+          无，可在 <code className="mono">worker_runner.env_allowlist</code> 添加
         </span>
       ) : (
         <div className="b10-check-row">
@@ -56,7 +56,7 @@ export function EntriesNotice(): ReactNode {
   if (entries.loading) {
     return (
       <div className="muted" role="status">
-        <Spinner /> 正在读取服务代码…
+        <Spinner /> 读取服务代码…
       </div>
     );
   }
@@ -72,7 +72,7 @@ export function EntriesNotice(): ReactNode {
       )}
       {failed.length > 0 && (
         <div className="banner banner-warn">
-          以下文件无法加载，修复后请重新读取：
+          以下文件无法加载：
           <ul className="b10-list">
             {failed.map(([mod, why]) => (
               <li key={mod}>

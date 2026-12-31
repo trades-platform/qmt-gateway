@@ -191,23 +191,23 @@ describe("后台服务的刷新与列表", () => {
       }),
     );
     dom = await open("/workers");
-    expect(text(dom)).toContain("正在等待交易日历确认 14:59:00，最晚到 15:09:00");
-    expect(text(dom)).toContain("2027 年没有配置休市日");
+    expect(text(dom)).toContain("等待交易日历：14:59:00，最晚 15:09:00");
+    expect(text(dom)).toContain("2027 年未配置休市日");
     await dom.unmount();
   });
 
-  it("列表与详情显示声明的访问范围与内存；没有进程时不显示内存", async () => {
+  it("列表与详情显示声明的访问范围与内存；没有声明、没有进程时都不显示", async () => {
     const access = { accounts: ["credit_a", "credit_b"], allow_download: true };
     const list = vi.spyOn(workersApi, "list");
     for (const path of ["/workers", "/workers/w1"]) {
       list.mockResolvedValue(resp(worker({ gateway_access: access })));
       let dom = await open(path);
-      expect(text(dom)).toContain("只读访问 credit_a、credit_b，可下载历史数据");
-      expect(text(dom)).toContain("内存 50.3 MB");
+      expect(text(dom)).toContain("只读 credit_a、credit_b，可下载历史");
+      expect(text(dom)).toContain("50.3 MB");
       await dom.unmount();
       list.mockResolvedValue(resp(worker({ state: "STOPPED", proc_id: null, pid: null, started_us: null, rss_bytes: null })));
       dom = await open(path);
-      expect(text(dom)).toContain("不访问网关数据");
+      expect(text(dom)).not.toContain("只读");
       expect(text(dom)).not.toContain("MB");
       await dom.unmount();
     }
@@ -229,7 +229,7 @@ describe("后台服务的刷新与列表", () => {
           { field: "triggers[1].windows[0]" }, "",
         ),
       ),
-    ).toBe("第 2 条规则，时段 1：开始须早于结束，且不能跨过零点");
+    ).toBe("规则 2 时段 1：开始须早于结束，不能跨零点");
   });
 });
 
@@ -238,7 +238,7 @@ describe("停止与取消", () => {
     vi.spyOn(workersApi, "list").mockResolvedValue(resp(worker({}, { active: RUN })));
     const stop = vi.spyOn(workersApi, "processAction").mockResolvedValue(worker({ state: "STOPPING" }));
     const dom = await open("/workers/w1");
-    await dom.click(dom.button("停止服务"));
+    await dom.click(dom.button("停止"));
     const dialog = dom.find<HTMLElement>('[role="dialog"]');
     expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("「盘后同步」");
     expect(stop).not.toHaveBeenCalled();
@@ -352,7 +352,7 @@ describe("网关访问范围", () => {
   it("没有信用账户时给出提示；没有这些限制的服务仍可选择普通账户并允许下载", async () => {
     mockEntry(CREDIT_ONLY);
     let dom = await openCreate([ACCOUNTS[0]!]);
-    expect(text(dom)).toContain("网关中没有可用的信用账户");
+    expect(text(dom)).toContain("网关中没有信用账户");
     await dom.unmount();
 
     mockEntry(entry());
@@ -372,11 +372,11 @@ describe("网关访问范围", () => {
     const save = vi.spyOn(workersApi, "saveParams").mockResolvedValue(saved);
     const dom = await open("/workers/w1?tab=params", ACCOUNTS);
     const submitted = async (): Promise<unknown> => {
-      await dom.submit(dom.button("保存为新版本").closest("form")!);
+      await dom.submit(dom.button("保存").closest("form")!);
       return save.mock.lastCall![1].params;
     };
     expect(dom.host.querySelector(DOWNLOAD)).toBeNull();
-    expect(text(dom)).toContain("不在网关账户列表中");
+    expect(text(dom)).toContain("不在网关中");
     expect(options(dom)).toEqual(["credit_b"]);
     expect(await submitted()).toEqual({ gateway_access: { accounts: ["gone", "credit_a"], allow_download: false } });
 

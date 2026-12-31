@@ -72,7 +72,7 @@ export function CreateDialog({
         <EntriesNotice />
         {entries.data && known.length === 0 && (
           <div className="banner banner-warn">
-            没有找到可用的服务。请把服务代码放入仓库的 <code className="mono">workers/</code> 目录，再重新打开。
+            没有可用的服务，请将代码放入 <code className="mono">workers/</code> 目录
           </div>
         )}
         <label className="b10-field">
@@ -98,9 +98,11 @@ export function CreateDialog({
             value={workerId}
             onChange={(e) => setWorkerId(e.target.value.trim())}
           />
-          <span className={attempted && badId ? "b10-hint warn" : "b10-hint"}>
-            字母开头，只含字母、数字和 _ . -，最多 61 个字符。创建后不能修改，归档后也不能再次使用。
-          </span>
+          {attempted && badId ? (
+            <span className="b10-hint warn">字母开头，仅限字母、数字和 _ . -，最多 61 个字符</span>
+          ) : (
+            <span className="b10-hint">创建后不能修改，归档后不能再用</span>
+          )}
         </label>
         <label className="b10-field">
           <span>显示名称（可选）</span>
@@ -130,13 +132,12 @@ export function CreateDialog({
               {workerErrorText(failure)}
             </div>
           )}
-          {attempted && chosen && badParams && <div className="b10-hint warn">服务参数有误，请检查标出的字段</div>}
+          {attempted && chosen && badParams && <div className="b10-hint warn">请检查标出的字段</div>}
           <div className="modal-foot">
-            <span className="b10-hint b10-grow">新建后不会启动，任务也都是停用状态。</span>
             <Button disabled={busy} onClick={onClose}>
               取消
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
+            <Button type="submit" variant="primary" disabled={busy} title="新建后需手动启动服务、启用任务">
               {busy ? "校验中..." : "新建"}
             </Button>
           </div>
