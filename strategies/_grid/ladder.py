@@ -16,9 +16,9 @@ from qgw_strategy.api import Side
 from strategies._common.ticks import LOT, floor_lot, order_ticks
 
 MICRO = 1_000_000
-# Each partly filled order leaves the coordinate up to one micro-rung short of the exact fraction. This much more
-# distance is assumed when converting back to shares, so that a remainder of exactly one lot still counts as one.
-_ROUNDING = 50
+# Shares. Partly filled orders each leave the coordinate up to a micro-rung short of the exact fraction, so a remainder
+# of whole lots converts back to slightly less. Kept far below a share: a remainder just under a lot is not a lot.
+_ROUNDING = Fraction(1, 10)
 
 
 class Binding(msgspec.Struct, frozen=True, kw_only=True):
@@ -76,7 +76,8 @@ class Ladder:
     def _lots(self, distance: int, j: int) -> int:
         """Whole-lot shares worth ``distance`` micro-rungs of rung ``j``."""
         qty = self.rung_qty(j)
-        return min(qty, floor_lot(Fraction((distance + _ROUNDING) * qty, MICRO)))
+        slack = max(_ROUNDING, Fraction(qty, MICRO))  # one micro-rung is more than that on very large rungs
+        return min(qty, floor_lot(Fraction(distance * qty, MICRO) + slack))
 
     def scaled(self, ratio: Fraction) -> Ladder:
         """The same grid after an ex-right price ratio; coordinates stay valid."""

@@ -534,6 +534,21 @@ async def test_events_while_stopped_combine_with_todays() -> None:
     assert (await gap.check()).trading == "wait" and gap.anchor == 4
 
 
+async def test_dividend_owing_no_shares_keeps_every_reading_of_an_earlier_split() -> None:
+    # 500 shares moved in while stopped, date unknown: the split may owe 1000 or 1500, so the larger one counts.
+    desk = await _stopped_since("20261222", 1000)
+    desk.ledger(1500)
+    _history(desk, {"20261222": 4.0, PREV: 2.0}, {"20261222": 2.0, PREV: 2.0})
+    desk.pre_close(1.9)
+    desk.broker.set_corporate_actions(SYM, [_action(PREV, bonus_ratio=1.0), _action(cash_per_share=0.1)])
+    status = await desk.check()
+    assert (status.trading, status.pending_shares) == ("open", 1500)
+    assert desk.credit(500) is False
+    assert desk.tracker.status(SYM, TODAY).pending_shares == 1500
+    assert desk.credit(1500) is True
+    assert desk.tracker.status(SYM, TODAY).pending_shares == 0
+
+
 async def test_step_missing_from_the_adjusted_series_blocks_the_check() -> None:
     days = [d for d in DAYS if "20261214" <= d < TODAY]
     for after in (2.0, 8.0):  # a split or a merge on the 17th that the source has not adjusted for

@@ -83,6 +83,14 @@ def test_a_whole_lot_is_never_lost_to_rounding() -> None:
     sell = grid.plan("SELL", x)
     assert sell is not None and (sell.target, sell.full) == (0, 100)
 
+    grid = _ladder()  # several partial fills in a row, each cut off by up to a micro-rung
+    x = coordinate(0, [(Binding(target=-1, base=0, full=1200), 200)])
+    again = grid.plan("BUY", x)
+    assert again is not None
+    x += again.moved(200)
+    sell = grid.plan("SELL", x)
+    assert sell is not None and (sell.target, sell.full) == (0, 400)
+
     for lots in range(2, 60):  # one lot done, or one lot left, out of every rung size
         grid = Ladder(anchor=Fraction(1), grid_bp=1, rung_amount=Fraction(lots * 100 + 50), down=5, up=5)
         full = grid.rung_qty(-1)
@@ -91,6 +99,14 @@ def test_a_whole_lot_is_never_lost_to_rounding() -> None:
             leg = grid.plan(side, x)  # type: ignore[arg-type]
             assert grid.snap(x) == x and leg is not None, f"{filled}/{full}"
             assert (leg.target, leg.full) == (target, 100), f"{filled}/{full}"
+
+
+def test_a_remainder_just_below_a_lot_is_not_rounded_up_on_large_rungs() -> None:
+    grid = _ladder(amount=80_000, bp=100)  # 20200 shares a rung down, 20000 at the anchor
+    x = coordinate(0, [(Binding(target=-1, base=0, full=20_200), 100)])
+    assert x == -4950 and grid.snap(x) == 0  # 100 bought is worth 99.0099 at the anchor
+    sell = grid.plan("SELL", x)
+    assert sell is not None and (sell.target, sell.full) == (1, grid.rung_qty(1))
 
 
 @settings(max_examples=300, deadline=None)
