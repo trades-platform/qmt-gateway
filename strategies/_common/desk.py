@@ -48,7 +48,11 @@ RESYNC_AFTER_US = 30_000_000
 CANCEL_RETRY_US = 30_000_000
 RISK_RETRY_US = 60_000_000
 SELF_TRADE_RETRY_US = 600_000_000
+UNAVAILABLE_RETRY_US = 10_000_000
 MAX_REJECTS_PER_DAY = 3
+
+# The gateway answers these before it looks at the order; they say nothing about the order itself.
+_UNAVAILABLE = frozenset({"E_BUSY", "E_AGENT_DEGRADED", "E_SAFE_MODE"})
 
 _PREFIX = re.compile(r"[A-Za-z0-9_.:-]{1,48}")  # order ids allow these characters, 64 in total
 
@@ -74,6 +78,7 @@ class _Intent(msgspec.Struct, kw_only=True):
     filled: int = 0
     booked: int = 0  # how much of ``filled`` went through ``on_fill`` into the book
     closed_day: str = ""  # day it became void or closed
+    unproven: bool = False  # the gateway could not tell how much of it filled, and that is not cleared up yet
 
     def advance(self, state: _State) -> None:
         if _RANK[state] > _RANK[self.state]:
@@ -114,6 +119,7 @@ class _Book(msgspec.Struct, kw_only=True):
     rejects: dict[str, int] = {}
     pauses: dict[str, _Pause] = {}
     unproven_since: str = ""
+    clearing: bool = False  # everything was pulled; no side may trade before all of it has ended
     halt: _Halt | None = None
 
 
@@ -168,8 +174,11 @@ class _Reading:
     watermarks: frozenset[int | None]
 
     def same_content(self, other: _Reading) -> bool:
-        a, b = self.snapshot, other.snapshot
-        return (self.open, self.known, a.positions, a.unproven) == (other.open, other.known, b.positions, b.unproven)
+        a, b = (
+            msgspec.structs.replace(s, ts_us=0, asset=msgspec.structs.replace(s.asset, ts_us=0))
+            for s in (self.snapshot, other.snapshot)
+        )
+        return (self.open, self.known, a) == (other.open, other.known, b)
 
 
 @dataclass(slots=True)
@@ -277,8 +286,9 @@ class Desk:
         await self._cancel_open([cid])
 
     async def cancel_all(self) -> None:
-        """Ask to cancel every order, for a reason of the strategy's own; needs a new round before placing again."""
+        """Ask to cancel every order, for a reason of the strategy's own. No side is ready until all have ended."""
         self._cleared = None
+        self._book.clearing = True
         await self._cancel_open([it.cid for it in self._intents.orders if it.is_open])
 
     async def halt(self, reason: HaltReason, detail: str) -> None:
@@ -308,6 +318,7 @@ class Desk:
         except (_Unverified, StrategyError, OSError) as exc:
             reason = f"orders and account not verified: {exc}"
             self._note("read", reason)
+            self._book.clearing = True
             await self._pull(self._own_refs(it.cid for it in self._intents.orders if it.is_open))
             return Round(False, reason)
         self._note("read", "")
@@ -335,6 +346,7 @@ class Desk:
 
         self._note("strays", f"cancelling orders the desk does not manage: {[o.cid for o in strays]}" if strays else "")
         self._note("waits", "; ".join(waits))
+        self._book.clearing = self._book.clearing or bool(waits)
         await self._pull(o.ref for o in (here if waits else strays))
         if resync:
             self._ask_resync()
@@ -438,7 +450,7 @@ class Desk:
                 elif it.state == "planned":
                     it.advance("unknown")  # the process died between saving and hearing back
                 continue
-            if it.is_open and o.state == "REJECTED" and it.state != "ended":
+            if it.is_open and o.state == "REJECTED" and it.state != "ended" and it.day == day:
                 self._refused(it.side, o.reject_code or "E_QMT_REJECTED", None)
             it.uid, it.filled = o.order_uid, o.filled_qty
             it.advance("ended" if o.is_terminal else "working")
@@ -447,6 +459,18 @@ class Desk:
 
         waits: list[str] = []
         drift = held - self.book_qty
+        for it in self._intents.orders:
+            if it.uid in unproven:
+                it.unproven = True
+        cleared = [it for it in self._intents.orders if it.unproven and it.uid not in unproven]
+        if cleared and drift:
+            # A manual write-off credits the ledger without touching the order's filled quantity. The difference may
+            # be this order's own fill, which must not be bought or sold again; only the operator can tell.
+            cids = ", ".join(it.cid for it in cleared)
+            self._enter_halt("order_integrity", f"{cids} no longer unproven, but {drift} shares are unaccounted for")
+            return waits, False
+        for it in cleared:
+            it.unproven = False
         resync = self._judge_unknown(r.gen, day, drift, bool(unproven))
         lost = [it.cid for it in self._intents.orders if it.state == "unknown"]
         if lost:
@@ -469,6 +493,11 @@ class Desk:
                 waits.append("clearing orders from before the reconnect")
             else:
                 book.gen = r.gen
+        if book.clearing:
+            if any(it.state == "cancelling" for it in self._intents.orders):
+                waits.append("cancelled orders have not all ended yet")
+            else:
+                book.clearing = False
         # Yesterday's finished orders have now been looked at once more.
         self._intents.orders = [
             it
@@ -646,6 +675,9 @@ class Desk:
             self._log.warning("order held back by the gateway", **fields)
             closer = gap if code == "E_RISK_PRICE_BAND" else None
             pauses[side] = _Pause(code=code, until_us=now + RISK_RETRY_US, gap=closer)
+        elif code in _UNAVAILABLE:
+            self._log.warning("gateway is briefly unavailable", **fields)
+            pauses[side] = _Pause(code=code, until_us=now + UNAVAILABLE_RETRY_US)
         else:
             count = self._book.rejects[side] = self._book.rejects.get(side, 0) + 1
             stopped = count >= MAX_REJECTS_PER_DAY

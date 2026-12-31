@@ -327,6 +327,41 @@ async def test_without_a_watermark_two_equal_reads_are_needed() -> None:
     assert not r.ready and rig.desk.orders[0].filled == 0 and rig.drifts == []
 
 
+async def test_without_a_watermark_any_change_of_the_account_is_read_again() -> None:
+    def spend(rig: _Rig) -> None:
+        rig.broker._cash[ACC] -= 10_000
+
+    def revise(rig: _Rig) -> None:
+        rig.broker._version[ACC] += 1
+
+    changes: dict[str, Callable[[_Rig], Any]] = {
+        "frozen": lambda rig: rig.broker.set_frozen(ACC, []),
+        "ready": lambda rig: rig.broker.set_ready(ACC, True),
+        "trading_day": lambda rig: rig.broker.start_trading_day(TOMORROW),
+        "cash": spend,
+        "version": revise,
+    }
+    for name, change in changes.items():
+        rig = _Rig()
+        rig.broker.watermark_available = False
+        if name == "frozen":
+            rig.broker.set_frozen(ACC, [FreezeView(symbol=SYM, side="BUY", reason="ops")])
+            rig.broker._version[ACC] -= 1  # seen on its own, without the version giving it away
+        if name == "ready":
+            rig.broker.set_ready(ACC, False)
+
+        def between(rig: _Rig = rig, change: Callable[[_Rig], Any] = change, name: str = name) -> Any:
+            result = change(rig)
+            if name == "frozen":
+                rig.broker._version[ACC] -= 1
+            return result
+
+        rig.broker.before_next_query("account_snapshot", lambda: None)
+        rig.broker.before_next_query("account_snapshot", between)
+        await rig.ready()
+        assert rig.broker.reads.count("account_snapshot") == 4, name
+
+
 async def test_failed_query_is_not_an_empty_result() -> None:
     rig = _Rig()
     await rig.ready()
@@ -372,6 +407,35 @@ async def test_unproven_order_blocks_today_and_halts_tomorrow() -> None:
     overnight.start()
     await overnight.round()
     assert overnight.desk.halted is not None and overnight.fills == []
+
+
+async def test_shares_booked_by_hand_for_an_unproven_order_are_not_taken_for_a_transfer() -> None:
+    # The gateway's manual write-off credits the ledger but leaves the order's own filled quantity as it was.
+    for restarted in (False, True):
+        rig = _Rig(1000)
+        cid = await rig.opened("BUY")
+        await rig.broker.cancel(rig.order_of(cid).ref)
+        rig.broker.set_unproven(ACC, [UnprovenView(order_uid=rig.uid(cid), symbol=SYM, side="BUY", qty=500)])
+        assert not (await rig.round()).ready
+        if restarted:
+            rig.start()
+        rig.broker.set_unproven(ACC, [])
+        rig.hold(1500)
+        assert not (await rig.round()).ready
+        assert rig.desk.halted is not None and rig.desk.halted[0] == "order_integrity" and cid in rig.desk.halted[1]
+        assert rig.drifts == [] and (await rig.buy()).cid is None and len(rig.broker.sent) == 1
+
+    # Written off as unfilled: nothing is missing, and a later transfer is an ordinary one again.
+    rig = _Rig(1000)
+    cid = await rig.opened("BUY")
+    await rig.broker.cancel(rig.order_of(cid).ref)
+    rig.broker.set_unproven(ACC, [UnprovenView(order_uid=rig.uid(cid), symbol=SYM, side="BUY", qty=500)])
+    await rig.round()
+    rig.broker.set_unproven(ACC, [])
+    await rig.ready()
+    rig.hold(1500)
+    await rig.ready()
+    assert rig.drifts == [(500, TODAY)]
 
 
 # ------------------------------------------------------------------ unknown outcomes
@@ -685,6 +749,34 @@ async def test_replacement_waits_until_the_old_order_is_seen_ended() -> None:
             assert (await rig.buy()).cid is not None, fault
 
 
+async def test_after_a_protective_cancel_both_sides_wait_for_every_order_to_end() -> None:
+    for trigger in ("strategy", "failed read", "unproven"):
+        rig = _Rig(1000)
+        buy = await rig.opened("BUY")
+        rig.broker.fail_next_cancel("timeout_lost")
+        if trigger == "strategy":
+            await rig.desk.cancel_all()
+        elif trigger == "failed read":
+            rig.broker.fail_next_query()
+            await rig.round()
+        else:
+            rig.broker.set_unproven(ACC, [UnprovenView(order_uid=99, symbol=SYM, side="SELL", qty=100)])
+            await rig.round()
+            rig.broker.set_unproven(ACC, [])
+        r = await rig.round()
+        assert not r.ready and "cancel" in r.reason, trigger
+        assert (await rig.sell()).cid is None and not rig.order_of(buy).is_terminal, trigger
+        rig.start()  # still waiting, and the cancel is sent again
+        assert not (await rig.round()).ready, trigger
+        await rig.ready()
+        assert rig.order_of(buy).is_terminal and (await rig.sell()).cid is not None, trigger
+        replaced = (await rig.buy()).cid  # from here on a single cancel holds back its own side only
+        assert replaced is not None
+        rig.broker.fail_next_cancel("timeout_lost")
+        await rig.desk.cancel(replaced)
+        await rig.ready()
+
+
 async def test_reconnect_clears_open_orders_before_new_ones() -> None:
     rig = _Rig(1000)
     cid = await rig.opened()
@@ -763,6 +855,36 @@ async def test_three_rejections_stop_that_side_for_the_day() -> None:
     conflict.broker.inject_error = OrderRejected("E_IDEMPOTENCY_CONFLICT", "")
     await conflict.buy()
     assert conflict.desk.halted is not None and conflict.desk.halted[0] == "idempotency_conflict"
+
+
+async def test_rejection_from_an_earlier_day_does_not_count_today() -> None:
+    rig = _Rig()
+    order = rig.order_of(await rig.opened())
+    order.state = "REJECTED"
+    rig.broker._touch(order)
+    await rig.broker.start_trading_day(TOMORROW)
+    for _ in range(2):
+        await rig.ready()
+        rig.broker.inject_error = OrderRejected("E_ALLOC_CASH", "no cash")
+        await rig.buy()
+        rig.broker.inject_error = None
+    await rig.ready()
+    assert (await rig.buy()).cid is not None
+
+
+async def test_gateway_briefly_unavailable_is_retried_and_not_counted() -> None:
+    for code in ("E_BUSY", "E_AGENT_DEGRADED", "E_SAFE_MODE"):
+        rig = _Rig()
+        for _ in range(4):
+            await rig.ready()
+            rig.broker.inject_error = OrderRejected(code, "")
+            assert code in (await rig.buy()).reason
+            rig.broker.inject_error = None
+            await rig.ready()
+            assert "paused" in (await rig.buy()).reason, code
+            rig.broker.advance_us(10 * S)
+        await rig.ready()
+        assert (await rig.buy()).cid is not None, code
 
 
 async def test_risk_codes_pause_by_kind_and_are_not_rejections() -> None:
