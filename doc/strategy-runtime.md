@@ -283,7 +283,7 @@ sequenceDiagram
 
 ### 4.3 策略本地状态库运维（`qgw-strategy state`）
 
-策略状态库 `<state_root>/<sid>/state.db` **不在网关日终备份范围之内**（网关 `core/backup.py` 只备份 `gateway.db`），需由运维自行通过 `qgw-strategy state backup` 安排定时在线备份。所有子命令均通过 `--state-root`（或环境变量 `QGW_STATE_ROOT`，缺省 `.qgw_state`）定位状态目录，同一策略下运维命令通过 `<state_dir>/ops.lock` 互斥，失败时退出码为 `2`：
+策略状态库 `<state_root>/<sid>/state.db` **不在网关日终备份范围之内**（网关 `core/backup.py` 只备份 `gateway.db`），需另行安排定时在线备份：可用下文的后台服务，也可由运维自行定时执行 `qgw-strategy state backup`。所有子命令均通过 `--state-root`（或环境变量 `QGW_STATE_ROOT`，缺省 `.qgw_state`）定位状态目录，同一策略下运维命令通过 `<state_dir>/ops.lock` 互斥，失败时退出码为 `2`：
 
 ```bash
 # 只读查看当前已保存的状态、意图与宿主恢复元数据（策略运行中可用）
@@ -292,6 +292,24 @@ qgw-strategy state dump <sid> --state-root /var/lib/qgw/strategies
 # 在线一致性备份（策略运行中可用；目标文件不得已存在，内部经临时文件与 quick_check 原子落位）
 qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw/strategies
 ```
+
+**用后台服务定时备份**（`workers/maintenance.py`，后台服务的一般说明见 [background-workers.md](background-workers.md)）：
+
+1. 在工作台「后台服务」页新建服务，入口选「策略状态库备份」（`workers.maintenance:StateBackup`），填写参数：
+
+   | 参数 | 说明 |
+   |---|---|
+   | `strategies` | 要备份的策略标识，至少一个；新增策略后须在这里补上 |
+   | `state_root` | 策略状态目录，绝对路径，与 `strategy_runner.state_root` 相同 |
+   | `dest_dir` | 备份目录，绝对路径，不存在时自动创建。解析符号链接后位于状态目录内时，运行直接失败 |
+   | `keep` | 每个策略保留的份数，默认 14 |
+
+2. 启动服务，对任务「备份策略状态库」点「立即运行」，确认结果为成功、备份目录中已有文件，再启用定时（建议规则为每天 16:30）。
+
+- 服务逐个调用上面的 `state backup` 命令，因此策略运行中也可备份，且不会覆盖已有文件。文件名为 `<sid>-<YYYYMMDD-HHMMSS>.db`，取本机时间。
+- 某个策略失败时其余照常备份，但该次运行记为失败并列出失败的策略，定时运行会按后台服务的规则告警。失败的策略不清理旧备份。重试会重新备份全部策略，多出的文件同样计入 `keep`。
+- 只清理上述命名的文件，备份目录中的其他文件不受影响。
+- 备份只是普通的状态库文件，恢复步骤不变，见本节末尾「从备份恢复与固有风险」。停用该服务后须恢复人工安排。
 
 - **严禁事项**：
   1. 禁止直接 `cp`/`mv` 复制或移动正在运行中的 `state.db`（WAL 模式下最新提交可能仅在 `-wal` 中，直接拷贝会丢数据或得到坏库）；
