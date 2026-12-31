@@ -708,9 +708,7 @@ export const strategiesApi = {
 };
 
 export interface FollowLogsOptions {
-  sid: string;
-  stream: "app" | "stderr";
-  level?: string | null;
+  urlOf: (cursor: string | null) => string;
   initialCursor?: string | null;
   signal: AbortSignal;
   onEvent: (name: string, payload: unknown) => void;
@@ -719,20 +717,28 @@ export interface FollowLogsOptions {
   sseOpener?: typeof openSse;
 }
 
-/** 带游标重连的策略日志 SSE 跟随循环；收到 `end` 或 401/403/404/429 时立即终止不再重连。 */
-export async function followStrategyLogs(opts: FollowLogsOptions): Promise<void> {
+export function followStrategyLogs({
+  sid,
+  stream,
+  level = null,
+  ...opts
+}: Omit<FollowLogsOptions, "urlOf"> & {
+  sid: string;
+  stream: "app" | "stderr";
+  level?: string | null;
+}): Promise<void> {
+  return followLogs({ ...opts, urlOf: (cursor) => strategiesApi.streamUrl(sid, { stream, cursor, level }) });
+}
+
+/** 带游标重连的日志 SSE 跟随循环；收到 `end` 或 401/403/404/429 时立即终止不再重连。 */
+export async function followLogs(opts: FollowLogsOptions): Promise<void> {
   const opener = opts.sseOpener ?? openSse;
   const delayMs = opts.retryDelayMs ?? 1500;
   let cursor: string | null = opts.initialCursor ?? null;
 
   while (!opts.signal.aborted) {
-    const url = strategiesApi.streamUrl(opts.sid, {
-      stream: opts.stream,
-      cursor,
-      level: opts.level ?? null,
-    });
     try {
-      const res = await opener(url, {
+      const res = await opener(opts.urlOf(cursor), {
         signal: opts.signal,
         onEvent: (name, payload) => {
           if (payload && typeof payload === "object" && "cursor" in payload) {

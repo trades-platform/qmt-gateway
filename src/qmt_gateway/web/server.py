@@ -49,9 +49,10 @@ class WebHandle:
         self.port = port
 
     async def stop(self) -> None:
-        # Broadcast server_stop to strategy log SSE streams & abort loops/benches BEFORE uvicorn drains (§7.1).
+        # Broadcast server_stop to the log SSE streams & abort loops/benches BEFORE uvicorn drains (§7.1).
         if self._svc is not None:
             self._svc.strategy_logs_begin_shutdown()
+            self._svc.workers.logs.begin_shutdown()
         if self._order_loops is not None:
             await self._order_loops.stop()
         if self._benches is not None:

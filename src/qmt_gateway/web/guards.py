@@ -53,6 +53,19 @@ def client_meta(request: Request) -> tuple[str | None, str | None]:
 _client_meta = client_meta
 
 
+def int_param(request: Request, name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = request.query_params.get(name)
+    if raw is None:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        val = lo - 1
+    if not lo <= val <= hi:
+        raise GatewayError(E_INVALID_PARAM, f"{name} must be an integer from {lo} to {hi}", data={"field": name})
+    return val
+
+
 def params_digest(payload: Any) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -126,7 +139,18 @@ class IdempotencyCache:
 class StrategyRateLimiter:
     """Sliding 60s window rate limiter: 6/min per-sid and 30/min global -> ``429 E_BUSY`` (§7.2)."""
 
-    def __init__(self, *, per_sid_per_min: int = 6, global_per_min: int = 30, window_s: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        per_sid_per_min: int = 6,
+        global_per_min: int = 30,
+        window_s: float = 60.0,
+        kind: str = "strategy",
+        id_field: str = "sid",
+    ) -> None:
+        """``kind`` and ``id_field`` name the limited objects in the error."""
+        self._kind = kind
+        self._id_field = id_field
         self._per_sid = per_sid_per_min
         self._global = global_per_min
         self._window_s = window_s
@@ -145,7 +169,7 @@ class StrategyRateLimiter:
             retry_s = max(1, int(self._window_s - (now - self._global_ts[0])))
             raise GatewayError(
                 E_BUSY,
-                "global strategy control rate limit exceeded",
+                f"global {self._kind} control rate limit exceeded",
                 data={"reason": "rate_limited", "scope": "global", "retry_after_s": retry_s},
             )
         if sid is not None:
@@ -155,8 +179,13 @@ class StrategyRateLimiter:
                 retry_s = max(1, int(self._window_s - (now - sq[0])))
                 raise GatewayError(
                     E_BUSY,
-                    f"rate limit exceeded for strategy {sid}",
-                    data={"reason": "rate_limited", "scope": "strategy", "sid": sid, "retry_after_s": retry_s},
+                    f"rate limit exceeded for {self._kind} {sid}",
+                    data={
+                        "reason": "rate_limited",
+                        "scope": self._kind,
+                        self._id_field: sid,
+                        "retry_after_s": retry_s,
+                    },
                 )
             sq.append(now)
         self._global_ts.append(now)
@@ -200,5 +229,6 @@ __all__ = [
     "_client_meta",
     "check_write_headers",
     "client_meta",
+    "int_param",
     "params_digest",
 ]

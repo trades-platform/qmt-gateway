@@ -18,6 +18,7 @@ from qmt_gateway.web.guards import (
     StrategyActionLocks,
     StrategyRateLimiter,
     check_write_headers,
+    int_param,
     params_digest,
 )
 from qmt_gateway.web.jsonio import json_response, read_body
@@ -79,19 +80,6 @@ class _StopAllReq(msgspec.Struct, forbid_unknown_fields=True):
 
 MAX_PAGE_ROWS = 500
 MAX_PAGE_OFFSET = 1_000_000
-
-
-def _int_param(request: Request, name: str, default: int, *, lo: int, hi: int) -> int:
-    raw = request.query_params.get(name)
-    if raw is None:
-        return default
-    try:
-        val = int(raw)
-    except ValueError:
-        val = lo - 1
-    if not lo <= val <= hi:
-        raise GatewayError(E_INVALID_PARAM, f"{name} must be an integer from {lo} to {hi}", data={"field": name})
-    return val
 
 
 def _bool_param(request: Request, name: str) -> bool:
@@ -163,8 +151,8 @@ def build_strategies_router(
             trading_day=q.get("trading_day"),
             active_only=_bool_param(request, "active_only"),
             account_id=q.get("account_id") or None,
-            limit=_int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
-            offset=_int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
+            limit=int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
+            offset=int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
         )
         return json_response(page, status_code=200, headers=NO_STORE)
 
@@ -175,8 +163,8 @@ def build_strategies_router(
             sid,
             trading_day=q.get("trading_day"),
             account_id=q.get("account_id") or None,
-            limit=_int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
-            offset=_int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
+            limit=int_param(request, "limit", 200, lo=1, hi=MAX_PAGE_ROWS),
+            offset=int_param(request, "offset", 0, lo=0, hi=MAX_PAGE_OFFSET),
         )
         return json_response(page, status_code=200, headers=NO_STORE)
 
