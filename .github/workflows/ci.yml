@@ -351,4 +351,4 @@ jobs:
         run: uv sync --locked --all-extras --dev
 
       - name: Run Selector loop transport subset (Windows)
-        run: uv run pytest -v -m "not perf" -k "nb_zmq or nb_qch or nb_sdk_zmq or nb_trn or nb_tls or nb_ws or npipe" --durations=20
+        run: uv run pytest -v -m "not perf" -k "nb_zmq or nb_qch or nb_sdk_zmq or nb_trn or nb_tls or nb_ws or npipe or worker_runtime" --durations=20
