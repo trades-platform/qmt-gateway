@@ -18,9 +18,7 @@ import datetime
 import json
 import logging
 import os
-import re
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -30,7 +28,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Literal
+from typing import Any, Literal
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import GatewayConfig, ResolvedStrategyRunner
@@ -38,6 +36,14 @@ from qmt_gateway.constants import E_CONFLICT, E_INVALID_PARAM, E_NOT_FOUND
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import ShutdownBlocker, enqueue_cancel_job
+from qmt_gateway.core.childproc import (
+    POSIX_BASE_ENV_KEYS,
+    WIN_BASE_ENV_KEYS,
+    kill_process_tree,
+    open_exclusive_stderr,
+    spawn_process,
+    write_stop_command_sync,
+)
 from qmt_gateway.core.live_preflight import PreflightFacts, PreflightReport, run_live_preflight
 from qmt_gateway.core.strategy_logs import clean_reason, read_exit_reason
 from qmt_gateway.core.strategy_registry import (
@@ -63,13 +69,8 @@ ProcState = Literal["STOPPED", "STARTING", "RUNNING", "STOPPING", "RESTART_WAIT"
 
 MAX_CONFIG_LINE_BYTES = 256 * 1024
 DEFAULT_CONFIG_TIMEOUT_S = 10.0
-STDERR_MAX_FILES = 10
 STDERR_CHECK_PERIOD_S = 60.0
 PREFLIGHT_BLOCKED = "preflight_blocked"
-
-_STDERR_RE = re.compile(r"^stderr-(\d{8})\.log$")
-_POSIX_BASE_ENV_KEYS = ("PATH", "HOME", "LANG", "TZ")
-_WIN_BASE_ENV_KEYS = ("SYSTEMROOT", "PATH", "TEMP", "TMP", "USERPROFILE", "PATHEXT")
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,120 +192,6 @@ def is_widening_revision(
     if set(candidate_cfg.allowed_accounts) - set(current_cfg.allowed_accounts):
         return True
     return False
-
-
-def _verify_no_symlink_components(root: Path, target_dir: Path) -> None:
-    """Refuse symlinked ``root`` or ``target_dir`` (component-by-component ``lstat`` check, §2.2)."""
-    root_res = root.resolve()
-    cur = root
-    if cur.exists() and stat.S_ISLNK(os.lstat(cur).st_mode):
-        raise GatewayError(E_INVALID_PARAM, f"symlink refused for strategy log root: {cur}")
-    try:
-        rel = target_dir.relative_to(root)
-    except ValueError:
-        raise GatewayError(E_INVALID_PARAM, "strategy log dir escapes log root") from None
-    walk = root
-    for part in rel.parts:
-        walk = walk / part
-        if walk.exists() or os.path.lexists(walk):
-            st = os.lstat(walk)
-            if stat.S_ISLNK(st.st_mode):
-                raise GatewayError(E_INVALID_PARAM, f"symlink refused at {walk}")
-            if not stat.S_ISDIR(st.st_mode):
-                raise GatewayError(E_INVALID_PARAM, f"non-directory component at {walk}")
-    if target_dir.exists():
-        real_t = target_dir.resolve()
-        if real_t != root_res and root_res not in real_t.parents:
-            raise GatewayError(E_INVALID_PARAM, f"resolved log dir escapes root: {target_dir}")
-
-
-def _open_exclusive_stderr(log_root: Path, sid: str, *, max_files: int = STDERR_MAX_FILES) -> tuple[int, Path]:
-    """Safely create exclusive ``stderr-NNNNNNNN.log`` under ``log_root/<sid>/`` (no symlink follow, 0o640)."""
-    log_root.mkdir(parents=True, exist_ok=True)
-    sid_dir = log_root / sid
-    _verify_no_symlink_components(log_root, sid_dir)
-    sid_dir.mkdir(exist_ok=True)
-    _verify_no_symlink_components(log_root, sid_dir)
-
-    existing: list[tuple[int, Path]] = []
-    for p in sid_dir.iterdir():
-        m = _STDERR_RE.fullmatch(p.name)
-        if m is not None and not os.path.islink(p) and p.is_file():
-            existing.append((int(m.group(1)), p))
-    existing.sort(key=lambda t: t[0])
-    nxt = (existing[-1][0] + 1) if existing else 1
-
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND
-    if sys.platform == "win32":
-        flags |= os.O_BINARY
-    else:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-
-    while True:
-        cand = sid_dir / f"stderr-{nxt:08d}.log"
-        try:
-            fd = os.open(cand, flags, 0o640)
-            if sys.platform != "win32":
-                os.fchmod(fd, 0o640)
-            break
-        except FileExistsError:
-            nxt += 1
-
-    all_files = existing + [(nxt, cand)]
-    if len(all_files) > max_files:
-        for _n, old_p in all_files[: len(all_files) - max_files]:
-            try:
-                old_p.unlink(missing_ok=True)
-            except OSError:
-                pass
-    return fd, cand
-
-
-def _kill_process_tree(proc: subprocess.Popen[bytes], job: WindowsProcessJob) -> None:
-    """Force-kill child and descendants FIRST (unblocks any blocked stdin writer!), then close stdin."""
-    if sys.platform == "win32":
-        if job.active:
-            try:
-                job.terminate(1)
-            except OSError:
-                pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    else:
-        try:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    try:
-        if proc.stdin is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-    except Exception:
-        pass
-
-
-def _write_stop_command_sync(stdin: IO[bytes] | None, mode: str) -> None:
-    """Send ``stop:leave\\n`` or ``stop:cancel\\n`` + EOF off the asyncio loop thread (swallows BrokenPipe)."""
-    if stdin is None:
-        return
-    try:
-        stdin.write(f"stop:{mode}\n".encode("ascii"))
-        stdin.flush()
-    except (BrokenPipeError, OSError, ValueError):
-        pass
-    finally:
-        try:
-            stdin.close()
-        except (BrokenPipeError, OSError, ValueError):
-            pass
 
 
 def _read_stderr_tail(path: Path | None, max_bytes: int = 512) -> str:
@@ -944,7 +831,7 @@ class StrategyProcessManager:
 
     def _build_child_env(self, sid: str, run_id: str, secret: str, rev_cfg: StrategyRevConfig) -> dict[str, str]:
         """Strict allowlisted environment: NEVER leaks QGW_WEB_TOKEN or Gateway secrets (§2.2)."""
-        base_keys = _WIN_BASE_ENV_KEYS if sys.platform == "win32" else _POSIX_BASE_ENV_KEYS
+        base_keys = WIN_BASE_ENV_KEYS if sys.platform == "win32" else POSIX_BASE_ENV_KEYS
         env: dict[str, str] = {}
         for k in base_keys:
             v = os.environ.get(k)
@@ -1009,7 +896,7 @@ class StrategyProcessManager:
         # N4: catch state_root mkdir error and transition cleanly to FAILED (never stuck in STARTING!)
         try:
             state_root.mkdir(parents=True, exist_ok=True)
-            stderr_fd, stderr_path = _open_exclusive_stderr(log_root, sid)
+            stderr_fd, stderr_path = open_exclusive_stderr(log_root, sid, label="strategy log")
         except (GatewayError, OSError) as exc:
             self._mark_spawn_failed(sid, run_id, f"spawn_dir_failed:{type(exc).__name__}:{exc}")
             return
@@ -1040,38 +927,15 @@ class StrategyProcessManager:
         loop = asyncio.get_running_loop()
 
         def _do_popen() -> tuple[subprocess.Popen[bytes], WindowsProcessJob]:
-            job = WindowsProcessJob()
-            popen_kw: dict[str, Any] = {
-                "stdin": subprocess.PIPE,
-                "env": child_env,
-                "shell": False,
-                "close_fds": True,
-            }
-            if sys.platform == "win32":
-                popen_kw["creationflags"] = (
-                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                    | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                )
-            else:
-                popen_kw["start_new_session"] = True
-            # Parent stderr FD is closed immediately upon leaving `with` (zero FD leak!)
-            with os.fdopen(stderr_fd, "ab") as err_f:
-                proc: subprocess.Popen[bytes] = subprocess.Popen(
-                    argv,
-                    stdout=err_f,
-                    stderr=err_f,
-                    **popen_kw,
-                )
-            if sys.platform == "win32":
-                try:
-                    job.create_and_assign(proc.pid)
-                except WinJobError as jexc:
-                    if self.config.strategy_runner.windows_job == "required":
-                        _kill_process_tree(proc, job)
-                        job.close()
-                        raise
-                    log.warning("best_effort Windows Job Object assign failed for %s: %s", sid, jexc)
-            return proc, job
+            return spawn_process(
+                argv,
+                env=child_env,
+                stderr_fd=stderr_fd,
+                stdout_pipe=False,
+                job_required=self.config.strategy_runner.windows_job == "required",
+                name=sid,
+                logger=log,
+            )
 
         # N1: track in-flight Popen future so stop_all() awaits it before closing DB / returning StopReport!
         popen_fut = loop.run_in_executor(self._executor, _do_popen)
@@ -1126,7 +990,7 @@ class StrategyProcessManager:
 
     @staticmethod
     def _kill_and_reap_orphan(proc: subprocess.Popen[bytes], job: WindowsProcessJob) -> None:
-        _kill_process_tree(proc, job)
+        kill_process_tree(proc, job)
         try:
             proc.wait(timeout=3.0)
         except subprocess.TimeoutExpired:
@@ -1185,7 +1049,7 @@ class StrategyProcessManager:
                     (now_us, run.sid, run.run_id),
                 )
                 self.registry.stage_publish(uow)
-        self._executor.submit(_kill_process_tree, run.proc, run.job)
+        self._executor.submit(kill_process_tree, run.proc, run.job)
 
     def _start_wait_thread(self, run: _ActiveRun, loop: asyncio.AbstractEventLoop) -> None:
         wait_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"qgw-wait-{run.sid}")
@@ -1218,9 +1082,9 @@ class StrategyProcessManager:
 
     def _send_stop_off_loop(self, run: _ActiveRun, mode: str) -> None:
         try:
-            self._executor.submit(_write_stop_command_sync, run.proc.stdin, mode)
+            self._executor.submit(write_stop_command_sync, run.proc.stdin, f"stop:{mode}")
         except RuntimeError:
-            _write_stop_command_sync(run.proc.stdin, mode)
+            write_stop_command_sync(run.proc.stdin, f"stop:{mode}")
 
     def _matches_desired(self, sid: str, run_id: str, action_rev: int) -> bool:
         snap = self.registry.generation.strategies.get(sid)
@@ -1546,7 +1410,7 @@ class StrategyProcessManager:
                 if now_m >= run.kill_deadline_mono:
                     run.kill_deadline_mono = None
                     log.warning("strategy %s run %s exceeded stop_grace_s; force killing", sid, run.run_id)
-                    self._executor.submit(_kill_process_tree, run.proc, run.job)
+                    self._executor.submit(kill_process_tree, run.proc, run.job)
 
         # 2. Advance RESTART_WAIT dual condition
         if not self._stopping and not self.db.safe_mode:
@@ -1591,7 +1455,7 @@ class StrategyProcessManager:
                                 (now_us, sid, run.run_id),
                             )
                             self.registry.stage_publish(uow)
-                    self._executor.submit(_kill_process_tree, run.proc, run.job)
+                    self._executor.submit(kill_process_tree, run.proc, run.job)
 
     # ------------------------------------------------------------------ Shutdown fence & StopReport (§2.3)
 
@@ -1638,7 +1502,7 @@ class StrategyProcessManager:
         for run in live_runs:
             if not run.exited:
                 errors.append(f"spm_force_killed:{run.sid}:{run.run_id}")
-                _kill_process_tree(run.proc, run.job)
+                kill_process_tree(run.proc, run.job)
                 try:
                     run.proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
@@ -1654,7 +1518,7 @@ class StrategyProcessManager:
 
     def _minimal_check_env(self) -> dict[str, str]:
         """Minimal environment with ZERO secrets for ``qgw-strategy describe/check`` (§9.8)."""
-        base_keys = _WIN_BASE_ENV_KEYS if sys.platform == "win32" else _POSIX_BASE_ENV_KEYS
+        base_keys = WIN_BASE_ENV_KEYS if sys.platform == "win32" else POSIX_BASE_ENV_KEYS
         env: dict[str, str] = {}
         for k in base_keys:
             v = os.environ.get(k)
