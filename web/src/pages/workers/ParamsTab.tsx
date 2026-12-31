@@ -44,7 +44,7 @@ export function ParamsTab({ w }: WorkerTabProps): ReactNode {
     setFailure(null);
     try {
       const saved = await workersApi.saveParams(w.worker_id, { base_rev: base, params, env_passthrough: env });
-      toast(saved.unapplied_changes ? "已保存，重启服务后生效" : "已保存，启动后生效", "ok");
+      toast(saved.unapplied_changes ? "已保存，重启后生效" : "已保存，启动后生效", "ok");
       reset(saved);
     } catch (err) {
       setFailure(err);
@@ -57,12 +57,12 @@ export function ParamsTab({ w }: WorkerTabProps): ReactNode {
   return (
     <form className="sd-stack" onSubmit={(e) => void onSubmit(e)}>
       <div className="b10-hint">
-        入口 <code className="mono">{w.entry}</code>，最新版本 {w.current_rev}
-        {w.effective_rev !== null && `，当前生效版本 ${w.effective_rev}`}。自动重启沿用生效版本，只有你启动或重启时才会换用最新版本。
+        <code className="mono">{w.entry}</code> · 版本 {w.current_rev}
+        {w.effective_rev !== null && w.effective_rev !== w.current_rev && `（生效中 ${w.effective_rev}，启动或重启后更新）`}
       </div>
       <EntriesNotice />
       {entries.data && !owner && (
-        <div className="banner banner-warn">服务代码中找不到这个入口，只能以 JSON 查看参数，暂时无法保存或启动。</div>
+        <div className="banner banner-warn">代码中找不到该入口，不能保存或启动</div>
       )}
       <EnvPicker allowed={entries.data?.env_allowlist ?? []} value={env} onChange={setEnv} />
       {(entries.data || entries.error) && (
@@ -85,19 +85,19 @@ export function ParamsTab({ w }: WorkerTabProps): ReactNode {
           {workerErrorText(failure)}
           {errorReason(failure) === "stale_rev" && (
             <>
-              {" "}你填写的内容仍保留在这里。{" "}
+              {" "}
               <Button size="sm" onClick={() => reset(w)}>
-                重新加载（放弃我的修改）
+                放弃修改并重新加载
               </Button>
             </>
           )}
         </div>
       )}
-      {attempted && bad && <div className="b10-hint warn">参数有误，请检查标出的字段</div>}
+      {attempted && bad && <div className="b10-hint warn">请检查标出的字段</div>}
       {!w.archived && (
         <div>
           <Button type="submit" variant="primary" disabled={busy || !changed}>
-            {busy ? "保存中..." : "保存为新版本"}
+            {busy ? "保存中..." : "保存"}
           </Button>
         </div>
       )}

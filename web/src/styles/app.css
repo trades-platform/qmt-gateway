@@ -3164,9 +3164,6 @@ details.b10-section > summary ~ * {
     column-gap: 10px;
     padding: 10px;
   }
-  .wk-line > .wk-cap + .b10-hint {
-    padding: 0;
-  }
   .wk-month {
     grid-template-columns: repeat(8, 30px);
   }

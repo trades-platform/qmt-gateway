@@ -36,8 +36,13 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
   const { timezone: tz, now_us: now } = data;
   const { active, queued, last } = t;
   const cancel = (run: WorkerRunView): ReactNode => (
-    <Button size="sm" disabled={busy} onClick={() => confirm(w, { type: "cancel", task: t.task, runId: run.run_id })}>
-      取消本次
+    <Button
+      size="sm"
+      disabled={busy}
+      title="只结束这一次，之后照常触发"
+      onClick={() => confirm(w, { type: "cancel", task: t.task, runId: run.run_id })}
+    >
+      取消
     </Button>
   );
   const logs = (run: WorkerRunView): ReactNode => (
@@ -58,7 +63,7 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
               size="sm"
               variant="primary"
               disabled={busy || blocked !== null || t.missing || w.state !== "RUNNING" || active !== null}
-              title={w.state !== "RUNNING" ? "服务运行中才能执行" : active ? "正在执行" : undefined}
+              title={w.state !== "RUNNING" ? "服务未运行" : active ? "正在执行" : undefined}
               onClick={() => runNow(w, t)}
             >
               立即运行
@@ -67,12 +72,17 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
               编辑
             </Button>
             {t.enabled ? (
-              <Button size="sm" disabled={busy} onClick={() => confirm(w, { type: "disable", task: t.task })}>
-                停用任务
+              <Button
+                size="sm"
+                disabled={busy}
+                title="这个任务不再自动触发，其他任务不受影响"
+                onClick={() => confirm(w, { type: "disable", task: t.task })}
+              >
+                停用
               </Button>
             ) : (
               <Button size="sm" disabled={busy || t.missing} onClick={() => enableTask(w, t)}>
-                启用任务
+                启用
               </Button>
             )}
           </>
@@ -86,17 +96,21 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
             <div key={i}>{r}</div>
           ))}
         </dd>
-        <dt>下次</dt>
-        <dd>{nextText(w, t, tz, now)}</dd>
+        {t.enabled && !t.missing && (
+          <>
+            <dt>下次</dt>
+            <dd>{nextText(w, t, tz, now)}</dd>
+          </>
+        )}
         {active && (
           <>
-            <dt>正在执行</dt>
+            <dt>当前</dt>
             <dd>
               <div className="b10-actions">
                 <Tag tone={runStateOf(active.state).tone}>{runStateOf(active.state).label}</Tag>
                 <span>
                   {sourceText(active)}
-                  {active.attempt > 1 && `，第 ${active.attempt} 次尝试`}
+                  {active.attempt > 1 && `，第 ${active.attempt} 次`}
                   {active.started_us !== null ? `，已执行 ${durationText(now - active.started_us)}` : "，等待服务开始"}
                 </span>
                 {logs(active)}
@@ -105,7 +119,7 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
               <Progress run={active} />
               {active.cancel_unanswered && (
                 <div className="banner banner-warn wk-alert" role="alert">
-                  任务没有响应取消，可能无法中途停止。要立即结束它只能重启服务，同服务其他正在执行的任务也会中断。{" "}
+                  任务没有响应取消，只能重启服务来结束，其他正在执行的任务也会中断。{" "}
                   <Button size="sm" variant="danger" disabled={busy} onClick={() => confirm(w, { type: "restart" })}>
                     重启服务
                   </Button>
@@ -116,14 +130,14 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
         )}
         {queued && (
           <>
-            <dt>等待中</dt>
+            <dt>等待</dt>
             <dd>
               <div className="b10-actions">
                 <span>
                   {sourceText(queued)}
                   {queued.slot_us !== null && ` ${timeText(queued.slot_us, tz, now)}`}
                   {queued.waits_for === "retry"
-                    ? `，${timeText(queued.not_before_us, tz, now)} 重试（第 ${queued.attempt} 次尝试）`
+                    ? `，${timeText(queued.not_before_us, tz, now)} 第 ${queued.attempt} 次尝试`
                     : queued.waits_for && `，${runReasonText(queued.waits_for)}`}
                   {(queued.blocked_by?.length ?? 0) > 0 &&
                     `：${queued.blocked_by!.map((name) => `「${taskTitle(w, name)}」`).join("、")}`}
@@ -134,7 +148,7 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
             </dd>
           </>
         )}
-        <dt>最近一次</dt>
+        <dt>最近</dt>
         <dd>
           {last ? (
             <div className="wk-last">
@@ -145,7 +159,7 @@ function TaskCard({ w, data, t }: WorkerTabProps & { t: WorkerTaskView }): React
               {last.started_us !== null && logs(last)}
             </div>
           ) : (
-            <span className="muted">还没有运行过</span>
+            <span className="muted">尚未运行</span>
           )}
         </dd>
       </dl>
@@ -157,21 +171,10 @@ export function TasksTab(props: WorkerTabProps): ReactNode {
   const { w } = props;
   return (
     <>
-      {w.tasks.length === 0 && <div className="banner">这个服务没有任务，只有常驻循环。</div>}
+      {w.tasks.length === 0 && <div className="banner">没有任务，仅常驻运行</div>}
       {w.tasks.map((t) => (
         <TaskCard key={t.task} {...props} t={t} />
       ))}
-      {w.tasks.length > 0 && (
-        <details className="b10-section">
-          <summary className="b10-section-title">四种停止方式有什么不同</summary>
-          <ul className="b10-list">
-            <li>取消本次：只结束正在执行或等待的这一次，之后照常触发。</li>
-            <li>停用任务：这一个任务不再自动触发，其他任务不受影响。</li>
-            <li>暂停定时：全部任务不再自动触发，进程继续运行，仍可手动运行。</li>
-            <li>停止服务：结束进程，正在执行的任务会被中断。</li>
-          </ul>
-        </details>
-      )}
     </>
   );
 }

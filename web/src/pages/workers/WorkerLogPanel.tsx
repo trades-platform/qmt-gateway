@@ -42,7 +42,7 @@ export function WorkerLogPanel({ w, data }: WorkerTabProps): ReactNode {
       day={effDay}
       onDayChange={setDay}
       availableDays={feed.availableDays}
-      dayTitle={stream === "stderr" ? "stderr 没有时间戳，整个文件按最后写入的日期归类" : "按网关时区的日期筛选"}
+      dayTitle={stream === "stderr" ? "stderr 按文件最后写入的日期归类" : "按网关时区"}
       pastDay={feed.pastDay}
       following={feed.following}
       onToggleFollow={feed.toggleFollow}
@@ -52,20 +52,20 @@ export function WorkerLogPanel({ w, data }: WorkerTabProps): ReactNode {
       error={feed.error}
       formatLine={(item) => (stream === "stderr" && runId === null ? String(item.msg ?? "") : workerLogLine(item, tz))}
       onLoadOlder={feed.loadOlder}
-      emptyText={feed.page === null && feed.error === null ? "正在加载…" : runId ? "这次运行没有日志" : "暂无日志记录"}
+      emptyText={feed.page === null && feed.error === null ? "加载中…" : "暂无日志"}
       filters={
         runId !== null && (
           <>
-            <Tag tone="accent">{`只看运行 ${runId.slice(0, 8)}`}</Tag>
+            <Tag tone="accent">{`运行 ${runId.slice(0, 8)}`}</Tag>
             <Button size="sm" onClick={() => setSearch({ tab: "logs" }, { replace: true })}>
-              查看全部日志
+              全部日志
             </Button>
           </>
         )
       }
       notices={
         feed.page?.pruned && (
-          <div className="banner banner-warn">该次运行期间的日志已被清理（超过保留的分段数），下面可能不完整或为空。</div>
+          <div className="banner banner-warn">部分日志已被清理，内容可能不完整</div>
         )
       }
     />

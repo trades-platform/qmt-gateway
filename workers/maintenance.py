@@ -21,12 +21,12 @@ class BackupParams(Params, frozen=True):
         tuple[StrategyId, ...], msgspec.Meta(title="策略", description="要备份的策略标识", min_length=1)
     ]
     state_root: Annotated[
-        str, msgspec.Meta(title="策略状态目录", description="绝对路径，与 strategy_runner.state_root 相同")
+        str, msgspec.Meta(title="策略状态目录", description="绝对路径，同 strategy_runner.state_root")
     ]
     dest_dir: Annotated[
-        str, msgspec.Meta(title="备份目录", description="绝对路径，不能位于策略状态目录内；不存在时自动创建")
+        str, msgspec.Meta(title="备份目录", description="绝对路径，须在状态目录外")
     ]
-    keep: Annotated[int, msgspec.Meta(title="保留份数", description="每个策略保留最近的几份备份", ge=1)] = 14
+    keep: Annotated[int, msgspec.Meta(title="保留份数", description="每个策略保留的备份数", ge=1)] = 14
 
     def __post_init__(self) -> None:
         for name in ("state_root", "dest_dir"):

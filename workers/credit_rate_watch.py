@@ -33,9 +33,9 @@ class CreditAccess(GatewayAccess, frozen=True):
 
 
 class WatchParams(Params, frozen=True):
-    gateway_access: Annotated[CreditAccess, msgspec.Meta(title="网关访问范围", description="只读，不能交易")]
+    gateway_access: Annotated[CreditAccess, msgspec.Meta(title="网关访问范围", description="只读")]
     min_year_rate: Annotated[
-        float, msgspec.Meta(title="年利率阈值", description="小数，0.05 表示 5%；严格高于它的合约才通知", ge=0, le=1)
+        float, msgspec.Meta(title="年利率阈值", description="0.05 即 5%，高于才通知", ge=0, le=1)
     ] = 0.05
 
 

@@ -202,7 +202,7 @@ function AccountListSelect({
   };
   const problemOf = (id: string): string | null => {
     if (allowedAccounts.length === 0) return null;
-    if (!allowedAccounts.includes(id)) return "不在网关账户列表中";
+    if (!allowedAccounts.includes(id)) return "不在网关中";
     return onlyType && !fits(id) ? `不是${ACCOUNT_TYPE_TEXT[onlyType]}` : null;
   };
 
@@ -247,12 +247,12 @@ function AccountListSelect({
         ))}
       </select>
       {allowedAccounts.length === 0 ? (
-        <span className="b10-hint warn">还没有取得网关账户列表，请稍候；如果一直没有，请检查网关的账户配置。</span>
+        <span className="b10-hint warn">暂无网关账户，请稍候或检查配置</span>
       ) : (
         usable.length === 0 &&
         onlyType && (
           <span className="b10-hint warn">
-            网关中没有可用的{ACCOUNT_TYPE_TEXT[onlyType]}（{onlyType}），请先在网关中配置。
+            网关中没有{ACCOUNT_TYPE_TEXT[onlyType]}
           </span>
         )
       )}

@@ -14,6 +14,7 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
   const navigate = useNavigate();
   const { now_us: now, timezone: tz } = data;
   const active = activeTasks(w);
+  const access = accessText(w);
   const next = w.tasks
     .filter((t) => t.next_fire_us !== null)
     .sort((a, b) => a.next_fire_us! - b.next_fire_us!)[0];
@@ -34,7 +35,7 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
             <strong>{workerName(w)}</strong>
           </Link>
           {w.display_name && <div className="muted mono">{w.worker_id}</div>}
-          <div className="muted">{accessText(w)}</div>
+          {access && <div className="muted">{access}</div>}
         </div>
       </td>
       <td data-label="状态">
@@ -42,18 +43,18 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
           <WorkerStatus w={w} />
         </div>
       </td>
-      <td data-label="运行时长 / 内存">
+      <td data-label="时长 / 内存">
         <div>
           {w.started_us !== null ? durationText(now - w.started_us) : "--"}
           {w.pid !== null && <div className="muted mono">PID {w.pid}</div>}
-          {w.rss_bytes !== null && <div className="muted">内存 {memoryText(w.rss_bytes)}</div>}
+          {w.rss_bytes !== null && <div className="muted">{memoryText(w.rss_bytes)}</div>}
         </div>
       </td>
-      <td data-label="正在执行 / 下一个">
+      <td data-label="当前 / 下次">
         <div>
           {active.map((t) => (
             <div key={t.task}>
-              正在执行「{t.title}」
+              执行中「{t.title}」
               {t.active!.started_us !== null && (
                 <span className="muted"> {durationText(now - t.active!.started_us)}</span>
               )}
@@ -76,7 +77,7 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
               <RunOutcome run={last.run} />
             </>
           ) : (
-            <span className="muted">还没有运行过</span>
+            <span className="muted">尚未运行</span>
           )}
         </div>
       </td>
@@ -107,7 +108,7 @@ export function WorkersPage(): ReactNode {
         {archived > 0 && (
           <label className="b10-check">
             <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
-            <span>显示已归档 ({archived})</span>
+            <span>已归档 ({archived})</span>
           </label>
         )}
         <Button size="sm" variant="primary" disabled={blocked !== null} onClick={openCreate}>
@@ -120,14 +121,10 @@ export function WorkersPage(): ReactNode {
       <Notices />
       {data && items.length === 0 ? (
         <div className="panel wk-empty">
-          <strong>{archived > 0 ? "没有使用中的后台服务" : "还没有后台服务"}</strong>
+          <strong>{archived > 0 ? "没有使用中的服务" : "还没有后台服务"}</strong>
           <div className="muted">
-            后台服务用来定时做数据同步、报表、备份这类不交易的工作。代码放在仓库的 <code className="mono">workers/</code>{" "}
-            目录，在这里新建后即可启动并设置执行时间。
+            代码放在 <code className="mono">workers/</code> 目录
           </div>
-          <Button variant="primary" disabled={blocked !== null} onClick={openCreate}>
-            + 新建服务
-          </Button>
         </div>
       ) : (
         <div className="panel">
@@ -136,8 +133,8 @@ export function WorkersPage(): ReactNode {
               <tr>
                 <th>服务</th>
                 <th>状态</th>
-                <th>运行时长 / 内存</th>
-                <th>正在执行 / 下一个</th>
+                <th>时长 / 内存</th>
+                <th>当前 / 下次</th>
                 <th>最近结果</th>
                 <th>操作</th>
               </tr>
@@ -148,7 +145,7 @@ export function WorkersPage(): ReactNode {
               ) : (
                 <tr>
                   <td colSpan={6} className="muted">
-                    {pollError ? "暂时无法取得服务列表" : "正在加载…"}
+                    {pollError ? "加载失败" : "加载中…"}
                   </td>
                 </tr>
               )}

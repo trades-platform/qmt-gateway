@@ -42,7 +42,7 @@ function HistoryTable({
             {!history.items?.length && (
               <tr>
                 <td colSpan={columns.length} className="muted">
-                  {history.items ? empty : history.error ? "--" : "正在加载…"}
+                  {history.items ? empty : history.error ? "--" : "加载中…"}
                 </td>
               </tr>
             )}
@@ -52,7 +52,7 @@ function HistoryTable({
       {history.loadMore && (
         <div className="sd-pad">
           <Button size="sm" onClick={history.loadMore}>
-            加载更早的记录
+            加载更早
           </Button>
         </div>
       )}
@@ -99,7 +99,7 @@ export function RunsTab({ w, data }: WorkerTabProps): ReactNode {
       <HistoryTable
         history={history}
         columns={["计划时刻", "任务", "结果", "开始", "用时", "操作"]}
-        empty="没有符合条件的运行记录"
+        empty="无记录"
       >
         {history.items?.map((r) => (
           <tr key={r.run_id}>
@@ -127,7 +127,7 @@ export function RunsTab({ w, data }: WorkerTabProps): ReactNode {
                 )}
                 {(r.state === "QUEUED" || r.state === "RUNNING") && (
                   <Button size="sm" onClick={() => confirm(w, { type: "cancel", task: r.task, runId: r.run_id })}>
-                    取消本次
+                    取消
                   </Button>
                 )}
               </div>
@@ -152,7 +152,7 @@ export function ProcsTab({ w, data }: WorkerTabProps): ReactNode {
       <HistoryTable
         history={history}
         columns={["启动", "启动原因", "参数版本", "PID", "结束", "运行时长", "结束原因"]}
-        empty="还没有启动过"
+        empty="尚未启动"
       >
         {history.items?.map((p) => (
           <tr key={p.proc_id}>

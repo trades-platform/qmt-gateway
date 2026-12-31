@@ -52,9 +52,9 @@ export function SchedulePreviewPanel({
   const { preview } = state;
   let body: ReactNode;
   if (problem !== null) body = <div className="b10-hint warn">{problem}</div>;
-  else if (triggers.length === 0) body = <div className="b10-hint">没有规则，不会自动触发。</div>;
+  else if (triggers.length === 0) body = <div className="b10-hint">无规则，仅手动运行</div>;
   else if (state.error !== null) body = <div className="b10-hint warn">{state.error}</div>;
-  else if (preview === null) body = <div className="b10-hint">正在计算…</div>;
+  else if (preview === null) body = <div className="b10-hint">计算中…</div>;
   else {
     body = (
       <>
@@ -65,20 +65,17 @@ export function SchedulePreviewPanel({
         </ul>
         {preview.day !== null && (
           <div>
-            生效日 {fmtDate8(preview.day)} 共触发 <strong>{fmtInt(preview.day_count)}</strong> 次
+            {fmtDate8(preview.day)} 共 <strong>{fmtInt(preview.day_count)}</strong> 次
           </div>
         )}
         <div className="wk-upcoming">
           {preview.upcoming.map((f) => (
             <span key={f.slot_us} className="mono">
               {timeText(f.slot_us, tz)}
-              {!f.confirmed && <Tag tone="warn">待确认</Tag>}
+              {!f.confirmed && <Tag tone="warn" title="当天是否开市未知，到时按交易日历决定">待确认</Tag>}
             </span>
           ))}
         </div>
-        {preview.upcoming.some((f) => !f.confirmed) && (
-          <div className="b10-hint">「待确认」：还不知道当天是否开市，到时按交易日历决定。</div>
-        )}
         {preview.warnings.map((w) => (
           <div key={w} className="b10-hint warn">
             {w}
@@ -93,9 +90,7 @@ export function SchedulePreviewPanel({
       aria-label="触发预览"
       aria-busy={!idle && state.key !== key}
     >
-      <h4 className="b10-section-title">
-        触发预览 <span className="muted">未保存，由网关计算</span>
-      </h4>
+      <h4 className="b10-section-title">触发预览</h4>
       {body}
     </section>
   );

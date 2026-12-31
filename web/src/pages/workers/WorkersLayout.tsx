@@ -71,8 +71,8 @@ export function WorkersLayout(): ReactNode {
 
   let blocked: string | null = null;
   if (data && !data.available) blocked = `后台服务不可用：${unavailableText(data.unavailable_reason ?? "")}`;
-  else if (health?.safe_mode) blocked = "网关处于 SAFE_MODE，暂不能启动服务或执行任务。";
-  else if (data?.restore_pending) blocked = "网关处于恢复锁定：在「备份恢复清单」中解锁之前，不启动服务也不执行任务。";
+  else if (health?.safe_mode) blocked = "SAFE_MODE 中，不能启动服务或执行任务";
+  else if (data?.restore_pending) blocked = "恢复锁定中，不启动服务也不执行任务；请先在「备份恢复清单」解锁";
 
   const state: WorkersState = {
     data,
@@ -87,7 +87,7 @@ export function WorkersLayout(): ReactNode {
       void refresh();
     },
     start: (w) => void run(`正在启动「${workerName(w)}」`, () => workersApi.action(w.worker_id, "start")),
-    resume: (w) => void run("定时已恢复，从现在开始计算", () => workersApi.action(w.worker_id, "resume")),
+    resume: (w) => void run("定时已恢复", () => workersApi.action(w.worker_id, "resume")),
     enableTask: (w, t) =>
       void run(`任务「${t.title}」已启用`, () =>
         workersApi.saveTask(w.worker_id, t.task, { base_version: t.version, enabled: true }),

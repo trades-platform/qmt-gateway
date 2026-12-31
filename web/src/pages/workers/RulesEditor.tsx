@@ -127,7 +127,7 @@ function TimeCapsule({
       </span>
       {bad.map((f) => (
         <span key={f.label} className="b10-hint warn">
-          {f.value ? `「${f.value}」无效，请重新选择` : "请选择时间"}
+          {f.value ? `「${f.value}」无效` : "请选择时间"}
         </span>
       ))}
     </span>
@@ -225,14 +225,16 @@ function RuleRow({
       <div className="wk-rule-head">
         <span className="wk-no">{name}</span>
         <Segmented ariaLabel={`${name} 触发方式`} options={KINDS} value={rule.kind} onChange={(kind) => set({ kind })} />
-        <button type="button" className="wk-remove-rule" onClick={onRemove}>
-          删除规则
+        <button type="button" className="wk-remove-rule" aria-label={`删除${name}`} onClick={onRemove}>
+          删除
         </button>
       </div>
       <div className="wk-rule-body">
         {rule.kind === "eod" && (
-          <Row label="说明">
-            <span className="b10-hint">交易日的日终对账完成且至少一个账户成功后触发，每天最多一次</span>
+          <Row label="时机">
+            <span className="b10-hint" title="至少一个账户对账成功">
+              交易日对账完成后，每天最多一次
+            </span>
           </Row>
         )}
         {rule.kind === "times" && (
@@ -276,7 +278,7 @@ function RuleRow({
         {rule.kind === "every" && (
           <>
             <Row label="频率">
-              <span className="wk-cap">
+              <span className="wk-cap" title="从时段起点推算">
                 <span className="wk-prefix">每</span>
                 <input
                   type="text"
@@ -293,7 +295,6 @@ function RuleRow({
                   onChange={(unit) => set({ unit: unit as IntervalUnit })}
                 />
               </span>
-              <span className="b10-hint">从时段起点推算；没有时段时为全天</span>
             </Row>
             <Row label="时段">
               {rule.windows.map(([a, b], i) => (
@@ -379,7 +380,6 @@ export function RulesEditor({
 }): ReactNode {
   return (
     <div className="sd-stack">
-      {rules.length === 0 && <div className="b10-hint">没有触发规则，任务只能手动运行。</div>}
       {rules.map((r, i) => (
         <RuleRow
           key={r.key}
@@ -389,11 +389,15 @@ export function RulesEditor({
           onRemove={() => onChange(rules.filter((x) => x.key !== r.key))}
         />
       ))}
-      <div className="b10-actions">
-        <Button size="sm" disabled={rules.length >= MAX_RULES} onClick={() => onChange([...rules, newRule()])}>
-          + 添加规则
+      <div>
+        <Button
+          size="sm"
+          disabled={rules.length >= MAX_RULES}
+          title={`最多 ${MAX_RULES} 条，同一时刻只执行一次`}
+          onClick={() => onChange([...rules, newRule()])}
+        >
+          + 规则
         </Button>
-        <span className="b10-hint">最多 {MAX_RULES} 条，可混用定点与周期；同一时刻只执行一次</span>
       </div>
     </div>
   );
