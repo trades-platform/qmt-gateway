@@ -33,7 +33,8 @@ from typing import Any
 import yaml
 
 from qmt_gateway.clock import Clock, FakeClock
-from qmt_gateway.config import GatewayConfig, load_config_text
+from qmt_gateway.config import GatewayConfig, StrategyConfig, load_config_text
+from qmt_gateway.core.worker_identity import GatewayLogin
 from qmt_gateway.northbound.hub import NorthboundHub, ServerFactory
 from qmt_gateway.northbound.runtime import NorthboundHandle
 from qmt_gateway.northbound.session import NbSession, NbState
@@ -264,6 +265,24 @@ class NbHarness:
 
     def session_of(self, sid: str) -> NbSession | None:
         return self.hub.active.get(sid)
+
+    # ---- background workers and strategies of an older database
+
+    def admit_worker(self, worker_id: str = "sync", **access: Any) -> GatewayLogin:
+        """What the gateway does when it starts a process whose parameters contain ``gateway_access``."""
+        ids = self.svc.worker_identities
+        granted = ids.parse_access({"gateway_access": {"accounts": [STOCK], **access}})
+        assert granted is not None
+        login = ids.prepare(worker_id, granted)
+        ids.admit(login, granted)
+        return login
+
+    def add_old_strategy(self, sid: str, **spec: Any) -> None:
+        """A strategy created before its name became reserved."""
+        merged = {"secret": secret_for(sid), "allowed_accounts": [STOCK], "can_trade": True, **spec}
+        reg = self.svc.strategy_registry
+        reg.seed_legacy_strategies_if_missing({sid: StrategyConfig(**merged)})
+        reg.load_from_db()
 
     # ---- time
 

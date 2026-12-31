@@ -15,6 +15,7 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import CalendarConfig, load_config_text, resolve_worker_runner
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.calendar import TradingCalendar
+from qmt_gateway.core.worker_identity import WorkerIdentities
 from qmt_gateway.core.worker_manager import WorkerManager
 from qmt_gateway.core.worker_pipe import LaunchSpec, ProcEvents
 from qmt_gateway.core.worker_store import WorkerRevRow, WorkerRow, WorkerRunRow, WorkerStore, WorkerTaskRow
@@ -77,6 +78,8 @@ class Env:
         self.cfg = load_config_text(
             f'node_id: "1"\ndatabase: {{path: "{(tmp / "gw.db").as_posix()}"}}\n'
             "worker_runner: {crash_loop: {max_crashes: 2, window_s: 300}}\n"
+            f"agents: {{ag: {{provider: htsc, auth_token: {'Ag3nt_token-' * 4}}}}}\n"
+            "accounts: {acc: {agent_id: ag, broker_account_id: '1', account_type: STOCK}}\n"
         )
         self.clock = FakeClock()
         self.db = Database(tmp / "gw.db")
@@ -84,6 +87,15 @@ class Env:
         calendar = TradingCalendar(CalendarConfig(closed_days=list(closed_days)), clock=self.clock)
         self.is_trading_day = calendar.is_trading_day if not calendar_known else lambda _day: True
         self.alerts = AlertSink(clock=self.clock)
+        self.app_redactor = SecretRedactor(())
+        self.nb_url: str | None = "tcp://127.0.0.1:7201"
+        self.strategies: list[str] = []
+        self.identities = WorkerIdentities(
+            self.cfg,
+            local_url=lambda: self.nb_url,
+            strategy_ids=lambda: self.strategies,
+            pin_secrets=lambda forms: self.app_redactor.set_pinned_secrets("workers", forms),
+        )
         self.links: list[FakeService] = []
         self.auto_ready = True
         self.max_parallel = 1
@@ -91,7 +103,9 @@ class Env:
 
     # -- setup
 
-    def seed(self, *, desired: str = "running", **tasks: dict[str, Any]) -> None:
+    def seed(
+        self, *, desired: str = "running", params: dict[str, Any] | None = None, **tasks: dict[str, Any]
+    ) -> None:
         """``tasks``: name to settings; the rules start to count now."""
         now = self.clock.now_us()
         store = WorkerStore(self.db)
@@ -102,7 +116,7 @@ class Env:
                     created_us=now, updated_us=now,
                 )
             )  # fmt: skip
-            config = json.dumps({"entry": "workers.demo:Demo", "params": {}, "env_passthrough": []})
+            config = json.dumps({"entry": "workers.demo:Demo", "params": params or {}, "env_passthrough": []})
             tx.insert(WorkerRevRow(worker_id="w1", rev=1, config_json=config, actor="op", created_us=now))
             for name, settings in tasks.items():
                 self.code.append({"name": name, "title": name, "triggers": []})
@@ -122,11 +136,12 @@ class Env:
             self.cfg,
             WorkerStore(self.db),
             self.alerts,
-            SecretRedactor(()),
+            self.app_redactor,
             runner=resolve_worker_runner(self.cfg),
             is_trading_day=self.is_trading_day,
             clock=self.clock,
             launcher=self,
+            identities=self.identities,
         )
         self.mgr.on_gateway_startup(restore_pending=restore_pending)
         self.mgr.allow_start()
@@ -768,3 +783,157 @@ def test_no_start_and_no_dispatch_in_safe_mode(env: Env) -> None:
     env.link.exit(1)
     env.wait(30)
     assert len(env.links) == 1 and env.mgr.view("w1").state == "BACKOFF"
+
+
+# ---------------------------------------------------------------------- Access to the gateway
+
+ACCESS = {"gateway_access": {"accounts": ["acc"]}}
+
+
+def test_each_process_gets_its_own_secret_which_ends_with_it(env: Env) -> None:
+    env.seed(params=ACCESS)
+    env.boot()
+    env.wait(1)
+    [config] = env.sent("config")
+    login = config["gateway"]
+    assert (login["url"], login["strategy_id"], login["accounts"]) == (env.nb_url, "wk_w1", ["acc"])
+    assert not any(login["secret"] in value for value in (*env.link.spec.env.values(), *env.link.spec.argv))
+    assert login["secret"] not in json.dumps(env.mgr.overview()) + repr(env.mgr._services["w1"].proc)
+    stored = "\n".join(env.db.conn.iterdump())
+    assert login["secret"] not in stored
+    first = env.identities.live["wk_w1"]
+    assert first.key_bytes is not None
+    for form in (login["secret"], first.key_bytes.hex()):
+        assert env.app_redactor.redact_text(f"x {form}") == "x ***"
+
+    revoked: list[str] = []
+    env.identities.subscribe_revoked(revoked.append)
+    env.link.exit(1)
+    assert revoked == ["wk_w1"] and not env.identities.live
+    env.wait(10)
+    again = env.sent("config")[1]["gateway"]
+    assert again["secret"] != login["secret"]
+    assert env.identities.live["wk_w1"].credential_version > first.credential_version
+    assert env.app_redactor.redact_text(login["secret"]) == "***"  # Also after it was replaced.
+    env.mgr.stop("w1", expected_proc_id=env.mgr.view("w1").proc_id, actor="op")
+    env.wait(1)
+    assert env.mgr.view("w1").state == "STOPPED" and not env.identities.live
+
+
+def test_access_that_cannot_be_granted_fails_the_service(tmp_path: Path) -> None:
+    for i, (params, url, strategies, state, reason) in enumerate(
+        (
+            (ACCESS, None, [], "FAILED", "no_local_northbound"),
+            (ACCESS, "tcp://127.0.0.1:1", ["other", "WK_W1"], "FAILED", "identity_conflict"),
+            ({"gateway_access": {"accounts": ["gone"]}}, "tcp://127.0.0.1:1", [], "FAILED", "config_error"),
+            ({}, None, ["wk_w1"], "RUNNING", None),
+        )
+    ):
+        path = tmp_path / str(i)
+        path.mkdir()
+        env = Env(path)
+        env.nb_url, env.strategies = url, strategies
+        env.seed(params=params)
+        env.boot()
+        env.wait(1)
+        view = env.mgr.view("w1")
+        assert (view.state, view.reason) == (state, reason), params
+        assert not env.identities.live
+        assert [c["gateway"] for c in env.sent("config")] == ([None] if state == "RUNNING" else [])
+        env.db.close()
+
+
+# ---------------------------------------------------------------------- After the end-of-day reconciliation
+
+EOD = {"kind": "eod"}
+
+
+def test_runs_once_a_day_after_the_reconciliation_next_to_a_fixed_time_at_midnight(env: Env) -> None:
+    env.seed(a={"triggers": [EOD, fixed("00:00")]})
+    env.boot()
+    assert env.mgr.needs_calendar()
+    env.to("2026-12-03 00:00", 30)
+    env.begin()
+    env.finish()
+    env.to("2026-12-03 15:42", 30)
+    env.mgr.on_eod_reconciled("20261203", ["acc"], ["off1", "off2"])
+    env.wait(1)
+    [_, sent] = env.sent("run")
+    assert (sent["task"], sent["source"], sent["failed_accounts"]) == ("a", "EVENT", ["off1", "off2"])
+    assert sent["slot_us"] == env.at("2026-12-03 00:00")
+    env.begin()
+    env.finish(summary="done")
+    for _ in range(2):
+        env.mgr.on_eod_reconciled("20261203", ["acc"], [])
+        env.wait(2)
+        env.boot()
+        env.wait(2)
+    assert [(r.source, env.hhmm(r.slot_us), r.state) for r in env.runs()] == [
+        ("TIMES", "00:00", "SUCCEEDED"), ("EVENT", "00:00", "SUCCEEDED")
+    ]  # fmt: skip
+    assert json.loads(env.runs()[1].result_json or "") == {"failed_accounts": ["off1", "off2"], "summary": "done"}
+    env.to("2026-12-04 15:42", 60)
+    env.mgr.on_eod_reconciled("20261204", ["acc"], [])
+    env.wait(1)
+    assert env.runs()[-1].source == "EVENT" and "failed_accounts" not in env.sent("run")[-1]
+
+
+async def test_reconciliation_that_starts_nothing(tmp_path: Path) -> None:
+    for i, (day, known, ok, settings) in enumerate(
+        (
+            ("20261202", True, [], {}),  # no account was reconciled
+            ("20270101", False, ["acc"], {}),  # a weekday the calendar does not know
+            ("20261202", True, ["acc"], {"enabled": False}),
+        )
+    ):
+        path = tmp_path / str(i)
+        path.mkdir()
+        env = Env(path, calendar_known=known)
+        env.clock.set_now_us(env.at(f"{day[:4]}-{day[4:6]}-{day[6:]} 15:42"))
+        env.seed(a={"triggers": [EOD]})
+        env.boot()
+        if settings:
+            await env.mgr.save_task("w1", "a", base_version=1, actor="op", **settings)
+        env.mgr.on_eod_reconciled(day, ok, ["off"])
+        env.wait(5)
+        assert env.runs() == [] and env.codes() == [], day
+        assert env.mgr.view("w1").tasks[0].next_fire_us is None
+        env.db.close()
+
+
+def test_run_after_the_reconciliation_waits_and_expires_like_a_fixed_time(env: Env) -> None:
+    env.seed(a={"triggers": [EOD, fixed("15:00", weekdays=[3])], "max_attempts": 2, "timeout_s": 200_000})
+    env.boot()
+    env.to("15:00", 30)
+    env.begin()
+    env.to("15:42", 30)
+    env.mgr.on_eod_reconciled("20261202", ["acc"], ["off"])
+    env.wait(1)
+    assert env.runs()[-1].state == "QUEUED"
+    env.link.silent = True
+    env.boot()  # What the run is told survives a restart of the gateway, and later a retry.
+    env.wait(1)
+    assert env.sent("run")[-1]["failed_accounts"] == ["off"]
+    env.begin()
+    env.finish("failed", error="boom")
+    env.wait(60)
+    assert (env.sent("run")[-1]["attempt"], env.sent("run")[-1]["failed_accounts"]) == (2, ["off"])
+    env.begin()
+
+    env.to("2026-12-03 15:42", 60)
+    env.mgr.on_eod_reconciled("20261203", ["acc"], [])
+    env.wait(601)
+    last = env.runs()[-1]
+    assert (last.source, last.state, last.reason) == ("EVENT", "SKIPPED", "busy")
+    assert "after the reconciliation of 2026-12-03 (busy)" in env.alerts.recent(1)[0].msg
+
+
+def test_run_after_the_reconciliation_is_stored_once_the_database_works_again(env: Env) -> None:
+    env.seed(a={"triggers": [EOD]})
+    env.boot()
+    env.mgr.on_eod_reconciled("20261202", ["acc"], [])
+    env.mgr.store._inject_commit_error = sqlite3.OperationalError("disk full")
+    env.wait(2)
+    assert env.runs() == [] and env.sent("run") == []
+    env.wait(61)
+    assert [r.source for r in env.runs()] == ["EVENT"] and len(env.sent("run")) == 1

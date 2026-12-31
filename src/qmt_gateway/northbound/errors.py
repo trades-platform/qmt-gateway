@@ -84,8 +84,9 @@ _EXPLICIT: dict[str, str] = {
 }
 
 
-# ``E_FORBIDDEN.data.reason`` values that may leave the hub (D14 quote quota); other reasons are dropped.
-FORBIDDEN_REASONS: frozenset[str] = frozenset({"max_quote_symbols"})
+# ``E_FORBIDDEN.data.reason`` values that may leave the hub: quote quota (D14), and a background worker asking for
+# history while orders may be placed. Other reasons are dropped.
+FORBIDDEN_REASONS: frozenset[str] = frozenset({"max_quote_symbols", "market_hours"})
 
 
 def _derived_text(code: str) -> str:

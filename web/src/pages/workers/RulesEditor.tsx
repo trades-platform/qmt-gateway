@@ -1,4 +1,4 @@
-/* 触发规则编辑：0～8 条定点或周期规则，各自带日期条件。 */
+/* 触发规则编辑：0～8 条规则。定点与周期各自带日期条件，日终对账后没有其他设置。 */
 
 import { type ReactNode } from "react";
 
@@ -12,6 +12,7 @@ import { MAX_RULES, newRule, normalizeTime, type DateMode, type IntervalUnit, ty
 const KINDS = [
   { value: "times" as const, label: "定点" },
   { value: "every" as const, label: "周期" },
+  { value: "eod" as const, label: "日终对账后" },
 ];
 const UNITS = [
   { value: "s", label: "秒" },
@@ -91,16 +92,27 @@ function RuleRow({
   const set = (patch: Partial<RuleDraft>): void => onChange({ ...rule, ...patch });
   const setWindow = (i: number, side: 0 | 1, v: string): void =>
     set({ windows: rule.windows.map((w, j) => (j !== i ? w : side === 0 ? [v, w[1]] : [w[0], v])) });
+  const head = (
+    <div className="b10-actions">
+      <strong>规则 {index + 1}</strong>
+      <Segmented options={KINDS} value={rule.kind} onChange={(kind) => set({ kind })} />
+      <span className="b10-grow" />
+      <Button size="sm" variant="ghost" onClick={onRemove}>
+        删除规则
+      </Button>
+    </div>
+  );
+  if (rule.kind === "eod") {
+    return (
+      <fieldset className="b10-section wk-rule" aria-label={`第 ${index + 1} 条规则`}>
+        {head}
+        <div className="b10-hint">交易日的日终对账完成且至少一个账户成功后触发，每天最多一次</div>
+      </fieldset>
+    );
+  }
   return (
     <fieldset className="b10-section wk-rule" aria-label={`第 ${index + 1} 条规则`}>
-      <div className="b10-actions">
-        <strong>规则 {index + 1}</strong>
-        <Segmented options={KINDS} value={rule.kind} onChange={(kind) => set({ kind })} />
-        <span className="b10-grow" />
-        <Button size="sm" variant="ghost" onClick={onRemove}>
-          删除规则
-        </Button>
-      </div>
+      {head}
       {rule.kind === "times" ? (
         <div className="b10-actions">
           {rule.times.map((t, i) => (

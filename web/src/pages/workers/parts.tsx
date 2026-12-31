@@ -105,6 +105,9 @@ export function RunOutcome({ run }: { run: WorkerRunView }): ReactNode {
       <Tag tone={state.tone}>{state.label}</Tag>
       {run.skip_count > 1 && <span className="muted"> 连续 {run.skip_count} 次</span>}
       {text && <div className="b10-hint wk-text">{text}</div>}
+      {run.result?.failed_accounts && (
+        <div className="b10-hint warn">日终对账未成功的账户：{run.result.failed_accounts.join("、")}</div>
+      )}
       {run.result?.data_dropped && <div className="b10-hint warn">结果数据过大或无法转成 JSON，已丢弃</div>}
     </>
   );

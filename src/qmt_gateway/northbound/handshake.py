@@ -24,7 +24,7 @@ from typing import Any
 import msgspec
 
 from qmt_gateway.config import GatewayConfig
-from qmt_gateway.service import ConfigGeneration, PublishedStrategy
+from qmt_gateway.service import ConfigGeneration, PublishedStrategy, WorkerIdentities
 from qmt_gateway.constants import (
     E_AUTH_FAILED,
     E_BAD_FRAME,
@@ -65,6 +65,7 @@ class StrategyAuth:
     networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None
     allow_local: bool
     pins: frozenset[str]
+    is_worker: bool = False  # a background worker; decided by where the identity comes from, never by its name
 
     def __repr__(self) -> str:
         return f"StrategyAuth({self.strategy_id!r}, rev={self.effective_rev}, cred={self.credential_version})"
@@ -111,6 +112,15 @@ def check_source(strategy: StrategyAuth, sec: SessionSecurity) -> bool:
     return any(addr.version == net.version and addr in net for net in nets)
 
 
+def from_this_host(s: NbSession) -> bool:
+    """Required of background workers: a local listener reached directly over IPC or plain loopback TCP. ``ws://`` does
+    not count, because behind an HTTP proxy the gateway was not told about every client looks like loopback."""
+    sec = s.security
+    if s.listener.pool != "local" or sec.proxied:
+        return False
+    return sec.local_ipc or (sec.transport == "tcp" and sec.loopback)
+
+
 def check_pin(strategy: StrategyAuth, sec: SessionSecurity) -> bool:
     """``tls_client_cert_sha256``: a verified client certificate with a listed fingerprint (never via proxy)."""
     if not strategy.pins:
@@ -125,7 +135,7 @@ def escape_sid(value: object) -> str:
     return text[:_SID_LOG_MAX].encode("ascii", "backslashreplace").decode("ascii")
 
 
-def _build_strategy(sid: str, pub: PublishedStrategy) -> StrategyAuth | None:
+def _build_strategy(sid: str, pub: PublishedStrategy, *, is_worker: bool = False) -> StrategyAuth | None:
     if pub.key_bytes is None:
         return None
     nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None = None
@@ -146,6 +156,7 @@ def _build_strategy(sid: str, pub: PublishedStrategy) -> StrategyAuth | None:
         networks=tuple(nets) if nets is not None else None,
         allow_local=allow_local,
         pins=frozenset(fp.lower() for fp in pub.tls_client_cert_sha256),
+        is_worker=is_worker,
     )
 
 
@@ -161,6 +172,7 @@ class Handshaker:
         quote_channel_requires_curve: bool = False,
         get_generation: Callable[[], ConfigGeneration] | None = None,
         loaded_curve_sids: frozenset[str] | None = None,
+        workers: WorkerIdentities | None = None,
     ) -> None:
         self.gateway_id = cfg.northbound_gateway_id()
         self.server_codecs: tuple[str, ...] = tuple(server_codecs)
@@ -171,22 +183,32 @@ class Handshaker:
             get_generation if get_generation is not None else (lambda: ConfigGeneration.from_legacy_config(cfg))
         )
         self._loaded_curve_sids: frozenset[str] | None = loaded_curve_sids
-        self._cached_gen_id: int = -1
+        self._workers = workers
+        self._cached_key: tuple[int, int] = (-1, -1)
         self._cached_auth: dict[str, StrategyAuth] = {}
         # Same length as a real K: unknown strategies cost exactly the same HMAC work.
         self._dummy_key: bytes = secrets.token_bytes(32)
 
     @property
     def strategies(self) -> dict[str, StrategyAuth]:
+        """Everyone who may connect: the published strategies and the background workers running now."""
         gen = self._get_generation()
-        if gen.gen_id != self._cached_gen_id:
+        workers = self._workers
+        key = (gen.gen_id, workers.version if workers is not None else 0)
+        if key != self._cached_key:
             built: dict[str, StrategyAuth] = {}
             for sid, pub in gen.published_strategies.items():
                 sa = _build_strategy(sid, pub)
                 if sa is not None:
                     built[sid] = sa
+            for sid, pub in workers.live.items() if workers is not None else ():
+                if sid in gen.strategies or sid in gen.published_strategies:
+                    continue  # the strategy was there first
+                sa = _build_strategy(sid, pub, is_worker=True)
+                if sa is not None:
+                    built[sid] = sa
             self._cached_auth = built
-            self._cached_gen_id = gen.gen_id
+            self._cached_key = key
         return self._cached_auth
 
     def is_hello_current(self, ok: HelloOk) -> bool:
@@ -195,7 +217,8 @@ class Handshaker:
         if cur is None:
             return False
         return (
-            cur.effective_rev == ok.strategy.effective_rev
+            cur.is_worker == ok.strategy.is_worker
+            and cur.effective_rev == ok.strategy.effective_rev
             and cur.credential_version == ok.strategy.credential_version
         )
 
@@ -289,7 +312,7 @@ class Handshaker:
         if strat is None or idx < 0:
             return AuthReject(E_AUTH_FAILED, "proof" if known else "unknown", True)
         # Only a holder of this strategy's secret reaches the configuration-dependent checks below.
-        if not check_source(strat, s.security):
+        if not check_source(strat, s.security) or (strat.is_worker and not from_this_host(s)):
             return AuthReject(E_AUTH_FAILED, "ip", True)
         if not check_pin(strat, s.security):
             return AuthReject(E_AUTH_FAILED, "pin", True)

@@ -97,6 +97,7 @@ from qmt_gateway.core.takeover import (
     TakeoverRegistry as TakeoverRegistry,
     UnresolvedIntentItem as UnresolvedIntentItem,
 )
+from qmt_gateway.core.worker_identity import WorkerIdentities as WorkerIdentities
 from qmt_gateway.core.worker_manager import WorkerManager
 from qmt_gateway.core.quote_fallback import FallbackStatus as FallbackStatus, LatencyRun as LatencyRun
 from qmt_gateway.core.quotes import (
@@ -302,6 +303,17 @@ class GatewayService:
     @property
     def workers(self) -> WorkerManager:
         return self._app.workers
+
+    @property
+    def worker_identities(self) -> WorkerIdentities:
+        """Northbound identities of the background workers running now."""
+        return self._app.worker_identities
+
+    def in_order_hours(self) -> bool:
+        """Whether orders may be placed at this time; a day the calendar does not know counts as open."""
+        now = self._app.clock.now_dt()
+        calendar = self._app.calendar
+        return calendar.is_in_order_window(now) and calendar.is_trading_day(now.strftime("%Y%m%d")) is not False
 
     def begin_spm_shutdown(self) -> None:
         """Synchronous shutdown fence for ``StrategyProcessManager`` (§2.3)."""

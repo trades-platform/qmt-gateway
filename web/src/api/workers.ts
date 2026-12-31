@@ -23,7 +23,9 @@ interface RuleDates {
 }
 export type TimesRule = RuleDates & { kind: "times"; times: string[] };
 export type EveryRule = RuleDates & { kind: "every"; every_s: number; windows: [string, string][] };
-export type TriggerRule = TimesRule | EveryRule;
+/** 交易日日终对账后，没有时刻与日期条件 */
+export type EodRule = { kind: "eod" };
+export type TriggerRule = TimesRule | EveryRule | EodRule;
 
 export interface TaskSettings {
   triggers: TriggerRule[];
@@ -52,7 +54,8 @@ export interface WorkerRunView {
   started_us: number | null;
   finished_us: number | null;
   actor: string;
-  result: { summary?: string; error?: string; data?: unknown; data_dropped?: boolean } | null;
+  /** `failed_accounts`：日终对账后触发时，没有对账成功的账户 */
+  result: { summary?: string; error?: string; data?: unknown; data_dropped?: boolean; failed_accounts?: string[] } | null;
   progress?: { message: string; current: number | null; total: number | null } | null;
   /** 取消已发出 10 秒仍未结束，只能重启服务 */
   cancel_unanswered?: boolean;

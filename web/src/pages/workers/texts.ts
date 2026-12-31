@@ -28,6 +28,8 @@ const PROC_REASONS: Record<string, string> = {
   start_error: "启动时出错",
   spawn_failed: "进程无法创建",
   config_error: "配置错误，请修正入口、参数或环境变量后启动",
+  no_local_northbound: "参数要求访问网关，但网关没有本机北向监听",
+  identity_conflict: "连接网关所用的名称与已有策略冲突",
   crash_loop: "短时间内多次异常退出",
   crashed: "进程异常退出",
   exited: "进程自行退出",

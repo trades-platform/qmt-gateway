@@ -45,7 +45,7 @@ from qmt_gateway.constants import (
     NB_SCHEMES,
 )
 from qmt_gateway.core.caller import CallerContext
-from qmt_gateway.service import ConfigGeneration, PublishedStrategy, StrategyRegistry
+from qmt_gateway.service import ConfigGeneration, PublishedStrategy, StrategyRegistry, WorkerIdentities
 from qmt_gateway.domain import nb_wire as w
 from qmt_gateway.northbound.events import EventDelivery, EventFrameEncoder
 from qmt_gateway.northbound.fanout import AccountStatusProjector, NbQuoteFanout
@@ -204,6 +204,10 @@ class NbFlapTracker:
             return True
         return False
 
+    def forget(self, sid: str) -> None:
+        self._events.pop(sid, None)
+        self._until.pop(sid, None)
+
 
 def build_limiter(nb: NorthboundConfig, pool: str, clock: Clock) -> ConnectionLimiter:
     ban = nb.auth_fail_ban
@@ -347,6 +351,7 @@ class NorthboundHub:
         self._fallback_gen: ConfigGeneration | None = (
             None if self._registry is not None else ConfigGeneration.from_legacy_config(cfg)
         )
+        self._workers: WorkerIdentities | None = getattr(service, "worker_identities", None)
         initial_pub = self.strategy_generation().published_strategies
         loaded_curve_sids = frozenset(sid for sid, st in initial_pub.items() if st.zmq_curve_public_keys)
         qc = nb.quote_channel
@@ -357,6 +362,7 @@ class NorthboundHub:
             quote_channel_requires_curve=qc is not None and (qc.curve is not None or qc.pool() == "remote"),
             get_generation=self.strategy_generation,
             loaded_curve_sids=loaded_curve_sids,
+            workers=self._workers,
         )
         self.pools: dict[str, ConnectionLimiter] = {p: build_limiter(nb, p, self.clock) for p in POOLS}
         self.revoked_fps = RevokedFingerprints()
@@ -404,6 +410,8 @@ class NorthboundHub:
         )
         if self._registry is not None:
             self._registry.subscribe(self._on_generation_swap)
+        if self._workers is not None:
+            self._workers.subscribe_revoked(self._on_worker_revoked)
         bind_probe = getattr(service, "bind_shutdown_grace_probe", None)
         if callable(bind_probe):
             bind_probe(self.policy.active_grace_sids)
@@ -414,11 +422,34 @@ class NorthboundHub:
         assert self._fallback_gen is not None
         return self._fallback_gen
 
+    def identity_of(self, s: NbSession) -> PublishedStrategy | None:
+        """Current configuration of the strategy or background worker behind ``s``."""
+        sid = s.strategy_id or ""
+        if s.is_worker:
+            return self._workers.live.get(sid) if self._workers is not None else None
+        return self.strategy_generation().published_strategies.get(sid)
+
+    def _on_worker_revoked(self, sid: str) -> None:
+        """The process of a background worker ended: close what is left of its sessions, so that the next process
+        neither meets a duplicate nor inherits a quarantine."""
+        if self._stopping:
+            return
+        for s in self.sessions():
+            if not s.is_worker or s.strategy_id != sid or s.state is NbState.CLOSED:
+                continue
+            if s.state is NbState.ACTIVE:
+                self.evict(s, TK_REVOKED, self._bye(s, E_SESSION_CLOSED, "revoked"))
+            else:
+                s.close("revoked", kind=TK_REVOKED)
+        self.flap.forget(sid)
+
     def _on_generation_swap(self, old: ConfigGeneration, new: ConfigGeneration) -> None:
         """Synchronously close active sessions whose ``effective_rev`` or ``credential_version`` changed (§9.5)."""
         if self._stopping:
             return
-        for sid in list(self.active.keys()):
+        for sid, s in list(self.active.items()):
+            if s.is_worker:
+                continue  # never part of a generation
             old_pub = old.published_strategies.get(sid)
             new_pub = new.published_strategies.get(sid)
             if (
@@ -575,6 +606,8 @@ class NorthboundHub:
             self.detach(s, s.terminal_kind)
         s.mark_closed(reason)
         self._retain_tasks(s)
+        if s.is_worker:
+            return  # no orders, so neither takeover nor disconnect policy
         if self.active.get(sid) is None:
             on_closed = getattr(self.service, "on_strategy_session_closed", None)
             if callable(on_closed):
@@ -612,6 +645,7 @@ class NorthboundHub:
             return
         strat, t_c = verified
         s.strategy_id = strat.strategy_id
+        s.is_worker = strat.is_worker
         s.client_instance_id = parsed.client_instance_id
         ok = hs.authorize(parsed, strat, t_c)
         if isinstance(ok, AuthReject):
@@ -796,10 +830,11 @@ class NorthboundHub:
             self._reject_candidate(new, "revoked", count_timeout=False)
             return
         sid = ok.strategy.strategy_id
-        try:
-            self.policy.settle_expired(sid, now)
-        except Exception:
-            log.exception("disconnect policy settle failed")
+        if not new.is_worker:
+            try:
+                self.policy.settle_expired(sid, now)
+            except Exception:
+                log.exception("disconnect policy settle failed")
         if old is not None:
             self.evict(old, kind or TK_REPLACED, terminal)
             if self.flap.record(sid, now):
@@ -861,6 +896,8 @@ class NorthboundHub:
                 hook(s)
             except Exception:
                 log.exception("session activation hook failed")
+        if s.is_worker:
+            return
         try:
             self.policy.on_session_active(sid, now)
         except Exception:
@@ -1060,6 +1097,8 @@ class NorthboundHub:
         self.begin_shutdown()
         if self._registry is not None:
             self._registry.unsubscribe(self._on_generation_swap)
+        if self._workers is not None:
+            self._workers.unsubscribe_revoked(self._on_worker_revoked)
         await self.tls_ops.stop()
         await self._cancel_owned_tasks()
         try:

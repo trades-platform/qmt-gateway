@@ -35,6 +35,28 @@ class Params(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=Tr
 SecretRef = Annotated[str, msgspec.Meta(extra_json_schema={SECRET_REF_KEY: True})]
 
 
+class GatewayAccess(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+    """Type of the optional service parameter ``gateway_access``, which lets the service read from the gateway.
+
+    It gives read access to ``accounts``, including the orders and trades of all strategies there, and to market data.
+    Trading is never possible. The gateway only looks at the configured value, not at a default in the code.
+    """
+
+    accounts: Annotated[tuple[str, ...], msgspec.Meta(min_length=1)]
+    allow_download: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayLogin:
+    """How to connect to the gateway. ``secret`` works only for this process; do not store it or pass it on."""
+
+    url: str
+    gateway_id: str
+    strategy_id: str
+    secret: str = field(repr=False)
+    accounts: tuple[str, ...]
+
+
 # ---------------------------------------------------------------------- Default trigger rules
 
 
@@ -53,7 +75,11 @@ class Every(msgspec.Struct, frozen=True, kw_only=True, tag_field="kind", tag="ev
     month_days: tuple[int, ...]
 
 
-Trigger = Times | Every
+class AfterEod(msgspec.Struct, frozen=True, kw_only=True, tag_field="kind", tag="eod"):
+    pass
+
+
+Trigger = Times | Every | AfterEod
 
 
 def _check_days(days: str, weekdays: Sequence[int], month_days: Sequence[int]) -> None:
@@ -110,6 +136,14 @@ def every(
     )
 
 
+def after_eod() -> AfterEod:
+    """Fire once the end-of-day reconciliation of a trading day succeeded for at least one account.
+
+    ``run.slot`` is midnight of that day, and ``run.failed_accounts`` names the accounts that were not reconciled.
+    """
+    return AfterEod()
+
+
 # ---------------------------------------------------------------------- Runs
 
 
@@ -141,6 +175,7 @@ class Run:
     slot: datetime.datetime | None = None
     attempt: int = 1
     catch_up: bool = False
+    failed_accounts: tuple[str, ...] = ()  # only after the end-of-day reconciliation: those it did not cover
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
     _progress: Callable[[str, float | None, float | None], None] = field(default=_ignore_progress, repr=False)
 
@@ -224,6 +259,7 @@ class WorkerContext:
     log: WorkerLogger
     state_dir: Path
     health: Callable[[str | None], None]
+    gateway: GatewayLogin | None = None  # None without ``gateway_access``
 
 
 class Worker:
@@ -263,7 +299,10 @@ class Worker:
 
 
 __all__ = [
+    "AfterEod",
     "Every",
+    "GatewayAccess",
+    "GatewayLogin",
     "Params",
     "Result",
     "Run",
@@ -273,6 +312,7 @@ __all__ = [
     "Worker",
     "WorkerContext",
     "WorkerLogger",
+    "after_eod",
     "every",
     "task",
     "times",

@@ -56,15 +56,18 @@ from qmt_gateway.core.childproc import (
 )
 from qmt_gateway.core.log_reader import parse_day
 from qmt_gateway.core.winjob import WindowsProcessJob
+from qmt_gateway.core.worker_identity import GatewayAccess, GatewayLogin, IdentityRefused, WorkerIdentities
 from qmt_gateway.core.worker_logs import RunSpan, WorkerLogReader
 from qmt_gateway.core.worker_pipe import MAX_DOWN_BYTES, Launcher, LaunchSpec, PipeLauncher, ProcEvents, WorkerLink
 from qmt_gateway.core.worker_schedule import (
     CalendarLookup,
     Due,
+    EodRule,
     Fire,
     Preview,
     Schedule,
     dump_rules,
+    needs_calendar,
     parse_rules,
     summarize,
 )
@@ -293,7 +296,8 @@ class _Proc:
     actor: str
     started_us: int
     started_m: float
-    config_line: bytes
+    config_line: bytes = field(repr=False)  # may contain the gateway secret
+    identity: str | None = None  # northbound name, if the service may connect to the gateway
     link: WorkerLink | None = None
     ready_us: int | None = None
     max_parallel: int = 1
@@ -362,6 +366,17 @@ class _Service:
         return self.row.worker_id
 
 
+@dataclass(frozen=True, slots=True)
+class _EodDone:
+    """A task to be run because the end-of-day reconciliation is over."""
+
+    worker_id: str
+    task: str
+    slot_us: int  # midnight, which makes it unique for the day
+    at_us: int
+    failed_accounts: tuple[str, ...]
+
+
 class _Skipped(NamedTuple):
     slot_us: int
     last_slot_us: int
@@ -372,6 +387,14 @@ class _Skipped(NamedTuple):
 
 
 # ---------------------------------------------------------------------- What callers see
+
+
+def _failed_accounts(run: WorkerRunRow) -> dict[str, Any]:
+    """What an ``EVENT`` run was told; kept in the record to survive a restart of the gateway and retries."""
+    if run.source != "EVENT" or not run.result_json:
+        return {}
+    known = msgspec.json.decode(run.result_json).get("failed_accounts")
+    return {"failed_accounts": known} if known else {}
 
 
 def _run_dict(run: WorkerRunRow) -> dict[str, Any]:
@@ -470,6 +493,7 @@ class WorkerManager:
         clock: Clock,
         workers_dir: Path | None = None,
         launcher: Launcher | None = None,
+        identities: WorkerIdentities | None = None,
     ) -> None:
         self.store = store
         self.runner = runner
@@ -482,12 +506,14 @@ class WorkerManager:
         self._alerts = alerts
         self._is_trading_day = is_trading_day
         self._clock = clock
+        self._identities = identities or WorkerIdentities(config)
         self._launcher: Launcher = launcher or PipeLauncher(job_required=self._cfg.windows_job == "required")
         # Apart from the launcher, so that service code stuck while being imported cannot hold up starts and stops.
         self._tool_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="qgw-worker-check")
         self._tools: set[tuple[subprocess.Popen[bytes], WindowsProcessJob]] = set()
 
         self._services: dict[str, _Service] = {}
+        self._eod_done: list[_EodDone] = []
         self._serving = False
         self._locked = False
         self._unlock_wanted = False
@@ -673,7 +699,7 @@ class WorkerManager:
     def needs_calendar(self) -> bool:
         """Whether an enabled task depends on trading days, so the calendar must be kept up to date."""
         return self.unavailable_reason is None and any(
-            task.row.enabled and not task.cfg.missing and any(rule.days != "all" for rule in task.schedule.rules)
+            task.row.enabled and not task.cfg.missing and any(map(needs_calendar, task.schedule.rules))
             for svc in self._services.values()
             if svc.row.state == "ACTIVE"
             for task in svc.tasks.values()
@@ -696,6 +722,22 @@ class WorkerManager:
                 "detail": f"{len(live)} background worker(s) will be stopped as well",
                 "data": {"workers": live},
             }
+        ]
+
+    def on_eod_reconciled(self, day: str, reconciled: Sequence[str], failed: Sequence[str]) -> None:
+        """The end-of-day reconciliation of ``day`` (``YYYYMMDD``) is over. One account that never comes online must
+        not keep the tasks from running, so they are told about it instead."""
+        if not reconciled or self._is_trading_day(day) is not True:
+            return
+        if self._locked or self._stopping or self.unavailable_reason is not None:
+            return
+        midnight = datetime.datetime.strptime(day, "%Y%m%d").replace(tzinfo=self._clock.tz)
+        slot_us, at_us = int(midnight.timestamp()) * _US, self._clock.now_us()
+        self._eod_done += [
+            _EodDone(svc.id, task.name, slot_us, at_us, tuple(failed))
+            for svc in self._services.values()
+            for task in svc.tasks.values()
+            if self._after_eod(svc, task)
         ]
 
     # ------------------------------------------------------------------ Ticker
@@ -726,6 +768,10 @@ class WorkerManager:
         if now_us - self._last_sched_us > _CATCH_UP_GAP_US:  # The host slept, or the clock was moved.
             self._catch_up_before_us = now_us
         self._last_sched_us = now_us
+        try:
+            self._fire_eod(now_us)
+        except Exception:
+            log.exception("background workers: starting tasks after the reconciliation failed")
         for svc in list(self._services.values()):
             try:
                 for task in svc.tasks.values():
@@ -935,8 +981,20 @@ class WorkerManager:
         assert svc.proc is None and row.effective_rev is not None
         cfg = self._service_config(svc.id, row.effective_rev)
         proc_id = uuid.uuid4().hex
-        problem = self._config_problem(cfg)
-        line = b"" if problem else self._config_line(svc.id, proc_id, cfg)
+        failure, problem = "config_error", self._config_problem(cfg)
+        access: GatewayAccess | None = None
+        login: GatewayLogin | None = None
+        line = b""
+        if problem is None:
+            try:
+                access = self._identities.parse_access(cfg.params)
+                login = self._identities.prepare(svc.id, access) if access is not None else None
+            except GatewayError as exc:
+                problem = exc.msg
+            except IdentityRefused as exc:
+                failure, problem = exc.reason, str(exc)
+        if problem is None:
+            line = self._config_line(svc.id, proc_id, cfg, login)
         if len(line) > MAX_DOWN_BYTES:
             problem = f"parameters exceed {MAX_DOWN_BYTES} bytes"
         now_us = self._clock.now_us()
@@ -953,14 +1011,19 @@ class WorkerManager:
         svc.row = row
         svc.boot_pending = False
         svc.backoff_m = None
+        if login is not None and access is not None and problem is None:
+            # Before the variables: the redactor drops its oldest entries, which must not be those.
+            svc.redactor.set_pinned_secrets("gateway", login.secret_forms())
+            self._identities.admit(login, access)
         self._learn_secrets(svc, cfg)
         if problem is not None:
-            self._give_up(svc, "config_error", problem)
+            self._give_up(svc, failure, problem)
             return
         now_m = self._clock.mono()
         proc = _Proc(
             proc_id=proc_id, rev=row.effective_rev, actor=actor, started_us=now_us, started_m=now_m,
             config_line=line, hb_m=now_m, stderr_checked_m=now_m,
+            identity=login.strategy_id if login is not None else None,
         )  # fmt: skip
         svc.proc = proc
         self._set_state(svc, "STARTING", why)
@@ -994,7 +1057,7 @@ class WorkerManager:
                 return f"environment variable {name} is not set"
         return None
 
-    def _config_line(self, worker_id: str, proc_id: str, cfg: ServiceConfig) -> bytes:
+    def _config_line(self, worker_id: str, proc_id: str, cfg: ServiceConfig, login: GatewayLogin | None) -> bytes:
         assert self.runner.state_root is not None and self.runner.log_root is not None
         return self._encode(
             "config",
@@ -1009,6 +1072,7 @@ class WorkerManager:
             hb_interval_s=self.heartbeat_s,
             log_segment_mb=self._cfg.log_segment_mb,
             log_max_segments=self._cfg.log_max_segments,
+            gateway=login,  # Not in the environment, which child processes of the service would inherit.
         )
 
     @staticmethod
@@ -1070,6 +1134,8 @@ class WorkerManager:
         if svc.proc is not proc:
             return
         svc.proc = None
+        if proc.identity is not None:
+            self._identities.revoke(proc.identity)
         why, detail = proc.stop_reason, None
         if why is None:
             names = {0: "exited", EXIT_CONFIG: "config_error", EXIT_LOCKED: "locked"}
@@ -1355,6 +1421,44 @@ class WorkerManager:
             if skip.reason == "calendar_unknown" or (skip.has_times and skip.reason == "missed"):
                 self._alert_skipped(svc, task, skip.reason, skip.slot_us)
 
+    def _after_eod(self, svc: _Service, task: _Task) -> bool:
+        return self._scheduled(svc, task) and any(isinstance(rule, EodRule) for rule in task.schedule.rules)
+
+    def _fire_eod(self, now_us: int) -> None:
+        """Queue what :meth:`on_eod_reconciled` announced, at most once a day. Like a fixed time it waits for the
+        previous run and replaces a waiting one; what cannot be stored yet is tried again."""
+        waiting, self._eod_done = self._eod_done, []
+        for i, ev in enumerate(waiting):
+            svc = self._services[ev.worker_id]
+            task = svc.tasks[ev.task]
+            if not self._after_eod(svc, task) or self.store.slot_recorded(svc.id, task.name, ev.slot_us, event=True):
+                continue
+            deadline_us = ev.at_us + task.cfg.start_deadline_s * _US
+            refused = "service_failed" if svc.state == "FAILED" else "missed" if now_us >= deadline_us else None
+            told = {"failed_accounts": ev.failed_accounts} if ev.failed_accounts else None
+            run = WorkerRunRow(
+                run_id=uuid.uuid4().hex, worker_id=svc.id, task=task.name, task_version=task.row.version,
+                source="EVENT", state="QUEUED" if refused is None else "SKIPPED", reason=refused, slot_us=ev.slot_us,
+                not_before_us=ev.at_us, deadline_us=deadline_us, queued_us=now_us, actor="system",
+                finished_us=None if refused is None else now_us, result_json=_json(told) if told else None,
+            )  # fmt: skip
+            ops: list[_Op] = [methodcaller("insert", run)]
+            replaced: WorkerRunRow | None = None
+            if refused is None and task.queued is not None:
+                replaced, op = self._closing(task.queued, "SKIPPED", "superseded")
+                ops.insert(0, op)
+            if not self._try(*ops):
+                self._eod_done += waiting[i:]
+                return
+            task.skip = None
+            if refused is None:
+                task.queued = run
+            else:
+                self._judge(svc, task, run)
+            if replaced is not None:
+                self._judge(svc, task, replaced)
+            self._dispatch(svc)  # Before a fixed time of this very second would replace it.
+
     @staticmethod
     def _refusal(svc: _Service, task: _Task, due: Due) -> str | None:
         """Why a due time is passed over at once instead of being queued."""
@@ -1441,6 +1545,7 @@ class WorkerManager:
                     catch_up=run.catch_up,
                     params=task.cfg.params,
                     start_before_us=now_us + int(START_WITHIN_S * _US),
+                    **_failed_accounts(run),
                 )
             )
 
@@ -1514,7 +1619,7 @@ class WorkerManager:
     ) -> tuple[WorkerRunRow, _Op]:
         changes: dict[str, Any] = {"state": state, "reason": reason, "finished_us": self._clock.now_us()}
         if result:
-            changes["result_json"] = _json(result)
+            changes["result_json"] = _json({**_failed_accounts(run), **result})
         return (
             msgspec.structs.replace(run, **changes),
             methodcaller("update_run", run.run_id, expect=_OPEN_STATES, **changes),
@@ -1560,11 +1665,12 @@ class WorkerManager:
             return None
         now_us = self._clock.now_us()
         not_before_us = now_us + task.cfg.retry_interval_s * _US
+        told = _failed_accounts(done)
         return msgspec.structs.replace(
             done, run_id=uuid.uuid4().hex, seq=None, state="QUEUED", attempt=done.attempt + 1, reason=None,
             task_version=task.row.version, proc_id=None, not_before_us=not_before_us,
             deadline_us=not_before_us + task.cfg.start_deadline_s * _US, queued_us=now_us, started_us=None,
-            finished_us=None, result_json=None,
+            finished_us=None, result_json=_json(told) if told else None,
         )  # fmt: skip
 
     def _judge(self, svc: _Service, task: _Task, done: WorkerRunRow) -> None:
@@ -1584,8 +1690,8 @@ class WorkerManager:
             if done.reason in _QUIET_SKIPS and not (done.reason == "superseded" and done.attempt > 1):
                 return
             if done.attempt == 1:
-                if done.source == "TIMES":
-                    self._alert_skipped(svc, task, done.reason or "", done.slot_us or 0)
+                if done.source in ("TIMES", "EVENT"):
+                    self._alert_skipped(svc, task, done.reason or "", done.slot_us or 0, event=done.source == "EVENT")
                 return
         elif done.reason in ("service_stopped", "service_restarted"):
             return
@@ -1605,14 +1711,17 @@ class WorkerManager:
             task=task.name, run_id=made.run_id, state=made.state, reason=done.reason, slot_us=done.slot_us,
         )  # fmt: skip
 
-    def _alert_skipped(self, svc: _Service, task: _Task, reason: str, slot_us: int) -> None:
+    def _alert_skipped(
+        self, svc: _Service, task: _Task, reason: str, slot_us: int, *, event: bool = False
+    ) -> None:
         today = task.schedule.local_day(self._clock.now_us())
         if svc.state == "FAILED" or task.skip_alert_day == today:
             return
         task.skip_alert_day = today
-        planned = datetime.datetime.fromtimestamp(slot_us // _US, self._clock.tz).strftime("%Y-%m-%d %H:%M:%S")
+        planned = datetime.datetime.fromtimestamp(slot_us // _US, self._clock.tz)
+        when = f"{planned:at %Y-%m-%d %H:%M:%S}" if not event else f"{planned:after the reconciliation of %Y-%m-%d}"
         self._alert(
-            svc, "WORKER_TASK_SKIPPED", "WARNING", f"did not run at {planned} ({reason})",
+            svc, "WORKER_TASK_SKIPPED", "WARNING", f"did not run {when} ({reason})",
             task=task.name, reason=reason, slot_us=slot_us,
         )  # fmt: skip
 
@@ -2009,6 +2118,7 @@ class WorkerManager:
             raise _invalid("env_passthrough", f"at most {MAX_ENV_NAMES} variables")
         if len(_json(cfg.params)) > MAX_PARAMS_BYTES:
             raise _invalid("params", f"larger than {MAX_PARAMS_BYTES} bytes")
+        self._identities.parse_access(cfg.params)
         await self._check({"entry": entry, "params": cfg.params, "env_passthrough": names})
         return cfg
 

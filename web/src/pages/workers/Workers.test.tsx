@@ -298,6 +298,10 @@ describe("编辑触发规则", () => {
     };
     expect(preview.mock.lastCall![0].triggers).toEqual([every]);
 
+    await dom.click(dom.button("日终对账后"));
+    await flush(500);
+    expect(preview.mock.lastCall![0].triggers).toEqual([{ kind: "eod" }]);
+
     await dom.click(dom.button("定点"));
     expect([1, 2, 3].map((i) => input(dom, `规则 1 时刻 ${i}`).value)).toEqual(["09:00", "11:35", "15:10"]);
     await dom.click(dom.button("周期"));

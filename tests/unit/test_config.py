@@ -9,7 +9,9 @@ from unittest.mock import patch
 import pytest
 
 from qmt_gateway.config import ResolvedWorkerRunner, load_config, load_config_text, resolve_worker_runner
-from qmt_gateway.errors import ConfigError
+from qmt_gateway.constants import E_INVALID_PARAM
+from qmt_gateway.core.strategy_registry import validate_strategy_id
+from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.handshake import Authenticator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -300,3 +302,19 @@ def test_worker_runner_resolution_and_field_limits(tmp_path: Path) -> None:
             resolve(db + text + "\n")
     with pytest.raises(ConfigError, match="in-memory database"):
         resolve(memory + "worker_runner: {enabled: true}\n")
+
+
+def test_worker_prefix_is_reserved_for_new_strategies() -> None:
+    text = (
+        'node_id: "1"\nagents: {a: {provider: htsc, auth_token: "' + "Ag3nt_token-" * 4 + '"}}\n'
+        "accounts: {acc: {agent_id: a, broker_account_id: '1', account_type: STOCK}}\n"
+        "strategies: {%s: {secret: abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ, allowed_accounts: [acc], "
+        "can_trade: false}}\n"
+    )
+    for sid in ("wk_sync", "WK_Sync"):
+        with pytest.raises(ConfigError, match="reserved for background workers"):
+            load_config_text(text % sid)
+        with pytest.raises(GatewayError) as refused:
+            validate_strategy_id(sid)
+        assert (refused.value.code, refused.value.data) == (E_INVALID_PARAM, {"field": "sid"})
+    assert "wks" in load_config_text(text % "wks").strategies

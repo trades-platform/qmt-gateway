@@ -109,7 +109,7 @@ class WorkerRunRow(_Row, frozen=True, kw_only=True):
     last_slot_us: int | None = None
     started_us: int | None = None
     finished_us: int | None = None
-    result_json: str | None = None
+    result_json: str | None = None  # of an ``EVENT`` run also what it is told: ``{"failed_accounts": [...]}``
     request_id: str | None = None
 
 
@@ -336,12 +336,13 @@ class WorkerStore:
             (worker_id, before_us if before_us is not None else 1 << 62, limit),
         )
 
-    def slot_recorded(self, worker_id: str, task: str, slot_us: int) -> bool:
-        """Whether a fixed or periodic time already has a record, by whichever rule."""
+    def slot_recorded(self, worker_id: str, task: str, slot_us: int, *, event: bool = False) -> bool:
+        """Whether a fixed or periodic time, or else the event of that day, already has a record."""
         self._require_available()
+        sources = "'EVENT'" if event else "'TIMES','EVERY'"
         row = self._db.conn.execute(
             "SELECT 1 FROM worker_runs WHERE worker_id = ? AND task = ? AND slot_us = ? "
-            "AND source IN ('TIMES','EVERY') LIMIT 1",
+            f"AND source IN ({sources}) LIMIT 1",
             (worker_id, task, slot_us),
         ).fetchone()
         return row is not None

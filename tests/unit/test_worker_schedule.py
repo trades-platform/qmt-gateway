@@ -310,3 +310,17 @@ def test_a_month_of_backlog_is_cheap() -> None:
     due, skips = task.at("01-31 12:00:30")
     assert due == "12:00" and sum(int(n) for _r, n in skips) == 30 * 1440 + 719
     assert time.perf_counter() - t0 < 5  # It runs on the gateway's event loop.
+
+
+def test_rule_for_the_reconciliation_has_no_times_and_leaves_the_others_alone() -> None:
+    rules = parse_rules([{"kind": "eod"}, {"kind": "times", "times": ["09:00"]}])
+    assert parse_rules(dump_rules(rules)) == rules
+    s = Schedule(rules, TZ)
+    now = us("12-02 08:00")
+    s.require_reachable(now, unknown)
+    assert day_times(s, "12-02", unknown) == [("09:00", "TIMES")]
+    preview = s.preview(now, unknown)
+    assert (preview.summaries[0], preview.day_count) == ("交易日日终对账后", 1)
+    for bad in ([{"kind": "eod"}, {"kind": "eod"}], [{"kind": "eod", "days": "all"}]):
+        with pytest.raises(GatewayError):
+            parse_rules(bad)

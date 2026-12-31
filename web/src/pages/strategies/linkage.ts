@@ -26,8 +26,8 @@ export function suggestIdentity(
 ): IdentitySuggestion {
   const module = entry.split(":", 1)[0]!.split(".").pop() ?? "";
   if (!module) return NO_SUGGESTION;
-  // 网关要求字母开头，并保留 wb_ 前缀
-  const prefix = (/^[A-Za-z]/.test(module) && !/^wb_/i.test(module) ? module : `s_${module}`).slice(0, MAX_PREFIX);
+  // 网关要求字母开头，并保留 wb_ 与 wk_ 前缀
+  const prefix = (/^[A-Za-z]/.test(module) && !/^w[bk]_/i.test(module) ? module : `s_${module}`).slice(0, MAX_PREFIX);
   const taken = new Set(existingSids.map((s) => s.toLowerCase()));
   const isFree = (sid: string): boolean => !taken.has(sid.toLowerCase());
 

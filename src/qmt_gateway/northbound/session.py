@@ -120,6 +120,7 @@ class NbSession:
         self.can_trade: bool = False
         self.observe_all: bool = False
         self.allow_download: bool = False
+        self.is_worker: bool = False  # set once the proof was verified
         self.ctx: CallerContext | None = None
         self.client_max_frame_bytes: int = 33554432
         self.channel_mode: str = "multiplexed"
