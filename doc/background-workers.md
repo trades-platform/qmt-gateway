@@ -2,7 +2,7 @@
 
 后台服务是由网关拉起的常驻进程，用来做数据同步、报表、备份这类**不交易**的工作。代码放在仓库的 `workers/`，每个文件可以有一个或多个服务。服务与网关使用同一系统用户，独立进程只隔离故障，不是安全沙箱，合入前须经代码审查。
 
-第 1～5 节面向编写服务的人，第 6～10 节说明网关如何运行服务。
+第 1～5 节面向编写服务的人，第 6～10 节说明网关如何运行服务，第 11 节是页面与接口。
 
 ## 1. 编写服务
 
@@ -246,3 +246,64 @@ calendar:
 | `WORKER_RECOVERED` | INFO | 前述失败或异常恢复 | 无需处理；不受 Webhook 级别与冷却限制 |
 
 用户取消、停用任务、修改规则或停止服务不会产生任务告警；服务 `FAILED` 期间也不逐次告警。每日自检摘要含期望运行与实际运行的服务数。
+
+## 11. 页面与接口
+
+### 页面
+
+工作台左侧的「后台服务」（`/workers`）是列表，点进去是单个服务（`/workers/<服务标识>`）。列表每 4 秒、详情每 2 秒刷新一次，浏览器标签页不可见时暂停。时间都按网关的 `timezone` 显示。
+
+| 标签 | 内容 |
+|---|---|
+| 任务 | 规则、下次触发、正在执行与等待的运行；立即运行、编辑、启用或停用 |
+| 运行历史 | 按任务、状态、日期筛选；可打开某次运行的日志 |
+| 日志 | 按级别、日期查看，或只看某次运行；可实时跟随 |
+| 启停历史 | 每个进程的启动原因、参数版本与结束原因 |
+| 参数 | 保存为新版本，启动或重启后生效 |
+
+四种停止方式的影响范围不同：
+
+| 操作 | 影响 |
+|---|---|
+| 取消本次 | 只结束正在执行或等待的这一次，之后照常触发 |
+| 停用任务 | 这一个任务不再自动触发 |
+| 暂停定时 | 全部任务不再自动触发；进程继续运行，仍可手动运行 |
+| 停止服务 | 结束进程，正在执行的任务被中断；确认前会列出这些任务 |
+
+「强制终止」只在停止过程中出现。新建的服务是停止状态，任务全部停用。归档后不能再启动，标识也不能再次使用，历史与日志仍可查看。
+
+编辑规则时，预览中的次数与时刻由网关计算，与实际触发是同一套算法。标为「待确认」的时刻取决于当天是否开市。
+
+### 接口
+
+全部使用工作台的 Bearer 令牌。写接口只接受同源的 JSON 请求，拒绝未知字段；没有任何字段可以传入命令、路径或解释器。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /api/v1/worker-entries` | `workers/` 中可用的入口、参数与任务定义，以及 `env_allowlist`。每次调用启动一个子进程 |
+| `POST /api/v1/worker-schedule/preview` | 预览规则：`triggers`、可选 `timeout_s`。不保存任何内容 |
+| `GET /api/v1/workers` | 全部服务，以及功能是否可用、当天的交易日历状态 |
+| `POST /api/v1/workers` | 新建：`worker_id`、`entry`、`params`、`env_passthrough`、`display_name` |
+| `GET /api/v1/workers/{worker_id}` | 单个服务 |
+| `PUT /api/v1/workers/{worker_id}/params` | 保存参数：`base_rev`、`params`、`env_passthrough`、可选 `note` |
+| `POST /api/v1/workers/{worker_id}/start` | 启动 |
+| `POST /api/v1/workers/{worker_id}/stop` | 停止，须带 `expected_proc_id` |
+| `POST /api/v1/workers/{worker_id}/restart` | 重启，须带 `expected_proc_id` |
+| `POST /api/v1/workers/{worker_id}/kill` | 停止过程中强制终止，须带 `expected_proc_id` |
+| `POST /api/v1/workers/{worker_id}/pause` | 暂停定时 |
+| `POST /api/v1/workers/{worker_id}/resume` | 恢复定时 |
+| `POST /api/v1/workers/{worker_id}/archive` | 归档已停止的服务 |
+| `PUT /api/v1/workers/{worker_id}/tasks/{task}` | 修改任务：`base_version`，以及 `enabled` 或完整的 `settings`（第 7 节的任务设置加 `triggers`、`params`） |
+| `POST /api/v1/workers/{worker_id}/tasks/{task}/run` | 立即运行 |
+| `GET /api/v1/workers/{worker_id}/runs` | 运行历史：`task`、`state`（逗号分隔）、`day`（`YYYYMMDD`）、`limit`（至多 200）、`before` |
+| `POST /api/v1/workers/{worker_id}/runs/{run_id}/cancel` | 取消一次运行 |
+| `GET /api/v1/workers/{worker_id}/procs` | 启停历史：`limit`、`before` |
+| `GET /api/v1/workers/{worker_id}/logs` | 日志：`stream`、`level`、`day`、`cursor`、`direction`、`limit`；带 `run_id` 时只返回该次运行，不能再加前三项 |
+| `GET /api/v1/workers/{worker_id}/logs/stream` | 实时日志（SSE）：`stream`、`level`、`cursor` 或 `run_id` |
+
+- **去重**：写请求可带 `request_id`，重复送达时返回第一次的结果。立即运行的 `request_id` 随运行记录保存，网关重启后仍然有效；其余保留 10 分钟。
+- **并发修改**：`base_rev`、`base_version` 不是最新，或 `expected_proc_id` 不是当前进程时返回 `409`，`data.reason` 为 `stale_rev` 或 `stale_proc`。没有进程时 `expected_proc_id` 填 `null`。
+- **限流**：同一服务每分钟最多 6 次写操作，全部服务合计 30 次，超过返回 `429`。预览不计入。
+- **翻页**：把返回的 `next_before` 作为下一页的 `before`，为 `null` 表示没有更早的记录。翻页期间产生的新记录不影响后面的页。
+- **实时日志**：全部服务最多 4 路，每个服务最多 2 路，与策略日志分别计数。网关停止时流以 `end` 事件结束；按 `run_id` 跟随时，该次运行结束且日志发完后结束。
+- **审计**：每项修改写入 `audit_log`，动作以 `WORKER_` 开头；参数与任务的修改包含前后内容。密钥只以 `${ENV:名称}` 出现。

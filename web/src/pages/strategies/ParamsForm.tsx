@@ -40,6 +40,8 @@ export interface ParamsFormProps {
   submitAttempted?: boolean;
   heldSymbols?: readonly HeldSymbol[];
   followedAccount?: FollowedAccount | null;
+  /** 参数属于什么，用于界面文字 */
+  subject?: string;
 }
 
 /** 自动跟随唯一授权账户的字段，只读显示。 */
@@ -127,6 +129,7 @@ export interface ParamsFieldsProps {
   /** 所选账户的未分配持仓，供代码控件选择 */
   heldSymbols?: readonly HeldSymbol[];
   followedAccount?: FollowedAccount | null;
+  subject?: string;
 }
 
 function without(map: Record<string, string>, key: string): Record<string, string> {
@@ -150,6 +153,7 @@ export function ParamsFields({
   submitAttempted = false,
   heldSymbols = [],
   followedAccount = null,
+  subject = "策略",
 }: ParamsFieldsProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -620,7 +624,7 @@ export function ParamsFields({
           open={advancedOpen}
           onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
         >
-          <summary className="b10-section-title">高级策略参数（{partition.advanced.length} 项）</summary>
+          <summary className="b10-section-title">高级{subject}参数（{partition.advanced.length} 项）</summary>
           {renderGroup("advanced")}
         </details>
       )}
@@ -649,6 +653,7 @@ export function ParamsForm({
   submitAttempted,
   heldSymbols,
   followedAccount,
+  subject = "策略",
 }: ParamsFormProps): ReactNode {
   const resolved = resolveParamsSchema(entrySchema?.params_schema);
   const partition = partitionParamsByGroup(resolved);
@@ -670,7 +675,7 @@ export function ParamsForm({
     try {
       const parsed: unknown = JSON.parse(rawJsonText || "{}");
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        setToggleError("JSON 格式有误：策略参数顶层必须是 JSON 对象（例如 {}），请修正后再切换到表单模式。");
+        setToggleError(`JSON 格式有误：${subject}参数顶层必须是 JSON 对象（例如 {}），请修正后再切换到表单模式。`);
         return;
       }
       emitObject(parsed as Record<string, unknown>);
@@ -699,7 +704,7 @@ export function ParamsForm({
   return (
     <div className="panel">
       <div className="panel-head">
-        <span className="title">策略参数配置</span>
+        <span className="title">{subject}参数配置</span>
         <span className="spacer" />
         {hasSchema && (
           <div className="b10-actions">
@@ -732,7 +737,7 @@ export function ParamsForm({
 
         {!hasSchema && (
           <div className="b10-hint" style={{ marginBottom: 6 }}>
-            该策略入口未提供参数说明，请直接按策略文档以 JSON 格式填写参数（秘钥字段仅填{" "}
+            该{subject}入口未提供参数说明，请直接按{subject}文档以 JSON 格式填写参数（秘钥字段仅填{" "}
             <code className="mono">{"${ENV:变量名}"}</code> 引用，严禁明文）。
           </div>
         )}
@@ -740,7 +745,7 @@ export function ParamsForm({
         {effectiveMode === "form" ? (
           <>
             {groups.every((g) => partition[g].length === 0) && (
-              <div className="b10-hint">此策略没有需要在这里填写的参数。</div>
+              <div className="b10-hint">此{subject}没有需要在这里填写的参数。</div>
             )}
             <ParamsFields
               entrySchema={entrySchema}
@@ -755,6 +760,7 @@ export function ParamsForm({
               submitAttempted={submitAttempted}
               heldSymbols={heldSymbols}
               followedAccount={followedAccount}
+              subject={subject}
             />
 
             {unknownKeys.length > 0 && (
@@ -775,7 +781,7 @@ export function ParamsForm({
         ) : (
           <label className="b10-field">
             <span>
-              策略参数 JSON 源码（秘钥字段请仅填写引用 <code className="mono">{"${ENV:VAR_NAME}"}</code>，禁止填明文）
+              {subject}参数 JSON 源码（秘钥字段请仅填写引用 <code className="mono">{"${ENV:VAR_NAME}"}</code>，禁止填明文）
             </span>
             <textarea
               className="mono b10-textarea"

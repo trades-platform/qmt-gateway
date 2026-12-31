@@ -9,6 +9,9 @@ import { StrategyDetailPage } from "./pages/strategies/detail/StrategyDetailPage
 import { StrategiesLayout } from "./pages/strategies/StrategiesLayout";
 import { StrategiesPage } from "./pages/strategies/StrategiesPage";
 import { WorkbenchPage } from "./pages/workbench/WorkbenchPage";
+import { WorkerDetailPage } from "./pages/workers/WorkerDetailPage";
+import { WorkersLayout } from "./pages/workers/WorkersLayout";
+import { WorkersPage } from "./pages/workers/WorkersPage";
 
 export interface NavItem {
   path: string;
@@ -29,6 +32,16 @@ export const NAV: NavItem[] = [
     children: [
       { index: true, element: createElement(StrategiesPage) },
       { path: ":sid", element: createElement(StrategyDetailPage) },
+    ],
+  },
+  {
+    path: "/workers",
+    label: "后台服务",
+    icon: "⏱",
+    element: createElement(WorkersLayout),
+    children: [
+      { index: true, element: createElement(WorkersPage) },
+      { path: ":workerId", element: createElement(WorkerDetailPage) },
     ],
   },
   { path: "/allocations", label: "共享账户分账", icon: "⚖", element: createElement(AllocationsPage) },

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from qmt_gateway.clock import Clock
-from qmt_gateway.constants import E_NOT_FOUND
+from qmt_gateway.constants import E_FORBIDDEN, E_NOT_FOUND
 from qmt_gateway.core.log_reader import (
     SSE_POLL_INTERVAL_S,
     LogDirection,
@@ -103,9 +103,12 @@ class WorkerLogReader(LogReader):
         """One page of the lines of a run. ``pruned``: segments from its time were already rotated away."""
         span = self._require_run(worker_id, run_id)
         pair = parse_cursor(cursor)
-        page, pruned = await asyncio.get_running_loop().run_in_executor(
-            self._executor, self._read_run_sync, worker_id, span, pair, direction, limit
-        )
+        try:
+            page, pruned = await asyncio.get_running_loop().run_in_executor(
+                self._executor, self._read_run_sync, worker_id, span, pair, direction, limit
+            )
+        except PermissionError as exc:
+            raise GatewayError(E_FORBIDDEN, f"permission denied reading logs for {worker_id}") from exc
         return page.to_dict(key_name="worker_id") | {"run_id": run_id, "pruned": pruned}
 
     def _read_run_sync(

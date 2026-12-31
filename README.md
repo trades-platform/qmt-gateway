@@ -255,6 +255,13 @@ Gateway includes a built-in process manager (`StrategyProcessManager`), DB-backe
 - Thin strategy CLI: `uv run qgw-strategy describe`, `uv run qgw-strategy check`, `uv run qgw-strategy run <sid> --managed`.
 - Out-of-band alerting (`core/notify.py`): configure `alerts.webhooks` (`wecom`/`dingtalk`/`feishu`/`generic`) and `alerts.daily_selfcheck_time: "09:00"`. Every trading day at 09:00 Gateway pushes a dead-man's switch self-check summary; 60s disk-space checks emit `CRITICAL LOW_DISK_SPACE` below 1 GiB free.
 
+### Background Workers
+
+Non-trading jobs such as data sync, reports, and backups run as separate resident processes managed by the Gateway. Put a service class into `workers/`, then create it on the Workbench page `/workers`: start and stop it, give each task fixed times and/or intervals (with a preview computed by the Gateway), run or cancel a task by hand, and read its history and live logs. The same operations are available under `/api/v1/workers`; the available classes are listed by `/api/v1/worker-entries`, and rules are previewed with `/api/v1/worker-schedule/preview`. A failing worker never affects trading.
+
+- Writing a service, scheduling rules, configuration, alerts, and the full API: [doc/background-workers.md](doc/background-workers.md).
+- Tasks limited to trading days need this year's holidays in `calendar.closed_days`; otherwise they do not run on days whose status is unknown.
+
 ### Windows Zero-NSSM Resident Deployment & Host Baseline
 
 NSSM has been removed. On Windows, run `qmt-gateway-web` via built-in Task Scheduler (`deploy/windows/install_gateway_task.ps1`, Mode A `-AtLogOn` + `Interactive` with unlimited `ExecutionTimeLimit`, battery stops off, and explicit `-WorkingDirectory` so `npipe://` DACLs match the big-QMT user session, `strategies/` resolves cleanly, and `Ctrl+C` performs graceful D20 shutdown):

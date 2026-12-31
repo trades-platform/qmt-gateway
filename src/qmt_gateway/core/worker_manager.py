@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from operator import methodcaller
 from pathlib import Path
-from typing import Any, Literal, NamedTuple
+from typing import Any, Literal, NamedTuple, get_args
 
 import msgspec
 
@@ -54,10 +54,20 @@ from qmt_gateway.core.childproc import (
     reap_process_group,
     spawn_process,
 )
+from qmt_gateway.core.log_reader import parse_day
 from qmt_gateway.core.winjob import WindowsProcessJob
 from qmt_gateway.core.worker_logs import RunSpan, WorkerLogReader
 from qmt_gateway.core.worker_pipe import MAX_DOWN_BYTES, Launcher, LaunchSpec, PipeLauncher, ProcEvents, WorkerLink
-from qmt_gateway.core.worker_schedule import CalendarLookup, Due, Fire, Schedule, dump_rules, parse_rules
+from qmt_gateway.core.worker_schedule import (
+    CalendarLookup,
+    Due,
+    Fire,
+    Preview,
+    Schedule,
+    dump_rules,
+    parse_rules,
+    summarize,
+)
 from qmt_gateway.core.worker_store import (
     RunSource,
     RunState,
@@ -364,6 +374,11 @@ class _Skipped(NamedTuple):
 # ---------------------------------------------------------------------- What callers see
 
 
+def _run_dict(run: WorkerRunRow) -> dict[str, Any]:
+    out = {k: v for k, v in msgspec.structs.asdict(run).items() if k not in ("seq", "result_json", "request_id")}
+    return out | {"result": msgspec.json.decode(run.result_json) if run.result_json else None}
+
+
 @dataclass(frozen=True, slots=True)
 class RunView:
     run: WorkerRunRow
@@ -371,6 +386,14 @@ class RunView:
     cancel_unanswered: bool = False  # only a restart of the service can end it
     waits_for: str | None = None  # why a queued run has not started
     blocked_by: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return _run_dict(self.run) | {
+            "progress": self.progress,
+            "cancel_unanswered": self.cancel_unanswered,
+            "waits_for": self.waits_for,
+            "blocked_by": self.blocked_by,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,12 +404,20 @@ class TaskView:
     missing: bool
     version: int
     settings: dict[str, Any]
+    rule_texts: tuple[str, ...]
     next_fire_us: int | None
     next_confirmed: bool
     waiting_calendar_until_us: int | None
     active: RunView | None
     queued: RunView | None
     last: WorkerRunRow | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self.__slots__} | {
+            "active": self.active.to_dict() if self.active is not None else None,
+            "queued": self.queued.to_dict() if self.queued is not None else None,
+            "last": _run_dict(self.last) if self.last is not None else None,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +446,11 @@ class WorkerView:
     sched_paused: bool
     tasks: tuple[TaskView, ...]
 
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in self.__slots__} | {
+            "tasks": [task.to_dict() for task in self.tasks]
+        }
+
 
 # ---------------------------------------------------------------------- Manager
 
@@ -440,6 +476,7 @@ class WorkerManager:
         self.workers_dir = workers_dir or Path("workers")
         self.heartbeat_s = 5.0
         self._cfg = config.worker_runner
+        self._closed_days = tuple(config.calendar.closed_days)
         # A worker must not hold up the end of the gateway longer than a strategy may.
         self._shutdown_grace_s = float(min(self._cfg.stop_grace_s, config.strategy_runner.stop_grace_s))
         self._alerts = alerts
@@ -475,6 +512,11 @@ class WorkerManager:
         )
 
     # ------------------------------------------------------------------ Gateway lifecycle
+
+    @property
+    def env_allowlist(self) -> list[str]:
+        """Names, never values, of the variables a service may be given."""
+        return list(self._cfg.env_allowlist)
 
     @property
     def unavailable_reason(self) -> str | None:
@@ -2087,6 +2129,7 @@ class WorkerManager:
             missing=task.cfg.missing,
             version=task.row.version,
             settings=task.cfg.settings(),
+            rule_texts=tuple(summarize(rule) for rule in task.schedule.rules),
             next_fire_us=fire.slot_us if fire is not None else None,
             next_confirmed=fire is None or fire.confirmed,
             waiting_calendar_until_us=waiting_until,
@@ -2129,6 +2172,83 @@ class WorkerManager:
 
     def views(self) -> list[WorkerView]:
         return [self.view(worker_id) for worker_id in sorted(self._services)]
+
+    def overview(self) -> dict[str, Any]:
+        """All services, and what the user must know to understand why nothing starts or fires."""
+        now_us = self._clock.now_us()
+        today = datetime.datetime.fromtimestamp(now_us // _US, self._clock.tz).strftime("%Y%m%d")
+        return {
+            "available": self.unavailable_reason is None,
+            "unavailable_reason": self.unavailable_reason,
+            "restore_pending": self._locked,
+            "now_us": now_us,
+            "timezone": self.runner.timezone,
+            "calendar": {
+                "day": today,
+                "trading_day": self._is_trading_day(today),
+                # Without them holidays stay unknown, and tasks for trading days wait in vain.
+                "closed_days_missing": self.needs_calendar()
+                and not any(day.startswith(today[:4]) for day in self._closed_days),
+            },
+            "items": [view.to_dict() for view in self.views()],
+        }
+
+    def preview(self, triggers: Sequence[Any], *, timeout_s: int | None = None) -> Preview:
+        """What the rules would do, computed as for real; rejects what saving would reject. Stores nothing."""
+        schedule = Schedule(parse_rules(triggers), self._clock.tz)
+        now_us = self._clock.now_us()
+        schedule.require_reachable(now_us, self._is_trading_day)
+        return schedule.preview(now_us, self._is_trading_day, timeout_s=timeout_s)
+
+    def run_history(
+        self,
+        worker_id: str,
+        *,
+        task: str | None = None,
+        states: Sequence[str] = (),
+        day: str | None = None,
+        before: int | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Newest first; ``next_before`` continues after this page and is not moved by new runs.
+
+        ``day`` (``YYYYMMDD``) is the day of the planned time, or of the request for a manual run.
+        """
+        self._require(worker_id)
+        if unknown := set(states) - set(get_args(RunState)):
+            raise _invalid("state", f"unknown state {sorted(unknown)[0]!r}")
+        from_us = to_us = None
+        if parse_day(day) is not None and day is not None:
+            midnight = datetime.datetime.strptime(day, "%Y%m%d").replace(tzinfo=self._clock.tz)
+            from_us = int(midnight.timestamp()) * _US
+            to_us = int((midnight + datetime.timedelta(days=1)).timestamp()) * _US
+        rows = self.store.runs(
+            worker_id,
+            task=task,
+            states=[state for state in get_args(RunState) if state in states],
+            from_us=from_us,
+            to_us=to_us,
+            before_seq=before,
+            limit=limit + 1,
+        )
+        page = rows[:limit]
+        return {
+            # Open runs from memory, which knows more about them.
+            "items": [
+                (self.run_view(row.run_id) if row.state in _OPEN_STATES else RunView(row)).to_dict() for row in page
+            ],
+            "next_before": page[-1].seq if len(rows) > limit else None,
+        }
+
+    def proc_history(self, worker_id: str, *, before: int | None = None, limit: int = 50) -> dict[str, Any]:
+        """Starts and ends of the process, newest first; continue with ``next_before``."""
+        self._require(worker_id)
+        rows = self.store.procs(worker_id, before_us=before, limit=limit + 1)
+        page = rows[:limit]
+        return {
+            "items": [msgspec.structs.asdict(row) for row in page],
+            "next_before": page[-1].started_us if len(rows) > limit else None,
+        }
 
 
 __all__ = [
