@@ -2893,46 +2893,257 @@ details.b10-section > summary ~ * {
 .wk-history {
   min-width: 720px;
 }
+/* 触发规则编辑：每条规则一张卡片，内容按「标签 + 控件」分行 */
 .wk-rule {
   margin: 0;
+  padding: 0;
   min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.wk-rule-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 6px 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--fg) 4%, var(--panel));
+}
+.wk-no {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.wk-rule-head .segmented button {
+  height: 22px;
+}
+.wk-rule-head .segmented button.active {
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+.wk-remove-rule {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 3px;
+  background: none;
+  color: var(--fg2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wk-remove-rule:hover,
+.wk-remove:hover {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  color: var(--danger);
+}
+.wk-rule-body {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 14px;
+  padding: 12px;
+}
+.wk-label {
+  font-size: 12px;
+  line-height: 26px;
+  color: var(--fg2);
+  white-space: nowrap;
+}
+.wk-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 8px;
+  min-width: 0;
+  min-height: 26px;
+}
+.wk-line > .b10-hint {
+  padding: 5px 0;
 }
 .wk-item {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 2px 6px;
 }
-input[type="text"].wk-time {
-  width: 68px;
+/* 组合控件：内部的输入框与下拉框共用一个边框 */
+.wk-cap {
+  display: inline-flex;
+  align-items: stretch;
+  height: 26px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+.wk-cap:hover {
+  border-color: color-mix(in srgb, var(--fg2) 60%, var(--line));
+}
+.wk-cap[data-invalid] {
+  border-color: var(--warn);
+}
+.wk-cap:focus-within {
+  border-color: var(--accent);
+}
+.wk-cap select,
+.wk-cap input[type="text"] {
+  height: auto;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.wk-cap select {
+  appearance: none;
+  padding: 0 17px 0 8px;
+  cursor: pointer;
+  /* 用渐变画小三角，颜色跟随变量 */
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--fg2) 50%),
+    linear-gradient(-45deg, transparent 50%, var(--fg2) 50%);
+  background-position:
+    right 9px top 52%,
+    right 6px top 52%;
+  background-size: 3px 3px;
+  background-repeat: no-repeat;
+}
+.wk-cap option {
+  background: var(--panel);
+}
+.wk-cap select:hover {
+  background-color: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+.wk-cap select:focus {
+  background-color: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.wk-cap input[type="text"] {
+  width: 48px;
+  padding: 0 4px;
+  text-align: center;
+}
+.wk-cap > select + select,
+.wk-cap > input + select {
+  border-left: 1px solid var(--line);
+}
+.wk-prefix {
+  align-self: center;
+  padding-left: 8px;
+  color: var(--fg2);
 }
 .wk-clock {
   display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
+  align-items: stretch;
 }
-.wk-clock select {
-  padding: 0 4px;
+/* 时与分紧靠冒号，整个时间只在末尾显示一个箭头 */
+.wk-clock select:first-child {
+  padding: 0 4px 0 8px;
+  background-image: none;
 }
-.wk-days {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
+.wk-clock select:last-child {
+  padding: 0 14px 0 4px;
+  background-position:
+    right 7px top 52%,
+    right 4px top 52%;
 }
-.wk-days button {
-  min-width: 28px;
-  height: 24px;
-  padding: 0 6px;
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  background: var(--bg);
+.wk-colon,
+.wk-arrow {
+  align-self: center;
+  color: var(--fg2);
+}
+.wk-arrow {
+  padding: 0 2px 0 4px;
+}
+.wk-remove {
+  width: 22px;
+  margin-left: 2px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--fg2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.wk-add {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  background: none;
+  color: var(--fg2);
   font-size: 12px;
   cursor: pointer;
 }
-.wk-days button.active {
+.wk-add:hover {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 22%, var(--bg));
+  color: var(--accent);
+}
+.wk-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+}
+.wk-chips button {
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--fg) 6%, var(--panel));
+  color: var(--fg2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wk-chips button:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 11%, var(--panel));
+}
+.wk-chips button.active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  color: color-mix(in srgb, var(--accent) 80%, var(--fg));
+  cursor: default;
+}
+/* 日期格子：间隙露出底色作为分隔线 */
+.wk-days {
+  display: inline-grid;
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--line);
+  overflow: hidden;
+}
+.wk-week {
+  grid-template-columns: repeat(7, 34px);
+}
+.wk-month {
+  grid-template-columns: repeat(16, 27px);
+}
+.wk-days button {
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: var(--bg);
+  color: var(--fg2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.wk-days button:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--fg) 8%, var(--bg));
+}
+.wk-days button.active {
+  background: color-mix(in srgb, var(--accent) 24%, var(--bg));
+  color: var(--fg);
+}
+.wk-remove:focus-visible,
+.wk-days button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .wk-preview {
   font-size: 12px;
@@ -2948,6 +3159,16 @@ input[type="text"].wk-time {
 @media (max-width: 760px) {
   .wk-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .wk-rule-body {
+    column-gap: 10px;
+    padding: 10px;
+  }
+  .wk-line > .wk-cap + .b10-hint {
+    padding: 0;
+  }
+  .wk-month {
+    grid-template-columns: repeat(8, 30px);
   }
   /* 窄屏下每个服务一张卡片，不横向滚动 */
   .wk-cards thead {
