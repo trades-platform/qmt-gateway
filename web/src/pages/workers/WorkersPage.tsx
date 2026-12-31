@@ -7,7 +7,7 @@ import type { WorkersResp, WorkerView } from "../../api/workers";
 import { Button } from "../../ui/Button";
 
 import { CalendarTag, nextText, Notices, ProcessActions, RunOutcome, WorkerStatus } from "./parts";
-import { durationText, timeText } from "./texts";
+import { accessText, durationText, memoryText, timeText } from "./texts";
 import { activeTasks, useWorkers, workerName, workerPath } from "./workersContext";
 
 function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode {
@@ -34,6 +34,7 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
             <strong>{workerName(w)}</strong>
           </Link>
           {w.display_name && <div className="muted mono">{w.worker_id}</div>}
+          <div className="muted">{accessText(w)}</div>
         </div>
       </td>
       <td data-label="状态">
@@ -41,10 +42,11 @@ function WorkerRow({ w, data }: { w: WorkerView; data: WorkersResp }): ReactNode
           <WorkerStatus w={w} />
         </div>
       </td>
-      <td data-label="运行时长">
+      <td data-label="运行时长 / 内存">
         <div>
           {w.started_us !== null ? durationText(now - w.started_us) : "--"}
           {w.pid !== null && <div className="muted mono">PID {w.pid}</div>}
+          {w.rss_bytes !== null && <div className="muted">内存 {memoryText(w.rss_bytes)}</div>}
         </div>
       </td>
       <td data-label="正在执行 / 下一个">
@@ -134,7 +136,7 @@ export function WorkersPage(): ReactNode {
               <tr>
                 <th>服务</th>
                 <th>状态</th>
-                <th>运行时长</th>
+                <th>运行时长 / 内存</th>
                 <th>正在执行 / 下一个</th>
                 <th>最近结果</th>
                 <th>操作</th>

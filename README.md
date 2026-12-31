@@ -259,6 +259,7 @@ Gateway includes a built-in process manager (`StrategyProcessManager`), DB-backe
 
 Non-trading jobs such as data sync, reports, and backups run as separate resident processes managed by the Gateway. Put a service class into `workers/`, then create it on the Workbench page `/workers`: start and stop it, give each task fixed times and/or intervals (with a preview computed by the Gateway), run or cancel a task by hand, and read its history and live logs. The same operations are available under `/api/v1/workers`; the available classes are listed by `/api/v1/worker-entries`, and rules are previewed with `/api/v1/worker-schedule/preview`. A failing worker never affects trading.
 
+- A service may read accounts, market data and history from the Gateway through `self.gateway` (read-only, declared per account; it can never trade). `workers/credit_rate_watch.py` uses it to report credit contracts whose annual rate exceeds a threshold (5% by default), for now as `WARNING` log lines.
 - Writing a service, scheduling rules, configuration, alerts, and the full API: [doc/background-workers.md](doc/background-workers.md).
 - Tasks limited to trading days need this year's holidays in `calendar.closed_days`; otherwise they do not run on days whose status is unknown.
 

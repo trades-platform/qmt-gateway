@@ -13,7 +13,7 @@ import { ProcsTab, RunsTab } from "./HistoryTabs";
 import { ParamsTab } from "./ParamsTab";
 import { CalendarTag, Notices, ProcessActions, WorkerStatus } from "./parts";
 import { TasksTab } from "./TasksTab";
-import { durationText } from "./texts";
+import { accessText, durationText, memoryText } from "./texts";
 import { WorkerLogPanel } from "./WorkerLogPanel";
 import { useWorkers, workerName } from "./workersContext";
 
@@ -58,8 +58,10 @@ function WorkerDetail({ w, data }: WorkerTabProps): ReactNode {
             <span className="muted">
               已运行 {durationText(data.now_us - w.started_us)}
               {w.pid !== null && <span className="mono">，PID {w.pid}</span>}
+              {w.rss_bytes !== null && `，内存 ${memoryText(w.rss_bytes)}`}
             </span>
           )}
+          <span className="muted">{accessText(w)}</span>
           <CalendarTag />
           <span className="spacer" />
           <ProcessActions w={w} all />

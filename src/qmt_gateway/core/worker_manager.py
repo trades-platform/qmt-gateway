@@ -56,7 +56,13 @@ from qmt_gateway.core.childproc import (
 )
 from qmt_gateway.core.log_reader import parse_day
 from qmt_gateway.core.winjob import WindowsProcessJob
-from qmt_gateway.core.worker_identity import GatewayAccess, GatewayLogin, IdentityRefused, WorkerIdentities
+from qmt_gateway.core.worker_identity import (
+    GatewayAccess,
+    GatewayLogin,
+    IdentityRefused,
+    WorkerIdentities,
+    declared_access,
+)
 from qmt_gateway.core.worker_logs import RunSpan, WorkerLogReader
 from qmt_gateway.core.worker_pipe import MAX_DOWN_BYTES, Launcher, LaunchSpec, PipeLauncher, ProcEvents, WorkerLink
 from qmt_gateway.core.worker_schedule import (
@@ -244,6 +250,7 @@ class _Ready(msgspec.Struct, tag_field="type", tag="ready"):
 
 class _Heartbeat(msgspec.Struct, tag_field="type", tag="hb"):
     lag_ms: int = 0
+    rss_bytes: int | None = None
 
 
 class _Started(msgspec.Struct, tag_field="type", tag="started"):
@@ -303,6 +310,7 @@ class _Proc:
     max_parallel: int = 1
     hb_m: float = 0.0
     lag_s: float = 0.0
+    rss_bytes: int | None = None
     problem: str | None = None  # reported by the service itself
     unresponsive_m: float | None = None
     unhealthy_m: float | None = None
@@ -454,6 +462,7 @@ class WorkerView:
     detail: str | None
     proc_id: str | None
     pid: int | None
+    rss_bytes: int | None  # of the service process alone, as of its last heartbeat
     started_us: int | None
     ready_us: int | None
     restart_in_s: float | None
@@ -463,6 +472,7 @@ class WorkerView:
     entry: str
     params: dict[str, Any]  # secrets only as ``${ENV:NAME}``
     env_passthrough: list[str]
+    gateway_access: GatewayAccess | None  # as in ``params``; None: does not read from the gateway
     current_rev: int
     effective_rev: int | None
     unapplied_changes: bool
@@ -471,7 +481,8 @@ class WorkerView:
 
     def to_dict(self) -> dict[str, Any]:
         return {name: getattr(self, name) for name in self.__slots__} | {
-            "tasks": [task.to_dict() for task in self.tasks]
+            "gateway_access": msgspec.structs.asdict(self.gateway_access) if self.gateway_access is not None else None,
+            "tasks": [task.to_dict() for task in self.tasks],
         }
 
 
@@ -1228,6 +1239,7 @@ class WorkerManager:
         if isinstance(msg, _Heartbeat):
             proc.hb_m = self._clock.mono()
             proc.lag_s = msg.lag_ms / 1000.0
+            proc.rss_bytes = msg.rss_bytes
         elif isinstance(msg, _Ready):
             self._on_ready(svc, proc, msg)
         elif isinstance(msg, _Health):
@@ -2264,6 +2276,7 @@ class WorkerManager:
             detail=svc.detail,
             proc_id=proc.proc_id if proc is not None else None,
             pid=proc.link.pid if proc is not None and proc.link is not None else None,
+            rss_bytes=proc.rss_bytes if proc is not None else None,
             started_us=proc.started_us if proc is not None else None,
             ready_us=proc.ready_us if proc is not None else None,
             restart_in_s=max(0.0, svc.backoff_m - now_m) if svc.backoff_m is not None else None,
@@ -2273,6 +2286,7 @@ class WorkerManager:
             entry=svc.saved.entry,
             params=svc.saved.params,
             env_passthrough=svc.saved.env_passthrough,
+            gateway_access=declared_access(svc.saved.params),
             current_rev=row.current_rev,
             effective_rev=row.effective_rev,
             unapplied_changes=row.effective_rev is not None and row.effective_rev != row.current_rev,

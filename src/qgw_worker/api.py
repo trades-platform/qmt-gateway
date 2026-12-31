@@ -42,8 +42,12 @@ class GatewayAccess(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fi
     Trading is never possible. The gateway only looks at the configured value, not at a default in the code.
     """
 
-    accounts: Annotated[tuple[str, ...], msgspec.Meta(min_length=1)]
-    allow_download: bool = False
+    accounts: Annotated[
+        tuple[str, ...], msgspec.Meta(title="账户", description="可以读取的账户标识，至少一个", min_length=1)
+    ]
+    allow_download: Annotated[
+        bool, msgspec.Meta(title="允许下载历史数据", description="可下单时段内始终不能下载")
+    ] = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +59,117 @@ class GatewayLogin:
     strategy_id: str
     secret: str = field(repr=False)
     accounts: tuple[str, ...]
+
+
+class GatewayQueryError(Exception):
+    """A query failed. ``reason`` is ``"market_hours"`` for history requested while orders may be placed."""
+
+    def __init__(self, code: str, msg: str = "", *, reason: str | None = None) -> None:
+        super().__init__(": ".join(part for part in (code, msg, reason) if part))
+        self.code = code
+        self.reason = reason
+
+
+class AccountStatus(msgspec.Struct, frozen=True, kw_only=True):
+    account_id: str
+    account_type: str  # "STOCK" or "CREDIT"
+    readiness: str  # "READY" if the account can be queried
+
+
+class Asset(msgspec.Struct, frozen=True, kw_only=True):
+    """Amounts in yuan. The last three only exist for credit accounts."""
+
+    account_id: str
+    account_type: str
+    total_asset: float | None
+    available_cash: float | None
+    market_value: float | None
+    net_asset: float | None
+    total_debt: float | None
+    maintenance_ratio: float | None  # 1.5 is 150 %
+
+
+class Position(msgspec.Struct, frozen=True, kw_only=True):
+    account_id: str
+    symbol: str
+    name: str | None
+    total_qty: int
+    available_qty: int
+    cost_price: float | None
+    last_price: float | None
+    market_value: float | None
+    unrealized_pnl: float | None
+
+
+class Debt(msgspec.Struct, frozen=True, kw_only=True):
+    """An open contract of a credit account. Amounts in yuan; ``None`` if the broker did not tell."""
+
+    account_id: str
+    compact_id: str | None
+    kind: str  # "FIN" (cash borrowed) or "SLO" (securities borrowed)
+    symbol: str | None
+    name: str | None
+    open_date: str | None
+    due_date: str | None
+    year_rate: float | None  # 0.0835 is 8.35 % a year; the gateway rounds it to 0.0001
+    remaining_qty: int | None
+    remaining_amount: float | None  # without interest
+    interest: float | None  # not paid yet
+
+
+class MarketTable(msgspec.Struct, frozen=True, kw_only=True):
+    """Bars of one symbol, one row for each entry of ``index``."""
+
+    columns: list[str]
+    index: list[Any]
+    rows: list[list[Any]]
+
+
+class DownloadJob(msgspec.Struct, frozen=True, kw_only=True):
+    job_id: str
+    state: str
+    total: int
+    done: int
+    failed: int
+
+
+class GatewayReader(Protocol):
+    """Read access to the gateway, as ``self.gateway``. For ``async def`` methods only.
+
+    All methods raise :class:`GatewayQueryError`. The connection is restored automatically; a query waits for it up
+    to its timeout.
+    """
+
+    @property
+    def accounts(self) -> tuple[str, ...]: ...
+    async def get_account_status(self) -> list[AccountStatus]: ...
+    async def get_asset(self, account_id: str) -> Asset: ...
+    async def get_positions(self, account_id: str) -> list[Position]: ...
+    async def get_debts(self, account_id: str) -> list[Debt]: ...
+    async def get_market_data(
+        self,
+        symbols: Sequence[str],
+        period: str,
+        *,
+        start_time: str = "",
+        end_time: str = "",
+        count: int = -1,
+        fields: Sequence[str] | None = None,
+        dividend_type: str = "none",
+    ) -> dict[str, MarketTable]:
+        """Bars of up to 50 symbols, by ``start_time``/``end_time`` (``YYYYMMDD[HHMMSS]``) or the last ``count``.
+
+        Refused with ``reason="market_hours"`` while orders may be placed.
+        """
+        ...
+
+    async def download_history(
+        self, symbols: Sequence[str], period: str, *, start_date: str, end_date: str
+    ) -> DownloadJob:
+        """Needs ``allow_download``; refused while orders may be placed. Follow it with :meth:`download_status`."""
+        ...
+
+    async def download_status(self, job_id: str) -> DownloadJob: ...
 
 
 # ---------------------------------------------------------------------- Default trigger rules
@@ -260,6 +375,7 @@ class WorkerContext:
     state_dir: Path
     health: Callable[[str | None], None]
     gateway: GatewayLogin | None = None  # None without ``gateway_access``
+    reader: GatewayReader | None = None
 
 
 class Worker:
@@ -284,6 +400,13 @@ class Worker:
         self.log = ctx.log
         self.state_dir = ctx.state_dir
 
+    @property
+    def gateway(self) -> GatewayReader:
+        """Read access to the gateway, connected before :meth:`setup`. Needs the parameter ``gateway_access``."""
+        if self._ctx.reader is None:
+            raise RuntimeError("this service has no gateway access: set its parameter gateway_access")
+        return self._ctx.reader
+
     def setup(self) -> Any:
         """Prepare the service; it counts as running once this returns. May be ``async def``."""
 
@@ -299,11 +422,19 @@ class Worker:
 
 
 __all__ = [
+    "AccountStatus",
     "AfterEod",
+    "Asset",
+    "Debt",
+    "DownloadJob",
     "Every",
     "GatewayAccess",
     "GatewayLogin",
+    "GatewayQueryError",
+    "GatewayReader",
+    "MarketTable",
     "Params",
+    "Position",
     "Result",
     "Run",
     "RunCancelled",

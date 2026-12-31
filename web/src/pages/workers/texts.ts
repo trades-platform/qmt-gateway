@@ -116,6 +116,13 @@ export function workerStatus(w: WorkerView): { label: string; tone: string; deta
   return { label, tone, detail: parts.filter(Boolean).join("：") || null };
 }
 
+export function accessText({ gateway_access: a }: WorkerView): string {
+  if (a === null) return "不访问网关数据";
+  return `只读访问 ${a.accounts.join("、")}，${a.allow_download ? "可" : "不可"}下载历史数据`;
+}
+
+export const memoryText = (bytes: number): string => `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
 /** `exit_reason` 为「原因: 细节」。 */
 export function exitReasonText(proc: WorkerProcView): string {
   if (proc.exited_us === null) return "仍在运行";

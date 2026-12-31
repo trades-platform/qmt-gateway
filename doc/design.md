@@ -184,7 +184,7 @@ flowchart LR
 * 只读大查询（历史订单/成交/事件分页导出 >10k 行）经 `asyncio.to_thread` 在只读连接执行，不触碰领域内存对象。
 * 日志：`QueueHandler` → 后台 `QueueListener` 落盘。
 * 定时：单个 `Ticker` 协程（100ms）负责 RPC 超时扫描、心跳判活、宽限期跟进、日切；令牌桶惰性补充无需定时器。
-* 后台服务（`core/worker_manager.py`，说明见 [background-workers.md](background-workers.md)）：服务代码在各自的进程中运行，loop 只做状态判断与调度，由 `Ticker` 的 `workers.tick` 驱动，触发时刻每秒比较一次。拉起与终止进程用专属 2 线程池，参数校验用另一个线程池，卡住的校验不会堵住启停；管道的读、写、等待用 `_thread` 线程，孙进程占住管道时不影响网关退出。控制消息经 `call_soon_threadsafe` 回到 loop，每轮最多处理 100 条，队列满时读线程等待。运行记录走 `WorkerStore` 的独立事务，写入失败不会进入 `SAFE_MODE`。
+* 后台服务（`core/worker_manager.py`，说明见 [background-workers.md](background-workers.md)）：服务代码在各自的进程中运行，loop 只做状态判断与调度，由 `Ticker` 的 `workers.tick` 驱动，触发时刻每秒比较一次。拉起与终止进程用专属 2 线程池，参数校验用另一个线程池，卡住的校验不会堵住启停；管道的读、写、等待用 `_thread` 线程，孙进程占住管道时不影响网关退出。控制消息经 `call_soon_threadsafe` 回到 loop，每轮最多处理 100 条，队列满时读线程等待。运行记录走 `WorkerStore` 的独立事务，写入失败不会进入 `SAFE_MODE`。需要读取网关数据的服务以只读身份连接北向（§20.8）。
 
 ---
 
@@ -3130,7 +3130,7 @@ northbound:                                # 北向（策略接入）；省略�
   tls_reload_check_s: 60                   # 0 = 关闭轮询（SIGHUP/API 仍可用）
   tls_reload_timeout_s: 10
 strategies:                                # 北向调用方；northbound.listeners 非空时至少一个；strategies: {} 合法
-  alpha1:                                  # ^[A-Za-z][A-Za-z0-9_.-]{0,63}$，wb_ 前缀保留给 Workbench
+  alpha1:                                  # ^[A-Za-z][A-Za-z0-9_.-]{0,63}$，wb_ 与 wk_ 前缀保留给 Workbench 与后台服务
     secret: "${ENV:QGW_STRAT_ALPHA1_SECRET}"  # tools/gen_token.py 生成；^[A-Za-z0-9_-]{43,256}$ 且 ≥ 16 种字符
     allowed_accounts: [htsc_stock_01, htsc_credit_01]
     can_trade: true                        # 必填，无默认
@@ -3166,7 +3166,7 @@ strategies:                                # 北向调用方；northbound.listen
 
 **资源区间与依赖**（保证 D13/D16 的上界）：每个池 `max_preauth_connections ≤ max_total_connections`、`max_connections_per_source ≤ max_total_connections`；`remote.max_preauth_per_listener ≤ remote.max_preauth_connections`；`local.max_total_connections + remote.max_total_connections ≤ 2048`；`max_frame_bytes ≤ session.hi_queue_max_bytes`；`replay_hi_watermark_bytes + replay_batch_max_bytes ≤ hi_queue_max_bytes / 2`（二者各 ≥ 65536）；`frame_cache_max_bytes ∈ [replay_batch_max_bytes, 1 GiB]`；`lo_max_keys ∈ [100, 16384]`；`inbound_bytes_per_turn ∈ [65536, max(max_frame_bytes, 1048576)]`、`inbound_frames_per_turn ∈ [16, 4096]`；`hi_queue_max_bytes ∈ [1 MiB, 256 MiB]`。
 
-**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（大小写不敏感，Workbench 保留）开头；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`zmq_curve_public_keys` 各项为 40 位 Z85 公钥、列表内无重复且跨策略唯一（错误消息不回显公钥）；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`zmq_curve_public_keys: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`、`allow_account_catalog: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
+**策略（`strategies.<strategy_id>`）**：省略 `northbound` 或 `listeners: []` ⇒ 北向不启用，`strategies: {}` 合法；`listeners` 非空 ⇒ `strategies` 非空。`strategy_id` 匹配 `^[A-Za-z][A-Za-z0-9_.-]{0,63}$` 且不以 `wb_`（Workbench 保留）或 `wk_`（后台服务保留）开头，前缀不区分大小写，升级前已在数据库中的 `wk_` 策略继续可用；`secret`、`allowed_accounts`、`can_trade` 必填；`secret` 与 `proxy.secret` 匹配 `^[A-Za-z0-9_-]{43,256}$` 且 ≥ 16 种字符（格式只是启发式门槛，口令必须由 `tools/gen_token.py` 等密码学安全随机源生成）；**全部 Agent `auth_token`、策略 `secret` 与 `proxy.secret` 两两不同**（消息只指明两个持有者，如 `strategies.alpha1.secret must differ from agents.htsc-01.auth_token`）；`allowed_accounts` 非空、无重复且均为已配置逻辑账户；`allowed_ips` 为 `null`（不限）或 CIDR（主机位为零）/`local` 列表；`tls_client_cert_sha256` 各项为 64 位小写十六进制；`zmq_curve_public_keys` 各项为 40 位 Z85 公钥、列表内无重复且跨策略唯一（错误消息不回显公钥）；`cancel_on_disconnect: true` ⇒ `can_trade: true`；`disconnect_grace_ms ∈ [500, 600000]`、`duplicate_session ∈ {reject, replace}`、`max_quote_symbols ∈ [0, 20000]`。可选项缺省：`observe_all: false`、`allowed_ips: null`、`tls_client_cert_sha256: []`、`zmq_curve_public_keys: []`、`cancel_on_disconnect: false`、`disconnect_grace_ms: 3000`、`duplicate_session: reject`、`max_quote_symbols: 2000`、`allow_download: false`、`allow_account_catalog: false`。`QGW_WEB_TOKEN` 与上述口令的冲突在 Workbench 启动时校验。
 
 Agent 侧 `agent.json` 用标准库 json 解析与手写校验（§5.12），其账户集合须与 Gateway 配置精确一致，否则注册被拒（§4.4.3）。
 
@@ -4620,6 +4620,15 @@ class ConnectionLimiter:
       "max_frame_bytes":1048576,"server_us":1765000000000450,"server_proof":"<43 字符 base64url>"}}
 {"v":1,"t":"auth_fail","ts_us":1765000000300000,"e":{"code":"E_AUTH_FAILED","msg":"authentication failed"}}
 ```
+
+**后台服务身份**（`core/worker_identity.py`）：参数含 `gateway_access` 的后台服务以 `wk_<服务标识>` 连接，走同一套握手，区别如下。
+
+* **来源**：口令在 `WorkerIdentities` 的内存表中，每个进程一份，经标准输入传给服务，进程结束即撤销。它与 `ConfigGeneration` 相互独立：签发与撤销不重新发布策略，发布策略也不断开后台服务。握手时两者合并，同名时策略优先；签发前按 `sid_norm` 与全部策略（含已归档）比较，冲突则服务不启动。
+* **识别**：`StrategyAuth.is_worker` 与 `NbSession.is_worker` 由身份来源决定，**不得按 `wk_` 前缀判断**，因为升级前可能已有同前缀的策略。
+* **权限**：恒为 `can_trade=false`、`observe_all=true`，账户与历史下载按声明，`duplicate_session` 固定为 `replace`。
+* **来源限制**：监听须属于 `local` 池且不经代理，传输为 `unix`、`npipe` 或对端为回环地址的 `tcp`；否则按 `ip` 原因计为鉴权失败。
+* **可下单时段**：`get_market_data`、`download_history_data`、`get_sector_list`、`get_sector_stocks` 返回 `E_FORBIDDEN{reason:"market_hours"}`；日历未知按开市处理，`download_status` 不受限。
+* **会话**：撤销口令时以 `bye{revoked}` 关闭该身份的会话并清除翻动记录；不登记接管状态与断线策略。
 
 授权/会话类 `auth_fail` 的 `data`（不计鉴权失败、立即回复）：
 
