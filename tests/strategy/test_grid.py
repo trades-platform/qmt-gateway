@@ -542,6 +542,28 @@ async def test_buy_order_is_replaced_when_a_late_fill_would_carry_it_past_the_lo
     assert rig.x == -1 and rig.orders() == {}
 
 
+async def test_order_leading_back_into_the_grid_is_kept_even_if_it_falls_short() -> None:
+    rig = _Rig(17_000, sellable=300)
+    await rig.start()
+    await rig.run(3.8)
+    first = rig.broker._open(ACC)[0]
+    await rig.broker.cancel(first.ref)
+    await rig.run()
+    await rig.fill("BUY")
+    await rig.broker.late_fill(first.order_uid, 600)
+    await rig.run(3.9)
+    assert rig.x == -1.5 and rig.grid["down"] == 1
+    assert rig.orders() == {"SELL": (300, 3.899)}  # filled up, it only gets back to -1.25
+    placed = len(rig.broker.placed_orders)
+    for _ in range(5):
+        rig.broker.advance_us(31 * S)
+        await rig.run()
+    assert len(rig.broker.placed_orders) == placed and rig.broker.cancelled_uids == [first.order_uid]
+    await rig.fill("SELL")
+    await rig.run()
+    assert rig.x == -1.25
+
+
 async def test_cooldown_and_daily_limit_count_the_distance_travelled() -> None:
     rig = _Rig(15_000)
     await rig.start(cooldown_s=60, max_pos_pct=100)

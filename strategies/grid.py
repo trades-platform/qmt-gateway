@@ -703,7 +703,7 @@ class GridStrategy(Strategy):
             turned = one_at_a_time and other in lines and self._price_for(other, lines[other]) is not None
             # A late fill of an earlier order moves the coordinate under this one: filled up, it could leave the grid.
             end = g.x + msgspec.convert(order.binding["leg"], Binding).moved(order.qty)
-            outside = not -ladder.down * MICRO <= end <= ladder.up * MICRO
+            outside = end < -ladder.down * MICRO if side == "BUY" else end > ladder.up * MICRO
             if leg is None or order.binding["leg"]["target"] != leg.target or turned or outside:
                 await self._cancel(order)
         for side in sides:
