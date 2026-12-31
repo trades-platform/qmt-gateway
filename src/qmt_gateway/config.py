@@ -325,6 +325,25 @@ class StrategyRunnerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=Tr
     env_allowlist: list[str] = msgspec.field(default_factory=list)
 
 
+class WorkerRunnerConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    # "auto" is truthy: never test this field directly, use ``resolve_worker_runner``.
+    enabled: bool | Literal["auto"] = "auto"
+    python: str = ""
+    state_root: str = ""
+    log_root: str = ""
+    start_timeout_s: int = 60
+    stop_grace_s: int = 15
+    unresponsive_restart_s: int = 300
+    backoff_s: list[int] = msgspec.field(default_factory=lambda: [5, 10, 20, 40, 60])
+    crash_loop: CrashLoopConfig = msgspec.field(default_factory=CrashLoopConfig)
+    log_segment_mb: int = 10
+    log_max_segments: int = 20
+    stderr_max_mb: int = 200
+    runs_retention_days: int = 30
+    env_allowlist: list[str] = msgspec.field(default_factory=list)
+    windows_job: str = "required"
+
+
 class AlertWebhookConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     type: str = "generic"  # wecom | dingtalk | feishu | generic
     url: str = ""
@@ -608,6 +627,7 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     logging: LoggingConfig = msgspec.field(default_factory=LoggingConfig)
     calendar: CalendarConfig = msgspec.field(default_factory=CalendarConfig)
     strategy_runner: StrategyRunnerConfig = msgspec.field(default_factory=StrategyRunnerConfig)
+    worker_runner: WorkerRunnerConfig = msgspec.field(default_factory=WorkerRunnerConfig)
     alerts: AlertsConfig = msgspec.field(default_factory=AlertsConfig)
     northbound: NorthboundConfig | None = None
     strategies: dict[str, StrategyConfig] = msgspec.field(default_factory=dict)
@@ -1213,31 +1233,114 @@ def resolve_strategy_runner(cfg: GatewayConfig) -> ResolvedStrategyRunner:
     return ResolvedStrategyRunner(enabled=reason is None, reason=reason, state_root=state_root, log_root=log_root)
 
 
+def _validate_process_settings(where: str, runner: StrategyRunnerConfig | WorkerRunnerConfig) -> None:
+    """Checks shared by both sections that describe how child processes are run."""
+    _check_int_range(f"{where}.crash_loop.max_crashes", runner.crash_loop.max_crashes, 1, 100)
+    _check_int_range(f"{where}.crash_loop.window_s", runner.crash_loop.window_s, 10, 86400)
+    if not runner.backoff_s:
+        raise ConfigError(f"{where}.backoff_s must not be empty")
+    for i, sec in enumerate(runner.backoff_s):
+        _check_int_range(f"{where}.backoff_s[{i}]", sec, 1, 3600)
+    if runner.windows_job not in ("required", "best_effort"):
+        raise ConfigError(f"{where}.windows_job must be required or best_effort")
+    seen_env: set[str] = set()
+    for i, name in enumerate(runner.env_allowlist):
+        if not _ENV_NAME_RE.fullmatch(name):
+            raise ConfigError(f"{where}.env_allowlist[{i}] must be a valid environment variable name")
+        if name.startswith("QGW_"):
+            raise ConfigError(f"{where}.env_allowlist[{i}] must not start with QGW_")
+        if name in seen_env:
+            raise ConfigError(f"{where}.env_allowlist[{i}] is a duplicate entry")
+        seen_env.add(name)
+
+
 def _validate_strategy_runner(cfg: GatewayConfig) -> None:
     sr = cfg.strategy_runner
+    _validate_process_settings("strategy_runner", sr)
     _check_int_range("strategy_runner.restore_stagger_ms", sr.restore_stagger_ms, 0, 60000)
-    _check_int_range("strategy_runner.crash_loop.max_crashes", sr.crash_loop.max_crashes, 1, 100)
-    _check_int_range("strategy_runner.crash_loop.window_s", sr.crash_loop.window_s, 10, 86400)
-    if not sr.backoff_s:
-        raise ConfigError("strategy_runner.backoff_s must not be empty")
-    for i, sec in enumerate(sr.backoff_s):
-        _check_int_range(f"strategy_runner.backoff_s[{i}]", sec, 1, 3600)
     _check_int_range("strategy_runner.stop_grace_s", sr.stop_grace_s, 13, 300)
-    if sr.windows_job not in ("required", "best_effort"):
-        raise ConfigError("strategy_runner.windows_job must be required or best_effort")
     _check_int_range("strategy_runner.stderr_run_max_mb", sr.stderr_run_max_mb, 1, 10240)
     _check_int_range("strategy_runner.takeover_timeout_s", sr.takeover_timeout_s, 5, 3600)
     _check_int_range("strategy_runner.cancel_job_per_sec", sr.cancel_job_per_sec, 1, 1000)
-    seen_env: set[str] = set()
-    for i, name in enumerate(sr.env_allowlist):
-        if not _ENV_NAME_RE.fullmatch(name):
-            raise ConfigError(f"strategy_runner.env_allowlist[{i}] must be a valid environment variable name")
-        if name.startswith("QGW_"):
-            raise ConfigError(f"strategy_runner.env_allowlist[{i}] must not start with QGW_")
-        if name in seen_env:
-            raise ConfigError(f"strategy_runner.env_allowlist[{i}] is a duplicate entry")
-        seen_env.add(name)
     resolve_strategy_runner(cfg)
+
+
+WorkerRunnerDisabledReason = Literal["disabled_by_config", "memory_db"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedWorkerRunner:
+    """Whether background workers can run, where they keep state and logs, and the time zone of their schedules.
+
+    As with ``ResolvedStrategyRunner``, the directories are also set while disabled so existing logs stay readable.
+    """
+
+    enabled: bool
+    reason: WorkerRunnerDisabledReason | None
+    state_root: Path | None
+    log_root: Path | None
+    timezone: str
+
+
+def resolve_worker_runner(cfg: GatewayConfig) -> ResolvedWorkerRunner:
+    """Resolve ``worker_runner`` and its default directories; raises ``ConfigError`` when it cannot run as asked.
+
+    Workers do not trade, so no northbound listener is needed.
+    """
+    wr = cfg.worker_runner
+    in_memory = cfg.database.path == ":memory:"
+    base = None if in_memory else canonical_db_path(cfg.database.path).parent
+
+    def _dir(configured: str, default_name: str) -> Path | None:
+        if configured.strip():
+            return Path(configured)
+        return base / default_name if base is not None else None
+
+    state_root = _dir(wr.state_root, "worker_state")
+    log_root = _dir(wr.log_root, "worker_logs")
+
+    reason: WorkerRunnerDisabledReason | None = None
+    if wr.enabled is False:
+        reason = "disabled_by_config"
+    elif wr.enabled == "auto" and in_memory:
+        reason = "memory_db"
+
+    if reason is None:
+        if state_root is None or log_root is None:
+            raise ConfigError(
+                "worker_runner.enabled with an in-memory database requires worker_runner.state_root "
+                "and worker_runner.log_root"
+            )
+        strategy = resolve_strategy_runner(cfg)
+        taken = {
+            os.path.realpath(path): name
+            for path, name in (
+                (strategy.state_root, "strategy_runner.state_root"),
+                (strategy.log_root, "logging.strategy_log_root"),
+            )
+            if path is not None
+        }
+        for path, name in ((state_root, "worker_runner.state_root"), (log_root, "worker_runner.log_root")):
+            other = taken.setdefault(os.path.realpath(path), name)
+            if other != name:
+                raise ConfigError(f"{name} must differ from {other}")
+    return ResolvedWorkerRunner(
+        enabled=reason is None, reason=reason, state_root=state_root, log_root=log_root, timezone=cfg.timezone
+    )
+
+
+def _validate_worker_runner(cfg: GatewayConfig) -> None:
+    wr = cfg.worker_runner
+    _validate_process_settings("worker_runner", wr)
+    _check_int_range("worker_runner.start_timeout_s", wr.start_timeout_s, 5, 600)
+    _check_int_range("worker_runner.stop_grace_s", wr.stop_grace_s, 1, 15)
+    if wr.unresponsive_restart_s != 0:
+        _check_int_range("worker_runner.unresponsive_restart_s (or 0)", wr.unresponsive_restart_s, 60, 86400)
+    _check_int_range("worker_runner.log_segment_mb", wr.log_segment_mb, 1, 100)
+    _check_int_range("worker_runner.log_max_segments", wr.log_max_segments, 2, 200)
+    _check_int_range("worker_runner.stderr_max_mb", wr.stderr_max_mb, 1, 10240)
+    _check_int_range("worker_runner.runs_retention_days", wr.runs_retention_days, 1, 365)
+    resolve_worker_runner(cfg)
 
 
 def _validate_alerts(cfg: GatewayConfig) -> None:
@@ -1514,6 +1617,7 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
     _validate_northbound(cfg, agent_eps, plat)
     _validate_calendar(cfg)
     _validate_strategy_runner(cfg)
+    _validate_worker_runner(cfg)
     _validate_alerts(cfg)
     _validate_strategies(cfg)
     _validate_secret_uniqueness(cfg)

@@ -12,6 +12,7 @@ import os
 import sqlite3
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,6 +25,7 @@ from qmt_gateway.config import (
     normalize_strategy_id,
     resolve_strategy_runner,
 )
+from qmt_gateway.app import GatewayApp
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.backup import (
     BackupError,
@@ -38,11 +40,18 @@ from qmt_gateway.core.strategy_registry import (
     StrategyRegistry,
     StrategyRevConfig,
 )
+from qmt_gateway.core.worker_store import (
+    WorkerProcRow,
+    WorkerRow,
+    WorkerRunRow,
+    WorkerStore,
+    WorkerTaskRow,
+)
 from qmt_gateway.errors import ConfigError, GatewayError
 from qmt_gateway.protocol.nb_auth import derive_key
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.fs_perms import check_dir_permissions, tighten_db_files
-from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate
+from qmt_gateway.storage.migrate import SCHEMA_VERSION, migrate, read_schema_sql, read_worker_schema_sql
 from qmt_gateway.storage.repos import GatewayRepo, check_seq_guard
 from qmt_gateway.web.errors import HTTP_STATUS
 from tools import restore_admin
@@ -901,3 +910,212 @@ def test_account_fees_preconfig_cas_append_only_and_identity_invalidation(tmp_pa
             migrate(old_db, node_id="1")
     finally:
         old_db.close()
+
+
+# ---- 8. Background worker tables ----
+
+
+def _run_row(run_id: str, **over: Any) -> WorkerRunRow:
+    base: dict[str, Any] = dict(
+        run_id=run_id, worker_id="w1", task="t1", task_version=1, source="MANUAL", state="SUCCEEDED",
+        not_before_us=1, deadline_us=2, queued_us=1, actor="op",
+    )  # fmt: skip
+    return WorkerRunRow(**(base | over))
+
+
+def test_worker_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -> None:
+    fresh = Database(tmp_path / "fresh.db")
+    try:
+        migrate(fresh, node_id="1")
+        assert WorkerStore(fresh).problem is None
+    finally:
+        fresh.close()
+
+    # A v1 database from before the worker tables, holding strategies and allocations.
+    db = Database(tmp_path / "old.db")
+    try:
+        db.conn.executescript(read_schema_sql())
+        db.conn.execute("PRAGMA foreign_keys = ON")
+        db.conn.execute("INSERT INTO meta(key, value) VALUES('db_uuid', 'db-old')")
+        clock = FakeClock()
+        reg = StrategyRegistry(db, load_config_text(_minimal_yaml()), AlertSink(clock=clock), clock=clock)
+        reg.load_from_db()
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(kind="unmanaged_sdk", allowed_accounts=("acc_stock",), can_trade=False),
+            request_id="c1",
+            actor="op",
+            publish=True,
+        )
+        fees = reg.get_or_create_fee_schedule()
+        with UnitOfWork(db) as uow:  # The two tables refer to each other.
+            uow.execute(
+                "INSERT INTO alloc_accounts(account_id, agent_id, broker_account_id, account_type, state, "
+                "config_rev, account_day, enabled_us) "
+                "VALUES('acc_stock', 'htsc-01', '8880001', 'STOCK', 'ACTIVE', 1, '20261222', 1)"
+            )
+            uow.execute(
+                "INSERT INTO alloc_config_revs(account_id, rev, fee_ver, config_json, request_id, actor, created_us) "
+                "VALUES('acc_stock', 1, ?, '{}', 'r1', 'op', 1)",
+                (fees.fee_ver,),
+            )
+
+        def dump() -> list[str]:
+            return [ln for ln in db.conn.iterdump() if "worker" not in ln and "pnl_" not in ln]
+
+        before = dump()
+        assert any("acc_stock" in ln and "alloc_accounts" in ln for ln in before)
+        for _ in range(2):
+            assert migrate(db, node_id="1") == "db-old"
+            assert dump() == before
+            assert WorkerStore(db).problem is None
+            assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 1
+            assert db.pragma_snapshot()["recursive_triggers"] == 1
+    finally:
+        db.close()
+
+
+async def test_gateway_starts_when_worker_tables_do_not_protect_against_double_runs(tmp_path: Path) -> None:
+    sql = read_worker_schema_sql()
+    cases = {
+        "runs_without_reason": sql.replace("  reason        TEXT,\n", ""),
+        "revs_without_note": sql.replace("  note        TEXT,\n", ""),
+        "request_not_unique": sql.replace("request_id    TEXT UNIQUE", "request_id    TEXT"),
+    }
+    # Same names, but without their protection: "IF NOT EXISTS" keeps them.
+    for name in ("procs_live", "runs_slot", "runs_event", "runs_running", "runs_queued"):
+        cases[f"plain_{name}"] = sql.replace(f"CREATE UNIQUE INDEX IF NOT EXISTS ux_worker_{name}",
+                                             f"CREATE INDEX ux_worker_{name}")  # fmt: skip
+    for name in ("no_update", "no_delete"):
+        cases[f"idle_{name}"] = sql.replace(
+            f"tr_worker_revs_{name} BEFORE", f"tr_worker_revs_{name} AFTER"
+        )
+    for name, broken in cases.items():
+        assert broken != sql, name
+        path = tmp_path / f"{name}.db"
+        db = Database(path)
+        db.conn.executescript(read_schema_sql() + broken)
+        db.close()
+        app = GatewayApp(load_config_text(_minimal_yaml(f'database: {{path: "{path.as_posix()}"}}\n')))
+        try:
+            assert not app.db.safe_mode
+            store = WorkerStore(app.db)
+            assert store.problem is not None, name
+            for call in (store.workers, lambda: store.tx().__enter__()):
+                with pytest.raises(GatewayError) as ei:
+                    call()
+                assert ei.value.data["reason"] == "store_unavailable"
+        finally:
+            await app.stop(0.2)
+
+
+def test_worker_database_constraints(tmp_path: Path) -> None:
+    db = Database(tmp_path / "w.db")
+    try:
+        migrate(db, node_id="1")
+        store = WorkerStore(db)
+
+        def rejected(*rows: Any) -> bool:
+            try:
+                with store.tx() as tx:
+                    for row in rows:
+                        tx.insert(row)
+            except sqlite3.IntegrityError:
+                return True
+            return False
+
+        timed: dict[str, Any] = {"source": "TIMES", "slot_us": 100}
+        running: dict[str, Any] = {"state": "RUNNING", "proc_id": "p1"}
+        proc = WorkerProcRow(proc_id="p1", worker_id="w1", rev=1, start_reason="user", actor="op", started_us=1)
+        with store.tx() as tx:
+            tx.insert(WorkerRow(worker_id="w1", worker_id_norm="w1", current_rev=1, created_us=1, updated_us=1))
+            tx.insert(proc)
+            tx.insert(_run_row("running", **running))
+            tx.insert(_run_row("queued", state="QUEUED", request_id="req"))
+            tx.insert(_run_row("slot", **timed))
+            tx.insert(_run_row("event", source="EVENT", slot_us=100))
+            # Allowed next to them: another task or attempt, and an event at the time of a fixed 00:00.
+            tx.insert(_run_row("other-task", task="t2", **running))
+            tx.insert(_run_row("retry", attempt=2, **timed))
+        for what, row in (
+            ("second running", _run_row("x", state="CANCELLING", proc_id="p1")),
+            ("second queued", _run_row("x", state="QUEUED")),
+            ("same time by another rule", _run_row("x", source="EVERY", slot_us=100)),
+            ("second event of the day", _run_row("x", source="EVENT", slot_us=100)),
+            ("same request", _run_row("x", request_id="req")),
+            ("second live process", WorkerProcRow(
+                proc_id="p2", worker_id="w1", rev=1, start_reason="boot", actor="op", started_us=2)),
+            ("name differing in case", WorkerRow(
+                worker_id="W1", worker_id_norm="w1", current_rev=1, created_us=1, updated_us=1)),
+        ):  # fmt: skip
+            assert rejected(row), what
+        assert store.slot_recorded("w1", "t1", 100) and not store.slot_recorded("w1", "t2", 100)
+
+        # Late messages do not change what is already over.
+        with store.tx() as tx:
+            assert tx.update_run("running", expect=("RUNNING",), state="SUCCEEDED", finished_us=5)
+            assert not tx.update_run("running", expect=("RUNNING", "CANCELLING"), state="FAILED")
+            assert tx.update_proc("p1", exited_us=9, exit_code=0)
+            assert not tx.update_proc("p1", exit_code=1)
+        ended = store.run("running")
+        assert ended is not None and (ended.state, ended.finished_us) == ("SUCCEEDED", 5)
+        assert [r.run_id for r in store.open_runs()] == ["queued", "other-task"] and store.open_procs() == []
+
+        # Parameters: append-only, and the second of two editors is turned away.
+        with store.tx() as tx:
+            assert tx.save_rev("w1", base_rev=1, config_json='{"a":1}', actor="op", now_us=2) == 2
+            tx.insert(WorkerTaskRow(worker_id="w1", task="t1", config_json="{}", actor="op", updated_us=1))
+            assert tx.update_task("w1", "t1", base_version=1, enabled=True) == 2
+            tx.set_cursors("w1", "t1", [5, 6])
+        task = store.tasks("w1")[0]
+        assert (task.version, task.enabled, task.cursors_json) == (2, True, "[5, 6]")
+        for stale in (
+            lambda tx: tx.save_rev("w1", base_rev=1, config_json="{}", actor="op", now_us=3),
+            lambda tx: tx.update_task("w1", "t1", base_version=1, enabled=False),
+        ):
+            with pytest.raises(GatewayError) as ei, store.tx() as tx:
+                stale(tx)
+            assert ei.value.data["reason"] == "stale_rev"
+        for sql in (
+            "UPDATE worker_revs SET actor = 'x'",
+            "DELETE FROM worker_revs",
+            "INSERT OR REPLACE INTO worker_revs SELECT * FROM worker_revs",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                db.conn.execute(sql)
+        rev = store.rev("w1", 2)
+        assert rev is not None and rev.config_json == '{"a":1}'
+    finally:
+        db.close()
+
+
+def test_failed_worker_commit_rolls_back_with_its_audit_and_leaves_trading_writes_alone(tmp_path: Path) -> None:
+    db = Database(tmp_path / "w.db")
+    try:
+        migrate(db, node_id="1")
+        store = WorkerStore(db)
+
+        def write() -> None:
+            with store.tx() as tx:
+                tx.insert(WorkerRow(worker_id="w1", worker_id_norm="w1", current_rev=1, created_us=1, updated_us=1))
+                tx.audit(now_us=1, actor="op", action="WORKER_CREATE", target="w1", detail={"rev": 1})
+
+        def audits() -> int:
+            return int(db.conn.execute("SELECT count(*) FROM audit_log WHERE target = 'w1'").fetchone()[0])
+
+        store._inject_commit_error = sqlite3.OperationalError("disk I/O error")
+        with pytest.raises(sqlite3.OperationalError):
+            write()
+        assert store.workers() == [] and audits() == 0
+        assert not db.safe_mode and not db.in_tx
+        with UnitOfWork(db) as uow:
+            uow.execute("INSERT INTO meta(key, value) VALUES('still', 'works')")
+        write()
+        assert [w.worker_id for w in store.workers()] == ["w1"] and audits() == 1
+
+        db.enter_safe_mode("test")
+        with pytest.raises(GatewayError, match="SAFE_MODE"):
+            write()
+        assert len(store.workers()) == 1  # Reading goes on.
+    finally:
+        db.close()
