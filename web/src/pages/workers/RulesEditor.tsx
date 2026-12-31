@@ -7,7 +7,22 @@ import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
 import { Select } from "../../ui/Select";
 
-import { MAX_RULES, newRule, normalizeTime, type DateMode, type IntervalUnit, type RuleDraft } from "./ruleDraft";
+import {
+  addTime,
+  HOURS,
+  MAX_RULES,
+  MINUTES,
+  newRule,
+  nextTime,
+  nextWindow,
+  normalizeTime,
+  sameWindows,
+  splitTime,
+  type DateMode,
+  type IntervalUnit,
+  type RuleDraft,
+  type TimeWindow,
+} from "./ruleDraft";
 
 const KINDS = [
   { value: "times" as const, label: "定点" },
@@ -32,18 +47,77 @@ const DATE_MODES = [
 const WEEKDAYS = [..."一二三四五六日"].map((c, i) => ({ value: i + 1, label: `周${c}` }));
 const MONTH_DAYS = [...Array.from({ length: 31 }, (_, i) => ({ value: i + 1, label: String(i + 1) })), { value: -1, label: "月末" }];
 
-function TimeInput({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }): ReactNode {
+const TIME_PRESETS = [
+  { label: "盘前", time: "09:15" },
+  { label: "开盘", time: "09:30" },
+  { label: "午休", time: "11:35" },
+  { label: "尾盘", time: "14:55" },
+  { label: "盘后", time: "15:05" },
+  { label: "收盘巡检", time: "15:45" },
+];
+const WINDOW_PRESETS: readonly { label: string; title: string; windows: TimeWindow[] }[] = [
+  { label: "A 股交易时段", title: "09:30–11:30、13:00–15:00", windows: [["09:30", "11:30"], ["13:00", "15:00"]] },
+  { label: "盘中连续 09:30–15:00", title: "含午间休市", windows: [["09:30", "15:00"]] },
+  { label: "盘后 15:05–17:00", title: "收盘之后", windows: [["15:05", "17:00"]] },
+  { label: "全天", title: "清空时段", windows: [] },
+];
+
+const optionsOf = (values: readonly string[]): { value: string; label: string }[] =>
+  values.map((v) => ({ value: v, label: v }));
+const HOUR_OPTIONS = optionsOf(HOURS);
+const MINUTE_OPTIONS = optionsOf(MINUTES);
+const UNSET = { value: "", label: "--" };
+
+/** 24 小时制的「时 : 分」，不受浏览器语言影响。 */
+function TimeSelect({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }): ReactNode {
+  const [h, m] = splitTime(value);
+  const pick = (hour: string, minute: string): void => onChange(`${hour || "00"}:${minute || "00"}`);
   return (
-    <input
-      type="text"
-      className="mono wk-time"
-      aria-label={label}
-      placeholder="HH:MM"
-      maxLength={5}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      onBlur={() => onChange(normalizeTime(value))}
-    />
+    <span className="wk-clock mono" role="group" aria-label={label}>
+      <Select
+        ariaLabel={`${label} 时`}
+        options={h ? HOUR_OPTIONS : [UNSET, ...HOUR_OPTIONS]}
+        value={h}
+        onChange={(v) => pick(v, m)}
+      />
+      :
+      <Select
+        ariaLabel={`${label} 分`}
+        options={m ? MINUTE_OPTIONS : [UNSET, ...MINUTE_OPTIONS]}
+        value={m}
+        onChange={(v) => pick(h, v)}
+      />
+      {(!h || !m) && <span className="b10-hint warn">{value ? `「${value}」无效，请重新选择` : "请选择"}</span>}
+    </span>
+  );
+}
+
+function Presets({
+  label,
+  items,
+}: {
+  label: string;
+  items: readonly { text: string; title: string; on: boolean; apply: () => void }[];
+}): ReactNode {
+  return (
+    <div className="wk-days" role="group" aria-label={label}>
+      <span className="b10-hint">{label}</span>
+      {items.map((p) => (
+        <button
+          key={p.text}
+          type="button"
+          title={p.title}
+          // 不用 disabled，否则点击后会丢失键盘焦点
+          aria-disabled={p.on || undefined}
+          className={p.on ? "active" : undefined}
+          onClick={() => {
+            if (!p.on) p.apply();
+          }}
+        >
+          {p.text}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -114,28 +188,42 @@ function RuleRow({
     <fieldset className="b10-section wk-rule" aria-label={`第 ${index + 1} 条规则`}>
       {head}
       {rule.kind === "times" ? (
-        <div className="b10-actions">
-          {rule.times.map((t, i) => (
-            <span key={i} className="wk-item">
-              <TimeInput
-                label={`规则 ${index + 1} 时刻 ${i + 1}`}
-                value={t}
-                onChange={(v) => set({ times: rule.times.map((x, j) => (j === i ? v : x)) })}
-              />
-              <button
-                type="button"
-                className="b10-tag-remove"
-                aria-label={`删除时刻 ${t || i + 1}`}
-                onClick={() => set({ times: rule.times.filter((_, j) => j !== i) })}
-              >
-                ×
-              </button>
-            </span>
-          ))}
-          <Button size="sm" onClick={() => set({ times: [...rule.times, ""] })}>
-            + 时刻
-          </Button>
-        </div>
+        <>
+          <div className="b10-actions">
+            {rule.times.map((t, i) => (
+              <span key={i} className="wk-item">
+                <TimeSelect
+                  label={`规则 ${index + 1} 时刻 ${i + 1}`}
+                  value={t}
+                  onChange={(v) => set({ times: rule.times.map((x, j) => (j === i ? v : x)) })}
+                />
+                <button
+                  type="button"
+                  className="b10-tag-remove"
+                  aria-label={`删除时刻 ${t || i + 1}`}
+                  onClick={() => set({ times: rule.times.filter((_, j) => j !== i) })}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <Button size="sm" onClick={() => set({ times: [...rule.times, nextTime(rule.times)] })}>
+              + 时刻
+            </Button>
+          </div>
+          <Presets
+            label="快捷添加"
+            items={TIME_PRESETS.map(({ label, time }) => {
+              const on = rule.times.some((t) => normalizeTime(t) === time);
+              return {
+                text: `${label} ${time}`,
+                title: on ? "已添加" : `添加 ${time}`,
+                on,
+                apply: () => set({ times: addTime(rule.times, time) }),
+              };
+            })}
+          />
+        </>
       ) : (
         <>
           <div className="b10-actions">
@@ -159,9 +247,9 @@ function RuleRow({
           <div className="b10-actions">
             {rule.windows.map(([a, b], i) => (
               <span key={i} className="wk-item">
-                <TimeInput label={`规则 ${index + 1} 时段 ${i + 1} 开始`} value={a} onChange={(v) => setWindow(i, 0, v)} />
+                <TimeSelect label={`规则 ${index + 1} 时段 ${i + 1} 开始`} value={a} onChange={(v) => setWindow(i, 0, v)} />
                 –
-                <TimeInput label={`规则 ${index + 1} 时段 ${i + 1} 结束`} value={b} onChange={(v) => setWindow(i, 1, v)} />
+                <TimeSelect label={`规则 ${index + 1} 时段 ${i + 1} 结束`} value={b} onChange={(v) => setWindow(i, 1, v)} />
                 <button
                   type="button"
                   className="b10-tag-remove"
@@ -172,10 +260,19 @@ function RuleRow({
                 </button>
               </span>
             ))}
-            <Button size="sm" onClick={() => set({ windows: [...rule.windows, ["", ""]] })}>
+            <Button size="sm" onClick={() => set({ windows: [...rule.windows, nextWindow(rule.windows)] })}>
               + 时段
             </Button>
           </div>
+          <Presets
+            label="时段设为"
+            items={WINDOW_PRESETS.map((p) => ({
+              text: p.label,
+              title: p.title,
+              on: sameWindows(rule.windows, p.windows),
+              apply: () => set({ windows: p.windows }),
+            }))}
+          />
         </>
       )}
       <div className="b10-actions">
