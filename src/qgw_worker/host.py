@@ -58,6 +58,8 @@ from qgw_worker.api import (
     Worker,
     WorkerContext,
 )
+from qgw_worker.gateway import SdkGateway
+from qgw_worker.meminfo import rss_bytes
 
 EXIT_OK = 0
 EXIT_CRASH = 1
@@ -540,8 +542,9 @@ class WorkerHost:
             self._spec.cls.Params, cfg.params, env_names=cfg.env_passthrough, environ=os.environ
         )
         state_dir = Path(cfg.state_dir)
+        self._reader = SdkGateway(cfg.gateway) if cfg.gateway is not None else None
         self._worker = self._spec.cls(
-            WorkerContext(self.worker_id, params, self._log, state_dir, self._report_health, cfg.gateway)
+            WorkerContext(self.worker_id, params, self._log, state_dir, self._report_health, cfg.gateway, self._reader)
         )
         # One spare thread, so a plain teardown() still runs when every task thread is stuck.
         self._pool = ThreadPoolExecutor(self._spec.cls.max_parallel + 1, thread_name_prefix="qgw-task")
@@ -632,7 +635,9 @@ class WorkerHost:
                     self._loop.call_soon_threadsafe(self._on_ping)
             if now >= next_hb:
                 next_hb = now + interval
-                self._send("hb", lag_ms=int(lag * 1000), runs=list(self._active))
+                # Reported from here because on Windows the process the gateway started may only be a launcher.
+                rss = rss_bytes(os.getpid())
+                self._send("hb", lag_ms=int(lag * 1000), runs=list(self._active), rss_bytes=rss)
 
     def _on_ping(self) -> None:
         self._last_loop = time.monotonic()
@@ -666,7 +671,7 @@ class WorkerHost:
         self._drain_inbox()
         stopping: asyncio.Future[Any] = asyncio.ensure_future(self._stop.wait())
 
-        setup: asyncio.Future[Any] = self._call(self._worker.setup)
+        setup: asyncio.Future[Any] = self._loop.create_task(self._set_up())
         await asyncio.wait({setup, stopping}, return_when=asyncio.FIRST_COMPLETED)
         if not setup.done():
             setup.cancel()
@@ -698,6 +703,13 @@ class WorkerHost:
                 self._request_stop("serve ended")
         return code if await self._shut_down(serve) else EXIT_CRASH
 
+    async def _set_up(self) -> _Outcome:
+        if self._reader is not None:
+            connected = await _call_async(self._reader.connect)
+            if connected.exc is not None:
+                return connected
+        return await self._call(self._worker.setup)
+
     def _succeeded(self, done: asyncio.Future[_Outcome], what: str) -> bool:
         exc = asyncio.CancelledError() if done.cancelled() else done.result().exc
         if exc is None:
@@ -727,6 +739,8 @@ class WorkerHost:
         if not teardown.done():
             self._log.emit("ERROR", "stop", "teardown did not finish in time")
             return False
+        if self._reader is not None:
+            await asyncio.wait({asyncio.ensure_future(_call_async(self._reader.close))}, timeout=1.0)
         return self._succeeded(teardown, "teardown") and clean
 
     # ------------------------------------------------------------------ Runs

@@ -78,6 +78,7 @@ function worker(over: Partial<WorkerView> = {}, task: Partial<WorkerTaskView> = 
     detail: null,
     proc_id: "p1",
     pid: 42,
+    rss_bytes: 50.25 * 1024 * 1024,
     started_us: NOW - 60e6,
     ready_us: NOW - 59e6,
     restart_in_s: null,
@@ -87,6 +88,7 @@ function worker(over: Partial<WorkerView> = {}, task: Partial<WorkerTaskView> = 
     entry: "workers.demo:Demo",
     params: {},
     env_passthrough: [],
+    gateway_access: null,
     current_rev: 1,
     effective_rev: 1,
     unapplied_changes: false,
@@ -188,6 +190,23 @@ describe("后台服务的刷新与列表", () => {
     expect(text(dom)).toContain("正在等待交易日历确认 14:59:00，最晚到 15:09:00");
     expect(text(dom)).toContain("2027 年没有配置休市日");
     await dom.unmount();
+  });
+
+  it("列表与详情显示声明的访问范围与内存；没有进程时不显示内存", async () => {
+    const access = { accounts: ["credit_a", "credit_b"], allow_download: true };
+    const list = vi.spyOn(workersApi, "list");
+    for (const path of ["/workers", "/workers/w1"]) {
+      list.mockResolvedValue(resp(worker({ gateway_access: access })));
+      let dom = await open(path);
+      expect(text(dom)).toContain("只读访问 credit_a、credit_b，可下载历史数据");
+      expect(text(dom)).toContain("内存 50.3 MB");
+      await dom.unmount();
+      list.mockResolvedValue(resp(worker({ state: "STOPPED", proc_id: null, pid: null, started_us: null, rss_bytes: null })));
+      dom = await open(path);
+      expect(text(dom)).toContain("不访问网关数据");
+      expect(text(dom)).not.toContain("MB");
+      await dom.unmount();
+    }
   });
 
   it("没有进程时只提供启动，不提供重启与强制终止；未收录的原因显示原始代码", () => {

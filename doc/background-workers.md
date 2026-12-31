@@ -2,7 +2,7 @@
 
 后台服务是由网关拉起的常驻进程，用来做数据同步、报表、备份这类**不交易**的工作。代码放在仓库的 `workers/`，每个文件可以有一个或多个服务。服务与网关使用同一系统用户，独立进程只隔离故障，不是安全沙箱，合入前须经代码审查。
 
-第 1～5 节面向编写服务的人，第 6～10 节说明网关如何运行服务，第 11 节是页面与接口。
+第 1～5 节面向编写服务的人，第 6～10 节说明网关如何运行服务，第 11 节是页面与接口，第 12 节介绍内置服务，第 13 节是升级前的检查。
 
 ## 1. 编写服务
 
@@ -67,6 +67,7 @@ class DailyReport(Worker):
 - `times("09:00", "15:10")`：一天中的多个时刻。
 - `every(300, windows=["09:30-11:30"])`：每 300 秒，从时段起点推算，两端都包含；省略时段表示全天。
 - 两者都可加 `days="trading"`（仅交易日）或 `"closed"`（仅休市日），以及 `weekdays=[1, 5]` 或 `month_days=[1, -1]`，后两者不能同时使用。
+- `after_eod()`：交易日的日终对账完成，且至少一个账户对账成功后触发，每天最多一次。`run.slot` 为当天零点，`run.failed_accounts` 是没有对账成功的账户，由任务决定如何处理。全部账户失败、当天是否开市未知，或网关在对账时间之后才启动而没有执行对账时，不触发。
 
 ### `run.slot`：该处理哪一天的数据
 
@@ -79,6 +80,57 @@ class DailyReport(Worker):
 - 服务参数继承 `Params`，赋给类属性 `Params`；任务参数写在 `@task(params=...)`，通过 `run.params` 读取。标题和取值范围用 `msgspec.Meta` 声明。
 - 密钥字段的类型写 `SecretRef`，只能放在参数的顶层，配置时只能填 `${ENV:名称}`。变量值须不少于 8 个字符，否则拒绝启动。
 - 日志和上报内容会遮盖传入的环境变量值，但**少于 8 个字符的值不遮盖**，因此不要用短密钥。
+
+### 读取网关数据
+
+服务可以只读访问网关的账户、行情与历史数据，**永远不能交易**。在参数类中加入 `gateway_access` 字段，用户在页面上填写账户后生效：
+
+```python
+# workers/holdings_demo.py
+"""示例：收盘后统计持仓市值。"""
+
+from qgw_worker.api import GatewayAccess, GatewayQueryError, Params, Result, Run, Worker, after_eod, task
+
+
+class HoldingsParams(Params):
+    gateway_access: GatewayAccess
+
+
+class Holdings(Worker):
+    """持仓市值"""
+
+    Params = HoldingsParams
+    params: HoldingsParams
+
+    @task(title="统计市值", triggers=[after_eod()])
+    async def total(self, run: Run) -> Result:
+        values = {}
+        for account in self.gateway.accounts:
+            try:
+                positions = await self.gateway.get_positions(account)
+            except GatewayQueryError as exc:
+                self.log.error("查询失败", account=account, error=str(exc))
+                continue
+            values[account] = sum(p.market_value or 0 for p in positions)
+        return Result(f"统计了 {len(values)} 个账户", values, ok=len(values) == len(self.gateway.accounts))
+```
+
+| `self.gateway` 的方法 | 返回 |
+|---|---|
+| `get_account_status()` | 各账户的类型与是否就绪 |
+| `get_asset(账户)` | 资产；信用账户另有净资产、总负债与维持担保比 |
+| `get_positions(账户)` | 持仓 |
+| `get_debts(账户)` | 信用账户的未了结合约；普通账户返回空列表 |
+| `get_market_data(代码, 周期, ...)` | 历史 K 线，按起止时间或最近 `count` 根，一次至多 50 个代码 |
+| `download_history(...)`、`download_status(任务号)` | 下载历史数据及其进度，须允许下载 |
+
+- 都是 `async` 方法，只能在 `async def` 中使用。金额单位为元，比率为小数。券商没有给出的值为 `None`，不要当作 0。
+- 连接在 `setup()` 之前建立，10 秒内连不上则进程退出并由网关稍后重启。之后断线会自动重连。查询失败抛出 `GatewayQueryError`，`code` 与 `reason` 说明原因。
+- **可下单时段内不能查询 K 线、下载数据或查询板块**，返回 `E_FORBIDDEN`，`reason` 为 `market_hours`，避免占用下单线程。当天是否开市未知时按开市处理。时段取自 `calendar.order_windows`；资产、持仓、合约与下载进度不受限制。
+- 只能读取声明的账户，在这些账户内可以看到全部策略的委托与成交。`accounts` 中有未配置的账户、写了 `can_trade` 等其他字段，保存时返回 `422`。
+- 网关只看页面上保存的参数，不看代码中的默认值；没有填写时，使用 `self.gateway` 会抛出 `RuntimeError`。
+
+身份名为 `wk_<服务标识>`，口令每次启动重新生成，进程结束即失效，只经标准输入传给服务。它只能在本机使用：网关须有回环 `tcp://`、`unix://` 或 `npipe://` 北向监听，否则服务为 `FAILED`（`no_local_northbound`）；`ws://` 不算，因为经反向代理的连接看起来也来自本机。名称与已有策略相同时，服务同样为 `FAILED`（`identity_conflict`）。
 
 ### 日志
 
@@ -157,7 +209,7 @@ echo '{"entry": "workers.report_demo:DailyReport", "params": {"keep": 7}}' | uv 
 
 每个任务最多一个在执行、一个在等待：
 
-| 到点时的情况 | 定点 | 周期 | 立即运行 |
+| 到点时的情况 | 定点、日终对账后 | 周期 | 立即运行 |
 |---|---|---|---|
 | 上次还在执行 | 等待，直到上次结束或超过启动截止时间 | 跳过 | 拒绝 |
 | 已有等待项 | 取代它 | 跳过 | 拒绝 |
@@ -230,7 +282,7 @@ calendar:
 
 服务只得到固定的基础环境变量，加上参数中引用或 `env_passthrough` 列出、且在 `env_allowlist` 中的变量。网关的令牌与口令不会传入。
 
-日志按服务分目录，日期按网关时区划分。查看时再遮盖一次：先遮盖网关自身的口令，再遮盖传给该服务的变量值。每个服务的遮盖集合互相独立，因此 `DEBUG=1` 之类的短值不会影响其他日志。
+日志按服务分目录，日期按网关时区划分。查看时再遮盖一次：先遮盖网关自身的口令，再遮盖传给该服务的变量值。每个服务的遮盖集合互相独立，因此 `DEBUG=1` 之类的短值不会影响其他日志。连接网关的口令及其派生形式，在网关与服务两侧都会遮盖。
 
 ## 10. 告警
 
@@ -272,6 +324,8 @@ calendar:
 
 「强制终止」只在停止过程中出现。新建的服务是停止状态，任务全部停用。归档后不能再启动，标识也不能再次使用，历史与日志仍可查看。
 
+**访问范围与内存**：列表与详情都显示参数中声明的账户和是否可下载历史数据，没有声明则显示「不访问网关数据」。修改后须重启服务才生效。内存是服务进程自身的常驻内存（Windows 上为工作集），随心跳每 5 秒更新，不含它启动的子进程；没有进程或读取不到时不显示。接口字段为 `gateway_access` 与 `rss_bytes`。
+
 编辑规则时，预览中的次数与时刻由网关计算，与实际触发是同一套算法。标为「待确认」的时刻取决于当天是否开市。
 
 ### 接口
@@ -307,3 +361,39 @@ calendar:
 - **翻页**：把返回的 `next_before` 作为下一页的 `before`，为 `null` 表示没有更早的记录。翻页期间产生的新记录不影响后面的页。
 - **实时日志**：全部服务最多 4 路，每个服务最多 2 路，与策略日志分别计数。网关停止时流以 `end` 事件结束；按 `run_id` 跟随时，该次运行结束且日志发完后结束。
 - **审计**：每项修改写入 `audit_log`，动作以 `WORKER_` 开头；参数与任务的修改包含前后内容。密钥只以 `${ENV:名称}` 出现。
+
+## 12. 内置服务
+
+### 策略状态库备份（`workers.maintenance:StateBackup`）
+
+定时备份策略的 `state.db`。参数为策略标识、`strategy_runner.state_root`、备份目录与保留份数，默认建议每天 16:30 执行。恢复步骤见 [strategy-runtime.md](strategy-runtime.md) §4.3。
+
+### 信用账户高利率合约巡检（`workers.credit_rate_watch:CreditRateWatch`）
+
+逐个查询信用账户的未了结合约，年利率**严格高于**阈值的逐笔通知。**通知系统尚未接入，目前以 WARNING 日志代替**，日志以「[通知占位，待接入通知系统]」开头，含账户、合约编号、证券、年利率、未还本金与未还利息。
+
+| 参数 | 说明 |
+|---|---|
+| `gateway_access.accounts` | 要巡检的信用账户 |
+| `gateway_access.allow_download` | 不需要，保持关闭 |
+| `min_year_rate` | 年利率阈值，小数，0～1，默认 `0.05`（5%） |
+
+使用步骤：在 `/workers` 新建服务并选择该入口，填写账户，启动；再编辑任务「检查合约年利率」，确认触发规则并启用。默认建议为交易日 15:45，可以改成多个定点、周期或日终对账后。该查询不受可下单时段限制。
+
+- 运行结果的数据含 `accounts_checked`、`total_compacts`、`high_rate_count`、`high_rate_compacts`（至多列出 40 笔，日志中是全部）、`unknown_rate_count` 与 `failed_accounts`。
+- 某个账户查询失败或不是信用账户时，其余账户照常检查，本次运行记为失败。
+- 券商没有给出年利率，或给出的值不在 0～1 之间时，不通知，但计入 `unknown_rate_count` 并写一条警告。
+- 网关把年利率四舍五入到 0.01%，因此实际为 5.004% 的合约按 5.00% 处理，不会通知。
+- 每次运行都会通知全部符合条件的合约，不记录哪些已经通知过。
+
+## 13. 升级前检查 `wk_` 策略
+
+`wk_`（不区分大小写）现在保留给后台服务，不能再新建以它开头的策略。
+
+- **数据库中已有的 `wk_` 策略**照常启动、连接与编辑，不受后台服务的限制。只是同名的后台服务不能访问网关，例如有策略 `wk_sync` 时的服务 `sync`，已归档的策略也算。可用下面的语句检查：
+
+  ```sql
+  SELECT sid, state FROM strategy_configs WHERE sid_norm LIKE 'wk\_%' ESCAPE '\';
+  ```
+
+- **`gateway.yaml` 中仍写着 `strategies.wk_*`**：如果这份内容还没有导入过数据库，新版本会拒绝启动。升级前先用旧版本启动一次完成导入，或改名。已经导入过且内容未变的不再校验，建议直接从 YAML 中删除。

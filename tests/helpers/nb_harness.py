@@ -271,6 +271,7 @@ class NbHarness:
     def admit_worker(self, worker_id: str = "sync", **access: Any) -> GatewayLogin:
         """What the gateway does when it starts a process whose parameters contain ``gateway_access``."""
         ids = self.svc.worker_identities
+        self.svc.spm.bind_nb_url_provider(self.url)  # as the entry points do, once the port is known
         granted = ids.parse_access({"gateway_access": {"accounts": [STOCK], **access}})
         assert granted is not None
         login = ids.prepare(worker_id, granted)

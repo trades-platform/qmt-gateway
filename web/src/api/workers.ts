@@ -90,6 +90,8 @@ export interface WorkerView {
   detail: string | null;
   proc_id: string | null;
   pid: number | null;
+  /** 服务进程自身的常驻内存，随心跳更新；没有进程或读不到时为 null */
+  rss_bytes: number | null;
   started_us: number | null;
   ready_us: number | null;
   restart_in_s: number | null;
@@ -99,6 +101,8 @@ export interface WorkerView {
   entry: string;
   params: Record<string, unknown>;
   env_passthrough: string[];
+  /** 参数中声明的只读访问范围；null 表示不访问网关数据 */
+  gateway_access: { accounts: string[]; allow_download: boolean } | null;
   current_rev: number;
   effective_rev: number | null;
   unapplied_changes: boolean;

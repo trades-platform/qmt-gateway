@@ -30,6 +30,7 @@ import pytest
 from qgw_strategy.logsink import ProcessLock, derived_key_forms
 from qgw_strategy.statedb import StateDb
 from qgw_worker.api import every, times
+from qgw_worker.meminfo import rss_bytes
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import GatewayConfig, load_config_text, resolve_worker_runner
@@ -54,7 +55,7 @@ FAKE_FINISHED = json.dumps({"type": "finished", "run_id": "r1", "status": "succe
 TICKER = "import sys,time\nwhile True:\n    open(sys.argv[1],'a').write('.')\n    time.sleep(0.05)\n"
 
 DEMO = '''
-import asyncio, hashlib, hmac, os, subprocess, sys, time
+import asyncio, os, subprocess, sys, time
 from pathlib import Path
 from qgw_worker.api import GatewayAccess, Params, Result, SecretRef, Worker, after_eod, every, task, times
 
@@ -141,13 +142,11 @@ class Demo(Worker):
         return 5
 
     @task(triggers=[after_eod()])
-    async def leak(self, run):
-        login = self._ctx.gateway
-        assert login.secret not in repr(login) and login.secret not in repr(os.environ)
-        print("secret", login.secret, hashlib.sha256(login.secret.encode()).hexdigest())
-        print("key", hmac.new(login.secret.encode(), b"qgw-nb/1 key", "sha256").hexdigest())
-        self.log.warning("again", secret=login.secret)
-        return Result("sent " + login.secret, {"failed": run.failed_accounts, "url": login.url})
+    async def settle(self, run):
+        try:
+            self.gateway
+        except RuntimeError as exc:
+            return Result(str(exc), {"failed": run.failed_accounts})
 
     @task
     async def bad_data(self, run):
@@ -347,24 +346,27 @@ def test_output_of_service_and_children_stays_out_of_the_control_pipe(start: Cal
     assert SECRET not in json.dumps(logs)
 
 
-def test_gateway_secret_reaches_the_service_but_no_log_and_no_message(start: Callable[..., Host]) -> None:
-    secret = "Wk_secret-0123456789abcdefghijklmnopqrstuvwxyzABCD"
-    login = {"url": "tcp://127.0.0.1:7201", "gateway_id": "g", "strategy_id": "wk_w1", "secret": secret,
-             "accounts": ["acc"]}  # fmt: skip
-    host = start(params={"gateway_access": {"accounts": ["acc"]}}, gateway=login)
-    [leak] = [t for t in host.wait("ready")["tasks"] if t["name"] == "leak"]
-    assert leak["triggers"] == [{"kind": "eod"}]
-    host.start_run("leak", source="EVENT", slot_us=1_798_646_400_000_000, failed_accounts=["off"])
+def test_run_after_the_reconciliation_is_told_the_failed_accounts(start: Callable[..., Host]) -> None:
+    host = start()
+    [settle] = [t for t in host.wait("ready")["tasks"] if t["name"] == "settle"]
+    assert settle["triggers"] == [{"kind": "eod"}]
+    host.start_run("settle", source="EVENT", slot_us=1_798_646_400_000_000, failed_accounts=["off"])
     done = host.wait("finished")
-    assert (done["status"], done["summary"]) == ("succeeded", "sent ***")
-    assert done["data"] == {"failed": ["off"], "url": login["url"]}
-    host.send({"type": "stop"})
-    assert host.exit_code() == 0
-    printed = [r["msg"] for r in host.logs() if r["ev"] == "print" and r.get("run_id") == "leak"]
-    assert printed == [f"secret *** {hashlib.sha256(secret.encode()).hexdigest()}", "key ***"]
-    written = json.dumps(host.logs()) + json.dumps(host.seen) + host.stderr_path.read_text(encoding="utf-8")
-    for form in (secret, *derived_key_forms(secret)):
-        assert form not in written
+    assert (done["status"], done["data"]) == ("succeeded", {"failed": ["off"]})
+    assert "gateway_access" in done["summary"]  # Without it there is no connection to use.
+
+
+def test_memory_of_a_process_is_read_or_unknown(start: Callable[..., Host]) -> None:
+    host = start()
+    assert host.wait("hb")["rss_bytes"] > 1_000_000
+    child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+    try:
+        assert (rss_bytes(child.pid) or 0) > 100_000
+    finally:
+        child.kill()
+        child.communicate()
+    for pid in (2**31 - 1, 2**70):
+        assert rss_bytes(pid) is None
 
 
 def test_parallel_runs_keep_their_own_log_lines(start: Callable[..., Host]) -> None:
@@ -640,6 +642,8 @@ def test_describe_lists_good_entries_next_to_broken_files_and_doc_examples(tmp_p
 
     _code, shipped = _cli(REPO_ROOT, "describe")
     assert shipped["errors"] == {} and "workers.maintenance:StateBackup" in shipped["entries"]
+    [watch] = shipped["entries"]["workers.credit_rate_watch:CreditRateWatch"]["tasks"]
+    assert (watch["name"], watch["triggers"][0]["times"]) == ("check", ["15:45"])
 
 
 def test_check_names_the_offending_field_without_needing_secrets(tmp_path: Path) -> None:
@@ -649,6 +653,14 @@ def test_check_names_the_offending_field_without_needing_secrets(tmp_path: Path)
     (workers / "demo.py").write_text(DEMO, encoding="utf-8")
     good = {"entry": "workers.demo:Demo", "params": {"token": "${ENV:FEED_TOKEN}"}, "env_passthrough": ["FEED_TOKEN"]}
     assert _cli(tmp_path, "check", stdin=json.dumps(good | {"tasks": {"deaf": {"secs": 1.5}}})) == (0, {"ok": True})
+    access = {"gateway_access": {"accounts": ["a"]}}
+    for params, field in (
+        (access, None),
+        (access | {"min_year_rate": 5}, "params.min_year_rate"),
+        ({}, "params.gateway_access"),
+    ):
+        request = {"entry": "workers.credit_rate_watch:CreditRateWatch", "params": params}
+        assert _cli(REPO_ROOT, "check", stdin=json.dumps(request))[1].get("field") == field, params
     for change, field in (
         ({"entry": "os:system"}, "entry"),
         ({"params": {"keep": "abc"}}, "params.keep"),
@@ -1476,8 +1488,8 @@ def test_both_entry_points_run_workers_and_recover_from_being_killed(tmp_path: P
 
 
 CONNECTED = '''
-from qgw_worker.api import GatewayAccess, Params, Worker
-from qmt_gateway.sdk import GatewayClient
+import hashlib, hmac, os, subprocess, sys
+from qgw_worker.api import GatewayAccess, Params, Result, Worker, task
 
 class ReaderParams(Params):
     gateway_access: GatewayAccess | None = None
@@ -1486,14 +1498,19 @@ class Reader(Worker):
     Params = ReaderParams
 
     async def setup(self):
-        login = self._ctx.gateway
-        self.client = GatewayClient(login.url, login.strategy_id, login.secret, accounts=login.accounts)
-        await self.client.start()
-        await self.client.wait_ready(timeout=10)
-        self.log.info("orders", n=len((await self.client.query_orders()).orders), secret=login.secret)
+        self.log.info("accounts", types=[a.account_type for a in await self.gateway.get_account_status()])
 
-    async def teardown(self):
-        await self.client.close()
+    @task
+    async def leak(self, run):
+        login = self._ctx.gateway
+        assert login.secret not in repr(login)
+        child = "import os; print(sorted(os.environ.items()))"
+        seen = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, check=True).stdout
+        assert login.secret not in seen and login.secret not in repr(os.environ)
+        print("secret", login.secret, hashlib.sha256(login.secret.encode()).hexdigest())
+        print("key", hmac.new(login.secret.encode(), b"qgw-nb/1 key", "sha256").hexdigest())
+        self.log.warning("again", secret=login.secret)
+        return Result("sent " + login.secret)
 '''
 
 
@@ -1522,17 +1539,35 @@ async def test_service_connects_over_loopback_and_again_after_a_crash(tmp_path: 
                     assert view.state != "FAILED", view
                     await asyncio.sleep(0.02)
             session = nb.hub.active["wk_reader"]
+            secret = svc.worker_identities._logins["wk_reader"].secret
+            run_id = svc.workers.run_now("reader", "leak", actor="op").run.run_id
+            async with asyncio.timeout(20):
+                while (run := svc.workers.run_view(run_id).run).finished_us is None:
+                    await asyncio.sleep(0.02)
+            assert run.state == "SUCCEEDED" and json.loads(run.result_json or "")["summary"] == "sent ***"
+            files = [f for f in (tmp_path / "worker_logs").rglob("*") if f.is_file()]
+            written = "".join(f.read_text(encoding="utf-8") for f in files)
+            assert f"secret *** {hashlib.sha256(secret.encode()).hexdigest()}" in written and "key ***" in written
+            for form in (secret, *derived_key_forms(secret)):
+                assert form not in written
+            async with asyncio.timeout(10):
+                while (view := svc.workers.view("reader")).rss_bytes is None:
+                    await asyncio.sleep(0.02)
+            shown = view.to_dict()
+            assert shown["gateway_access"] == {"accounts": ("a",), "allow_download": False}
+            assert shown["rss_bytes"] > 1_000_000
             sessions.append(session.session_id)
             _end_process(view)
             async with asyncio.timeout(10):
-                while svc.workers.view("reader").state == "RUNNING":
+                while (gone := svc.workers.view("reader")).state == "RUNNING":
                     await asyncio.sleep(0.02)
+            assert gone.rss_bytes is None
             assert "wk_reader" not in nb.hub.active
         assert sessions[0] != sessions[1]
         codes = {a.code for a in svc._app.alerts.recent(100)}
         assert "WORKER_CRASHED" in codes and not {c for c in codes if c.startswith("STRATEGY_")}
         page = (await svc.workers.logs.read_logs("reader", limit=500)).to_dict()
-        assert [item["secret"] for item in page["items"] if item["msg"] == "orders"] == ["***", "***"]
+        assert [item["types"] for item in page["items"] if item["msg"] == "accounts"] == [["STOCK"], ["STOCK"]]
     finally:
         if nb is not None:
             await nb.stop()

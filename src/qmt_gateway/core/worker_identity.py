@@ -55,6 +55,14 @@ class GatewayLogin(msgspec.Struct, frozen=True, kw_only=True):
         return [self.secret, *derived_key_forms(self.secret)]
 
 
+def declared_access(params: Mapping[str, Any]) -> GatewayAccess | None:
+    """What the parameters ask for, whether or not it can be granted; for display."""
+    try:
+        return msgspec.convert(params.get(ACCESS_PARAM), GatewayAccess | None)
+    except msgspec.ValidationError:
+        return None
+
+
 class IdentityRefused(Exception):
     """The service must not start; ``reason`` is shown to the user."""
 
@@ -187,4 +195,4 @@ class WorkerIdentities:
             self._on_revoked.remove(callback)
 
 
-__all__ = ["ACCESS_PARAM", "GatewayAccess", "GatewayLogin", "IdentityRefused", "WorkerIdentities"]
+__all__ = ["ACCESS_PARAM", "GatewayAccess", "GatewayLogin", "IdentityRefused", "WorkerIdentities", "declared_access"]
