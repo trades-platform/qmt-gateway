@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import pytest
 
 from qgw_worker import api
@@ -16,7 +17,7 @@ from qgw_worker.gateway import SdkGateway
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript
 from tests.helpers.scripted_agent import TOK_A, TOK_B
-from workers.credit_rate_watch import MAX_LISTED, CreditRateWatch, WatchParams
+from workers.credit_rate_watch import MAX_LISTED, CreditAccess, CreditRateWatch, WatchParams
 
 OFFLINE = "gj_credit_01"
 AGENTS = {
@@ -84,8 +85,16 @@ async def _reader(tmp: Path, *accounts: str, debts: list[dict[str, Any]] | None 
 
 def _watch(tmp: Path, reader: api.GatewayReader, *accounts: str, **params: Any) -> tuple[CreditRateWatch, Log]:
     log = Log()
-    parsed = WatchParams(gateway_access=api.GatewayAccess(accounts=accounts), **params)
+    parsed = WatchParams(gateway_access=CreditAccess(accounts=accounts), **params)
     return CreditRateWatch(api.WorkerContext("rates", parsed, log, tmp, lambda _p: None, reader=reader)), log
+
+
+def test_credit_watch_narrows_the_form_but_still_accepts_saved_parameters() -> None:
+    props = msgspec.json.schema(WatchParams)["$defs"]["CreditAccess"]["properties"]
+    assert (props["accounts"]["x-qgw-widget"], props["accounts"]["x-qgw-account-type"]) == ("account-list", "CREDIT")
+    assert props["allow_download"]["const"] is False
+    saved = {"gateway_access": {"accounts": [CREDIT], "allow_download": True}}
+    assert msgspec.convert(saved, WatchParams).gateway_access.accounts == (CREDIT,)
 
 
 async def test_reads_accounts_and_history_after_the_close(tmp_path: Path) -> None:

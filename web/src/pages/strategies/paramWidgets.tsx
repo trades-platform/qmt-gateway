@@ -3,6 +3,7 @@
 import { useEffect, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 
 import type { ParamsFieldSchema } from "../../api/strategies";
+import type { AccountView } from "../../api/types";
 import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
 import { Tag } from "../../ui/Tag";
@@ -32,6 +33,8 @@ export interface ParamWidgetProps {
   allowedAccounts: readonly string[];
   /** 可供选择的未分配持仓；没有启用分账的账户时为空 */
   heldSymbols: readonly HeldSymbol[];
+  /** `allowedAccounts` 中账户的名称与类型；没有时只显示标识 */
+  accountInfos: readonly AccountView[];
 }
 
 interface ParamWidget {
@@ -52,6 +55,10 @@ export const WIDGET_REGISTRY: Readonly<Record<string, ParamWidget>> = {
   segmented: { supports: hasEnum, render: (p) => <ChoiceInput {...p} style="segmented" /> },
   select: { supports: hasEnum, render: (p) => <ChoiceInput {...p} style="select" /> },
   account: { supports: isString, render: (p) => <AccountSelect {...p} /> },
+  "account-list": {
+    supports: (b) => b.type === "array" && b.items?.type === "string",
+    render: (p) => <AccountListSelect {...p} />,
+  },
 };
 
 export function findWidget(key: string, base: ParamsFieldSchema): ParamWidget | null {
@@ -167,6 +174,89 @@ function AccountSelect({ label, base, value, onChange, allowedAccounts }: ParamW
         </option>
       ))}
     </select>
+  );
+}
+
+const ACCOUNT_TYPE_TEXT = { CREDIT: "信用账户", STOCK: "普通账户" } as const;
+
+/** 从网关账户中选择添加；已选但不在列表中的账户保留，由用户决定是否移除。 */
+function AccountListSelect({
+  label,
+  base,
+  value,
+  onChange,
+  invalidItems,
+  allowedAccounts,
+  accountInfos,
+}: ParamWidgetProps): ReactNode {
+  const selected = Array.isArray(value) ? value.map(String) : [];
+  const onlyType = base["x-qgw-account-type"];
+  const infoOf = new Map(accountInfos.map((a) => [a.account_id, a]));
+  const fits = (id: string): boolean => !onlyType || (infoOf.get(id)?.account_type ?? onlyType) === onlyType;
+  const usable = allowedAccounts.filter(fits);
+  const rest = usable.filter((id) => !selected.includes(id));
+
+  const describe = (id: string): string => {
+    const info = infoOf.get(id);
+    return info ? `${id} · ${info.broker_account_mask} · ${ACCOUNT_TYPE_TEXT[info.account_type]}（${info.account_type}）` : id;
+  };
+  const problemOf = (id: string): string | null => {
+    if (allowedAccounts.length === 0) return null;
+    if (!allowedAccounts.includes(id)) return "不在网关账户列表中";
+    return onlyType && !fits(id) ? `不是${ACCOUNT_TYPE_TEXT[onlyType]}` : null;
+  };
+
+  return (
+    <>
+      {selected.length > 0 && (
+        <div className="b10-actions">
+          {selected.map((id, idx) => {
+            const problem = problemOf(id);
+            return (
+              <Tag key={`${id}-${idx}`} tone={invalidItems.has(idx) ? "danger" : problem ? "warn" : "default"}>
+                <span className="mono">{describe(id)}</span>
+                {problem && `（${problem}）`}{" "}
+                <button
+                  type="button"
+                  className="b10-tag-remove"
+                  aria-label={`移除 ${id}`}
+                  onClick={() => onChange(selected.filter((_, i) => i !== idx))}
+                >
+                  ×
+                </button>
+              </Tag>
+            );
+          })}
+        </div>
+      )}
+      <select
+        aria-label={`添加 ${label}`}
+        value=""
+        disabled={rest.length === 0}
+        onChange={(e) => {
+          if (e.target.value) onChange([...selected, e.target.value]);
+        }}
+      >
+        <option value="">
+          {rest.length > 0 ? "+ 选择要添加的账户..." : usable.length > 0 ? "可用账户均已添加" : "没有可选账户"}
+        </option>
+        {rest.map((id) => (
+          <option key={id} value={id}>
+            {describe(id)}
+          </option>
+        ))}
+      </select>
+      {allowedAccounts.length === 0 ? (
+        <span className="b10-hint warn">还没有取得网关账户列表，请稍候；如果一直没有，请检查网关的账户配置。</span>
+      ) : (
+        usable.length === 0 &&
+        onlyType && (
+          <span className="b10-hint warn">
+            网关中没有可用的{ACCOUNT_TYPE_TEXT[onlyType]}（{onlyType}），请先在网关中配置。
+          </span>
+        )
+      )}
+    </>
   );
 }
 

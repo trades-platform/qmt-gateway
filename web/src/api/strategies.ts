@@ -344,6 +344,8 @@ export interface ParamsFieldSchema {
   "x-qgw-options"?: ParamOption[];
   "x-qgw-unit"?: string;
   "x-qgw-placeholder"?: string;
+  /** `account-list` 只列出这种类型的账户 */
+  "x-qgw-account-type"?: "STOCK" | "CREDIT";
 }
 
 export interface ParamsSchemaObject {

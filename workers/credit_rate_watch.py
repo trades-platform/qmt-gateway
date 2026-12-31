@@ -6,16 +6,34 @@ from typing import Annotated, Any
 
 import msgspec
 
-from qgw_worker.api import Debt, GatewayAccess, GatewayQueryError, Params, Result, Run, Worker, task, times
+from qgw_worker.api import (
+    AccountList,
+    Debt,
+    GatewayAccess,
+    GatewayQueryError,
+    Params,
+    Result,
+    Run,
+    Worker,
+    task,
+    times,
+)
 
 # 运行结果至多 16 KiB，超过会整个丢弃，因此只列出一部分；日志中始终是全部。
 MAX_LISTED = 40
 
 
-class WatchParams(Params, frozen=True):
-    gateway_access: Annotated[
-        GatewayAccess, msgspec.Meta(title="网关访问范围", description="账户填写要巡检的信用账户；不需要下载历史数据")
+class CreditAccess(GatewayAccess, frozen=True):
+    """只列出信用账户；不需要下载历史数据，表单中不显示该开关并固定为 false。"""
+
+    accounts: Annotated[
+        AccountList, msgspec.Meta(description="要巡检的信用账户", extra_json_schema={"x-qgw-account-type": "CREDIT"})
     ]
+    allow_download: Annotated[bool, msgspec.Meta(extra_json_schema={"const": False})] = False
+
+
+class WatchParams(Params, frozen=True):
+    gateway_access: Annotated[CreditAccess, msgspec.Meta(title="网关访问范围", description="只读，不能交易")]
     min_year_rate: Annotated[
         float, msgspec.Meta(title="年利率阈值", description="小数，0.05 表示 5%；严格高于它的合约才通知", ge=0, le=1)
     ] = 0.05
