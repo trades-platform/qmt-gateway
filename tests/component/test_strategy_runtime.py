@@ -1264,6 +1264,69 @@ async def test_host_runs_takeover_again_when_strategy_requests_resync(tmp_path: 
         await svc.stop(0.2)
 
 
+async def test_paper_day_change_reports_expiry_after_the_running_callback(tmp_path: Path) -> None:
+    svc, handle, nb_url, clock = await _start_gateway(tmp_path)
+    in_quote, out_file = tmp_path / "in_quote", tmp_path / "events.json"
+    code = (
+        "import asyncio, json, sys\n"
+        "from pathlib import Path\n"
+        "from qgw_strategy.host import StrategyHost\n"
+        "from strategies.sma_cross import SmaCrossStrategy as S\n"
+        "events = []\n"
+        "async def on_start(self, ctx, snapshot):\n"
+        "    self.ref = await ctx.broker.place('acc_shared', '600000.SH', 'BUY', 100, price=1.0)\n"
+        "    self.gen = ctx.broker.session_generation()\n"
+        "    await ctx.broker.subscribe(['600000.SH'])\n"
+        "async def on_quote(self, ctx, quote):\n"
+        "    if events:\n"
+        "        return\n"
+        "    events.append('quote_begin')\n"
+        "    Path(sys.argv[3]).touch()\n"
+        "    while not ctx.broker._orders[self.ref.order_uid].is_terminal:\n"  # peek: a query would roll the day itself
+        "        await asyncio.sleep(0.02)\n"
+        "    await asyncio.sleep(0.2)\n"
+        "    events.append('quote_end')\n"
+        "async def on_order(self, ctx, order):\n"
+        "    events.append(order.state)\n"
+        "    ctx.broker.request_resync()\n"
+        "async def on_resync(self, ctx, account, next_seq, reason):\n"
+        "    gen = ctx.broker.session_generation()\n"
+        "    events.append([account, reason, gen.seq_epoch == self.gen.seq_epoch, gen != self.gen])\n"
+        "    Path(sys.argv[4]).write_text(json.dumps(events), encoding='utf-8')\n"
+        "S.on_start, S.on_quote, S.on_order, S.on_resync = on_start, on_quote, on_order, on_resync\n"
+        "raise SystemExit(StrategyHost(sid='s_paper', managed=False, state_root=Path(sys.argv[1]), "
+        "log_dir=Path(sys.argv[2]), policy_refresh_interval_s=0.05).run_sync())\n"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", code, str(tmp_path / "st"), str(tmp_path / "lg"), str(in_quote), str(out_file),
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        cwd=REPO_ROOT, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_PAPER}),
+    )
+    try:
+        px = 13.0
+        for i in range(200):
+            if in_quote.exists() or proc.returncode is not None:
+                break
+            row = ["600000.SH", clock.now_us() // 1000 + i, px, px, px, px, px, 1000, 1.0, [px], [9], [px], [9], 0]
+            svc._app.quotes.ingest_rows("htsc-01", [row], clock.now_us() + i)
+            await asyncio.sleep(0.05)
+        assert in_quote.exists()
+        clock.set_now_us(clock.now_us() + 86_400_000_000)
+        for _ in range(200):
+            if (out_file.is_file() and out_file.stat().st_size) or proc.returncode is not None:
+                break
+            await asyncio.sleep(0.05)
+        assert json.loads(out_file.read_text(encoding="utf-8")) == [
+            "quote_begin", "quote_end", "EXPIRED", ["acc_shared", "requested", True, True],
+        ]
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        await handle.stop()
+        await svc.stop(0.2)
+
+
 # ---- 7. Local state.db host integration (exit 2, restored, start/stop save, reconnect) ----
 
 

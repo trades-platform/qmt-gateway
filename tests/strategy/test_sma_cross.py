@@ -177,12 +177,13 @@ async def test_paper_broker_cross_day_t_plus_1_rollover() -> None:
         await pb.place("acc_p", "600000.SH", "SELL", 100, price=10.0)
     assert e_d0.value.code == "E_ALLOC_QTY"
 
-    # Next trading day D+1: T+1 automatically rolls sellable_qty -> 100 -> SELL succeeds and fills!
+    # Next trading day D+1: sellable_qty -> 100; yesterday's quote is gone, so SELL rests until a new one arrives.
     day_box[0] = "20261223"
     pos_d1 = await pb.positions("acc_p")
     assert len(pos_d1) == 1 and pos_d1[0].sellable_qty == 100
     s_ref = await pb.place("acc_p", "600000.SH", "SELL", 100, price=10.0)
-    assert s_ref.order_uid > 0
+    assert [o.order_uid for o in await pb.open_orders("acc_p")] == [s_ref.order_uid]
+    assert [o.state for o in await pb.on_quote(q)] == ["FILLED"]
     assert await pb.positions("acc_p") == []
 
 
