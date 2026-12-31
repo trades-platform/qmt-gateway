@@ -458,7 +458,11 @@ class ExRightTracker:
                 earlier = st.events[:i]
                 earliest = next((k for k in range(e.first, e.last) if st.deltas[k][0] >= e.day), e.last)
                 cuts = range(earliest, e.last + (2 if e.unabsorbed else 1))
-                for cut in cuts if e.settled is None else [e.last]:
+                if e.settled is not None:
+                    # Its date no longer matters, so it must not rule out a reading of the events before it.
+                    fixed = max(e.last, world[-1].cut if world else 0)
+                    cuts = range(fixed, fixed + 1)
+                for cut in cuts:
                     if world and cut < world[-1].cut and earlier[-1].settled is None:
                         continue  # record dates are in order
                     if cut > e.last:
