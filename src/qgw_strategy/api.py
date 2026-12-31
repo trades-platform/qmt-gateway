@@ -27,7 +27,10 @@ MarketPhase = Literal[
     "UNKNOWN",
 ]
 
+DividendType = Literal["none", "front", "back", "front_ratio", "back_ratio"]
+
 MAX_BARS_BATCH_SYMBOLS = 50
+MAX_QUERY_CIDS = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,28 @@ class OrderOutcomeUnknown(StrategyError):
         self.cid = cid
 
 
+class OrderNotSent(StrategyError):
+    """Raised when persisting the local intent failed, so the order request provably never left this process.
+
+    The only ``place()`` failure after which the caller may roll its own intent back; any failure once the request
+    may have been sent raises something else.
+    """
+
+    def __init__(self, msg: str = "", *, cid: str = "") -> None:
+        super().__init__(msg)
+        self.msg = msg
+        self.cid = cid
+
+
+class QueryFailed(StrategyError):
+    """Raised when a query failed. A query that succeeds without data returns an empty result instead."""
+
+    def __init__(self, code: str, msg: str = "") -> None:
+        super().__init__(f"{code}: {msg}" if msg else code)
+        self.code = code
+        self.msg = msg
+
+
 # ------------------------------------------------------------------ DTOs (yuan prices/amounts, *_us timestamps)
 
 
@@ -229,12 +254,17 @@ class QuoteView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     ask1_vol: int = 0
     volume: int = 0
     amount: float = 0.0
-    ts_us: int = 0
+    ts_us: int = 0  # exchange time, or receive time when the source has no exchange time
     source: str = "qmt"
     stale: bool = False
+    pre_close: float | None = None
+    exch_ts_us: int | None = None  # None when the source has no exchange time (never the receive time)
+    recv_ts_us: int | None = None
 
 
 class Bar(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+    """``ts_us`` is the bar's end time (15:00 exchange time for daily and longer periods), 0 when unknown."""
+
     symbol: str
     period: str
     ts_us: int
@@ -255,6 +285,67 @@ class InstrumentView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=Tr
     down_limit: float | None = None
     pre_close: float | None = None
     suspended: bool = False
+
+
+class CorporateActionView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+    """One ex-dividend event; ratios are per share held (10-for-3 bonus -> ``bonus_ratio=0.3``)."""
+
+    symbol: str
+    ex_day: str
+    cash_per_share: float = 0.0
+    bonus_ratio: float = 0.0
+    transfer_ratio: float = 0.0
+    allot_ratio: float = 0.0
+    allot_price: float = 0.0
+
+
+class UnprovenView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+    order_uid: int
+    symbol: str
+    side: str
+    qty: int
+    reason: str | None = None
+
+
+class FreezeView(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
+    symbol: str
+    side: str
+    reason: str
+    ts_us: int = 0
+
+
+class AccountSnapshot(msgspec.Struct, frozen=True, kw_only=True):
+    """This strategy's view of one account at a single point in time.
+
+    ``watermark`` is comparable with ``OrderQueryResult.watermark``: equal values mean no order event of this
+    strategy happened on the account between the two reads.
+    """
+
+    account: str
+    asset: AssetView
+    positions: tuple[PositionView, ...]
+    unproven: tuple[UnprovenView, ...]
+    frozen: tuple[FreezeView, ...]
+    trading_day: str
+    ready: bool
+    not_ready_reason: str | None
+    watermark: int
+    version: int
+    ts_us: int
+
+
+class OrderQueryResult(msgspec.Struct, frozen=True, kw_only=True):
+    account: str
+    orders: tuple[OrderView, ...]
+    watermark: int | None  # None when the broker cannot provide one
+
+
+class SessionGeneration(msgspec.Struct, frozen=True, kw_only=True):
+    """Data epoch plus the confirmed takeover. Compare for equality only: ``round`` restarts with the gateway."""
+
+    seq_epoch: str
+    takeover_id: str | None = None
+    round: int = 0
 
 
 class StartSnapshot(msgspec.Struct, frozen=True, kw_only=True):
@@ -322,13 +413,19 @@ class BrokerAdapter(ABC):
     async def asset(self, account: str) -> AssetView: ...
 
     @abstractmethod
-    async def bars(self, symbol: str, period: str, count: int) -> list[Bar]: ...
+    async def bars(
+        self, symbol: str, period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> list[Bar]: ...
 
     @abstractmethod
-    async def bars_batch(self, symbols: Sequence[str], period: str, count: int) -> dict[str, list[Bar]]: ...
+    async def bars_batch(
+        self, symbols: Sequence[str], period: str, count: int, *, dividend_type: DividendType = "none"
+    ) -> dict[str, list[Bar]]: ...
 
     @abstractmethod
-    async def instrument(self, symbol: str) -> InstrumentView: ...
+    async def instrument(self, symbol: str, *, fresh: bool = False) -> InstrumentView:
+        """``fresh=True`` always asks the data source again instead of accepting a cached value."""
+        ...
 
     @abstractmethod
     def account_ready(self, account: str) -> bool: ...
@@ -338,6 +435,49 @@ class BrokerAdapter(ABC):
 
     @abstractmethod
     async def unsubscribe(self, symbols: Sequence[str]) -> None: ...
+
+    # Not abstract, so brokers written before these existed can still be instantiated.
+
+    async def corporate_actions(self, symbol: str, *, start_day: str, end_day: str) -> list[CorporateActionView]:
+        """Ex-dividend events with ``start_day <= ex_day <= end_day`` (``YYYYMMDD``)."""
+        raise NotImplementedError
+
+    async def trading_dates(self, start_day: str, end_day: str) -> list[str]:
+        """Trading days within the closed range, ascending."""
+        raise NotImplementedError
+
+    def trading_day(self) -> str:
+        raise NotImplementedError
+
+    async def query_open_orders(self, account: str) -> OrderQueryResult:
+        """All open orders of this strategy on ``account``, read at one watermark."""
+        raise NotImplementedError
+
+    async def query_orders_by_cids(self, account: str, cids: Sequence[str]) -> OrderQueryResult:
+        """Orders by client id, terminal ones included; unknown ids are absent from the result.
+
+        Raises ``ValueError`` for an empty list or more than ``MAX_QUERY_CIDS`` ids.
+        """
+        raise NotImplementedError
+
+    async def has_order_history(self, account: str) -> bool:
+        """Whether this strategy ever had an order on ``account``, terminal ones included."""
+        raise NotImplementedError
+
+    async def account_snapshot(self, account: str) -> AccountSnapshot:
+        raise NotImplementedError
+
+    def session_generation(self) -> SessionGeneration:
+        raise NotImplementedError
+
+    def request_resync(self) -> None:
+        """Ask the host for a new takeover confirmation and return at once.
+
+        Orders are refused with ``NotLive`` until it completes. ``session_generation()`` then has a different
+        takeover, and ``Strategy.on_resync`` runs once per account with reason ``"requested"``. Order events that
+        arrived in between may have been dropped, so re-read orders and positions there.
+        """
+        raise NotImplementedError
 
 
 TimerCallback = Callable[["Context"], Awaitable[None] | None]
@@ -404,29 +544,38 @@ class Strategy(ABC):
 
 
 __all__ = [
+    "AccountSnapshot",
     "AssetView",
     "BAR_PERIODS",
     "Bar",
     "BarPeriod",
     "BrokerAdapter",
     "Context",
+    "CorporateActionView",
+    "DividendType",
+    "FreezeView",
     "InstrumentView",
     "MAX_BARS_BATCH_SYMBOLS",
+    "MAX_QUERY_CIDS",
     "MAX_SYMBOL_LIST",
     "MarketPhase",
     "NotLive",
+    "OrderNotSent",
     "OrderOutcomeUnknown",
+    "OrderQueryResult",
     "OrderRef",
     "OrderRejected",
     "OrderView",
     "ParamGroup",
     "Params",
     "PositionView",
+    "QueryFailed",
     "QuoteView",
     "RiskPausedError",
     "SYMBOL_PATTERN",
     "SecretRef",
     "SecretRefMarker",
+    "SessionGeneration",
     "Side",
     "StartSnapshot",
     "StateStore",
@@ -437,6 +586,7 @@ __all__ = [
     "Symbol",
     "SymbolList",
     "TimerCallback",
+    "UnprovenView",
     "param_meta",
     "round_price",
 ]

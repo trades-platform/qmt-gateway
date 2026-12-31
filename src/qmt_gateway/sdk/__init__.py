@@ -41,6 +41,7 @@ from qmt_gateway.domain.nb_wire import (
     GetAllocationResultDTO,
     GetSessionPolicyResultDTO,
     PlaceOrderResultDTO,
+    QueryOrdersResultDTO,
     SubscribeQuotesResultDTO,
     TakeoverUnresolvedItemDTO,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "PlaceOrderResultDTO",
     "Position",
     "PriceType",
+    "QueryOrdersResultDTO",
     "QuoteLevel",
     "QuoteSnapshot",
     "SdkUsageError",
