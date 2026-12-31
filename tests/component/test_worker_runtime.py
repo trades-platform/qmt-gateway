@@ -494,31 +494,39 @@ def test_process_that_stopped_reading_can_still_be_killed(tmp_path: Path) -> Non
     job.close()
 
 
-def test_reader_exits_while_an_escaped_grandchild_holds_the_pipe(tmp_path: Path) -> None:
+def test_interpreter_exits_while_an_escaped_grandchild_holds_the_pipe(tmp_path: Path) -> None:
+    """On POSIX the reader stays blocked for good; on Windows closing the job ends the grandchild and the read."""
     script = textwrap.dedent(
         """
-        import _thread, logging, os, sys, time
+        import asyncio, os, sys
         from pathlib import Path
-        from qmt_gateway.core.childproc import open_exclusive_stderr, spawn_process
+        from qmt_gateway.core.worker_pipe import LaunchSpec, PipeLauncher, ProcEvents
         child = (
             "import subprocess, sys; "
             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], start_new_session=True)"
         )
-        fd, _ = open_exclusive_stderr(Path(sys.argv[1]), "w", label="worker log")
-        proc, job = spawn_process([sys.executable, "-c", child], env=dict(os.environ), stderr_fd=fd,
-                                  stdout_pipe=True, job_required=True, name="w", logger=logging.getLogger())
-        _thread.start_new_thread(os.read, (proc.stdout.fileno(), 8192))
-        proc.wait()
-        time.sleep(0.2)
-        print("done", flush=True)
+        async def main():
+            exited = asyncio.get_running_loop().create_future()
+            launcher = PipeLauncher(job_required=True)
+            launcher.launch(
+                LaunchSpec("w", [sys.executable, "-c", child], dict(os.environ), Path(sys.argv[1])),
+                ProcEvents(
+                    spawned=lambda link: None,
+                    failed=lambda error: exited.set_exception(RuntimeError(error)),
+                    line=lambda line: None,
+                    exited=exited.set_result,
+                ),
+            )
+            print("exited", await exited, flush=True)
+            launcher.close()
+        asyncio.run(main())
         """
     )
     env = dict(os.environ) | {"PYTHONPATH": str(REPO_ROOT / "src")}
-    t0 = time.monotonic()
     out = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)], env=env, stdout=subprocess.PIPE, timeout=12, check=True
     )
-    assert out.stdout.strip() == b"done" and time.monotonic() - t0 < 12
+    assert out.stdout.split() == [b"exited", b"0"]
 
 
 def test_busy_lock_exits_before_loading_service_code(start: Callable[..., Host], tmp_path: Path) -> None:
@@ -790,11 +798,12 @@ class Svc(Worker):
 
     @task
     async def flood(self, run):
-        fd = self._ctx.health.__self__._out_fd
+        host = self._ctx.health.__self__
         fake = json.dumps({"type": "finished", "run_id": run.id, "status": "succeeded"}).encode()
         data = memoryview(b"x" * 5_000_000 + fake + b"\\n")
-        while data:
-            data = data[os.write(fd, data):]
+        with host._out_lock:  # As the host does for each message; otherwise a heartbeat splits the line in two.
+            while data:
+                data = data[os.write(host._out_fd, data):]
         raise RuntimeError("not succeeded")
 
     @task
@@ -1260,6 +1269,9 @@ async def test_logs_hide_secrets_without_touching_ordinary_values_or_the_gateway
         for stream in streams:
             stream.release()  # type: ignore[attr-defined]
 
+        # Windows does not allow renaming a file the service still has open.
+        gw.mgr.stop("w1", expected_proc_id=gw.mgr.view("w1").proc_id, actor="op")
+        await gw.until("STOPPED")
         segment.rename(log_dir / "gone")
         (log_dir / "app-00000009.jsonl").write_text(
             json.dumps({"ts_us": gw.clock.now_us() + 3_600_000_000, "level": "INFO", "msg": "later"}) + "\n"
