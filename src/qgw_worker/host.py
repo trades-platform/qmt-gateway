@@ -44,10 +44,12 @@ from qgw_strategy.logsink import (
     ProcessLockError,
     SecretRedactor,
     SegmentedJsonlSink,
+    derived_key_forms,
 )
 from qgw_worker.api import (
     MAX_PARALLEL,
     SECRET_REF_KEY,
+    GatewayLogin,
     Params,
     Result,
     Run,
@@ -233,6 +235,7 @@ class ConfigMsg(msgspec.Struct, kw_only=True, tag_field="type", tag="config"):
     hb_interval_s: float = 5.0
     log_segment_mb: int = 10
     log_max_segments: int = 20
+    gateway: GatewayLogin | None = None
 
 
 class RunMsg(msgspec.Struct, kw_only=True, tag_field="type", tag="run"):
@@ -243,6 +246,7 @@ class RunMsg(msgspec.Struct, kw_only=True, tag_field="type", tag="run"):
     slot_us: int | None = None
     attempt: int = 1
     catch_up: bool = False
+    failed_accounts: tuple[str, ...] = ()
     params: dict[str, Any] = {}
 
 
@@ -479,6 +483,8 @@ class WorkerHost:
             if first is None:
                 return EXIT_CRASH
             cfg = self._parse_config(first)
+            if cfg.gateway is not None:
+                self._redactor.add_many([cfg.gateway.secret, *derived_key_forms(cfg.gateway.secret)])
             self._grace_s = cfg.stop_grace_s
             lock = ProcessLock(Path(cfg.state_dir) / "run.lock")
             try:
@@ -534,7 +540,9 @@ class WorkerHost:
             self._spec.cls.Params, cfg.params, env_names=cfg.env_passthrough, environ=os.environ
         )
         state_dir = Path(cfg.state_dir)
-        self._worker = self._spec.cls(WorkerContext(self.worker_id, params, self._log, state_dir, self._report_health))
+        self._worker = self._spec.cls(
+            WorkerContext(self.worker_id, params, self._log, state_dir, self._report_health, cfg.gateway)
+        )
         # One spare thread, so a plain teardown() still runs when every task thread is stuck.
         self._pool = ThreadPoolExecutor(self._spec.cls.max_parallel + 1, thread_name_prefix="qgw-task")
         # Not asyncio.run(): it would wait for threads that may never end.
@@ -751,6 +759,7 @@ class WorkerHost:
             slot=slot,
             attempt=msg.attempt,
             catch_up=msg.catch_up,
+            failed_accounts=msg.failed_accounts,
         )
         active = _Active(run, context)
         run._progress = lambda message, current, total: self._report_progress(active, message, current, total)

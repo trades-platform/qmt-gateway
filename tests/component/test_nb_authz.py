@@ -7,11 +7,15 @@ two error frames with the same request id are byte-comparable).
 
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
+import pytest
 
 from qmt_gateway.constants import (
+    E_AUTH_FAILED,
     E_FORBIDDEN,
     E_IDEMPOTENCY_CONFLICT,
     E_METHOD_NOT_FOUND,
@@ -19,8 +23,12 @@ from qmt_gateway.constants import (
     E_ORDER_NOT_FOUND,
 )
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.errors import GatewayError
+from qmt_gateway.northbound.handshake import from_this_host
 from qmt_gateway.northbound.rpc import NB_METHODS
-from tests.helpers.nb_client import Frame, NbTestClient
+from qmt_gateway.northbound.session import NbSession
+from qmt_gateway.transport.spi import SessionSecurity
+from tests.helpers.nb_client import Frame, NbTestClient, proxy_transport_factory
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, order_params, place, seed_order
 
@@ -396,3 +404,121 @@ async def test_out_of_scope_idempotency_conflict_sanitized(tmp_path: Path) -> No
                 assert leak not in body, leak
         assert agent.calls("place_order") == placed
         assert h.svc._app.repo.find_uid_by_cid(SID, "dup-1") == old["order_uid"]
+
+
+# ============================================================================================ background workers
+
+DOWNLOAD = {"symbols": ["600000.SH"], "period": "1d", "start_date": "20260101", "end_date": "20261130"}
+OFF_HOURS: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("get_market_data", {"symbols": ["600000.SH"], "period": "1d", "count": 5}),
+    ("download_history_data", DOWNLOAD),
+    ("get_sector_list", {}),
+    ("get_sector_stocks", {"sector": "SW1"}),
+)
+
+
+async def test_background_worker_reads_its_accounts_and_can_never_trade(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path) as h:
+        agent = AgentScript(h.agent)  # type: ignore[arg-type]
+        uid = await seed_order(h.svc, SID, "s-1")
+        for bad in ({"can_trade": True}, {"accounts": []}, {"accounts": ["nope"]}, {"accounts": [STOCK, STOCK]}):
+            with pytest.raises(GatewayError) as refused:
+                h.admit_worker(**cast(Any, bad))
+            assert str(refused.value.data["field"]).startswith("params.gateway_access"), bad
+        login = h.admit_worker()
+        cli = await h.connect(login.strategy_id, secret=login.secret)
+        assert cli.hello_ack is not None
+        assert (cli.hello_ack["accounts"], cli.hello_ack["can_trade"]) == ([STOCK], False)
+
+        placed, audit0 = agent.calls("place_order"), _audit(h)
+        orders0 = h.svc._app.repo.query_orders(limit=10, offset=0)
+        for m, p in (
+            ("place_order", order_params("w-1")),
+            ("cancel_order", {"account_id": STOCK, "order_uid": uid}),
+            ("cancel_all", {}),
+            ("confirm_takeover", {"unresolved": []}),
+            ("download_history_data", DOWNLOAD),  # not declared
+            ("get_positions", {"account_id": CREDIT}),  # not declared either
+        ):
+            assert_error(await cli.rpc(m, p), E_FORBIDDEN)
+        assert h.svc._app.repo.query_orders(limit=10, offset=0) == orders0 and _audit(h) == audit0
+        assert (agent.calls("place_order"), agent.calls("cancel_order")) == (placed, 0)
+        assert agent.calls("download_history_data") == 0
+
+        assert (await cli.rpc("get_order", {"order_uid": uid})).p["order"]["strategy_id"] == SID
+        events = (await cli.rpc("read_events", {"account_id": STOCK, "after_seq": 0})).p["events"]
+        assert SID in {e.get("own") for e in events}
+        assert (await cli.rpc("get_positions", {"account_id": STOCK})).e is None
+        assert (await cli.rpc("subscribe_quotes", {"symbols": ["600000.SH"]})).p["subscribed"] == ["600000.SH"]
+        policy = (await cli.rpc("get_session_policy", {})).p
+        assert policy.get("config") is None and set(policy["account_modes"]) == {STOCK}
+
+
+async def test_background_worker_cannot_query_history_while_orders_may_be_placed(tmp_path: Path) -> None:
+    calendar = {"open_days": ["20261202"], "closed_days": ["20261203"]}  # 2026-12-04 stays unknown
+    async with NbHarness(tmp_path, strategies={SID: {"allow_download": True}}, extra={"calendar": calendar}) as h:
+        agent = AgentScript(h.agent)  # type: ignore[arg-type]
+        h.add_old_strategy("wk_old", allow_download=True)
+        login = h.admit_worker(allow_download=True)
+
+        async def clients(day: int, hour: int, minute: int) -> list[NbTestClient]:
+            h.clock.set_dt(datetime.datetime(2026, 12, day, hour, minute))
+            return [
+                await h.connect(login.strategy_id, secret=login.secret, client_instance_id=f"inst-{day}-{hour}-0001"),
+                await h.connect(SID),
+                await h.connect("wk_old"),  # only looks like a background worker
+            ]
+
+        worker, *_ = await clients(2, 9, 10)
+        job = (await worker.rpc("download_history_data", DOWNLOAD)).p["job"]
+        for day, hour, minute, open_ in ((2, 10, 0, True), (2, 15, 30, False), (3, 10, 0, False), (4, 10, 0, True)):
+            worker, *strategies = await clients(day, hour, minute)
+            for m, p in OFF_HOURS:
+                before = agent.calls(m)
+                f = await worker.rpc(m, p)
+                if open_:
+                    assert_error(f, E_FORBIDDEN, {"reason": "market_hours"})
+                    assert agent.calls(m) == before
+                else:
+                    assert f.e is None, (day, hour, m, f.e)
+                for strategy in strategies:
+                    assert (await strategy.rpc(m, p)).e is None, (day, hour, m)
+            assert (await worker.rpc("download_status", {"job_id": job["job_id"]})).e is None
+            assert (await worker.rpc("get_snapshot", {"symbols": ["600000.SH"]})).e is None
+            for cli in (worker, *strategies):
+                cli.close()
+            await h.wait_until(lambda: not h.hub.active)
+
+
+async def test_background_worker_secret_only_works_on_this_host(tmp_path: Path) -> None:
+    proxy = {"trusted": ["127.0.0.1/32"], "secret": "Pr0xy_Secret-0123456789abcdefghijklmnopqrstuvwxyz"}
+    listeners = [
+        {"url": "tcp://127.0.0.1:0"},
+        {"url": "ws://127.0.0.1:0/qgw"},
+        {"url": "ws://127.0.0.1:0/qgw", "exposure": "lan", "proxy": proxy},
+    ]
+    async with NbHarness(tmp_path, listeners=listeners, fail_delay_range=(0.0, 0.0)) as h:
+        login = h.admit_worker()
+        secret = proxy["secret"]
+        assert isinstance(secret, str)
+        for listener, factory in (
+            (1, None),  # Behind an ordinary HTTP proxy every client would look like this one.
+            (2, proxy_transport_factory(h.url(2), secret=secret, xff=("203.0.113.7",))),
+            (2, proxy_transport_factory(h.url(2), secret=secret, xff=("127.0.0.2",))),
+        ):
+            cli = await h.connect(handshake=False, listener=listener, transport_factory=factory)
+            cli.send_hello(login.strategy_id, login.secret)
+            await h.wait_until(lambda: h.session_for(cli).fail_at is not None)  # type: ignore[union-attr]
+            h.tick()
+            assert (await cli.recv_until("auth_fail")).code == E_AUTH_FAILED
+        assert h.metric("nb_auth_fail_total{reason=ip}") == 3
+        assert (await h.connect(login.strategy_id, secret=login.secret)).hello_ack is not None
+
+    def allowed(pool: str, transport: str, **more: Any) -> bool:
+        s = SimpleNamespace(listener=SimpleNamespace(pool=pool), security=SessionSecurity(transport, **more))
+        return from_this_host(cast(NbSession, s))
+
+    assert allowed("local", "tcp", loopback=True)
+    assert allowed("local", "unix", local_ipc=True) and allowed("local", "npipe", local_ipc=True)
+    assert not allowed("local", "tcp", effective_ip="192.168.1.9")
+    assert not allowed("remote", "tls", loopback=True) and not allowed("remote", "zmq+tcp", loopback=True)

@@ -24,6 +24,7 @@ from qmt_gateway.clock import Clock
 from qmt_gateway.config import (
     STRATEGY_ID_RE,
     WORKBENCH_STRATEGY_PREFIX,
+    WORKER_STRATEGY_PREFIX,
     GatewayConfig,
     StrategyConfig,
     YamlStrategiesImportPlan,
@@ -138,11 +139,14 @@ def reject_exclusive_accounts(raw_cfg: Mapping[str, Any]) -> None:
 
 
 def validate_strategy_id(sid: str) -> str:
-    """Validate strategy ID syntax, reserved wb_ prefix, and Windows reserved device names; returns ``sid_norm``."""
+    """Validate the ID of a new strategy: syntax, reserved ``wb_``/``wk_`` prefixes and Windows device names; returns
+    ``sid_norm``. Existing ``wk_`` strategies stay usable, so this must not be called for them."""
     if not STRATEGY_ID_RE.fullmatch(sid):
         raise GatewayError(E_INVALID_PARAM, "invalid strategy_id format", data={"field": "sid"})
     if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX):
         raise GatewayError(E_INVALID_PARAM, "wb_ prefix is reserved for Workbench", data={"field": "sid"})
+    if sid.lower().startswith(WORKER_STRATEGY_PREFIX):
+        raise GatewayError(E_INVALID_PARAM, "wk_ prefix is reserved for background workers", data={"field": "sid"})
     if is_windows_reserved_sid(sid):
         raise GatewayError(
             E_INVALID_PARAM,

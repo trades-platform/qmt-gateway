@@ -7,12 +7,20 @@ FakeClock; ``run_ticker=False`` and explicit ``tick()``.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from qmt_gateway.constants import E_DUPLICATE_SESSION, E_SESSION_CLOSED, E_SESSION_QUARANTINED, E_SESSION_REPLACED
+from qmt_gateway.constants import (
+    E_AUTH_FAILED,
+    E_DUPLICATE_SESSION,
+    E_SESSION_CLOSED,
+    E_SESSION_QUARANTINED,
+    E_SESSION_REPLACED,
+)
+from qmt_gateway.core.worker_identity import IdentityRefused
 from qmt_gateway.northbound.session import NbSession, NbState
 from tests.helpers.nb_client import NbTestClient
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
@@ -244,3 +252,72 @@ async def test_silent_client_closed_after_hb_timeout(tmp_path: Path) -> None:
         await h.wait_until(lambda: _alerts(h, "STRATEGY_OFFLINE") != [])
 
 
+# ============================================================================================ background workers
+
+
+async def test_background_worker_and_strategy_sessions_do_not_affect_each_other(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path, fail_delay_range=(0.0, 0.0)) as h:
+        reg = h.svc.strategy_registry
+        strategy = await h.connect(SID)
+        generation = reg.generation.gen_id
+        old = h.admit_worker()
+        sid = old.strategy_id
+        for i in range(20):  # each time the process ended without closing its session
+            cli = await h.connect(sid, secret=old.secret, client_instance_id=f"inst-proc{i:04d}")
+            session = h.hub.active[sid]
+            h.svc.worker_identities.revoke(sid)
+            assert sid not in h.hub.active and session.terminal_kind == "revoked"
+            assert await _bye(cli) == {"code": E_SESSION_CLOSED, "reason": "revoked"}
+            new = h.admit_worker()
+            assert new.secret != old.secret
+            old, spent = new, old
+        worker = await h.connect(sid, secret=old.secret)
+        assert reg.generation.gen_id == generation and h.hub.active[SID].state is NbState.ACTIVE
+        assert (await strategy.rpc("sys.ping")).e is None
+        assert sid not in h.svc.takeover._states and h.hub.policy.state(sid) == "idle"
+        for code in ("STRATEGY_DUPLICATE", "STRATEGY_FLAPPING", "STRATEGY_OFFLINE"):
+            assert _alerts(h, code) == []
+
+        late = h.client()
+        await late.connect()
+        late.send_hello(sid, spent.secret)
+        await h.wait_state(late, NbState.PREAUTH_FAIL_DELAY)
+        h.tick()
+        assert (await late.recv_until("auth_fail")).code == E_AUTH_FAILED
+
+        h.add_old_strategy("beta")
+        reg.issue_credential(SID, expected_credential_version=1, actor="op")
+        assert reg.generation.gen_id > generation
+        assert await _bye(strategy) == {"code": E_SESSION_CLOSED, "reason": "revoked"}
+        assert (await worker.rpc("sys.ping")).e is None
+
+        worker.close()
+        await h.wait_until(lambda: sid not in h.hub.active)
+        h.advance(1000)
+        assert sid not in h.svc.takeover._states and h.hub.policy.deadline(sid) is None
+        assert [a.data["strategy_id"] for a in _alerts(h, "STRATEGY_OFFLINE")] == [SID]
+
+
+async def test_strategy_that_already_had_the_worker_prefix_stays_a_strategy(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path) as h:
+        h.add_old_strategy("wk_old")
+        h.add_old_strategy("WK_Sync")
+        reg = h.svc.strategy_registry
+        reg.archive_strategy("WK_Sync", expected_rev=0, expected_run_id=None, actor="op")
+        for worker_id, taken in (("old", "wk_old"), ("sync", "WK_Sync")):
+            with pytest.raises(IdentityRefused, match=taken) as refused:
+                h.admit_worker(worker_id)
+            assert refused.value.reason == "identity_conflict"
+
+        cli = await h.connect("wk_old")
+        assert not h.hub.active["wk_old"].is_worker
+        h.svc.worker_identities.revoke("wk_old")
+        h.hub._on_worker_revoked("wk_old")
+        assert (await cli.rpc("sys.ping")).e is None
+
+        cfg = reg.generation.strategies["wk_old"].current_config
+        assert cfg is not None
+        edited = dataclasses.replace(cfg, max_quote_symbols=7)
+        assert reg.save_config_revision("wk_old", edited, expected_config_rev=1, request_id="r1", actor="op") == 2
+        reg.issue_credential("wk_old", expected_credential_version=1, actor="op")
+        assert await _bye(cli) == {"code": E_SESSION_CLOSED, "reason": "revoked"}

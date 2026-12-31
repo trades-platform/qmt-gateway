@@ -113,6 +113,7 @@ class Reconciler:
         self.strategy_registry: StrategyRegistry | None = None
         self.calendar: TradingCalendar | None = None
         self._on_eod_complete: Callable[[], Any] | None = None
+        self._on_eod_result: Callable[[str, Sequence[str], Sequence[str]], None] | None = None
         self._last_alloc_snap_mono: dict[str, float] = {}
         self._alloc_snap_inflight: set[str] = set()
         self.reconciled_accounts: set[str] = set()
@@ -1099,6 +1100,11 @@ class Reconciler:
         """Bind a non-blocking callback invoked after EOD reconciliation completes (§5.3, B11a)."""
         self._on_eod_complete = fn
 
+    def bind_eod_result_hook(self, fn: Callable[[str, Sequence[str], Sequence[str]], None]) -> None:
+        """Bind a non-blocking callback told, after every EOD run, the day and which accounts were reconciled and
+        which were not. Unlike the backup hook it does not decide whether the day counts."""
+        self._on_eod_result = fn
+
     def _is_eod_backup_day(self, dt: Any, today: str) -> bool:
         """N3: Only run EOD auto-backup on trading days (skip weekends/confirmed holidays)."""
         if self.calendar is not None:
@@ -1109,7 +1115,10 @@ class Reconciler:
 
     async def run_eod(self, *, scheduled: bool = False) -> None:
         """Run T4 EOD reconciliation across all accounts with offline guard (N-N1)."""
-        cutoff_us = self._eod_cutoff_us(self._clock.trading_date()) if scheduled else None
+        day = self._clock.trading_date()
+        cutoff_us = self._eod_cutoff_us(day) if scheduled else None
+        reconciled: list[str] = []
+        failed: list[str] = []
         for acct in self.router.all_accounts():
             readiness = self.agents.account_state(acct.account_id)
             if readiness is not AccountReadiness.READY:
@@ -1119,10 +1128,13 @@ class Reconciler:
                     msg=f"EOD recon skipped for {acct.account_id} (state={readiness.value})",
                     data={"account_id": acct.account_id, "state": readiness.value},
                 )
+                failed.append(acct.account_id)
                 continue
             try:
-                await self.reconcile(acct, "eod", eod_cutoff_us=cutoff_us)
+                res = await self.reconcile(acct, "eod", eod_cutoff_us=cutoff_us)
+                (reconciled if res.result == "OK" else failed).append(acct.account_id)
             except Exception as exc:
+                failed.append(acct.account_id)
                 self.alerts.emit(
                     "EOD_RECON_SKIPPED_OFFLINE",
                     level="ERROR",
@@ -1137,6 +1149,11 @@ class Reconciler:
                     self._on_eod_complete()
                 except Exception:
                     log.exception("EOD post-hook (auto-backup) failed")
+        if self._on_eod_result is not None:
+            try:
+                self._on_eod_result(day.strftime("%Y%m%d"), reconciled, failed)
+            except Exception:
+                log.exception("EOD result hook failed")
 
     async def run_day_rollover(self) -> None:
         """Day rollover: rotate risk day, shrink hot caches, prune retained events, TRUNCATE WAL (§7.11)."""

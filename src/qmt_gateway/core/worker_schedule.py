@@ -61,7 +61,12 @@ class EveryRule(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields
     month_days: tuple[int, ...] = ()
 
 
-Rule = TimesRule | EveryRule
+class EodRule(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True, tag_field="kind", tag="eod"):
+    """After the end-of-day reconciliation of a trading day. It has no times: ``WorkerManager`` fires it."""
+
+
+ClockRule = TimesRule | EveryRule
+Rule = ClockRule | EodRule
 
 
 def _invalid(field: str, msg: str) -> GatewayError:
@@ -76,6 +81,8 @@ def _second_of_day(text: str, field: str) -> int:
 
 
 def _normalize(rule: Rule, where: str) -> Rule:
+    if isinstance(rule, EodRule):
+        return rule
     if rule.weekdays and rule.month_days:
         raise _invalid(f"{where}.month_days", "weekdays and month_days cannot be combined")
     if any(d not in range(1, 8) for d in rule.weekdays):
@@ -115,11 +122,13 @@ def parse_rules(raw: Any, *, field: str = "triggers") -> tuple[Rule, ...]:
     for i, item in enumerate(raw):
         where = f"{field}[{i}]"
         try:
-            rule: Rule = msgspec.convert(item, TimesRule | EveryRule)
+            rule: Rule = msgspec.convert(item, TimesRule | EveryRule | EodRule)
         except msgspec.ValidationError as exc:
             msg = str(exc)
             at = _ERR_PATH_RE.search(msg)
             raise _invalid(where + (at.group(1) if at else ""), msg[: at.start()] if at else msg) from None
+        if isinstance(rule, EodRule) and rule in out:
+            raise _invalid(where, "the task already has this rule")
         out.append(_normalize(rule, where))
     return tuple(out)
 
@@ -132,6 +141,8 @@ def dump_rules(rules: Sequence[Rule]) -> list[dict[str, Any]]:
 
 def summarize(rule: Rule) -> str:
     """One line for the user, such as ``仅交易日，每 5 分钟（09:30-11:30、13:00-15:00）``."""
+    if isinstance(rule, EodRule):
+        return "交易日日终对账后"
     parts = [_DAYS_TEXT[rule.days]]
     if rule.weekdays:
         parts.append("、".join(f"周{_WEEKDAYS[d - 1]}" for d in rule.weekdays))
@@ -205,6 +216,8 @@ class Preview:
 
 def _seconds(rule: Rule) -> tuple[int, ...]:
     """Times of one day, as seconds since local midnight, ascending."""
+    if isinstance(rule, EodRule):
+        return ()
     if isinstance(rule, TimesRule):
         return tuple(_second_of_day(t, "") for t in rule.times)
     if not rule.windows:
@@ -214,7 +227,7 @@ def _seconds(rule: Rule) -> tuple[int, ...]:
     )
 
 
-def _date_matches(rule: Rule, day: datetime.date) -> bool:
+def _date_matches(rule: ClockRule, day: datetime.date) -> bool:
     if rule.weekdays:
         return day.isoweekday() in rule.weekdays
     if rule.month_days:
@@ -223,7 +236,11 @@ def _date_matches(rule: Rule, day: datetime.date) -> bool:
     return True
 
 
-def _applies(rule: Rule, day: datetime.date, is_trading_day: CalendarLookup) -> bool | None:
+def needs_calendar(rule: Rule) -> bool:
+    return isinstance(rule, EodRule) or rule.days != "all"
+
+
+def _applies(rule: ClockRule, day: datetime.date, is_trading_day: CalendarLookup) -> bool | None:
     """Whether the rule fires on ``day``; ``None`` if that depends on an unknown trading calendar."""
     if not _date_matches(rule, day):
         return False
@@ -272,10 +289,11 @@ class Schedule:
         counts as possible, so the deadline is always known and never too late.
         """
         limit = slot_us + start_deadline_s * _US
-        if isinstance(self.rules[index], TimesRule):
+        rule = self.rules[index]
+        if not isinstance(rule, EveryRule):
             return limit
         for day in self._days(slot_us, limit):
-            if _date_matches(self.rules[index], day):
+            if _date_matches(rule, day):
                 slots = self._day_slots(index, day)
                 pos = bisect_right(slots, slot_us)
                 if pos < len(slots):
@@ -317,6 +335,8 @@ class Schedule:
 
     def _next_of_rule(self, index: int, after_us: int, is_trading_day: CalendarLookup) -> Fire | None:
         rule = self.rules[index]
+        if isinstance(rule, EodRule):
+            return None
         day = self.local_day(after_us)
         for _ in range(HORIZON_DAYS + 1):
             applies = _applies(rule, day, is_trading_day)
@@ -347,6 +367,9 @@ class Schedule:
         new_cursors: list[int] = []
         waiting = False
         for i, rule in enumerate(self.rules):
+            if isinstance(rule, EodRule):
+                new_cursors.append(max(cursors[i], now_us))
+                continue
             cursor, held = cursors[i], False
             source = _source(rule)
             for day in self._days(cursor, now_us):
@@ -408,8 +431,8 @@ class Schedule:
 
     def require_reachable(self, now_us: int, is_trading_day: CalendarLookup, *, field: str = "triggers") -> None:
         """Reject a rule that can never fire, such as Saturdays on trading days only."""
-        for i in range(len(self.rules)):
-            if self._next_of_rule(i, now_us, is_trading_day) is None:
+        for i, rule in enumerate(self.rules):
+            if not isinstance(rule, EodRule) and self._next_of_rule(i, now_us, is_trading_day) is None:
                 raise _invalid(f"{field}[{i}]", f"never fires within the next {HORIZON_DAYS} days")
 
     def preview(
@@ -427,7 +450,7 @@ class Schedule:
         day_slots = {
             slot
             for i, rule in enumerate(self.rules)
-            if day is not None and _applies(rule, day, is_trading_day) is not False
+            if day is not None and not isinstance(rule, EodRule) and _applies(rule, day, is_trading_day) is not False
             for slot in self._day_slots(i, day)
         }
         warnings: list[str] = []
@@ -443,7 +466,7 @@ class Schedule:
         )
 
 
-def _source(rule: Rule) -> Source:
+def _source(rule: ClockRule) -> Source:
     return "TIMES" if isinstance(rule, TimesRule) else "EVERY"
 
 

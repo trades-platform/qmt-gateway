@@ -6,6 +6,8 @@ import _thread
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator
 import contextlib
+import datetime
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +27,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from qgw_strategy.logsink import ProcessLock
+from qgw_strategy.logsink import ProcessLock, derived_key_forms
 from qgw_strategy.statedb import StateDb
 from qgw_worker.api import every, times
 from qmt_gateway.app import GatewayApp
@@ -34,9 +36,12 @@ from qmt_gateway.config import GatewayConfig, load_config_text, resolve_worker_r
 from qmt_gateway.core import worker_manager
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.childproc import kill_process_tree, open_exclusive_stderr, spawn_process
+from qmt_gateway.core.reconciler import ReconResult
 from qmt_gateway.core.worker_manager import WorkerManager, WorkerView
 from qmt_gateway.core.worker_store import WorkerRevRow, WorkerRow, WorkerStore, WorkerTaskRow
+from qmt_gateway.domain.enums import AccountReadiness
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.northbound.runtime import start_northbound
 from qmt_gateway.redaction import SecretRedactor
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import Database
@@ -49,9 +54,9 @@ FAKE_FINISHED = json.dumps({"type": "finished", "run_id": "r1", "status": "succe
 TICKER = "import sys,time\nwhile True:\n    open(sys.argv[1],'a').write('.')\n    time.sleep(0.05)\n"
 
 DEMO = '''
-import asyncio, os, subprocess, sys, time
+import asyncio, hashlib, hmac, os, subprocess, sys, time
 from pathlib import Path
-from qgw_worker.api import Params, Result, SecretRef, Worker, every, task, times
+from qgw_worker.api import GatewayAccess, Params, Result, SecretRef, Worker, after_eod, every, task, times
 
 (Path(os.environ["MARKS"]) / "imported").touch()
 print("printed on import")
@@ -60,6 +65,7 @@ class DemoParams(Params):
     token: SecretRef | None = None
     keep: int = 14
     ticker: str = ""
+    gateway_access: GatewayAccess | None = None
 
 class Secs(Params):
     secs: float = 0.0
@@ -133,6 +139,15 @@ class Demo(Worker):
     @task
     async def bad_type(self, run):
         return 5
+
+    @task(triggers=[after_eod()])
+    async def leak(self, run):
+        login = self._ctx.gateway
+        assert login.secret not in repr(login) and login.secret not in repr(os.environ)
+        print("secret", login.secret, hashlib.sha256(login.secret.encode()).hexdigest())
+        print("key", hmac.new(login.secret.encode(), b"qgw-nb/1 key", "sha256").hexdigest())
+        self.log.warning("again", secret=login.secret)
+        return Result("sent " + login.secret, {"failed": run.failed_accounts, "url": login.url})
 
     @task
     async def bad_data(self, run):
@@ -330,6 +345,26 @@ def test_output_of_service_and_children_stays_out_of_the_control_pipe(start: Cal
     assert any(r["ev"] == "print" and r["msg"] == FAKE_FINISHED and r["run_id"] == "r1" for r in logs)
     assert any(r["msg"] == "printed on import" and "run_id" not in r for r in logs)
     assert SECRET not in json.dumps(logs)
+
+
+def test_gateway_secret_reaches_the_service_but_no_log_and_no_message(start: Callable[..., Host]) -> None:
+    secret = "Wk_secret-0123456789abcdefghijklmnopqrstuvwxyzABCD"
+    login = {"url": "tcp://127.0.0.1:7201", "gateway_id": "g", "strategy_id": "wk_w1", "secret": secret,
+             "accounts": ["acc"]}  # fmt: skip
+    host = start(params={"gateway_access": {"accounts": ["acc"]}}, gateway=login)
+    [leak] = [t for t in host.wait("ready")["tasks"] if t["name"] == "leak"]
+    assert leak["triggers"] == [{"kind": "eod"}]
+    host.start_run("leak", source="EVENT", slot_us=1_798_646_400_000_000, failed_accounts=["off"])
+    done = host.wait("finished")
+    assert (done["status"], done["summary"]) == ("succeeded", "sent ***")
+    assert done["data"] == {"failed": ["off"], "url": login["url"]}
+    host.send({"type": "stop"})
+    assert host.exit_code() == 0
+    printed = [r["msg"] for r in host.logs() if r["ev"] == "print" and r.get("run_id") == "leak"]
+    assert printed == [f"secret *** {hashlib.sha256(secret.encode()).hexdigest()}", "key ***"]
+    written = json.dumps(host.logs()) + json.dumps(host.seen) + host.stderr_path.read_text(encoding="utf-8")
+    for form in (secret, *derived_key_forms(secret)):
+        assert form not in written
 
 
 def test_parallel_runs_keep_their_own_log_lines(start: Callable[..., Host]) -> None:
@@ -618,6 +653,8 @@ def test_check_names_the_offending_field_without_needing_secrets(tmp_path: Path)
         ({"entry": "os:system"}, "entry"),
         ({"params": {"keep": "abc"}}, "params.keep"),
         ({"params": {"nope": 1}}, "params.nope"),
+        ({"params": {"can_trade": True}}, "params.can_trade"),
+        ({"params": {"gateway_access": {"accounts": ["a"], "can_trade": True}}}, "params.gateway_access.can_trade"),
         ({"params": {"token": "plain"}}, "params.token"),
         ({"env_passthrough": []}, "params.token"),
         ({"tasks": {"deaf": {"secs": "x"}}}, "tasks.deaf.secs"),
@@ -1199,9 +1236,11 @@ async def test_creating_a_service_and_validation_that_hangs(tmp_path: Path, monk
             ("n", "os:system", {}, "entry"),
             ("n", "workers.svc:Nope", {}, "entry"),
             ("n", "workers.svc:Svc", {"env_passthrough": ["QGW_WEB_TOKEN"]}, "env_passthrough"),
-        ):
+            ("n", "workers.svc:Svc", {"params": {"gateway_access": {"accounts": ["no"]}}},
+             "params.gateway_access.accounts"),
+        ):  # fmt: skip
             with pytest.raises(GatewayError) as bad:
-                await gw.mgr.create(worker_id, entry=entry, params={}, actor="op", **more)
+                await gw.mgr.create(worker_id, entry=entry, actor="op", **({"params": {}} | more))
             assert reason in bad.value.data.values(), (worker_id, entry, bad.value)
         assert len(gw.mgr.views()) == 2
 
@@ -1434,3 +1473,157 @@ def test_both_entry_points_run_workers_and_recover_from_being_killed(tmp_path: P
     if sys.platform != "win32":
         assert rows[seen[1]] == "gateway_stop"
         assert _until_row(db_path, "SELECT value FROM meta WHERE key = 'spm_clean_stop_us'")
+
+
+CONNECTED = '''
+from qgw_worker.api import GatewayAccess, Params, Worker
+from qmt_gateway.sdk import GatewayClient
+
+class ReaderParams(Params):
+    gateway_access: GatewayAccess | None = None
+
+class Reader(Worker):
+    Params = ReaderParams
+
+    async def setup(self):
+        login = self._ctx.gateway
+        self.client = GatewayClient(login.url, login.strategy_id, login.secret, accounts=login.accounts)
+        await self.client.start()
+        await self.client.wait_ready(timeout=10)
+        self.log.info("orders", n=len((await self.client.query_orders()).orders), secret=login.secret)
+
+    async def teardown(self):
+        await self.client.close()
+'''
+
+
+async def test_service_connects_over_loopback_and_again_after_a_crash(tmp_path: Path) -> None:
+    accounts = (
+        f"agents: {{ag: {{provider: htsc, auth_token: {'Ag3nt_token-' * 4}}}}}\n"
+        "accounts: {a: {agent_id: ag, broker_account_id: '1', account_type: STOCK}}\n"
+        "northbound: {listeners: [{url: 'tcp://127.0.0.1:0'}]}\n"
+    )
+    cfg = _gateway_config(tmp_path, extra=accounts, backoff_s=[1])
+    svc = await GatewayService.start(cfg)
+    svc.workers.workers_dir = _write_workers(tmp_path)
+    (tmp_path / "workers" / "nb.py").write_text(CONNECTED, encoding="utf-8")
+    nb = await start_northbound(svc, cfg)
+    try:
+        assert nb is not None
+        url = nb.bound_addresses[0]
+        svc.spm.bind_nb_url_provider(lambda: url)
+        access = {"gateway_access": {"accounts": ["a"]}}
+        await svc.workers.create("reader", entry="workers.nb:Reader", params=access, actor="op")
+        svc.workers.start("reader", actor="op")
+        sessions: list[str] = []
+        for _ in range(2):
+            async with asyncio.timeout(20):
+                while (view := svc.workers.view("reader")).state != "RUNNING":
+                    assert view.state != "FAILED", view
+                    await asyncio.sleep(0.02)
+            session = nb.hub.active["wk_reader"]
+            sessions.append(session.session_id)
+            _end_process(view)
+            async with asyncio.timeout(10):
+                while svc.workers.view("reader").state == "RUNNING":
+                    await asyncio.sleep(0.02)
+            assert "wk_reader" not in nb.hub.active
+        assert sessions[0] != sessions[1]
+        codes = {a.code for a in svc._app.alerts.recent(100)}
+        assert "WORKER_CRASHED" in codes and not {c for c in codes if c.startswith("STRATEGY_")}
+        page = (await svc.workers.logs.read_logs("reader", limit=500)).to_dict()
+        assert [item["secret"] for item in page["items"] if item["msg"] == "orders"] == ["***", "***"]
+    finally:
+        if nb is not None:
+            await nb.stop()
+        await svc.stop()
+
+
+# ---------------------------------------------------------------------- End-of-day reconciliation
+
+
+async def test_reconciliation_starts_tasks_only_if_an_account_was_reconciled_on_a_trading_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The backup and the profit statistics run after every reconciliation, as before."""
+    accounts = (
+        f"agents: {{ag: {{provider: htsc, auth_token: {'Ag3nt_token-' * 4}}}}}\n"
+        "accounts:\n"
+        "  a: {agent_id: ag, broker_account_id: '1', account_type: STOCK}\n"
+        "  b: {agent_id: ag, broker_account_id: '2', account_type: STOCK}\n"
+        "calendar: {open_days: ['20261202']}\n"
+    )
+    offline, stale, ok = AccountReadiness.OFFLINE, "STALE", "OK"
+    for i, (day, outcome, told) in enumerate(
+        (
+            (2, {"a": offline, "b": offline}, None),
+            (2, {"a": stale, "b": RuntimeError("lost")}, None),
+            (2, {"a": ok, "b": ok}, []),
+            (2, {"a": ok, "b": stale}, ["b"]),
+            (2, {"a": RuntimeError("lost"), "b": ok}, ["a"]),
+            (2, {"a": offline, "b": ok}, ["a"]),
+            (3, {"a": ok, "b": ok}, None),  # the calendar does not know this Thursday
+        )
+    ):
+        path = tmp_path / str(i)
+        path.mkdir()
+        clock = FakeClock()
+        clock.set_dt(datetime.datetime(2026, 12, day, 15, 42))
+        app = GatewayApp(_gateway_config(path, extra=accounts), clock=clock)
+        try:
+            _seed_eod_task(app)
+            after: list[str] = []
+            monkeypatch.setattr(app, "trigger_eod_backup", lambda: after.append("backup"))  # noqa: B023
+            monkeypatch.setattr(app.pnl, "on_eod", lambda: after.append("pnl"))  # noqa: B023
+
+            def state(account_id: str) -> AccountReadiness:
+                return offline if outcome[account_id] is offline else AccountReadiness.READY  # noqa: B023
+
+            async def reconcile(acct: Any, trigger: str, **_kw: Any) -> ReconResult:
+                result = outcome[acct.account_id]  # noqa: B023
+                if isinstance(result, Exception):
+                    raise result
+                return ReconResult(acct.account_id, trigger, 1, 0, 0, 0, 0, str(result))
+
+            monkeypatch.setattr(app.agents, "account_state", state)
+            monkeypatch.setattr(app.reconciler, "reconcile", reconcile)
+            for _ in range(2):
+                await app.reconciler.run_eod()
+                clock.advance(2)
+                app.workers.tick()
+            runs = app.workers.store.runs("w1")
+            assert [(r.source, r.state) for r in runs] == ([] if told is None else [("EVENT", "QUEUED")]), outcome
+            if told:
+                assert json.loads(runs[0].result_json or "") == {"failed_accounts": told}
+            assert after == ["pnl", "backup"] * 2, outcome
+        finally:
+            await app.stop()
+
+
+async def test_gateway_started_after_the_reconciliation_time_starts_nothing_that_day(tmp_path: Path) -> None:
+    clock = FakeClock()
+    clock.set_dt(datetime.datetime(2026, 12, 2, 16, 0))
+    app = GatewayApp(_gateway_config(tmp_path, extra="calendar: {open_days: ['20261202']}\n"), clock=clock)
+    try:
+        _seed_eod_task(app)
+        for _ in range(5):
+            app.reconciler.tick()
+            await asyncio.sleep(0)
+            clock.advance(2)
+            app.workers.tick()
+        assert app.workers.store.runs("w1") == []
+        assert "EOD_WINDOW_PASSED_ON_BOOT" in [a.code for a in app.alerts.recent(20)]
+    finally:
+        await app.stop()
+
+
+def _seed_eod_task(app: GatewayApp) -> None:
+    _seed(app.workers.store, "w1")
+    with app.workers.store.tx() as tx:
+        tx.insert(
+            WorkerTaskRow(
+                worker_id="w1", task="quick", enabled=True, actor="op", updated_us=1, cursors_json="[1]",
+                config_json=json.dumps({"triggers": [{"kind": "eod"}]}),
+            )
+        )  # fmt: skip
+    app.workers.on_gateway_startup(restore_pending=False)

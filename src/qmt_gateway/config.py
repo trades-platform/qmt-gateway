@@ -48,6 +48,7 @@ SECRET_RE = re.compile(r"[A-Za-z0-9_-]{43,256}")  # tools/gen_token.py output fo
 SECRET_MIN_DISTINCT_CHARS = 16
 GATEWAY_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 WORKBENCH_STRATEGY_PREFIX = "wb_"
+WORKER_STRATEGY_PREFIX = "wk_"  # only for new strategies: older databases may contain some
 _SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 _Z85_KEY_RE = re.compile(r"^[0-9A-Za-z.\-:+=^!/*?&<>()\[\]{}@%$#]{40}$")
 _UNIX_MODE_RE = re.compile(r"0?[0-7]{3}")
@@ -1377,6 +1378,8 @@ def _collect_strategy_validation_errors(
             continue
         if sid.lower().startswith(WORKBENCH_STRATEGY_PREFIX):
             errors.append(f"{where}: the {WORKBENCH_STRATEGY_PREFIX} prefix is reserved for the Workbench")
+        if sid.lower().startswith(WORKER_STRATEGY_PREFIX):
+            errors.append(f"{where}: the {WORKER_STRATEGY_PREFIX} prefix is reserved for background workers")
         if is_windows_reserved_sid(sid):
             errors.append(f"{where}: strategy_id conflicts with a Windows reserved device name")
         norm = normalize_strategy_id(sid)

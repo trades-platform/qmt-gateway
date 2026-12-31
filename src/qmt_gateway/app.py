@@ -46,6 +46,7 @@ from qmt_gateway.core.system_settings import SystemSettingsStore
 from qmt_gateway.core.takeover import TakeoverRegistry
 from qmt_gateway.core.tickflow import TickflowSource
 from qmt_gateway.core.winjob import set_windows_anti_sleep
+from qmt_gateway.core.worker_identity import WorkerIdentities
 from qmt_gateway.core.worker_manager import WorkerManager
 from qmt_gateway.core.worker_store import WorkerStore
 from qmt_gateway.domain.accounts import AccountRouter
@@ -363,6 +364,12 @@ class GatewayApp:
                 clock=self.clock,
             )
             self.strategy_logs.bind_session_probe(self.takeover.has_active_session)
+            self.worker_identities = WorkerIdentities(
+                config,
+                local_url=self.spm._local_nb_url,
+                strategy_ids=lambda: self.strategy_registry.generation.strategies,
+                pin_secrets=partial(self._set_pinned_secrets, "workers"),
+            )
             self.workers = WorkerManager(
                 config,
                 WorkerStore(self.db),
@@ -371,6 +378,7 @@ class GatewayApp:
                 runner=self.worker_runner,
                 is_trading_day=self.calendar.is_trading_day,
                 clock=self.clock,
+                identities=self.worker_identities,
             )
             self._backup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qgw-backup")
             self._eod_backup_deferred: bool = False
@@ -423,6 +431,7 @@ class GatewayApp:
                 spawn=self.reconciler._spawn,
             )
             self.reconciler.bind_eod_backup_hook(self._on_eod_complete)
+            self.reconciler.bind_eod_result_hook(self.workers.on_eod_reconciled)
 
             self.oms.bind_allocation(self.allocation, self.strategy_registry)
             self.oms.bind_calendar(self.calendar)

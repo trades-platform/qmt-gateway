@@ -38,6 +38,7 @@ export function newRule(): RuleDraft {
 }
 
 export function draftOf(rule: TriggerRule): RuleDraft {
+  if (rule.kind === "eod") return { ...newRule(), kind: "eod" };
   const base: RuleDraft = {
     ...newRule(),
     kind: rule.kind,
@@ -59,6 +60,7 @@ export function normalizeTime(text: string): string {
 }
 
 export function ruleOf(d: RuleDraft): TriggerRule {
+  if (d.kind === "eod") return { kind: "eod" };
   const dates = {
     days: d.days,
     weekdays: d.dateMode === "weekdays" ? d.weekdays : [],
@@ -76,6 +78,7 @@ export function ruleOf(d: RuleDraft): TriggerRule {
 /** 选了「每周」或「每月」却没有勾选日期时，网关会当作不限制，因此要在提交前拦住。 */
 export function draftProblem(rules: readonly RuleDraft[]): string | null {
   for (const [i, d] of rules.entries()) {
+    if (d.kind === "eod") continue;
     if ((d.dateMode === "weekdays" && d.weekdays.length === 0) || (d.dateMode === "month_days" && d.monthDays.length === 0)) {
       return `第 ${i + 1} 条规则：请至少选择一天，或改为不限日期`;
     }

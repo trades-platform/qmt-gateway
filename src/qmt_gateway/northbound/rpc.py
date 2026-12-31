@@ -294,6 +294,12 @@ log = logging.getLogger("qmt_gateway.northbound.rpc")
 _T = TypeVar("_T")
 
 DOWNLOAD_JOBS_PER_STRATEGY = 256
+# Refused to background workers while orders may be placed: these occupy the Agent thread that also places orders.
+# ``download_status`` is not among them, so that a download started earlier can be followed.
+WORKER_OFF_HOURS_METHODS: frozenset[str] = frozenset(
+    {"get_market_data", "download_history_data", "get_sector_list", "get_sector_stocks"}
+)
+MARKET_HOURS_REASON = "market_hours"
 _FIELD_AT_RE = re.compile(r"at `\$\.([A-Za-z_][A-Za-z0-9_]*)")
 _FIELD_MISSING_RE = re.compile(r"missing required field `([A-Za-z_][A-Za-z0-9_]*)`")
 # Value-set fields answer E_INVALID_PARAM{field, supported} (D17).
@@ -517,6 +523,10 @@ class NbRpcDispatcher:
             raise GatewayError(E_FORBIDDEN, "forbidden")
         if spec.category == "download" and not s.allow_download:
             raise GatewayError(E_FORBIDDEN, "forbidden")
+        if s.is_worker and spec.name in WORKER_OFF_HOURS_METHODS and self.hub.service.in_order_hours():
+            raise GatewayError(
+                E_FORBIDDEN, "not available to background workers now", data={"reason": MARKET_HOURS_REASON}
+            )
 
     def validate(self, s: NbSession, spec: NbMethodSpec, params: Any) -> None:
         """Cross-field checks not expressible in ``Meta`` (D17), before the account scope check (D11 order ②)."""
