@@ -18,9 +18,11 @@ from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import load_config_text
 from qmt_gateway.constants import E_BUSY, E_FORBIDDEN, E_INVALID_PARAM, E_NOT_FOUND
+from qmt_gateway.core.log_reader import LogReader
 from qmt_gateway.core.strategy_logs import MAX_SSE_GLOBAL, MAX_SSE_PER_SID
 from qmt_gateway.core.strategy_registry import StrategyRevConfig
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.redaction import SecretRedactor
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
@@ -77,11 +79,12 @@ def _make_app(tmp_path: Path, *, clock: FakeClock | None = None) -> tuple[Gatewa
 
 
 def test_strategy_logs_ast_has_zero_os_kill_calls() -> None:
-    src = (REPO_ROOT / "src/qmt_gateway/core/strategy_logs.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "kill":
-            raise AssertionError(f"forbidden .kill attribute in strategy_logs.py:{node.lineno}")
+    for name in ("strategy_logs.py", "log_reader.py"):
+        src = (REPO_ROOT / "src/qmt_gateway/core" / name).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "kill":
+                raise AssertionError(f"forbidden .kill attribute in {name}:{node.lineno}")
 
 
 async def test_pagination_rollover_partial_line_redaction_and_backscan_cap(tmp_path: Path) -> None:
@@ -223,6 +226,38 @@ async def test_day_filter_uses_line_time_not_segment_numbers(tmp_path: Path) -> 
         assert err_page.available_days == ["20261222", "20261221"]
     finally:
         await app.stop(0.2)
+
+
+async def test_log_reader_splits_days_in_the_callers_time_zone(tmp_path: Path) -> None:
+    tz = datetime.timezone(datetime.timedelta(hours=-5))
+    midnight = int(datetime.datetime(2026, 12, 23, tzinfo=tz).timestamp())
+    sdir = tmp_path / "w1"
+    sdir.mkdir()
+    stamps = {"before": midnight - 1, "after": midnight}
+    (sdir / "app-00000001.jsonl").write_text(
+        "".join(json.dumps({"ts_us": s * 1_000_000, "msg": m}) + "\n" for m, s in stamps.items()), encoding="utf-8"
+    )
+    err = sdir / "stderr-00000001.log"
+    err.write_text("late\n", encoding="utf-8")
+    os.utime(err, (midnight - 1, midnight - 1))
+    reader = LogReader(
+        SecretRedactor(()),
+        log_root=tmp_path,
+        validate_key=lambda _key: None,
+        kind="worker",
+        thread_name_prefix="t-logs",
+        tz=tz,
+    )
+    try:
+        for stream, day, want in (
+            ("app", "20261222", ["before"]),
+            ("app", "20261223", ["after"]),
+            ("stderr", "20261222", ["late"]),
+        ):
+            page = await reader.read_logs("w1", stream=stream, day=day)  # type: ignore[arg-type]
+            assert [it["msg"] for it in page.items] == want, (stream, day)
+    finally:
+        reader.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink & FIFO test")

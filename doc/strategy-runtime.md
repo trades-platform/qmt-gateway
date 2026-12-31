@@ -81,7 +81,7 @@ flowchart TB
 
 ### 2.1 边界与配置
 
-- **代码归属**：`src/qmt_gateway/core/strategy_procs.py`（纯 stdlib）与 `src/qmt_gateway/core/winjob.py`（Windows Job Object，`ctypes` 全部置于 `if sys.platform == "win32":` 保护下，须同时通过 `mypy src` 与 `mypy --platform win32 src`）。
+- **代码归属**：`src/qmt_gateway/core/strategy_procs.py`（纯 stdlib）、`src/qmt_gateway/core/childproc.py`（启动、停止指令与终止进程树等子进程底层函数）与 `src/qmt_gateway/core/winjob.py`（Windows Job Object，`ctypes` 全部置于 `if sys.platform == "win32":` 保护下，须同时通过 `mypy src` 与 `mypy --platform win32 src`）。
 - **单向零导入边界**：SPM 仅以字符串形式执行 `[python, "-m", "qgw_strategy", "run", sid, "--managed", "--log-dir", L, "--state-dir", S]`，配置经 `stdin` 首行下发（§9.7），**严禁** import `qgw_strategy` 或 `strategies`（由 `import-linter` 契约 `gateway-no-strategy` 强制）。`python` 默认取 `sys.executable`，也可指向独立 venv 的解释器作为依赖隔离接缝。
 - **门面暴露**：两个入口（`python -m qmt_gateway` 与 `qmt-gateway-web`）均装配 SPM，并经 `GatewayService` 暴露只读与写操作门面，Web 层严禁绕过门面直访 `app`。
 
@@ -548,7 +548,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
 
 ## 7. Web 统一控制与有界日志查看
 
-### 7.1 策略日志采集与有界读取（`qgw_strategy.logsink` + `core/strategy_logs.py`）
+### 7.1 策略日志采集与有界读取（`qgw_strategy.logsink` + `core/strategy_logs.py` + `core/log_reader.py`）
 
 - **不走 `qgw-nb/1`**：策略进程直接写本机共享日志目录 `<log_dir>/<sid>/`，连接前崩溃（退出 2/3/4）与导入异常均可完整捕获，交易热路径零侵入。
 - **写入端**：
@@ -637,7 +637,7 @@ src/qgw_strategy/                              # 框架（进 qmt-gateway wheel�
   api.py  _money.py  statedb.py  testing.py  live.py  host.py  logsink.py  config.py  cli.py  __main__.py
 strategies/                                    # 用户策略（仓顶层，不进 wheel；只允许 import qgw_strategy.api / .testing）
   grid.py  _grid/  _common/
-src/qmt_gateway/core/                          # strategy_registry.py / strategy_procs.py / winjob.py / takeover.py / cancel_jobs.py / strategy_logs.py / backup.py / notify.py / calendar.py
+src/qmt_gateway/core/                          # strategy_registry.py / strategy_procs.py / childproc.py / winjob.py / takeover.py / cancel_jobs.py / strategy_logs.py / log_reader.py / backup.py / notify.py / calendar.py
 src/qmt_gateway/web/                           # guards.py / api_strategies.py / api_strategy_config.py / api_strategy_logs.py / api_allocations.py / api_restore.py
 deploy/windows/install_gateway_task.ps1        # Windows 自带 schtasks 安装脚本（零 NSSM）
 deploy/linux/qgw-strategy@.service             # 可选外部模式（仅 Linux）
