@@ -30,6 +30,8 @@ from tests.component.test_shared_allocation import (
     _seed_stock_snapshot,
 )
 
+pytestmark = pytest.mark.trading_days("20261221", "20261222")
+
 FRI, MON, TUE = "20261218", "20261221", "20261222"
 SYM = "600519.SH"
 YUAN = 10_000

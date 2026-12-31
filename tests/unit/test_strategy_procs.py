@@ -25,6 +25,8 @@ from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.storage.db import UnitOfWork
 
+pytestmark = pytest.mark.trading_days("20261222", "20261223")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 
@@ -50,7 +52,6 @@ def _yaml(db_path: Path, state_root: Path, log_root: Path, *, extra: str = "") -
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_b: {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222", "20261223"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b8"\n'
         "  listeners:\n"
@@ -329,7 +330,7 @@ async def test_preflight_refuses_a_live_start_before_anything_is_written_or_stop
     monkeypatch.delenv("TICKFLOW_TOKEN", raising=False)
     unlimited = "risk:\n  accounts:\n    acc_b: {max_daily_actions: null}\n"
     cfg = load_config_text(_yaml(tmp_path / "pre.db", tmp_path / "st", tmp_path / "lg", extra=unlimited))
-    app = GatewayApp(cfg, clock=_clock_at(10, 0, day=24))  # not in open_days: calendar unknown
+    app = GatewayApp(cfg, clock=_clock_at(10, 0, day=24))  # calendar unknown
     try:
         reg = app.strategy_registry
         app.spm._command_builder = lambda _s, _l, _st: [
@@ -539,7 +540,9 @@ async def test_switch_wait_survives_two_restarts_and_blocks_all_starts_and_resto
 # ---- 8. Manual stop excluded, widening restorable_rev excluded, 7-check auto-restore gate, StopReport & symlink ----
 
 
-async def test_restore_rules_7check_gate_shutdown_fence_stop_report_and_symlink_refusal(tmp_path: Path) -> None:
+async def test_restore_rules_7check_gate_shutdown_fence_stop_report_and_symlink_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     clock = _clock_at(10, 0, day=22)
     db_path = tmp_path / "gate.db"
     log_root = tmp_path / "lg"
@@ -591,12 +594,11 @@ async def test_restore_rules_7check_gate_shutdown_fence_stop_report_and_symlink_
         ok_nw, r_nw = app2.spm.check_auto_restore_gate(web_ready=False)
         assert not ok_nw and "web_not_ready" in r_nw
 
-        app2.calendar._open_days = frozenset()
-        app2.calendar._closed_days = frozenset({"20261222"})
-        ok_nt, r_nt = app2.spm.check_auto_restore_gate(web_ready=True)
-        assert not ok_nt and "not_confirmed_trading_day" in r_nt
-        app2.calendar._closed_days = frozenset()
-        app2.calendar._open_days = frozenset({"20261222"})
+        for known in (False, None):
+            with monkeypatch.context() as m:
+                m.setattr(app2.calendar, "is_trading_day", lambda _day, known=known: known)
+                ok_nt, r_nt = app2.spm.check_auto_restore_gate(web_ready=True)
+            assert not ok_nt and "not_confirmed_trading_day" in r_nt
 
         with UnitOfWork(app2.db) as uow:
             uow.execute("INSERT INTO meta(key, value) VALUES('restore_pending', 'b-1')")

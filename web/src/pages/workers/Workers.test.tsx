@@ -109,7 +109,7 @@ function resp(w: WorkerView | null, over: Partial<WorkersResp> = {}): WorkersRes
     restore_pending: false,
     now_us: NOW,
     timezone: "Asia/Shanghai",
-    calendar: { day: "20270104", trading_day: true, closed_days_missing: false },
+    calendar: { day: "20270104", trading_day: true },
     items: w ? [w] : [],
     ...over,
   };
@@ -178,7 +178,7 @@ describe("后台服务的刷新与列表", () => {
     await dom.unmount();
   });
 
-  it("没有服务时显示新建入口；等待交易日历与未配置休市日有明确说明", async () => {
+  it("没有服务时显示新建入口；等待交易日历与开市未知有明确说明", async () => {
     const list = vi.spyOn(workersApi, "list").mockResolvedValue(resp(null));
     let dom = await open("/workers");
     expect(text(dom)).toContain("还没有后台服务");
@@ -187,12 +187,12 @@ describe("后台服务的刷新与列表", () => {
 
     list.mockResolvedValue(
       resp(worker({}, { next_fire_us: NOW - 60e6, next_confirmed: false, waiting_calendar_until_us: NOW + 540e6 }), {
-        calendar: { day: "20270104", trading_day: null, closed_days_missing: true },
+        calendar: { day: "20270104", trading_day: null },
       }),
     );
     dom = await open("/workers");
     expect(text(dom)).toContain("等待交易日历：14:59:00，最晚 15:09:00");
-    expect(text(dom)).toContain("2027 年未配置休市日");
+    expect(text(dom)).toContain("开市未知");
     await dom.unmount();
   });
 

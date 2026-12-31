@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 import errno
 import hashlib
 import importlib.util
@@ -75,7 +74,6 @@ _MIB = 1 << 20
 # strategy/proxy secret >= 43 chars) can ever be reproduced by an error message.
 _SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,31}")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_YYYYMMDD_RE = re.compile(r"^\d{8}$")
 
 WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
     {
@@ -301,8 +299,6 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 class CalendarConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     order_windows: list[str] = msgspec.field(default_factory=lambda: ["09:15-11:30", "13:00-15:00"])
     no_cancel_windows: list[str] = msgspec.field(default_factory=lambda: ["09:20-09:25", "14:57-15:00"])
-    closed_days: list[str] = msgspec.field(default_factory=list)
-    open_days: list[str] = msgspec.field(default_factory=list)
 
 
 class CrashLoopConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -1141,28 +1137,9 @@ def _validate_time_windows(ranges: list[str], field_name: str) -> None:
             raise ConfigError(f"{field_name} ranges must not overlap")
 
 
-def _validate_yyyymmdd_list(days: list[str], field_name: str) -> set[str]:
-    seen: set[str] = set()
-    for i, item in enumerate(days):
-        if not _YYYYMMDD_RE.fullmatch(item):
-            raise ConfigError(f"{field_name}[{i}] must be a YYYYMMDD date string")
-        try:
-            datetime.datetime.strptime(item, "%Y%m%d")
-        except ValueError:
-            raise ConfigError(f"{field_name}[{i}] is not a valid calendar date") from None
-        if item in seen:
-            raise ConfigError(f"{field_name}[{i}] is a duplicate date")
-        seen.add(item)
-    return seen
-
-
 def _validate_calendar(cfg: GatewayConfig) -> None:
     _validate_time_windows(cfg.calendar.order_windows, "calendar.order_windows")
     _validate_time_windows(cfg.calendar.no_cancel_windows, "calendar.no_cancel_windows")
-    closed = _validate_yyyymmdd_list(cfg.calendar.closed_days, "calendar.closed_days")
-    opened = _validate_yyyymmdd_list(cfg.calendar.open_days, "calendar.open_days")
-    if closed & opened:
-        raise ConfigError("calendar.closed_days and calendar.open_days must not overlap")
 
 
 RunnerDisabledReason = Literal["disabled_by_config", "no_local_northbound", "memory_db"]

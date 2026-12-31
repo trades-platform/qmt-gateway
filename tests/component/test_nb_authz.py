@@ -454,9 +454,9 @@ async def test_background_worker_reads_its_accounts_and_can_never_trade(tmp_path
         assert policy.get("config") is None and set(policy["account_modes"]) == {STOCK}
 
 
+@pytest.mark.trading_days("20261202", closed=["20261203"])  # 2026-12-04 stays unknown
 async def test_background_worker_cannot_query_history_while_orders_may_be_placed(tmp_path: Path) -> None:
-    calendar = {"open_days": ["20261202"], "closed_days": ["20261203"]}  # 2026-12-04 stays unknown
-    async with NbHarness(tmp_path, strategies={SID: {"allow_download": True}}, extra={"calendar": calendar}) as h:
+    async with NbHarness(tmp_path, strategies={SID: {"allow_download": True}}) as h:
         agent = AgentScript(h.agent)  # type: ignore[arg-type]
         h.add_old_strategy("wk_old", allow_download=True)
         login = h.admit_worker(allow_download=True)

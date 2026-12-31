@@ -24,6 +24,8 @@ from qmt_gateway.core.strategy_registry import StrategyRevConfig
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.redaction import SecretRedactor
 
+pytestmark = pytest.mark.trading_days("20261222")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 AGENT_TOKEN = "agent_token_0123456789_abcdef_0123456789"
 WEB_SECRET = "web_secret_token_0123456789_abcdef_xyz987"
@@ -51,7 +53,6 @@ def _make_app(tmp_path: Path, *, clock: FakeClock | None = None) -> tuple[Gatewa
         f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b9"\n'
         "  listeners:\n"

@@ -66,8 +66,6 @@ risk:
 calendar:
   order_windows: ["09:15-11:30", "13:00-15:00"]       # 左闭右开
   no_cancel_windows: ["09:20-09:25", "14:57-15:00"]   # 左闭右开
-  closed_days: []                       # YYYYMMDD，人工覆盖，优先于 QMT 日历
-  open_days: []
 ```
 
 以上是账户级与市场级设置，保留在 YAML，修改后须重启 Gateway；其中的限额是**账户限额**。**共享账户、策略与每策略限额只存数据库**，在 Web 上维护（`doc/strategy-runtime.md` §9）：
@@ -514,7 +512,7 @@ U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qt
 
 ### 7.2 交易日历（`core/calendar.py`）与账日推进
 
-- **三态日历（交易日 / 非交易日 / 未知）**：`open_days`/`closed_days` 优先覆盖 → 周末为非交易日 → 直查 Agent `get_trading_dates(SH, D-14, D)`（绕开缓存空列表 1 小时的 `refdata`），空列表/失败/仅早于 D 均判「未知」（按非交易日禁新单，每 60s 重查并告警）。
+- **三态日历（交易日 / 非交易日 / 未知）**：周末为非交易日 → 深交所官网日历（`core/exchange_calendar.py` 自动同步，缓存在 `meta` 表，覆盖到的月份以它为准）→ 未覆盖时直查 Agent `get_trading_dates(SH, D-14, D)`（绕开缓存空列表 1 小时的 `refdata`），空列表/失败/仅早于 D 均判「未知」（按非交易日禁新单，每 60s 重查并告警）。
 - **账日日切**：仅当今天为交易日且已取得今日完整快照时，在单 UoW 内执行：对每条 `sellable_qty ≠ total_qty` 的持仓写 `ROLLOVER` 日志（`sellable_delta = total_qty − sellable_qty`）→ 更新 `sellable_qty = total_qty` → 对柜台可卖不足的标的同事务写 `ROLLOVER_UNCONFIRMED(SELL)` → 推进 `account_day`（提交后才刷新内存，无中间态）。自然日定时与 `load_from_db` 不直接日切；周末/节假日重启不提前解锁 T+1。
 
 ---

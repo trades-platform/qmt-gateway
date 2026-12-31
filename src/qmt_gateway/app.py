@@ -10,6 +10,7 @@ from functools import partial
 import json
 import logging
 import logging.handlers
+import os
 import queue
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar, szse_fetcher
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -64,6 +66,9 @@ from qmt_gateway.transport.registry import create_server
 from qmt_gateway.transport.spi import ServerTransport, TransportOptions
 
 log = logging.getLogger("qmt_gateway.app")
+
+# "off" keeps the gateway from asking the exchange for its trading calendar, as in tests.
+CALENDAR_SYNC_ENV = "QGW_CALENDAR_SYNC"
 
 
 class _JsonLogFormatter(logging.Formatter):
@@ -208,7 +213,13 @@ class GatewayApp:
             self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
             self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
             self.bus = EventBus(self.db, self.repo, clock=self.clock)
-            self.calendar = TradingCalendar(config.calendar, clock=self.clock, alerts=self.alerts)
+            online = str(db_path) != ":memory:" and os.environ.get(CALENDAR_SYNC_ENV) != "off"
+            self.exchange_calendar = ExchangeCalendar(
+                self.db, clock=self.clock, fetch=szse_fetcher() if online else None
+            )
+            self.calendar = TradingCalendar(
+                config.calendar, clock=self.clock, alerts=self.alerts, exchange=self.exchange_calendar
+            )
             self.risk = RiskEngine(
                 config.risk,
                 self.db,
@@ -379,7 +390,9 @@ class GatewayApp:
                 is_trading_day=self.calendar.is_trading_day,
                 clock=self.clock,
                 identities=self.worker_identities,
+                calendar_settled=self.exchange_calendar.settled,
             )
+            self.exchange_calendar.on_change = self.workers.on_calendar_changed
             self._backup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qgw-backup")
             self._eod_backup_deferred: bool = False
             self.last_backup_us: int | None = None
@@ -739,6 +752,7 @@ class GatewayApp:
                     ("reconciler.tick", self.reconciler.tick),
                     ("quotes.tick", self.quotes.tick),
                     ("quote_fallback.tick", self.quote_fallback.tick),
+                    ("exchange_calendar.tick", self.exchange_calendar.tick),
                     ("calendar.tick", self.calendar.tick),
                     ("workers.tick", self.workers.tick),
                     ("takeover.tick", self.takeover.tick),
@@ -803,6 +817,7 @@ class GatewayApp:
         for comp_name, coro in (
             ("quote_fallback", self.quote_fallback.shutdown()),
             ("quotes", self.quotes.shutdown()),
+            ("exchange_calendar", self.exchange_calendar.shutdown()),
             ("reconciler", self.reconciler.shutdown()),
             ("agents", self.agents.shutdown()),
         ):

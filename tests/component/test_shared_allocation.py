@@ -62,6 +62,8 @@ from qmt_gateway.web.app import create_app
 from tests.helpers.b_series_kit import FakeLink
 from tests.helpers.b_series_kit import clock_at as _b_clock_at
 
+pytestmark = pytest.mark.trading_days("20261221", "20261222")
+
 AGENT_TOKEN = "shared_v2_agent_token_0123456789_abcdef_012345"
 WEB_TOKEN = "shared_v2_web_token_0123456789_abcdef_01234567"
 
@@ -149,7 +151,6 @@ def _make_v2_env(tmp_path: Path) -> tuple[GatewayApp, FakeClock, GatewayService]
         '  acc_credit: {agent_id: htsc-01, broker_account_id: "9990001", account_type: CREDIT}\n'
         '  acc_credit_excl: {agent_id: htsc-01, broker_account_id: "9990002", account_type: CREDIT}\n'
         '  acc_stock: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261221", "20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-v2"\n'
         "  listeners:\n"

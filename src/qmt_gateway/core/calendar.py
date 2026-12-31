@@ -1,9 +1,9 @@
 """Three-state trading calendar and market phase windows (§7.2, B2).
 
-Precedence: YAML ``open_days`` / ``closed_days`` overrides > weekend (non-trading) > direct Agent
-``get_trading_dates(SH, D-14, D)`` query (bypassing RefDataHub's 1h empty-list cache). Empty list,
-RPC failure, or only dates strictly earlier than ``D`` evaluate to ``UNKNOWN`` (``None``), which
-blocks new orders fail-closed and retries every 60s with a ``CALENDAR_UNKNOWN`` alert.
+Precedence: weekend (non-trading) > official calendar synced from the exchange (``exchange_calendar``) > direct
+Agent ``get_trading_dates(SH, D-14, D)`` query (bypassing RefDataHub's 1h empty-list cache) for days the former does
+not cover. Empty list, RPC failure, or only dates strictly earlier than ``D`` evaluate to ``UNKNOWN`` (``None``),
+which blocks new orders fail-closed and retries every 60s with a ``CALENDAR_UNKNOWN`` alert.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from typing import Any, Literal, Protocol
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import CalendarConfig
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar
 
 log = logging.getLogger("qmt_gateway.core.calendar")
 
@@ -98,8 +99,10 @@ class TradingCalendar:
         source_selector: Callable[[], str | None] | None = None,
         spawn: Callable[[Awaitable[Any], str], Any] | None = None,
         should_enforce: Callable[[], bool] | None = None,
+        exchange: ExchangeCalendar | None = None,
     ) -> None:
         self.config = config
+        self._exchange = exchange
         self._clock = clock or SystemClock()
         self._alerts = alerts
         self._rpc_caller = rpc_caller
@@ -111,8 +114,6 @@ class TradingCalendar:
         self._no_cancel_windows_str: tuple[str, ...] = tuple(config.no_cancel_windows)
         self._order_windows: tuple[tuple[int, int], ...] = _parse_windows(config.order_windows)
         self._no_cancel_windows: tuple[tuple[int, int], ...] = _parse_windows(config.no_cancel_windows)
-        self._closed_days: frozenset[str] = frozenset(config.closed_days)
-        self._open_days: frozenset[str] = frozenset(config.open_days)
 
         # Broker-confirmed trading days (only populated from valid non-empty broker responses, never empty lists!)
         self._confirmed_trading_days: set[str] = set()
@@ -139,18 +140,17 @@ class TradingCalendar:
     def is_trading_day(self, day: str | None = None) -> bool | None:
         """Synchronous three-state trading-day lookup: True / False / None (unknown)."""
         d = day if day is not None else self._clock.trading_day()
-        # 1. Manual YAML overrides always win
-        if d in self._open_days:
-            return True
-        if d in self._closed_days:
-            return False
-        # 2. Weekends are non-trading days
+        # 1. Weekends are non-trading days
         try:
             dt = datetime.datetime.strptime(d, "%Y%m%d").date()
         except ValueError:
             return None
         if dt.weekday() >= 5:
             return False
+        # 2. The exchange's own calendar decides every day it covers
+        official = self._exchange.is_open(d) if self._exchange is not None else None
+        if official is not None:
+            return official
         # 3. Broker-confirmed knowledge (empty responses are NEVER cached)
         if d in self._confirmed_trading_days:
             return True
@@ -291,6 +291,8 @@ class TradingCalendar:
         if self._refresh_inflight or self._spawn is None or self._source_selector is None:
             return
         if self._should_enforce is not None and not self._should_enforce():
+            return
+        if self._exchange is not None and not self._exchange.settled():
             return
         today = self._clock.trading_day()
         if self.is_trading_day(today) is not None:

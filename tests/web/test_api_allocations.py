@@ -21,6 +21,8 @@ from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 
+pytestmark = pytest.mark.trading_days("20261221", "20261222")
+
 WEB_TOKEN = "b9_alloc_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b9_alloc_agent_htsc01_token_at_least_32_characters"
 
@@ -43,7 +45,6 @@ def _make_cfg(tmp_path: Path) -> Any:
         f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"
         '  acc_s: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261221", "20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b9-alloc"\n'
         "  listeners:\n"
@@ -366,7 +367,6 @@ async def test_get_allocations_returns_account_type_for_disabled_credit_and_stoc
         "accounts:\n"
         '  acc_s: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_c: {agent_id: htsc-01, broker_account_id: "9990001", account_type: CREDIT}\n'
-        'calendar:\n  open_days: ["20261221", "20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-issue46"\n'
         "  listeners:\n"

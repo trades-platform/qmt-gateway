@@ -26,6 +26,8 @@ import stat
 import time
 from qmt_gateway.web.server import serve_web  # noqa: E402
 
+pytestmark = pytest.mark.trading_days("20261222")
+
 WEB_TOKEN = "b9_strat_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b9_strat_agent_htsc01_token_at_least_32_characters"
 _GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
@@ -52,7 +54,6 @@ def _make_cfg(tmp_path: Path) -> Any:
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_b: {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b9-strat"\n'
         "  listeners:\n"

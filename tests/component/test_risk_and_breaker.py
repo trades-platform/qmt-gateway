@@ -74,7 +74,7 @@ def _attach_fake_ready_agent(app: GatewayApp) -> _FakeLink:
     return link
 
 
-def _base_yaml(db_path: Path, *, risk_extra: str = "", calendar_extra: str = "") -> str:
+def _base_yaml(db_path: Path, *, risk_extra: str = "") -> str:
     return (
         'node_id: "1"\n'
         f'database:\n  path: "{db_path.as_posix()}"\n'
@@ -85,7 +85,6 @@ def _base_yaml(db_path: Path, *, risk_extra: str = "", calendar_extra: str = "")
         '  acc_2: {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
         '  acc_3: {agent_id: htsc-01, broker_account_id: "8880003", account_type: STOCK}\n'
         f"{risk_extra}"
-        f"{calendar_extra}"
     )
 
 
@@ -103,6 +102,7 @@ def _ctx(sid: str, *accounts: str) -> CallerContext:
 # ---- 1. Rule 0 session guard (E_MARKET_CLOSED 4017) & cancels never blocked ----
 
 
+@pytest.mark.trading_days("20261222")
 async def test_session_guard_blocks_place_never_blocks_cancel(tmp_path: Path) -> None:
     # Tuesday 10:00 -> advance to 12:00 (lunch break -> outside order_windows)
     clock = _clock_at(10, 0)
@@ -110,7 +110,6 @@ async def test_session_guard_blocks_place_never_blocks_cancel(tmp_path: Path) ->
         _base_yaml(
             tmp_path / "r0.db",
             risk_extra='risk:\n  session_guard: "enforce"\n',
-            calendar_extra='calendar:\n  open_days: ["20261222"]\n',
         )
     )
     app = GatewayApp(cfg, clock=clock)

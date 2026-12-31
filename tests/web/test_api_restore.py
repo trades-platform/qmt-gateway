@@ -21,6 +21,8 @@ from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 
+pytestmark = pytest.mark.trading_days("20261222")
+
 WEB_TOKEN = "b9_restore_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b9_restore_agent_htsc01_token_at_least_32_characters"
 _GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
@@ -44,7 +46,6 @@ def _make_cfg(db_path: Path, backup_dir: Path) -> Any:
         f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b9-restore"\n'
         "  listeners:\n"

@@ -24,6 +24,8 @@ from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 
+pytestmark = pytest.mark.trading_days("20261221", "20261222")
+
 WEB_TOKEN = "b11_ops_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b11_ops_agent_htsc01_token_at_least_32_characters"
 _GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
@@ -56,7 +58,6 @@ def _make_cfg(db_path: Path, backup_dir: Path, *, webhook_url: str = "") -> Any:
         f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"
         '  acc_a: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261221", "20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b11"\n'
         "  listeners:\n"
@@ -360,9 +361,10 @@ async def test_full_restore_e2e_publish_vs_ready_n4_orphan_ack_and_n6_fee_schedu
         await svc2.stop(0.2)
 
 
+@pytest.mark.trading_days()
 async def test_default_session_guard_off_weekday_selfcheck_and_sunday_skip(tmp_path: Path) -> None:
     """B11-01: default session_guard='off' with webhook still refreshes calendar & fires Tue 09:00; Sunday -> 0!"""
-    # Tuesday 2026-12-22 09:01 with NO open_days preconfigured and session_guard='off' (default)
+    # Tuesday 2026-12-22 09:01 with an unknown calendar and session_guard='off' (default)
     tue_clock = _clock_at(9, 1, day=22)
     cfg_tue = load_config_text(
         'node_id: "1"\n'

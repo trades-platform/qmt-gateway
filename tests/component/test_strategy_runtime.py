@@ -74,6 +74,8 @@ from qgw_strategy.logsink import (
     write_status_json,
 )
 
+pytestmark = pytest.mark.trading_days("20261222", "20261223")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
@@ -189,7 +191,6 @@ def _yaml(
         "accounts:\n"
         '  acc_shared: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
         '  acc_excl:   {agent_id: htsc-01, broker_account_id: "8880002", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261222", "20261223"]\n'
         'quotes:\n  source_agents: ["htsc-01"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b7"\n'

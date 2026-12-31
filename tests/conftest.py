@@ -43,7 +43,15 @@ def is_win_proactor_run() -> bool:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Allow Windows CI to run a dedicated SelectorEventLoop job via QGW_WIN_LOOP=selector."""
+    """Keep every gateway offline, including those in child processes.
+
+    Also allow Windows CI to run a dedicated SelectorEventLoop job via QGW_WIN_LOOP=selector.
+    """
+    os.environ["QGW_CALENDAR_SYNC"] = "off"
+    config.addinivalue_line(
+        "markers",
+        "trading_days(*open, closed=()): days the official calendar knows; any other weekday stays unknown",
+    )
     config.addinivalue_line(
         "markers",
         "zmq_selector: ZMQ async runtime test requiring WindowsSelectorEventLoopPolicy on Windows",
@@ -75,6 +83,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
             continue
         if orig_name == "test_nb_qch_30_split_1000_sessions_cpu_lte_multiplexed":
             item.add_marker(skip_selector)
+
+
+@pytest.fixture(autouse=True)
+def _official_calendar(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    mark = request.node.get_closest_marker("trading_days")
+    if mark is not None:
+        from qmt_gateway.core.exchange_calendar import ExchangeCalendar
+
+        days = dict.fromkeys(mark.args, True) | dict.fromkeys(mark.kwargs.get("closed", ()), False)
+        monkeypatch.setattr(ExchangeCalendar, "is_open", lambda _self, day: days.get(day))
 
 
 @pytest.fixture(autouse=True)

@@ -10,8 +10,6 @@ from typing import Any
 import pytest
 
 from qmt_gateway.clock import FakeClock
-from qmt_gateway.config import CalendarConfig
-from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.worker_schedule import (
     Evaluation,
     Schedule,
@@ -128,12 +126,11 @@ def test_date_conditions() -> None:
     assert next_days({"month_days": [-1, 1]}, "02-02 00:00", 3) == ["02-28", "03-01", "03-31"]
     assert next_days({"weekdays": [1, 5]}, "01-01 18:00", 3) == ["01-04", "01-08", "01-11"]
 
-    clock = FakeClock()
-    calendar = TradingCalendar(CalendarConfig(closed_days=["20270101"], open_days=["20270109"]), clock=clock)
-    lookup = calendar.is_trading_day
+    def lookup(day: str) -> bool | None:
+        return day != "20270101" and datetime.datetime.strptime(day, "%Y%m%d").weekday() < 5
+
     assert next_days({"weekdays": [5], "days": "trading"}, "12-31 20:00", 1, lookup) == ["01-08"]
     assert next_days({"days": "closed"}, "12-31 20:00", 3, lookup) == ["01-01", "01-02", "01-03"]
-    assert next_days({"weekdays": [6], "days": "trading"}, "12-31 20:00", 1, lookup) == ["01-09"]
     # Closed on a Friday that matches: nothing happens and nothing is recorded.
     task = Task("01-01 08:00", {"kind": "times", "times": ["09:00"], "weekdays": [5], "days": "trading"})
     assert task.at("01-01 10:00", lookup) == (None, [])

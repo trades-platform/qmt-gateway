@@ -64,7 +64,8 @@ class _Kit:
             agent_subs_updater=self._update_subs,
             agent_caps_getter=lambda _a: frozenset({"get_full_tick"}),
         )
-        calendar = TradingCalendar(CalendarConfig(open_days=list(open_days)), clock=self.clock)
+        calendar = TradingCalendar(CalendarConfig(), clock=self.clock)
+        calendar._confirmed_trading_days.update(open_days)
         self.ctl = FallbackQuoteController(
             self.hub, calendar, self.alerts, source_factory=lambda _c, _k: _FakeSource(self),
             is_agent_ready=lambda a: self.ready[a], clock=self.clock,

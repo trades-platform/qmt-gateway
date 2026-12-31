@@ -36,6 +36,8 @@ from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 
+pytestmark = pytest.mark.trading_days("20261221", "20261222")
+
 WEB_TOKEN = "b11_e2e_shared_web_token_at_least_32_characters_long"
 AGENT_TOKEN = "b11_e2e_shared_agent_token_at_least_32_characters"
 LEGACY_SECRET = "b11_e2e_legacy_yaml_secret_at_least_32_characters"
@@ -70,7 +72,6 @@ def _yaml_text(db_path: Path, backup_dir: Path, *, with_legacy_strategies: bool)
         f'  htsc-01: {{provider: htsc, auth_token: "{AGENT_TOKEN}"}}\n'
         "accounts:\n"
         '  acc_shared: {agent_id: htsc-01, broker_account_id: "8880001", account_type: STOCK}\n'
-        'calendar:\n  open_days: ["20261221", "20261222"]\n'
         "northbound:\n"
         '  gateway_id: "gw-b11-e2e"\n'
         "  listeners:\n"

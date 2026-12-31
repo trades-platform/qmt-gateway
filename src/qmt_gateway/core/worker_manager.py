@@ -347,6 +347,7 @@ class _Task:
     waiting_calendar: bool = False
     failed_alert_us: int | None = None  # set while the task counts as failing
     skip_alert_day: datetime.date | None = None
+    assumed_day: str | None = None  # last day taken for a trading day without knowing, to log it once
 
     @property
     def name(self) -> str:
@@ -505,17 +506,18 @@ class WorkerManager:
         workers_dir: Path | None = None,
         launcher: Launcher | None = None,
         identities: WorkerIdentities | None = None,
+        calendar_settled: Callable[[], bool] = lambda: True,
     ) -> None:
         self.store = store
         self.runner = runner
         self.workers_dir = workers_dir or Path("workers")
         self.heartbeat_s = 5.0
         self._cfg = config.worker_runner
-        self._closed_days = tuple(config.calendar.closed_days)
         # A worker must not hold up the end of the gateway longer than a strategy may.
         self._shutdown_grace_s = float(min(self._cfg.stop_grace_s, config.strategy_runner.stop_grace_s))
         self._alerts = alerts
         self._is_trading_day = is_trading_day
+        self._calendar_settled = calendar_settled
         self._clock = clock
         self._identities = identities or WorkerIdentities(config)
         self._launcher: Launcher = launcher or PipeLauncher(job_required=self._cfg.windows_job == "required")
@@ -716,6 +718,11 @@ class WorkerManager:
             for task in svc.tasks.values()
         )
 
+    def on_calendar_changed(self) -> None:
+        for svc in self._services.values():
+            for task in svc.tasks.values():
+                task.next_day = None
+
     def counts(self) -> dict[str, int]:
         return {
             "expected": sum(svc.row.desired == "running" for svc in self._services.values()),
@@ -738,18 +745,22 @@ class WorkerManager:
     def on_eod_reconciled(self, day: str, reconciled: Sequence[str], failed: Sequence[str]) -> None:
         """The end-of-day reconciliation of ``day`` (``YYYYMMDD``) is over. One account that never comes online must
         not keep the tasks from running, so they are told about it instead."""
-        if not reconciled or self._is_trading_day(day) is not True:
+        trading = self._is_trading_day(day)
+        if not reconciled or trading is False:
             return
         if self._locked or self._stopping or self.unavailable_reason is not None:
             return
         midnight = datetime.datetime.strptime(day, "%Y%m%d").replace(tzinfo=self._clock.tz)
         slot_us, at_us = int(midnight.timestamp()) * _US, self._clock.now_us()
-        self._eod_done += [
+        done = [
             _EodDone(svc.id, task.name, slot_us, at_us, tuple(failed))
             for svc in self._services.values()
             for task in svc.tasks.values()
             if self._after_eod(svc, task)
         ]
+        if done and trading is None:
+            log.warning("it is not known whether %s is a trading day; background tasks treat it as one", day)
+        self._eod_done += done
 
     # ------------------------------------------------------------------ Ticker
 
@@ -1378,11 +1389,21 @@ class WorkerManager:
         fire = self._next_fire(svc, task, now_us)
         if fire is None or now_us < fire.slot_us:
             return
+        assumed: set[str] = set()
+
+        def trading_day(day: str) -> bool | None:
+            """Almost every weekday is one, so an unknown day counts as one: ``trading`` runs, ``closed`` does not."""
+            known = self._is_trading_day(day)
+            if known is None and self._calendar_settled():
+                assumed.add(day)
+                return True
+            return known
+
         ev = task.schedule.evaluate(
             task.cursors,
             now_us,
             start_deadline_s=task.cfg.start_deadline_s,
-            is_trading_day=self._is_trading_day,
+            is_trading_day=trading_day,
             recorded=partial(self.store.slot_recorded, svc.id, task.name),
         )
         if ev.due is None and not ev.skips and ev.cursors == task.cursors:
@@ -1424,6 +1445,12 @@ class WorkerManager:
 
         self._move_cursors(task, ev.cursors)
         task.waiting_calendar = ev.waiting_calendar
+        if assumed and task.assumed_day != max(assumed):
+            task.assumed_day = max(assumed)
+            log.warning(
+                "background worker %s: it is not known whether %s is a trading day; task %s treats it as one",
+                svc.id, task.assumed_day, task.name,
+            )  # fmt: skip
         task.skip = None if run is not None else chain
         if run is not None:
             task.queued = run
@@ -2310,9 +2337,6 @@ class WorkerManager:
             "calendar": {
                 "day": today,
                 "trading_day": self._is_trading_day(today),
-                # Without them holidays stay unknown, and tasks for trading days wait in vain.
-                "closed_days_missing": self.needs_calendar()
-                and not any(day.startswith(today[:4]) for day in self._closed_days),
             },
             "items": [view.to_dict() for view in self.views()],
         }
