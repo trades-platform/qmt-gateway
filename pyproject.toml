@@ -241,6 +241,16 @@ allow_indirect_imports = "True"
 source_modules = ["strategies"]
 forbidden_modules = ["qgw_strategy._money"]
 
+# strategies._common itself also matches the wildcard; import-linter skips that overlap.
+[[tool.importlinter.contracts]]
+name = "strategies-common-standalone"
+type = "forbidden"
+source_modules = ["strategies._common"]
+forbidden_modules = [
+  "strategies.*",
+  "qgw_strategy.testing",
+]
+
 [[tool.importlinter.contracts]]
 name = "qgw-strategy-layers"
 type = "layers"
