@@ -446,6 +446,7 @@ class LogReader:
         kind: str,
         thread_name_prefix: str,
         tz: datetime.tzinfo = CN_TZ,
+        max_sse_global: int = MAX_SSE_GLOBAL,
     ) -> None:
         """``validate_key`` raises for keys that must not be read; ``kind`` names the log owner in error messages."""
         self.redactor = redactor
@@ -453,6 +454,7 @@ class LogReader:
         self._validate_key = validate_key
         self._kind = kind
         self._tz = tz
+        self._max_sse_global = max_sse_global
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=thread_name_prefix)
         self._shutting_down = False
         self._sse_global = 0
@@ -473,17 +475,8 @@ class LogReader:
 
     # ------------------------------------------------------------------ Line decoding & redaction
 
-    def _decode_and_redact(
-        self,
-        *,
-        seg: int,
-        offset: int,
-        next_offset: int,
-        stream: LogStream,
-        raw_line: bytes,
-        min_level_rank: int | None,
-    ) -> LogEntry | None:
-        text = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+    def _redact_line(self, key: str, stream: LogStream, text: str) -> tuple[str, dict[str, Any] | None]:
+        """The redacted line and, for a structured app line, its redacted fields."""
         redacted_text = self.redactor.redact_text(text)
         parsed: dict[str, Any] | None = None
         if stream == "app":
@@ -493,10 +486,28 @@ class LogReader:
                     parsed = self.redactor.redact_value(obj)
             except ValueError:
                 parsed = None
-            if min_level_rank is not None:
-                lvl = str((parsed or {}).get("level", "")).upper()
-                if _LEVEL_RANK.get(lvl, 0) < min_level_rank:
-                    return None
+        return redacted_text, parsed
+
+    def _decode_and_redact(
+        self,
+        *,
+        key: str,
+        seg: int,
+        offset: int,
+        next_offset: int,
+        stream: LogStream,
+        raw_line: bytes,
+        min_level_rank: int | None,
+        run_id: str | None = None,
+    ) -> LogEntry | None:
+        text = raw_line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        redacted_text, parsed = self._redact_line(key, stream, text)
+        if stream == "app" and min_level_rank is not None:
+            lvl = str((parsed or {}).get("level", "")).upper()
+            if _LEVEL_RANK.get(lvl, 0) < min_level_rank:
+                return None
+        if run_id is not None and (parsed or {}).get("run_id") != run_id:
+            return None
         return LogEntry(
             seg=seg,
             offset=offset,
@@ -607,6 +618,7 @@ class LogReader:
         direction: LogDirection,
         limit: int,
         min_level_rank: int | None,
+        run_id: str | None = None,
     ) -> LogPage:
         """Read one page from ``segs``; ``bounds`` limits a segment to ``[start, end)``, both at line starts."""
         if not segs:
@@ -701,12 +713,14 @@ class LogReader:
                     if budget == MAX_SCAN_BYTES and len(data) >= MAX_SCAN_BYTES:
                         lend = actual_start + len(data)
                         entry = self._decode_and_redact(
+                            key=key,
                             seg=snum,
                             offset=actual_start,
                             next_offset=lend,
                             stream=stream,
                             raw_line=data[:16384],
                             min_level_rank=min_level_rank,
+                            run_id=run_id,
                         )
                         cur_off = lend
                         truncated = True
@@ -720,12 +734,14 @@ class LogReader:
                         break
                 for lstart, lend, raw_b in lines:
                     entry = self._decode_and_redact(
+                        key=key,
                         seg=snum,
                         offset=lstart,
                         next_offset=lend,
                         stream=stream,
                         raw_line=raw_b,
                         min_level_rank=min_level_rank,
+                        run_id=run_id,
                     )
                     cur_off = lend
                     if entry is None:
@@ -826,12 +842,14 @@ class LogReader:
             hit_limit = False
             for lstart, lend, raw_b in reversed(lines):
                 entry = self._decode_and_redact(
+                    key=key,
                     seg=snum,
                     offset=lstart,
                     next_offset=lend,
                     stream=stream,
                     raw_line=raw_b,
                     min_level_rank=min_level_rank,
+                    run_id=run_id,
                 )
                 if entry is None:
                     continue
@@ -927,11 +945,11 @@ class LogReader:
     def _acquire_sse_slot(self, key: str) -> None:
         if self._shutting_down:
             raise GatewayError(E_BUSY, "server is shutting down", data={"reason": "server_stop"})
-        if self._sse_global >= MAX_SSE_GLOBAL:
+        if self._sse_global >= self._max_sse_global:
             raise GatewayError(
                 E_BUSY,
-                f"global SSE log stream limit ({MAX_SSE_GLOBAL}) exceeded",
-                data={"reason": "sse_global_limit", "limit": MAX_SSE_GLOBAL},
+                f"global SSE log stream limit ({self._max_sse_global}) exceeded",
+                data={"reason": "sse_global_limit", "limit": self._max_sse_global},
             )
         cur_key = self._sse_per_sid.get(key, 0)
         if cur_key >= MAX_SSE_PER_SID:
@@ -960,6 +978,7 @@ class LogReader:
         cur_off: int,
         cur_inode: int | None,
         min_level_rank: int | None,
+        run_id: str | None = None,
     ) -> tuple[list[tuple[str, Any]], int | None, int, int | None]:
         """Single 1 Hz poll step run in the 2-thread executor."""
         root = self._log_root
@@ -1051,12 +1070,14 @@ class LogReader:
             for lstart, lend, raw_b in self._parse_complete_lines(data, actual_start, drop_leading_partial=False):
                 new_off = lend
                 entry = self._decode_and_redact(
+                    key=key,
                     seg=snum,
                     offset=lstart,
                     next_offset=lend,
                     stream=stream,
                     raw_line=raw_b,
                     min_level_rank=min_level_rank,
+                    run_id=run_id,
                 )
                 if entry is not None:
                     events.append(("log", entry.to_dict()))
@@ -1073,8 +1094,12 @@ class LogReader:
         cursor: str | None = None,
         level: str | None = None,
         poll_interval_s: float = SSE_POLL_INTERVAL_S,
+        run_id: str | None = None,
+        run_ended: Callable[[], bool] | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
         """Validate args and reserve an SSE slot synchronously BEFORE returning the async event iterator.
+
+        ``run_id`` keeps only the lines of that run; the stream ends once ``run_ended()`` and nothing more arrives.
 
         Raising ``422`` / ``404`` / ``429`` synchronously ensures HTTP endpoints return proper error envelopes
         instead of a 200 SSE stream.
@@ -1107,6 +1132,8 @@ class LogReader:
                 min_level_rank=min_rank,
                 poll_interval_s=max(0.05, float(poll_interval_s)),
                 release_fn=_release_once,
+                run_id=run_id,
+                run_ended=run_ended,
             ),
             release_fn=_release_once,
         )
@@ -1120,6 +1147,8 @@ class LogReader:
         min_level_rank: int | None,
         poll_interval_s: float,
         release_fn: Callable[[], None],
+        run_id: str | None = None,
+        run_ended: Callable[[], bool] | None = None,
     ) -> AsyncIterator[tuple[str, Any]]:
         ev = asyncio.Event()
         self._shutdown_waiters.add(ev)
@@ -1127,8 +1156,12 @@ class LogReader:
         cur_off: int = cursor_pair[1] if cursor_pair is not None else 0
         cur_ino: int | None = None
         loop = asyncio.get_running_loop()
+        ended_before = False
         try:
             while True:
+                # The last lines may be written shortly after the end was reported, hence one more poll.
+                ended, ended_before = ended_before, run_ended is not None and run_ended()
+                before = (cur_seg, cur_off)
                 if self._shutting_down:
                     yield ("end", {"reason": "server_stop"})
                     return
@@ -1142,6 +1175,7 @@ class LogReader:
                             cur_off=cur_off,
                             cur_inode=cur_ino,
                             min_level_rank=min_level_rank,
+                            run_id=run_id,
                         ),
                     )
                 except PermissionError:
@@ -1149,6 +1183,9 @@ class LogReader:
                     return
                 for name, payload in batch:
                     yield (name, payload)
+                if ended and (cur_seg, cur_off) == before:
+                    yield ("end", {"reason": "run_finished"})
+                    return
                 if self._shutting_down:
                     yield ("end", {"reason": "server_stop"})
                     return

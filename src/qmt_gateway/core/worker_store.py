@@ -179,6 +179,10 @@ class WorkerTx:
             WorkerTaskRow, "worker_id = ? AND task = ?", (worker_id, task), {"cursors_json": json.dumps(list(cursors))}
         )
 
+    def set_task_config(self, worker_id: str, task: str, config_json: str) -> None:
+        """Refresh what the service code declares about a task. Not a user change, so the version stays."""
+        self._update(WorkerTaskRow, "worker_id = ? AND task = ?", (worker_id, task), {"config_json": config_json})
+
     def update_proc(self, proc_id: str, **changes: Any) -> bool:
         """Change a process record; one that already ended is left alone."""
         return self._update(WorkerProcRow, "proc_id = ? AND exited_us IS NULL", (proc_id,), changes)
@@ -187,6 +191,24 @@ class WorkerTx:
         """Change a run that is in one of the ``expect`` states; False if a late message lost the race."""
         marks = ", ".join("?" * len(expect))
         return self._update(WorkerRunRow, f"run_id = ? AND state IN ({marks})", (run_id, *expect), changes)
+
+    def prune_runs(self, worker_id: str, task: str, *, keep: int, older_than_us: int, limit: int) -> int:
+        """Delete up to ``limit`` ended runs beyond the newest ``keep`` or from before ``older_than_us``.
+
+        The last success and the last failure always stay.
+        """
+        mine = "worker_id = :w AND task = :t"
+        cur = self._conn.execute(
+            f"DELETE FROM worker_runs WHERE seq IN (SELECT seq FROM worker_runs WHERE {mine} "
+            "AND state NOT IN ('QUEUED','RUNNING','CANCELLING') "
+            f"AND (seq <= (SELECT seq FROM worker_runs WHERE {mine} ORDER BY seq DESC LIMIT 1 OFFSET :keep) "
+            "  OR COALESCE(last_slot_us, finished_us, queued_us) < :before) "
+            f"AND seq NOT IN (SELECT COALESCE(MAX(seq), 0) FROM worker_runs WHERE {mine} AND state = 'SUCCEEDED') "
+            f"AND seq NOT IN (SELECT COALESCE(MAX(seq), 0) FROM worker_runs WHERE {mine} "
+            "  AND state IN ('FAILED','TIMED_OUT')) ORDER BY seq LIMIT :n)",
+            {"w": worker_id, "t": task, "keep": keep, "before": older_than_us, "n": limit},
+        )
+        return cur.rowcount
 
     def audit(
         self, *, now_us: int, actor: str, action: str, target: str, detail: Mapping[str, Any] | None = None
@@ -211,6 +233,10 @@ class WorkerStore:
     @property
     def available(self) -> bool:
         return self.problem is None
+
+    @property
+    def safe_mode(self) -> bool:
+        return self._db.safe_mode
 
     def _require_available(self) -> None:
         if self.problem is not None:
@@ -270,6 +296,45 @@ class WorkerStore:
 
     def run_by_request(self, request_id: str) -> WorkerRunRow | None:
         return next(iter(self._select(WorkerRunRow, "WHERE request_id = ?", (request_id,))), None)
+
+    def runs(
+        self,
+        worker_id: str,
+        *,
+        task: str | None = None,
+        states: Collection[RunState] = (),
+        from_us: int | None = None,
+        to_us: int | None = None,
+        before_seq: int | None = None,
+        limit: int = 50,
+    ) -> list[WorkerRunRow]:
+        """Newest first. ``[from_us, to_us)`` applies to the planned time, or to when a manual run was requested.
+
+        Continue with the last ``seq`` as ``before_seq``, which is stable while new runs are added.
+        """
+        where: list[str] = ["worker_id = ?"]
+        args: list[Any] = [worker_id]
+        for cond, value in (
+            ("task = ?", task),
+            ("COALESCE(slot_us, queued_us) >= ?", from_us),
+            ("COALESCE(slot_us, queued_us) < ?", to_us),
+            ("seq < ?", before_seq),
+        ):
+            if value is not None:
+                where.append(cond)
+                args.append(value)
+        if states:
+            where.append(f"state IN ({', '.join('?' * len(states))})")
+            args.extend(states)
+        return self._select(WorkerRunRow, f"WHERE {' AND '.join(where)} ORDER BY seq DESC LIMIT ?", (*args, limit))
+
+    def procs(self, worker_id: str, *, before_us: int | None = None, limit: int = 50) -> list[WorkerProcRow]:
+        """Process history, newest first; continue with the last ``started_us`` as ``before_us``."""
+        return self._select(
+            WorkerProcRow,
+            "WHERE worker_id = ? AND started_us < ? ORDER BY started_us DESC, proc_id LIMIT ?",
+            (worker_id, before_us if before_us is not None else 1 << 62, limit),
+        )
 
     def slot_recorded(self, worker_id: str, task: str, slot_us: int) -> bool:
         """Whether a fixed or periodic time already has a record, by whichever rule."""

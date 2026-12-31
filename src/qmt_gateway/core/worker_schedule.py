@@ -301,6 +301,20 @@ class Schedule:
                 best = replace(best, source=source, confirmed=best.confirmed or fire.confirmed)
         return best
 
+    def waiting_until(
+        self, cursors: Sequence[int], now_us: int, *, start_deadline_s: int, is_trading_day: CalendarLookup
+    ) -> int | None:
+        """When the first time held back by :meth:`evaluate` for the calendar is given up; ``None`` without any."""
+        fires = [(i, self._next_of_rule(i, cursors[i], is_trading_day)) for i in range(len(self.rules))]
+        return min(
+            (
+                self.deadline(i, fire.slot_us, start_deadline_s)
+                for i, fire in fires
+                if fire is not None and not fire.confirmed and fire.slot_us <= now_us
+            ),
+            default=None,
+        )
+
     def _next_of_rule(self, index: int, after_us: int, is_trading_day: CalendarLookup) -> Fire | None:
         rule = self.rules[index]
         day = self.local_day(after_us)

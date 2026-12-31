@@ -21,7 +21,7 @@
 5. **策略配置只存数据库**：策略、共享账户归属、分账参数与费率全部存于 `gateway.db`，在 Web 上增删改并保留版本历史；YAML 只保留主机级设置，旧 `strategies:` 段仅在升级时导入一次（§9）。
 6. **安全裁决全在 Gateway**：断线撤单（`cancel_on_disconnect`）、接管门（`confirm_takeover`）、清撤任务（`cancel_jobs`）、重复会话拒绝（`duplicate_session: reject`）、账户/策略风控、Kill Switch、备份恢复锁与分账全部由 Gateway 强制裁决。
 
-### 1.2 常驻进程拓扑（`2 + N`）
+### 1.2 常驻进程拓扑（`2 + N + M`）
 
 ```mermaid
 flowchart TB
@@ -72,7 +72,8 @@ flowchart TB
   QMT <-->|"passorder / 回报"| BRK
 ```
 
-- **常驻进程数**：大 QMT(+Agent) + Gateway(+Web) + N 个策略进程 = **`2 + N`**。
+- **常驻进程数**：大 QMT(+Agent) + Gateway(+Web) + N 个策略进程 + M 个运行中的后台服务 = **`2 + N + M`**。后台服务不交易，不在图中，也不经过 SPM，见 [background-workers.md](background-workers.md)。
+- **停机顺序**：停机信号同时禁止策略与后台服务的启动；随后两者**并行**停止，再停 Web、北向与网关其余部分。后台服务的宽限期取 `worker_runner.stop_grace_s` 与 `strategy_runner.stop_grace_s` 中较小者，因此不会延长停机。它被强制终止只记日志，不计入停机错误，`spm_clean_stop_us` 照常写入，次日策略的自动恢复不受影响。停机检查的 `blockers` 也不含后台服务，运行中的服务列在 `notices` 中。
 - **下单热路径**：策略进程 —(`qgw-nb/1`)→ `qmt-gateway` —(`tcp`/`npipe`)→ `qmt_agent` → 柜台（仅 **2 跳**，日志与 Web 均不在热路径上）。
 
 ---

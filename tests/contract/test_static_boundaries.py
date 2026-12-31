@@ -154,10 +154,6 @@ def test_sta_04_core_runtime_boundaries() -> None:
             for mod in _import_modules(tree):
                 top = mod.split(".")[0]
                 assert top not in ("pydantic", "qmt_agent", "zmq"), f"forbidden import {mod} in web file {p}"
-                # Belongs to the import-linter contract web-through-service-facade, which rejects missing modules.
-                assert not re.match(r"qmt_gateway\.core\.worker_(manager|logs)\b", mod), (
-                    f"web file {p} must use GatewayService.workers instead of {mod}"
-                )
             for node in ast.walk(tree):
                 if isinstance(node, ast.Attribute) and node.attr == "_app":
                     raise AssertionError(f"web file {p}:{node.lineno} must not access ._app")

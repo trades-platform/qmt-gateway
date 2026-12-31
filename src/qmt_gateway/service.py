@@ -97,6 +97,7 @@ from qmt_gateway.core.takeover import (
     TakeoverRegistry as TakeoverRegistry,
     UnresolvedIntentItem as UnresolvedIntentItem,
 )
+from qmt_gateway.core.worker_manager import WorkerManager
 from qmt_gateway.core.quote_fallback import FallbackStatus as FallbackStatus, LatencyRun as LatencyRun
 from qmt_gateway.core.quotes import (
     MarketDataQuery,
@@ -298,6 +299,10 @@ class GatewayService:
     def spm(self) -> StrategyProcessManager:
         return self._app.spm
 
+    @property
+    def workers(self) -> WorkerManager:
+        return self._app.workers
+
     def begin_spm_shutdown(self) -> None:
         """Synchronous shutdown fence for ``StrategyProcessManager`` (§2.3)."""
         self._app.spm.begin_shutdown()
@@ -439,6 +444,7 @@ class GatewayService:
             "blockers": [
                 {"code": b.code, "detail": b.detail, "data": dict(b.data)} for b in sr.blockers
             ],
+            "notices": self._app.workers.shutdown_notices(),
         }
 
     def _last_run_banner(self) -> dict[str, Any]:

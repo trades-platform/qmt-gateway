@@ -191,6 +191,7 @@ async def run_gateway(
     nb: NorthboundHandle | None = None
     remove_sighup: Callable[[], None] | None = None
     stop_event.add_fence(service.begin_spm_shutdown)
+    stop_event.add_fence(service.workers.begin_shutdown)
     try:
         try:
             nb = await start_northbound(service, cfg)
@@ -217,13 +218,15 @@ async def run_gateway(
             await service.run_auto_restore(web_ready=False)
         except Exception:
             log.exception("auto-restore check on startup failed")
+        service.workers.allow_start()
         await stop_event.wait()
     finally:
         log.info("qmt-gateway shutting down...")
         ext_errors: list[str] = []
         service.begin_spm_shutdown()
         try:
-            spm_rep = await service.stop_all_strategies()
+            # Workers stop in parallel; how that ends is logged but is no error of the gateway.
+            spm_rep, _ = await asyncio.gather(service.stop_all_strategies(), service.workers.stop_all())
             ext_errors.extend(spm_rep.errors)
         except Exception as exc:
             log.exception("error stopping strategies")
