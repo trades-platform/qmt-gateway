@@ -334,6 +334,45 @@ async def test_base_stops_a_rung_above_the_anchor() -> None:
     assert rig.logged("fewer base shares")[0]["missing"] == 3000
 
 
+async def test_base_stays_stopped_when_the_price_falls_back_before_the_cancel_is_confirmed() -> None:
+    rig = _Rig()
+    await rig.start(base_mode="buy")
+    await rig.fill("BUY", 2000)
+    rig.broker.fail_next_cancel("timeout_lost")
+    await rig.run(4.13)
+    assert rig.orders() == {"BUY": (5000, 4.001)} and rig.grid["phase"] == "building"
+    rig.quote_at(4.0)
+    await rig.start()  # the decision outlives a restart
+    await rig.run()
+    assert rig.held() == 2000 and rig.orders() == {} and rig.grid["phase"] == "running"
+    assert rig.logged("fewer base shares")[0]["missing"] == 3000
+
+
+async def test_base_order_is_replaced_when_a_late_fill_makes_it_too_large() -> None:
+    # Sized by the difference still missing in the first two cases, by the position limit in the third.
+    for base_pct, last, first, second, third in (
+        (20, 4.0, 5000, 4900, 4700),
+        (75, 4.0, 18_700, 18_600, 18_400),
+        (75, 4.05, 18_500, 18_400, 18_200),
+    ):
+        rig = _Rig()
+        await rig.start(base_mode="buy", base_pct=base_pct, anchor_price=4.0)
+        await rig.run(last)
+        rig.broker.advance_us(60 * S)
+        await rig.run()
+        assert rig.orders()["BUY"][0] == first, last
+        await rig.fill("BUY", 100, cancel=True)
+        old = max(o.order_uid for o in rig.broker._orders.values() if o.filled_qty)
+        await rig.run()
+        assert rig.orders()["BUY"][0] == second, last
+        await rig.fill("BUY", 50)
+        await rig.run()
+        assert len(rig.broker._open(ACC)) == 1 and rig.orders()["BUY"][0] == second, last  # its own fills are no reason
+        await rig.broker.late_fill(old, 100)
+        await rig.run()
+        assert rig.orders()["BUY"][0] == third and rig.held() == 250, last
+
+
 # ------------------------------------------------------------------ quoting
 
 
@@ -484,6 +523,23 @@ async def test_buys_respect_cash_and_the_position_limit_with_shares_due() -> Non
     split.hold(37_200, 18_600)
     await split.run()
     assert split.orders() == {}
+
+
+async def test_buy_order_is_replaced_when_a_late_fill_would_carry_it_past_the_lowest_rung() -> None:
+    rig = _Rig(17_000)
+    await rig.start()
+    assert rig.grid["down"] == 1
+    await rig.run(3.8)
+    first = rig.broker._open(ACC)[0]
+    await rig.broker.cancel(first.ref)
+    await rig.run()
+    assert rig.orders() == {"BUY": (1200, 3.801)}
+    await rig.broker.late_fill(first.order_uid, 600)
+    await rig.run()
+    assert rig.x == -0.5 and rig.orders() == {"BUY": (600, 3.801)}
+    await rig.fill("BUY")
+    await rig.run()
+    assert rig.x == -1 and rig.orders() == {}
 
 
 async def test_cooldown_and_daily_limit_count_the_distance_travelled() -> None:
@@ -646,6 +702,19 @@ async def test_split_without_a_record_holds_back_buys_only() -> None:
     rig.broker.set_corporate_actions(SYM, [CorporateActionView(symbol=SYM, ex_day="20261224", bonus_ratio=1.0)])
     await rig.run()
     assert list(rig.orders()) == ["BUY"] and rig.anchor == 2
+
+
+async def test_failed_look_up_of_shares_due_is_repeated_the_same_day() -> None:
+    rig = _Rig(10_000)
+    await rig.start()
+    await rig.next_day(4.0, 3.9, last=3.75)
+    rig.broker.set_corporate_actions(SYM, [CorporateActionView(symbol=SYM, ex_day=rig.day, cash_per_share=0.1)])
+    rig.broker.fail_next_query("corporate_actions")
+    await rig.run()
+    assert rig.anchor == 3.9 and rig.orders() == {} and rig.logged("shares due are undetermined")
+    rig.broker.advance_us(60 * S)
+    await rig.run()
+    assert rig.orders() == {"BUY": (1300, 3.751)}
 
 
 async def test_merge_waits_for_the_confirmed_holding_and_then_goes_on() -> None:

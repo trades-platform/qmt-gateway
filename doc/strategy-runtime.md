@@ -516,7 +516,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
 | `no quote with today's exchange time yet`、`no daily bar…`、`previous close…` | 当日除权核对的数据不全；每 60 秒重试，长时间不恢复须检查行情源与日线 |
 | `share merge on…` | 缩股等待账本，见下文 |
 | `outcome unknown…` | 有委托结果不明；30 秒后自动请求重新接管核对，证明委托不会再到达后继续 |
-| `unproven orders…` | 有未核销委托；当日核销后继续，到下一交易日仍未核销则停机 |
+| `unproven orders…` | 有未核销委托；当日核销后，账实相符才继续，到下一交易日仍未核销则停机。人工核销为已成交时，若账实存在差额会停机 `order_integrity`，须核实后重建 |
 | `orders and account not verified…` | 委托与账本的读取失败或前后不一致；期间撤掉挂单并重试 |
 
 停机会撤掉挂单，进程保持运行但不再下单，重启不会解除。除权、数据缺失和账本滞后都不会造成停机。
