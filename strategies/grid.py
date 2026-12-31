@@ -199,6 +199,7 @@ class _Grid(msgspec.Struct, kw_only=True):
     x: int = 0  # coordinate settled so far, in micro-rungs
     down: int = 0
     start_qty: int = 0  # shares held when the grid was built
+    base_stopped: bool = False  # the price got a rung above the anchor while building: buy no more base shares
     carry: int | None = None  # holding record of the grid before, to notice shares that came in during the rebuild
     waiting: str = ""
 
@@ -544,28 +545,28 @@ class GridStrategy(Strategy):
         """Today's ex-right check. All of the judgement is the tracker's; the grid only rescales its anchor."""
         p, tracker, now = self._p, self._tracker, self._ctx.now_us()
         status = tracker.status(g.symbol, day)
-        if status.trading == "wait":
-            quote = self._usable_quote()
-            if quote is None or quote.exch_ts_us is None:
-                self._need_quote = True
-                return "no quote with today's exchange time yet"
-            if now >= self._exright_next:
-                self._exright_next = now + RETRY_US
-                status = await tracker.check(
-                    self._ctx.broker,
-                    g.symbol,
-                    quote=quote,
-                    tick=g.tick,
-                    snapshot=snapshot,
-                    book_qty=self._desk.book_qty if self._desk is not None else _held(snapshot, g.symbol),
-                    ack=MergeAck(p.merge_ack_day, p.merge_ack_qty) if p.merge_ack_day else None,
-                )
-                if status.ratio is not None:
-                    self._rescale(g, status.ratio)
-                    tracker.mark_applied(g.symbol, status.ratio)
-                    status = tracker.status(g.symbol, day)
-                self._store()
-                self._save()
+        quote = self._usable_quote()
+        if status.trading == "wait" and (quote is None or quote.exch_ts_us is None):
+            self._need_quote = True
+            return "no quote with today's exchange time yet"
+        # "no_buy" too: the look-up of shares due may have failed. The tracker does not repeat one that succeeded.
+        if status.trading != "open" and now >= self._exright_next:
+            self._exright_next = now + RETRY_US
+            status = await tracker.check(
+                self._ctx.broker,
+                g.symbol,
+                quote=quote,
+                tick=g.tick,
+                snapshot=snapshot,
+                book_qty=self._desk.book_qty if self._desk is not None else _held(snapshot, g.symbol),
+                ack=MergeAck(p.merge_ack_day, p.merge_ack_qty) if p.merge_ack_day else None,
+            )
+            if status.ratio is not None:
+                self._rescale(g, status.ratio)
+                tracker.mark_applied(g.symbol, status.ratio)
+                status = tracker.status(g.symbol, day)
+            self._store()
+            self._save()
         if status.trading == "wait":
             if self._ctx.market_phase() == "CONTINUOUS" and self._said.get("exright") != day:
                 self._said["exright"] = day
@@ -638,9 +639,13 @@ class GridStrategy(Strategy):
         above = ladder.line(1)
         pending = self._pending()
         owned = _held(snapshot, g.symbol) + (pending or 0)
-        missing = floor_lot(floor_lot(exact(p.capital_yuan) * p.base_pct / 100 / ladder.anchor) - owned)
-        too_high = exact(quote.last_price) >= above
-        if too_high or missing < LOT:
+        short = floor_lot(exact(p.capital_yuan) * p.base_pct / 100 / ladder.anchor) - owned
+        missing = floor_lot(short)
+        if exact(quote.last_price) >= above and not g.base_stopped:
+            g.base_stopped = True
+            self._store()
+            self._save()
+        if g.base_stopped or missing < LOT:
             if orders:
                 await self._cancel(orders[0])
                 return "waiting for the base order to end"
@@ -655,6 +660,12 @@ class GridStrategy(Strategy):
             self._store()
             self._save()
             return ""
+        if orders:
+            # Shares that came in since it was sent, such as a late fill of an earlier order, may leave less to buy.
+            left, sent_at = orders[0].qty - orders[0].filled, orders[0].price
+            if left > short or not self._within_limit(owned, left, exact(sent_at), sent_at):
+                await self._cancel(orders[0])
+                return "replacing a base order that has become too large"
         if pending is None:
             return "shares due are undetermined, not buying the base"
         ask = quote.ask1
@@ -690,7 +701,10 @@ class GridStrategy(Strategy):
             leg = legs[side]
             other: Side = "BUY" if side == "SELL" else "SELL"
             turned = one_at_a_time and other in lines and self._price_for(other, lines[other]) is not None
-            if leg is None or order.binding["leg"]["target"] != leg.target or turned:
+            # A late fill of an earlier order moves the coordinate under this one: filled up, it could leave the grid.
+            end = g.x + msgspec.convert(order.binding["leg"], Binding).moved(order.qty)
+            outside = not -ladder.down * MICRO <= end <= ladder.up * MICRO
+            if leg is None or order.binding["leg"]["target"] != leg.target or turned or outside:
                 await self._cancel(order)
         for side in sides:
             leg = legs[side]
@@ -780,12 +794,17 @@ class GridStrategy(Strategy):
     def _room(self, snapshot: AccountSnapshot, quote: QuoteView, price: float) -> int:
         """Shares that can be added before everything owned, shares still due included, reaches the position limit."""
         worth = max(exact(quote.last_price), exact(price))
-        limit = exact(self._p.capital_yuan) * self._p.max_pos_pct / 100
         owned = _held(snapshot, self._p.symbol) + (self._pending() or 0)
-        qty = floor_lot(limit / worth - owned)
-        while qty > 0 and (owned + qty) * worth + exact(fee_reserve(qty * price)) > limit:
+        qty = floor_lot(self._position_limit() / worth - owned)
+        while qty > 0 and not self._within_limit(owned, qty, worth, price):
             qty -= LOT
         return qty
+
+    def _within_limit(self, owned: int, qty: int, worth: Fraction, price: float) -> bool:
+        return (owned + qty) * worth + exact(fee_reserve(qty * price)) <= self._position_limit()
+
+    def _position_limit(self) -> Fraction:
+        return exact(self._p.capital_yuan) * self._p.max_pos_pct / 100
 
     def _usable_quote(self) -> QuoteView | None:
         q = self._quote
