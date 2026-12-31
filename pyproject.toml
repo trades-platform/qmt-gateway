@@ -141,6 +141,7 @@ forbidden_modules = [
   "qmt_gateway.core.system_settings",
   "qmt_gateway.core.quote_fallback",
   "qmt_gateway.core.tickflow",
+  "qmt_gateway.core.worker_store",
   "pydantic",
 ]
 

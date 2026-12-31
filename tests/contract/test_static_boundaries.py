@@ -77,6 +77,18 @@ def test_sta_03_no_threading_in_core_domain_storage() -> None:
 
 
 @pytest.mark.contract
+def test_worker_modules_never_use_the_trading_transaction() -> None:
+    """A failed ``UnitOfWork`` commit enters SAFE_MODE; background workers must not be able to cause that."""
+    files = sorted((SRC_DIR / "core").glob("worker_*.py"))
+    assert files
+    for p in files:
+        for node in ast.walk(ast.parse(p.read_text(encoding="utf-8"), filename=str(p))):
+            name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+            names = [a.name for a in node.names] if isinstance(node, ast.ImportFrom) else [name]
+            assert "UnitOfWork" not in names, f"UnitOfWork used in {p}"
+
+
+@pytest.mark.contract
 def test_sta_04_core_runtime_boundaries() -> None:
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "xtquant" not in pyproject_text.lower(), "xtquant must not appear in pyproject.toml"
@@ -143,7 +155,7 @@ def test_sta_04_core_runtime_boundaries() -> None:
                 top = mod.split(".")[0]
                 assert top not in ("pydantic", "qmt_agent", "zmq"), f"forbidden import {mod} in web file {p}"
                 # Belongs to the import-linter contract web-through-service-facade, which rejects missing modules.
-                assert not re.match(r"qmt_gateway\.core\.worker_(store|manager|logs)\b", mod), (
+                assert not re.match(r"qmt_gateway\.core\.worker_(manager|logs)\b", mod), (
                     f"web file {p} must use GatewayService.workers instead of {mod}"
                 )
             for node in ast.walk(tree):

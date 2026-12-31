@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from qmt_gateway.config import load_config, load_config_text
+from qmt_gateway.config import ResolvedWorkerRunner, load_config, load_config_text, resolve_worker_runner
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.protocol.handshake import Authenticator
 
@@ -251,3 +251,52 @@ quotes:
     bad_int_bool = yaml_text + "\nlogging:\n  json: 1\n"
     with pytest.raises(ConfigError):
         load_config_text(bad_int_bool)
+
+
+def test_worker_runner_resolution_and_field_limits(tmp_path: Path) -> None:
+    db = f'database: {{path: "{(tmp_path / "gw.db").as_posix()}"}}\n'
+    memory = 'database: {path: ":memory:"}\n'
+    dirs = f'state_root: "{(tmp_path / "s").as_posix()}", log_root: "{(tmp_path / "l").as_posix()}"'
+
+    def resolve(text: str) -> ResolvedWorkerRunner:
+        return resolve_worker_runner(load_config_text('node_id: "1"\n' + text))
+
+    # Omitted means auto, which needs no northbound listener.
+    r = resolve(db + "timezone: UTC\n")
+    assert (r.enabled, r.reason, r.timezone) == (True, None, "UTC")
+    assert (r.state_root, r.log_root) == (tmp_path / "worker_state", tmp_path / "worker_logs")
+    for text, reason in (
+        (memory, "memory_db"),
+        (memory + f"worker_runner: {{{dirs}}}\n", "memory_db"),
+        (db + "worker_runner: {enabled: false}\n", "disabled_by_config"),
+    ):
+        r = resolve(text)
+        assert (r.enabled, r.reason) == (False, reason), text
+    assert resolve(memory + f"worker_runner: {{enabled: true, {dirs}}}\n").enabled is True
+    limits = "stop_grace_s: 1, unresponsive_restart_s: 0, env_allowlist: [DATA_TOKEN, DEBUG]"
+    assert resolve(db + f"worker_runner: {{{limits}}}\n").enabled is True
+
+    same = (tmp_path / "same").as_posix()
+    for text, match in (
+        ("worker_runner: {enabled: yes_please}", "enabled"),
+        (f'worker_runner: {{state_root: "{same}", log_root: "{same}/../same"}}', "log_root must differ"),
+        (f'worker_runner: {{state_root: "{(tmp_path / "strategy_state").as_posix()}"}}', "state_root must differ"),
+        (f'worker_runner: {{log_root: "{same}"}}\nlogging: {{strategy_log_root: "{same}"}}', "log_root must differ"),
+        ("worker_runner: {start_timeout_s: 4}", "start_timeout_s"),
+        ("worker_runner: {stop_grace_s: 16}", "stop_grace_s"),
+        ("worker_runner: {unresponsive_restart_s: 59}", "unresponsive_restart_s"),
+        ("worker_runner: {backoff_s: []}", "backoff_s"),
+        ("worker_runner: {backoff_s: [0]}", "backoff_s"),
+        ("worker_runner: {crash_loop: {max_crashes: 0}}", "max_crashes"),
+        ("worker_runner: {log_segment_mb: 101}", "log_segment_mb"),
+        ("worker_runner: {log_max_segments: 1}", "log_max_segments"),
+        ("worker_runner: {stderr_max_mb: 0}", "stderr_max_mb"),
+        ("worker_runner: {runs_retention_days: 366}", "runs_retention_days"),
+        ("worker_runner: {env_allowlist: [QGW_WEB_TOKEN]}", "QGW_"),
+        ("worker_runner: {windows_job: never}", "windows_job"),
+        ("worker_runner: {workers_dir: x}", "unknown field"),
+    ):
+        with pytest.raises(ConfigError, match=match):
+            resolve(db + text + "\n")
+    with pytest.raises(ConfigError, match="in-memory database"):
+        resolve(memory + "worker_runner: {enabled: true}\n")

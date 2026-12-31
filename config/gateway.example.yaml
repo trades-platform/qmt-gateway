@@ -81,6 +81,22 @@ logging: {dir: /var/log/qgw, level: INFO, json: true}   # strategy_log_root 缺�
 #   enabled: auto                          # auto（缺省）：有本机北向监听（见下方 northbound）时可用
 #                                          # true：必须可用，缺少本机监听时网关拒绝启动；false：关闭托管
 #   state_root: /var/lib/qgw/strategy_state  # 策略状态目录，缺省 <数据库所在目录>/strategy_state
+# worker_runner:                           # 后台服务：由网关拉起的非交易常驻进程（代码在 workers/）；整段可省略
+#   enabled: auto                          # auto（缺省）：内存数据库下不可用，其余可用，不需要北向监听；也可写 true / false
+#   python: ""                             # 空 = 网关所用解释器
+#   state_root: ""                         # 空 = <数据库所在目录>/worker_state；各目录不得相同，也不得与策略的目录相同
+#   log_root: ""                           # 空 = <数据库所在目录>/worker_logs
+#   start_timeout_s: 60                    # 5～600，超过仍未就绪则重启
+#   stop_grace_s: 15                       # 1～15，超过则强制终止
+#   unresponsive_restart_s: 300            # 无响应多久后自动重启：60～86400，0 = 不自动重启
+#   backoff_s: [5, 10, 20, 40, 60]         # 异常退出后依次等待的秒数
+#   crash_loop: {max_crashes: 5, window_s: 300}
+#   log_segment_mb: 10                     # 1～100
+#   log_max_segments: 20                   # 2～200
+#   stderr_max_mb: 200                     # 1～10240，原始标准错误文件超过则重启
+#   runs_retention_days: 30                # 1～365，运行历史保留天数
+#   env_allowlist: []                      # 允许传给服务的环境变量名，不得以 QGW_ 开头
+#   windows_job: required                  # required | best_effort
 northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
   # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
   listeners:
