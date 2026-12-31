@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -25,6 +26,7 @@ import msgspec
 import pytest
 
 from qgw_strategy.logsink import ProcessLock
+from qgw_strategy.statedb import StateDb
 from qgw_worker.api import every, times
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
@@ -593,6 +595,9 @@ def test_describe_lists_good_entries_next_to_broken_files_and_doc_examples(tmp_p
     for name, _code in examples:
         assert any(e.startswith(f"workers.{name}:") for e in out["entries"]), name
 
+    _code, shipped = _cli(REPO_ROOT, "describe")
+    assert shipped["errors"] == {} and "workers.maintenance:StateBackup" in shipped["entries"]
+
 
 def test_check_names_the_offending_field_without_needing_secrets(tmp_path: Path) -> None:
     workers = tmp_path / "workers"
@@ -629,6 +634,112 @@ def test_invalid_trigger_declarations_are_rejected() -> None:
     ):
         with pytest.raises(ValueError):
             bad()
+
+
+# ---------------------------------------------------------------------- workers/maintenance.py
+
+
+@pytest.fixture
+def start_backup(start: Callable[..., Host], tmp_path: Path) -> Callable[..., Host]:
+    shutil.copy(REPO_ROOT / "workers" / "maintenance.py", tmp_path / "workers")
+
+    def _start(strategies: list[str], dest_dir: Path, keep: int = 14) -> Host:
+        params = {
+            "strategies": strategies, "state_root": str(tmp_path / "strategies"), "dest_dir": str(dest_dir),
+            "keep": keep,
+        }  # fmt: skip
+        return start("workers.maintenance:StateBackup", params=params)
+
+    return _start
+
+
+def test_state_backup_while_writing_survives_a_failing_strategy_and_prunes_only_its_own_files(
+    start_backup: Callable[..., Host], tmp_path: Path
+) -> None:
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    kept = [
+        "s1-20200103-000000.db",
+        "s1-notes.db",
+        "s1-20200101-000000.db.bak",
+        "s1-20200101.db",
+        "s1-20200101-000000-20200101-000000.db",  # Belongs to a strategy named "s1-20200101-000000".
+        "s2-20200101-000000.db",  # No new backup of s2, so its old ones stay.
+        "s2-20200102-000000.db",
+        "s2-20200103-000000.db",
+    ]
+    for name in (*kept, "s1-20200101-000000.db", "s1-20200102-000000.db"):
+        (dest / name).write_text(name)
+
+    stop = threading.Event()
+    saved: list[int] = [0]
+    errors: list[BaseException] = []
+
+    def write() -> None:
+        try:
+            with StateDb.open(tmp_path / "strategies" / "s1", "s1") as db:
+                while not stop.is_set():
+                    n = saved[0] + 1
+                    db.state.set("a", n)
+                    db.state.set("b", [n] * 1000)
+                    db.state.save()
+                    saved[0] = n
+        except BaseException as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        _until(lambda: saved[0] > 0 or bool(errors))
+        host = start_backup(["s2", "s1"], dest, keep=2)
+        before = saved[0]
+        host.start_run("backup")
+        done = host.wait("finished")
+        after = saved[0]
+    finally:
+        stop.set()
+        writer.join(10)
+    assert errors == [] and after > before
+
+    assert (done["status"], done["summary"]) == ("failed", "已备份 1/2 个策略；失败：s2")
+    assert "state database not found" in done["data"]["failed"]["s2"]
+    [name] = done["data"]["written"]
+    assert re.fullmatch(r"s1-\d{8}-\d{6}\.db", name)
+    assert sorted(done["data"]["removed"]) == ["s1-20200101-000000.db", "s1-20200102-000000.db"]
+    assert sorted(p.name for p in dest.iterdir()) == sorted([*kept, name])
+
+    # Restored into a new directory, the backup holds one complete save from the time of the run.
+    restored = tmp_path / "restored" / "s1"
+    restored.mkdir(parents=True, mode=0o700)
+    shutil.copy(dest / name, restored / "state.db")
+    with contextlib.closing(sqlite3.connect(restored / "state.db")) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    with StateDb.open(restored, "s1") as db:
+        n = db.state.get("a")
+        assert before <= n <= after + 1 and db.state.get("b") == [n] * 1000
+
+
+def test_state_backup_refuses_a_destination_inside_the_state_directory(
+    start_backup: Callable[..., Host], tmp_path: Path
+) -> None:
+    root = tmp_path / "strategies"
+    StateDb.open(root / "s1", "s1").close()
+    dests = [root, root / "s1" / "new" / "dir"]
+    if sys.platform != "win32":  # Creating symlinks needs a privilege there.
+        (tmp_path / "link").symlink_to(root)
+        dests.append(tmp_path / "link" / "backups")
+        (tmp_path / "elsewhere").mkdir()
+        StateDb.open(tmp_path / "elsewhere" / "s3", "s3").close()
+        (root / "s3").symlink_to(tmp_path / "elsewhere" / "s3")
+        dests.append(tmp_path / "elsewhere" / "s3")
+    before = sorted(tmp_path.glob("strategies/**/*"))
+    for dest in dests:
+        host = start_backup(["s1", "s3"], dest)
+        host.start_run("backup")
+        done = host.wait("finished")
+        assert done["status"] == "failed" and "备份目录不能位于策略状态目录内" in done["error"], (dest, done)
+        host.close()
+    assert sorted(tmp_path.glob("strategies/**/*")) == before
 
 
 # ---------------------------------------------------------------------- Managed by the gateway
