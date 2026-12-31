@@ -9,6 +9,7 @@ import type { AccountView } from "../../api/types";
 import {
   workersApi,
   type SchedulePreview,
+  type TriggerRule,
   type WorkerEntry,
   type WorkerRunView,
   type WorkersResp,
@@ -404,8 +405,14 @@ describe("编辑触发规则", () => {
     warnings: [],
   };
 
-  async function openEditor(): Promise<MountedDom> {
-    vi.spyOn(workersApi, "list").mockResolvedValue(resp(worker()));
+  const timeOf = (dom: MountedDom, label: string): string =>
+    `${input(dom, `${label} 时`).value}:${input(dom, `${label} 分`).value}`;
+  const withTimes = (times: string[]): Partial<WorkerTaskView> => ({
+    settings: { ...TASK.settings, triggers: [{ ...TASK.settings.triggers[0]!, times } as TriggerRule] },
+  });
+
+  async function openEditor(task: Partial<WorkerTaskView> = {}): Promise<MountedDom> {
+    vi.spyOn(workersApi, "list").mockResolvedValue(resp(worker({}, task)));
     const dom = await open("/workers/w1");
     await dom.click(dom.button("编辑"));
     return dom;
@@ -424,11 +431,12 @@ describe("编辑触发规则", () => {
     await dom.click(dom.button("周期"));
     await dom.change(input(dom, "规则 1 间隔"), "10");
     await dom.click(dom.button("+ 时段"));
-    await dom.change(input(dom, "规则 1 时段 1 开始"), "9:30");
-    await dom.change(input(dom, "规则 1 时段 1 结束"), "11:30");
+    expect([timeOf(dom, "规则 1 时段 1 开始"), timeOf(dom, "规则 1 时段 1 结束")]).toEqual(["09:30", "15:00"]);
+    await dom.change(input(dom, "规则 1 时段 1 开始 分"), "35");
+    await dom.change(input(dom, "规则 1 时段 1 结束 时"), "11");
     await flush(500);
     const every = {
-      kind: "every", every_s: 600, windows: [["09:30", "11:30"]], days: "all", weekdays: [], month_days: [],
+      kind: "every", every_s: 600, windows: [["09:35", "11:00"]], days: "all", weekdays: [], month_days: [],
     };
     expect(preview.mock.lastCall![0].triggers).toEqual([every]);
 
@@ -437,9 +445,9 @@ describe("编辑触发规则", () => {
     expect(preview.mock.lastCall![0].triggers).toEqual([{ kind: "eod" }]);
 
     await dom.click(dom.button("定点"));
-    expect([1, 2, 3].map((i) => input(dom, `规则 1 时刻 ${i}`).value)).toEqual(["09:00", "11:35", "15:10"]);
+    expect([1, 2, 3].map((i) => timeOf(dom, `规则 1 时刻 ${i}`))).toEqual(["09:00", "11:35", "15:10"]);
     await dom.click(dom.button("周期"));
-    expect(input(dom, "规则 1 时段 1 开始").value).toBe("9:30");
+    expect(timeOf(dom, "规则 1 时段 1 开始")).toBe("09:35");
     await dom.submit(dom.find('[role="dialog"] form'));
     expect(save).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledWith("w1", "sync", {
@@ -450,11 +458,49 @@ describe("编辑触发规则", () => {
     await dom.unmount();
   });
 
+  it("定点快捷按钮按先后插入，不重复添加；新时刻接在最晚时刻之后；无效的旧值可以重新选择", async () => {
+    const preview = vi.spyOn(workersApi, "preview").mockResolvedValue(PREVIEW);
+    const dom = await openEditor(withTimes(["9:30", "25:10"]));
+    const submitted = async (): Promise<unknown> => {
+      await flush(500);
+      return preview.mock.lastCall![0].triggers[0];
+    };
+    expect(text(dom)).toContain("「25:10」无效");
+    expect(timeOf(dom, "规则 1 时刻 2")).toBe(":10");
+    await dom.change(input(dom, "规则 1 时刻 2 时"), "15");
+    await dom.click(dom.button("开盘 09:30"));
+    await dom.click(dom.button("午休 11:35"));
+    await dom.click(dom.button("午休 11:35"));
+    await dom.click(dom.button("+ 时刻"));
+    expect(await submitted()).toMatchObject({ times: ["09:30", "11:35", "15:10", "15:30"] });
+    await dom.unmount();
+  });
+
+  it("周期快捷按钮替换时段并刷新预览；新时段不与已有时段相接；全天清空时段", async () => {
+    const preview = vi.spyOn(workersApi, "preview").mockResolvedValue(PREVIEW);
+    const dom = await openEditor();
+    const windows = async (): Promise<unknown> => {
+      await flush(500);
+      const rule = preview.mock.lastCall![0].triggers[0]!;
+      return rule.kind === "every" ? rule.windows : null;
+    };
+    await dom.click(dom.button("周期"));
+    await dom.click(dom.button("盘后 15:05–17:00"));
+    expect(await windows()).toEqual([["15:05", "17:00"]]);
+    await dom.click(dom.button("A 股交易时段"));
+    expect(await windows()).toEqual([["09:30", "11:30"], ["13:00", "15:00"]]);
+    await dom.click(dom.button("+ 时段"));
+    expect(await windows()).toEqual([["09:30", "11:30"], ["13:00", "15:00"], ["15:05", "17:05"]]);
+    await dom.click(dom.button("全天"));
+    expect(await windows()).toEqual([]);
+    await dom.unmount();
+  });
+
   it("保存返回 409 时保留输入，重新加载后以最新版本为准", async () => {
     vi.spyOn(workersApi, "preview").mockResolvedValue(PREVIEW);
     const save = vi.spyOn(workersApi, "saveTask").mockRejectedValue(conflict("stale_rev"));
     const dom = await openEditor();
-    await dom.change(input(dom, "规则 1 时刻 3"), "15:20");
+    await dom.change(input(dom, "规则 1 时刻 3 分"), "20");
     const latest = { ...TASK.settings, triggers: [{ ...TASK.settings.triggers[0]!, times: ["08:00"] }] };
     vi.mocked(workersApi.list).mockResolvedValue(
       resp(worker({}, { version: 4, settings: latest as WorkerTaskView["settings"] })),
@@ -462,10 +508,10 @@ describe("编辑触发规则", () => {
     await dom.submit(dom.find('[role="dialog"] form'));
     await flush();
     expect(text(dom)).toContain("内容已被他人修改");
-    expect(input(dom, "规则 1 时刻 3").value).toBe("15:20");
+    expect(timeOf(dom, "规则 1 时刻 3")).toBe("15:20");
 
     await dom.click(dom.button("重新加载"));
-    expect(input(dom, "规则 1 时刻 1").value).toBe("08:00");
+    expect(timeOf(dom, "规则 1 时刻 1")).toBe("08:00");
     save.mockResolvedValue(TASK);
     await dom.submit(dom.find('[role="dialog"] form'));
     expect(save.mock.lastCall![2].base_version).toBe(4);

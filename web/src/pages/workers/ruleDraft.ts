@@ -7,13 +7,18 @@ export const UNIT_SECONDS = { s: 1, m: 60, h: 3600 } as const;
 export type IntervalUnit = keyof typeof UNIT_SECONDS;
 export type DateMode = "any" | "weekdays" | "month_days";
 
+export type TimeWindow = [string, string];
+const DEFAULT_TIME = "09:30";
+const DEFAULT_WINDOW: TimeWindow = [DEFAULT_TIME, "15:00"];
+const LAST_MINUTE = 23 * 60 + 59;
+
 export interface RuleDraft {
   key: number;
   kind: TriggerRule["kind"];
   times: string[];
   every: string;
   unit: IntervalUnit;
-  windows: [string, string][];
+  windows: TimeWindow[];
   days: RuleDays;
   dateMode: DateMode;
   weekdays: number[];
@@ -26,7 +31,7 @@ export function newRule(): RuleDraft {
   return {
     key: nextKey++,
     kind: "times",
-    times: [""],
+    times: [DEFAULT_TIME],
     every: "5",
     unit: "m",
     windows: [],
@@ -57,6 +62,53 @@ export function normalizeTime(text: string): string {
   const t = text.trim().replace("：", ":");
   const m = /^(\d{1,2}):(\d{2})$/.exec(t) ?? /^(\d{2})(\d{2})$/.exec(t);
   return m ? `${m[1]!.padStart(2, "0")}:${m[2]}` : t;
+}
+
+const two = (n: number): string => String(n).padStart(2, "0");
+const clock = (minute: number): string => `${two(Math.floor(minute / 60))}:${two(minute % 60)}`;
+
+export const HOURS: readonly string[] = Array.from({ length: 24 }, (_, i) => two(i));
+export const MINUTES: readonly string[] = Array.from({ length: 60 }, (_, i) => two(i));
+
+/** [时, 分]；无效的部分为空字符串。 */
+export function splitTime(text: string): [string, string] {
+  const [h = "", m = ""] = normalizeTime(text).split(":");
+  return [HOURS.includes(h) ? h : "", MINUTES.includes(m) ? m : ""];
+}
+
+function minuteOf(text: string): number | null {
+  const [h, m] = splitTime(text);
+  return h && m ? Number(h) * 60 + Number(m) : null;
+}
+
+const latest = (texts: readonly string[]): number => Math.max(-1, ...texts.map((t) => minuteOf(t) ?? -1));
+
+/** 新时刻的初始值：先用 09:30，之后取最晚时刻后的下一个半点或整点，跨过零点则从头找。 */
+export function nextTime(times: readonly string[]): string {
+  const used = times.map(normalizeTime);
+  if (!used.includes(DEFAULT_TIME)) return DEFAULT_TIME;
+  const start = Math.floor(latest(used) / 30) + 1;
+  const slots = Array.from({ length: 48 }, (_, i) => clock(((start + i) % 48) * 30));
+  return slots.find((t) => !used.includes(t)) ?? DEFAULT_TIME;
+}
+
+/** 新时段的初始值：接在最晚的时段之后，留出间隔，因为时段不能首尾相接。 */
+export function nextWindow(windows: readonly TimeWindow[]): TimeWindow {
+  const start = latest(windows.flat()) + 5;
+  if (windows.length === 0 || start >= LAST_MINUTE) return [...DEFAULT_WINDOW];
+  return [clock(start), clock(Math.min(start + 120, LAST_MINUTE))];
+}
+
+/** 加入时刻，排在第一个更晚的时刻之前；已有时不变。 */
+export function addTime(times: readonly string[], time: string): string[] {
+  if (times.some((t) => normalizeTime(t) === time)) return [...times];
+  const at = times.findIndex((t) => (minuteOf(t) ?? -1) > minuteOf(time)!);
+  return at < 0 ? [...times, time] : [...times.slice(0, at), time, ...times.slice(at)];
+}
+
+export function sameWindows(a: readonly TimeWindow[], b: readonly TimeWindow[]): boolean {
+  const key = (ws: readonly TimeWindow[]): string => ws.map((w) => w.map(normalizeTime).join("-")).sort().join();
+  return key(a) === key(b);
 }
 
 export function ruleOf(d: RuleDraft): TriggerRule {

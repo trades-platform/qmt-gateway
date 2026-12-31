@@ -2905,8 +2905,18 @@ details.b10-section > summary ~ * {
 input[type="text"].wk-time {
   width: 68px;
 }
+.wk-clock {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+.wk-clock select {
+  padding: 0 4px;
+}
 .wk-days {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px;
 }
