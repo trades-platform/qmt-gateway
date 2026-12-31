@@ -77,7 +77,7 @@ function mountCreate(entry: StrategyEntrySchema, account: AccountAllocationsResp
 }
 
 const SID = "input[required]";
-const NAME = 'input[placeholder="如 沪深300双均线"]';
+const NAME = 'input[placeholder="如 沪深300网格"]';
 
 afterEach(() => {
   vi.restoreAllMocks();

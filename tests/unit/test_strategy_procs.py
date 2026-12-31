@@ -78,7 +78,7 @@ def _managed_rev(
     return StrategyRevConfig(
         kind="managed",
         mode=mode,
-        entry="strategies.sma_cross:SmaCrossStrategy",
+        entry="strategies.grid:GridStrategy",
         allowed_accounts=accounts,
         can_trade=mode == "live",
         cancel_on_disconnect=mode == "live",
@@ -746,7 +746,7 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
         live_cfg = StrategyRevConfig(
             kind="managed",
             mode="live",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry="strategies.grid:GridStrategy",
             allowed_accounts=("acc_a",),
             can_trade=True,
             cancel_on_disconnect=True,
@@ -754,19 +754,19 @@ async def test_real_child_auto_restorable_and_boot_restore(tmp_path: Path) -> No
             takeover_required=True,
             duplicate_session="reject",
             stop_orders="leave",
-            params={"account": "acc_a", "symbol": "600519.SH"},
+            params={"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"},
         )
         paper_cfg = StrategyRevConfig(
             kind="managed",
             mode="paper",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry="strategies.grid:GridStrategy",
             allowed_accounts=("acc_a",),
             can_trade=False,
             cancel_on_disconnect=False,
             takeover_required=False,
             duplicate_session="reject",
             stop_orders="leave",
-            params={"account": "acc_a", "symbol": "600519.SH"},
+            params={"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"},
         )
         svc.strategy_registry.create_strategy(
             "s_live_e2e", live_cfg, request_id="cr-live-e2e", actor="op", publish=True

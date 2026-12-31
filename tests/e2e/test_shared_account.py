@@ -146,14 +146,19 @@ async def test_e2e_shared_account_full_lifecycle(tmp_path: Path) -> None:
                 StrategyRevConfig(
                     kind=kind,  # type: ignore[arg-type]
                     mode="live",
-                    entry="strategies.sma_cross:SmaCrossStrategy",
+                    entry="strategies.grid:GridStrategy",
                     allowed_accounts=("acc_shared",),
                     can_trade=True,
                     cancel_on_disconnect=True,
                     takeover_required=True,
                     duplicate_session="reject",
                     stop_orders="cancel",
-                    params={"account": "acc_shared", "symbol": "600519.SH"},
+                    params={
+                        "account": "acc_shared",
+                        "symbol": "600519.SH",
+                        "capital_yuan": 60_000,
+                        "base_mode": "buy",
+                    },
                 ),
                 request_id=f"cr-{sid}",
                 actor="op",

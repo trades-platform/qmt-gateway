@@ -65,7 +65,7 @@ def _make_app(tmp_path: Path, *, clock: FakeClock | None = None) -> tuple[Gatewa
         StrategyRevConfig(
             kind="managed",
             mode="paper",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry="strategies.grid:GridStrategy",
             allowed_accounts=("acc_a",),
             can_trade=False,
         ),
@@ -316,7 +316,7 @@ async def test_sse_slot_caps_gap_stderr_shrink_and_shutdown_broadcast(tmp_path: 
                 StrategyRevConfig(
                     kind="managed",
                     mode="paper",
-                    entry="strategies.sma_cross:SmaCrossStrategy",
+                    entry="strategies.grid:GridStrategy",
                     allowed_accounts=("acc_a",),
                     can_trade=False,
                 ),

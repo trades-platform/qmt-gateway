@@ -207,13 +207,42 @@ def _yaml(
     )
 
 
-_SMA_LIVE: dict[str, Any] = {
-    "entry": "strategies.sma_cross:SmaCrossStrategy",
-    "params": {"account": "acc_shared", "symbol": "600000.SH", "fast_window": 2, "slow_window": 4, "qty": 100},
+_DEMO_ENTRY = "strategies.demo:DemoStrategy"
+_DEMO_LIVE: dict[str, Any] = {
+    "entry": _DEMO_ENTRY,
+    "params": {"account": "acc_shared", "symbol": "600000.SH"},
 }
 
 
-def _seed_strategies(svc: GatewayService, clock: FakeClock, live: dict[str, Any] = _SMA_LIVE) -> None:
+def _write_demo_strategy_pkg(root: Path) -> Path:
+    """The smallest strategy a host can run: buys once, on the first quote. Use the returned path as ``cwd``."""
+    sdir = root / "strategies"
+    sdir.mkdir(parents=True)
+    (sdir / "__init__.py").write_text("", encoding="utf-8")
+    (sdir / "demo.py").write_text(
+        "from qgw_strategy.api import Params, Strategy, Symbol\n"
+        "class DemoParams(Params, frozen=True):\n"
+        "    account: str\n"
+        "    symbol: Symbol\n"
+        "    qty: int = 100\n"
+        "class DemoStrategy(Strategy):\n"
+        "    Params = DemoParams\n"
+        "    placed = False\n"
+        "    async def on_start(self, ctx, snapshot):\n"
+        "        await ctx.broker.subscribe([ctx.params.symbol])\n"
+        "    async def on_quote(self, ctx, quote):\n"
+        "        if self.placed:\n"
+        "            return\n"
+        "        self.placed = True\n"
+        "        p = ctx.params\n"
+        "        ref = await ctx.broker.place(p.account, p.symbol, 'BUY', p.qty, price=quote.last_price)\n"
+        "        ctx.log.info('order placed', cid=ref.cid)\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+def _seed_strategies(svc: GatewayService, clock: FakeClock, live: dict[str, Any] = _DEMO_LIVE) -> None:
     app = svc._app
     reg = svc.strategy_registry
     fs = reg.get_or_create_fee_schedule()
@@ -242,12 +271,12 @@ def _seed_strategies(svc: GatewayService, clock: FakeClock, live: dict[str, Any]
         StrategyRevConfig(
             kind="external_host",
             mode="paper",
-            entry="strategies.sma_cross:SmaCrossStrategy",
+            entry=_DEMO_ENTRY,
             allowed_accounts=("acc_shared",),
             can_trade=False,
             cancel_on_disconnect=False,
             takeover_required=False,
-            params={"account": "acc_shared", "symbol": "600000.SH", "fast_window": 2, "slow_window": 4, "qty": 100},
+            params=_DEMO_LIVE["params"],
         ),
         request_id="cr-paper",
         actor="op",
@@ -295,7 +324,7 @@ def _seed_strategies(svc: GatewayService, clock: FakeClock, live: dict[str, Any]
 
 
 async def _start_gateway(
-    tmp_path: Path, *, seed: bool = True, live: dict[str, Any] = _SMA_LIVE, self_trade: str = "reject_any"
+    tmp_path: Path, *, seed: bool = True, live: dict[str, Any] = _DEMO_LIVE, self_trade: str = "reject_any"
 ) -> tuple[GatewayService, NorthboundHandle, str, FakeClock]:
     """``seed=False`` restarts on the database an earlier call left in ``tmp_path``."""
     clock = _clock_at(10, 0)
@@ -429,7 +458,7 @@ def test_live_mode_only_starts_on_shared_accounts() -> None:
         gateway_id="g",
         managed=True,
         config_rev=1,
-        entry="strategies.sma_cross:SmaCrossStrategy",
+        entry=_DEMO_ENTRY,
         mode="live",
         accounts=("acc_a",),
     )
@@ -496,12 +525,11 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
     )
     assert p_desc.returncode == 0, p_desc.stderr
     desc = json.loads(p_desc.stdout)
-    assert "strategies.sma_cross:SmaCrossStrategy" in desc["strategies"]
-    sma_info = desc["strategies"]["strategies.sma_cross:SmaCrossStrategy"]
-    assert sma_info["secret_ref_fields"] == []
+    grid_info = desc["strategies"]["strategies.grid:GridStrategy"]
+    assert grid_info["secret_ref_fields"] == []
     # The form lists fields in this order, so it must follow the declaration, not the alphabet.
-    sma_fields = list(sma_info["params_schema"]["$defs"]["SmaCrossParams"]["properties"])
-    assert sma_fields[:4] == ["account", "symbol", "fast_window", "slow_window"]
+    grid_fields = list(grid_info["params_schema"]["$defs"]["GridParams"]["properties"])
+    assert grid_fields[:4] == ["account", "symbol", "capital_yuan", "base_mode"]
 
     # Dedicated synthetic strategy verifying generic SecretRef describe & check behavior
     fake_root = tmp_path / "secret_pkg"
@@ -587,6 +615,7 @@ def test_cli_describe_and_check_ref_only_params(tmp_path: Path) -> None:
 
 async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Path) -> None:
     svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    demo_root = _write_demo_strategy_pkg(tmp_path / "demo_pkg")
     state_root = tmp_path / "state"
     log_root = tmp_path / "logs"
 
@@ -599,7 +628,7 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
                 "entry": entry,
                 "mode": "live",
                 "allowed_accounts": [acc],
-                "params": {"account": acc, "symbol": "600000.SH", "fast_window": 2, "slow_window": 4, "qty": 100},
+                "params": {"account": acc, "symbol": "600000.SH"},
             },
         }
         if extra_root:
@@ -612,9 +641,9 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
-        p2a_in = _managed_payload("strategies.sma_cross:SmaCrossStrategy", extra_root={"secret": "bad"}).encode()
+        p2a_in = _managed_payload(_DEMO_ENTRY, extra_root={"secret": "bad"}).encode()
         await p2a.communicate(p2a_in)
         assert p2a.returncode == 2
 
@@ -623,7 +652,7 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
         await p2b.communicate(_managed_payload("strategies.does_not_exist:NoCls").encode())
         assert p2b.returncode == 2
@@ -636,9 +665,9 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_corrupt", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
-        await p2c.communicate(_managed_payload("strategies.sma_cross:SmaCrossStrategy").encode())
+        await p2c.communicate(_managed_payload(_DEMO_ENTRY).encode())
         assert p2c.returncode == 2
 
         # Exit 3a: bad secret fast-fail (< 2s!) — keep stdin open as SPM does!
@@ -647,10 +676,10 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": "wrong_secret_0123456789_abcdef_0123456789"}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": "wrong_secret_0123456789_abcdef_0123456789"}),
         )
         assert p3a.stdin is not None
-        p3a.stdin.write(_managed_payload("strategies.sma_cross:SmaCrossStrategy").encode())
+        p3a.stdin.write(_managed_payload(_DEMO_ENTRY).encode())
         await p3a.stdin.drain()
         await asyncio.wait_for(p3a.wait(), timeout=5.0)
         assert p3a.returncode == 3
@@ -661,10 +690,10 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_nocod", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_BAD_COD}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_BAD_COD}),
         )
         assert p3b.stdin is not None
-        p3b.stdin.write(_managed_payload("strategies.sma_cross:SmaCrossStrategy", acc="acc_excl").encode())
+        p3b.stdin.write(_managed_payload(_DEMO_ENTRY, acc="acc_excl").encode())
         await p3b.stdin.drain()
         await asyncio.wait_for(p3b.wait(), timeout=5.0)
         assert p3b.returncode == 3
@@ -674,10 +703,10 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE, "QGW_RUN_ID": "run-lock-1"}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE, "QGW_RUN_ID": "run-lock-1"}),
         )
         assert p1.stdin is not None
-        p1.stdin.write(_managed_payload("strategies.sma_cross:SmaCrossStrategy").encode())
+        p1.stdin.write(_managed_payload(_DEMO_ENTRY).encode())
         await p1.stdin.drain()
 
         st_file = log_root / "s_live" / "status.json"
@@ -694,9 +723,9 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
-        _o, err_lock = await p4_lock.communicate(_managed_payload("strategies.sma_cross:SmaCrossStrategy").encode())
+        _o, err_lock = await p4_lock.communicate(_managed_payload(_DEMO_ENTRY).encode())
         assert p4_lock.returncode == 4
         assert b"run.lock" in err_lock
         assert st_file.read_text(encoding="utf-8") == st_before
@@ -707,10 +736,10 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live", "--managed",
             "--state-root", str(tmp_path / "state_other"), "--log-dir", str(tmp_path / "logs_other"),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
+            cwd=demo_root, env=_sub_env({"QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
         assert p4_dup.stdin is not None
-        p4_dup.stdin.write(_managed_payload("strategies.sma_cross:SmaCrossStrategy").encode())
+        p4_dup.stdin.write(_managed_payload(_DEMO_ENTRY).encode())
         await p4_dup.stdin.drain()
         await asyncio.wait_for(p4_dup.wait(), timeout=5.0)
         assert p4_dup.returncode == 4
@@ -731,7 +760,7 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             sys.executable, "-m", "qgw_strategy", "run", "s_live",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT,
+            cwd=demo_root,
             env=_sub_env(
                 {
                     "QGW_URL": nb_url,
@@ -756,14 +785,14 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
             StrategyRevConfig(
                 kind="external_host",
                 mode="live",
-                entry="strategies.sma_cross:SmaCrossStrategy",
+                entry=_DEMO_ENTRY,
                 allowed_accounts=("acc_shared",),
                 can_trade=True,
                 cancel_on_disconnect=True,
                 disconnect_grace_ms=2000,
                 takeover_required=True,
                 duplicate_session="reject",
-                params={"account": "acc_shared", "symbol": "600000.SH", "fast_window": 3, "slow_window": 6, "qty": 100},
+                params={**_DEMO_LIVE["params"], "qty": 200},
             ),
             expected_config_rev=1,
             request_id="cr-live-r2",
@@ -782,6 +811,7 @@ async def test_subprocess_exit_codes_2_3_4_5_and_run_lock_isolation(tmp_path: Pa
 
 async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Path) -> None:
     svc, handle, nb_url, clock = await _start_gateway(tmp_path)
+    demo_root = _write_demo_strategy_pkg(tmp_path / "demo_pkg")
     state_root = tmp_path / "state_p"
     log_root = tmp_path / "logs_p"
     try:
@@ -793,7 +823,7 @@ async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Pat
             sys.executable, "-m", "qgw_strategy", "run", "s_paper",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT,
+            cwd=demo_root,
             env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_PAPER}),
             **paper_kw,
         )
@@ -804,8 +834,8 @@ async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Pat
             await asyncio.sleep(0.05)
         assert json.loads(st_p.read_text(encoding="utf-8"))["state"] == "running"
 
-        # Feed live L1 quotes through QuoteHub triggering golden cross on SmaCrossStrategy (fast=2, slow=4)
-        for idx, px_f in enumerate((12.0, 11.0, 10.0, 9.0, 13.0)):
+        # Feed live L1 quotes through QuoteHub: the demo strategy buys on the first one
+        for idx, px_f in enumerate((12.0, 11.0, 10.0)):
             row = [
                 "600000.SH",
                 1766370000000 + idx * 1000,
@@ -844,7 +874,7 @@ async def test_paper_mode_live_l1_fill_and_kill9_disconnect_cancel(tmp_path: Pat
             sys.executable, "-m", "qgw_strategy", "run", "s_live",
             "--state-root", str(state_root), "--log-dir", str(log_root),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=REPO_ROOT,
+            cwd=demo_root,
             env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE}),
         )
         st_l = log_root / "s_live" / "status.json"
@@ -1224,13 +1254,14 @@ async def test_resync_changes_takeover_and_gateway_rejects_old_generation(tmp_pa
 
 async def test_host_runs_takeover_again_when_strategy_requests_resync(tmp_path: Path) -> None:
     svc, handle, nb_url, _clock = await _start_gateway(tmp_path)
+    demo_root = _write_demo_strategy_pkg(tmp_path / "demo_pkg")
     out_file = tmp_path / "resync.json"
     code = (
         "import json, sys\n"
         "from pathlib import Path\n"
         "from qgw_strategy.api import NotLive\n"
         "from qgw_strategy.host import run_host\n"
-        "from strategies.sma_cross import SmaCrossStrategy as S\n"
+        "from strategies.demo import DemoStrategy as S\n"
         "rec = {}\n"
         "def gen(ctx):\n"
         "    g = ctx.broker.session_generation()\n"
@@ -1257,7 +1288,7 @@ async def test_host_runs_takeover_again_when_strategy_requests_resync(tmp_path: 
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-c", code, str(tmp_path / "st"), str(tmp_path / "lg"), str(out_file),
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        cwd=REPO_ROOT, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE}),
+        cwd=demo_root, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_LIVE}),
     )
     try:
         for _ in range(200):
@@ -1279,12 +1310,13 @@ async def test_host_runs_takeover_again_when_strategy_requests_resync(tmp_path: 
 
 async def test_paper_day_change_reports_expiry_after_the_running_callback(tmp_path: Path) -> None:
     svc, handle, nb_url, clock = await _start_gateway(tmp_path)
+    demo_root = _write_demo_strategy_pkg(tmp_path / "demo_pkg")
     in_quote, out_file = tmp_path / "in_quote", tmp_path / "events.json"
     code = (
         "import asyncio, json, sys\n"
         "from pathlib import Path\n"
         "from qgw_strategy.host import StrategyHost\n"
-        "from strategies.sma_cross import SmaCrossStrategy as S\n"
+        "from strategies.demo import DemoStrategy as S\n"
         "events = []\n"
         "async def on_start(self, ctx, snapshot):\n"
         "    self.ref = await ctx.broker.place('acc_shared', '600000.SH', 'BUY', 100, price=1.0)\n"
@@ -1313,7 +1345,7 @@ async def test_paper_day_change_reports_expiry_after_the_running_callback(tmp_pa
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-c", code, str(tmp_path / "st"), str(tmp_path / "lg"), str(in_quote), str(out_file),
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        cwd=REPO_ROOT, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_PAPER}),
+        cwd=demo_root, env=_sub_env({"QGW_URL": nb_url, "QGW_GATEWAY_ID": "gw-b7", "QGW_STRATEGY_SECRET": SEC_PAPER}),
     )
     try:
         px = 13.0
@@ -1853,6 +1885,7 @@ async def test_statedb_restored_start_stop_failures_and_reconnect_fail(tmp_path:
         assert wf_log.count('"ev":"state_save_error"') == 1
 
         # 7. Reconnect takeover StateDbError (compact_atomic and load_all) -> exit 1, zero reconnect_retry!
+        demo_root = _write_demo_strategy_pkg(tmp_path / "demo_pkg")
         for fail_method in ("compact_atomic", "load_all"):
             sr_rc = tmp_path / f"st_rc_{fail_method}"
             lr_rc = tmp_path / f"lg_rc_{fail_method}"
@@ -1882,7 +1915,7 @@ async def test_statedb_restored_start_stop_failures_and_reconnect_fail(tmp_path:
             p_rc = await asyncio.create_subprocess_exec(
                 sys.executable, "-c", rc_code, str(sr_rc), str(lr_rc), fail_method,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                cwd=REPO_ROOT, env=env_rc,
+                cwd=demo_root, env=env_rc,
             )
             try:
                 st_rc = lr_rc / "s_live" / "status.json"

@@ -25,9 +25,14 @@ from qgw_strategy.config import (
 )
 from qgw_strategy.testing import FakeBroker, PaperBroker
 from qmt_gateway.domain.money import INT64_MAX, float_to_e4
-from strategies.sma_cross import SmaCrossParams
 
 MAX_COMMITTED_E4 = 10**14  # 100 亿元
+
+
+class _OffsetParams(api.Params, frozen=True):
+    account: str
+    symbol: api.Symbol
+    price_offset: float = 0.0
 
 
 class _FloatLikeNumpy64(float):
@@ -306,17 +311,17 @@ async def test_place_rejects_positional_and_legacy_price_e4_and_config_caps() ->
             await broker.place(acc, "600000.SH", "BUY", 100, price_e4=13_000)  # type: ignore[call-arg]
     assert fb.placed_orders == [] and await pb.open_orders() == []
 
-    # Saved sma_cross config containing legacy price_offset_e4 must fail validation naming the field.
+    # A saved config containing legacy price_offset_e4 must fail validation naming the field.
     with pytest.raises(ConfigValidationError) as exc_info:
         expand_and_validate_params(
-            SmaCrossParams,
+            _OffsetParams,
             {"account": "acc_sim", "symbol": "600000.SH", "price_offset_e4": 100},
         )
     assert "price_offset_e4" in str(exc_info.value)
     assert exc_info.value.field == "params.price_offset_e4"
 
     # paper_initial_cash_e4 keeps its name/default and caps at 10**14 (100 亿元).
-    base_cfg = {"entry": "strategies.sma_cross:SmaCrossStrategy", "mode": "paper"}
+    base_cfg = {"entry": "strategies.grid:GridStrategy", "mode": "paper"}
     rc_default = runtime_config_from_dict(
         sid="s_p", gateway_url="tcp://127.0.0.1:7201", gateway_id=None, managed=False, config_rev=1, cfg=base_cfg
     )

@@ -26,6 +26,7 @@ from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
 
 WEB_TOKEN = "b11_ops_web_bearer_token_at_least_32_characters_long"
 AGENT_TOKEN = "b11_ops_agent_htsc01_token_at_least_32_characters"
+_GRID_PARAMS = {"account": "acc_a", "symbol": "600519.SH", "capital_yuan": 60_000, "base_mode": "buy"}
 _DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
 
 
@@ -204,16 +205,16 @@ async def test_full_restore_e2e_publish_vs_ready_n4_orphan_ack_and_n6_fee_schedu
         base_cfg = {
             "kind": "external_host",
             "mode": "paper",
-            "entry": "strategies.sma_cross:SmaCrossStrategy",
+            "entry": "strategies.grid:GridStrategy",
             "allowed_accounts": ["acc_a"],
             "can_trade": False,
-            "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 3, "slow_window": 5},
+            "params": _GRID_PARAMS,
         }
         await svc.create_strategy_web(sid="s_ext", config=base_cfg, request_id="cr-s_ext", actor="op", publish=True)
         svc.strategy_registry.mark_restorable("s_ext", rev=1)
         svc.strategy_registry.issue_credential("s_ext", expected_credential_version=None, actor="op")
         # Save rev 2 draft BEFORE backup (so backup has rev 1 effective/restorable and rev 2 draft)
-        cfg2 = {**base_cfg, "params": {"account": "acc_a", "symbol": "600519.SH", "fast_window": 4, "slow_window": 8}}
+        cfg2 = {**base_cfg, "params": {**_GRID_PARAMS, "grid_bp": 400}}
         await svc.save_strategy_config_web("s_ext", config=cfg2, expected_config_rev=1, request_id="sv-2", actor="op")
 
         # Insert an old historical ORPHAN trade (B9 R2 N4!)

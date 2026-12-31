@@ -1118,7 +1118,7 @@ export function StrategyConfigDialog({
                 <input
                   type="text"
                   maxLength={64}
-                  placeholder="如 沪深300双均线"
+                  placeholder="如 沪深300网格"
                   value={displayName}
                   onChange={(e) => setDisplayNameInput(e.target.value)}
                 />
@@ -1747,7 +1747,7 @@ export function RenameStrategyDialog({
             <input
               type="text"
               maxLength={64}
-              placeholder="如 沪深300双均线（留空清除）"
+              placeholder="如 沪深300网格（留空清除）"
               value={name}
               onChange={(e) => setName(e.target.value)}
             />

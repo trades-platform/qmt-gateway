@@ -79,7 +79,7 @@ const SAMPLE_LIVE: StrategySummaryView = {
   crash_count_5m: 0,
   allowed_accounts: ["acc_a"],
   can_trade: true,
-  entry: "strategies.sma_cross:SmaCrossStrategy",
+  entry: "strategies.grid:GridStrategy",
 };
 
 const SAMPLE_FAILED: StrategySummaryView = {
@@ -269,12 +269,12 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
   it("异常、未收尾与无法识别的阻因显示中文黄色横幅，不出现原始 code", () => {
     const up = inState("RUNNING");
-    const off = inState("STOPPED", { connected: false, display_name: "均线" });
+    const off = inState("STOPPED", { connected: false, display_name: "网格" });
     const job = (state: string) => ({
       jobs: [{ job_id: 1, kind: "TAKEOVER", scope: "ACCOUNT", scope_id: "9", state }],
     });
     const cases: [StrategySummaryView, Record<string, Record<string, unknown>>, string][] = [
-      [off, { open_orders: orders }, "均线（s_live）：已停止，仍有 2 笔挂单未完成"],
+      [off, { open_orders: orders }, "网格（s_live）：已停止，仍有 2 笔挂单未完成"],
       [{ ...up, connected: false }, { open_orders: orders }, "未连接网关，仍有 2 笔挂单未完成"],
       [off, { pending_strategy_intent: intent("none") }, "应当运行，但当前没有运行"],
       [
@@ -317,14 +317,14 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
   it("点击停机状态展开清单，原始 code 只在技术详情中，并可打开全部停止", async () => {
     const onStopAll = vi.fn();
-    const data = blocked([inState("RUNNING", { display_name: "均线" })], {
+    const data = blocked([inState("RUNNING", { display_name: "网格" })], {
       managed_process_active: proc("RUNNING"),
       takeover_deadline_active: waiting,
     });
     const dom = await mountDom(listView(data, false, onStopAll));
     await dom.click(dom.button("停机受阻(1)"));
     const pop = dom.find('[aria-label="停机清单"]');
-    expect(pop.textContent).toContain("均线（s_live）：运行中");
+    expect(pop.textContent).toContain("网格（s_live）：运行中");
     expect(pop.querySelector("details")?.open).toBe(false);
     expect(pop.querySelector("details")?.textContent).toContain("[takeover_deadline_active]");
     await dom.click([...pop.querySelectorAll("button")].find((b) => b.textContent === "全部停止")!);
@@ -717,7 +717,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       schema: 1,
       kind: "external_host",
       mode: "live",
-      entry: "strategies.sma_cross:SmaCrossStrategy",
+      entry: "strategies.grid:GridStrategy",
       allowed_accounts: ["acc_a"],
       can_trade: true,
       cancel_on_disconnect: true,
@@ -740,7 +740,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     const merged = mergeEditedStrategyConfig(existing, {
       kind: "external_host",
       mode: "live",
-      entry: "strategies.sma_cross:SmaCrossStrategy",
+      entry: "strategies.grid:GridStrategy",
       allowed_accounts: ["acc_a"],
       can_trade: true,
       cancel_on_disconnect: true,
@@ -759,25 +759,26 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     // 真实捕获自 `python -m qgw_strategy describe --strategies-dir strategies`
     const realDescribePayload = {
       strategies: {
-        "strategies.sma_cross:SmaCrossStrategy": {
-          doc: "Dual simple-moving-average crossover strategy.",
-          entry: "strategies.sma_cross:SmaCrossStrategy",
+        "strategies.grid:GridStrategy": {
+          doc: "等比网格：每格固定金额，围绕锚价逐格低买高卖，除权后自动缩放继续运行。",
+          entry: "strategies.grid:GridStrategy",
           params_schema: {
             $defs: {
-              SmaCrossParams: {
+              GridParams: {
                 additionalProperties: false,
                 properties: {
                   account: { type: "string", title: "交易账户" },
-                  fast_window: { default: 3, type: "integer", title: "快均线周期" },
-                  slow_window: { default: 5, type: "integer", title: "慢均线周期" },
                   symbol: { type: "string", title: "标的证券代码" },
+                  capital_yuan: { type: "number", title: "网格本金（元）", exclusiveMinimum: 0 },
+                  grid_bp: { default: 300, type: "integer", title: "格距（基点）" },
+                  rung_pct: { default: 5, type: "integer", title: "每格金额占本金（%）" },
                 },
-                required: ["account", "symbol"],
-                title: "SmaCrossParams",
+                required: ["account", "symbol", "capital_yuan"],
+                title: "GridParams",
                 type: "object",
               },
             },
-            $ref: "#/$defs/SmaCrossParams",
+            $ref: "#/$defs/GridParams",
           },
           secret_ref_fields: [],
         },
@@ -786,14 +787,14 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
     const entries = normalizeDescribeEntries(realDescribePayload);
     expect(entries.length).toBe(1);
-    expect(entries[0]!.entry).toBe("strategies.sma_cross:SmaCrossStrategy");
+    expect(entries[0]!.entry).toBe("strategies.grid:GridStrategy");
 
     const props = resolveParamsProperties(entries[0]!.params_schema);
-    expect(Object.keys(props).sort()).toEqual(["account", "fast_window", "slow_window", "symbol"]);
+    expect(Object.keys(props).sort()).toEqual(["account", "capital_yuan", "grid_bp", "rung_pct", "symbol"]);
 
     const defaults = buildDefaultParamsFromSchema(entries[0]);
-    expect(defaults.fast_window).toBe(3);
-    expect(defaults.slow_window).toBe(5);
+    expect(defaults.grid_bp).toBe(300);
+    expect(defaults.rung_pct).toBe(5);
 
     const dlgHtml = renderToStaticMarkup(
       <StrategyConfigDialog
@@ -806,11 +807,11 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
         onDone={NOOP}
       />,
     );
-    expect(dlgHtml).toContain("strategies.sma_cross:SmaCrossStrategy");
+    expect(dlgHtml).toContain("strategies.grid:GridStrategy");
     expect(dlgHtml).toContain("表单模式");
     expect(dlgHtml).toContain("JSON 源码");
-    expect(dlgHtml).toContain("fast_window");
-    expect(dlgHtml).toContain("快均线周期");
+    expect(dlgHtml).toContain("grid_bp");
+    expect(dlgHtml).toContain("格距（基点）");
   });
 
   it("N1 & N5: archive/apply 均须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
@@ -1179,46 +1180,44 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
   });
 
   it("P1 回归：编辑态仅含必填字段的最小参数（省略带默认值可选字段）校验 0 错误且不阻断保存", () => {
-    const smaEntry = {
-      entry: "strategies.sma_cross:SmaCrossStrategy",
+    const gridEntry = {
+      entry: "strategies.grid:GridStrategy",
       secret_ref_fields: [],
       params_schema: {
-        $ref: "#/$defs/SmaCrossParams",
+        $ref: "#/$defs/GridParams",
         $defs: {
-          SmaCrossParams: {
+          GridParams: {
             type: "object",
             additionalProperties: false,
-            required: ["account", "symbol"],
+            required: ["account", "symbol", "capital_yuan"],
             properties: {
               account: { type: "string", title: "交易账户" },
               symbol: { type: "string", title: "标的证券代码" },
-              fast_window: { type: "integer", title: "快均线周期", default: 3, minimum: 1 },
-              slow_window: { type: "integer", title: "慢均线周期", default: 5, minimum: 2 },
-              qty: { type: "integer", title: "单笔下单股数", default: 100, minimum: 1 },
-              price_offset_e4: { type: "integer", title: "委托价格偏移（万分之一元）", default: 0 },
-              backoff_base_us: { type: "integer", title: "风控暂停初始退避（微秒）", default: 5_000_000, minimum: 0 },
-              backoff_max_us: { type: "integer", title: "风控暂停最大退避（微秒）", default: 60_000_000, minimum: 0 },
+              capital_yuan: { type: "number", title: "网格本金（元）", exclusiveMinimum: 0 },
+              grid_bp: { type: "integer", title: "格距（基点）", default: 300, minimum: 1, maximum: 5000 },
+              rung_pct: { type: "integer", title: "每格金额占本金（%）", default: 5, minimum: 1, maximum: 100 },
+              anchor_price: { type: "number", title: "锚价（元）", default: 0, minimum: 0 },
             },
           },
         },
       },
     };
 
-    const minimalParams = { account: "acc_a", symbol: "600519.SH" };
-    const vMin = validateParamsAgainstSchema(minimalParams, smaEntry, []);
+    const minimalParams = { account: "acc_a", symbol: "600519.SH", capital_yuan: 60_000 };
+    const vMin = validateParamsAgainstSchema(minimalParams, gridEntry, []);
     expect(vMin.errors).toEqual({});
     expect(vMin.envWarnings).toEqual({});
 
     // 显式传 null 给非可空可选字段仍必须报错（不弱化校验）
     const vNullNonNullable = validateParamsAgainstSchema(
-      { account: "acc_a", symbol: "600519.SH", fast_window: null },
-      smaEntry,
+      { ...minimalParams, grid_bp: null },
+      gridEntry,
       [],
     );
-    expect(vNullNonNullable.errors.fast_window).toContain("不可为空");
+    expect(vNullNonNullable.errors.grid_bp).toContain("不可为空");
 
     // 省略必填字段仍必须报错
-    const vMissingReq = validateParamsAgainstSchema({ account: "acc_a" }, smaEntry, []);
+    const vMissingReq = validateParamsAgainstSchema({ account: "acc_a" }, gridEntry, []);
     expect(vMissingReq.errors.symbol).toContain("必填");
 
     // 编辑态渲染最小参数：不出现虚假必填报错，且占位符提示默认值
@@ -1226,7 +1225,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       <StrategyConfigDialog
         mode="edit"
         existing={{
-          sid: "s_sma_min",
+          sid: "s_grid_min",
           kind: "managed",
           state: "ACTIVE",
           current_rev: 1,
@@ -1247,22 +1246,22 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
           current_config: {
             kind: "managed",
             mode: "paper",
-            entry: "strategies.sma_cross:SmaCrossStrategy",
+            entry: "strategies.grid:GridStrategy",
             allowed_accounts: ["acc_a"],
             params: minimalParams,
           },
           effective_config: null,
         }}
-        entriesState={readyEntries([smaEntry])}
+        entriesState={readyEntries([gridEntry])}
         onReloadEntries={NOOP}
         availableAccounts={["acc_a"]}
         onClose={NOOP}
         onDone={NOOP}
       />,
     );
-    expect(editMinHtml).toContain("快均线周期");
-    expect(editMinHtml).toContain("留空使用默认：3");
-    expect(editMinHtml).toContain("留空使用默认：100");
+    expect(editMinHtml).toContain("格距（基点）");
+    expect(editMinHtml).toContain("留空使用默认：300");
+    expect(editMinHtml).toContain("留空使用默认：5");
     expect(editMinHtml).not.toContain("该项为必填项，请填写有效值");
   });
 });

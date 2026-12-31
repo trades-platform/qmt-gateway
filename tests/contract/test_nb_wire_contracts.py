@@ -633,7 +633,7 @@ def test_strategy_sdk_symbols_periods_and_live_grace_cap_match_gateway() -> None
         gateway_id="g",
         managed=True,
         config_rev=1,
-        cfg={"entry": "strategies.sma_cross:SmaCrossStrategy", "mode": "live"},
+        cfg={"entry": "strategies.grid:GridStrategy", "mode": "live"},
         env_allowlist=[],
     )
     assert child.max_disconnect_grace_ms == LIVE_MAX_DISCONNECT_GRACE_MS
