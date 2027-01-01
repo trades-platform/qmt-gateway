@@ -576,7 +576,7 @@ class MetricsHub:
         known: tuple[int, tuple[str, ...]] | None = None
         if (metric := self.registry.describe(name)) is not None:
             known = (KIND_HISTOGRAM if metric[0] else KIND_COUNTER), metric[1]
-        elif gauge := next((labels for n, labels in self._ring[-1].gauges if n == name), None):
+        elif (gauge := next((labels for n, labels in self._ring[-1].gauges if n == name), None)) is not None:
             known = KIND_GAUGE, tuple(label for label, _value in gauge)
         offset = datetime.fromtimestamp(self._clock.now_us() // 1_000_000, tz=self._clock.tz).utcoffset()
         tz_offset_s = int(offset.total_seconds()) if offset is not None else 0

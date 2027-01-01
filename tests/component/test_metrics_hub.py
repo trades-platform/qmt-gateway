@@ -287,6 +287,21 @@ class _Gateway:
         return await self.hub.metrics_history(name="calls", from_s=lo_s, to_s=hi_s, step="1m", **kw)
 
 
+async def test_history_knows_a_gauge_without_labels_before_its_first_minute_is_stored(tmp_path: Path) -> None:
+    clock = FakeClock()
+    _at(clock, 2, 10, 0)
+    gw = _Gateway(tmp_path, clock)
+    gw.hub.registry.add_collector(lambda w: w.set("depth", 7))
+    gw.hub.start()
+    await gw.idle()
+    start_s = clock.now_us() // 1_000_000
+    _run(clock, gw.hub, 20)
+    await gw.idle()
+    view = await gw.hub.metrics_history(name="depth", from_s=start_s, to_s=start_s + 120, step="1m")
+    assert (view.kind, view.series) == ("gauge", [])
+    await gw.hub.stop()
+
+
 async def test_day_continues_over_restarts_but_not_over_a_restored_database(tmp_path: Path) -> None:
     clock = FakeClock()
     _at(clock, 2, 10, 0)

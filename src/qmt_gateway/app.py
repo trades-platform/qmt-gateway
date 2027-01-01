@@ -300,15 +300,6 @@ class GatewayApp:
                 telemetry=registry,
                 account_keys=self.metrics.account_keys,
             )
-            self.order_watch = OrderWatch(
-                registry,
-                clock=self.clock,
-                open_orders=self.oms.open_orders,
-                order_metrics=self.oms.metrics,
-                account_keys=self.metrics.account_keys,
-                threshold_s=unconfirmed_timeout_s(config),
-            )
-            self.metrics.attention_source = self.order_watch.attention
             self.reconciler = Reconciler(
                 config,
                 self.router,
@@ -322,6 +313,20 @@ class GatewayApp:
                 self.alerts,
                 clock=self.clock,
             )
+
+            self.order_watch = OrderWatch(
+                registry,
+                clock=self.clock,
+                alerts=self.alerts,
+                open_orders=self.oms.open_orders,
+                find_order=self.oms.get_or_load,
+                is_reconciled=self.reconciler.reconciled_accounts.__contains__,
+                order_metrics=self.oms.metrics,
+                account_keys=self.metrics.account_keys,
+                threshold_s=unconfirmed_timeout_s(config),
+            )
+            self.metrics.attention_source = self.order_watch.attention
+            self.reconciler.bind_timeout_reported(self.order_watch.was_reported)
 
             # Cross-wire callbacks
             self.cache.set_rpc_caller(
