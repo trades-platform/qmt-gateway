@@ -4,6 +4,7 @@ import { createElement, type ReactNode } from "react";
 import type { RouteObject } from "react-router-dom";
 
 import { AllocationsPage } from "./pages/allocations/AllocationsPage";
+import { MetricsPage } from "./pages/metrics/MetricsPage";
 import { RestorePage } from "./pages/restore/RestorePage";
 import { StrategyDetailPage } from "./pages/strategies/detail/StrategyDetailPage";
 import { StrategiesLayout } from "./pages/strategies/StrategiesLayout";
@@ -44,6 +45,7 @@ export const NAV: NavItem[] = [
       { path: ":workerId", element: createElement(WorkerDetailPage) },
     ],
   },
+  { path: "/metrics", label: "调用监控", icon: "∿", element: createElement(MetricsPage) },
   { path: "/allocations", label: "共享账户分账", icon: "⚖", element: createElement(AllocationsPage) },
   { path: "/restore", label: "备份恢复清单", icon: "🔒", element: createElement(RestorePage) },
 ];

@@ -173,7 +173,7 @@ export function HealthBadge({ health }: { health: HealthView | null }): ReactNod
         Agents {health.agents_connected}/{health.agents_total}
       </span>
       {health.unknown_orders > 0 && (
-        <span className="status-inline" title="未知来源在途单">
+        <span className="status-inline" title="下单结果不明的委托：柜台可能已收到，请核对">
           <Dot tone="warn" />
           <span className="num">未知单 {health.unknown_orders}</span>
         </span>
