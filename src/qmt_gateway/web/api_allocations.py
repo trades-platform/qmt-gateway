@@ -146,6 +146,15 @@ class _OwnerOpReq(msgspec.Struct, forbid_unknown_fields=True):
     actor: str = "web:operator"
 
 
+class _RetireOwnerReq(msgspec.Struct, forbid_unknown_fields=True):
+    confirm_account_id: str
+    expected_members_version: int
+    sid: str | None = None
+    request_id: str | None = None
+    reclaim_owner_version: int | None = None
+    actor: str = "web:operator"
+
+
 def _require_confirm_acc(acc: str, confirm_account_id: str) -> None:
     if confirm_account_id != acc:
         raise GatewayError(
@@ -306,7 +315,7 @@ def build_allocations_router(svc: GatewayService) -> APIRouter:
     async def retire_owner(request: Request, acc: str, sid: str | None = None) -> Response:
         if (bad := check_write_headers(request)) is not None:
             return bad
-        req = await read_body(request, _OwnerOpReq)
+        req = await read_body(request, _RetireOwnerReq)
         _require_confirm_acc(acc, req.confirm_account_id)
         target_sid = sid or req.sid
         if not target_sid:

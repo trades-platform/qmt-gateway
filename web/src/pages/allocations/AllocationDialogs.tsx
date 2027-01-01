@@ -39,7 +39,6 @@ export type AllocDialogKind =
   | "disable"
   | "cancel_enable"
   | "add_owner"
-  | "retire_owner"
   | "reactivate_owner"
   | "transfer"
   | "batch_target"
@@ -69,7 +68,6 @@ const DIALOG_TITLES: Record<AllocDialogKind, string> = {
   disable: "停用共享分账",
   cancel_enable: "取消启用",
   add_owner: "添加共享成员",
-  retire_owner: "退役共享成员",
   reactivate_owner: "重新激活成员",
   transfer: "资金 / 持仓划拨",
   batch_target: "批量设置目标金额",
@@ -375,14 +373,6 @@ export function AllocActionDialog({
         });
       } else if (kind === "add_owner") {
         await allocationsApi.addOwner(accountId, {
-          confirm_account_id: confirmAcc,
-          expected_members_version: mv,
-          sid: sid.trim(),
-          request_id: reqId,
-          actor,
-        });
-      } else if (kind === "retire_owner") {
-        await allocationsApi.retireOwner(accountId, {
           confirm_account_id: confirmAcc,
           expected_members_version: mv,
           sid: sid.trim(),
@@ -697,7 +687,7 @@ export function AllocActionDialog({
             </>
           )}
 
-          {(kind === "add_owner" || kind === "retire_owner" || kind === "reactivate_owner") && (
+          {(kind === "add_owner" || kind === "reactivate_owner") && (
             <label className="b10-field">
               <span>策略编号</span>
               <input type="text" value={sid} onChange={(e) => setSid(e.target.value)} required />

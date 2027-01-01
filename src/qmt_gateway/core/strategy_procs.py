@@ -66,6 +66,8 @@ from qmt_gateway.transport.spi import Endpoint, is_canonical_loopback_literal
 log = logging.getLogger("qmt_gateway.core.strategy_procs")
 
 ProcState = Literal["STOPPED", "STARTING", "RUNNING", "STOPPING", "RESTART_WAIT", "BACKOFF", "FAILED"]
+# States that own a process or will relaunch one without further operator action.
+_BUSY_STATES = frozenset({"STARTING", "RUNNING", "STOPPING", "RESTART_WAIT", "BACKOFF"})
 
 MAX_CONFIG_LINE_BYTES = 256 * 1024
 DEFAULT_CONFIG_TIMEOUT_S = 10.0
@@ -1648,6 +1650,13 @@ class StrategyProcessManager:
         rt = self._runtimes.get(sid)
         return rt is not None and rt.active_run is not None and not rt.active_run.exited
 
+    def run_blocker(self, sid: str) -> Literal["strategy_running", "start_pending"] | None:
+        """Why ``sid`` cannot be archived or retired now: it runs, will relaunch itself, or is queued to start."""
+        rt = self._runtimes.get(sid)
+        if self.has_live_run(sid) or (rt is not None and rt.state in _BUSY_STATES):
+            return "strategy_running"
+        return "start_pending" if sid in self._pending_stagger_sids else None
+
     # ------------------------------------------------------------------ Overview & safe_to_shutdown probe
 
     def view(self, sid: str) -> StrategyProcView:
@@ -1687,7 +1696,7 @@ class StrategyProcessManager:
         blockers: list[ShutdownBlocker] = []
         busy: list[dict[str, Any]] = []
         for sid, rt in sorted(self._runtimes.items()):
-            if rt.state in ("STARTING", "RUNNING", "STOPPING", "RESTART_WAIT", "BACKOFF"):
+            if rt.state in _BUSY_STATES:
                 busy.append({"sid": sid, "state": rt.state})
         if busy:
             blockers.append(

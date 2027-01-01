@@ -1,11 +1,21 @@
+// @vitest-environment happy-dom
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import type { AccountAllocationsResp, AccountFeesResp, AllocOwnerView, AllocPrecheckResp } from "../../api/allocations";
+import {
+  allocationsApi,
+  type AccountAllocationsResp,
+  type AccountFeesResp,
+  type AllocOwnerView,
+  type AllocPrecheckResp,
+} from "../../api/allocations";
+import { strategiesApi } from "../../api/strategies";
+import { mountDom } from "../../test/dom";
 import { shouldCloseModalOnKey } from "../../ui/Modal";
 import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog } from "./AllocationDialogs";
 import { AllocationsView } from "./AllocationsPage";
+import { reclaimedSummary, RetireOwnerDialog } from "./ExitDialogs";
 import {
   bpToPctInput,
   bpToPctLabel,
@@ -125,6 +135,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
       />,
     );
     expect(html).toContain("未归属余量（手工持仓 / 新入金，策略不可动用）");
@@ -142,6 +153,50 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(html).not.toContain("两融账户总览");
     expect(html).toContain("分账设置");
     expect(FORBIDDEN_JARGON.test(html)).toBe(false);
+  });
+
+  it("退役弹窗提交计划中的两个版本号；成本残余行不计入退回的持仓只数", async () => {
+    const positions = [
+      { symbol: "588000.SH", total_qty: 100, sellable_qty: 100, cost_e4: 1 },
+      { symbol: "000001.SZ", total_qty: 0, sellable_qty: 0, cost_e4: 3 },
+    ];
+    vi.spyOn(strategiesApi, "exitPlan").mockResolvedValue({
+      sid: "s1",
+      display_name: null,
+      state: "ACTIVE",
+      action_rev: 0,
+      run_id: null,
+      ok: true,
+      blockers: [],
+      accounts: [
+        {
+          account_id: "acc_s",
+          account_type: "STOCK",
+          account_state: "ACTIVE",
+          members_version: 3,
+          owner_version: 4,
+          cash_e4: 37,
+          fin_debt_e4: 0,
+          positions,
+        },
+      ],
+      residuals: [],
+    });
+    const reclaimed = { account_id: "acc_s", members_version: 4, cash_e4: 37, positions };
+    const retire = vi
+      .spyOn(allocationsApi, "retireOwner")
+      .mockResolvedValue({ account_id: "acc_s", sid: "s1", state: "RETIRED", members_version: 4, reclaimed });
+    const dom = await mountDom(<RetireOwnerDialog accountId="acc_s" sid="s1" onClose={NOOP} onDone={NOOP} />);
+    await dom.change(dom.find<HTMLInputElement>('[placeholder="acc_s"]'), "acc_s");
+    await dom.submit(dom.find("form"));
+    expect(strategiesApi.exitPlan).toHaveBeenCalledWith("s1", "acc_s", expect.anything());
+    expect(retire).toHaveBeenCalledWith(
+      "acc_s",
+      expect.objectContaining({ sid: "s1", expected_members_version: 3, reclaim_owner_version: 4 }),
+    );
+    expect(reclaimedSummary("已退役", [reclaimed])).toBe("已退役，已退回 0.0037 元、1 只持仓");
+    await dom.unmount();
+    vi.restoreAllMocks();
   });
 
   it("DISABLED 的 STOCK 与 CREDIT 账户均展示统一「启用共享分账」按钮（无历史禁用提示）", () => {
@@ -167,6 +222,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
           error={null}
           onRefresh={NOOP}
           onOpenAction={NOOP}
+          onRetire={NOOP}
         />,
       );
       expect(html).toContain(">启用共享分账<");
@@ -195,6 +251,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
       />,
     );
     expect(enablingHtml).toContain("启用中");
@@ -222,6 +279,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
       />,
     );
     expect(disablingHtml).toContain("停用中");
@@ -454,6 +512,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
       />,
     );
     expect(pageHtml).toContain("分账设置");
@@ -500,6 +559,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
       />,
     );
     expect(budgetHtml).toMatch(/剩余可分配额度（元）.*?123,456\.00.*?不能银证转出.*?实际现金（元）.*?100,000\.00.*?银证转出参考/s);
@@ -641,6 +701,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
         onOpenFees={NOOP}
       />,
     );
@@ -673,6 +734,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
         onOpenFees={NOOP}
       />,
     );
@@ -692,6 +754,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
         onOpenFees={NOOP}
       />,
     );
@@ -709,6 +772,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         error={null}
         onRefresh={NOOP}
         onOpenAction={NOOP}
+        onRetire={NOOP}
         onOpenFees={NOOP}
       />,
     );

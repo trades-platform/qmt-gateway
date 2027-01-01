@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +16,13 @@ from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
 from qmt_gateway.core.backup import create_locked_backup  # noqa: E402
 from qmt_gateway.core.ops_journal import OpsJournal  # noqa: E402
-from qmt_gateway.core.strategy_registry import StrategyRevConfig  # noqa: E402
+from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig  # noqa: E402
+from qmt_gateway.errors import GatewayError  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
+from tests.helpers.b_series_kit import seed_owner_ledger  # noqa: E402
 
 pytestmark = pytest.mark.trading_days("20261222")
 
@@ -561,5 +564,95 @@ async def test_redo_adjust_and_rollback(tmp_path: Path) -> None:
         r = svc2.resolve_restore_item("OP:n2-rb3", action="REDO", actor="op", batch_id=batch_id)
         assert r["state"] == "REDONE"
         assert svc2.strategy_registry.generation.strategies["s_rb"].current_rev == 3
+    finally:
+        await svc2.stop(0.2)
+
+
+async def test_redo_archive_and_retire_reclaims_only_authorized_accounts(tmp_path: Path) -> None:
+    src_db, bkp_dir, restored_db = tmp_path / "src.db", tmp_path / "bkp", tmp_path / "restored.db"
+    sids = ("s_done", "s_subset", "s_extra", "s_legacy", "s_retire", "s_gone")
+    svc = await GatewayService.start(_make_cfg(src_db, bkp_dir), clock=_clock_at(), run_ticker=False)
+    try:
+        reg = svc.strategy_registry
+        for sid in sids:
+            reg.create_strategy(
+                sid,
+                StrategyRevConfig(
+                    kind="external_host", mode="paper", entry="strategies.grid:GridStrategy",
+                    allowed_accounts=("acc_a",), can_trade=False,
+                ),
+                request_id=f"cr-{sid}", actor="op", publish=True,
+            )
+        owners = [s for s in sids if s != "s_gone"]
+        reg.enable_allocation(
+            "acc_a", owners=owners, alloc_cfg=AllocConfig(), fee_ver=None,
+            account_day="20261222", request_id="en", actor="op",
+        )
+        for sid in owners:
+            seed_owner_ledger(svc._app.db, "acc_a", sid, cash_e4=100)
+        res = create_locked_backup(src_db, bkp_dir, tag="eod", now_us=_clock_at().now_us())
+        assert res.backup_path is not None and res.backup_id is not None
+        restored_db.write_bytes(res.backup_path.read_bytes())
+        svc.archive_strategy_web(
+            "s_done", expected_rev=0, expected_run_id=None, actor="op", request_id="op-done",
+            reclaim_owner_versions=reg.owner_exit_versions("s_done"),
+        )
+    finally:
+        await svc.stop(0.2)
+
+    # Only op-retire kept its outcome line, recording another balance than the one in the backup.
+    journal = OpsJournal(bkp_dir / "ops-journal.jsonl", clock=_clock_at())
+    archive = {"expected_rev": 0, "expected_run_id": None}
+    retire = {"account_id": "acc_a", "expected_members_version": 1, "reclaim_owner_version": 1}
+    journaled = {"account_id": "acc_a", "members_version": 2, "cash_e4": 999, "positions": []}
+    for rid, op, params in (
+        ("op-subset", "archive_strategy", {**archive, "reclaim_owner_versions": {"acc_a": 1, "acc_left": 4}}),
+        ("op-retire", "alloc_retire_owner", retire),
+        ("op-extra", "archive_strategy", {**archive, "reclaim_owner_versions": {"acc_left": 4}}),
+        ("op-legacy", "archive_strategy", archive),
+        ("op-gone", "alloc_retire_owner", retire),
+    ):
+        sid = rid.replace("op-", "s_")
+        journal.write_intent(request_id=rid, op=op, actor="op", params={**params, "sid": sid})
+    journal.write_outcome(
+        request_id="op-retire", op="alloc_retire_owner", phase="committed", actor="op", result={"reclaimed": journaled}
+    )
+
+    svc2 = await GatewayService.start(_make_cfg(restored_db, bkp_dir), clock=_clock_at(), run_ticker=False)
+    try:
+        def _resolve(rid: str, action: str) -> dict[str, Any]:
+            return svc2.resolve_restore_item(f"OP:{rid}", action=action, actor="op", batch_id=res.backup_id)
+
+        def _ledger(sid: str) -> tuple[str, int]:
+            own = svc2._app.allocation.get_owner("acc_a", sid)
+            assert own is not None
+            return own.state, own.cash_e4
+
+        def _audited(rid: str) -> dict[str, Any]:
+            (row,) = svc2._app.repo.list_audit_logs(target=rid, actions=["RESTORE_OP_REDO"])
+            return dict(json.loads(row["detail_json"]))
+
+        for rid, sid in (("op-done", "s_done"), ("op-subset", "s_subset"), ("op-retire", "s_retire")):
+            out = _resolve(rid, "REDO")
+            reclaimed = out["result"]["reclaimed"]
+            (one,) = reclaimed if isinstance(reclaimed, list) else [reclaimed]
+            assert out["state"] == "REDONE" and (one["account_id"], one["cash_e4"]) == ("acc_a", 100), rid
+            assert _ledger(sid) == ("RETIRED", 0), rid
+        assert "journaled_reclaimed" not in _audited("op-done")
+        assert _audited("op-subset")["journaled_reclaimed"] is None
+        assert _audited("op-retire")["journaled_reclaimed"] == journaled
+
+        for rid, data in (
+            ("op-extra", {"reason": "reclaim_accounts_mismatch", "expected": ["acc_left"], "actual": ["acc_a"]}),
+            ("op-legacy", {"reason": "active_shared_owner", "accounts": ["acc_a"]}),
+            ("op-gone", {"reason": "not_active_owner", "account_id": "acc_a"}),
+        ):
+            with pytest.raises(GatewayError) as ei:
+                _resolve(rid, "REDO")
+            assert ei.value.data == data
+            # Only an OPEN item can be skipped, so the refused REDO left it unresolved.
+            assert _resolve(rid, "SKIP")["state"] == "DISCARDED"
+        assert _ledger("s_extra") == _ledger("s_legacy") == ("ACTIVE", 100)
+        assert svc2._app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
     finally:
         await svc2.stop(0.2)

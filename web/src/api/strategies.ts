@@ -35,6 +35,62 @@ export interface PreflightIssueView {
   name?: string;
 }
 
+/** 归档或退役的一项阻塞原因；金额为 e4 整数。 */
+export interface ExitBlockerView {
+  code: string;
+  account_id?: string;
+  action?: string;
+  count?: number;
+  /** 未确认成交的委托是否可在分账页「未决核销」 */
+  can_settle?: boolean;
+  cash_e4?: number;
+  fin_debt_e4?: number;
+  symbol?: string;
+  total_qty?: number;
+  sellable_qty?: number;
+  account_state?: string;
+}
+
+export interface ExitPositionView {
+  symbol: string;
+  total_qty: number;
+  sellable_qty: number;
+  cost_e4: number;
+}
+
+export interface ExitAccountView {
+  account_id: string;
+  account_type: "STOCK" | "CREDIT";
+  account_state: string;
+  members_version: number;
+  owner_version: number;
+  cash_e4: number;
+  fin_debt_e4: number;
+  positions: ExitPositionView[];
+}
+
+/** 归档（或单账户退役）预览：将退回的余额与全部阻塞原因。 */
+export interface ExitPlanResp {
+  sid: string;
+  display_name: string | null;
+  state: string;
+  action_rev: number;
+  run_id: string | null;
+  ok: boolean;
+  blockers: ExitBlockerView[];
+  accounts: ExitAccountView[];
+  /** 早先退役后仍留有余额的账户；只提示，不处理。 */
+  residuals: ExitAccountView[];
+}
+
+/** 一个账户实际退回「未归属余量」的金额与持仓。 */
+export interface ReclaimedView {
+  account_id: string;
+  members_version: number;
+  cash_e4: number;
+  positions: ExitPositionView[];
+}
+
 /** 启动前检查：`blockers` 会让启动被拒绝，`warnings` 不会。 */
 export interface StrategyPreflightResp {
   sid: string;
@@ -662,11 +718,34 @@ export const strategiesApi = {
       (r) => r.data,
     ),
 
+  /** 归档预览；给出 `accountId` 时为该账户的退役预览。 */
+  exitPlan: (sid: string, accountId?: string, signal?: AbortSignal) =>
+    request<ExitPlanResp>(
+      "GET",
+      `/strategies/${encodeURIComponent(sid)}/exit-plan${
+        accountId === undefined ? "" : `?account_id=${encodeURIComponent(accountId)}`
+      }`,
+      undefined,
+      signal,
+    ).then((r) => r.data),
+
   archive: (
     sid: string,
-    body: { confirm_sid: string; expected_rev: number; expected_run_id: string | null; actor: string },
+    body: {
+      confirm_sid: string;
+      expected_rev: number;
+      expected_run_id: string | null;
+      request_id: string;
+      /** 账户 → 预览时的 `owner_version`，须覆盖全部有效共享账户；没有时为 `{}` */
+      reclaim_owner_versions: Record<string, number>;
+      actor: string;
+    },
   ) =>
-    request<Record<string, unknown>>("POST", `/strategies/${encodeURIComponent(sid)}/archive`, body).then((r) => r.data),
+    request<{ sid: string; state: string; action_rev: number; reclaimed?: ReclaimedView[] }>(
+      "POST",
+      `/strategies/${encodeURIComponent(sid)}/archive`,
+      body,
+    ).then((r) => r.data),
 
   unarchive: (sid: string, body: { actor: string }) =>
     request<Record<string, unknown>>("POST", `/strategies/${encodeURIComponent(sid)}/unarchive`, body).then((r) => r.data),

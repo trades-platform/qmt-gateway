@@ -26,9 +26,12 @@ from qmt_gateway.core.strategy_registry import (
     StrategyRegistry as StrategyRegistry,
     StrategyRevConfig,
     StrategySnapshot,
+    archive_request_params,
     canonical_holding_symbol,
     canonical_json,
     normalize_display_name,
+    retire_request_params,
+    validate_exit_request,
     normalize_fee_tiers,
     reject_exclusive_accounts,
 )
@@ -37,6 +40,7 @@ from qmt_gateway.constants import (
     E_ACCOUNT_NOT_READY,
     E_CONFLICT,
     E_FORBIDDEN,
+    E_INTERNAL,
     E_INVALID_PARAM,
     E_METHOD_NOT_FOUND,
     E_NOT_FOUND,
@@ -1759,6 +1763,51 @@ class GatewayService:
         )
         return res
 
+    def _strategy_run_blocker(self, sid: str) -> str | None:
+        return self._app.spm.run_blocker(sid) or (
+            "active_session" if self._app.takeover.has_active_session(sid) else None
+        )
+
+    def _require_strategy_idle(self, sid: str, *, verb: str) -> None:
+        reason = self._strategy_run_blocker(sid)
+        if reason is None:
+            return
+        what = {
+            "strategy_running": f"is still running; stop before {verb}",
+            "start_pending": f"is queued for an automatic start; stop it after it starts, before {verb}",
+            "active_session": f"has an active northbound session; disconnect before {verb}",
+        }[reason]
+        raise GatewayError(E_CONFLICT, f"strategy {sid!r} {what}", data={"reason": reason})
+
+    def strategy_exit_plan_web(self, sid: str, account_id: str | None = None) -> dict[str, Any]:
+        """Preview of archiving ``sid`` (or retiring it from ``account_id``): balances to reclaim and blockers."""
+        if account_id is not None:
+            if not account_id.strip():
+                raise GatewayError(
+                    E_INVALID_PARAM, "account_id must be non-empty", data={"field": "account_id"}
+                )
+            self._app.router.get(account_id)
+        plan = self._app.strategy_registry.owner_exit_plan(sid, account_id)
+        if plan["state"] == "ARCHIVED":
+            return plan
+        run_blocker = self._strategy_run_blocker(sid)
+        if run_blocker is not None:
+            blockers = [{"code": run_blocker}, *plan["blockers"]]
+            if run_blocker in ("strategy_running", "start_pending"):
+                blockers = [b for b in blockers if b["code"] != "action_pending"]
+            plan = {**plan, "blockers": blockers, "ok": False}
+        return plan
+
+    def _committed_alloc_result(self, request_id: str) -> dict[str, Any]:
+        """Public result of a request whose business UoW has committed."""
+        row = self._app.db.conn.execute(
+            "SELECT result_json FROM alloc_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            raise GatewayError(E_INTERNAL, f"committed request {request_id!r} has no stored result")
+        result: dict[str, Any] = json.loads(str(row[0]))
+        return result
+
     def archive_strategy_web(
         self,
         sid: str,
@@ -1767,50 +1816,50 @@ class GatewayService:
         expected_run_id: str | None,
         actor: str,
         request_id: str | None = None,
+        reclaim_owner_versions: Mapping[str, int] | None = None,
     ) -> dict[str, Any]:
+        op = "archive_strategy"
+        validate_exit_request(
+            request_id=request_id, reclaim_versions=reclaim_owner_versions, field_name="reclaim_owner_versions"
+        )
         req_id = request_id or f"archive:{sid}:{expected_rev}:{uuid.uuid4().hex[:8]}"
-        j_params = {"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id}
-        if (replay := self._lookup_alloc_request_replay(req_id, "archive_strategy", j_params)) is not None:
+        j_params = archive_request_params(
+            sid,
+            expected_rev=expected_rev,
+            expected_run_id=expected_run_id,
+            reclaim_owner_versions=reclaim_owner_versions,
+        )
+        if (replay := self._lookup_alloc_request_replay(req_id, op, j_params)) is not None:
             return replay
-        if self._app.takeover.has_active_session(sid):
-            raise GatewayError(
-                E_CONFLICT,
-                f"strategy {sid!r} has an active northbound session; disconnect before archiving",
-                data={"reason": "active_session"},
+        self._require_strategy_idle(sid, verb="archiving")
+
+        def _audit(uow: UnitOfWork, result: Mapping[str, Any]) -> None:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=actor,
+                action="STRATEGY_ARCHIVE",
+                target=sid,
+                detail=result,
             )
-        if self._app.spm.has_live_run(sid):
-            raise GatewayError(
-                E_CONFLICT,
-                f"strategy {sid!r} is still running; stop before archiving",
-                data={"reason": "strategy_running"},
-            )
-        self._journal_intent(request_id=req_id, op="archive_strategy", actor=actor, params=j_params)
+
+        self._journal_intent(request_id=req_id, op=op, actor=actor, params=j_params)
         try:
-            snap = self._app.strategy_registry.archive_strategy(
+            self._app.strategy_registry.archive_strategy(
                 sid,
                 expected_rev=expected_rev,
                 expected_run_id=expected_run_id,
                 actor=actor,
                 request_id=req_id,
+                reclaim_owner_versions=reclaim_owner_versions,
+                audit=_audit,
             )
-            with UnitOfWork(self._app.db) as uow:
-                self._app.repo.insert_audit(
-                    uow,
-                    now_us=self._app.clock.now_us(),
-                    actor=actor,
-                    action="STRATEGY_ARCHIVE",
-                    target=sid,
-                    detail={"action_rev": snap.desired.action_rev},
-                )
         except Exception as exc:
-            self._journal_outcome(
-                request_id=req_id, op="archive_strategy", phase="aborted", actor=actor, error=str(exc)
-            )
+            self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
             raise
-        res = {"sid": sid, "state": snap.state, "action_rev": snap.desired.action_rev}
-        self._journal_outcome(
-            request_id=req_id, op="archive_strategy", phase="committed", actor=actor, result=res
-        )
+        # Committed: a failure from here on must never be journaled as aborted (startup reconciles the intent).
+        res = self._committed_alloc_result(req_id)
+        self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
         return res
 
     def unarchive_strategy_web(
@@ -2894,10 +2943,61 @@ class GatewayService:
             }
         return out
 
+    def _retire_owner_web(self, account_id: str, *, payload: dict[str, Any], actor: str) -> dict[str, Any]:
+        op = "alloc_retire_owner"
+        sid = str(payload["sid"])
+        members_version = int(payload["expected_members_version"])
+        raw_req_id: str | None = payload.get("request_id")
+        owner_version: int | None = payload.get("reclaim_owner_version")
+        validate_exit_request(
+            request_id=raw_req_id,
+            reclaim_versions={account_id: owner_version} if owner_version is not None else None,
+            field_name="reclaim_owner_version",
+        )
+        req_id = raw_req_id or f"alloc-lc:retire_owner:{account_id}:{uuid.uuid4().hex[:8]}"
+        j_params = retire_request_params(
+            account_id, sid, expected_members_version=members_version, reclaim_owner_version=owner_version
+        )
+        if (replay := self._lookup_alloc_request_replay(req_id, op, j_params)) is not None:
+            return replay
+        if owner_version is not None:
+            self._require_strategy_idle(sid, verb="retiring")
+
+        def _audit(uow: UnitOfWork, result: Mapping[str, Any]) -> None:
+            self._app.repo.insert_audit(
+                uow,
+                now_us=self._app.clock.now_us(),
+                actor=actor,
+                action="ALLOC_RETIRE_OWNER",
+                target=account_id,
+                detail=result,
+            )
+
+        self._journal_intent(request_id=req_id, op=op, actor=actor, params=j_params)
+        try:
+            self._app.strategy_registry.retire_alloc_owner(
+                account_id,
+                sid,
+                expected_members_version=members_version,
+                request_id=req_id,
+                actor=actor,
+                reclaim_owner_version=owner_version,
+                audit=_audit,
+            )
+        except Exception as exc:
+            self._journal_outcome(request_id=req_id, op=op, phase="aborted", actor=actor, error=str(exc))
+            raise
+        # Committed: a failure from here on must never be journaled as aborted (startup reconciles the intent).
+        res = self._committed_alloc_result(req_id)
+        self._journal_outcome(request_id=req_id, op=op, phase="committed", actor=actor, result=res)
+        return res
+
     def alloc_lifecycle_web(
         self, account_id: str, *, op: str, payload: dict[str, Any], actor: str
     ) -> dict[str, Any]:
         acct = self._app.router.get(account_id)
+        if op == "retire_owner":
+            return self._retire_owner_web(account_id, payload=payload, actor=actor)
         req_id = str(payload.get("request_id") or f"alloc-lc:{op}:{account_id}:{uuid.uuid4().hex[:8]}")
         reg = self._app.strategy_registry
         full_op = f"alloc_{op}"
@@ -2933,7 +3033,7 @@ class GatewayService:
                 "expected_members_version": int(payload["expected_members_version"]),
                 "confirm_traders": sorted(str(s) for s in (payload.get("confirm_traders") or [])),
             }
-        elif op in ("add_owner", "retire_owner", "reactivate_owner"):
+        elif op in ("add_owner", "reactivate_owner"):
             j_params = {
                 "account_id": account_id,
                 "sid": str(payload["sid"]),
@@ -3017,16 +3117,6 @@ class GatewayService:
                     actor=actor,
                 )
                 res = {"account_id": account_id, "sid": sid, "state": "ACTIVE", "members_version": new_ver}
-            elif op == "retire_owner":
-                sid = str(j_params["sid"])
-                new_ver = reg.retire_alloc_owner(
-                    account_id,
-                    sid,
-                    expected_members_version=int(j_params["expected_members_version"]),
-                    request_id=req_id,
-                    actor=actor,
-                )
-                res = {"account_id": account_id, "sid": sid, "state": "RETIRED", "members_version": new_ver}
             else:
                 sid = str(j_params["sid"])
                 new_ver = reg.reactivate_alloc_owner(

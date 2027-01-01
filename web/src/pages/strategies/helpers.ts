@@ -3,6 +3,8 @@
 import { ApiHttpError } from "../../api/client";
 import type {
   ConfigConfirmRequired,
+  ExitBlockerView,
+  ExitPositionView,
   LastRunItemView,
   LogItemView,
   ParamsFieldSchema,
@@ -14,6 +16,7 @@ import type {
   StrategyEntrySchema,
   StrategySummaryView,
 } from "../../api/strategies";
+import { fmtE4Exact, fmtInt } from "../../lib/format";
 import type { TagTone } from "../../ui/Tag";
 
 import { checkSymbol, MAX_SYMBOL_LIST } from "./symbolInput";
@@ -167,6 +170,79 @@ export function preflightIssueText(issue: PreflightIssueView): string {
   }
 }
 
+/** 归档或退役被阻塞的原因与处理方法。 */
+export function exitBlockerText(b: ExitBlockerView): string {
+  const acc = b.account_id ?? "";
+  const n = b.count ?? 0;
+  switch (b.code) {
+    case "strategy_running":
+      return "策略正在运行、停止中或等待自动重启，请先停止并等待完全退出";
+    case "start_pending":
+      return "策略正在排队自动启动，请等待启动后再停止";
+    case "active_session":
+      return "策略程序仍连接着网关，请先断开";
+    case "action_pending":
+      return "策略有操作尚未完成，请等待完成或取消后重试";
+    case "open_orders":
+      return `账户 ${acc} 有 ${n} 笔未完成委托，请先撤单并等待结果`;
+    case "unproven_orders":
+      return b.can_settle
+        ? `账户 ${acc} 有 ${n} 笔委托的成交结果未确认，请先对账；仍未确认时可在分账页「未决核销」`
+        : `账户 ${acc} 有 ${n} 笔今日委托的成交结果未确认，请先对账；下一交易日起不再影响归档`;
+    case "negative_cash": {
+      const owed = fmtE4Exact(Math.abs(b.cash_e4 ?? 0));
+      return `账户 ${acc} 的策略资金为 −${owed} 元，请先从未归属余量划入至少 ${owed} 元`;
+    }
+    case "fin_debt":
+      return `账户 ${acc} 还有 ${fmtE4Exact(b.fin_debt_e4)} 元融资负债，请先还款；如已还清，请对账后在分账页调整负债`;
+    case "invalid_position":
+      return `账户 ${acc} 的 ${b.symbol ?? ""} 持仓账目异常（总数 ${fmtInt(b.total_qty)}，可卖 ${fmtInt(b.sellable_qty)}），请先对账并调整`;
+    case "account_not_active":
+      return `账户 ${acc} 正在启用或停用共享分账，请等待完成或取消`;
+    case "not_active_owner":
+      return `该策略已不是账户 ${acc} 的有效成员，请刷新页面`;
+    case "archived":
+      return "策略已归档，请刷新页面";
+    default:
+      return `存在未处理的限制（${b.code}）`;
+  }
+}
+
+const EXIT_REASONS: ReadonlySet<string> = new Set(["strategy_running", "start_pending", "active_session", "archived"]);
+
+/** 归档、退役及其恢复重做的 409；不属于这些情况时返回 null。 */
+function exitConflictText(reason: string | null, d: Record<string, unknown>): string | null {
+  if (reason === null) return null;
+  if (reason === "exit_blocked" && Array.isArray(d.blockers)) {
+    return `暂时不能执行：${(d.blockers as ExitBlockerView[]).map(exitBlockerText).join("；")}`;
+  }
+  if (EXIT_REASONS.has(reason) || (reason === "not_active_owner" && typeof d.account_id === "string")) {
+    return exitBlockerText({ ...d, code: reason });
+  }
+  if (reason === "active_shared_owner" && Array.isArray(d.accounts)) {
+    return `策略仍是共享账户 ${d.accounts.join("、")} 的成员，请刷新页面后重新归档`;
+  }
+  if (reason === "owner_not_empty") {
+    const cash = Number(d.cash_e4 ?? 0);
+    const debt = Number(d.fin_debt_e4 ?? 0);
+    const positions = Array.isArray(d.positions) ? (d.positions as ExitPositionView[]) : [];
+    const left = [
+      cash !== 0 ? `资金 ${fmtE4Exact(cash)} 元` : "",
+      debt !== 0 ? `融资负债 ${fmtE4Exact(debt)} 元` : "",
+      ...positions.map((p) =>
+        p.total_qty !== 0
+          ? `持仓 ${p.symbol} ${fmtInt(p.total_qty)} 股`
+          : `${p.symbol} 残余成本 ${fmtE4Exact(p.cost_e4)} 元`,
+      ),
+    ].filter(Boolean);
+    return `账户 ${String(d.account_id ?? "")} 仍有${left.join("、")}，请刷新页面后重新退役`;
+  }
+  if (reason === "reclaim_accounts_mismatch" && Array.isArray(d.actual) && Array.isArray(d.expected)) {
+    return `当前共享账户（${d.actual.join("、")}）超出原操作授权的范围（${d.expected.join("、") || "无"}），不能自动重做。请跳过此项，解锁后手工归档`;
+  }
+  return null;
+}
+
 export function formatStrategyError(err: unknown): string {
   if (err instanceof ApiHttpError) {
     const d = (err.data && typeof err.data === "object" ? err.data : null) as Record<string, unknown> | null;
@@ -184,6 +260,8 @@ export function formatStrategyError(err: unknown): string {
       if (reason === "credit_capacity_unknown") return "两融账户的可分配容量未知，暂不能增加份额。请执行全量对账后重试。";
       if (reason === "shutting_down") return "操作拒绝 (409 shutting_down)：网关正在停机。";
       if (reason === "request_id_reused") return "幂等冲突 (409 request_id_reused)：相同 request_id 参数不一致。";
+      const exitText = exitConflictText(reason, d ?? {});
+      if (exitText !== null) return exitText;
       return `冲突 (${err.code}${reason ? `/${reason}` : ""}): ${err.message}`;
     }
     if (err.status === 429) {

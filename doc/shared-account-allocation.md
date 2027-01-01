@@ -114,7 +114,7 @@ calendar:
 - **启用共享**：请求给出成员与分账参数（`fee_ver` 已废弃为可选兼容项；若账户已有有效 `account_fee_revs` 则直接沿用，未配置且未传 `fee_ver` 则在同一 UoW 内写入三档默认值 `source=DEFAULT`，未配置且显式传 `fee_ver` 则三档同写 `source=LEGACY`；已配置且传入不同 `fee_ver` 返回 `409 fee_ver_deprecated`）→ 写入 `state=ENABLING`，该账户的新单（含 Workbench）返回 `E_ACCOUNT_NOT_READY{reason:"alloc_enable_pending"}` → 满足以下条件后在一个事务中转 `ACTIVE`，并断开相关会话使其重新接管：
   - 账户内没有任何非终态订单（含外部单），没有未决占用，且已取得完整快照；
   - 启用前 `T(X)` 中的策略都在成员名单中，否则列出 `unlisted_traders`；其中外部策略随时可能连接，其 `effective_rev` 还须已满足上述 owner 要求。
-- **退役 owner（`RETIRED`）**：停策略 → Web 划回全部资金持仓至 `UNASSIGNED` → 确认零余额/零挂单/零未决 → 执行退役。退役在同一事务中置 `state=RETIRED`、`trade_suspended=1` 并发布新一代，立即移出 `T(X)`；`effective_rev` 不变，也不要求先发布新版本。此后新单返回 `E_ACCOUNT_NOT_READY{reason:"owner_retired"}`，且不能再发布对该账户的交易授权：只有 X 一个账户的策略可直接归档，多账户策略须保存不含 X 的版本后才能再启动；退役后的迟到成交仍记归该 owner 并计入 Σ，不阻止启动但会阻止停用分账。
+- **退役 owner（`RETIRED`）**：停策略 → 预览余额与阻塞原因并确认（`GET /api/v1/strategies/{sid}/exit-plan`）→ 同一事务把全部正余额回收到 `UNASSIGNED` 并退役。归档策略时，对它的每个 `ACTIVE` owner 做同样的回收与退役，全成或全回滚。只有请求带上预览时的 owner 版本才回收；不带时仍要求零余额。以下情况拒绝，不自动核销：策略在运行、等待自动重启、排队启动或仍有会话；有未完结或未证实的委托；资金为负；有融资负债；持仓数量为负或可卖大于总数；账户不是 `ACTIVE`。退役在同一事务中置 `state=RETIRED`、`trade_suspended=1` 并发布新一代，立即移出 `T(X)`；`effective_rev` 不变，也不要求先发布新版本。此后新单返回 `E_ACCOUNT_NOT_READY{reason:"owner_retired"}`，且不能再发布对该账户的交易授权：只有 X 一个账户的策略可直接归档，多账户策略须保存不含 X 的版本后才能再启动；退役后的迟到成交仍记归该 owner 并计入 Σ，不阻止启动但会阻止停用分账。
 - **重新启用 owner**：须在 Web 显式操作，要求策略未归档。账户为 `ACTIVE` 时恢复为 `ACTIVE` owner 并置 `trade_suspended=0`；账户已 `DISABLED` 时只解除挂起，表示允许它以非共享方式交易。退役期间迟到入账的余额原样保留。
 - **停用分账**：先置 `DISABLING`（新单返回 `alloc_disable_pending`），须全部 owner 已 `RETIRED`、全部账行为零（含退役 owner 残余）、零未决占用、零冻结，才转 `DISABLED`。请求以 `confirm_traders` 列出停用后仍可交易该账户的策略（默认空）。同一事务内先对名单中的原 owner 置 `trade_suspended=0`、其余保持挂起，再按**切换后**的状态（账户 `DISABLED`）计算 `T(X)`，与 `confirm_traders` 完全相等才提交，否则 `409` 并列出差异。原成员因此不会仅凭旧版本声明自动恢复交易权。停用后的迟到事实仍记归原 owner 并发告警，不阻止启动，由运维 ADJUST 冲销。
 - **再次启用**已停用的账户要求全部账行为零；名单中的原 owner 恢复为 `ACTIVE` 并解除挂起，未列入的保持 `RETIRED` 与挂起。`ENABLING`、`DISABLING` 可取消，分别回到 `DISABLED` 与 `ACTIVE`。
@@ -538,6 +538,7 @@ U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qt
 | 持仓 `UNASSIGNED → sid` | 分别指定可卖 `x ≤ U_sell`、不可卖 `y ≤ U_locked`、`x + y ≤ U_qty`（均 ≥0）；须提供成本或柜台 `cost_price`，均无则拒绝 |
 | 持仓 `sid → UNASSIGNED` / `sid → sid'` | `x ≤ sellable − Σreserve`、`y ≤ total − sellable`；按 `cost_out` 结转，双边守恒 |
 | 所有持仓划拨 | `(账户, 标的)` 无任何未终态订单（含外部单）；整手或包含该方全部零股 |
+| 退出回收（退役 / 归档） | 无未完结或未证实委托（非分账的未证实委托只在当日阻塞）；资金与持仓非负、可卖不超过总数；负债为零。不需要快照，也不要求交易端在线：减少正认领只会使 `UNASSIGNED` 增大。整行转出，不校验整手，记 `TRANSFER` 日志 |
 | `ADJUST` | 必填原因；增认领受 `U_*` 约束；减认领不超可用且不使负账更负；「锁定转可卖」不受 `U_qty` 限制，上限 `min(total − sellable, phys.available − claims_sell)` 且无未终态单 |
 | `CORP_ACTION` | 按权益登记日日终持仓由日志重算按比例分配（总成本不变、余数留 `UNASSIGNED`）；日志起点晚于登记日时禁用 |
 
@@ -550,7 +551,7 @@ U_locked[s]   = min(U_qty[s], (phys.total_qty - phys.available_qty) - (claims_qt
 4. **FILL 行内恒等式**：BUY `cash = −(principal + fee)`、`qty = +fill_qty`；SELL `cash = principal − fee`、`qty = −fill_qty`；
 5. **双向孤行**：分账订单与 `alloc_order_posted` 一一对应，非零 posted 必有 FILL 行，FILL 行必对应分账订单。
 
-- **INV-19**：账行只在三类 UoW 中变更：①`_commit_order_change`（成交与人工核销）；②日切；③划拨/调整/公司行为。占用只由订单推导；`UNASSIGNED` 只能推导不得存储。
+- **INV-19**：账行只在三类 UoW 中变更：①`_commit_order_change`（成交与人工核销）；②日切；③划拨、调整、公司行为、成员退出回收、停用清零。凡改动账行必须自增 `alloc_owners.version`，退出回收据此发现预览后的变化。占用只由订单推导；`UNASSIGNED` 只能推导不得存储。
 - **北向 `get_allocation(account_id, owner?)`**（`read`，不访 Agent）：返回 `{account_id, owner, owner_version, owner_seq, ts_us, account_day, ready, not_ready_reason, cash_e4, reserved_cash_e4, free_cash_e4, frozen[], unproven[], positions[]}`；`observe_all` 可查其他 owner 或 `UNASSIGNED`。`qgw_strategy` 共享账户适配器每 5s 轮询 `owner_version` 刷新本地视图，下单裁决始终在 Gateway。Web「账户分账」页复用 `QuoteHub` 最新价展示浮盈（缺失标 `stale`）并承接全部划拨/核销/解冻操作。
 
 ---

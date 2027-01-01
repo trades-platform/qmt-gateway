@@ -660,6 +660,118 @@ class AllocOwnerSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class OwnerExitPosition:
+    symbol: str
+    total_qty: int
+    sellable_qty: int
+    cost_e4: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "symbol": self.symbol,
+            "total_qty": self.total_qty,
+            "sellable_qty": self.sellable_qty,
+            "cost_e4": self.cost_e4,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerExitState:
+    """Ledger rows of one owner on one shared account, as seen by both the exit preview and the exit commit."""
+
+    account_id: str
+    account_type: str
+    account_state: str
+    account_day: str
+    members_version: int
+    owner_version: int
+    cash_e4: int
+    fin_debt_e4: int
+    positions: tuple[OwnerExitPosition, ...]
+
+    def blockers(self) -> list[dict[str, Any]]:
+        acc = self.account_id
+        out: list[dict[str, Any]] = []
+        if self.cash_e4 < 0:
+            out.append({"code": "negative_cash", "account_id": acc, "cash_e4": self.cash_e4})
+        if self.fin_debt_e4 != 0:
+            out.append({"code": "fin_debt", "account_id": acc, "fin_debt_e4": self.fin_debt_e4})
+        for p in self.positions:
+            if p.total_qty < 0 or p.sellable_qty < 0 or p.sellable_qty > p.total_qty:
+                out.append(
+                    {
+                        "code": "invalid_position",
+                        "account_id": acc,
+                        "symbol": p.symbol,
+                        "total_qty": p.total_qty,
+                        "sellable_qty": p.sellable_qty,
+                    }
+                )
+        if self.account_state != "ACTIVE":
+            out.append({"code": "account_not_active", "account_id": acc, "account_state": self.account_state})
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "account_id": self.account_id,
+            "account_type": self.account_type,
+            "account_state": self.account_state,
+            "members_version": self.members_version,
+            "owner_version": self.owner_version,
+            "cash_e4": self.cash_e4,
+            "fin_debt_e4": self.fin_debt_e4,
+            "positions": [p.to_dict() for p in self.positions],
+        }
+
+
+def validate_exit_request(
+    *, request_id: str | None, reclaim_versions: Mapping[str, int] | None, field_name: str
+) -> None:
+    """Validate the idempotency key and the reclaim CAS versions of an archive / retire request."""
+    if (request_id is None and reclaim_versions is not None) or (
+        request_id is not None and not request_id.strip()
+    ):
+        raise GatewayError(E_INVALID_PARAM, "request_id must be a non-empty string", data={"field": "request_id"})
+    for acc, ver in (reclaim_versions or {}).items():
+        if not isinstance(acc, str) or not acc.strip():
+            raise GatewayError(
+                E_INVALID_PARAM, f"{field_name} account_id must be non-empty", data={"field": field_name}
+            )
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 0:
+            raise GatewayError(
+                E_INVALID_PARAM, f"{field_name} must be a non-negative integer", data={"field": field_name}
+            )
+
+
+def archive_request_params(
+    sid: str,
+    *,
+    expected_rev: int,
+    expected_run_id: str | None,
+    reclaim_owner_versions: Mapping[str, int] | None,
+) -> dict[str, Any]:
+    """Canonical ``archive_strategy`` params shared by the ops-journal and the ``alloc_requests`` digest."""
+    params: dict[str, Any] = {"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id}
+    if reclaim_owner_versions is not None:
+        params["reclaim_owner_versions"] = dict(reclaim_owner_versions)
+    return params
+
+
+def retire_request_params(
+    account_id: str, sid: str, *, expected_members_version: int, reclaim_owner_version: int | None
+) -> dict[str, Any]:
+    """Canonical ``alloc_retire_owner`` params shared by the ops-journal and the ``alloc_requests`` digest."""
+    params: dict[str, Any] = {
+        "account_id": account_id,
+        "sid": sid,
+        "expected_members_version": expected_members_version,
+    }
+    if reclaim_owner_version is not None:
+        params["reclaim_owner_version"] = reclaim_owner_version
+    return params
+
+
+@dataclass(frozen=True, slots=True)
 class AllocAccountSnapshot:
     account_id: str
     agent_id: str
@@ -1027,6 +1139,8 @@ def validate_strategy_rev_config(
 
 
 GenerationObserver = Callable[[ConfigGeneration, ConfigGeneration], None]
+# Writes the audit row of an exit inside its business UoW: ``(uow, public_result)``.
+AuditHook = Callable[[UnitOfWork, Mapping[str, Any]], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -4112,6 +4226,266 @@ class StrategyRegistry:
             self.stage_publish(uow)
         return expected_members_version + 1
 
+    # Owner exit: reclaim the remaining non-negative balance to UNASSIGNED and retire (retire / archive)
+
+    def _load_owner_exits(
+        self, conn: Any, sid: str, *, state: str = "ACTIVE", account_id: str | None = None
+    ) -> list[OwnerExitState]:
+        sql = (
+            "SELECT o.account_id, a.account_type, a.state AS account_state, a.account_day, a.members_version, "
+            "o.version, o.cash_e4, o.fin_debt_e4 "
+            "FROM alloc_owners o JOIN alloc_accounts a ON a.account_id = o.account_id "
+            "WHERE o.owner = ? AND o.state = ?"
+        )
+        args: list[Any] = [sid, state]
+        if account_id is not None:
+            sql += " AND o.account_id = ?"
+            args.append(account_id)
+        out: list[OwnerExitState] = []
+        for r in conn.execute(sql + " ORDER BY o.account_id ASC", tuple(args)).fetchall():
+            acc = str(r["account_id"])
+            positions = tuple(
+                OwnerExitPosition(
+                    symbol=str(p["symbol"]),
+                    total_qty=int(p["total_qty"]),
+                    sellable_qty=int(p["sellable_qty"]),
+                    cost_e4=int(p["cost_e4"]),
+                )
+                for p in conn.execute(
+                    "SELECT symbol, total_qty, sellable_qty, cost_e4 FROM alloc_pos "
+                    "WHERE account_id = ? AND owner = ? "
+                    "AND (total_qty <> 0 OR sellable_qty <> 0 OR cost_e4 <> 0) ORDER BY symbol ASC",
+                    (acc, sid),
+                ).fetchall()
+            )
+            out.append(
+                OwnerExitState(
+                    account_id=acc,
+                    account_type=str(r["account_type"]),
+                    account_state=str(r["account_state"]),
+                    account_day=str(r["account_day"]),
+                    members_version=int(r["members_version"]),
+                    owner_version=int(r["version"]),
+                    cash_e4=int(r["cash_e4"]),
+                    fin_debt_e4=int(r["fin_debt_e4"]),
+                    positions=positions,
+                )
+            )
+        return out
+
+    def _exit_order_blockers(self, conn: Any, sid: str, account_id: str | None = None) -> list[dict[str, Any]]:
+        """Open or unproven orders of ``sid`` that must settle before its owner rows may be closed.
+
+        Prior-day exclusive orders (``fee_ver IS NULL``) never post to an allocation ledger and are no longer
+        loaded into the OMS, so their leftover ``unproven_qty`` does not block.
+        """
+        ph = ",".join("?" for _ in _TERMINAL_STATES)
+        sql = (
+            f"SELECT account_id, SUM(state NOT IN ({ph})) AS open_cnt, "
+            f"SUM(state IN ({ph}) AND unproven_qty > 0 AND fee_ver IS NOT NULL) AS settle_cnt, "
+            f"SUM(state IN ({ph}) AND unproven_qty > 0 AND fee_ver IS NULL AND trading_day >= ?) AS recon_cnt "
+            "FROM orders WHERE strategy_id = ?"
+        )
+        args: list[Any] = [*_TERMINAL_STATES, *_TERMINAL_STATES, *_TERMINAL_STATES, self.clock.trading_day(), sid]
+        if account_id is not None:
+            sql += " AND account_id = ?"
+            args.append(account_id)
+        out: list[dict[str, Any]] = []
+        for r in conn.execute(sql + " GROUP BY account_id ORDER BY account_id ASC", tuple(args)).fetchall():
+            acc = str(r["account_id"])
+            if int(r["open_cnt"]) > 0:
+                out.append({"code": "open_orders", "account_id": acc, "count": int(r["open_cnt"])})
+            for col, can_settle in (("settle_cnt", True), ("recon_cnt", False)):
+                if int(r[col]) > 0:
+                    out.append(
+                        {
+                            "code": "unproven_orders",
+                            "account_id": acc,
+                            "count": int(r[col]),
+                            "can_settle": can_settle,
+                        }
+                    )
+        return out
+
+    def _exit_blockers(
+        self, conn: Any, sid: str, exits: Iterable[OwnerExitState], account_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Every DB-side reason refusing a reclaiming exit; shared by the preview and the commit."""
+        out: list[dict[str, Any]] = []
+        d_row = conn.execute("SELECT action, run_id FROM strategy_desired WHERE sid = ?", (sid,)).fetchone()
+        if d_row is not None and (str(d_row["action"]) != "none" or d_row["run_id"] is not None):
+            out.append({"code": "action_pending", "action": str(d_row["action"])})
+        out.extend(self._exit_order_blockers(conn, sid, account_id))
+        for st in exits:
+            out.extend(st.blockers())
+        return out
+
+    def owner_exit_plan(self, sid: str, account_id: str | None = None) -> dict[str, Any]:
+        """Read-only archive preview of ``sid``, or its retirement preview on ``account_id``."""
+        conn = self.db.conn
+        row = conn.execute(
+            "SELECT c.display_name, c.state, d.action_rev, d.run_id FROM strategy_configs c "
+            "LEFT JOIN strategy_desired d ON d.sid = c.sid WHERE c.sid = ?",
+            (sid,),
+        ).fetchone()
+        if row is None:
+            raise GatewayError(E_NOT_FOUND, f"strategy {sid} not found")
+        exits = self._load_owner_exits(conn, sid, account_id=account_id)
+        if str(row["state"]) == "ARCHIVED":
+            blockers: list[dict[str, Any]] = [{"code": "archived"}]
+        else:
+            blockers = self._exit_blockers(conn, sid, exits, account_id)
+            if account_id is not None and not exits:
+                blockers.append({"code": "not_active_owner", "account_id": account_id})
+        residuals = (
+            [
+                st
+                for st in self._load_owner_exits(conn, sid, state="RETIRED")
+                if st.cash_e4 != 0 or st.fin_debt_e4 != 0 or st.positions
+            ]
+            if account_id is None
+            else []
+        )
+        return {
+            "sid": sid,
+            "display_name": row["display_name"],
+            "state": str(row["state"]),
+            "action_rev": int(row["action_rev"]) if row["action_rev"] is not None else 0,
+            "run_id": row["run_id"],
+            "ok": not blockers,
+            "blockers": blockers,
+            "accounts": [st.to_dict() for st in exits],
+            "residuals": [st.to_dict() for st in residuals],
+        }
+
+    def owner_exit_versions(self, sid: str, account_id: str | None = None) -> dict[str, int]:
+        """Current ``alloc_owners.version`` of every ACTIVE ownership of ``sid`` (restore REDO guard)."""
+        return {
+            st.account_id: st.owner_version
+            for st in self._load_owner_exits(self.db.conn, sid, account_id=account_id)
+        }
+
+    def _replay_alloc_request_in_uow(
+        self, uow: UnitOfWork, *, request_id: str, op: str, params: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        row = uow.execute(
+            "SELECT op, params_sha256, result_json FROM alloc_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        sha = hashlib.sha256(canonical_json(dict(params)).encode("utf-8")).hexdigest()
+        if str(row["op"]) != op or str(row["params_sha256"]) != sha:
+            raise GatewayError(
+                E_CONFLICT,
+                f"request_id {request_id!r} already used with different parameters",
+                data={"reason": "request_id_reused", "request_id": request_id},
+            )
+        result: dict[str, Any] = json.loads(str(row["result_json"]))
+        return result
+
+    def _reclaim_and_retire_in_uow(
+        self,
+        uow: UnitOfWork,
+        sid: str,
+        st: OwnerExitState,
+        *,
+        request_id: str | None,
+        actor: str,
+        note: str,
+        now_us: int,
+    ) -> dict[str, Any]:
+        """Move the whole balance of ``st`` back to UNASSIGNED and retire the owner; caller checked blockers.
+
+        Journaled as TRANSFER so PnL treats it as an external outflow. Needs no physical snapshot: dropping a
+        non-negative claim can only increase UNASSIGNED.
+        """
+        acc = st.account_id
+        insert_sql = (
+            "INSERT INTO alloc_journal("
+            "account_id, owner, trading_day, kind, symbol, qty_delta, sellable_delta, cash_delta_e4, cost_delta_e4, "
+            "request_id, actor, note, ts_us) "
+            "VALUES(?, ?, ?, 'TRANSFER', ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        if st.cash_e4 > 0:
+            uow.execute(
+                insert_sql,
+                (acc, sid, st.account_day, None, 0, 0, -st.cash_e4, 0, request_id, actor, note, now_us),
+            )
+        for p in st.positions:
+            uow.execute(
+                insert_sql,
+                (
+                    acc,
+                    sid,
+                    st.account_day,
+                    p.symbol,
+                    -p.total_qty,
+                    -p.sellable_qty,
+                    0,
+                    -p.cost_e4,
+                    request_id,
+                    actor,
+                    note,
+                    now_us,
+                ),
+            )
+            uow.execute(
+                "UPDATE alloc_pos SET total_qty = 0, sellable_qty = 0, cost_e4 = 0, "
+                "pos_epoch = pos_epoch + ?, updated_us = ? WHERE account_id = ? AND owner = ? AND symbol = ?",
+                (1 if p.total_qty > 0 else 0, now_us, acc, sid, p.symbol),
+            )
+        o_cur = uow.execute(
+            "UPDATE alloc_owners SET cash_e4 = 0, state = 'RETIRED', trade_suspended = 1, "
+            "version = version + 1, updated_us = ? "
+            "WHERE account_id = ? AND owner = ? AND state = 'ACTIVE' AND version = ?",
+            (now_us, acc, sid, st.owner_version),
+        )
+        if o_cur.rowcount != 1:
+            raise GatewayError(
+                E_CONFLICT, "stale alloc owner version", data={"reason": "stale_rev", "resource": "alloc_owner"}
+            )
+        a_cur = uow.execute(
+            "UPDATE alloc_accounts SET members_version = members_version + 1 "
+            "WHERE account_id = ? AND members_version = ?",
+            (acc, st.members_version),
+        )
+        if a_cur.rowcount != 1:
+            raise GatewayError(
+                E_CONFLICT,
+                "stale alloc members version",
+                data={"reason": "stale_rev", "resource": "alloc_members"},
+            )
+        return {
+            "account_id": acc,
+            "members_version": st.members_version + 1,
+            "cash_e4": st.cash_e4,
+            "positions": [p.to_dict() for p in st.positions],
+        }
+
+    @staticmethod
+    def _require_exit_versions(expected: Mapping[str, int], exits: Iterable[OwnerExitState]) -> None:
+        actual = {st.account_id: st.owner_version for st in exits}
+        if dict(expected) != actual:
+            raise GatewayError(
+                E_CONFLICT,
+                "stale alloc owner version",
+                data={
+                    "reason": "stale_rev",
+                    "resource": "alloc_owner",
+                    "expected": dict(expected),
+                    "actual": actual,
+                },
+            )
+
+    @staticmethod
+    def _require_no_exit_blockers(sid: str, blockers: list[dict[str, Any]]) -> None:
+        if blockers:
+            raise GatewayError(
+                E_CONFLICT,
+                f"strategy {sid} cannot exit: {', '.join(str(b['code']) for b in blockers)}",
+                data={"reason": "exit_blocked", "blockers": blockers},
+            )
+
     def retire_alloc_owner(
         self,
         account_id: str,
@@ -4120,69 +4494,95 @@ class StrategyRegistry:
         expected_members_version: int,
         request_id: str | None = None,
         actor: str = "system",
+        reclaim_owner_version: int | None = None,
+        audit: AuditHook | None = None,
     ) -> int:
-        """Retire an owner (requires zero balance & no open/unproven orders; sets RETIRED + trade_suspended=1)."""
+        """Retire an ACTIVE owner (RETIRED + trade_suspended=1) and return the new ``members_version``.
+
+        Without ``reclaim_owner_version`` the balance must already be zero; with it (CAS on
+        ``alloc_owners.version``) the remaining non-negative balance returns to UNASSIGNED in the same UoW.
+        """
         self._require_writable()
+        reclaim = reclaim_owner_version is not None
+        guard = {account_id: reclaim_owner_version} if reclaim_owner_version is not None else None
+        validate_exit_request(request_id=request_id, reclaim_versions=guard, field_name="reclaim_owner_version")
+        params = retire_request_params(
+            account_id,
+            sid,
+            expected_members_version=expected_members_version,
+            reclaim_owner_version=reclaim_owner_version,
+        )
         now_us = self.clock.now_us()
-        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         with UnitOfWork(self.db) as uow:
-            o_row = uow.execute(
-                "SELECT state, cash_e4, fin_debt_e4 FROM alloc_owners WHERE account_id = ? AND owner = ?",
-                (account_id, sid),
-            ).fetchone()
-            if o_row is None or str(o_row["state"]) != "ACTIVE":
-                raise GatewayError(E_CONFLICT, f"owner {sid} is not an ACTIVE owner of {account_id}")
-            if int(o_row["cash_e4"]) != 0:
-                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero cash_e4")
-            if int(o_row["fin_debt_e4"]) != 0:
-                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero fin_debt_e4")
-            nz_pos = uow.execute(
-                "SELECT symbol FROM alloc_pos WHERE account_id = ? AND owner = ? "
-                "AND (total_qty <> 0 OR sellable_qty <> 0 OR cost_e4 <> 0) LIMIT 1",
-                (account_id, sid),
-            ).fetchone()
-            if nz_pos is not None:
-                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with non-zero position in {nz_pos[0]}")
-            open_cnt = int(
-                uow.execute(
-                    f"SELECT COUNT(*) FROM orders WHERE account_id = ? AND strategy_id = ? "
-                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
-                    (account_id, sid, *_TERMINAL_STATES),
-                ).fetchone()[0]
-            )
-            if open_cnt > 0:
-                raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with {open_cnt} open/unproven order(s)")
-            cur = uow.execute(
-                "UPDATE alloc_accounts SET members_version = members_version + 1 "
-                "WHERE account_id = ? AND members_version = ?",
-                (account_id, expected_members_version),
-            )
-            if cur.rowcount != 1:
+            if request_id is not None:
+                replay = self._replay_alloc_request_in_uow(
+                    uow, request_id=request_id, op="alloc_retire_owner", params=params
+                )
+                if replay is not None:
+                    return int(replay["members_version"])
+            exits = self._load_owner_exits(uow, sid, account_id=account_id)
+            if not exits:
+                raise GatewayError(
+                    E_CONFLICT,
+                    f"owner {sid} is not an ACTIVE owner of {account_id}",
+                    data={"reason": "not_active_owner", "account_id": account_id},
+                )
+            st = exits[0]
+            if not reclaim:
+                what: str | None = None
+                if st.cash_e4 != 0:
+                    what = "cash_e4"
+                elif st.fin_debt_e4 != 0:
+                    what = "fin_debt_e4"
+                elif st.positions:
+                    what = f"position in {st.positions[0].symbol}"
+                if what is not None:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"cannot retire owner {sid} with non-zero {what}",
+                        data={
+                            "reason": "owner_not_empty",
+                            "account_id": account_id,
+                            "cash_e4": st.cash_e4,
+                            "fin_debt_e4": st.fin_debt_e4,
+                            "positions": [p.to_dict() for p in st.positions],
+                        },
+                    )
+                cnt = sum(int(b["count"]) for b in self._exit_order_blockers(uow, sid, account_id))
+                if cnt > 0:
+                    raise GatewayError(E_CONFLICT, f"cannot retire owner {sid} with {cnt} open/unproven order(s)")
+            if st.members_version != expected_members_version:
                 raise GatewayError(
                     E_CONFLICT,
                     "stale alloc members version",
                     data={"reason": "stale_rev", "resource": "alloc_members"},
                 )
-            uow.execute(
-                "UPDATE alloc_owners SET state = 'RETIRED', trade_suspended = 1, updated_us = ? "
-                "WHERE account_id = ? AND owner = ? AND state = 'ACTIVE'",
-                (now_us, account_id, sid),
+            if guard is not None:
+                self._require_exit_versions(guard, exits)
+                self._require_no_exit_blockers(sid, self._exit_blockers(uow, sid, exits, account_id))
+            reclaimed = self._reclaim_and_retire_in_uow(
+                uow, sid, st, request_id=request_id, actor=actor, note="retire_reclaim", now_us=now_us
             )
+            result: dict[str, Any] = {
+                "account_id": account_id,
+                "sid": sid,
+                "state": "RETIRED",
+                "members_version": reclaimed["members_version"],
+            }
+            if reclaim:
+                result["reclaimed"] = reclaimed
             if request_id is not None:
                 self.record_alloc_request_in_uow(
                     uow,
                     request_id=request_id,
                     op="alloc_retire_owner",
-                    params={"account_id": account_id, "sid": sid, "expected_members_version": expected_members_version},
-                    result={
-                        "account_id": account_id,
-                        "sid": sid,
-                        "state": "RETIRED",
-                        "members_version": expected_members_version + 1,
-                    },
+                    params=params,
+                    result=result,
                     actor=actor,
                     now_us=now_us,
                 )
+            if audit is not None:
+                audit(uow, result)
             self.stage_publish(uow)
         return expected_members_version + 1
 
@@ -4327,9 +4727,16 @@ class StrategyRegistry:
                 p_sell = int(p_row["sellable_qty"])
                 p_cost = int(p_row["cost_e4"])
                 uow.execute(
-                    "UPDATE alloc_pos SET total_qty = 0, sellable_qty = 0, cost_e4 = 0, updated_us = ? "
+                    "UPDATE alloc_pos SET total_qty = 0, sellable_qty = 0, cost_e4 = 0, "
+                    "pos_epoch = pos_epoch + ?, updated_us = ? "
                     "WHERE account_id = ? AND owner = ? AND symbol = ?",
-                    (now_us, account_id, p_sid, p_sym),
+                    (1 if p_tot > 0 else 0, now_us, account_id, p_sid, p_sym),
+                )
+                # Any ledger change must invalidate owner-version CAS taken by an earlier exit preview.
+                uow.execute(
+                    "UPDATE alloc_owners SET version = version + 1, updated_us = ? "
+                    "WHERE account_id = ? AND owner = ?",
+                    (now_us, account_id, p_sid),
                 )
                 uow.execute(
                     "INSERT INTO alloc_journal("
@@ -4408,17 +4815,40 @@ class StrategyRegistry:
         expected_run_id: str | None,
         actor: str,
         request_id: str | None = None,
+        reclaim_owner_versions: Mapping[str, int] | None = None,
+        audit: AuditHook | None = None,
     ) -> StrategySnapshot:
-        """Archive a stopped strategy with no open orders, no active action, and no ACTIVE shared ownership."""
+        """Archive a stopped strategy with no open orders and no active action.
+
+        Without ``reclaim_owner_versions`` any ACTIVE shared ownership is refused. With it (account -> expected
+        ``alloc_owners.version``, covering exactly the ACTIVE ownerships) every balance returns to UNASSIGNED and
+        every ownership retires in the same UoW.
+        """
         self._require_writable()
+        validate_exit_request(
+            request_id=request_id, reclaim_versions=reclaim_owner_versions, field_name="reclaim_owner_versions"
+        )
+        params = archive_request_params(
+            sid,
+            expected_rev=expected_rev,
+            expected_run_id=expected_run_id,
+            reclaim_owner_versions=reclaim_owner_versions,
+        )
         now_us = self.clock.now_us()
-        placeholders = ",".join("?" for _ in _TERMINAL_STATES)
         with UnitOfWork(self.db) as uow:
+            if (
+                request_id is not None
+                and self._replay_alloc_request_in_uow(
+                    uow, request_id=request_id, op="archive_strategy", params=params
+                )
+                is not None
+            ):
+                return self._gen.strategies[sid]
             s_row = uow.execute("SELECT state FROM strategy_configs WHERE sid = ?", (sid,)).fetchone()
             if s_row is None:
                 raise GatewayError(E_NOT_FOUND, f"strategy {sid} not found")
             if str(s_row["state"]) == "ARCHIVED":
-                raise GatewayError(E_CONFLICT, f"strategy {sid} is already archived")
+                raise GatewayError(E_CONFLICT, f"strategy {sid} is already archived", data={"reason": "archived"})
             d_row = uow.execute(
                 "SELECT desired, action, action_rev, run_id FROM strategy_desired WHERE sid = ?", (sid,)
             ).fetchone()
@@ -4428,26 +4858,31 @@ class StrategyRegistry:
                     "stale strategy action revision or run_id",
                     data={"reason": "stale_rev", "resource": "strategy_desired"},
                 )
-            if str(d_row["action"]) != "none" or d_row["run_id"] is not None:
-                raise GatewayError(E_CONFLICT, f"strategy {sid} must be stopped with no pending action before archive")
-            open_cnt = int(
-                uow.execute(
-                    f"SELECT COUNT(*) FROM orders WHERE strategy_id = ? "
-                    f"AND (state NOT IN ({placeholders}) OR unproven_qty > 0)",
-                    (sid, *_TERMINAL_STATES),
-                ).fetchone()[0]
-            )
-            if open_cnt > 0:
-                raise GatewayError(E_CONFLICT, f"strategy {sid} still has {open_cnt} open/unproven order(s)")
-            active_owner = uow.execute(
-                "SELECT account_id FROM alloc_owners WHERE owner = ? AND state = 'ACTIVE' LIMIT 1",
-                (sid,),
-            ).fetchone()
-            if active_owner is not None:
-                raise GatewayError(
-                    E_CONFLICT,
-                    f"strategy {sid} is still an ACTIVE owner of shared account {active_owner[0]}",
+            exits = self._load_owner_exits(uow, sid)
+            if reclaim_owner_versions is None:
+                if str(d_row["action"]) != "none" or d_row["run_id"] is not None:
+                    raise GatewayError(
+                        E_CONFLICT, f"strategy {sid} must be stopped with no pending action before archive"
+                    )
+                cnt = sum(int(b["count"]) for b in self._exit_order_blockers(uow, sid))
+                if cnt > 0:
+                    raise GatewayError(E_CONFLICT, f"strategy {sid} still has {cnt} open/unproven order(s)")
+                if exits:
+                    raise GatewayError(
+                        E_CONFLICT,
+                        f"strategy {sid} is still an ACTIVE owner of shared account {exits[0].account_id}",
+                        data={"reason": "active_shared_owner", "accounts": [st.account_id for st in exits]},
+                    )
+            else:
+                self._require_exit_versions(reclaim_owner_versions, exits)
+                self._require_no_exit_blockers(sid, self._exit_blockers(uow, sid, exits))
+            # Retire before archiving: publish validation refuses an ACTIVE owner of an ARCHIVED strategy.
+            reclaimed = [
+                self._reclaim_and_retire_in_uow(
+                    uow, sid, st, request_id=request_id, actor=actor, note="archive_reclaim", now_us=now_us
                 )
+                for st in exits
+            ]
 
             uow.execute(
                 "UPDATE strategy_configs SET state = 'ARCHIVED', auto_restore = 0, "
@@ -4465,16 +4900,21 @@ class StrategyRegistry:
                 "version = version + 1, actor = ?, updated_us = ? WHERE sid = ?",
                 (actor, now_us, sid),
             )
+            result: dict[str, Any] = {"sid": sid, "state": "ARCHIVED", "action_rev": expected_rev + 1}
+            if reclaim_owner_versions is not None:
+                result["reclaimed"] = reclaimed
             if request_id is not None:
                 self.record_alloc_request_in_uow(
                     uow,
                     request_id=request_id,
                     op="archive_strategy",
-                    params={"sid": sid, "expected_rev": expected_rev, "expected_run_id": expected_run_id},
-                    result={"sid": sid, "state": "ARCHIVED", "action_rev": expected_rev + 1},
+                    params=params,
+                    result=result,
                     actor=actor,
                     now_us=now_us,
                 )
+            if audit is not None:
+                audit(uow, result)
             self.stage_publish(uow)
         return self._gen.strategies[sid]
 

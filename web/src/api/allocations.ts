@@ -1,6 +1,7 @@
 /* 共享账户分账前端 API 客户端。 */
 
 import { request } from "./client";
+import type { ReclaimedView } from "./strategies";
 
 export interface AllocPositionView {
   symbol: string;
@@ -341,13 +342,22 @@ export const allocationsApi = {
 
   retireOwner: (
     acc: string,
-    body: { confirm_account_id: string; expected_members_version: number; sid: string; request_id: string; actor: string },
+    body: {
+      confirm_account_id: string;
+      expected_members_version: number;
+      reclaim_owner_version: number;
+      sid: string;
+      request_id: string;
+      actor: string;
+    },
   ) =>
-    request<Record<string, unknown>>(
-      "POST",
-      `/accounts/${encodeURIComponent(acc)}/allocations/retire-owner`,
-      body,
-    ).then((r) => r.data),
+    request<{
+      account_id: string;
+      sid: string;
+      state: string;
+      members_version: number;
+      reclaimed?: ReclaimedView;
+    }>("POST", `/accounts/${encodeURIComponent(acc)}/allocations/retire-owner`, body).then((r) => r.data),
 
   reactivateOwner: (
     acc: string,

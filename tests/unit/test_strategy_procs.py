@@ -380,6 +380,22 @@ async def test_preflight_refuses_a_live_start_before_anything_is_written_or_stop
         await app.stop(0.5)
 
 
+async def test_run_blocker_covers_pending_relaunches_but_not_a_plain_stop(tmp_path: Path) -> None:
+    app = GatewayApp(
+        load_config_text(_yaml(tmp_path / "blk.db", tmp_path / "st", tmp_path / "lg")), clock=_clock_at(10, 0)
+    )
+    try:
+        app.spm._rt("s_backoff").state = "BACKOFF"
+        app.spm._rt("s_queued").state = "STOPPED"
+        app.spm._pending_stagger_sids.add("s_queued")
+        app.spm._rt("s_stopped").state = "STOPPED"
+        assert app.spm.run_blocker("s_backoff") == "strategy_running"
+        assert app.spm.run_blocker("s_queued") == "start_pending"
+        assert app.spm.run_blocker("s_stopped") is None
+    finally:
+        await app.stop(0.5)
+
+
 # ---- 5. Config timeout (FAILED(config_timeout)), BrokenPipe swallowed, & spawn-vs-shutdown orphan kill ----
 
 

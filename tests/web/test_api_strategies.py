@@ -15,11 +15,14 @@ import httpx  # noqa: E402
 
 from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
-from qmt_gateway.core.strategy_registry import StrategyRevConfig  # noqa: E402
+from qmt_gateway.constants import E_INTERNAL  # noqa: E402
+from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig  # noqa: E402
+from qmt_gateway.errors import GatewayError  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
+from tests.helpers.b_series_kit import seed_owner_ledger  # noqa: E402
 import json
 import os
 import stat
@@ -922,5 +925,100 @@ async def test_strategy_orders_and_trades_are_isolated_paged_and_read_only(tmp_p
         db.conn.set_trace_callback(None)
         plan = [str(r[3]) for r in db.conn.execute("EXPLAIN QUERY PLAN " + seen[-1])]
         assert any("ux_trades_key (account_id=? AND trading_day=?)" in step for step in plan), plan
+    finally:
+        await svc.stop(0.2)
+
+
+async def test_exit_plan_then_archive_reclaims_shared_balance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        reg = svc.strategy_registry
+        _seed_strategy(svc, "s_exit")
+        reg.enable_allocation(
+            "acc_a", owners=["s_exit"], alloc_cfg=AllocConfig(), fee_ver=None, account_day="20261222",
+            request_id="en-a", actor="op",
+        )
+        seed_owner_ledger(svc._app.db, "acc_a", "s_exit", cash_e4=1_000_000_037, positions={"588000.SH": (100, 0, 9)})
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                url = "/api/v1/strategies/s_exit"
+
+                async def _plan(query: str = "") -> dict[str, Any]:
+                    r = await client.get(f"{url}/exit-plan{query}", headers=_headers())
+                    assert r.status_code == 200, r.text
+                    return dict(r.json())
+
+                async def _archive(**over: Any) -> httpx.Response:
+                    body = {"confirm_sid": "s_exit", "expected_rev": 0, "expected_run_id": None, **over}
+                    return await client.post(f"{url}/archive", headers=_headers(), json=body)
+
+                for path, status in (
+                    ("/api/v1/strategies/ghost/exit-plan", 404),
+                    (f"{url}/exit-plan?account_id=ghost", 404),
+                    (f"{url}/exit-plan?account_id=%20", 422),
+                ):
+                    assert (await client.get(path, headers=_headers())).status_code == status, path
+                assert [b["code"] for b in (await _plan("?account_id=acc_b"))["blockers"]] == ["not_active_owner"]
+
+                plan = await _plan()
+                assert plan["ok"] is True and plan["residuals"] == []
+                position = {"symbol": "588000.SH", "total_qty": 100, "sellable_qty": 0, "cost_e4": 9}
+                (acc,) = plan["accounts"]
+                assert (acc["cash_e4"], acc["positions"]) == (1_000_000_037, [position])
+                versions = {"acc_a": acc["owner_version"]}
+
+                for bad in (
+                    {"request_id": "x", "reclaim_owner_versions": {"acc_a": -1}},
+                    {"request_id": "x", "reclaim_owner_versions": {" ": 1}},
+                    {"request_id": "  ", "reclaim_owner_versions": versions},
+                    {"reclaim_owner_versions": versions},
+                    {"request_id": ""},
+                ):
+                    assert (await _archive(**bad)).status_code == 422, bad
+
+                strict = await _archive()
+                assert strict.status_code == 409
+                assert strict.json()["error"]["data"] == {"reason": "active_shared_owner", "accounts": ["acc_a"]}
+
+                # Waiting to relaunch has no live process but must not be archived under it.
+                svc.spm._rt("s_exit").state = "BACKOFF"
+                assert [b["code"] for b in (await _plan())["blockers"]] == ["strategy_running"]
+                busy = await _archive(request_id="arch-1", reclaim_owner_versions=versions)
+                assert busy.status_code == 409 and busy.json()["error"]["data"] == {"reason": "strategy_running"}
+                svc.spm._rt("s_exit").state = "STOPPED"
+
+                # The commit succeeds but its result cannot be read back: never journaled as aborted, safe to retry.
+                def _unreadable(_rid: str) -> dict[str, Any]:
+                    raise GatewayError(E_INTERNAL, "read failed")
+
+                with monkeypatch.context() as m:
+                    m.setattr(svc, "_committed_alloc_result", _unreadable)
+                    lost = await _archive(request_id="arch-1", reclaim_owner_versions=versions)
+                assert lost.status_code == 500
+                journal = (tmp_path / "bkp" / "ops-journal.jsonl").read_text(encoding="utf-8").splitlines()
+                assert [r["phase"] for r in map(json.loads, journal) if r["request_id"] == "arch-1"] == ["intent"]
+
+                done = await _archive(request_id="arch-1", reclaim_owner_versions=versions)
+                assert done.status_code == 200
+                assert done.json() == {
+                    "sid": "s_exit",
+                    "state": "ARCHIVED",
+                    "action_rev": 1,
+                    "reclaimed": [
+                        {
+                            "account_id": "acc_a",
+                            "members_version": acc["members_version"] + 1,
+                            "cash_e4": 1_000_000_037,
+                            "positions": [position],
+                        }
+                    ],
+                }
+                audits = svc._app.repo.list_audit_logs(target="s_exit", actions=["STRATEGY_ARCHIVE"])
+                assert len(audits) == 1
+                archived = await _plan()
+                assert archived["ok"] is False and archived["blockers"] == [{"code": "archived"}]
     finally:
         await svc.stop(0.2)
