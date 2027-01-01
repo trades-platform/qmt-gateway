@@ -146,25 +146,25 @@ export function precheckWarningLabel(
 
 /** 运行时偏差/风险告警 → 纯中文说明（仅提示，不冻结策略）。 */
 export function deviationAlertLabel(a: CreditDeviationAlertView): string {
-  if (a.code === "ALLOC_SLO_PRESENT") return "检测到账户存在融券负债（仅提示，共享策略不参与融券交易）";
+  if (a.code === "ALLOC_SLO_PRESENT") return "账户有融券负债，共享策略不参与融券";
   if (a.code === "ALLOC_DEBT_DRIFT_WARN") {
-    return `策略逻辑融资负债合计（${fmtE4OrPending(a.strategy_fin_debt_e4)} 元）高于券商当前融资负债（${fmtE4OrPending(a.broker_fin_debt_e4)} 元），请按需通过人工调整校准`;
+    return `成员融资负债 ${fmtE4OrPending(a.strategy_fin_debt_e4)} 元，高于券商的 ${fmtE4OrPending(a.broker_fin_debt_e4)} 元，请核对后人工调整`;
   }
   if (a.code === "ALLOC_MAINT_BELOW_R_MIN") {
-    return `账户维持担保比例（${bpToPctLabel(a.maint_bp)}）低于最低担保比（${bpToPctLabel(a.r_min_bp)}），已暂停新买单与融资买入，卖出与还款正常放行`;
+    return `维持担保比 ${bpToPctLabel(a.maint_bp)}，低于下限 ${bpToPctLabel(a.r_min_bp)}：已暂停买入，卖出和还款不受影响`;
   }
   if (a.code === "ALLOC_MAINT_WARN") {
-    return `账户维持担保比例（${bpToPctLabel(a.maint_bp)}）已进入预警区间（低于 ${bpToPctLabel(a.warn_bp)}），请注意补仓或降低负债`;
+    return `维持担保比 ${bpToPctLabel(a.maint_bp)}，低于预警线 ${bpToPctLabel(a.warn_bp)}，请补充担保品或还款`;
   }
   if (a.code === "ALLOC_CREDIT_BUDGET_EXCEEDED") {
     const inflight = a.inflight_buy_e4 ? `，在途买单 ${fmtE4OrPending(a.inflight_buy_e4)} 元` : "";
-    return `策略份额合计（${fmtE4OrPending(a.claims_e4)} 元）超过账户可分配容量（${fmtE4OrPending(a.actual_e4)} 元${inflight}），差额 ${fmtE4OrPending(a.gap_e4)} 元。请调减策略份额，或还款、补充担保品`;
+    return `成员额度 ${fmtE4OrPending(a.claims_e4)} 元，超出可分配容量 ${fmtE4OrPending(a.actual_e4)} 元${inflight}，差额 ${fmtE4OrPending(a.gap_e4)} 元。请调减额度、还款或补充担保品`;
   }
   if (a.code === "ALLOC_CREDIT_CAPACITY_UNKNOWN") {
-    return `券商未返回完整的资产、负债或可融资额度，暂时无法核对策略份额合计（${fmtE4OrPending(a.claims_e4)} 元）。请检查交易端信用账户查询并执行全量对账`;
+    return `券商数据不完整，无法核对成员额度 ${fmtE4OrPending(a.claims_e4)} 元。请检查交易端后全量对账`;
   }
   if (a.code === "ALLOC_COMPACT_DUE_SOON") {
-    return `账户内有 ${a.count ?? 0} 笔券商存量融资合约临近或已过到期日，请在券商端及时展期或还款`;
+    return `${a.count ?? 0} 笔融资合约临近或已过到期日，请到券商端展期或还款`;
   }
   return a.code;
 }

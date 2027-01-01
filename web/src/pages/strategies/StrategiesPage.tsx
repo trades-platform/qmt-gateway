@@ -117,20 +117,20 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
       <td>
         <Link
           to={strategyPath(s.sid)}
-          className={name ? "strategy-name" : "strategy-name mono"}
+          className={name ? "ledger-name" : "ledger-name mono"}
           title={name || s.sid}
         >
           {name || s.sid}
         </Link>
         {name && (
-          <div className="strategy-sub mono" title={s.sid}>
+          <div className="ledger-sub mono" title={s.sid}>
             {s.sid}
           </div>
         )}
       </td>
       <td>
         {s.mode === "live" ? <Tag tone="accent">实盘</Tag> : <div>{mode?.label ?? "未指定"}</div>}
-        <div className="strategy-sub" title={s.kind ?? undefined}>
+        <div className="ledger-sub" title={s.kind ?? undefined}>
           {STRATEGY_KIND_SHORT[s.kind ?? ""] ?? "未配置"}
         </div>
       </td>
@@ -145,14 +145,14 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
             </span>
           )}
         </div>
-        {facts.length > 0 && <div className="strategy-sub b10-status-detail">{facts.join(" · ")}</div>}
+        {facts.length > 0 && <div className="ledger-sub b10-status-detail">{facts.join(" · ")}</div>}
       </td>
       <PnlCells sid={s.sid} pnl={pnl} />
       <td className="mono strategy-accounts" title={s.allowed_accounts.join("、") || undefined}>
         {s.allowed_accounts.slice(0, 2).map((a) => (
           <div key={a}>{a}</div>
         ))}
-        {s.allowed_accounts.length > 2 && <div className="strategy-sub">另有 {s.allowed_accounts.length - 2} 个</div>}
+        {s.allowed_accounts.length > 2 && <div className="ledger-sub">另有 {s.allowed_accounts.length - 2} 个</div>}
         {s.allowed_accounts.length === 0 && "—"}
       </td>
       <td>
@@ -169,7 +169,7 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
 
 function emptyBox(title: ReactNode, desc: string | null, actions: ReactNode): ReactNode {
   return (
-    <div className="strategy-empty" role="status">
+    <div className="ledger-empty" role="status">
       <strong>{title}</strong>
       {desc && <div className="muted">{desc}</div>}
       {actions && <div className="b10-actions">{actions}</div>}
@@ -350,8 +350,8 @@ export function StrategiesPage(): ReactNode {
       )}
       {error && <div className="banner banner-danger">{error}</div>}
 
-      <div className="panel strategies-list">
-        <div className="panel-head strategy-list-head">
+      <div className="panel ledger">
+        <div className="panel-head ledger-head">
           <span className="title">策略列表</span>
           {meta.scope.all > 0 && <StrategyScopeTabs filter={listFilter} meta={meta} onChange={setListFilter} />}
           <PnlTotals
@@ -375,7 +375,7 @@ export function StrategiesPage(): ReactNode {
         )}
         <div className="panel-body">
           {shown.length > 0 ? (
-            <table className="b10-table strategies-table">
+            <table className="b10-table ledger-table">
               <thead>
                 <tr>
                   <th scope="col">策略名称 / ID</th>

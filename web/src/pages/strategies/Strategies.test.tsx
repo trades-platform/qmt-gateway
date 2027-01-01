@@ -525,7 +525,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
   it("默认不显示已归档；只命中归档策略的搜索可放宽范围查看，重置时保留范围并把焦点交还搜索框", async () => {
     const dom = await mountDom(<FilterablePage items={[healthy("s_on"), archived("s_old")]} />);
-    const rows = (): (string | null)[] => [...dom.host.querySelectorAll("tbody .strategy-name")].map((a) => a.textContent);
+    const rows = (): (string | null)[] => [...dom.host.querySelectorAll("tbody .ledger-name")].map((a) => a.textContent);
     const search = (): HTMLInputElement => dom.find('[aria-label="搜索策略"]');
     const scope = (): string | null => dom.find('[aria-label="范围"] [aria-pressed="true"]').textContent;
     expect(rows()).toEqual(["s_on"]);
@@ -541,7 +541,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(rows()).toEqual(["s_old"]);
 
     await dom.change(search(), "nothing");
-    await dom.click([...dom.host.querySelectorAll<HTMLElement>(".strategy-empty button")].at(-1)!);
+    await dom.click([...dom.host.querySelectorAll<HTMLElement>(".ledger-empty button")].at(-1)!);
     expect([scope(), search().value, rows()]).toEqual(["全部 2", "", ["s_on", "s_old"]]);
     expect(document.activeElement).toBe(search());
 
