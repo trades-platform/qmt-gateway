@@ -158,7 +158,6 @@ class Database:
         self.log = log
         self._on_safe_mode = on_safe_mode
         self._on_index_rebuild = on_index_rebuild
-        self.commit_durations_us: list[int] = []
         self._commit_histogram = commit_histogram
         self._inject_commit_error: Exception | None = None
 
@@ -393,9 +392,6 @@ class UnitOfWork:
             raise
 
         dur_us = (time.perf_counter_ns() - t0) // 1_000
-        self.db.commit_durations_us.append(dur_us)
-        if len(self.db.commit_durations_us) > 4096:
-            del self.db.commit_durations_us[:2048]
         if self.db._commit_histogram is not None:
             self.db._commit_histogram.observe(dur_us)
 

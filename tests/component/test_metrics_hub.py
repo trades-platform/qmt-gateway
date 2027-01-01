@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import MetricsConfig, load_config_text
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.metrics_hub import CLOCK_STEP, EDGE, LATE_CUT, MULTI_MINUTE, Batch, MetricsHub
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import GatewayService
 from qmt_gateway.telemetry import Counter, GaugeWriter
 from tests.helpers.metrics_kit import counts
@@ -134,6 +139,62 @@ def test_windows_cover_their_length_and_report_gauges_and_percentiles() -> None:
     assert view.histograms == [] and [(g.value, g.max) for g in view.gauges] == [(0, 0)]
 
 
+def _summaries(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    lines = [r.getMessage() for r in caplog.records if r.name == "qmt_gateway.metrics"]
+    assert all(line.startswith("METRICS {") and "\n" not in line for line in lines)
+    return [json.loads(line.removeprefix("METRICS ")) for line in lines]
+
+
+def test_summary_line_counts_real_calls_and_is_not_written_by_the_recording_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="qmt_gateway.metrics")
+    clock = FakeClock()
+    hub = MetricsHub(MetricsConfig(), clock=clock, agents=["a1", "a2"])
+    agent = {"agent": {"a1"}, "method": {"place_order"}}
+    rpc = hub.registry.counter(
+        "agent_rpc_total", ("agent", "method", "origin", "outcome"), {**agent, "outcome": {"ok", "timeout", "busy"}}
+    )
+    lat = hub.registry.histogram("agent_rpc_latency_us", ("agent", "method", "origin"), agent)
+    nb = hub.registry.counter("nb_rpc_total", ("origin", "code"), {"code": {"OK", "E_BUSY"}})
+    hub.registry.add_collector(lambda w: w.set("orders_unresolved", 4, origin="strategy", kind="unknown"))
+    hub.registry.add_collector(lambda w: w.set("orders_unresolved", 9, origin="diag", kind="unknown"))
+    _run(clock, hub, 30)
+    for origin, n in (("strategy", 3), ("web", 2), ("diag", 50)):
+        for _ in range(n):
+            rpc.inc("a1", "place_order", origin, "ok")
+            lat.observe(4_000, "a1", "place_order", origin)
+            nb.inc(origin, "OK")
+    rpc.inc("a1", "place_order", "strategy", "timeout")
+    rpc.inc("a1", "place_order", "strategy", "busy")
+    nb.inc("strategy", "E_BUSY")
+    _run(clock, hub, 29.9)
+    clock.advance_ms(150)
+    nb.inc("strategy", "OK")  # cuts the minute
+    assert _summaries(caplog) == []
+    hub.tick()
+    (line,) = _summaries(caplog)
+    assert line["w"] == 60
+    assert line["rpc"]["a1"] == {
+        "n": 7, "ok": 5, "negative": 0, "partial": 0, "timeout": 1, "err": 1, "p50": 5_000, "p95": None,
+    }  # fmt: skip
+    assert line["rpc"]["a2"]["n"] == 0
+    assert line["nb"] == {"n": 6, "busy": 1, "closed": 0, "unsent": 0}
+    assert (line["ord"]["unknown"], line["ord"]["no_evidence"], line["store"]) == (4, None, "disabled")
+    _run(clock, hub, 60)
+    assert [x["nb"]["n"] for x in _summaries(caplog)] == [6, 1]
+
+
+def test_summary_period_and_switch(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO", logger="qmt_gateway.metrics")
+    for period_s, widths in ((0, []), (120, [120, 120])):
+        caplog.clear()
+        clock = FakeClock()
+        hub = MetricsHub(MetricsConfig(summary_log_s=period_s), clock=clock)
+        _run(clock, hub, 290)
+        assert [x["w"] for x in _summaries(caplog)] == widths
+
+
 def test_alert_codes_sent_by_agents_cannot_exhaust_the_series() -> None:
     clock = FakeClock()
     hub = MetricsHub(MetricsConfig(), clock=clock)
@@ -167,6 +228,9 @@ async def test_gateway_ticker_drives_the_hub_and_disabled_metrics_record_nothing
                 await asyncio.wait_for(sampled.wait(), 5)
             else:
                 await asyncio.sleep(0.3)
+            if not enabled:
+                with pytest.raises(GatewayError, match="E_NOT_FOUND"):
+                    svc.metrics_view()
             view = svc.telemetry.window_view("5m")
             names = {v.name for v in (*view.gauges, *view.counters)}
             assert sampled.is_set() is enabled

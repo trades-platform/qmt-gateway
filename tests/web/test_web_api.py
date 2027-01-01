@@ -101,6 +101,49 @@ async def test_api_requests_carry_their_metrics_origin(wb_env: WorkbenchEnv) -> 
     assert current_origin() == "internal"
 
 
+async def test_metrics_endpoint_separates_real_calls_from_probes(wb_env: WorkbenchEnv) -> None:
+    c, hdr, reg = wb_env.client, wb_env.auth_headers, wb_env.svc.telemetry.registry
+    assert (await c.get("/api/v1/metrics")).status_code == 401
+    for query in ("window=2m", "origin=strategy", "only=counters"):
+        r = await c.get(f"/api/v1/metrics?{query}", headers=hdr)
+        assert (r.status_code, r.json()["error"]["code"]) == (422, "E_INVALID_PARAM"), query
+
+    calls = reg.counter("t_calls", ("origin",), {})
+    lat = reg.histogram("t_lat", ("origin",), {})
+    shared = reg.counter("t_shared", (), {})
+    shared.inc()
+    for origin, n in (("strategy", 3), ("web", 2), ("diag", 20)):
+        calls.inc(origin, n=n)
+        for _ in range(n):
+            lat.observe(900, origin)
+    reg.add_collector(lambda w: [w.set("t_gauge", 7), w.set("t_open", 1, origin="diag")] and None)
+    wb_env.svc.telemetry._next_snapshot_us = 0
+    wb_env.svc.telemetry.tick()
+
+    def of(items: list[dict[str, Any]], name: str) -> dict[str | None, Any]:
+        return {x["labels"].get("origin"): x for x in items if x["name"] == name}
+
+    real = {"strategy", "web"}
+    for query, origins in (("", real), ("origin=diag", {"diag"}), ("origin=all", real | {"diag"})):
+        r = await c.get(f"/api/v1/metrics?{query}", headers=hdr)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        body = r.json()
+        assert set(of(body["counters"], "t_calls")) == set(of(body["histograms"], "t_lat")) == origins, query
+        assert of(body["counters"], "t_shared")[None]["delta"] == 1, "shared series ignore the filter"
+        assert of(body["gauges"], "t_gauge")[None]["value"] == 7
+        assert bool(of(body["gauges"], "t_open")) is ("diag" in origins)
+        assert {"t_shared", "t_gauge"} <= set(body["shared_names"]) and "t_calls" not in body["shared_names"]
+    body = (await c.get("/api/v1/metrics?window=1m&origin=all", headers=hdr)).json()
+    few, many = of(body["histograms"], "t_lat")["web"], of(body["histograms"], "t_lat")["diag"]
+    assert (few["p50"], many["p50"], many["p95"], many["p99"]) == (None, 1000, 1000, None)
+    assert len(many["buckets"]) == 18 and sum(many["buckets"]) == many["n"] == 20
+    assert (body["window_ms"], body["covered_ms"] + body["uncovered_ms"]) == (60_000, 60_000)
+    assert body["partial_reasons"] == ["warming_up"] and body["store"]["state"] == "disabled"
+
+    only = (await c.get("/api/v1/metrics?only=attention", headers=hdr)).json()
+    assert set(only) == {"schema", "server_us", "started_us", "boot_id", "attention", "store"}
+
+
 async def test_web_09_static_spa_fallback_traversal_and_unbuilt_hint(
     wb_env: WorkbenchEnv, tmp_path: Path
 ) -> None:

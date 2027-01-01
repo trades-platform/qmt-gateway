@@ -2945,7 +2945,10 @@ class GatewayService:
     def emit_alert(self, code: str, *, level: str = "WARNING", msg: str = "",
                    data: dict[str, Any] | None = None) -> None: ...
     def health(self) -> Health: ...
-    def metrics_snapshot(self) -> dict[str, float]: ...
+    @property
+    def telemetry(self) -> MetricsHub: ...
+    def metrics_view(self, *, window: str = "5m", origin: str = "real",
+                     only: str | None = None) -> MetricsView | AttentionOnlyView: ...
 ```
 * 上面的代码块是 `GatewayService` 公有方法的**完整清单**（名称、同步/异步/属性/类方法、参数名、仅关键字参数与缺省值的有无），由 `T-NB-SVC-11` 与反射逐项比对；新增或修改公有方法必须同步更新本节。
 * 错误统一抛出 `GatewayError(code: str, msg: str, data: Any = None)`（`code` 取 §4.7）；〔P2+〕REST 层把它映射为 HTTP 状态与统一错误包络（§13.2）。
@@ -3405,7 +3408,7 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 | GET | `/api/v1/quotes/snapshot?symbols=&level=&fallback=` | `get_snapshot` |
 | GET | `/api/v1/instruments/{symbol}`；POST `/api/v1/market-data` | `get_instrument_detail`、`get_market_data` |
 | POST | `/api/v1/risk/pause`、`/api/v1/risk/resume`；GET `/api/v1/risk` | `pause`、`resume`、`risk_status` |
-| GET | `/api/v1/agents`、`/api/v1/health`、`/metrics` | `agents_status`、`health`、`metrics_snapshot` |
+| GET | `/api/v1/agents`、`/api/v1/health`、`/api/v1/metrics?window=&origin=&only=` | `agents_status`、`health`、`metrics_view` |
 
 * REST 请求体中的价格/金额接受十进制字符串（如 `"10.23"`）或 `*_e4` 整数；响应只输出 `*_e4`。
 
@@ -3418,7 +3421,7 @@ Python 实现必须对这些向量逐字节（JSON 按字段集合与取值、ms
 ## 14. 可观测性（Phase 1）
 
 * **日志**：JSON 行（`ts_us, level, comp, event, account_id, agent_id, order_uid, client_order_id, broker_tag, seq, aseq …`）；订单全生命周期以 `order_uid` 串联；`logging.Filter` 屏蔽口令等敏感字段；Agent 侧 `QueueHandler` 异步落盘，M 线程不做文件 I/O。Gateway 侧脱敏为终态文本过滤器（`qmt_gateway/redaction.py`，D22）：敏感集合 = Agent `auth_token`、策略 `secret`、`proxy.secret` 及各策略派生密钥 `K` 的 hex/base64url 形式；先渲染 `msg % args`、异常堆栈与 `stack_info` 再替换为 `***` 并写回；`GatewayApp.start()` 无论 `logging.dir` 是否为空都挂到根 logger、`qmt_gateway` 与 `qmt_gateway.*` 子 logger 的全部 handler 及 `logging.lastResort`，`stop()` 末步逐对移除；两个进程入口在配置加载后另装进程级过滤器，Web 入口在 uvicorn 配置日志后调用 `refresh_log_redaction()` 覆盖后加的 handler；JSON 格式器只输出固定字段（含脱敏后的 `exc`/`stack`）；`AlertSink` 保存前递归脱敏 `msg`/`data`。
-* **指标**：`GatewayService.metrics_snapshot()` 返回扁平字典（Prometheus 文本端点属〔P2+〕管理面）：`order_latency_us{stage}`（入口→提交→写链路→dispatched→broker_ack 直方图摘要）、`orders_total{state}`、`agent_link_hi_backlog_bytes`、`quotes_coalesced_total`、`lo_evicted_total`、`rpc_timeouts_total{method}`、`agent_gil_lag_ms`、`agent_retx_len`、`recon_runs_total{trigger,result}`、`recon_changed_items`、`unknown_orders`、`sqlite_commit_us`、`conn_rejected_total{reason}`。
+* **指标**：进程内注册表（`telemetry.py`、`core/metrics_hub.py`）记录 Agent RPC、订单与撤单、北向请求与闸门、行情、事件循环和主库提交；经 `GatewayService.metrics_view()` 与 `GET /api/v1/metrics` 读取 `1m`/`5m`/`15m`/`day` 窗口（缺省只含真实调用，不含探测来源 `diag`；`shared_names` 列出无法区分来源的指标）。响应中的 `attention` 是当前状态：结果不明的订单与未获柜台确认的订单，读不到时 `available=false`。每分钟另写一行 `METRICS {…}` 摘要日志（`metrics.summary_log_s=0` 关闭）。
 * **告警目录**：`AGENT_OFFLINE, AGENT_DEGRADED, AGENT_DUPLICATE, AGENT_FLAPPING, AGENT_LINK_CHURN, DISPATCH_SLOW, GIL_LAG, RETX_OVERFLOW, ASEQ_GAP, RECON_FAILED, EOD_RECON_SKIPPED_OFFLINE, ORDER_UNKNOWN, ORDER_RESURRECTED, TAG_CONFLICT, REMARK_TRUNCATED, REMARK_NOT_ECHOED, ROUTING_UNRESOLVED, STATE_CONFLICT, UNKNOWN_BROKER_STATUS, OVERFILL, CANCEL_REJECTED, ORPHAN_TRADE_EOD, SLOW_CONSUMER_KICKED, AUTH_FAIL_BAN, SAFE_MODE, QUOTE_SOURCE_FAILOVER, CREDIT_DEBTS_DEGRADED`（后者由 Agent 发出：两融负债走旧 `COMPACT` 回退、字段漂移、资金报负债而合约为空、保留融资合约违反「合约 = 已还 + 未还」恒等式（金额/息费，容差 0.015 元）、或合约年利率越出 `[0, 1]`，`data.reason` 依次为 `legacy_compact`/`shape_drift`/`empty_with_debt`/`identity_mismatch`/`rate_out_of_range`，每运行时实例每原因一次，只含计数与来源名）。投递：日志 + 内存环形缓冲（经 `health().recent_alerts` 读取）；Workbench TopBar 告警中心按 `level` 着色（CRITICAL/ERROR→danger，WARNING→warn，其它→muted），浏览器本地按 `db_uuid` 记录已读水位（开窗与关窗时推进至最新；水位超前于 `server_us` 视为失效自愈）。
 * **Phase 1A Agent 隔离指标**：`sys.info` 返回 `foreign_account_events`、`stale_hook_drops`、`after_init_seen`、`accounts_claimed`（本实例当前认领数量）及 `abi`（1）。实例组件日志写入各自的日志与内存环，包级日志由进程当前日志所有者接收一次，交接后仍脱敏。
 * **Phase 1A Agent 告警**：`ACCOUNT_CLAIM_CONFLICT`（CRITICAL，拒启新 Agent，已有占用者接收告警）、`BUNDLE_SKEW`（INFO，检测同进程不同包 SHA）、`DUPLICATE_LOCAL_AGENT_ID`（WARNING，同 ID 的存活旧实例与新实例使用不同 ContextInfo，后来者接管）。

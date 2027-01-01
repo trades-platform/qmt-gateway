@@ -74,6 +74,7 @@ from qmt_gateway.core.event_bus import (
     StoredEvent,
     StreamMarker,
 )
+from qmt_gateway.core.metrics_hub import AttentionOnlyView, MetricsView
 from qmt_gateway.core.metrics_hub import MetricsHub as MetricsHub
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
@@ -4351,58 +4352,9 @@ class GatewayService:
             recent_alerts=self._app.alerts.recent(100),
         )
 
-    def metrics_snapshot(self) -> dict[str, float]:
-        m: dict[str, float] = {}
-        # Orders by state
-        state_counts: dict[str, int] = {}
-        for o in self._app.oms.orders.values():
-            st = o.state.value
-            state_counts[st] = state_counts.get(st, 0) + 1
-        for st, cnt in state_counts.items():
-            m[f"orders_total{{state={st}}}"] = float(cnt)
-        m["unknown_orders"] = float(state_counts.get(OrderState.UNKNOWN.value, 0))
-
-        # SQLite commit latency
-        commits = self._app.db.commit_durations_us
-        if commits:
-            s_c = sorted(commits)
-            m["sqlite_commit_us_p50"] = float(s_c[len(s_c) // 2])
-            m["sqlite_commit_us_p99"] = float(s_c[min(len(s_c) - 1, int(len(s_c) * 0.99))])
-        else:
-            m["sqlite_commit_us_p50"] = 0.0
-            m["sqlite_commit_us_p99"] = 0.0
-
-        # Place latency
-        plats = self._app.oms.place_latency_us
-        if plats:
-            s_p = sorted(plats)
-            m["order_latency_us_p50"] = float(s_p[len(s_p) // 2])
-            m["order_latency_us_p99"] = float(s_p[min(len(s_p) - 1, int(len(s_p) * 0.99))])
-
-        # Agent link & transport metrics
-        hi_backlog = 0
-        coalesced = 0
-        lo_evicted = 0
-        for aid in self._app.config.agents:
-            link = self._app.agents.current_link(aid)
-            if link is not None:
-                st_s = link.session.stats()
-                hi_backlog += st_s.hi_backlog_bytes
-                coalesced += st_s.coalesced_total
-                lo_evicted += st_s.lo_evicted_total
-                if link.latest_hb is not None:
-                    m[f"agent_gil_lag_ms{{agent_id={aid}}}"] = float(link.latest_hb.gil_lag_p99_ms)
-                    m[f"agent_retx_len{{agent_id={aid}}}"] = float(link.latest_hb.retx_len)
-                for meth, tcnt in link.rpc.timeouts_by_method.items():
-                    key = f"rpc_timeouts_total{{method={meth}}}"
-                    m[key] = m.get(key, 0.0) + float(tcnt)
-
-        m["agent_link_hi_backlog_bytes"] = float(hi_backlog)
-        m["quotes_coalesced_total"] = float(coalesced)
-        m["lo_evicted_total"] = float(lo_evicted)
-        m["recon_changed_items"] = float(self._app.reconciler.last_changed_items)
-        for (trig, res), cnt in self._app.reconciler.runs_total.items():
-            m[f"recon_runs_total{{trigger={trig},result={res}}}"] = float(cnt)
-        for reason, cnt in self._app.limiter.rejected_counts.items():
-            m[f"conn_rejected_total{{reason={reason}}}"] = float(cnt)
-        return m
+    def metrics_view(
+        self, *, window: str = "5m", origin: str = "real", only: str | None = None
+    ) -> MetricsView | AttentionOnlyView:
+        """Live metrics of one window (``origin``: real | diag | all), or with ``only="attention"`` just the orders
+        that need attention now."""
+        return self._app.metrics.metrics_view(window, origin, only)

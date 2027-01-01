@@ -40,7 +40,7 @@ def rpc_origin(strategy_id: str) -> str | None:
     return "diag" if is_diag_strategy(strategy_id) else None
 
 
-def _order_origin(strategy_id: str) -> str:
+def order_origin(strategy_id: str) -> str:
     return "diag" if is_diag_strategy(strategy_id) else "strategy"
 
 
@@ -89,6 +89,9 @@ class OrderMetrics:
         # Orders and cancels dispatched by this process only; restored orders have no start time.
         self.place_marks: dict[int, PlaceMark] = {}
         self.cancel_tracks: dict[int, CancelTrack] = {}
+        # Open orders the broker has reported without an order id. ``Order.broker_status`` does not tell: a report
+        # that changes nothing visible, such as 48 for an order already SUBMITTED, is not stored.
+        self.broker_seen: set[int] = set()
 
         accounts = frozenset(account_keys.values())
         self._submit = registry.counter(
@@ -144,7 +147,7 @@ class OrderMetrics:
             if not state.is_terminal
         }
         for order in self._open_orders():
-            counts[(_order_origin(order.strategy_id), order.state.value)] += 1
+            counts[(order_origin(order.strategy_id), order.state.value)] += 1
         for (origin, state_value), n in counts.items():
             out.set("orders_open", n, origin=origin, state=state_value)
 
@@ -152,7 +155,7 @@ class OrderMetrics:
 
     @_guarded
     def submitted(self, strategy_id: str, order: OrderSnapshot, *, duplicate: bool, since_mono: float) -> None:
-        origin = _order_origin(strategy_id)
+        origin = order_origin(strategy_id)
         if duplicate:
             self._submit.inc(origin, "dup", "DUPLICATE")
         elif order.state is OrderState.REJECTED:
@@ -163,18 +166,18 @@ class OrderMetrics:
 
     @_guarded
     def refused(self, strategy_id: str, exc: Exception) -> None:
-        self._submit.inc(_order_origin(strategy_id), "refused", _error_code(exc))
+        self._submit.inc(order_origin(strategy_id), "refused", _error_code(exc))
 
     @_guarded
     def cancel_submitted(self, strategy_id: str, source: str, state: CancelState, *, duplicate: bool) -> None:
-        self._cancel_submit.inc(_order_origin(strategy_id), source, "DUPLICATE" if duplicate else state.value)
+        self._cancel_submit.inc(order_origin(strategy_id), source, "DUPLICATE" if duplicate else state.value)
 
     @_guarded
     def cancel_refused(self, strategy_id: str | None, source: str, exc: Exception) -> None:
         if strategy_id is None:  # no such order: only the caller tells probes and strategies apart
             origin = "diag" if current_origin() == "diag" else "strategy"
         else:
-            origin = _order_origin(strategy_id)
+            origin = order_origin(strategy_id)
         self._cancel_submit.inc(origin, source, _error_code(exc))
 
     # ---- dispatching and replies
@@ -190,7 +193,7 @@ class OrderMetrics:
     @_guarded
     def uncertain(self, order: Order | None, reason: str) -> None:
         if order is not None:
-            self._uncertain.inc(self._account(order), _order_origin(order.strategy_id), reason)
+            self._uncertain.inc(self._account(order), order_origin(order.strategy_id), reason)
 
     @_guarded
     def cancel_dispatched(self, order_uid: int, cancel_uid: int) -> None:
@@ -209,23 +212,28 @@ class OrderMetrics:
     @_guarded
     def cancel_acked(self, order: Order | None, result: str) -> None:
         if order is not None:
-            self._cancel_ack.inc(self._account(order), _order_origin(order.strategy_id), result)
+            self._cancel_ack.inc(self._account(order), order_origin(order.strategy_id), result)
+
+    @_guarded
+    def reported_without_id(self, order: Order) -> None:
+        if not order.is_terminal:
+            self.broker_seen.add(order.order_uid)
 
     # ---- committed order changes
 
     @_guarded
     def rejected_on_entry(self, order: Order) -> None:
-        self._final.inc(_order_origin(order.strategy_id), order.state.value, order.state_source.value)
+        self._final.inc(order_origin(order.strategy_id), order.state.value, order.state_source.value)
 
     @_guarded
     def trade_repaired(self, order: Order, trigger: str | None) -> None:
-        self._repair.inc(self._account(order), _order_origin(order.strategy_id), trigger or "", "trade")
+        self._repair.inc(self._account(order), order_origin(order.strategy_id), trigger or "", "trade")
 
     @_guarded
     def order_committed(self, old: Order, new: Order, *, source: str | None, trigger: str | None) -> None:
         """``source`` is CALLBACK or RECON for broker observations, None for the gateway's own changes."""
         uid = new.order_uid
-        origin = _order_origin(new.strategy_id)
+        origin = order_origin(new.strategy_id)
         account = self._account(new)
         if (
             source == "CALLBACK"
@@ -242,6 +250,7 @@ class OrderMetrics:
             self._repair.inc(account, origin, trigger or "", "order")
         if not new.is_terminal:
             return
+        self.broker_seen.discard(uid)
         self.place_marks.pop(uid, None)
         track = self.cancel_tracks.pop(uid, None)
         if old.is_terminal:

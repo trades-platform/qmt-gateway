@@ -312,5 +312,9 @@ class Registry:
             histograms={key: tuple(cell) for key, cell in self._histograms.items()},
         )
 
+    def shared_names(self) -> set[str]:
+        """Counters and histograms without an origin: real traffic and probes cannot be told apart in them."""
+        return {name for name, metric in self._metrics.items() if "origin" not in metric.labels}
+
     def labels_of(self, key: SeriesKey) -> dict[str, str]:
         return dict(zip(self._metrics[key[0]].labels, key[1]))

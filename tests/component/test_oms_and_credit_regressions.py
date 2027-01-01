@@ -27,6 +27,7 @@ from qmt_gateway.constants import (
 from qmt_gateway.core.account_cache import broker_account_to_domain, broker_debt_to_domain
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.metrics_hub import safe_account_keys
+from qmt_gateway.core.order_watch import AttentionView
 from qmt_gateway.core.risk import ZERO_CONTRIB, RiskContrib, order_risk_contrib
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, CancelState, OrderBiz, OrderState, StateSource
@@ -752,12 +753,20 @@ class _MetricsEnv:
         await _wait_until(lambda: self.app.oms.orders[uid].state is OrderState.SUBMITTED)
         return res.order
 
-    def report(self, order: Any, status: int, *, source: str = "CALLBACK", trigger: str | None = None) -> None:
+    def report(
+        self,
+        order: Any,
+        status: int,
+        *,
+        source: str = "CALLBACK",
+        trigger: str | None = None,
+        sysid: str | None = None,
+    ) -> None:
         self.seq += 1
         dto = BrokerOrderDTO(
             broker_account_id="8880001",
             account_type="STOCK",
-            order_sys_id=f"SYS{order.order_uid}",
+            order_sys_id=f"SYS{order.order_uid}" if sysid is None else sysid,
             exchange="SH",
             symbol="600000.SH",
             status=status,
@@ -941,6 +950,74 @@ async def test_cancel_latency_is_recorded_only_when_one_cancel_can_be_credited(t
         await env.svc.stop()
 
 
+async def test_attention_tells_unconfirmed_orders_from_accepted_ones_and_follows_them_to_unknown(
+    tmp_path: Path,
+) -> None:
+    env, cli = await _metrics_env(tmp_path / "attention.db")
+    oms, watch, hub = env.app.oms, env.app.order_watch, env.svc.telemetry
+
+    def attention(advance_s: float = 0.0) -> AttentionView:
+        env.clock.advance(advance_s)
+        watch.tick()
+        return env.svc.metrics_view(only="attention").attention
+
+    def to_unknown(uid: int) -> None:
+        old = oms.orders[uid]
+        new = old.evolve()
+        new.set_state(OrderState.UNKNOWN, StateSource.GATEWAY, now_us=env.clock.now_us())
+        new.version = old.version + 1
+        with UnitOfWork(env.app.db) as uow:
+            oms._commit_order_change(uow, old, new)
+
+    try:
+        before = env.svc.metrics_view(only="attention").attention
+        assert (before.available, before.unknown.count, before.unconfirmed.no_evidence) == (False, None, None)
+
+        silent, auction, done, restored = [await env.place(f"c{i}") for i in range(4)]
+        probe = await env.place("c4", strategy="wb_probe")
+        env.report(done, 50)
+        env.report(auction, 48, sysid="")  # known to the broker, which has not numbered it yet
+        del oms.metrics.place_marks[restored.order_uid]
+        a = attention(9).unconfirmed
+        assert (a.no_evidence, a.over_threshold, a.pending_sysid, a.inherited) == (3, 0, 1, 1)
+        assert (a.oldest_no_evidence_ms, a.oldest_pending_sysid_ms) == (9_000, 9_000)
+        a = attention(1).unconfirmed
+        assert (a.threshold_ms, a.over_threshold, a.pending_sysid) == (10_000, 3, 1)
+        assert [(g.account, g.strategy, g.origin, g.over_threshold) for g in a.groups] == [
+            ("htsc_stock_01", "s1", "strategy", 2),
+            ("htsc_stock_01", "wb_probe", "diag", 1),
+        ]
+
+        # The same order, first overdue and then unknown, is one that got worse; the other was never overdue.
+        to_unknown(silent.order_uid)
+        to_unknown(auction.order_uid)
+        now = attention(1)
+        assert (now.unknown.count, now.unknown.oldest_age_ms, now.unconfirmed.no_evidence) == (2, 11_000, 2)
+        assert [g.escalated_from_timeout for g in now.unknown.groups] == [1]
+        assert now.as_of_us == env.clock.now_us()
+        gauges = {(n, *(v for _k, v in labels)): x for (n, labels), x in hub.registry.collect().items()}
+        assert gauges[("orders_unresolved", "unknown", "strategy")] == 2
+        assert gauges[("orders_unconfirmed", "no_evidence", "diag")] == 1
+
+        # Neither a failing nor a stalled scan may look like "nothing is wrong".
+        for o in (silent, auction, restored, probe):
+            env.report(o, 54)
+        assert oms.metrics.broker_seen == set()
+        assert attention(1).unknown.count == 0
+        env.clock.advance(6)
+        stale = env.svc.metrics_view(only="attention").attention
+        assert (stale.available, stale.unknown.count, stale.as_of_us) == (False, None, env.clock.now_us() - 6_000_000)
+        assert attention().available is True
+        watch._open_orders = lambda: 1 / 0  # type: ignore[assignment,return-value]
+        assert attention(1).available is False
+        assert ("orders_unresolved", "unknown", "strategy") not in {
+            (n, *(v for _k, v in labels)) for n, labels in hub.registry.collect()
+        }
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
 async def test_failing_metrics_never_disturb_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env, cli = await _metrics_env(tmp_path / "broken.db")
 
@@ -948,7 +1025,7 @@ async def test_failing_metrics_never_disturb_orders(tmp_path: Path, monkeypatch:
         raise RuntimeError("metrics bug")
 
     try:
-        for target in ("_order_origin", "_error_code"):
+        for target in ("order_origin", "_error_code"):
             monkeypatch.setattr(f"qmt_gateway.core.order_metrics.{target}", broken)
         order = await env.place("c1")
         env.report(order, 50)

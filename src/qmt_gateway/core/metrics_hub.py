@@ -19,14 +19,18 @@ import hashlib
 import hmac
 import logging
 import re
-from typing import Final, Literal
+from typing import Final, Literal, cast, get_args
 
 import msgspec
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import MetricsConfig
+from qmt_gateway.constants import E_INVALID_PARAM, E_NOT_FOUND
 from qmt_gateway.core.alerts import AlertRecord, AlertSink
+from qmt_gateway.core.metrics_summary import build_summary
+from qmt_gateway.core.order_watch import AttentionView
 from qmt_gateway.domain.accounts import AccountRef
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.telemetry import (
     COUNT_SLOT,
     HISTOGRAM_SLOTS,
@@ -41,8 +45,10 @@ from qmt_gateway.telemetry import (
 )
 
 log = logging.getLogger("qmt_gateway.core.metrics_hub")
+summary_log = logging.getLogger("qmt_gateway.metrics")
 
 Window = Literal["1m", "5m", "15m", "day"]
+OriginFilter = Literal["real", "diag", "all"]
 
 _MINUTE_US: Final = 60_000_000
 _SNAPSHOT_INTERVAL_US: Final = 10_000_000
@@ -52,6 +58,7 @@ _CLOCK_STEP_US: Final = 2_000_000
 _WINDOW_US: Final[Mapping[str, int]] = {"1m": _MINUTE_US, "5m": 5 * _MINUTE_US, "15m": 15 * _MINUTE_US}
 _ALERT_CODE_RE: Final = re.compile(r"[A-Z][A-Z0-9_]{2,47}")
 _MAX_ALERT_CODES: Final = 200
+_VIEW_CACHE_US: Final = 1_000_000
 _ZERO_HISTOGRAM: Final = (0,) * HISTOGRAM_SLOTS
 
 # Batch flags. Any of the last three means the interval cannot be trusted to match its events exactly.
@@ -122,6 +129,58 @@ class WindowView(msgspec.Struct, frozen=True):
     histograms: list[HistogramView]
 
 
+class StoreView(msgspec.Struct, frozen=True):
+    """State of the metrics database. There is none yet: history starts with this process."""
+
+    state: str
+    reason: str | None
+    last_ok_us: int | None
+    pending: int
+    dropped_batches: int
+    failed_batches: int
+    skipped_batches: int
+    oldest_us: int | None
+    live_bytes: int | None
+    max_bytes: int
+    retention_days: int
+
+
+class AttentionOnlyView(msgspec.Struct, frozen=True):
+    server_us: int
+    started_us: int
+    boot_id: int | None
+    attention: AttentionView
+    store: StoreView
+    schema: int = 1
+
+
+class MetricsView(msgspec.Struct, frozen=True):
+    server_us: int
+    started_us: int
+    boot_id: int | None  # assigned by the metrics database
+    window: Window
+    window_ms: int
+    covered_ms: int
+    uncovered_ms: int
+    partial: bool
+    partial_reasons: list[str]
+    origin: OriginFilter
+    shared_names: list[str]  # without an origin: not filtered, and not to be read as real calls
+    accounts: dict[str, str]  # account key -> alias
+    counters: list[CounterView]
+    gauges: list[GaugeView]
+    histograms: list[HistogramView]
+    dropped_series: int  # writes that ended in an overflow series since start
+    attention: AttentionView
+    store: StoreView
+    schema: int = 1
+
+
+def _keeps(labels: Mapping[str, str], origin: OriginFilter) -> bool:
+    value = labels.get("origin")
+    return value is None or origin == "all" or (value == "diag") is (origin == "diag")
+
+
 def safe_account_keys(accounts: Iterable[AccountRef], secret: str) -> dict[str, str]:
     """Label value of each account alias.
 
@@ -167,9 +226,14 @@ class MetricsHub:
         *,
         clock: Clock,
         on_batch: Callable[[Batch], None] | None = None,
+        agents: Iterable[str] = (),
     ) -> None:
         self.registry = Registry(enabled=config.enabled)
         self.account_keys: dict[str, str] = {}  # account alias -> label value; set once the database is open
+        self.attention_source: Callable[[], AttentionView] | None = None
+        self._config = config
+        self._agents = tuple(agents)
+        self._view_cache: dict[tuple[Window, OriginFilter], tuple[int, WindowView]] = {}
         self._clock = clock
         self._on_batch = on_batch
         now_us = clock.now_us()
@@ -188,6 +252,9 @@ class MetricsHub:
         # Both clocks as of the last cut; their later disagreement reveals a wall-clock step.
         self._cut_wall_us = now_us
         self._cut_mono_us = mono_us
+
+        self._summary_from: tuple[int, Totals] = (now_us, totals)
+        self._summary_to: tuple[int, Totals] | None = None
 
         self._day = self._local_date(now_us)
         self._day_base = totals
@@ -224,6 +291,32 @@ class MetricsHub:
             # Not on a fixed grid: intervals of at least 10 s keep the full ring at least 15 minutes long.
             self._next_snapshot_us = mono_us + _SNAPSHOT_INTERVAL_US
             self._take_snapshot(mono_us)
+        if self._summary_to is not None:
+            self._log_summary(self._summary_to)
+
+    def _log_summary(self, end: tuple[int, Totals]) -> None:
+        self._summary_to = None
+        (start_us, base), (end_us, totals) = self._summary_from, end
+        period_s = self._config.summary_log_s
+        # Up to a minute means one line per minute cut, also after the first, shorter minute.
+        if period_s == 0 or (period_s > 60 and end_us - start_us < period_s * 1_000_000):
+            return
+        self._summary_from = end
+        try:
+            line = build_summary(
+                self.registry,
+                _counter_deltas(totals, base),
+                _histogram_deltas(totals, base),
+                self._ring[-1].gauges,
+                seconds=max(1, round((end_us - start_us) / 1_000_000)),
+                agents=self._agents,
+                store=self._store_view().state,
+            )
+        except Exception:
+            self.registry.drop("exception")
+            log.exception("metrics summary failed")
+            return
+        summary_log.info("METRICS %s", line)
 
     def _take_snapshot(self, mono_us: int) -> None:
         gauges = self.registry.collect()
@@ -284,6 +377,8 @@ class MetricsHub:
         if self._seq == 1 and end_us - start_us < _MINUTE_US:
             flags |= EDGE
         self._roll_day(end_us, totals, late=bool(flags & LATE_CUT))
+        # Written by the next tick: this may run inside a record call, in the middle of placing an order.
+        self._summary_to = (end_us, totals)
         if self._on_batch is None:
             return
         batch = Batch(
@@ -366,6 +461,70 @@ class MetricsHub:
             ],
             histograms=[self._histogram_view(key, cell) for key, cell in sorted(_histogram_deltas(now, base))],
         )
+
+    def metrics_view(
+        self, window: str = "5m", origin: str = "real", only: str | None = None
+    ) -> MetricsView | AttentionOnlyView:
+        """Body of ``GET /api/v1/metrics``. Windows are reused for 1 s; ``attention`` is always current."""
+        if not self.registry.enabled:
+            raise GatewayError(E_NOT_FOUND, "metrics are disabled")
+        for name, value, allowed in (
+            ("window", window, get_args(Window)),
+            ("origin", origin, get_args(OriginFilter)),
+            ("only", only, (None, "attention")),
+        ):
+            if value not in allowed:
+                raise GatewayError(E_INVALID_PARAM, f"invalid {name}", data={"field": name})
+        server_us = self._clock.now_us()
+        if only is not None:
+            return AttentionOnlyView(server_us, self.started_us, None, self._attention(), self._store_view())
+        flt = cast(OriginFilter, origin)
+        view = self._cached_window(cast(Window, window), flt)
+        shared = self.registry.shared_names() | {g.name for g in view.gauges if "origin" not in g.labels}
+        return MetricsView(
+            server_us=server_us,
+            started_us=self.started_us,
+            boot_id=None,
+            window=view.window,
+            window_ms=view.window_ms,
+            covered_ms=view.covered_ms,
+            uncovered_ms=view.uncovered_ms,
+            partial=view.partial,
+            partial_reasons=view.partial_reasons,
+            origin=flt,
+            shared_names=sorted(shared),
+            accounts={key: alias for alias, key in self.account_keys.items()},
+            counters=view.counters,
+            gauges=view.gauges,
+            histograms=view.histograms,
+            dropped_series=self.registry.totals().counters[(self.registry.dropped.name, ("series_cap",))],
+            attention=self._attention(),
+            store=self._store_view(),
+        )
+
+    def _cached_window(self, window: Window, origin: OriginFilter) -> WindowView:
+        mono_us = self._mono_us()
+        cached = self._view_cache.get((window, origin))
+        if cached is not None and 0 <= mono_us - cached[0] < _VIEW_CACHE_US:
+            return cached[1]
+        full = self.window_view(window)
+        view = msgspec.structs.replace(
+            full,
+            counters=[c for c in full.counters if _keeps(c.labels, origin)],
+            gauges=[g for g in full.gauges if _keeps(g.labels, origin)],
+            histograms=[h for h in full.histograms if _keeps(h.labels, origin)],
+        )
+        self._view_cache[(window, origin)] = (mono_us, view)
+        return view
+
+    def _attention(self) -> AttentionView:
+        if self.attention_source is None:
+            raise RuntimeError("no attention source")
+        return self.attention_source()
+
+    def _store_view(self) -> StoreView:
+        store = self._config.store
+        return StoreView("disabled", None, None, 0, 0, 0, 0, None, None, store.max_bytes, store.retention_days)
 
     def _histogram_view(self, key: SeriesKey, cell: tuple[int, ...]) -> HistogramView:
         buckets = list(cell[:N_BUCKETS])
