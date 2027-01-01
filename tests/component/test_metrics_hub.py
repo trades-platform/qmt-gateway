@@ -6,6 +6,9 @@ import asyncio
 from datetime import datetime
 import json
 from pathlib import Path
+import re
+import sqlite3
+import threading
 from typing import Any
 
 import pytest
@@ -13,10 +16,13 @@ import pytest
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import MetricsConfig, load_config_text
 from qmt_gateway.core.alerts import AlertSink
+from qmt_gateway.core.metrics_history import HistoryView, run_history
 from qmt_gateway.core.metrics_hub import CLOCK_STEP, EDGE, LATE_CUT, MULTI_MINUTE, Batch, MetricsHub
+from qmt_gateway.core.metrics_persist import MetricsPersistence
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import GatewayService
-from qmt_gateway.telemetry import Counter, GaugeWriter
+from qmt_gateway.storage.metrics_store import MetricsStore, StoreSettings, default_path
+from qmt_gateway.telemetry import BUCKETS_US, Counter, GaugeWriter
 from tests.helpers.metrics_kit import counts
 
 MINUTE_US = 60_000_000
@@ -237,3 +243,215 @@ async def test_gateway_ticker_drives_the_hub_and_disabled_metrics_record_nothing
             assert names >= {"depth", "events"} if enabled else not names
         finally:
             await svc.stop(grace_s=0.1)
+
+
+# ---- history in the metrics database
+
+
+class _Gateway:
+    """What ``GatewayApp`` does with the hub and its database, on a clock of its own."""
+
+    def __init__(self, root: Path, clock: FakeClock, *, db_uuid: str = "uuid-1") -> None:
+        self.clock = clock
+        self.hub = MetricsHub(MetricsConfig(), clock=clock)
+        self.calls = self.hub.registry.counter("calls", ("origin",), {})
+        self.lat = self.hub.registry.histogram("lat", ("origin",), {})
+        main = root / "gw.db"
+        main.touch()
+        self.store = MetricsStore(
+            StoreSettings(
+                path=default_path(main), main_path=main, backup_dir=None, reserved_name=re.compile("never"),
+                db_uuid=db_uuid, started_us=self.hub.started_us, tz_offset_min=480, buckets_us=BUCKETS_US,
+                max_bytes=64 << 20, min_free_bytes=0, resume_free_bytes=0,
+            )
+        )  # fmt: skip
+        self.persist = MetricsPersistence(
+            self.store, self.hub.registry, clock=clock,
+            retention_cutoff=self.hub.retention_cutoff, on_recovered=self.hub.on_recovered,
+        )  # fmt: skip
+        self.hub.attach_store(self.persist)
+
+    async def idle(self) -> None:
+        """Until the worker thread has nothing left to do."""
+        for _ in range(2000):
+            self.hub.tick()
+            if self.persist._job is None and not self.persist.pending:
+                return
+            await asyncio.sleep(0.002)
+        raise AssertionError("the metrics worker never became idle")
+
+    def day(self) -> dict[str, int]:
+        return {c.labels["origin"]: c.delta for c in self.hub.window_view("day").counters if c.name == "calls"}
+
+    async def history(self, lo_s: int, hi_s: int, **kw: Any) -> HistoryView:
+        return await self.hub.metrics_history(name="calls", from_s=lo_s, to_s=hi_s, step="1m", **kw)
+
+
+async def test_day_continues_over_restarts_but_not_over_a_restored_database(tmp_path: Path) -> None:
+    clock = FakeClock()
+    _at(clock, 2, 10, 0)
+    first = _Gateway(tmp_path, clock)
+    first.hub.start()
+    assert first.hub.window_view("day").partial_reasons == ["recovering", "downtime"]
+    await first.idle()
+    first.calls.inc("strategy", n=5)
+    for us in [900] * 20:
+        first.lat.observe(us, "strategy")
+    _run(clock, first.hub, 90)
+    first.calls.inc("strategy", n=2)
+    await first.hub.stop()  # the unfinished minute is kept as well
+
+    clock.advance(600)
+    second = _Gateway(tmp_path, clock)
+    second.hub.start()
+    await second.idle()
+    second.calls.inc("strategy")
+    second.calls.inc("web")
+    second.lat.observe(900, "strategy")
+    assert second.day() == {"strategy": 8, "web": 1}
+    view = second.hub.window_view("day")
+    (lat,) = view.histograms[-1:]
+    assert (lat.name, lat.n, lat.sum_us, lat.p95) == ("lat", 21, 21 * 900, 1_000)
+    assert view.partial_reasons == ["downtime"] and view.covered_ms == 90_000
+    short = second.hub.window_view("5m")
+    assert {c.labels["origin"]: c.delta for c in short.counters if c.name == "calls"} == {"strategy": 1, "web": 1}
+    assert (second.persist.boot_id, second.persist.state) == (2, "ok")
+    await second.hub.stop()
+
+    clock.advance(60)
+    restored = _Gateway(tmp_path, clock, db_uuid="uuid-2")
+    restored.hub.start()
+    await restored.idle()
+    restored.calls.inc("strategy")
+    assert restored.day() == {"strategy": 1}
+    assert restored.hub.window_view("day").partial_reasons == ["downtime", "epoch_changed"]
+    await restored.hub.stop()
+
+
+async def test_totals_of_yesterday_arriving_after_midnight_are_dropped(tmp_path: Path) -> None:
+    clock = FakeClock()
+    _at(clock, 2, 23, 50)
+    first = _Gateway(tmp_path, clock)
+    first.hub.start()
+    await first.idle()
+    first.calls.inc("strategy", n=5)
+    clock.advance(1)
+    await first.hub.stop()
+
+    _at(clock, 2, 23, 59, 59.9)
+    second = _Gateway(tmp_path, clock)
+    second.hub.tick()
+    release = threading.Event()
+    read = second.store.day_totals
+    second.store.day_totals = lambda *a: (release.wait(5), read(*a))[1]  # type: ignore[method-assign]
+    second.hub.start()
+    while second.persist._job != "recover":
+        await asyncio.sleep(0.002)
+    clock.advance(1)
+    second.calls.inc("strategy")
+    release.set()
+    await second.idle()
+    assert second.day() == {"strategy": 1}
+    assert second.hub.window_view("day").partial_reasons == []
+    await second.hub.stop()
+
+
+async def test_a_failing_database_loses_batches_but_neither_memory_nor_live_values(tmp_path: Path) -> None:
+    clock = FakeClock()
+    gw = _Gateway(tmp_path, clock)
+    gw.hub.start()
+    await gw.idle()
+    attempts = []
+    write = gw.store._write
+
+    def broken(batch: Any) -> None:
+        attempts.append(batch.seq)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    gw.store._write = broken  # type: ignore[method-assign]
+    for _ in range(5):
+        gw.calls.inc("strategy")
+        _run(clock, gw.hub, 60)
+        while gw.persist.pending or gw.persist._job is not None:
+            clock.advance_ms(20)
+            gw.hub.tick()
+            await asyncio.sleep(0.002)
+    assert attempts == [seq for seq in range(1, 6) for _ in range(3)]
+    assert gw.persist.state == "backoff" and gw.persist.counts["failed"] == 5
+    lo = gw.hub.started_us // 1_000_000
+    assert (await gw.history(lo, lo + 60)).available is False
+
+    gw.store._write = write  # type: ignore[method-assign]
+    _run(clock, gw.hub, 300)
+    assert gw.persist.pending == 2 and gw.persist.counts["dropped"] >= 2, "only the newest two batches wait"
+    assert sum(c.delta for c in gw.hub.window_view("day").counters if c.name == "calls") == 5
+    clock.advance(400)
+    await gw.idle()
+    assert gw.persist.state == "ok" and gw.persist.counts["ok"] >= 2
+    view = await gw.history(lo, clock.now_us() // 1_000_000)
+    assert view.available and "lost_batch" not in {g.reason for g in view.gaps[1:-1]}
+    await gw.hub.stop()
+
+
+async def test_queries_wait_in_line_and_writes_go_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = FakeClock()
+    gw = _Gateway(tmp_path, clock)
+    gw.hub.start()
+    await gw.idle()
+    order: list[str] = []
+    release = threading.Event()
+
+    def slow(store: MetricsStore, q: Any) -> HistoryView:
+        order.append("read")
+        release.wait(5)
+        return run_history(store, q)
+
+    monkeypatch.setattr("qmt_gateway.core.metrics_persist.run_history", slow)
+    write = gw.store._write
+    gw.store._write = lambda b: (order.append("write"), write(b))[1]  # type: ignore[method-assign]
+    lo = clock.now_us() // 1_000_000
+    asks = [asyncio.create_task(gw.history(lo, lo + 60)) for _ in range(9)]
+    await asyncio.sleep(0.05)
+    with pytest.raises(GatewayError, match="E_BUSY"):
+        await gw.history(lo, lo + 60)
+    _run(clock, gw.hub, 61)
+    release.set()
+    views = await asyncio.gather(*asks)
+    assert all(v.available for v in views) and order == ["read", "write"] + ["read"] * 8
+    await gw.hub.stop()
+
+
+async def test_gateway_keeps_its_metrics_beside_the_database_and_out_of_the_way(tmp_path: Path) -> None:
+    def cfg(extra: str = "") -> Any:
+        return load_config_text(
+            f'node_id: "1"\ndatabase: {{path: "{(tmp_path / "main.sqlite").as_posix()}"}}\n'
+            'agent_listen: {endpoints: ["tcp://127.0.0.1:0"]}\n'
+            f"metrics: {{store: {{min_free_bytes: 0, resume_free_bytes: 0{extra}}}}}\n"
+        )
+
+    async def state(svc: GatewayService, want: str) -> None:
+        for _ in range(500):
+            if svc.metrics_view().store.state == want:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError(svc.metrics_view().store)
+
+    for n in (1, 2):
+        svc = await GatewayService.start(cfg())
+        await state(svc, "ok")
+        svc.telemetry.registry.counter("calls", ("origin",), {}).inc("web", n=n)
+        assert (await svc.stop(grace_s=0.1)).ok
+    assert (tmp_path / "main.sqlite.metrics.db").is_file()
+
+    # A foreign file in its place: no history, everything else as usual.
+    (tmp_path / "other.db").write_bytes(b"x" * 200)
+    svc = await GatewayService.start(cfg(f', path: "{(tmp_path / "other.db").as_posix()}"'))
+    for _ in range(500):
+        if svc.metrics_view().store.reason != "opening":
+            break
+        await asyncio.sleep(0.01)
+    store = svc.metrics_view().store
+    assert (store.state, store.reason, svc.health().ok) == ("disabled", "corrupt", True)
+    assert svc.telemetry.window_view("day").partial_reasons[0] == "no_store"
+    assert (await svc.stop(grace_s=0.1)).ok
+    assert (tmp_path / "other.db").read_bytes() == b"x" * 200

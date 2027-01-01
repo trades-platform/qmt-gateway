@@ -91,6 +91,25 @@ def test_worker_modules_never_use_the_trading_transaction() -> None:
 
 
 @pytest.mark.contract
+def test_metrics_store_cannot_reach_the_trading_database() -> None:
+    """A full or broken metrics file must never end in SAFE_MODE. From ``storage.db`` it may only use the file lock."""
+    tree = ast.parse((SRC_DIR / "storage" / "metrics_store.py").read_text(encoding="utf-8"))
+    used: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            used.update(a.name for a in node.names)
+            if isinstance(node, ast.ImportFrom) and node.module == "qmt_gateway.storage.db":
+                assert {a.name for a in node.names} <= {
+                    "DatabaseInUseError", "DbLifecycleLock", "acquire_db_lifecycle_lock", "canonical_db_path",
+                }  # fmt: skip
+    assert not used & {"UnitOfWork", "Database", "enter_safe_mode", "threading", "rename", "replace", "unlink"}
+
+
+@pytest.mark.contract
 def test_sta_04_core_runtime_boundaries() -> None:
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "xtquant" not in pyproject_text.lower(), "xtquant must not appear in pyproject.toml"

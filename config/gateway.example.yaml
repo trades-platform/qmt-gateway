@@ -97,6 +97,16 @@ logging: {dir: /var/log/qgw, level: INFO, json: true}   # strategy_log_root 缺�
 #   runs_retention_days: 30                # 1～365，运行历史保留天数
 #   env_allowlist: []                      # 允许传给服务的环境变量名，不得以 QGW_ 开头
 #   windows_job: required                  # required | best_effort
+# metrics:                                 # 运行指标（/api/v1/metrics）；整段可省略，缺省全部启用
+#   enabled: true                          # false：不采集，接口返回 404
+#   summary_log_s: 60                      # 摘要日志周期（秒），0 = 关闭
+#   store:                                 # 历史数据，存放在独立文件中，不进数据库备份
+#     enabled: true
+#     path: ""                             # 空 = <数据库文件>.metrics.db；不要放在网络盘上
+#     retention_days: 30                   # 1～90
+#     max_bytes: 536870912                 # 文件大小硬上限；调到小于现有文件会停写，不会删除数据
+#     min_free_bytes: 2147483648           # 磁盘剩余空间低于此值时暂停写入
+#     resume_free_bytes: 3221225472        # 高于此值后恢复
 northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
   # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
   listeners:
