@@ -326,7 +326,16 @@ TICK_STEPS = ("transports", "sessions", "heartbeats", "policy", "status", "limit
 POOLS = frozenset({"local", "remote"})
 KNOWN_CODES = frozenset(ERROR_CODE_NUMBERS) | frozenset(NB_ERROR_CODE_NUMBERS)
 METHOD_LABELS = frozenset(NB_METHODS) | {"_unknown"}
-CODE_LABELS = KNOWN_CODES | {"OK", "_other"}
+CODE_LABELS = KNOWN_CODES | {
+    "OK",
+    "_other",
+    "_closed",
+    "_duplicate",
+    "_flood",
+    "_partial",
+    "_rejected",
+    "_unsent",
+}
 # The D22 catalog: name -> ordered labels -> allowed values (``None`` = configured strategy ids).
 D22: dict[str, dict[str, frozenset[str] | None]] = {
     "nb_sessions_active": {"pool": POOLS},
@@ -383,6 +392,42 @@ TRANSPORT_COUNTERS = frozenset(
     }
 )
 _KEY_RE = re.compile(r"^(?P<name>[a-z0-9_]+)(?:\{(?P<labels>[^{}]+)\})?$")
+
+
+async def test_metrics_snapshot_keeps_the_catalog_keys_and_sums_over_origins(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path) as h:
+        cli = await h.connect(SID)
+        for _ in range(3):
+            assert (await cli.rpc("sys.ping")).e is None
+        await cli.rpc("no.such.method", {})
+        h.hub.metrics.observe_rpc("sys.ping", "OK", 40_000, origin="strategy", strategy=SID)
+        # Mistakes at a call site cost the label, not the session.
+        h.hub.metrics.inc("nb_auth_fail_total", reason="brand new")
+        h.hub.metrics.inc("nb_not_in_the_catalog")
+
+        snap = h.handle.metrics_snapshot()
+        assert snap["nb_rpc_total{method=sys.ping,code=OK}"] == 4
+        assert snap["nb_rpc_total{method=_unknown,code=E_METHOD_NOT_FOUND}"] == 1
+        assert snap["nb_rpc_latency_us_p50{method=sys.ping}"] == 100
+        assert snap["nb_rpc_latency_us_p99{method=sys.ping}"] == 50_000
+        assert snap.pop("nb_auth_fail_total{reason=_other}") == 1
+        for key in snap:
+            m = _KEY_RE.match(key)
+            assert m is not None, key
+            if m["name"] in TRANSPORT_COUNTERS:
+                continue
+            labels = dict(part.split("=") for part in m["labels"].split(",")) if m["labels"] else {}
+            allowed = D22[m["name"]]
+            assert list(labels) == list(allowed), key
+            for label, value in labels.items():
+                values = allowed[label]
+                assert value in (values if values is not None else {SID}), key
+
+        # The collected gauges hold the rest of the catalog, and stop with the hub.
+        names = {name for name, _labels in h.svc.telemetry.registry.collect()}
+        assert "nb_sessions_active" in names and not {n for n in names if n.startswith("nb_rpc_")}
+        await h.handle.stop(0.1)
+        assert not [n for n, _labels in h.svc.telemetry.registry.collect() if n.startswith("nb_")]
 
 
 # ============================================================================================== stop fence

@@ -19,7 +19,7 @@ import ipaddress
 import logging
 import random
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,6 +74,7 @@ from qmt_gateway.northbound.tlsops import NbTlsOps
 from qmt_gateway.protocol.codec import decode_envelope
 from qmt_gateway.protocol.errors import ProtocolError
 from qmt_gateway.service import GatewayService
+from qmt_gateway.telemetry import GaugeWriter
 from qmt_gateway.transport import registry
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.errors import ConfigError
@@ -335,6 +336,22 @@ def listener_options(
 ServerFactory = Callable[..., ServerTransport]
 
 
+class _PublishedStrategies(Collection[str]):
+    """Strategy ids of the configuration in force, which changes while the gateway runs."""
+
+    def __init__(self, generation: Callable[[], ConfigGeneration]) -> None:
+        self._generation = generation
+
+    def __contains__(self, sid: object) -> bool:
+        return sid in self._generation().published_strategies
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._generation().published_strategies)
+
+    def __len__(self) -> int:
+        return len(self._generation().published_strategies)
+
+
 class NorthboundHub:
     """Sessions, handshake, duplicate-session hand-off, heartbeats and ``tick()`` of the northbound layer."""
 
@@ -346,12 +363,12 @@ class NorthboundHub:
         self.cfg = cfg
         self.nb_cfg: NorthboundConfig = nb
         self.clock: Clock = clock or service.clock
-        self.metrics = NbMetrics()
         self._registry: StrategyRegistry | None = getattr(service, "strategy_registry", None)
         self._fallback_gen: ConfigGeneration | None = (
             None if self._registry is not None else ConfigGeneration.from_legacy_config(cfg)
         )
         self._workers: WorkerIdentities | None = getattr(service, "worker_identities", None)
+        self.metrics = NbMetrics(service.telemetry, _PublishedStrategies(self.strategy_generation))
         initial_pub = self.strategy_generation().published_strategies
         loaded_curve_sids = frozenset(sid for sid, st in initial_pub.items() if st.zmq_curve_public_keys)
         qc = nb.quote_channel
@@ -1095,6 +1112,7 @@ class NorthboundHub:
 
     async def stop(self, grace_s: float = 2.0) -> None:
         self.begin_shutdown()
+        self.service.telemetry.registry.remove_collector(self.collect_gauges)
         if self._registry is not None:
             self._registry.unsubscribe(self._on_generation_swap)
         if self._workers is not None:
@@ -1163,8 +1181,20 @@ class NorthboundHub:
     def sessions_status(self) -> list[NbSessionStatus]:
         return [s.status() for s in self._by_peer.values()]
 
+    def collect_gauges(self, out: GaugeWriter) -> None:
+        """Gate occupancy and everything of the D22 catalog except the request metrics."""
+        for gate in self.rpc.gates.values():
+            for state, n in (("in_use", gate.in_use), ("waiting", gate.waiting), ("capacity", gate.capacity)):
+                out.set("nb_gate_slots", n, gate=gate.name, state=state)
+        for key, value in self._with_live_values(self.metrics.values()).items():
+            name, _, rest = key.partition("{")
+            labels = dict(part.split("=", 1) for part in rest.rstrip("}").split(",")) if rest else {}
+            out.set(name, int(value), **labels)
+
     def metrics_snapshot(self) -> dict[str, float]:
-        out = self.metrics.snapshot()
+        return self._with_live_values(self.metrics.snapshot())
+
+    def _with_live_values(self, out: dict[str, float]) -> dict[str, float]:
         for pool, lim in self.pools.items():
             for reason, n in lim.rejected_counts.items():
                 key = metric_key("nb_conn_rejected_total", pool=pool, reason=reason)

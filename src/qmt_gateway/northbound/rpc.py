@@ -40,7 +40,7 @@ from qmt_gateway.core.oms import OrderQuery, TradeQuery
 from qmt_gateway.core.quotes import MarketDataQuery
 from qmt_gateway.service import TakeoverConfirmRequest, UnresolvedIntentItem
 from qmt_gateway.domain import nb_wire as w
-from qmt_gateway.domain.enums import AccountType
+from qmt_gateway.domain.enums import AccountType, OrderState
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import CreditAsset, DownloadJob
 from qmt_gateway.domain.symbols import normalize_symbol
@@ -49,7 +49,7 @@ from qmt_gateway.northbound.errors import body_from_exception, error_body
 from qmt_gateway.northbound.limits import SouthboundGate
 from qmt_gateway.protocol.codec import CODEC_JSON
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
-from qmt_gateway.telemetry import set_origin
+from qmt_gateway.telemetry import current_origin, set_origin
 
 if TYPE_CHECKING:
     from qmt_gateway.northbound.hub import NorthboundHub
@@ -401,6 +401,40 @@ def _finite(v: Any) -> Any:
     return v
 
 
+# Ends of a request that are not an error code sent to the client.
+CODE_CLOSED = "_closed"  # the task ended, or never began, without an answer
+CODE_UNSENT = "_unsent"  # the answer could not be queued
+CODE_FLOOD = "_flood"  # the session was closed instead of answering
+CODE_REJECTED = "_rejected"  # answered normally, but nothing of what was asked took effect
+CODE_PARTIAL = "_partial"
+CODE_DUPLICATE = "_duplicate"  # the earlier result of the same request
+
+
+@dataclass(slots=True)
+class _Request:
+    """One ``rpc_req`` for metrics; ``settled`` makes sure it is counted once."""
+
+    method: object  # as sent; the metrics map unknown names
+    strategy: str | None
+    origin: str
+    t0: float
+    settled: bool = False
+
+
+def _result_code(result: msgspec.Struct) -> str:
+    """``OK`` only for a result that really did something new."""
+    if isinstance(result, w.PlaceOrderResultDTO):
+        if result.duplicate:
+            return CODE_DUPLICATE
+        return CODE_REJECTED if result.order.state is OrderState.REJECTED else "OK"
+    if isinstance(result, w.CancelOrderResultDTO):
+        # Only a new cancel emits an ``ack``: no seq means a rapid resend or a repeated ``client_cancel_id``.
+        return CODE_DUPLICATE if result.ack_seq is None else "OK"
+    if isinstance(result, w.SubscribeQuotesResultDTO) and result.failed:
+        return CODE_PARTIAL if result.subscribed else CODE_REJECTED
+    return "OK"
+
+
 class NbRpcDispatcher:
     """Request path of ACTIVE sessions (design D11/D16/D17).
 
@@ -484,17 +518,17 @@ class NbRpcDispatcher:
             hub.close_bad_frame(s)  # duplicate in-flight id: any reply would be ambiguous
             return
         method = env.m
-        t0 = hub.clock.mono()
+        req = _Request(method, s.strategy_id, "diag" if method == "sys.ping" else "strategy", hub.clock.mono())
         if hub.stopping:
-            self.reply_error(s, rid, method, E_BUSY, {"reason": "stopping"}, t0=t0)
+            self.reply_error(s, rid, req, E_BUSY, {"reason": "stopping"})
             return
         spec = NB_METHODS.get(method) if isinstance(method, str) else None
         busy = self.admit(s, spec)
         if busy is not None:
-            self.reply_body(s, rid, method, busy, t0=t0)
+            self.reply_body(s, rid, req, busy)
             return
         if spec is None:
-            self.reply_error(s, rid, method, E_METHOD_NOT_FOUND, t0=t0)
+            self.reply_error(s, rid, req, E_METHOD_NOT_FOUND)
             return
         try:
             self.permit(s, spec)
@@ -502,11 +536,13 @@ class NbRpcDispatcher:
             self.validate(s, spec, params)
             self.authorize(s, spec, params)
         except GatewayError as exc:
-            self.reply_body(s, rid, spec.name, self.error_for(spec, exc), t0=t0)
+            self.reply_body(s, rid, req, self.error_for(spec, exc))
             return
         task = asyncio.get_running_loop().create_task(
-            self._run(s, rid, spec, params, t0), name=f"nb-rpc-{s.session_id}-{rid}"
+            self._run(s, rid, spec, params, req), name=f"nb-rpc-{s.session_id}-{rid}"
         )
+        # Not a ``finally`` in the coroutine: a task cancelled before its first step never enters it.
+        task.add_done_callback(lambda _t: self._settle(req, CODE_CLOSED))
         s.track_rpc(rid, task)
 
     # ------------------------------------------------------------------ checks (D11/D16/D17)
@@ -636,10 +672,13 @@ class NbRpcDispatcher:
         if cls is None:
             return await fn()
         gate = self.gates[cls]
+        waited_us = 0
         if not gate.try_acquire():
-            deadline = self.hub.clock.mono() + self.gate_timeout_s(spec)
-            if not await gate.acquire(deadline):
+            t0 = self.hub.clock.mono()
+            if not await gate.acquire(t0 + self.gate_timeout_s(spec)):
                 raise GatewayError(E_BUSY, "agent busy", data={"reason": "agent_busy"})
+            waited_us = round((self.hub.clock.mono() - t0) * 1_000_000)
+        self.hub.metrics.observe_gate_wait(cls, current_origin(), waited_us)
         # The permit is bound to the task's lifetime: released by its done callback, which asyncio runs even when
         # the task is cancelled before its first step (a coroutine ``finally`` would never run then).
         try:
@@ -682,65 +721,70 @@ class NbRpcDispatcher:
 
     # ------------------------------------------------------------------ replies
 
-    def reply_body(self, s: NbSession, rid: int, method: object, body: ErrorBody, *, t0: float | None = None) -> None:
+    def reply_body(self, s: NbSession, rid: int, req: _Request, body: ErrorBody) -> None:
         hub = self.hub
-        if body.code == E_BUSY and not s.limits.take_busy_reply():
-            hub.close_flood(s, "busy_replies")
+        if body.code == E_BUSY:
+            hub.metrics.observe_busy(req.origin, getattr(body.data, "reason", None))
+            if not s.limits.take_busy_reply():
+                self._settle(req, CODE_FLOOD)
+                hub.close_flood(s, "busy_replies")
+                return
+        if s.closed:
+            self._settle(req, CODE_UNSENT)
             return
-        self._observe(method, body.code, t0)
-        if not s.closed:
-            s.send(s.encode(MSG_RPC_RESP, id=rid, e=body))
-            if self.timing_probe is not None:
-                self.timing_probe(s, rid, "enqueued")
+        sent = s.send(s.encode(MSG_RPC_RESP, id=rid, e=body))
+        self._settle(req, body.code if sent else CODE_UNSENT)
+        if self.timing_probe is not None:
+            self.timing_probe(s, rid, "enqueued")
 
-    def reply_error(
-        self, s: NbSession, rid: int, method: object, code: str, data: Any = None, *, t0: float | None = None
-    ) -> None:
-        self.reply_body(s, rid, method, error_body(code, data), t0=t0)
+    def reply_error(self, s: NbSession, rid: int, req: _Request, code: str, data: Any = None) -> None:
+        self.reply_body(s, rid, req, error_body(code, data))
 
-    def _observe(self, method: object, code: str | None, t0: float | None) -> None:
+    def _settle(self, req: _Request, code: str) -> None:
+        """Count the request once, when it is certain what the client got."""
+        if req.settled:
+            return
+        req.settled = True
         hub = self.hub
-        lat = 0 if t0 is None else int((hub.clock.mono() - t0) * 1_000_000)
-        hub.metrics.observe_rpc(method if isinstance(method, str) else "", code, lat)
+        latency_us = round((hub.clock.mono() - req.t0) * 1_000_000)
+        hub.metrics.observe_rpc(req.method, code, latency_us, origin=req.origin, strategy=req.strategy)
 
-    async def _run(self, s: NbSession, rid: int, spec: NbMethodSpec, params: Any, t0: float) -> None:
-        set_origin("diag" if spec.name == "sys.ping" else "strategy")  # this task only
+    async def _run(self, s: NbSession, rid: int, spec: NbMethodSpec, params: Any, req: _Request) -> None:
+        set_origin(req.origin)  # this task only
         limits = s.limits
         if not limits.enter(spec.priority):
-            self.reply_error(s, rid, spec.name, E_BUSY, {"reason": "inflight"}, t0=t0)
+            self.reply_error(s, rid, req, E_BUSY, {"reason": "inflight"})
             return
         try:
-            await self._execute(s, rid, spec, params, t0)
+            await self._execute(s, rid, spec, params, req)
         finally:
             limits.leave(spec.priority)
 
-    async def _execute(self, s: NbSession, rid: int, spec: NbMethodSpec, params: Any, t0: float) -> None:
+    async def _execute(self, s: NbSession, rid: int, spec: NbMethodSpec, params: Any, req: _Request) -> None:
         try:
             result = await self._handlers[spec.name](s, params)
         except asyncio.CancelledError:
             raise
         except GatewayError as exc:
-            if not s.closed:
-                self.reply_body(s, rid, spec.name, self.error_for(spec, exc), t0=t0)
+            self.reply_body(s, rid, req, self.error_for(spec, exc))
             return
         except Exception:
             log.exception("northbound rpc %s failed", spec.name)
-            if not s.closed:
-                self.reply_body(s, rid, spec.name, error_body(E_INTERNAL), t0=t0)
+            self.reply_body(s, rid, req, error_body(E_INTERNAL))
             return
         if s.closed:
+            self._settle(req, CODE_UNSENT)
             return  # results of a closed session are discarded
         try:
             frame = self.encode_result(s, spec, rid, result)
         except GatewayError as exc:
-            self.reply_body(s, rid, spec.name, self.error_for(spec, exc), t0=t0)
+            self.reply_body(s, rid, req, self.error_for(spec, exc))
             return
         except Exception:
             log.exception("northbound rpc %s result encoding failed", spec.name)
-            self.reply_body(s, rid, spec.name, error_body(E_INTERNAL), t0=t0)
+            self.reply_body(s, rid, req, error_body(E_INTERNAL))
             return
-        self._observe(spec.name, None, t0)
-        s.send(frame)
+        self._settle(req, _result_code(result) if s.send(frame) else CODE_UNSENT)
         if self.timing_probe is not None:
             self.timing_probe(s, rid, "enqueued")
 

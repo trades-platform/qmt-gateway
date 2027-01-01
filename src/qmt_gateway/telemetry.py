@@ -11,7 +11,7 @@ from bisect import bisect_left
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import Context, ContextVar, Token, copy_context
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, TypeVar
 
 ORIGINS: Final = ("strategy", "web", "internal", "diag")
 OTHER: Final = "_other"
@@ -74,10 +74,10 @@ def bucket_bound(index: int) -> int:
     return BUCKETS_US[min(index, len(BUCKETS_US) - 1)]
 
 
-def percentile(buckets: Sequence[int], pct: int) -> int | None:
+def percentile(buckets: Sequence[int], pct: int, *, min_samples: int | None = None) -> int | None:
     """Upper bound of the bucket holding the ``pct`` rank, or None with too few samples (see ``MIN_SAMPLES``)."""
     n = sum(buckets)
-    if n < MIN_SAMPLES.get(pct, 1):
+    if n < max(1, MIN_SAMPLES.get(pct, 1) if min_samples is None else min_samples):
         return None
     rank = max(1, (n * pct + 99) // 100)
     seen = 0
@@ -213,8 +213,15 @@ class Histogram(_Metric):
             reg.drop("exception")
 
 
+_M = TypeVar("_M", bound=_Metric)
+
+
 class Registry:
-    """Owns every metric of one gateway instance. Each metric is registered once, by the component recording it."""
+    """Owns every metric of one gateway instance.
+
+    Registering a name again with the same kind and labels returns the existing metric: a component that is rebuilt
+    within the process continues its series.
+    """
 
     def __init__(
         self,
@@ -242,28 +249,41 @@ class Registry:
         ``allowed`` lists the accepted values of every label but ``origin``. The collections are consulted whenever
         a new label combination appears, so an owner may update a mutable one after a configuration change.
         """
-        self._check_new(name, labels, allowed)
-        metric = Counter(self, name, labels, allowed, self._counters, self._max_counter_series)
-        self._metrics[name] = metric
-        return metric
+        return self._register(Counter, name, labels, allowed, self._counters, self._max_counter_series)
 
     def histogram(self, name: str, labels: tuple[str, ...], allowed: Mapping[str, Collection[str]]) -> Histogram:
         """Register a histogram of durations in microseconds; see ``counter`` for ``allowed``."""
-        self._check_new(name, labels, allowed)
-        metric = Histogram(self, name, labels, allowed, self._histograms, self._max_histogram_series)
-        self._metrics[name] = metric
-        return metric
+        return self._register(Histogram, name, labels, allowed, self._histograms, self._max_histogram_series)
 
-    def _check_new(self, name: str, labels: tuple[str, ...], allowed: Mapping[str, Collection[str]]) -> None:
-        if name in self._metrics:
-            raise ValueError(f"metric {name} is already registered")
+    def _register(
+        self,
+        kind: type[_M],
+        name: str,
+        labels: tuple[str, ...],
+        allowed: Mapping[str, Collection[str]],
+        store: dict[SeriesKey, list[int]],
+        max_series: int,
+    ) -> _M:
         missing = [label for label in labels if label != "origin" and label not in allowed]
         if missing:
             raise ValueError(f"metric {name}: no allowed values for labels {missing}")
+        known = self._metrics.get(name)
+        if known is None:
+            metric = kind(self, name, labels, allowed, store, max_series)
+            self._metrics[name] = metric
+            return metric
+        if not isinstance(known, kind) or known.labels != labels:
+            raise ValueError(f"metric {name} is already registered with another kind or other labels")
+        known._allowed = allowed
+        return known
 
     def add_collector(self, fn: Callable[[GaugeWriter], None]) -> None:
         """Register a function that reports gauges; it is called once per sampling round (10 s)."""
         self._collectors.append(fn)
+
+    def remove_collector(self, fn: Callable[[GaugeWriter], None]) -> None:
+        if fn in self._collectors:
+            self._collectors.remove(fn)
 
     def drop(self, reason: str) -> None:
         self._drop_cells[reason][0] += 1

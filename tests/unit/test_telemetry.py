@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import pytest
+
 from qmt_gateway.telemetry import BUCKETS_US, N_BUCKETS, GaugeWriter, Registry, percentile
 
 
@@ -48,6 +50,19 @@ def test_unknown_labels_and_series_overflow_never_merge_origins() -> None:
     calls.inc("x", "bogus")
     assert _counters(reg, "calls") == {("_other", "web"): 1, ("y", "web"): 1, ("x", "internal"): 1}
     assert _counters(reg, "metrics_dropped_total") == {("exception",): 1}
+
+
+def test_a_rebuilt_component_continues_its_series() -> None:
+    reg = Registry()
+    reg.counter("calls", ("agent",), {"agent": {"x"}}).inc("x")
+    again = reg.counter("calls", ("agent",), {"agent": {"x", "y"}})
+    again.inc("x")
+    again.inc("y")
+    assert _counters(reg, "calls") == {("x",): 2, ("y",): 1}
+    with pytest.raises(ValueError, match="already registered"):
+        reg.counter("calls", ("method",), {"method": {"a"}})
+    with pytest.raises(ValueError, match="already registered"):
+        reg.histogram("calls", ("agent",), {"agent": {"x"}})
 
 
 def test_recording_and_collecting_never_raise() -> None:
