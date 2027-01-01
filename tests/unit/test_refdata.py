@@ -52,7 +52,7 @@ async def test_refdata_etf_zero_n_plus_1_divid_dr_none_and_bond_guard() -> None:
 
     rpc_calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def _fake_rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _fake_rpc(agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         rpc_calls.append((method, dict(params)))
         if method == "get_etf_iopv":
             items: dict[str, Any] = {}

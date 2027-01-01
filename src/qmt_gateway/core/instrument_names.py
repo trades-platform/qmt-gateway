@@ -19,6 +19,7 @@ from typing import Any
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.storage.db import Database
+from qmt_gateway.telemetry import internal_context
 
 log = logging.getLogger("qmt_gateway.core.instrument_names")
 
@@ -137,7 +138,9 @@ class InstrumentNames:
             elif row is None:
                 pending.append(sym)
         while self._queue and len(self._tasks) < min(_WORKERS, len(self._busy)):
-            t = asyncio.get_running_loop().create_task(self._drain(), name="instrument-names")
+            t = asyncio.get_running_loop().create_task(
+                self._drain(), name="instrument-names", context=internal_context()
+            )
             self._tasks.add(t)
             t.add_done_callback(self._tasks.discard)
         return names, pending

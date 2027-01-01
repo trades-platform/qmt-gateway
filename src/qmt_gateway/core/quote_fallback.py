@@ -36,6 +36,7 @@ from qmt_gateway.core.tickflow import (
 )
 from qmt_gateway.domain.models import QuoteSnapshot
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.telemetry import internal_context
 
 log = logging.getLogger("qmt_gateway.core.quote_fallback")
 
@@ -585,7 +586,7 @@ class FallbackQuoteController:
             )
         self._next_poll = now + self._poll_interval_s()
         self._poll_task = asyncio.get_running_loop().create_task(
-            self._poll(self._source, symbols, self._epoch), name="quote-fallback-poll"
+            self._poll(self._source, symbols, self._epoch), name="quote-fallback-poll", context=internal_context()
         )
 
     def _poll_interval_s(self) -> float:
@@ -663,7 +664,9 @@ class FallbackQuoteController:
                 log.exception("quote fallback supervision step failed")
                 self._verify_after = self._clock.mono() + VERIFY_COOLDOWN_S
 
-        self._task = asyncio.get_running_loop().create_task(guarded(), name="quote-fallback-supervise")
+        self._task = asyncio.get_running_loop().create_task(
+            guarded(), name="quote-fallback-supervise", context=internal_context()
+        )
 
     async def _pull(self, agent: str, symbols: list[str]) -> list[list[Any]] | None:
         try:

@@ -12,16 +12,21 @@ events of the new minute end up in the old batch. That batch is flagged ``LATE_C
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
+import hashlib
+import hmac
 import logging
+import re
 from typing import Final, Literal
 
 import msgspec
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.config import MetricsConfig
+from qmt_gateway.core.alerts import AlertRecord, AlertSink
+from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.telemetry import (
     COUNT_SLOT,
     HISTOGRAM_SLOTS,
@@ -45,6 +50,8 @@ _MAX_SNAPSHOTS: Final = 91  # 90 intervals cover the longest short window
 _ARM_BEFORE_US: Final = 300_000
 _CLOCK_STEP_US: Final = 2_000_000
 _WINDOW_US: Final[Mapping[str, int]] = {"1m": _MINUTE_US, "5m": 5 * _MINUTE_US, "15m": 15 * _MINUTE_US}
+_ALERT_CODE_RE: Final = re.compile(r"[A-Z][A-Z0-9_]{2,47}")
+_MAX_ALERT_CODES: Final = 200
 _ZERO_HISTOGRAM: Final = (0,) * HISTOGRAM_SLOTS
 
 # Batch flags. Any of the last three means the interval cannot be trusted to match its events exactly.
@@ -115,6 +122,25 @@ class WindowView(msgspec.Struct, frozen=True):
     histograms: list[HistogramView]
 
 
+def safe_account_keys(accounts: Iterable[AccountRef], secret: str) -> dict[str, str]:
+    """Label value of each account alias.
+
+    An alias may be, or contain, the broker's account number, which must never reach a label. Such aliases are
+    replaced by a keyed hash; ``secret`` (the database uuid) keeps it from being reversed by trying numbers.
+    """
+    accts = list(accounts)
+    numbers = {a.broker_account_id for a in accts if a.broker_account_id}
+    out: dict[str, str] = {}
+    for acct in accts:
+        alias = acct.account_id
+        if "a" <= alias[:1] <= "z" and not any(number in alias for number in numbers):
+            out[alias] = alias
+        else:
+            digest = hmac.new(secret.encode(), alias.encode(), hashlib.sha256).hexdigest()
+            out[alias] = f"acct-{digest[:10]}"
+    return out
+
+
 def _delta(now: tuple[int, ...], base: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(a - b for a, b in zip(now, base))
 
@@ -143,6 +169,7 @@ class MetricsHub:
         on_batch: Callable[[Batch], None] | None = None,
     ) -> None:
         self.registry = Registry(enabled=config.enabled)
+        self.account_keys: dict[str, str] = {}  # account alias -> label value; set once the database is open
         self._clock = clock
         self._on_batch = on_batch
         now_us = clock.now_us()
@@ -166,6 +193,22 @@ class MetricsHub:
         self._day_base = totals
         self._day_from_us = now_us
         self._day_late_cut = False
+
+    def watch_alerts(self, alerts: AlertSink) -> None:
+        """Count every alert. Codes also come from Agents, so only a bounded number of plausible ones gets a label."""
+        codes: set[str] = set()
+        counter = self.registry.counter(
+            "alert_total",
+            ("code", "level"),
+            {"code": codes, "level": ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")},
+        )
+
+        def count(rec: AlertRecord) -> None:
+            if len(codes) < _MAX_ALERT_CODES and _ALERT_CODE_RE.fullmatch(rec.code):
+                codes.add(rec.code)
+            counter.inc(rec.code, rec.level.upper())
+
+        alerts.add_hook(count)
 
     # ---- ticker
 

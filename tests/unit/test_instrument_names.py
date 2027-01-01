@@ -14,6 +14,7 @@ from qmt_gateway.clock import FakeClock
 from qmt_gateway.core.instrument_names import InstrumentNames, clean_name
 from qmt_gateway.storage.db import Database
 from qmt_gateway.storage.migrate import migrate
+from qmt_gateway.telemetry import current_origin, reset_origin, set_origin
 
 ETF, STOCK, REPO = "588000.SH", "600519.SH", "204001.SH"
 
@@ -27,6 +28,7 @@ class _Env:
         self.agent: str | None = "ag"
         self.answers: dict[str, Any] = {}
         self.calls: list[str] = []
+        self.origins: list[str] = []
         self.max_concurrent = 0
         self._concurrent = 0
         self.names = self.reopen()
@@ -40,6 +42,7 @@ class _Env:
     async def _call(self, agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
         assert (agent_id, method) == ("ag", "get_instrument_detail")
         self.calls.append(params["symbol"])
+        self.origins.append(current_origin())
         self._concurrent += 1
         self.max_concurrent = max(self.max_concurrent, self._concurrent)
         try:
@@ -77,6 +80,15 @@ async def test_broker_name_shows_at_once_and_is_replaced_by_the_qmt_name(env: _E
     env.names.observe(ETF, "券商简称")
     assert env.names.lookup([ETF]) == ({ETF: "科创50ETF"}, [])
     assert env.calls == [ETF]
+
+
+async def test_background_lookup_is_not_charged_to_the_page_that_triggered_it(env: _Env) -> None:
+    token = set_origin("web")
+    try:
+        await env.ask(STOCK)
+    finally:
+        reset_origin(token)
+    assert env.origins == ["internal"]
 
 
 async def test_empty_qmt_answer_keeps_the_broker_name_and_is_not_repeated_for_ten_minutes(env: _Env) -> None:

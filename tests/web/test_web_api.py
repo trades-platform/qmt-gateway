@@ -15,6 +15,7 @@ pytest.importorskip("fastapi")
 import httpx  # noqa: E402
 
 from qmt_gateway.service import GatewayService  # noqa: E402
+from qmt_gateway.telemetry import current_origin  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.server import serve_web  # noqa: E402
 from tests.web.conftest import (  # noqa: E402
@@ -87,6 +88,17 @@ async def test_web_01_auth_error_envelope_and_method_handling(wb_env: WorkbenchE
 
 
 # ---- T-WEB-09: Static Hosting, SPA Fallback, Path Traversal Guard, and Unbuilt Hint ----
+
+
+async def test_api_requests_carry_their_metrics_origin(wb_env: WorkbenchEnv) -> None:
+    app = create_app(wb_env.svc, token=WEB_TOKEN)
+    paths = ("/api/v1/workbench/origin", "/api/v1/origin")
+    for path in paths:
+        app.add_api_route(path, lambda: current_origin(), methods=["GET"])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        got = [(await c.get(p, headers=wb_env.auth_headers)).json() for p in paths]
+    assert got == ["diag", "web"]
+    assert current_origin() == "internal"
 
 
 async def test_web_09_static_spa_fallback_traversal_and_unbuilt_hint(

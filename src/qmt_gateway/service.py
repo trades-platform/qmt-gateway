@@ -4290,6 +4290,7 @@ class GatewayService:
                 method,
                 dict(params) if params else {},
                 timeout_s=timeout_s,
+                origin="diag",
             )
             return DiagRpcResult(
                 agent_id=acct.agent_id,
@@ -4306,6 +4307,7 @@ class GatewayService:
             method,
             dict(params) if params else {},
             timeout_s=timeout_s,
+            origin="diag",
         )
         return DiagRpcResult(
             agent_id=agent_id,

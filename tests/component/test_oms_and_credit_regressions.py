@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any
@@ -25,6 +26,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.account_cache import broker_account_to_domain, broker_debt_to_domain
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.metrics_hub import safe_account_keys
 from qmt_gateway.core.risk import ZERO_CONTRIB, RiskContrib, order_risk_contrib
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountReadiness, AccountType, CancelState, OrderBiz, OrderState, StateSource
@@ -44,6 +46,7 @@ from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
 from qmt_gateway.transport.registry import create_client
 from qmt_gateway.transport.spi import ClientTransport, Prio, TransportOptions
+from tests.helpers.metrics_kit import counts, samples
 
 TOK_A = "review_reg_token_a_must_be_at_least_32_characters"
 TOK_B = "review_reg_token_b_must_be_at_least_32_characters"
@@ -728,6 +731,254 @@ async def test_fixes_cancel_idem_external_trades_debt_kind_nontrade_risk_preauth
             cli_bad.close()
         cli.close()
         await svc.stop()
+
+
+class _MetricsEnv:
+    """A started gateway with a ready Agent and short ways to place orders and report them back."""
+
+    def __init__(self, svc: GatewayService, clock: FakeClock) -> None:
+        self.svc, self.app, self.clock = svc, svc._app, clock
+        self.reg = svc.telemetry.registry
+        self.ctx = CallerContext.internal("metrics")
+        self.acct = self.app.router.get("htsc_stock_01")
+        self.seq = 0
+
+    async def place(self, cid: str, strategy: str = "s1") -> Any:
+        res = await self.svc.place_order(
+            self.ctx,
+            PlaceOrderCmd(strategy, cid, "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000),
+        )
+        uid = res.order.order_uid
+        await _wait_until(lambda: self.app.oms.orders[uid].state is OrderState.SUBMITTED)
+        return res.order
+
+    def report(self, order: Any, status: int, *, source: str = "CALLBACK", trigger: str | None = None) -> None:
+        self.seq += 1
+        dto = BrokerOrderDTO(
+            broker_account_id="8880001",
+            account_type="STOCK",
+            order_sys_id=f"SYS{order.order_uid}",
+            exchange="SH",
+            symbol="600000.SH",
+            status=status,
+            volume=100,
+            traded_volume=0,
+            remark=order.broker_tag,
+            insert_date=self.clock.trading_day(),
+        )
+        with UnitOfWork(self.app.db) as uow:
+            self.app.oms.ingest_order(
+                uow, self.acct, dto, ObsKey(1, self.seq, 0), source, recon_trigger=trigger
+            )
+
+    def trade(self, remark: str | None, trade_id: str, sysid: str) -> BrokerTradeDTO:
+        return BrokerTradeDTO(
+            broker_account_id="8880001",
+            account_type="STOCK",
+            trade_id=trade_id,
+            order_sys_id=sysid,
+            exchange="SH",
+            instrument="600000",
+            symbol="600000.SH",
+            price=10.0,
+            volume=100,
+            amount=1000.0,
+            remark=remark,
+            trade_date=self.clock.trading_day(),
+        )
+
+
+async def _metrics_env(path: Path, **cfg: Any) -> tuple[_MetricsEnv, _MiniClient]:
+    clock = FakeClock()
+    svc = await GatewayService.start(
+        _cfg(path, **cfg), clock=clock, auth_fail_delay_range=(0.0, 0.01), run_ticker=False
+    )
+    return _MetricsEnv(svc, clock), await _connect_ready_agent(svc)
+
+
+ST = ("htsc_stock_01", "strategy")
+
+
+async def test_submit_metrics_tell_refused_rejected_and_duplicate_orders_apart(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "submit.db", max_open_orders=2)
+    try:
+        await env.place("c1")
+        await env.place("c1")
+        await env.place("c2", strategy="wb_probe")
+        over_limit = PlaceOrderCmd("s1", "c3", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=100, price_e4=100_000)
+        assert (await env.svc.place_order(env.ctx, over_limit)).order.state is OrderState.REJECTED
+        env.app.agents.set_account_state("htsc_stock_01", AccountReadiness.DEGRADED)
+        with pytest.raises(GatewayError):
+            await env.place("c4")
+        assert counts(env.reg, "order_submit_total") == {
+            ("strategy", "ok", "OK"): 1,
+            ("strategy", "dup", "DUPLICATE"): 1,
+            ("diag", "ok", "OK"): 1,
+            ("strategy", "rejected", "E_RISK_OPEN_ORDERS"): 1,
+            ("strategy", "refused", "E_AGENT_DEGRADED"): 1,
+        }
+        assert samples(env.reg, "order_local_latency_us") == {("strategy",): 1, ("diag",): 1}
+        assert counts(env.reg, "order_final_total") == {("strategy", "REJECTED", "GATEWAY"): 1}
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_broker_ack_latency_covers_only_live_callbacks_of_accepted_orders(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "ack.db")
+    try:
+        acked, repaired, rejected, restored = [await env.place(f"c{i}") for i in range(4)]
+        env.clock.advance(0.2)
+        env.report(acked, 50)
+        assert samples(env.reg, "order_broker_ack_latency_us") == {ST: 1}
+        (hist,) = [h for h in env.svc.telemetry.window_view().histograms if h.name == "order_broker_ack_latency_us"]
+        assert hist.sum_us == 200_000
+
+        env.report(repaired, 50, source="RECON", trigger="periodic")
+        env.report(rejected, 57)
+        env.app.oms.metrics.place_marks.clear()  # as after a restart
+        env.report(restored, 50)
+        assert samples(env.reg, "order_broker_ack_latency_us") == {ST: 1}
+        assert counts(env.reg, "recon_repair_total") == {(*ST, "periodic", "order"): 1}
+        assert counts(env.reg, "order_final_total") == {("strategy", "REJECTED", "BROKER"): 1}
+        assert env.app.oms.metrics.place_marks == {}
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_recon_repairs_count_only_committed_changes_of_our_orders(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "repair.db")
+    oms, db = env.app.oms, env.app.db
+    try:
+        order = await env.place("c1")
+        ours = env.trade(order.broker_tag, "T1", f"SYS{order.order_uid}")
+        with pytest.raises(RuntimeError, match="abort"):
+            with UnitOfWork(db) as uow:
+                oms.ingest_trade(uow, env.acct, ours, "RECON", recon_trigger="eod")
+                raise RuntimeError("abort")
+        with UnitOfWork(db) as uow:
+            oms.ingest_trade(uow, env.acct, env.trade("manual", "T2", "EXT1"), "RECON", recon_trigger="eod")
+        assert counts(env.reg, "recon_repair_total") == {}
+        for _ in range(2):  # the second one is a known trade
+            with UnitOfWork(db) as uow:
+                oms.ingest_trade(uow, env.acct, ours, "RECON", recon_trigger="eod")
+        assert counts(env.reg, "recon_repair_total") == {(*ST, "eod", "order"): 1, (*ST, "eod", "trade"): 1}
+        assert counts(env.reg, "order_final_total") == {("strategy", "FILLED", "BROKER"): 1}
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_cancel_latency_is_recorded_only_when_one_cancel_can_be_credited(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "cancel.db")
+    oms = env.app.oms
+    link = env.app.agents.current_link("htsc-01")
+    assert link is not None
+    sent: list[asyncio.Future[dict[str, Any]]] = []
+    real_send = link.rpc.send_request
+
+    def send(method: str, params: dict[str, Any], **kw: Any) -> Any:
+        if method != "cancel_order":
+            return real_send(method, params, **kw)
+        sent.append(asyncio.get_running_loop().create_future())
+        return 10_000 + len(sent), sent[-1]
+
+    link.rpc.send_request = send  # type: ignore[method-assign]
+
+    async def cancel(order: Any, answer: bool | str | None) -> int:
+        """Send one cancel; ``answer`` is the Agent's ``accepted``, an error code, or None for no reply yet."""
+        env.clock.advance(5)  # past the resend window
+        res = await env.svc.cancel_order(env.ctx, "htsc_stock_01", order_uid=order.order_uid)
+        if isinstance(answer, str):
+            sent[-1].set_exception(GatewayError(answer, ""))
+        elif answer is not None:
+            sent[-1].set_result({"accepted": answer})
+        await asyncio.sleep(0.01)
+        return res.cancel_uid
+
+    try:
+        orders = [await env.place(f"c{i}") for i in range(6)]
+        for o in orders:
+            env.report(o, 50)
+        single, resent, repeated, refused, superseded, external = orders
+
+        await cancel(single, True)
+        env.clock.advance(0.3)
+        env.report(single, 54)
+        assert samples(env.reg, "cancel_effective_latency_us") == {ST: 1}
+        (hist,) = [h for h in env.svc.telemetry.window_view().histograms if h.name == "cancel_effective_latency_us"]
+        assert hist.sum_us == 300_000
+        assert counts(env.reg, "metrics_dropped_total") == {}
+
+        # A timed out and B was accepted: either may be the one that worked.
+        await cancel(resent, "E_TIMEOUT")
+        await cancel(resent, True)
+        assert oms.metrics.cancel_tracks[resent.order_uid].accepted is False
+        env.report(resent, 54)
+        # Both accepted.
+        await cancel(repeated, True)
+        await cancel(repeated, True)
+        env.report(repeated, 54)
+        # Refused, then cancelled by something else.
+        await cancel(refused, False)
+        env.report(refused, 54)
+        # The late reply of a replaced cancel must not count as the acceptance of the newer one, nor of itself.
+        old_uid = await cancel(superseded, None)
+        await cancel(superseded, None)
+        oms._apply_cancel_rpc_result(superseded.order_uid, old_uid, accepted=True, err_code=None, err_msg="")
+        track = oms.metrics.cancel_tracks[superseded.order_uid]
+        assert (track.first_cancel_uid, track.dispatches, track.accepted) == (old_uid, 2, False)
+        env.report(superseded, 54)
+        env.report(external, 54)
+
+        assert samples(env.reg, "cancel_effective_latency_us") == {ST: 1}
+        assert counts(env.reg, "metrics_dropped_total") == {("unattributed",): 5}
+        assert counts(env.reg, "cancel_ack_total") == {(*ST, "accepted"): 4, (*ST, "timeout"): 1, (*ST, "refused"): 1}
+        assert oms.metrics.cancel_tracks == {}
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_failing_metrics_never_disturb_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env, cli = await _metrics_env(tmp_path / "broken.db")
+
+    def broken(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("metrics bug")
+
+    try:
+        for target in ("_order_origin", "_error_code"):
+            monkeypatch.setattr(f"qmt_gateway.core.order_metrics.{target}", broken)
+        order = await env.place("c1")
+        env.report(order, 50)
+        with pytest.raises(GatewayError, match=E_IDEMPOTENCY_CONFLICT):
+            await env.svc.place_order(
+                env.ctx,
+                PlaceOrderCmd("s1", "c1", "htsc_stock_01", OrderBiz.BUY, "600000.SH", qty=200, price_e4=100_000),
+            )
+        await env.svc.cancel_order(env.ctx, "htsc_stock_01", order_uid=order.order_uid)
+        env.report(order, 54)
+        stored = env.app.repo.get_order(order.order_uid)
+        assert stored is not None and stored.state is OrderState.CANCELLED
+        assert env.app.db.safe_mode is False
+        assert counts(env.reg, "metrics_dropped_total")[("exception",)] >= 4
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+def test_account_numbers_never_become_labels() -> None:
+    def ref(alias: str, number: str) -> AccountRef:
+        return AccountRef(alias, "htsc", "htsc-01", number, AccountType.STOCK)
+
+    accounts = [ref("main", "8880001"), ref("8880002", "8880002"), ref("old_8880001", "8880003"), ref("123", "77")]
+    keys = safe_account_keys(accounts, "uuid-1")
+    assert keys["main"] == "main"
+    hashed = [keys[a] for a in ("8880002", "old_8880001", "123")]
+    assert all(re.fullmatch(r"acct-[0-9a-f]{10}", k) for k in hashed) and len(set(hashed)) == 3
+    assert keys == safe_account_keys(accounts, "uuid-1")
+    assert keys["8880002"] != safe_account_keys(accounts, "uuid-2")["8880002"]
 
 
 def test_credit_debt_and_asset_domain_mapping() -> None:

@@ -50,6 +50,7 @@ from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.instrument_names import NameSink
+from qmt_gateway.core.order_metrics import OrderMetrics, rpc_origin
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.core.strategy_registry import StrategyRegistry
@@ -100,6 +101,7 @@ from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerOrderErrorDTO, Broker
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.telemetry import Registry
 
 log = logging.getLogger("qmt_gateway.core.oms")
 
@@ -291,6 +293,8 @@ class OMS:
         *,
         clock: Clock | None = None,
         name_sink: NameSink | None = None,
+        telemetry: Registry | None = None,
+        account_keys: Mapping[str, str] | None = None,
     ) -> None:
         self._name_sink = name_sink
         self.config = config
@@ -340,6 +344,15 @@ class OMS:
         self.orders_by_state_counts: dict[str, int] = {}
         self.place_latency_us: list[int] = []
         self._inject_after_commit_io_error: bool = False
+        registry = telemetry if telemetry is not None else Registry()
+        self.metrics = OrderMetrics(
+            registry, clock=self._clock, account_keys=account_keys or {}, open_orders=self.open_orders
+        )
+        self._event_counter = registry.counter(
+            "agent_event_total",
+            ("agent", "type"),
+            {"agent": config.agents, "type": (MSG_ORDER_UPDATE, MSG_TRADE, MSG_ORDER_ERROR)},
+        )
 
         # Cancel hardening (D15): enqueue-failure reverts, periodic retry, crash-recovery verification of SENT cancels
         self._spawn_bg: Callable[[Coroutine[Any, Any, Any], str], Any] | None = None
@@ -571,6 +584,16 @@ class OMS:
 
     def place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
         """Synchronous core place_order (no await inside UoW; INV-2, INV-3, INV-6)."""
+        t0 = self._clock.mono()
+        try:
+            res = self._place_order(ctx, cmd)
+        except Exception as exc:
+            self.metrics.refused(cmd.strategy_id, exc)
+            raise
+        self.metrics.submitted(cmd.strategy_id, res.order, duplicate=res.duplicate, since_mono=t0)
+        return res
+
+    def _place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
         t0_us = self._clock.now_us()
         ctx.check_trade(cmd.account_id, cmd.strategy_id)
         acct = self.router.get(cmd.account_id)
@@ -906,6 +929,7 @@ class OMS:
                 order.ack_seq = ev.seq
                 self.repo.set_ack_seq(uow, order.order_uid, ev.seq)
                 uow.after_commit_state(lambda: self._index_order(order))
+                uow.after_commit_io(lambda: self.metrics.rejected_on_entry(order))
 
         self.place_latency_us.append(max(0, self._clock.now_us() - t0_us))
         if len(self.place_latency_us) > 4096:
@@ -956,6 +980,7 @@ class OMS:
         req_id: int,
         params: dict[str, Any],
     ) -> None:
+        self.metrics.place_dispatching(order.order_uid)
         if self._inject_after_commit_io_error:
             self._inject_after_commit_io_error = False
             raise RuntimeError("injected after_commit_io send failure")
@@ -967,14 +992,17 @@ class OMS:
                 timeout_s=timeout_s,
                 req_id=req_id,
                 deliver_late=True,
+                origin=rpc_origin(order.strategy_id),
             )
         except GatewayError as exc:
             # Frame never left this process (session closed / HI overflow): same handling as a lost link.
             self.pending_place.pop((link.agent_id, link.link_epoch, req_id), None)
             if exc.code in (E_AGENT_OFFLINE, E_BUSY):
-                self._mark_order_probe(order.order_uid)
+                if self._mark_order_probe(order.order_uid):
+                    self.metrics.uncertain(order, "not_sent")
                 return
             raise
+        self.metrics.place_enqueued(order.order_uid)
         fut.add_done_callback(lambda f: self._on_place_rpc_done(link, req_id, order.order_uid, f))
 
     def _on_place_rpc_done(
@@ -992,7 +1020,9 @@ class OMS:
             self._apply_place_rpc_result(order_uid, ok=True, err_code=None, err_msg=None)
         elif isinstance(exc, GatewayError):
             if exc.code in ("E_TIMEOUT", E_AGENT_OFFLINE):
-                self._mark_order_probe(order_uid)
+                if self._mark_order_probe(order_uid):
+                    reason = "timeout" if exc.code == "E_TIMEOUT" else "offline"
+                    self.metrics.uncertain(self.orders.get(order_uid), reason)
                 if exc.code == "E_TIMEOUT" and self._on_place_timeout is not None:
                     o = self.get_or_load(order_uid)
                     if o is not None and not o.is_terminal:
@@ -1033,6 +1063,10 @@ class OMS:
                     and not accepted
                     and isinstance(payload, dict)
                     and payload.get("cancellable") is False
+                )
+                self.metrics.cancel_acked(
+                    self.orders.get(order_uid),
+                    "accepted" if accepted else "uncancellable" if uncancellable else "refused",
                 )
                 err_msg = (
                     err.msg
@@ -1095,15 +1129,17 @@ class OMS:
         with UnitOfWork(self.db) as uow:
             self._commit_order_change(uow, old, n, emit_update=emit_update)
 
-    def _mark_order_probe(self, order_uid: int) -> None:
+    def _mark_order_probe(self, order_uid: int) -> bool:
+        """Flag an order whose dispatch outcome is unknown; False when it needs no probe any more."""
         old = self.get_or_load(order_uid)
         if old is None or old.is_terminal or old.broker_order_id is not None:
-            return
+            return False
         n = old.evolve()
         n.recon_flag = "PROBE"
         n.updated_us = self._clock.now_us()
         with UnitOfWork(self.db) as uow:
             self._commit_order_change(uow, old, n, emit_update=False)
+        return True
 
     # ---- Cancel Order (§7.5) ----
 
@@ -1117,6 +1153,37 @@ class OMS:
         client_order_id: str | None = None,
         client_cancel_id: str | None = None,
         source: str = "CALLER",
+    ) -> CancelResult:
+        try:
+            res = self._cancel_order(
+                ctx,
+                account_id,
+                order_uid=order_uid,
+                strategy_id=strategy_id,
+                client_order_id=client_order_id,
+                client_cancel_id=client_cancel_id,
+                source=source,
+            )
+        except Exception as exc:
+            known = self.orders.get(order_uid) if order_uid is not None else None
+            self.metrics.cancel_refused(known.strategy_id if known is not None else strategy_id, source, exc)
+            raise
+        # Only a new request emits an ``ack`` event; both kinds of duplicate return the earlier outcome without one.
+        self.metrics.cancel_submitted(
+            res.order.strategy_id, source, res.cancel_state, duplicate=res.ack_seq is None
+        )
+        return res
+
+    def _cancel_order(
+        self,
+        ctx: CallerContext,
+        account_id: str,
+        *,
+        order_uid: int | None,
+        strategy_id: str | None,
+        client_order_id: str | None,
+        client_cancel_id: str | None,
+        source: str,
     ) -> CancelResult:
         ctx.check_account(account_id)
         if order_uid is None:
@@ -1257,6 +1324,7 @@ class OMS:
     ) -> bool:
         """Enqueue the cancel RPC; when it cannot be enqueued, revert request and order to DEFERRED (returns False)."""
         timeout_s = self.config.agent_listen.rpc_timeouts_ms.timeout_s("cancel_order")
+        order = self.orders.get(order_uid)
         try:
             req_id, fut = link.rpc.send_request(
                 "cancel_order",
@@ -1267,12 +1335,14 @@ class OMS:
                 },
                 timeout_s=timeout_s,
                 deliver_late=True,
+                origin=rpc_origin(order.strategy_id) if order is not None else None,
             )
         except Exception as exc:
             log.warning("cancel %d of order %d not enqueued (%s); reverting to DEFERRED", cancel_uid, order_uid, exc)
             self._revert_cancel_to_deferred(order_uid, cancel_uid)
             return False
         self._last_cancel_sent_mono[order_uid] = self._clock.mono()
+        self.metrics.cancel_dispatched(order_uid, cancel_uid)
         self.pending_cancel[(link.agent_id, link.link_epoch, req_id)] = (order_uid, cancel_uid)
         fut.add_done_callback(lambda f: self._on_cancel_rpc_done(link, req_id, order_uid, cancel_uid, f))
         return True
@@ -1317,6 +1387,10 @@ class OMS:
             res = fut.result()
             accepted = bool(res.get("accepted", False))
             uncancellable = (not accepted) and (res.get("cancellable") is False)
+            self.metrics.cancel_acked(
+                self.orders.get(order_uid),
+                "accepted" if accepted else "uncancellable" if uncancellable else "refused",
+            )
             err_msg = (
                 ""
                 if accepted
@@ -1340,7 +1414,11 @@ class OMS:
                     log.warning("on_uncancellable hook failed for order %d: %s", order_uid, cb_exc)
         elif isinstance(exc, GatewayError):
             if exc.code in ("E_TIMEOUT", E_AGENT_OFFLINE):
+                self.metrics.cancel_acked(
+                    self.orders.get(order_uid), "timeout" if exc.code == "E_TIMEOUT" else "offline"
+                )
                 return
+            self.metrics.cancel_acked(self.orders.get(order_uid), "refused")
             self._apply_cancel_rpc_result(
                 order_uid,
                 cancel_uid,
@@ -1349,6 +1427,7 @@ class OMS:
                 err_msg=exc.msg,
             )
         else:
+            self.metrics.cancel_acked(self.orders.get(order_uid), "refused")
             self._apply_cancel_rpc_result(
                 order_uid,
                 cancel_uid,
@@ -1414,6 +1493,8 @@ class OMS:
             self.repo.delete_cancel_target(uow, cancel_uid)
             self._commit_order_change(uow, old, n, emit_update=(not accepted))
             uow.after_commit_state(partial(self._forget_cancel, cancel_uid))
+        if accepted:
+            self.metrics.cancel_accepted(order_uid, cancel_uid)
 
     def flush_deferred_cancels_for_order(self, order_uid: int) -> None:
         """Dispatch DEFERRED cancel requests once broker_order_id is known and account is READY/DEGRADED."""
@@ -1534,11 +1615,13 @@ class OMS:
 
     async def _query_cancel_status(self, cancel_uid: int, order_uid: int, link: AgentLink) -> None:
         key = f"C:{cancel_uid}"
+        order = self.orders.get(order_uid)
         try:
             raw = await link.rpc.call(
                 "sys.dispatch_status",
                 {"keys": [key]},
                 timeout_s=self.config.agent_listen.rpc_timeouts_ms.timeout_s("sys.dispatch_status"),
+                origin=rpc_origin(order.strategy_id) if order is not None else None,
             )
             js = msgspec.convert(raw, DispatchStatusDTO, strict=False)
         except asyncio.CancelledError:
@@ -1838,6 +1921,7 @@ class OMS:
 
         link.ingest_last = env.aseq
         link.ack_counter_tick(env.aseq, now_us)
+        self._event_counter.inc(link.agent_id, env.t)
         if gap:
             self.alerts.emit(
                 "ASEQ_GAP",
@@ -2014,6 +2098,7 @@ class OMS:
         source: str,
         *,
         matched_uids: set[int] | None = None,
+        recon_trigger: str | None = None,
     ) -> None:
         b = broker_order_dto_to_obs(dto)
         if self._name_sink is not None:
@@ -2133,7 +2218,13 @@ class OMS:
             and updated.unproven_qty == 0
         )
         self._commit_order_change(
-            uow, o, updated, emit_update=True, broker_final_complete=broker_final_complete
+            uow,
+            o,
+            updated,
+            emit_update=True,
+            broker_final_complete=broker_final_complete,
+            obs_source=source,
+            recon_trigger=recon_trigger,
         )
 
     def ingest_trade(
@@ -2142,6 +2233,8 @@ class OMS:
         acct: AccountRef,
         dto: BrokerTradeDTO,
         source: str,
+        *,
+        recon_trigger: str | None = None,
     ) -> None:
         t_obs = broker_trade_dto_to_obs(dto)
         if self._name_sink is not None:
@@ -2267,11 +2360,20 @@ class OMS:
                             amount_e4=int(repriced["amount_e4"]),
                             now_us=now_us,
                         )
-                        self._commit_order_change(uow, target_o, updated_rp, emit_update=True)
+                        self._commit_order_change(
+                            uow,
+                            target_o,
+                            updated_rp,
+                            emit_update=True,
+                            obs_source=source,
+                            recon_trigger=recon_trigger,
+                        )
             return  # Duplicate trade
 
         if o is None:
             return  # Stored as ORPHAN (or EXTERNAL)
+        if source == "RECON":
+            uow.after_commit_io(partial(self.metrics.trade_repaired, o, recon_trigger))
 
         updated = apply_trade(o, t_obs, now_us=now_us)
         for acode in updated.alerts:
@@ -2303,7 +2405,15 @@ class OMS:
         self.bus.emit(uow, acct.account_id, updated.strategy_id, "trade", updated.order_uid, tr)
         # Unified sysid-claim side effects: orphan trade linking & deferred cancel flush (Opus P0-4)
         updated = self._on_sysid_claimed(uow, o, updated, now_us=now_us)
-        self._commit_order_change(uow, o, updated, emit_update=True, trade_date=dto.trade_date)
+        self._commit_order_change(
+            uow,
+            o,
+            updated,
+            emit_update=True,
+            trade_date=dto.trade_date,
+            obs_source=source,
+            recon_trigger=recon_trigger,
+        )
 
     def ingest_order_error(
         self,
@@ -2385,6 +2495,8 @@ class OMS:
         emit_update: bool = True,
         broker_final_complete: bool = False,
         trade_date: str | None = None,
+        obs_source: str | None = None,
+        recon_trigger: str | None = None,
     ) -> None:
         """Persist order mutation with optimistic locking and UoW overlay (Opus P0-1, alloc §5).
 
@@ -2459,6 +2571,12 @@ class OMS:
                     self.allocation.apply_order_reserve_delta(orig, final)
 
             uow.after_commit_state(_commit_uid)
+            # IO phase: a failure there is only logged, while one in the state phase would enter SAFE_MODE.
+            uow.after_commit_io(
+                lambda: self.metrics.order_committed(
+                    uow.working_first_old[uid], uow.working[uid], source=obs_source, trigger=recon_trigger
+                )
+            )
 
     def _commit_state_only(self, old: Order, new: Order) -> None:
         self._index_order(new)

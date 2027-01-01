@@ -223,7 +223,7 @@ quotes:
         ten_k[2]["status"] = 56
 
         async def _fake_call(
-            method: str, params: dict[str, object], *, timeout_s: float = 5.0, deliver_late: bool = False
+            method: str, params: dict[str, object], *, timeout_s: float = 5.0, **_kw: object
         ) -> dict[str, object]:
             if method == "query_orders":
                 return {"orders": ten_k, "count": len(ten_k), "total_seen": len(ten_k), "aseq_at": 100}

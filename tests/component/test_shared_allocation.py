@@ -93,11 +93,12 @@ class _ScriptedRpc:
         timeout_s: float,
         req_id: int | None = None,
         deliver_late: bool = False,
+        origin: str | None = None,
     ) -> tuple[int, Any]:
         _ = (method, params, timeout_s, deliver_late)
         return (req_id if req_id is not None else self.reserve_req_id()), _DummyFuture()
 
-    async def call(self, method: str, params: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
+    async def call(self, method: str, params: dict[str, Any], *, timeout_s: float = 5.0, **_kw: Any) -> Any:
         _ = (method, params, timeout_s)
         return {}
 

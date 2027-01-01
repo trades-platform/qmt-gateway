@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 import uuid
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterable
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.config import GatewayConfig
 from qmt_gateway.constants import (
+    ALL_RPC_METHODS,
     E_AGENT_OFFLINE,
     E_AGENT_QUARANTINED,
     E_AUTH_FAILED,
@@ -43,7 +45,7 @@ from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
 from qmt_gateway.domain.enums import AccountReadiness
-from qmt_gateway.errors import GatewayError
+from qmt_gateway.errors import ERROR_CODES, GatewayError
 from qmt_gateway.protocol.codec import (
     CODEC_JSON,
     decode_envelope,
@@ -75,6 +77,7 @@ from qmt_gateway.protocol.handshake import (
 from qmt_gateway.protocol.rpc import RpcChannel
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.telemetry import MIXED_ORIGIN, GaugeWriter, Registry, current_origin, internal_context
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.spi import PeerSession, Prio, ServerHandler
 
@@ -86,6 +89,79 @@ _ALT_TRANSPORT = "npipe://"
 ReliableEventHandler = Callable[["AgentLink", Envelope, str], None]
 RegisteredCallback = Callable[["AgentLink"], Coroutine[Any, Any, None]]
 DisconnectedCallback = Callable[[str], Coroutine[Any, Any, None]]
+
+
+_RPC_OUTCOMES = (
+    "ok", "negative", "partial", "error", "bad_payload", "abandoned", "timeout", "offline", "busy", "not_sent",
+)  # fmt: skip
+
+
+def _payload_outcome(method: str, payload: Mapping[str, Any]) -> str:
+    """Whether a readable reply really means success.
+
+    Every Agent method that can refuse, or fail for some items only, inside a normal reply must be listed here.
+    """
+    if method == "cancel_order":
+        return "ok" if payload.get("accepted") else "negative"
+    if method == "subscribe_quote" and payload.get("failed"):
+        return "partial" if payload.get("subscribed") or payload.get("already") else "negative"
+    return "ok"
+
+
+class _AgentMetrics:
+    """Southbound metrics by configured Agent; they outlive the individual connections."""
+
+    def __init__(self, registry: Registry, agent_ids: Iterable[str]) -> None:
+        agent = {"agent": frozenset(agent_ids)}
+        by_method = {**agent, "method": ALL_RPC_METHODS}
+        self.total = registry.counter(
+            "agent_rpc_total", ("agent", "method", "origin", "outcome"), {**by_method, "outcome": _RPC_OUTCOMES}
+        )
+        self.latency = registry.histogram("agent_rpc_latency_us", ("agent", "method", "origin"), by_method)
+        self.errors = registry.counter(
+            "agent_rpc_error_total", ("agent", "origin", "code"), {**agent, "code": ERROR_CODES}
+        )
+        self.late = registry.counter(
+            "agent_rpc_late_total",
+            ("agent", "origin", "disposition"),
+            {**agent, "disposition": ("delivered", "expired")},
+        )
+        self.link = registry.counter(
+            "agent_link_total", ("agent", "event"), {**agent, "event": ("registered", "lost", "replaced")}
+        )
+        self.unmatched = registry.counter("agent_rpc_unmatched_total", ("agent",), agent)
+        self.mixed = registry.counter(
+            "agent_rpc_mixed_total", ("agent", "method", "outcome"), {**by_method, "outcome": _RPC_OUTCOMES}
+        )
+
+
+class _AgentRpcObserver:
+    def __init__(self, metrics: _AgentMetrics, agent_id: str) -> None:
+        self._m = metrics
+        self._agent = agent_id
+
+    def done(
+        self, method: str, origin: str, outcome: str, latency_us: int | None, payload: Mapping[str, Any] | None
+    ) -> None:
+        if outcome == "ok" and payload is not None:
+            outcome = _payload_outcome(method, payload)
+        if origin == MIXED_ORIGIN:
+            self._m.mixed.inc(self._agent, method, outcome)
+            return
+        self._m.total.inc(self._agent, method, origin, outcome)
+        if outcome == "ok" and latency_us is not None:
+            self._m.latency.observe(latency_us, self._agent, method, origin)
+
+    def error_code(self, origin: str, code: str) -> None:
+        if origin != MIXED_ORIGIN:
+            self._m.errors.inc(self._agent, origin, code)
+
+    def late(self, origin: str, delivered: bool) -> None:
+        if origin != MIXED_ORIGIN:
+            self._m.late.inc(self._agent, origin, "delivered" if delivered else "expired")
+
+    def unmatched(self) -> None:
+        self._m.unmatched.inc(self._agent)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +260,7 @@ class AgentManager(ServerHandler):
         *,
         clock: Clock | None = None,
         auth_fail_delay_range: tuple[float, float] = (0.2, 0.5),
+        telemetry: Registry | None = None,
     ) -> None:
         self.config = config
         self.router = router
@@ -234,6 +311,9 @@ class AgentManager(ServerHandler):
 
         self._ingest_fail_state: dict[str, tuple[int, int]] = {}  # agent_id -> (aseq, consecutive_fails)
         self.business_frames_total: int = 0
+        registry = telemetry if telemetry is not None else Registry()
+        self._metrics = _AgentMetrics(registry, config.agents)
+        registry.add_collector(self._collect_gauges)
 
     def bind_handlers(
         self,
@@ -261,10 +341,35 @@ class AgentManager(ServerHandler):
         if loop.is_closed():
             coro.close()
             return None
-        task: asyncio.Task[Any] = loop.create_task(coro, name=name)
+        task: asyncio.Task[Any] = loop.create_task(coro, name=name, context=internal_context())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
+
+    def _collect_gauges(self, out: GaugeWriter) -> None:
+        now_m, now_us = self._clock.mono(), self._clock.now_us()
+        for aid in self.config.agents:
+            progress = self.quotes.push_progress_mono(aid)
+            if progress is not None:
+                out.set("quote_push_age_ms", max(0, int((now_m - progress) * 1000)), agent=aid)
+            link = self.current_link(aid)
+            out.set("agent_rpc_inflight", link.rpc.inflight_count if link is not None else 0, agent=aid)
+            out.set("agent_host", 1 if link is not None else 0, agent=aid, field="connected")
+            hb = link.latest_hb if link is not None else None
+            if link is None or hb is None:
+                continue
+            fields = {
+                "gil_lag_ms": round(hb.gil_lag_p99_ms) if math.isfinite(hb.gil_lag_p99_ms) else 0,
+                "disp_queue": hb.disp_q,
+                "disp_busy_ms": hb.disp_busy_ms,
+                "retx_len": hb.retx_len,
+            }
+            if link.last_hb_us is not None:
+                fields["hb_age_ms"] = max(0, (now_us - link.last_hb_us) // 1000)
+            if hb.last_cb_us > 0:  # 0 = no broker callback since the Agent started
+                fields["last_cb_age_s"] = max(0, (now_us - hb.last_cb_us) // 1_000_000)
+            for field_name, value in fields.items():
+                out.set("agent_host", value, agent=aid, field=field_name)
 
     # ---- Readiness & Routing ----
 
@@ -362,12 +467,19 @@ class AgentManager(ServerHandler):
         params: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        origin: str | None = None,
     ) -> dict[str, Any]:
+        """``origin`` overrides the origin of the current context for metrics."""
         link = self.current_link(agent_id)
         if link is None:
+            self._count_offline(agent_id, method, origin)
             raise GatewayError(E_AGENT_OFFLINE, f"agent {agent_id} is offline")
         t_s = timeout_s if timeout_s is not None else self.config.agent_listen.rpc_timeouts_ms.timeout_s(method)
-        return await link.rpc.call(method, params, timeout_s=t_s)
+        return await link.rpc.call(method, params, timeout_s=t_s, origin=origin)
+
+    def _count_offline(self, agent_id: str, method: str, origin: str | None) -> None:
+        org = current_origin() if origin is None else origin
+        _AgentRpcObserver(self._metrics, agent_id).done(method, org, "offline", None, None)
 
     async def call_account(
         self,
@@ -376,11 +488,16 @@ class AgentManager(ServerHandler):
         extra_params: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        origin: str | None = None,
     ) -> dict[str, Any]:
-        link = self.link_for(acct)
+        try:
+            link = self.link_for(acct)
+        except GatewayError:
+            self._count_offline(acct.agent_id, method, origin)
+            raise
         params = {**link.p_acc(acct), **extra_params}
         t_s = timeout_s if timeout_s is not None else self.config.agent_listen.rpc_timeouts_ms.timeout_s(method)
-        return await link.rpc.call(method, params, timeout_s=t_s)
+        return await link.rpc.call(method, params, timeout_s=t_s, origin=origin)
 
     async def account_status_changes(self) -> AsyncIterator[AccountStatusEvent]:
         q: asyncio.Queue[AccountStatusEvent] = asyncio.Queue(maxsize=1024)
@@ -452,6 +569,7 @@ class AgentManager(ServerHandler):
         link.rpc.fail_all(E_AGENT_OFFLINE, f"agent disconnected: {reason}")
         if self._links.get(link.agent_id) is link:
             self._links.pop(link.agent_id, None)
+            self._metrics.link.inc(link.agent_id, "lost")
             for acct in self.router.accounts_for_agent(link.agent_id):
                 self.set_account_state(acct.account_id, AccountReadiness.OFFLINE, reason=reason)
             verdict = self._record_link_churn(link, reason)
@@ -601,7 +719,7 @@ class AgentManager(ServerHandler):
                     probe_s = self.config.agent_listen.duplicate_probe_timeout_ms / 1000.0
                     alive = False
                     try:
-                        await old.rpc.call("sys.ping", {}, timeout_s=probe_s)
+                        await old.rpc.call("sys.ping", {}, timeout_s=probe_s, origin="diag")
                         alive = True
                     except Exception:
                         alive = False
@@ -665,6 +783,7 @@ class AgentManager(ServerHandler):
                 max_inflight=256,
                 clock=self._clock,
                 on_late_response=_late_cb,
+                observer=_AgentRpcObserver(self._metrics, reg.agent_id),
             )
             now_m = self._clock.mono()
             session_id = f"a-{uuid.uuid4().hex[:8]}"
@@ -692,6 +811,7 @@ class AgentManager(ServerHandler):
 
             self._links[reg.agent_id] = link
             self._active_by_peer[s.peer_id] = link
+            self._metrics.link.inc(reg.agent_id, "registered")
             self.quotes.on_agent_registered(reg.agent_id)
 
             # register_ack is always JSON (§4.2)
@@ -734,6 +854,7 @@ class AgentManager(ServerHandler):
             self._links.pop(old.agent_id, None)
         old.rpc.fail_all(E_AGENT_OFFLINE, reason)
         old.session.close(reason)
+        self._metrics.link.inc(old.agent_id, "replaced")
         if self.flap.record_replacement(old.agent_id):
             transport = old.session.transport_name
             msg = f"agent {old.agent_id} flapping; quarantined for {self.flap.quarantine_s:g}s"

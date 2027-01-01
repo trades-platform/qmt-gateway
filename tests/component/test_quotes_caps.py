@@ -40,7 +40,7 @@ async def test_full_tick_fallback_prefill_and_caps_gating() -> None:
         "old-ag": frozenset({"get_market_data_ex"}),
     }
 
-    async def _rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         calls.append((agent_id, method, dict(params)))
         if method == "get_full_tick":
             return {"f": 1, "rows": [_sample_f1_row(s) for s in params["symbols"]], "missing": [], "aseq_at": 1}
@@ -136,7 +136,7 @@ async def test_lvc_monotonic_guard_and_stale_refresh() -> None:
     full_tick_rows: list[list[Any]] = []
     rpc_calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def _rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         rpc_calls.append((method, dict(params)))
         if method == "get_full_tick":
             return {"f": 1, "rows": list(full_tick_rows), "missing": [], "aseq_at": 1}
@@ -226,7 +226,7 @@ async def test_release_now_keeps_shared_subscriptions_and_push_only_sinks() -> N
     calls: list[tuple[str, list[str]]] = []
     fail_unsub = {"n": 0}
 
-    async def _rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         if method == "subscribe_quote":
             calls.append((method, list(params["symbols"])))
             failed = {s: "E_QMT_PERMISSION" for s in params["symbols"] if s == "000002.SZ"}
@@ -345,7 +345,7 @@ async def test_degraded_cleanup_and_recovery_resync_are_serialized() -> None:
     calls: list[tuple[str, list[str]]] = []
     cleanup_gate = asyncio.Event()
 
-    async def _rpc(_aid: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(_aid: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         calls.append((method, list(params.get("symbols", []))))
         if method == "unsubscribe_quote":
             await cleanup_gate.wait()  # demoted-source cleanup hangs in flight

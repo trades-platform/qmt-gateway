@@ -25,6 +25,7 @@ from typing import Any
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.storage.db import Database
+from qmt_gateway.telemetry import internal_context
 from qmt_gateway.transport.http_json import HttpJsonError, HttpsJsonClient
 
 log = logging.getLogger("qmt_gateway.core.exchange_calendar")
@@ -221,7 +222,9 @@ class ExchangeCalendar:
             return
         now = self._clock.now_dt()
         if self._synced_day != self._sync_day(now) or f"{now:%Y-%m}" not in self._months:
-            self._task = asyncio.get_running_loop().create_task(self.sync(), name="exchange-calendar-sync")
+            self._task = asyncio.get_running_loop().create_task(
+                self.sync(), name="exchange-calendar-sync", context=internal_context()
+            )
 
     async def shutdown(self) -> None:
         if self._task is not None:

@@ -38,6 +38,7 @@ from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.credit_snapshot import CreditReadSnapshot
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS, broker_order_digest
+from qmt_gateway.core.order_metrics import rpc_origin
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
@@ -50,6 +51,7 @@ from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO, DispatchStatusDTO, DispatchStatusEntryDTO
 from qmt_gateway.storage.db import Database, UnitOfWork
 from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.telemetry import internal_context
 
 log = logging.getLogger("qmt_gateway.core.reconciler")
 RECON_BATCH_SIZE: int = 500
@@ -184,7 +186,8 @@ class Reconciler:
         return self._query_seq
 
     def _spawn(self, coro: Any, name: str) -> asyncio.Task[Any]:
-        t = asyncio.get_running_loop().create_task(coro, name=name)
+        # Often started from an order or web request, which must not be charged for the recovery work.
+        t = asyncio.get_running_loop().create_task(coro, name=name, context=internal_context())
         self._tasks.add(t)
         t.add_done_callback(self._tasks.discard)
         return t
@@ -272,8 +275,12 @@ class Reconciler:
                 del self.last_query_params[:32]
             timeouts = self.config.agent_listen.rpc_timeouts_ms
             try:
-                orders_resp = await link.rpc.call("query_orders", qo, timeout_s=timeouts.timeout_s("query_orders"))
-                trades_resp = await link.rpc.call("query_trades", qt, timeout_s=timeouts.timeout_s("query_trades"))
+                orders_resp = await link.rpc.call(
+                    "query_orders", qo, timeout_s=timeouts.timeout_s("query_orders"), origin=rpc_origin(o.strategy_id)
+                )
+                trades_resp = await link.rpc.call(
+                    "query_trades", qt, timeout_s=timeouts.timeout_s("query_trades"), origin=rpc_origin(o.strategy_id)
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -299,9 +306,9 @@ class Reconciler:
             obs = ObsKey(link.instance_gen, int(orders_resp.get("aseq_at", link.ingest_last)), self.next_query_seq())
             with UnitOfWork(self.db) as uow:
                 for t in raw_trades:
-                    self.oms.ingest_trade(uow, acct, t, "RECON")
+                    self.oms.ingest_trade(uow, acct, t, "RECON", recon_trigger="probe")
                 for b in raw_orders:
-                    self.oms.ingest_order(uow, acct, b, obs, "RECON")
+                    self.oms.ingest_order(uow, acct, b, obs, "RECON", recon_trigger="probe")
         fresh = self.oms.get_or_load(order_uid)
         return fresh is None or fresh.is_terminal
 
@@ -314,7 +321,9 @@ class Reconciler:
         if link is None:
             return
         try:
-            raw_js = await link.rpc.call("sys.dispatch_status", {"keys": [o.broker_tag]}, timeout_s=1.0)
+            raw_js = await link.rpc.call(
+                "sys.dispatch_status", {"keys": [o.broker_tag]}, timeout_s=1.0, origin=rpc_origin(o.strategy_id)
+            )
             js = msgspec.convert(raw_js, DispatchStatusDTO, strict=False)
         except Exception:
             return
@@ -495,13 +504,15 @@ class Reconciler:
         for batch in _chunks(new_trades, RECON_BATCH_SIZE):
             with UnitOfWork(self.db) as uow:
                 for t in batch:
-                    self.oms.ingest_trade(uow, acct, t, "RECON")
+                    self.oms.ingest_trade(uow, acct, t, "RECON", recon_trigger=trigger)
             await asyncio.sleep(0)
 
         for batch in _chunks(chg_orders, RECON_BATCH_SIZE):
             with UnitOfWork(self.db) as uow:
                 for b in batch:
-                    self.oms.ingest_order(uow, acct, b, obs, "RECON", matched_uids=matched_uids)
+                    self.oms.ingest_order(
+                        uow, acct, b, obs, "RECON", matched_uids=matched_uids, recon_trigger=trigger
+                    )
             await asyncio.sleep(0)
 
         # Final reconciliation UoW: tag floor, dangling decisions, GRACE progression, missing check, EOD
