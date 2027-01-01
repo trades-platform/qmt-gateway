@@ -31,7 +31,7 @@ function AgentMeta({ a }: { a: AgentView }): ReactNode {
   return (
     <span className="line2">
       <span>
-        RTT p50 {a.ping?.p50_rtt_us != null ? `${fmtUs(a.ping.p50_rtt_us)} ms` : "--"}
+        探测 RTT {a.ping?.p50_rtt_us != null ? `${fmtUs(a.ping.p50_rtt_us)} ms` : "--"}
       </span>
       <span>GIL p99 {a.hb != null ? `${a.hb.gil_lag_p99_ms.toFixed(1)} ms` : "--"}</span>
     </span>
