@@ -7,6 +7,7 @@ import type { StrategiesListResp, StrategySummaryView } from "../../api/strategi
 import type { PnlState } from "./pnl";
 import type { ConfirmableAction } from "./StrategyDialogs";
 import type { StrategyEntriesState } from "./strategyEntries";
+import type { StrategyFilter } from "./strategyFilter";
 
 export interface StrategiesState {
   data: StrategiesListResp | null;
@@ -26,6 +27,9 @@ export interface StrategiesState {
   restoreSelected: () => void;
   /** 列表页离开时的滚动位置，返回时恢复 */
   listScroll: MutableRefObject<number>;
+  /** 列表筛选；进详情再返回时保留 */
+  listFilter: StrategyFilter;
+  setListFilter: (f: StrategyFilter) => void;
 
   openStopAll: () => void;
   openCreate: () => void;

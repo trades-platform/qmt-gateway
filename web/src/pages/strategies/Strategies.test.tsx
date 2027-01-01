@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import type { ReactNode } from "react";
+import { act, useState, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { StaticRouter } from "react-router-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -40,6 +40,15 @@ import { ParamsForm } from "./ParamsForm";
 import { pnlAmount, pnlText } from "./pnl";
 import { StrategiesPage } from "./StrategiesPage";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
+import {
+  clearFilters,
+  DEFAULT_STRATEGY_FILTER,
+  filterMeta,
+  filterStrategies,
+  UNASSIGNED_ACCOUNT,
+  withScope,
+  type StrategyFilter,
+} from "./strategyFilter";
 import { StrategyRunActions } from "./StrategyActions";
 import { shutdownStatus } from "./shutdown";
 import { shouldCloseModalOnKey } from "../../ui/Modal";
@@ -141,6 +150,8 @@ function withStrategies(over: Partial<StrategiesState>, children: ReactNode): JS
     toggleRestoreSid: NOOP,
     restoreSelected: NOOP,
     listScroll: { current: 0 },
+    listFilter: DEFAULT_STRATEGY_FILTER,
+    setListFilter: NOOP,
     openStopAll: NOOP,
     openCreate: NOOP,
     openConfirm: NOOP,
@@ -447,7 +458,11 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
 
   it("列表行只保留启停、当前需要的恢复操作和详情入口", () => {
     const rowButtons = (s: StrategySummaryView): string[] => {
-      const body = /<tbody>(.*?)<\/tbody>/s.exec(renderList([s]))![1]!;
+      const list = withStrategies(
+        { data: { ...LIST_DATA, items: [s] }, listFilter: { ...DEFAULT_STRATEGY_FILTER, scope: "all" } },
+        <StrategiesPage />,
+      );
+      const body = /<tbody>(.*?)<\/tbody>/s.exec(renderToStaticMarkup(list))![1]!;
       const cell = body.slice(body.lastIndexOf("<td>"));
       return [...cell.matchAll(/<(?:button|a)[^>]*>(.*?)<\/(?:button|a)>/g)].map((m) => m[1]!);
     };
@@ -456,6 +471,125 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(rowButtons(SAMPLE_FAILED)).toEqual(["启动", "取消切换", "详情"]);
     expect(rowButtons(inState("STOPPED", { kind: "external_host", risk_paused: false }))).toEqual(["应用 rev 2", "详情"]);
     expect(rowButtons(inState("STOPPED", { state: "ARCHIVED" }))).toEqual(["详情"]);
+  });
+
+  const healthy = (sid: string, over: Partial<StrategySummaryView> = {}): StrategySummaryView =>
+    inState("RUNNING", { sid, risk_paused: false, ...over });
+  const archived = (sid: string, over: Partial<StrategySummaryView> = {}): StrategySummaryView =>
+    inState("STOPPED", { sid, state: "ARCHIVED", ...over });
+
+  it("筛选按范围、分词搜索、状态与空值取交集；风控暂停仍算运行中，归档排最后", () => {
+    const items = [
+      archived("grid_old", { allowed_accounts: [] }),
+      healthy("grid_run", { display_name: "沪深 网格" }),
+      healthy("grid_risk", { risk_paused: true, mode: "paper" }),
+      inState("STOPPED", { sid: "ext_on", kind: "external_host", risk_paused: false, entry: "my.pairs:Pairs" }),
+      inState("STOPPED", { sid: "idle", risk_paused: false, connected: false, kind: null, mode: null, entry: null }),
+      inState("BACKOFF", { sid: "retrying", risk_paused: false, allowed_accounts: ["acc_b"] }),
+      inState("STOPPED", { sid: "broken", risk_paused: false, state: "INVALID", allowed_accounts: [] }),
+    ];
+    const cases: [Partial<StrategyFilter>, string[]][] = [
+      [{}, ["grid_run", "grid_risk", "ext_on", "idle", "retrying", "broken"]],
+      [{ scope: "archived" }, ["grid_old"]],
+      [{ scope: "all", query: "GRID_" }, ["grid_run", "grid_risk", "grid_old"]],
+      [{ query: "  网格 沪深 " }, ["grid_run"]],
+      [{ query: "pairs" }, ["ext_on"]],
+      [{ status: "running" }, ["grid_run", "grid_risk", "ext_on"]],
+      [{ status: "idle" }, ["idle"]],
+      [{ status: "problem" }, ["retrying", "broken"]],
+      [{ status: "risk_paused" }, ["grid_risk"]],
+      [{ mode: "none" }, ["idle"]],
+      [{ kind: "none" }, ["idle"]],
+      [{ account: UNASSIGNED_ACCOUNT }, ["broken"]],
+      [{ account: "acc_b", status: "running" }, []],
+    ];
+    for (const [over, expected] of cases) {
+      const got = filterStrategies(items, { ...DEFAULT_STRATEGY_FILTER, ...over }).map((x) => x.sid);
+      expect(got, JSON.stringify(over)).toEqual(expected);
+    }
+
+    // 状态数量不受所选状态影响，但受其他条件影响；没显示出来的异常策略要能数到
+    const f: StrategyFilter = { ...DEFAULT_STRATEGY_FILTER, query: "r", status: "running" };
+    const meta = filterMeta(items, filterStrategies(items, f), f);
+    expect(meta.scope).toEqual({ active: 6, archived: 1, all: 7 });
+    expect(meta.status).toEqual({ "": 5, running: 3, idle: 0, problem: 2, risk_paused: 1 });
+    expect(meta.hiddenProblems).toBe(2);
+    expect(withScope(f, "archived")).toEqual({ ...f, scope: "archived", status: "" });
+    expect(clearFilters({ ...f, scope: "all" })).toEqual({ ...DEFAULT_STRATEGY_FILTER, scope: "all" });
+  });
+
+  function FilterablePage({ items }: { items: StrategySummaryView[] }): JSX.Element {
+    const [listFilter, setListFilter] = useState(DEFAULT_STRATEGY_FILTER);
+    return withStrategies({ data: { ...LIST_DATA, items }, listFilter, setListFilter }, <StrategiesPage />);
+  }
+
+  it("默认不显示已归档；只命中归档策略的搜索可放宽范围查看，重置时保留范围并把焦点交还搜索框", async () => {
+    const dom = await mountDom(<FilterablePage items={[healthy("s_on"), archived("s_old")]} />);
+    const rows = (): (string | null)[] => [...dom.host.querySelectorAll("tbody .strategy-name")].map((a) => a.textContent);
+    const search = (): HTMLInputElement => dom.find('[aria-label="搜索策略"]');
+    const scope = (): string | null => dom.find('[aria-label="范围"] [aria-pressed="true"]').textContent;
+    expect(rows()).toEqual(["s_on"]);
+
+    await dom.click(dom.button("已归档"));
+    expect(rows()).toEqual(["s_old"]);
+    expect(dom.host.querySelector('[aria-label="运行状态"]')).toBeNull();
+
+    await dom.click(dom.button("使用中"));
+    await dom.change(search(), "old");
+    expect(rows()).toEqual([]);
+    await dom.click(dom.button("在全部范围中查看 (1)"));
+    expect(rows()).toEqual(["s_old"]);
+
+    await dom.change(search(), "nothing");
+    await dom.click([...dom.host.querySelectorAll<HTMLElement>(".strategy-empty button")].at(-1)!);
+    expect([scope(), search().value, rows()]).toEqual(["全部 2", "", ["s_on", "s_old"]]);
+    expect(document.activeElement).toBe(search());
+
+    await dom.change(search(), "on");
+    await act(async () => {
+      search().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(search().value).toBe("");
+    await dom.unmount();
+  });
+
+  it("异常策略被筛掉时给出提醒，点击后只显示异常策略", async () => {
+    const dom = await mountDom(
+      <FilterablePage items={[healthy("s_on"), inState("FAILED", { sid: "s_bad", risk_paused: false })]} />,
+    );
+    expect(dom.host.textContent).not.toContain("异常策略未显示");
+    await dom.click([...dom.find('[aria-label="运行状态"]').querySelectorAll("button")][1]!);
+    expect(dom.find("tbody").textContent).not.toContain("s_bad");
+    await dom.click(dom.button("1 个异常策略未显示"));
+    expect(dom.find("tbody").textContent).toContain("s_bad");
+    expect(dom.find("tbody").textContent).not.toContain("s_on");
+    await dom.unmount();
+  });
+
+  it("有策略未显示时收益合计注明全部策略；首次加载显示加载中，出错才显示失败", () => {
+    const pnl: StrategiesPnlResp = {
+      ts_us: 0,
+      items: [pnlOf("s_on"), pnlOf("s_old")],
+      totals: {
+        today_e4: 10_000,
+        month_e4: 0,
+        year_e4: 0,
+        total_e4: 20_000,
+        today_excluded_sids: [],
+        month_excluded_sids: [],
+        year_excluded_sids: [],
+        total_excluded_sids: [],
+      },
+    };
+    const render = (over: Partial<StrategiesState>): string =>
+      renderToStaticMarkup(withStrategies({ pnl: { data: pnl, failed: false }, ...over }, <StrategiesPage />));
+    const data = { ...LIST_DATA, items: [healthy("s_on"), archived("s_old")] };
+    expect(render({ data })).toMatch(/>全部策略<.*今日合计.*\+1\.00/s);
+    expect(render({ data, listFilter: { ...DEFAULT_STRATEGY_FILTER, scope: "all" } })).not.toContain(">全部策略<");
+
+    expect(render({ data: null })).toContain("正在加载策略列表");
+    expect(render({ data: null })).not.toContain("策略列表加载失败");
+    expect(render({ data: null, error: "down" })).toContain("策略列表加载失败");
   });
 
   it("状态说明给出进程号、未连接提示与停止原因；外部策略按连接情况显示", () => {

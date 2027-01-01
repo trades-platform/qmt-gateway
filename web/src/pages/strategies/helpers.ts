@@ -91,7 +91,7 @@ export function strategyRowStatus(s: StrategySummaryView): StrategyRowStatus {
   return { label: "已停止 (STOPPED)", tone: "default", detail: unattended ? exitDetail(s) : null, running: false };
 }
 
-function procState(s: StrategySummaryView): string {
+export function procState(s: StrategySummaryView): string {
   return (s.proc_state || "STOPPED").toUpperCase();
 }
 
@@ -959,6 +959,13 @@ export const STRATEGY_KIND_OPTIONS: readonly StrategySelectOption[] = [
   { value: "external_host", label: "外部进程运行", hint: "策略进程在外部自行启动，通过北向接口接入网关。" },
   { value: "unmanaged_sdk", label: "独立 SDK 接入", hint: "任意使用北向 SDK 的程序自行连接网关，不受托管限制。" },
 ];
+
+/** 列表与筛选用的短名称 */
+export const STRATEGY_KIND_SHORT: Readonly<Record<string, string>> = {
+  managed: "网关托管",
+  external_host: "外部进程",
+  unmanaged_sdk: "独立 SDK",
+};
 
 export const STRATEGY_MODE_OPTIONS: readonly StrategySelectOption[] = [
   { value: "live", label: "实盘", hint: "真实下单到券商；启动前会强制校验接管确认和断线撤单保护。", warn: true },

@@ -27,6 +27,7 @@ import {
   type ConfirmableAction,
 } from "./StrategyDialogs";
 import { shouldReloadEntries, useStrategyEntries } from "./strategyEntries";
+import { DEFAULT_STRATEGY_FILTER, type StrategyFilter } from "./strategyFilter";
 
 const POLL_MS = 4000;
 
@@ -55,6 +56,8 @@ export function StrategiesLayout(): ReactNode {
   const [modal, setModal] = useState<ActiveModal | null>(null);
   const knownRestorableSidsRef = useRef<Set<string> | null>(null);
   const listScroll = useRef(0);
+  // 不写入 URL 或 localStorage：旧筛选可能藏起正在运行的策略，刷新后恢复默认
+  const [listFilter, setListFilter] = useState<StrategyFilter>(DEFAULT_STRATEGY_FILTER);
   const modalReqRef = useRef(0);
   const pollSeqRef = useRef({ issued: 0, applied: 0 });
 
@@ -177,6 +180,8 @@ export function StrategiesLayout(): ReactNode {
       });
     },
     listScroll,
+    listFilter,
+    setListFilter,
 
     openStopAll: () => openModal({ type: "stop_all" }),
     openCreate: () => openConfigModal({ type: "create" }),
@@ -233,7 +238,11 @@ export function StrategiesLayout(): ReactNode {
           onReloadEntries={reloadEntries}
           availableAccounts={availableAccounts}
           onClose={close}
-          onDone={done}
+          onDone={() => {
+            // 否则新策略可能被当前筛选挡住
+            setListFilter(DEFAULT_STRATEGY_FILTER);
+            done();
+          }}
         />
       )}
       {modal?.type === "edit" && (
