@@ -27,7 +27,7 @@ from qmt_gateway.protocol.codec import (
     decode_payload_dict,
     encode_envelope,
 )
-from tests.helpers.metrics_kit import counts
+from tests.helpers.metrics_kit import counts, samples
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, market_table, order_params, place
 from qmt_gateway.constants import E_IDEMPOTENCY_CONFLICT
@@ -374,3 +374,132 @@ async def test_idempotent_hit_produces_no_new_ack(tmp_path: Path) -> None:
         await cli.recv_until("hb")
         assert len(_acks(cli, uid)) == 1 and len(cli.received("ack")) == ack_frames
         assert agent.calls("place_order") == 1
+
+
+# ============================================================================================ request metrics
+
+
+def _nb(h: NbHarness, name: str) -> dict[tuple[str, ...], int]:
+    return counts(h.svc.telemetry.registry, name)
+
+
+async def test_requests_are_counted_by_what_the_client_really_got(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path) as h:
+        agent = _script(h)
+        cli = await h.connect(SID)
+        assert (await cli.rpc("sys.ping")).e is None
+        assert (await place(cli, "m-1")).e is None
+        assert (await place(cli, "m-1")).p["duplicate"] is True
+        uid = h.svc._app.repo.find_uid_by_cid(SID, "m-1")
+        cancel = {"account_id": STOCK, "order_uid": uid, "client_cancel_id": "cc-1"}
+        for _ in range(2):
+            assert (await cli.rpc("cancel_order", cancel)).e is None
+        assert_error(await cli.rpc("get_market_data", {"symbols": []}), E_INVALID_PARAM)
+        # The Agent refuses some, then all of the symbols.
+        agent.reply("subscribe_quote", lambda p: {"subscribed": {}, "failed": {p["symbols"][0]: "E_QMT_EXCEPTION"}})
+        some = await cli.rpc("subscribe_quotes", {"symbols": [SYM, "600001.SH"]})
+        none = await cli.rpc("subscribe_quotes", {"symbols": ["600002.SH"]})
+        assert (len(some.p["subscribed"]), len(none.p["subscribed"])) == (1, 0)
+
+        assert _nb(h, "nb_rpc_total") == {
+            ("sys.ping", "diag", "OK"): 1,
+            ("place_order", "strategy", "OK"): 1,
+            ("place_order", "strategy", "_duplicate"): 1,
+            ("cancel_order", "strategy", "OK"): 1,
+            ("cancel_order", "strategy", "_duplicate"): 1,
+            ("get_market_data", "strategy", "E_INVALID_PARAM"): 1,
+            ("subscribe_quotes", "strategy", "_partial"): 1,
+            ("subscribe_quotes", "strategy", "_rejected"): 1,
+        }
+        assert samples(h.svc.telemetry.registry, "nb_rpc_latency_us") == {
+            ("sys.ping", "diag"): 1,
+            ("place_order", "strategy"): 1,
+            ("cancel_order", "strategy"): 1,
+        }
+        assert _nb(h, "nb_strategy_rpc_total") == {
+            (SID, "diag", "ok"): 1,
+            (SID, "strategy", "ok"): 2,
+            (SID, "strategy", "negative"): 3,
+            (SID, "strategy", "partial"): 1,
+            (SID, "strategy", "client_err"): 1,
+        }
+
+
+async def test_order_rejected_by_risk_is_not_a_success(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path, extra={"risk": {"accounts": {STOCK: {"max_order_qty": 100}}}}) as h:
+        cli = await h.connect(SID)
+        res = await place(cli, "big", qty=200)
+        assert res.e is None and res.p["order"]["state"] == "REJECTED"
+        assert _nb(h, "nb_rpc_total") == {("place_order", "strategy", "_rejected"): 1}
+        assert samples(h.svc.telemetry.registry, "nb_rpc_latency_us") == {}
+
+
+async def test_requests_without_an_answer_are_settled_once(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path) as h:
+        agent = _script(h)
+        agent.hold("get_market_data")
+        cli = await h.connect(SID)
+        s = h.session_of(SID)
+        assert s is not None
+
+        # The answer is ready but the transport refuses it.
+        real_send = s.send
+        s.send = lambda *_a, **_kw: False  # type: ignore[method-assign]
+        cli.send_rpc("sys.ping")
+        await h.wait_until(lambda: _nb(h, "nb_rpc_total") == {("sys.ping", "diag", "_unsent"): 1})
+        s.send = real_send  # type: ignore[method-assign]
+
+        # Cancelled while waiting for the Agent, and cancelled before the task ran at all.
+        cli.send_rpc("get_market_data", _md(count=1))
+        await h.wait_until(lambda: agent.outstanding() == 1)
+        env, codec = decode_envelope(
+            encode_envelope(t="rpc_req", ts_us=1, codec=CODEC_JSON, id=900, m="query_orders", p={"account_id": STOCK})
+        )
+        h.hub.rpc.on_request(s, env, codec)
+        s.close("test")
+        await h.settle(0.02)
+        agent.release("get_market_data")
+        await h.settle(0.02)
+        assert _nb(h, "nb_rpc_total") == {
+            ("sys.ping", "diag", "_unsent"): 1,
+            ("get_market_data", "strategy", "_closed"): 1,
+            ("query_orders", "strategy", "_closed"): 1,
+        }
+        assert _nb(h, "nb_strategy_rpc_total") == {(SID, "diag", "closed"): 1, (SID, "strategy", "closed"): 2}
+        assert samples(h.svc.telemetry.registry, "nb_rpc_latency_us") == {}
+
+
+async def test_busy_replies_keep_their_reason_and_end_in_a_flood_close(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path, northbound={"session": {"rpc_burst": 2, "rpc_rate_per_s": 1}}) as h:
+        cli = await h.connect(SID)
+        for _ in range(5):  # two requests pass, two are answered E_BUSY, the fifth closes the session
+            cli.send_rpc("query_orders", {"account_id": STOCK})
+        await cli.wait_closed()
+        await h.wait_until(lambda: sum(_nb(h, "nb_rpc_total").values()) == 5)
+        assert _nb(h, "nb_busy_total") == {("strategy", "rate"): 3}
+        codes = {code: n for (_m, _o, code), n in _nb(h, "nb_rpc_total").items()}
+        assert codes["E_BUSY"] == 2 and codes["_flood"] == 1
+
+
+async def test_gate_wait_and_occupancy(tmp_path: Path) -> None:
+    async with NbHarness(tmp_path, northbound={"agent_bound": {"heavy_concurrency": 1}}) as h:
+        agent = _script(h)
+        agent.hold("get_market_data")
+        cli = await h.connect(SID)
+        reg, heavy = h.svc.telemetry.registry, h.hub.rpc.gates["heavy"]
+        rids = [cli.send_rpc("get_market_data", _md(count=n)) for n in (1, 2)]
+        await h.wait_until(lambda: agent.outstanding() == 1 and heavy.waiting == 1)
+        slots = {k[1]: v for k, v in reg.collect().items() if k[0] == "nb_gate_slots"}
+        assert {dict(k)["state"]: v for k, v in slots.items() if ("gate", "heavy") in k} == {
+            "in_use": 1,
+            "waiting": 1,
+            "capacity": 1,
+        }
+        h.clock.advance(0.25)
+        agent.release("get_market_data")
+        await h.wait_until(lambda: agent.outstanding() == 1)
+        agent.release("get_market_data")
+        for rid in rids:
+            await cli.recv_until("rpc_resp", pred=lambda f, rid=rid: f.id == rid)
+        (wait,) = [x for x in h.svc.telemetry.window_view().histograms if x.name == "nb_gate_wait_us"]
+        assert (wait.labels, wait.n, wait.sum_us) == ({"gate": "heavy", "origin": "strategy"}, 2, 250_000)

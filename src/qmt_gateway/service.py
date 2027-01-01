@@ -74,7 +74,7 @@ from qmt_gateway.core.event_bus import (
     StoredEvent,
     StreamMarker,
 )
-from qmt_gateway.core.metrics_hub import MetricsHub
+from qmt_gateway.core.metrics_hub import MetricsHub as MetricsHub
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport

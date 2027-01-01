@@ -64,6 +64,7 @@ class NorthboundHandle:
                 await hub.quote_channel.start()
             hub.warn_lan_exposure()
             hub.fanout.attach()
+            hub.service.telemetry.registry.add_collector(hub.collect_gauges)
             if self.run_ticker:
                 self._ticker = asyncio.get_running_loop().create_task(self._run_ticker(), name="nb-ticker")
             now = self.clock.mono()
