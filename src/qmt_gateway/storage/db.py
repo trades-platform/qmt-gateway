@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from qmt_gateway.errors import ConfigError
 from qmt_gateway.storage.fs_perms import check_dir_permissions, tighten_db_files
+from qmt_gateway.telemetry import Histogram
 
 if sys.platform == "win32":
     import msvcrt
@@ -143,6 +144,7 @@ class Database:
         on_index_rebuild: Callable[[], None] | None = None,
         lifecycle_lock: DbLifecycleLock | None = None,
         synchronous: str = "NORMAL",
+        commit_histogram: Histogram | None = None,
     ) -> None:
         if synchronous not in ("NORMAL", "FULL"):
             raise ValueError(f"invalid SQLite synchronous mode: {synchronous!r}")
@@ -157,6 +159,7 @@ class Database:
         self._on_safe_mode = on_safe_mode
         self._on_index_rebuild = on_index_rebuild
         self.commit_durations_us: list[int] = []
+        self._commit_histogram = commit_histogram
         self._inject_commit_error: Exception | None = None
 
         if str(path) != ":memory:":
@@ -393,6 +396,8 @@ class UnitOfWork:
         self.db.commit_durations_us.append(dur_us)
         if len(self.db.commit_durations_us) > 4096:
             del self.db.commit_durations_us[:2048]
+        if self.db._commit_histogram is not None:
+            self.db._commit_histogram.observe(dur_us)
 
         for fn in self._state:
             try:

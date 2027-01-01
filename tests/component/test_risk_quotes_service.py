@@ -279,7 +279,7 @@ async def test_qte_01_04_08_and_svc_02_04_05(tmp_path: Path) -> None:
     ctx = CallerContext.internal("qte-test")
     agent_calls: list[str] = []
 
-    async def _spy_rpc(agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _spy_rpc(agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         agent_calls.append(method)
         if method == "get_market_data":
             return {

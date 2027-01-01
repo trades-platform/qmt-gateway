@@ -8,13 +8,15 @@ loop thread: there are no locks. Recording never raises into the caller; interna
 from __future__ import annotations
 
 from bisect import bisect_left
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import Context, ContextVar, Token, copy_context
 from dataclasses import dataclass
 from typing import Final
 
 ORIGINS: Final = ("strategy", "web", "internal", "diag")
 OTHER: Final = "_other"
+# Marks a call made for diag and other work at once. Not an origin: such calls are counted in a metric of their own.
+MIXED_ORIGIN: Final = "mixed"
 # Inclusive upper bounds; an 18th bucket takes everything above the last one.
 BUCKETS_US: Final = (
     100, 250, 500, 1_000, 2_000, 5_000, 10_000, 25_000, 50_000, 100_000,
@@ -55,6 +57,16 @@ def internal_context() -> Context:
     ctx = copy_context()
     ctx.run(_origin.set, "internal")
     return ctx
+
+
+def merge_origins(origins: Iterable[str]) -> str:
+    """Origin of one call serving several requests; real traffic of different origins becomes ``internal``."""
+    distinct = set(origins)
+    if len(distinct) == 1:
+        return distinct.pop()
+    if "diag" in distinct or MIXED_ORIGIN in distinct:
+        return MIXED_ORIGIN
+    return "internal"
 
 
 def bucket_bound(index: int) -> int:

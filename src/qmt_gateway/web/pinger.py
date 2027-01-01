@@ -12,6 +12,7 @@ import time
 from qmt_gateway.constants import E_INTERNAL
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.service import GatewayService
+from qmt_gateway.telemetry import set_origin
 from qmt_gateway.web.views import WORKBENCH_CALLER, PingView
 
 log = logging.getLogger("qmt_gateway.web.pinger")
@@ -59,6 +60,7 @@ class AgentPinger:
             self._task = None
 
     async def _loop(self) -> None:
+        set_origin("diag")
         try:
             while self._running:
                 try:

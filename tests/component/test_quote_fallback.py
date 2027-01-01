@@ -79,7 +79,7 @@ class _Kit:
     def _update_subs(self, a: str, *, added: Any = (), removed: Any = (), whole_active: Any = None) -> None:
         self.subs[a] = (self.subs[a] | set(added)) - set(removed)
 
-    async def _rpc(self, agent: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(self, agent: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         self.rpcs.append((agent, method))
         if method == "get_full_tick":
             return {"f": 1, "rows": [self._row(agent, s) for s in params["symbols"]], "missing": [], "aseq_at": 1}

@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from qmt_gateway import constants
 from qmt_gateway.constants import ERROR_CODE_NUMBERS, NB_ERROR_CODE_NUMBERS
+
+# Every canonical code, including the few without a number.
+ERROR_CODES: frozenset[str] = frozenset(
+    value for name, value in vars(constants).items() if name.startswith("E_") and isinstance(value, str)
+)
 
 
 class GatewayError(Exception):

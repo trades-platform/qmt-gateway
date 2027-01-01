@@ -8,9 +8,11 @@ from pathlib import Path
 
 from qmt_gateway.clock import FakeClock
 from qmt_gateway.config import MetricsConfig, load_config_text
+from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.metrics_hub import CLOCK_STEP, EDGE, LATE_CUT, MULTI_MINUTE, Batch, MetricsHub
 from qmt_gateway.service import GatewayService
 from qmt_gateway.telemetry import Counter, GaugeWriter
+from tests.helpers.metrics_kit import counts
 
 MINUTE_US = 60_000_000
 
@@ -132,6 +134,18 @@ def test_windows_cover_their_length_and_report_gauges_and_percentiles() -> None:
     assert view.histograms == [] and [(g.value, g.max) for g in view.gauges] == [(0, 0)]
 
 
+def test_alert_codes_sent_by_agents_cannot_exhaust_the_series() -> None:
+    clock = FakeClock()
+    hub = MetricsHub(MetricsConfig(), clock=clock)
+    alerts = AlertSink(clock)
+    hub.watch_alerts(alerts)
+    alerts.emit("order 8880001 failed", level="ERROR")
+    for i in range(300):
+        alerts.emit(f"CODE_{i}", level="ERROR")
+    seen = counts(hub.registry, "alert_total")
+    assert len(seen) == 201 and seen[("_other", "ERROR")] == 101 and seen[("CODE_0", "ERROR")] == 1
+
+
 async def test_gateway_ticker_drives_the_hub_and_disabled_metrics_record_nothing(tmp_path: Path) -> None:
     for enabled in (True, False):
         cfg = load_config_text(
@@ -154,6 +168,8 @@ async def test_gateway_ticker_drives_the_hub_and_disabled_metrics_record_nothing
             else:
                 await asyncio.sleep(0.3)
             view = svc.telemetry.window_view("5m")
-            assert (sampled.is_set(), len(view.gauges), len(view.counters)) == (enabled, enabled, enabled)
+            names = {v.name for v in (*view.gauges, *view.counters)}
+            assert sampled.is_set() is enabled
+            assert names >= {"depth", "events"} if enabled else not names
         finally:
             await svc.stop(grace_s=0.1)

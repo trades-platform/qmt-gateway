@@ -38,7 +38,7 @@ class _Upstream:
         self.whole: dict[str, bool] = {}
         self.added_log: list[tuple[str, list[str]]] = []
 
-    async def rpc(self, agent_id: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def rpc(self, agent_id: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         syms = list(params["symbols"]) if "symbols" in params else list(params.get("filter_symbols", []))
         self.calls.append((agent_id, method, syms))
         if (agent_id, method) in self.hold:

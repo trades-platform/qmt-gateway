@@ -31,6 +31,7 @@ from qmt_gateway.web.auth import BearerAuthMiddleware
 from qmt_gateway.web.bench import BenchManager
 from qmt_gateway.web.errors import register_error_handlers
 from qmt_gateway.web.order_loop import OrderLoopManager
+from qmt_gateway.web.origin import OriginMiddleware
 from qmt_gateway.web.pinger import AgentPinger
 
 _FRONTEND_NOT_BUILT_MSG = "frontend not built: npm --prefix web ci && npm --prefix web run build"
@@ -106,6 +107,7 @@ def create_app_runtime(
     app.state.order_loops = order_loops
     app.state.benches = benches
     app.state.pinger = pinger
+    app.add_middleware(OriginMiddleware)
     app.add_middleware(BearerAuthMiddleware, token=token)
     register_error_handlers(app, static_root=static_root)
 

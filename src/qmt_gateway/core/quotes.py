@@ -7,6 +7,7 @@ import logging
 import math
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable
+from contextvars import Context
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -29,13 +30,22 @@ from qmt_gateway.domain.money import INT64_MAX, float_to_e4
 from qmt_gateway.domain.symbols import classify_symbol, normalize_symbol, sanitize_limit_prices
 from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import FullTickRespDTO, QuoteBatchDTO
+from qmt_gateway.telemetry import Counter, current_origin, internal_context, merge_origins
 import msgspec
 
 log = logging.getLogger("qmt_gateway.core.quotes")
 
 MARKET_DATA_MAX_SYMBOLS: int = 50  # Agent get_market_data accepts 1..50 symbols per call
 
-AgentQuoteCaller = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+class AgentQuoteCaller(Protocol):
+    """``origin`` overrides the origin of the current context for metrics."""
+
+    def __call__(
+        self, agent_id: str, method: str, params: dict[str, Any], /, *, origin: str | None = None
+    ) -> Awaitable[dict[str, Any]]: ...
+
+
 ReadyCheck = Callable[[str], bool]
 ActiveSubsGetter = Callable[[str], tuple[set[str], bool]]
 AgentCapsGetter = Callable[[str], frozenset[str]]
@@ -297,11 +307,13 @@ class QuoteHub:
         *,
         clock: Clock | None = None,
         name_sink: NameSink | None = None,
+        rows_counter: Counter | None = None,
     ) -> None:
         self.config = config
         self.alerts = alerts
         self._name_sink = name_sink
         self._clock = clock or SystemClock()
+        self._rows_counter = rows_counter
 
         self.lvc: dict[str, LvcEntry] = {}
         self._sub_owners: dict[str, set[str]] = {}  # symbol -> set[subscriber_id]
@@ -309,6 +321,9 @@ class QuoteHub:
         # Unowned symbols past debounce (or released immediately) still awaiting an upstream unsubscribe / retry.
         # Never part of _desired_symbols(): a resync must not re-subscribe them.
         self._pending_unsub: dict[str, float] = {}  # symbol -> mono time of the next unsubscribe attempt
+        # The three queues below are drained by long-lived tasks or the Ticker, so each entry carries the metrics
+        # origin of whoever queued it: here, the last holder of a symbol waiting to be unsubscribed.
+        self._release_origin: dict[str, str] = {}
         # Keys the *current* quote source confirmed (subscribe_quote ok and not in `failed`, or covered by a successful
         # whole-market filter update / ready resync). Only these count as subscribed and may linger (§9, D14);
         # `_sub_owners` is holding intent only and never proves an upstream success.
@@ -321,14 +336,14 @@ class QuoteHub:
         self._step_epoch: dict[asyncio.Future[_UpstreamOutcome], int] = {}
         # First-frame LVC prefill: symbols waiting for the single Hub-owned get_full_tick worker (D16: at most one
         # prefill RPC in flight on top of the light/heavy gates).
-        self._prefill_pending: dict[str, None] = {}
+        self._prefill_pending: dict[str, str] = {}  # symbol -> origin
         self._prefill_task: asyncio.Task[Any] | None = None
         # In-flight symbol -> waiting calls with rollback_failed=False (they keep per-symbol `failed` keys).
         self._legacy_waiters: dict[str, int] = {}
         # whole_market filter updates: serialized by one Hub-owned runner; a request with generation g is served by
         # the first update round whose target generation >= g.
         self._filter_gen: int = 0
-        self._filter_waiters: list[tuple[int, asyncio.Future[_UpstreamOutcome]]] = []
+        self._filter_waiters: list[tuple[int, asyncio.Future[_UpstreamOutcome], str]] = []  # (gen, step, origin)
         self._filter_task: asyncio.Task[Any] | None = None
         # Serializes source failover / demoted cleanup / diff-sync so they never interleave across awaits.
         self._sync_lock = asyncio.Lock()
@@ -381,8 +396,8 @@ class QuoteHub:
             return frozenset()
         return self._agent_caps_getter(agent_id)
 
-    def _spawn(self, coro: Any, name: str) -> asyncio.Task[Any]:
-        task = asyncio.get_running_loop().create_task(coro, name=name)
+    def _spawn(self, coro: Any, name: str, *, context: Context | None = None) -> asyncio.Task[Any]:
+        task = asyncio.get_running_loop().create_task(coro, name=name, context=context)
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
         return task
@@ -766,6 +781,8 @@ class QuoteHub:
             return
         recv_us = self._clock.now_us()
         self.ingest_rows(agent_id, batch.rows, recv_us)
+        if self._rows_counter is not None:
+            self._rows_counter.inc(agent_id, n=len(batch.rows))
 
     def on_agent_registered(self, agent_id: str) -> None:
         """Reset cached remote whole-market filter state when an agent registers/re-registers."""
@@ -895,6 +912,12 @@ class QuoteHub:
         for sym, due in sent.items():
             if self._pending_unsub.get(sym) == due:
                 del self._pending_unsub[sym]
+        self._forget_release_origin(sent)
+
+    def _forget_release_origin(self, syms: Iterable[str]) -> None:
+        for sym in syms:
+            if sym not in self._pending_unsub and sym not in self._linger_deadlines:
+                self._release_origin.pop(sym, None)
 
     async def subscribe(
         self,
@@ -974,7 +997,7 @@ class QuoteHub:
                 own_steps: list[asyncio.Future[_UpstreamOutcome]] = []  # upstream steps started this round
                 if self.config.sub_mode == "whole_market":
                     if need or (not switched and attempt == 0):
-                        step = self._request_filter_update()
+                        step = self._request_filter_update(current_origin())
                         own_steps.append(step)
                         for s in need:
                             round_waits[s] = self._upstream_inflight.setdefault(s, step)
@@ -1109,6 +1132,8 @@ class QuoteHub:
             if owners:
                 continue
             del self._sub_owners[sym]
+            if sym not in popped_linger and sym not in popped_pending:
+                self._release_origin[sym] = current_origin()
             if sym in popped_linger:
                 self._linger_deadlines[sym] = popped_linger[sym]
             elif sym in popped_pending:
@@ -1223,13 +1248,15 @@ class QuoteHub:
                     self._upstream_rejected.pop(sym, None)
         return _UpstreamOutcome(failed=failed, reported=frozenset(reported), unknown=not current, epoch=epoch)
 
-    def _request_filter_update(self) -> asyncio.Future[_UpstreamOutcome]:
+    def _request_filter_update(self, origin: str) -> asyncio.Future[_UpstreamOutcome]:
         """Ask for a whole-market filter update covering everything desired from now on (returns its step)."""
         self._filter_gen += 1
         step: asyncio.Future[_UpstreamOutcome] = asyncio.get_running_loop().create_future()
-        self._filter_waiters.append((self._filter_gen, step))
+        self._filter_waiters.append((self._filter_gen, step, origin))
         if self._filter_task is None or self._filter_task.done():
-            self._filter_task = self._spawn(self._run_filter_updates(), name="quote-filter-update")
+            self._filter_task = self._spawn(
+                self._run_filter_updates(), name="quote-filter-update", context=internal_context()
+            )
         return step
 
     async def _run_filter_updates(self) -> None:
@@ -1237,13 +1264,14 @@ class QuoteHub:
         try:
             while self._filter_waiters:
                 target = self._filter_gen
-                batch = [step for gen, step in self._filter_waiters if gen <= target]
-                self._filter_waiters = [(gen, step) for gen, step in self._filter_waiters if gen > target]
-                outcome = await self._apply_filter_update(set(batch))
+                due = [w for w in self._filter_waiters if w[0] <= target]
+                self._filter_waiters = [w for w in self._filter_waiters if w[0] > target]
+                batch = [step for _gen, step, _origin in due]
+                outcome = await self._apply_filter_update(set(batch), merge_origins(w[2] for w in due))
                 self._settle_filter_batch(batch, outcome)
                 batch = []
         finally:
-            queued = [step for _gen, step in self._filter_waiters]
+            queued = [step for _gen, step, _origin in self._filter_waiters]
             self._filter_waiters = []
             aborted = GatewayError(E_QUOTE_SOURCE_UNAVAILABLE, "whole-market filter update aborted")
             if batch:
@@ -1260,7 +1288,9 @@ class QuoteHub:
         for step in batch:
             self._settle_upstream(bound.get(step, []), step, outcome)
 
-    async def _apply_filter_update(self, batch: set[asyncio.Future[_UpstreamOutcome]]) -> _UpstreamOutcome:
+    async def _apply_filter_update(
+        self, batch: set[asyncio.Future[_UpstreamOutcome]], origin: str
+    ) -> _UpstreamOutcome:
         async with self._sync_lock:
             src, prev_demoted = self._select_source_agent_ex()
             rpc = self._rpc_caller
@@ -1272,6 +1302,7 @@ class QuoteHub:
             epoch = self._confirm_epoch
             try:
                 if prev_demoted is not None and prev_demoted != src:
+                    # A failover resync moves every held symbol, not just this batch: it stays ``internal``.
                     await self._sync_after_ready_locked(src)
                     await self._cleanup_demoted_source(prev_demoted)
                     return _UpstreamOutcome(
@@ -1287,6 +1318,7 @@ class QuoteHub:
                         "filter_symbols": sorted(desired),
                         "level": QuoteLevel.LEVEL_1.value,
                     },
+                    origin=origin,
                 )
                 self._remote_whole_filter[src] = set(desired)
                 if self._agent_subs_updater is not None:
@@ -1300,10 +1332,11 @@ class QuoteHub:
 
     def _queue_prefill(self, symbols: list[str]) -> None:
         """Queue first-frame prefill; one Hub-owned worker drains the deduplicated set (one RPC in flight max)."""
+        origin = current_origin()
         for s in symbols:
-            self._prefill_pending[s] = None
+            self._prefill_pending[s] = merge_origins((origin, self._prefill_pending.get(s, origin)))
         if self._prefill_task is None or self._prefill_task.done():
-            self._prefill_task = self._spawn(self._run_prefill(), name="quote-prefill")
+            self._prefill_task = self._spawn(self._run_prefill(), name="quote-prefill", context=internal_context())
 
     def _prefill_wanted(self, sym: str, now_us: int) -> bool:
         if not self._sub_owners.get(sym):
@@ -1315,12 +1348,14 @@ class QuoteHub:
         while self._prefill_pending:
             now_us = self._clock.now_us()
             batch: list[str] = []
+            origins: set[str] = set()
             for s in list(self._prefill_pending):
                 if len(batch) >= 500:
                     break
-                del self._prefill_pending[s]
+                origin = self._prefill_pending.pop(s)
                 if self._prefill_wanted(s, now_us):
                     batch.append(s)
+                    origins.add(origin)
             if not batch:
                 continue
             src = self.peek_source_agent()
@@ -1329,7 +1364,7 @@ class QuoteHub:
                 continue
             epoch = self._confirm_epoch
             try:
-                raw = await rpc(src, "get_full_tick", {"symbols": batch})
+                raw = await rpc(src, "get_full_tick", {"symbols": batch}, origin=merge_origins(origins))
                 dto = msgspec.convert(raw, FullTickRespDTO, strict=False)
             except asyncio.CancelledError:
                 raise
@@ -1393,6 +1428,7 @@ class QuoteHub:
                 dropped.append(sym)
                 if not owners:
                     self._sub_owners.pop(sym, None)
+                    self._release_origin[sym] = current_origin()
                     self._on_last_owner_left(sym, linger_s)
                     orphaned.append(sym)
         return dropped, orphaned
@@ -1475,7 +1511,7 @@ class QuoteHub:
         expired = self._pop_expired_lingers()
         if not expired:
             return
-        self._spawn(self._flush_expired_guarded(expired), name="quote-linger-flush")
+        self._spawn(self._flush_expired_guarded(expired), name="quote-linger-flush", context=internal_context())
 
     def _retry_backoff_s(self) -> float:
         return max(1.0, min(5.0, self.config.unsubscribe_linger_s or 1.0))
@@ -1526,11 +1562,12 @@ class QuoteHub:
             return False
         if self.config.sub_mode == "whole_market":
             # Filter shrinks share the serialized filter-update runner with subscribes (monotonic filter_gen).
-            outcome = await asyncio.shield(self._request_filter_update())
+            outcome = await asyncio.shield(self._request_filter_update(self._merged_release_origin(expired)))
             if outcome.error is not None:
                 raise outcome.error
             applied = outcome.filter_symbols or frozenset()
             sent.extend(sym for sym in expired if sym not in applied)
+            self._forget_release_origin(sent)
         else:
             for i in range(0, len(expired), 500):
                 # Re-check right before each chunk: symbols re-subscribed / re-lingered / re-queued while an earlier
@@ -1545,11 +1582,17 @@ class QuoteHub:
                 ]
                 if not chunk:
                     continue
-                await self._rpc_caller(src, "unsubscribe_quote", {"symbols": chunk})
+                await self._rpc_caller(
+                    src, "unsubscribe_quote", {"symbols": chunk}, origin=self._merged_release_origin(chunk)
+                )
                 if self._agent_subs_updater is not None:
                     self._agent_subs_updater(src, removed=chunk)
                 sent.extend(chunk)
+                self._forget_release_origin(chunk)
         return True
+
+    def _merged_release_origin(self, syms: Iterable[str]) -> str:
+        return merge_origins(self._release_origin.get(sym, "internal") for sym in syms)
 
     async def _flush_expired_now(self) -> tuple[list[str], list[str]]:
         """Flush due lingers / pending unsubscribes inline; returns (sent upstream, deferred for lack of source)."""

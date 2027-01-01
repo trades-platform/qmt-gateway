@@ -1348,7 +1348,7 @@ async def test_reconcile_and_tick_auto_complete_enabling_allocation(tmp_path: Pa
             },
         ]
 
-        async def _fake_call(method: str, params: dict[str, Any], *, timeout_s: float = 5.0) -> dict[str, Any]:
+        async def _fake_call(method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
             if method == "sys.dispatch_status":
                 return {"instance_id": link.instance_id, "evicted": 0, "boot_us": 0, "entries": {}}
             if method == "query_orders":

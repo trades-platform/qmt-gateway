@@ -116,6 +116,7 @@ class _FakeRpc:
         timeout_s: float,
         req_id: int | None = None,
         deliver_late: bool = False,
+        origin: str | None = None,
     ) -> tuple[int, Any]:
         rid = req_id if req_id is not None else self.reserve_req_id()
         self.sent.append((method, params))

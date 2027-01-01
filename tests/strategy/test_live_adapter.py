@@ -305,7 +305,7 @@ async def test_gateway_refetches_instrument_within_one_clock_tick_when_cache_is_
     clock = FakeClock()
     fetched: list[str] = []
 
-    async def _rpc(_agent: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _rpc(_agent: str, method: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
         fetched.append(method)
         return {"detail": {"symbol": params["symbol"], "PreClose": 3.9 + len(fetched) / 10}}
 

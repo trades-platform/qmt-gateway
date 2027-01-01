@@ -32,7 +32,7 @@ from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, szse_fetcher
 from qmt_gateway.core.instrument_names import InstrumentNames
-from qmt_gateway.core.metrics_hub import MetricsHub
+from qmt_gateway.core.metrics_hub import MetricsHub, safe_account_keys
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -145,7 +145,10 @@ class GatewayApp:
             extra_strategy_secrets=import_secrets,
         )
         self.metrics = MetricsHub(config.metrics, clock=self.clock)
+        registry = self.metrics.registry
+        self._loop_lag = registry.histogram("loop_lag_us", (), {})
         self.alerts = AlertSink(clock=self.clock, redactor=self.redactor)
+        self.metrics.watch_alerts(self.alerts)
         self.router = AccountRouter(config.build_account_refs())
         # D13 / R§9.10: lifecycle lock acquired by entry (or here) before opening DB; released after db.close().
         self._db_lock = (
@@ -161,6 +164,7 @@ class GatewayApp:
                 on_safe_mode=self._on_safe_mode,
                 on_index_rebuild=self._rebuild_indices_safe,
                 lifecycle_lock=self._db_lock,
+                commit_histogram=registry.histogram("db_commit_us", (), {}),
             )
         except BaseException:
             self._db_lock.release()
@@ -220,7 +224,13 @@ class GatewayApp:
                 call_agent=lambda agent_id, method, params: self.agents.call_agent(agent_id, method, params),
             )
             self.cache = AccountCache(clock=self.clock, alerts=self.alerts, name_sink=self.names.observe)
-            self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock, name_sink=self.names.observe)
+            self.quotes = QuoteHub(
+                config.quotes,
+                self.alerts,
+                clock=self.clock,
+                name_sink=self.names.observe,
+                rows_counter=registry.counter("quote_rows_total", ("agent",), {"agent": config.agents}),
+            )
             self.bus = EventBus(self.db, self.repo, clock=self.clock)
             online = str(db_path) != ":memory:" and os.environ.get(CALENDAR_SYNC_ENV) != "off"
             self.exchange_calendar = ExchangeCalendar(
@@ -266,7 +276,9 @@ class GatewayApp:
                 self.limiter,
                 clock=self.clock,
                 auth_fail_delay_range=auth_fail_delay_range,
+                telemetry=registry,
             )
+            self.metrics.account_keys = safe_account_keys(self.router.all_accounts(), self.db_uuid)
             self.oms = OMS(
                 config,
                 self.router,
@@ -279,6 +291,8 @@ class GatewayApp:
                 self.alerts,
                 clock=self.clock,
                 name_sink=self.names.observe,
+                telemetry=registry,
+                account_keys=self.metrics.account_keys,
             )
             self.reconciler = Reconciler(
                 config,
@@ -758,7 +772,9 @@ class GatewayApp:
         """Single 100ms maintenance ticker (§1.3): non-blocking with per-step isolation (Opus P0-2)."""
         try:
             while self._running:
+                due = self.clock.mono() + 0.1
                 await asyncio.sleep(0.1)
+                self._loop_lag.observe(max(0, int((self.clock.mono() - due) * 1_000_000)))
                 if not self._running:
                     break
                 for step_name, fn in (

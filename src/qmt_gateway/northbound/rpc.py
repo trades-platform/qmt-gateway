@@ -49,6 +49,7 @@ from qmt_gateway.northbound.errors import body_from_exception, error_body
 from qmt_gateway.northbound.limits import SouthboundGate
 from qmt_gateway.protocol.codec import CODEC_JSON
 from qmt_gateway.protocol.envelope import Envelope, ErrorBody
+from qmt_gateway.telemetry import set_origin
 
 if TYPE_CHECKING:
     from qmt_gateway.northbound.hub import NorthboundHub
@@ -703,6 +704,7 @@ class NbRpcDispatcher:
         hub.metrics.observe_rpc(method if isinstance(method, str) else "", code, lat)
 
     async def _run(self, s: NbSession, rid: int, spec: NbMethodSpec, params: Any, t0: float) -> None:
+        set_origin("diag" if spec.name == "sys.ping" else "strategy")  # this task only
         limits = s.limits
         if not limits.enter(spec.priority):
             self.reply_error(s, rid, spec.name, E_BUSY, {"reason": "inflight"}, t0=t0)

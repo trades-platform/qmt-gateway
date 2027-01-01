@@ -27,6 +27,7 @@ from qmt_gateway.protocol.codec import (
     decode_payload_dict,
     encode_envelope,
 )
+from tests.helpers.metrics_kit import counts
 from tests.helpers.nb_harness import CREDIT, STOCK, NbHarness
 from tests.helpers.nb_rpc_kit import AgentScript, assert_error, market_table, order_params, place
 from qmt_gateway.constants import E_IDEMPOTENCY_CONFLICT
@@ -69,6 +70,8 @@ async def test_responses_may_arrive_out_of_order(tmp_path: Path) -> None:
         assert md.id == 1 and md.e is None and md.p == {"data": {SYM: market_table()}}
         resp = [f.id for f in cli.received("rpc_resp")]
         assert resp == [2, 1]
+        southbound = counts(h.svc.telemetry.registry, "agent_rpc_total")
+        assert {k[2] for k in southbound if k[1] == "get_market_data"} == {"strategy"}
         for f in cli.received("rpc_resp"):
             assert (f.env is not None) and ((f.env.p is msgspec.UNSET) != (f.env.e is None))
 
