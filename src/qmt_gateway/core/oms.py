@@ -342,7 +342,6 @@ class OMS:
         self._on_uncancellable: Callable[[int], None] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.orders_by_state_counts: dict[str, int] = {}
-        self.place_latency_us: list[int] = []
         self._inject_after_commit_io_error: bool = False
         registry = telemetry if telemetry is not None else Registry()
         self.metrics = OrderMetrics(
@@ -594,7 +593,6 @@ class OMS:
         return res
 
     def _place_order(self, ctx: CallerContext, cmd: PlaceOrderCmd) -> PlaceOrderResult:
-        t0_us = self._clock.now_us()
         ctx.check_trade(cmd.account_id, cmd.strategy_id)
         acct = self.router.get(cmd.account_id)
 
@@ -931,9 +929,6 @@ class OMS:
                 uow.after_commit_state(lambda: self._index_order(order))
                 uow.after_commit_io(lambda: self.metrics.rejected_on_entry(order))
 
-        self.place_latency_us.append(max(0, self._clock.now_us() - t0_us))
-        if len(self.place_latency_us) > 4096:
-            del self.place_latency_us[:2048]
         return PlaceOrderResult(order=order.snapshot(), ack_seq=order.ack_seq, duplicate=False)
 
     def _on_place_committed_state(self, order: Order, link: AgentLink, req_id: int) -> None:
@@ -2179,7 +2174,9 @@ class OMS:
         if matched_uids is not None:
             matched_uids.add(o.order_uid)
 
-        if sysid is not None:
+        if sysid is None:
+            uow.after_commit_io(partial(self.metrics.reported_without_id, o))
+        else:
             self._update_digest_after_commit(uow, acct.account_id, o.trading_day, o.exchange, sysid, dto)
 
         for acode in obs_alerts:

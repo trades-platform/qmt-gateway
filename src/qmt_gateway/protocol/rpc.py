@@ -67,7 +67,6 @@ class RpcChannel:
         max_inflight: int = 256,
         clock: Clock | None = None,
         on_late_response: LateResponseCallback | None = None,
-        on_timeout: Callable[[str], None] | None = None,
         observer: RpcObserver | None = None,
     ) -> None:
         self.session = session
@@ -76,14 +75,11 @@ class RpcChannel:
         self.max_inflight = max_inflight
         self._clock = clock or SystemClock()
         self._on_late_response = on_late_response
-        self._on_timeout = on_timeout
         self._observer = observer
 
         self._next_id: int = 1
         self._pending: dict[int, PendingRpc] = {}
         self._late_methods: dict[int, tuple[str, float, str]] = {}  # req_id -> (method, expire_mono, origin)
-        self.late_dropped_total: int = 0
-        self.timeouts_by_method: dict[str, int] = {}
 
     @property
     def inflight_count(self) -> int:
@@ -192,12 +188,9 @@ class RpcChannel:
         except asyncio.TimeoutError:
             pending = self._pending.pop(rid, None)
             if pending is not None:
-                self.timeouts_by_method[method] = self.timeouts_by_method.get(method, 0) + 1
                 if pending.deliver_late:
                     self._late_methods[rid] = (method, self._clock.mono() + 120.0, pending.origin)
                 self._settle(pending, "timeout")
-                if self._on_timeout is not None:
-                    self._on_timeout(method)
             raise GatewayError(E_TIMEOUT, f"RPC {method} timed out") from None
 
     def on_response(self, env: Envelope, codec: str) -> None:
@@ -215,8 +208,6 @@ class RpcChannel:
                 method = late_info[0]
                 payload = decode_payload_dict(env.p, codec) if env.e is None else None
                 self._on_late_response(env.id, method, payload, env.e)
-            else:
-                self.late_dropped_total += 1
             return
 
         if pending.future.done():
@@ -241,14 +232,11 @@ class RpcChannel:
         expired: list[PendingRpc] = [p for p in self._pending.values() if now >= p.deadline_mono]
         for p in expired:
             self._pending.pop(p.req_id, None)
-            self.timeouts_by_method[p.method] = self.timeouts_by_method.get(p.method, 0) + 1
             if p.deliver_late:
                 self._late_methods[p.req_id] = (p.method, now + 120.0, p.origin)
             self._settle(p, "timeout")
             if not p.future.done():
                 p.future.set_exception(GatewayError(E_TIMEOUT, f"RPC {p.method} timed out"))
-            if self._on_timeout is not None:
-                self._on_timeout(p.method)
 
         if self._late_methods:
             stale = [(rid, org) for rid, (_m, exp, org) in self._late_methods.items() if now >= exp]

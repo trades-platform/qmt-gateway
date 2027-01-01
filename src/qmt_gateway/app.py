@@ -21,6 +21,7 @@ from qmt_gateway.config import (
     YamlStrategiesImportPlan,
     resolve_strategy_runner,
     resolve_worker_runner,
+    unconfirmed_timeout_s,
 )
 from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentManager
@@ -36,6 +37,7 @@ from qmt_gateway.core.metrics_hub import MetricsHub, safe_account_keys
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
+from qmt_gateway.core.order_watch import OrderWatch
 from qmt_gateway.core.pnl_service import StrategyPnlService
 from qmt_gateway.core.quote_fallback import FallbackQuoteController
 from qmt_gateway.core.quotes import MarketDataQuery, QuoteHub
@@ -144,7 +146,7 @@ class GatewayApp:
             extra_secrets=extra_sec_tuple,
             extra_strategy_secrets=import_secrets,
         )
-        self.metrics = MetricsHub(config.metrics, clock=self.clock)
+        self.metrics = MetricsHub(config.metrics, clock=self.clock, agents=config.agents)
         registry = self.metrics.registry
         self._loop_lag = registry.histogram("loop_lag_us", (), {})
         self.alerts = AlertSink(clock=self.clock, redactor=self.redactor)
@@ -294,6 +296,15 @@ class GatewayApp:
                 telemetry=registry,
                 account_keys=self.metrics.account_keys,
             )
+            self.order_watch = OrderWatch(
+                registry,
+                clock=self.clock,
+                open_orders=self.oms.open_orders,
+                order_metrics=self.oms.metrics,
+                account_keys=self.metrics.account_keys,
+                threshold_s=unconfirmed_timeout_s(config),
+            )
+            self.metrics.attention_source = self.order_watch.attention
             self.reconciler = Reconciler(
                 config,
                 self.router,
@@ -781,6 +792,7 @@ class GatewayApp:
                     ("metrics.tick", self.metrics.tick),
                     ("agents.tick", self.agents.tick),
                     ("reconciler.tick", self.reconciler.tick),
+                    ("order_watch.tick", self.order_watch.tick),
                     ("quotes.tick", self.quotes.tick),
                     ("quote_fallback.tick", self.quote_fallback.tick),
                     ("exchange_calendar.tick", self.exchange_calendar.tick),

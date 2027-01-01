@@ -363,7 +363,7 @@ class MetricsStoreConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True
 
 
 class MetricsAlertsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    # 0 = off. None = 10, or 2 s above the place_order RPC timeout when that is longer.
+    # 0 = off. None = 10, or 2 s above the place_order RPC timeout when that is longer (see ``unconfirmed_timeout_s``).
     unconfirmed_timeout_s: int | None = None
 
 
@@ -1356,6 +1356,17 @@ def _validate_alerts(cfg: GatewayConfig) -> None:
         _check_int_range(f"{where}.timeout_s", wh.timeout_s, 1, 60)
 
 
+def _unconfirmed_timeout_floor_s(cfg: GatewayConfig) -> int:
+    """An order still waiting for its own RPC is not overdue yet."""
+    return -(-cfg.agent_listen.rpc_timeouts_ms.place_order // 1000) + 2
+
+
+def unconfirmed_timeout_s(cfg: GatewayConfig) -> int:
+    """Age at which an order without any broker evidence is overdue; 0 = never."""
+    configured = cfg.metrics.alerts.unconfirmed_timeout_s
+    return max(10, _unconfirmed_timeout_floor_s(cfg)) if configured is None else configured
+
+
 def _validate_metrics(cfg: GatewayConfig) -> None:
     m = cfg.metrics
     _check_int_range("metrics.summary_log_s", m.summary_log_s, 0, 3600)
@@ -1364,8 +1375,8 @@ def _validate_metrics(cfg: GatewayConfig) -> None:
     if not 0 <= m.store.min_free_bytes <= m.store.resume_free_bytes:
         raise ConfigError("metrics.store.min_free_bytes must be in [0, resume_free_bytes]")
     timeout_s = m.alerts.unconfirmed_timeout_s
-    if timeout_s:  # an order still waiting for its own RPC is not overdue yet
-        floor_s = -(-cfg.agent_listen.rpc_timeouts_ms.place_order // 1000) + 2
+    if timeout_s:
+        floor_s = _unconfirmed_timeout_floor_s(cfg)
         if timeout_s < floor_s:
             raise ConfigError(
                 f"metrics.alerts.unconfirmed_timeout_s must be 0 or at least {floor_s} "
