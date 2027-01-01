@@ -2819,7 +2819,8 @@ class GatewayService:
     def update_strategy_auto_restore_web(self, sid: str, *, auto_restore: bool, expected_auto_restore_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 更新自动恢复开关（v3）
     def issue_strategy_credential_web(self, sid: str, *, expected_credential_version: int | None, request_id: str, actor: str) -> dict[str, Any]: ...  # 签发/轮换外部口令（仅显一次，v3）
     def revoke_strategy_credential_web(self, sid: str, *, expected_credential_version: int, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 吊销外部口令（v3）
-    def archive_strategy_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 归档策略（v3）
+    def strategy_exit_plan_web(self, sid: str, account_id: str | None = None) -> dict[str, Any]: ...  # 归档 / 单账户退役预览（只读）
+    def archive_strategy_web(self, sid: str, *, expected_rev: int, expected_run_id: str | None, actor: str, request_id: str | None = None, reclaim_owner_versions: Mapping[str, int] | None = None) -> dict[str, Any]: ...  # 归档策略；带 owner 版本时同事务回收余额并退役（v3）
     def unarchive_strategy_web(self, sid: str, *, actor: str, request_id: str | None = None) -> dict[str, Any]: ...  # 取消归档策略（v3）
     def list_fee_schedules_web(self) -> list[dict[str, Any]]: ...  # 费率模板列表（deprecated，兼容保留）
     def create_fee_schedule_web(self, *, commission_ppm: int = 250, min_commission_e4: int = 50_000, stamp_duty_ppm: int = 500, transfer_fee_ppm: int = 10, name: str | None = None, request_id: str | None = None, actor: str = "web:operator") -> dict[str, Any]: ...  # 创建费率模板（deprecated，兼容与重放保留）

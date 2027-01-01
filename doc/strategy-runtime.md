@@ -363,6 +363,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
   1. 全账户完成全量对账且分账 5 项自检通过；
   2. 带本网关 tag 但 DB 缺失的委托/成交逐笔确认并 ADJUST；
   3. `ops-journal.jsonl` 中 DB 缺失的操作逐条处理：`committed` 选择 `REDO`（复用原 `request_id`）或 `DISCARD`（写 `DISCARDED` 请求头）；仅 `intent` 结局未定项必须人工核实后再决断。**按日志原顺序处理**，前一项未决时不能处理后一项，从而依次重建版本、成员、限额与已发布版本；配置版本须正好等于 `current_rev + 1`，否则转人工。重做「发布」与「就绪」只恢复各自的版本指针（见下），**不启动任何策略**。口令签发不走 `REDO`，归入第 6 步；
+     - **重做带回收的归档与退役**：按备份中的**当前**余额回收，但只处理日志中 `reclaim_owner_version(s)` 授权过的账户。归档时当前 `ACTIVE` 共享账户须是授权集合的子集，否则返回 `409 reclaim_accounts_mismatch`；退役时该账户须仍是 `ACTIVE` owner，否则返回 `409 not_active_owner`；两者都保持该项 `OPEN`。实际回收额与日志记录不同时，在审计中附加 `journaled_reclaimed`，不阻塞。日志没有回收字段的按原规则重做，仍要求零余额；
   4. 未决 cid（`intent_checks`）：恢复锁期间允许启动策略（但禁下单），策略上报 `unresolved` 后运维逐条标 `NOT_SENT`/`ACCOUNTED`，全部标记后策略每 5s 重试确认即通过；
   5. 逐个核对 `PARTICIPANT`（策略本地状态库可能新于 DB），范围为本批次中未归档且曾经就绪或在操作日志中发布过的策略：
      - `managed`、`external_host`：`status.json` 的 `restored=true` 即通过；状态库中没有宿主恢复元数据（状态目录丢失）时为 `false`，由运维核对后填写依据并确认；
@@ -829,6 +830,7 @@ Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程
 - `GET /api/v1/strategies/{sid}/config/revisions`：历史与差异；`POST …/config/rollback`：回滚；`POST …/config/apply`、`…/config/apply/cancel`：外部策略应用配置；取消进行中的切换（外部 `apply` 与托管 `switch_wait` 共用）
 - `PUT /api/v1/strategies/{sid}/limits`、`PUT …/auto-restore`：立即生效
 - `POST /api/v1/strategies/{sid}/credentials`、`POST …/credentials/revoke`：签发、更换与吊销；`POST …/archive|unarchive`
+- `GET /api/v1/strategies/{sid}/exit-plan[?account_id=…]`：归档预览，带 `account_id` 时为该账户的退役预览；返回将回收的余额、版本号与全部阻塞原因。只读，不访问 Agent
 - `GET|PUT /api/v1/accounts/{acc}/fees`：读取与保存账户三档费率（`stock`/`fund`/`bond`，未启用共享亦可预配）
 - `GET /api/v1/accounts/{acc}/allocations/config/revisions`：分账参数历史
 - `POST /api/v1/accounts/{acc}/allocations/enable|disable|cancel-transition`、`PUT …/allocations/config`、`POST …/allocations/owners`、`POST …/allocations/owners/{sid}/retire|reactivate`：共享启停、分账参数、成员（`fee_ver` 已废弃为可选兼容项；`GET|POST /api/v1/fee-schedules` 保留为 deprecated）
@@ -845,11 +847,12 @@ Gateway 不能导入策略代码（`gateway-no-strategy`），所以由子进程
 | 账户分档费率 | `expected_rev` ↔ `MAX(account_fee_revs.rev)`（未配置为 0） |
 | 分账参数 | `expected_alloc_config_rev` ↔ `alloc_accounts.config_rev` |
 | 共享成员、退役、启用与停用 | `expected_members_version` ↔ `alloc_accounts.members_version` |
+| 归档、退役时回收余额 | `reclaim_owner_versions`（账户 → 版本，须等于全部 `ACTIVE` owner）、`reclaim_owner_version` ↔ `alloc_owners.version`；此时 `request_id` 必填 |
 
 - 更新一律写成 `UPDATE … SET version = version + 1 WHERE … AND version = ?` 并检查命中 1 行。
 - 全部写操作复用 `web/guards.py`，带 `request_id` 幂等。改变账户、交易权限、模式或运行类型时要求输入 sid 确认。
 - 每次变更在同一事务写版本、`alloc_requests` 与 `audit_log`（操作人、前后差异），并按 §5.3 先记库外操作日志。`SAFE_MODE` 下拒绝修改。
-- **归档**要求已停止、无会话、无动作进行中、无非终态订单与未决占用、不是任何账户的 ACTIVE owner。同一事务内把 `desired` 置 `stopped`、`action` 置 `none`、关闭自动恢复并吊销口令；归档后拒绝启动、应用与登录。**取消归档只恢复可编辑状态**，不恢复自动恢复开关、口令或原运行意图。`sid` 不可改名，归档后也不能被新策略复用，因为委托幂等键以它为前缀。
+- **归档**要求已停止（没有等待自动重启，也没有排队启动）、无会话、无动作进行中、无非终态订单、无未证实委托。未证实的分账委托始终阻塞；非分账的只在当日阻塞，跨日后不再影响归档。仍是 ACTIVE owner 时，须在同一事务内经授权回收余额并退役（`doc/shared-account-allocation.md` §2），否则拒绝。同一事务内把 `desired` 置 `stopped`、`action` 置 `none`、关闭自动恢复并吊销口令；归档后拒绝启动、应用与登录。**取消归档只恢复可编辑状态**，不恢复自动恢复开关、口令、共享账户份额或原运行意图。`sid` 不可改名，归档后也不能被新策略复用，因为委托幂等键以它为前缀。
 
 ### 9.10 从现有 YAML 导入（仅一次）
 

@@ -100,6 +100,8 @@ class _ArchiveReq(msgspec.Struct, forbid_unknown_fields=True):
     confirm_sid: str
     expected_rev: int
     expected_run_id: str | None = None
+    request_id: str | None = None
+    reclaim_owner_versions: dict[str, int] | None = None
     actor: str = "web:operator"
 
 
@@ -317,6 +319,9 @@ def build_strategy_config_router(
         )
         return json_response(body, status_code=200, headers=NO_STORE)
 
+    async def exit_plan(_request: Request, sid: str, account_id: str | None = None) -> Response:
+        return json_response(svc.strategy_exit_plan_web(sid, account_id), status_code=200, headers=NO_STORE)
+
     async def archive_strategy(request: Request, sid: str) -> Response:
         if (bad := check_write_headers(request)) is not None:
             return bad
@@ -324,7 +329,12 @@ def build_strategy_config_router(
         if req.confirm_sid != sid:
             raise GatewayError(E_INVALID_PARAM, f"confirm_sid must match {sid!r}", data={"field": "confirm_sid"})
         body = svc.archive_strategy_web(
-            sid, expected_rev=req.expected_rev, expected_run_id=req.expected_run_id, actor=req.actor
+            sid,
+            expected_rev=req.expected_rev,
+            expected_run_id=req.expected_run_id,
+            actor=req.actor,
+            request_id=req.request_id,
+            reclaim_owner_versions=req.reclaim_owner_versions,
         )
         return json_response(body, status_code=200, headers=NO_STORE)
 
@@ -380,6 +390,7 @@ def build_strategy_config_router(
     router.add_api_route(
         "/api/v1/strategies/{sid}/credentials/revoke", revoke_credential, methods=["POST"], response_model=None
     )
+    router.add_api_route("/api/v1/strategies/{sid}/exit-plan", exit_plan, methods=["GET"], response_model=None)
     router.add_api_route("/api/v1/strategies/{sid}/archive", archive_strategy, methods=["POST"], response_model=None)
     router.add_api_route(
         "/api/v1/strategies/{sid}/unarchive", unarchive_strategy, methods=["POST"], response_model=None

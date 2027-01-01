@@ -67,6 +67,15 @@ def _journaled_alloc_config(raw: Any) -> AllocConfig:
     return AllocConfig.from_json(canonical_json({"schema": AllocConfig().schema, **dict(raw or {})}))
 
 
+def _reclaim_facts(raw: Any) -> list[tuple[str, int, str]]:
+    """Comparable ``(account, cash, positions)`` rows; a retire result is one object, an archive result a list."""
+    items = raw if isinstance(raw, list) else [raw]
+    return sorted(
+        (str(i.get("account_id")), int(i.get("cash_e4") or 0), canonical_json({"p": i.get("positions") or []}))
+        for i in items
+    )
+
+
 class RestoreManager:
     """Manages restore-lock initialization, checklist resolution, and R3 rule ① unlock."""
 
@@ -1199,10 +1208,27 @@ class RestoreManager:
             elif op == "alloc_retire_owner":
                 aa = reg.generation.alloc_accounts.get(acc)
                 mv = aa.members_version if aa is not None else int(params.get("expected_members_version", 1))
+                sid = str(params["sid"])
+                owner_guard: int | None = None
+                if params.get("reclaim_owner_version") is not None:
+                    owner_guard = reg.owner_exit_versions(sid, acc).get(acc)
+                    if owner_guard is None:
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"owner {sid} is not an ACTIVE owner of {acc}",
+                            data={"reason": "not_active_owner", "account_id": acc},
+                        )
                 new_mv = reg.retire_alloc_owner(
-                    acc, str(params["sid"]), expected_members_version=mv, request_id=req_id, actor=actor
+                    acc,
+                    sid,
+                    expected_members_version=mv,
+                    request_id=req_id,
+                    actor=actor,
+                    reclaim_owner_version=owner_guard,
                 )
-                redo_result = {"account_id": acc, "sid": str(params["sid"]), "members_version": new_mv}
+                redo_result = {"account_id": acc, "sid": sid, "members_version": new_mv}
+                if owner_guard is not None:
+                    redo_result["reclaimed"] = self._committed_reclaim(req_id)
             elif op == "alloc_reactivate_owner":
                 aa = reg.generation.alloc_accounts.get(acc)
                 mv = aa.members_version if aa is not None else int(params.get("expected_members_version", 1))
@@ -1214,10 +1240,32 @@ class RestoreManager:
                 sid = str(params["sid"])
                 snap = reg.generation.strategies.get(sid)
                 exp_arev = snap.desired.action_rev if snap is not None else int(params.get("expected_rev", 0))
+                authorized = params.get("reclaim_owner_versions")
+                owner_guards: dict[str, int] | None = None
+                if authorized is not None:
+                    # Reclaim today's balances, but never on an account the operator did not authorize.
+                    owner_guards = reg.owner_exit_versions(sid)
+                    if not set(owner_guards) <= set(authorized):
+                        raise GatewayError(
+                            E_CONFLICT,
+                            f"strategy {sid} owns shared accounts outside the journaled archive authorization",
+                            data={
+                                "reason": "reclaim_accounts_mismatch",
+                                "expected": sorted(authorized),
+                                "actual": sorted(owner_guards),
+                            },
+                        )
                 reg.archive_strategy(
-                    sid, expected_rev=exp_arev, expected_run_id=None, actor=actor, request_id=req_id
+                    sid,
+                    expected_rev=exp_arev,
+                    expected_run_id=None,
+                    actor=actor,
+                    request_id=req_id,
+                    reclaim_owner_versions=owner_guards,
                 )
                 redo_result = {"sid": sid, "state": "ARCHIVED"}
+                if owner_guards is not None:
+                    redo_result["reclaimed"] = self._committed_reclaim(req_id)
             elif op == "unarchive_strategy":
                 sid = str(params["sid"])
                 reg.unarchive_strategy(sid, request_id=req_id, actor=actor)
@@ -1260,6 +1308,13 @@ class RestoreManager:
                     )
                 redo_result = {"fee_ver": fs.fee_ver, "name": fs.name, "params": fs.params_dict()}
 
+        audit_detail: dict[str, Any] = {"batch_id": pending, "op": op, "note": note, "result": redo_result}
+        if "reclaimed" in redo_result:
+            raw_result = (detail or {}).get("result")
+            journaled = raw_result.get("reclaimed") if isinstance(raw_result, dict) else None
+            if journaled is None or _reclaim_facts(journaled) != _reclaim_facts(redo_result["reclaimed"]):
+                audit_detail["journaled_reclaimed"] = journaled
+
         with UnitOfWork(self.db) as uow:
             self._reverify_batch_in_uow(uow, pending)
             uow.execute(
@@ -1273,9 +1328,15 @@ class RestoreManager:
                 actor=actor,
                 action="RESTORE_OP_REDO",
                 target=req_id,
-                detail={"batch_id": pending, "op": op, "note": note, "result": redo_result},
+                detail=audit_detail,
             )
         return {"id": f"OP:{req_id}", "state": "REDONE", "batch_id": pending, "result": redo_result}
+
+    def _committed_reclaim(self, req_id: str) -> Any:
+        row = self.db.conn.execute(
+            "SELECT result_json FROM alloc_requests WHERE request_id = ?", (req_id,)
+        ).fetchone()
+        return json.loads(str(row[0])).get("reclaimed")
 
     # ------------------------------------------------------------------ Resolve intent_checks (§5.3 step 4)
 

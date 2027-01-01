@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 
 import { allocationsApi, type AccountAllocationsResp, type AccountFeesResp } from "../../api/allocations";
 import { strategiesApi, type StrategySummaryView } from "../../api/strategies";
-import { fmtE4, fmtInt, inferE4Dp } from "../../lib/format";
+import { fmtE4, fmtE4Exact, fmtInt, inferE4Dp } from "../../lib/format";
 import { useShell } from "../../shell/context";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
@@ -13,6 +13,7 @@ import { Tag } from "../../ui/Tag";
 import { formatStrategyError, formatStrategyLabel } from "../strategies/helpers";
 import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog, type AllocDialogKind } from "./AllocationDialogs";
+import { RetireOwnerDialog } from "./ExitDialogs";
 import {
   bpToPctLabel,
   computePositionMarketValueE4,
@@ -42,6 +43,7 @@ export interface AllocationsViewProps {
   error: string | null;
   onRefresh: () => void;
   onOpenAction: (kind: AllocDialogKind, preset?: AllocActionPreset) => void;
+  onRetire: (sid: string) => void;
   onOpenFees?: () => void;
 }
 
@@ -64,6 +66,7 @@ export function AllocationsView({
   error,
   onRefresh,
   onOpenAction,
+  onRetire,
   onOpenFees,
 }: AllocationsViewProps): ReactNode {
   const activeOwners = data ? data.owners.filter((o) => o.state === "ACTIVE") : [];
@@ -531,7 +534,8 @@ export function AllocationsView({
                       {o.trade_suspended && <Tag tone="warn">已暂停</Tag>}
                     </td>
                     <td className="mono">
-                      {fmtE4(o.cash_e4)} / {fmtE4(o.reserved_cash_e4)} / <strong>{fmtE4(o.free_cash_e4)}</strong>
+                      {fmtE4Exact(o.cash_e4)} / {fmtE4Exact(o.reserved_cash_e4)} /{" "}
+                      <strong>{fmtE4Exact(o.free_cash_e4)}</strong>
                     </td>
                     {credit && (
                       <td className="mono b10-num">
@@ -561,11 +565,7 @@ export function AllocationsView({
                     <td>
                       <div className="b10-actions">
                         {o.state === "ACTIVE" ? (
-                          <Button
-                            size="sm"
-                            disabled={safeMode}
-                            onClick={() => onOpenAction("retire_owner", { sid: o.owner })}
-                          >
+                          <Button size="sm" disabled={safeMode} onClick={() => onRetire(o.owner)}>
                             退役
                           </Button>
                         ) : (
@@ -609,7 +609,10 @@ export function AllocationsPage(): ReactNode {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeModal, setActiveModal] = useState<
-    { type: "action"; kind: AllocDialogKind; preset?: AllocActionPreset } | { type: "fees" } | null
+    | { type: "action"; kind: AllocDialogKind; preset?: AllocActionPreset }
+    | { type: "retire"; sid: string }
+    | { type: "fees" }
+    | null
   >(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -695,6 +698,7 @@ export function AllocationsPage(): ReactNode {
         error={error}
         onRefresh={() => void refresh()}
         onOpenAction={(kind, preset) => setActiveModal({ type: "action", kind, preset })}
+        onRetire={(sid) => setActiveModal({ type: "retire", sid })}
         onOpenFees={() => setActiveModal({ type: "fees" })}
       />
       {activeModal?.type === "action" && (
@@ -704,6 +708,14 @@ export function AllocationsPage(): ReactNode {
           alloc={data}
           strategies={strategies}
           preset={activeModal.preset}
+          onClose={() => setActiveModal(null)}
+          onDone={() => void refresh()}
+        />
+      )}
+      {activeModal?.type === "retire" && (
+        <RetireOwnerDialog
+          accountId={selectedAcc}
+          sid={activeModal.sid}
           onClose={() => setActiveModal(null)}
           onDone={() => void refresh()}
         />

@@ -32,7 +32,7 @@ from qmt_gateway.constants import (
     STATUS_REPORTED,
     STATUS_UNREPORTED,
 )
-from qmt_gateway.core.allocation import UNASSIGNED_OWNER
+from qmt_gateway.core.allocation import UNASSIGNED_OWNER, UnassignedView, derive_unassigned
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.ops_journal import OpsJournal, OpsJournalError
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig
@@ -49,6 +49,7 @@ from qmt_gateway.web.order_loop import OrderLoopManager
 from qmt_gateway.web.views import WORKBENCH_CALLER, WORKBENCH_STRATEGY_ID, LoopStartReq
 from tests.helpers.b_series_kit import FakeLink as _FakeLink
 from tests.helpers.b_series_kit import clock_at as _clock_at
+from tests.helpers.b_series_kit import seed_owner_ledger
 
 pytestmark = pytest.mark.trading_days("20261222", "20261223")
 
@@ -1878,3 +1879,257 @@ async def test_unshared_configured_fees_keep_null_fee_ver_and_unknown_prefix_ale
     finally:
         app.db.close()
 
+
+# ---- Owner exit: archive reclaims every shared balance to UNASSIGNED in one transaction ----
+
+
+def _setup_two_shared_accounts(app: GatewayApp) -> None:
+    """s1 and s2 own acc_shared; s1 also owns acc_excl (shared here despite its name)."""
+    fv = _setup_shared_two_owners(app)
+    app.strategy_registry.enable_allocation(
+        "acc_excl",
+        owners=["s1"],
+        alloc_cfg=AllocConfig(),
+        fee_ver=fv,
+        account_day=app.clock.trading_day(),
+        request_id="en-excl",
+        actor="op",
+    )
+
+
+def _archive_s1(app: GatewayApp, versions: dict[str, int] | None = None, *, request_id: str = "arch-s1") -> Any:
+    reg = app.strategy_registry
+    desired = reg.generation.strategies["s1"].desired
+    return reg.archive_strategy(
+        "s1",
+        expected_rev=0,
+        expected_run_id=desired.run_id,
+        actor="op",
+        request_id=request_id,
+        reclaim_owner_versions=reg.owner_exit_versions("s1") if versions is None else versions,
+    )
+
+
+def _terminal_order(app: GatewayApp, sid: str, acc: str, cid: str, *, traded: int | None) -> int:
+    """Place a 100-share BUY and cancel it; ``traded=None`` leaves the filled quantity unproven."""
+    order = app.oms.place_order(_ctx(sid, acc), _cmd(sid, cid, acc, "600000.SH", OrderBiz.BUY, 100_000, 100)).order
+    acct = app.router.get(acc)
+    with UnitOfWork(app.db) as uow:
+        app.oms.ingest_order(
+            uow,
+            acct,
+            BrokerOrderDTO(
+                broker_account_id=acct.broker_account_id, order_sys_id=f"brk-{cid}", exchange="SH",
+                symbol="600000.SH", status=STATUS_CANCELED, volume=100, traded_volume=traded,
+                remark=order.broker_tag, insert_date=app.clock.trading_day(),
+            ),
+            ObsKey(1, 1, 0),
+            "CALLBACK",
+        )
+    return order.order_uid
+
+
+async def test_archive_reclaims_all_shared_balances_atomically_and_replays(tmp_path: Path) -> None:
+    app = GatewayApp(load_config_text(_yaml(tmp_path / "exit.db", tmp_path / "bkp")), clock=_clock_at(10, 0))
+    try:
+        _setup_two_shared_accounts(app)
+        _attach_ready(app)
+        seed_owner_ledger(
+            app.db, "acc_shared", "s1", cash_e4=1_000_000_037,
+            # locked shares, an odd lot and a leftover cost on an empty position
+            positions={"588000.SH": (1000, 800, 10_500_000), "600519.SH": (37, 37, 5), "000001.SZ": (0, 0, -3)},
+        )
+        seed_owner_ledger(app.db, "acc_shared", "s2", cash_e4=500, positions={"588000.SH": (200, 200, 100)})
+        seed_owner_ledger(app.db, "acc_excl", "s1", cash_e4=7)
+        _terminal_order(app, "s1", "acc_shared", "late", traded=0)
+
+        def _unassigned() -> UnassignedView:
+            snap = app.cache.build_physical_snapshot("acc_shared")
+            assert snap is not None
+            return derive_unassigned(
+                app.allocation.list_owners("acc_shared"), app.allocation.list_positions("acc_shared"), snap
+            )
+
+        before = _unassigned()
+        s2_before = (
+            app.allocation.get_owner("acc_shared", "s2"),
+            app.allocation.get_pos("acc_shared", "s2", "588000.SH"),
+        )
+        versions = app.strategy_registry.owner_exit_versions("s1")
+        plan = app.strategy_registry.owner_exit_plan("s1")
+        assert plan["ok"] is True and [a["account_id"] for a in plan["accounts"]] == ["acc_excl", "acc_shared"]
+
+        assert _archive_s1(app, versions).state == "ARCHIVED"
+
+        for acc in ("acc_shared", "acc_excl"):
+            own = app.allocation.get_owner(acc, "s1")
+            assert own is not None
+            assert (own.state, own.trade_suspended, own.cash_e4, own.version) == ("RETIRED", True, 0, versions[acc] + 1)
+        for sym, epoch in (("588000.SH", 1), ("600519.SH", 1), ("000001.SZ", 0)):
+            pos = app.allocation.get_pos("acc_shared", "s1", sym)
+            assert pos is not None
+            assert (pos.total_qty, pos.sellable_qty, pos.cost_e4, pos.pos_epoch) == (0, 0, 0, epoch), sym
+        journal = [
+            tuple(r)
+            for r in app.db.conn.execute(
+                "SELECT account_id, kind, symbol, qty_delta, sellable_delta, cash_delta_e4, cost_delta_e4, note "
+                "FROM alloc_journal WHERE request_id = 'arch-s1' ORDER BY jid"
+            )
+        ]
+        assert journal == [
+            ("acc_excl", "TRANSFER", None, 0, 0, -7, 0, "archive_reclaim"),
+            ("acc_shared", "TRANSFER", None, 0, 0, -1_000_000_037, 0, "archive_reclaim"),
+            ("acc_shared", "TRANSFER", "000001.SZ", 0, 0, 0, 3, "archive_reclaim"),
+            ("acc_shared", "TRANSFER", "588000.SH", -1000, -800, 0, -10_500_000, "archive_reclaim"),
+            ("acc_shared", "TRANSFER", "600519.SH", -37, -37, 0, -5, "archive_reclaim"),
+        ]
+        after = _unassigned()
+        assert before.u_cash_e4 is not None and after.u_cash_e4 == before.u_cash_e4 + 1_000_000_037
+        assert after.u_qty["588000.SH"] - before.u_qty["588000.SH"] == 1000
+        assert after.u_qty.get("600519.SH", 0) - before.u_qty["600519.SH"] == 37
+        assert s2_before == (
+            app.allocation.get_owner("acc_shared", "s2"),
+            app.allocation.get_pos("acc_shared", "s2", "588000.SH"),
+        )
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+
+        # A retried request returns the stored outcome without posting again; other parameters are refused.
+        assert _archive_s1(app, versions).state == "ARCHIVED"
+        cnt = app.db.conn.execute("SELECT COUNT(*) FROM alloc_journal WHERE request_id = 'arch-s1'").fetchone()[0]
+        assert cnt == len(journal)
+        with pytest.raises(GatewayError) as reused:
+            _archive_s1(app, {**versions, "acc_excl": 99})
+        assert reused.value.data == {"reason": "request_id_reused", "request_id": "arch-s1"}
+
+        # A late fill still posts to the retired owner.
+        with UnitOfWork(app.db) as uow:
+            app.oms.ingest_trade(
+                uow, app.router.get("acc_shared"),
+                BrokerTradeDTO(
+                    broker_account_id="8880001", trade_id="TR-LATE", order_sys_id="brk-late", exchange="SH",
+                    symbol="600000.SH", price=10.0, volume=100, amount=1000.0, trade_date=app.clock.trading_day(),
+                ),
+                "CALLBACK",
+            )
+        late = app.allocation.get_pos("acc_shared", "s1", "600000.SH")
+        assert late is not None and late.total_qty == 100
+        assert app.allocation.run_self_audit(enter_safe_mode_on_failure=False).ok is True
+        assert [r["account_id"] for r in app.strategy_registry.owner_exit_plan("s1")["residuals"]] == ["acc_shared"]
+    finally:
+        app.db.close()
+
+
+async def test_archive_changes_nothing_while_any_account_is_blocked(tmp_path: Path) -> None:
+    app = GatewayApp(load_config_text(_yaml(tmp_path / "blocked.db", tmp_path / "bkp")), clock=_clock_at(10, 0))
+    try:
+        _setup_two_shared_accounts(app)
+        _attach_ready(app)
+        seed_owner_ledger(app.db, "acc_excl", "s1", cash_e4=7)
+        seed_owner_ledger(app.db, "acc_shared", "s1", cash_e4=20_000_000)
+        app.oms.place_order(
+            _ctx("s1", "acc_shared"), _cmd("s1", "open", "acc_shared", "600000.SH", OrderBiz.BUY, 100_000, 100)
+        )
+        ledger_sql = "SELECT account_id, state, cash_e4, version FROM alloc_owners WHERE owner = 's1' ORDER BY 1"
+        expected: list[dict[str, Any]] = [{"code": "open_orders", "account_id": "acc_shared", "count": 1}]
+        # Blockers pile up; each refusal must list all of them, not only the first.
+        for seed, blocker in (
+            (None, None),
+            ({"cash_e4": -20_000_001}, {"code": "negative_cash", "cash_e4": -1}),
+            ({"debt_e4": 5}, {"code": "fin_debt", "fin_debt_e4": 5}),
+            (
+                {"positions": {"600519.SH": (-100, 0, 0)}},
+                {"code": "invalid_position", "symbol": "600519.SH", "total_qty": -100, "sellable_qty": 0},
+            ),
+        ):
+            if seed is not None and blocker is not None:
+                seed_owner_ledger(app.db, "acc_shared", "s1", **seed)  # type: ignore[arg-type]
+                expected.append({**blocker, "account_id": "acc_shared"})
+            rows = [tuple(r) for r in app.db.conn.execute(ledger_sql)]
+            with pytest.raises(GatewayError) as ei:
+                _archive_s1(app)
+            assert ei.value.code == E_CONFLICT
+            assert ei.value.data == {"reason": "exit_blocked", "blockers": expected}
+            assert app.strategy_registry.owner_exit_plan("s1")["blockers"] == expected
+            assert [tuple(r) for r in app.db.conn.execute(ledger_sql)] == rows, expected[-1]
+        assert app.strategy_registry.generation.strategies["s1"].state == "ACTIVE"
+    finally:
+        app.db.close()
+
+
+async def test_archive_refuses_balances_or_accounts_changed_since_the_preview(tmp_path: Path) -> None:
+    app = GatewayApp(load_config_text(_yaml(tmp_path / "stale.db", tmp_path / "bkp")), clock=_clock_at(10, 0))
+    try:
+        reg = app.strategy_registry
+        fv = _setup_shared_two_owners(app)
+        _attach_ready(app)
+
+        def _assert_stale(previewed: dict[str, int]) -> None:
+            with pytest.raises(GatewayError) as ei:
+                _archive_s1(app, previewed)
+            assert ei.value.data == {
+                "reason": "stale_rev",
+                "resource": "alloc_owner",
+                "expected": previewed,
+                "actual": reg.owner_exit_versions("s1"),
+            }
+
+        def _enable_excl(req: str) -> None:
+            reg.enable_allocation(
+                "acc_excl", owners=["s1"], alloc_cfg=AllocConfig(), fee_ver=fv,
+                account_day=app.clock.trading_day(), request_id=req, actor="op",
+            )
+
+        previewed = reg.owner_exit_versions("s1")
+        app.allocation.transfer_cash(
+            "acc_shared", from_owner=UNASSIGNED_OWNER, to_owner="s1", amount_e4=10_000, request_id="tc", actor="op",
+            snap=app.cache.build_physical_snapshot("acc_shared"), has_orphans=False, has_unproven_cash=False,
+        )
+        _assert_stale(previewed)
+
+        previewed = reg.owner_exit_versions("s1")
+        _enable_excl("en-1")
+        _assert_stale(previewed)
+
+        # Disabling and re-enabling clears a position-only member, so its earlier preview must go stale too.
+        seed_owner_ledger(app.db, "acc_excl", "s1", positions={"588000.SH": (100, 100, 1)})
+        previewed = reg.owner_exit_versions("s1")
+        reg.disable_allocation(
+            "acc_excl", expected_members_version=reg.generation.alloc_accounts["acc_excl"].members_version
+        )
+        _enable_excl("en-2")
+        cleared = app.allocation.get_pos("acc_excl", "s1", "588000.SH")
+        assert cleared is not None and (cleared.total_qty, cleared.pos_epoch) == (0, 1)
+        _assert_stale(previewed)
+    finally:
+        app.db.close()
+
+
+async def test_unproven_orders_block_archive_only_while_they_can_still_matter(tmp_path: Path) -> None:
+    clock = _clock_at(10, 0)
+    app = GatewayApp(load_config_text(_yaml(tmp_path / "unproven.db", tmp_path / "bkp")), clock=clock)
+    try:
+        reg = app.strategy_registry
+        _setup_shared_two_owners(app)
+        reg.create_strategy(
+            "s_solo", StrategyRevConfig(kind="unmanaged_sdk", allowed_accounts=("acc_excl",), can_trade=True),
+            request_id="cr-solo", actor="op", publish=True,
+        )
+        _attach_ready(app)
+        seed_owner_ledger(app.db, "acc_shared", "s1", cash_e4=20_000_000)
+        _terminal_order(app, "s1", "acc_shared", "shared", traded=None)
+        _terminal_order(app, "s_solo", "acc_excl", "solo", traded=None)
+
+        def _blockers(sid: str) -> list[tuple[str, bool]]:
+            return [(b["code"], b["can_settle"]) for b in reg.owner_exit_plan(sid)["blockers"]]
+
+        assert _blockers("s1") == [("unproven_orders", True)]
+        assert _blockers("s_solo") == [("unproven_orders", False)]
+        with pytest.raises(GatewayError):
+            reg.archive_strategy("s_solo", expected_rev=0, expected_run_id=None, actor="op")
+
+        clock.advance(24 * 3600)
+        assert _blockers("s1") == [("unproven_orders", True)]
+        assert _blockers("s_solo") == []
+        assert reg.archive_strategy("s_solo", expected_rev=0, expected_run_id=None, actor="op").state == "ARCHIVED"
+    finally:
+        app.db.close()

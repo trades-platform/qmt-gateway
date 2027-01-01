@@ -13,6 +13,7 @@ import {
 import { useShell } from "../../shell/context";
 import { toast } from "../../ui/Toast";
 
+import { ArchiveStrategyDialog } from "../allocations/ExitDialogs";
 import { formatStrategyError, reconcileRestoreSelection } from "./helpers";
 import { useStrategiesPnl } from "./pnl";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
@@ -31,6 +32,7 @@ const POLL_MS = 4000;
 
 type ActiveModal =
   | { type: "confirm"; s: StrategySummaryView; action: ConfirmableAction }
+  | { type: "archive"; s: StrategySummaryView }
   | { type: "rename"; s: StrategySummaryView }
   | { type: "stop_all" }
   | { type: "create" }
@@ -199,12 +201,12 @@ export function StrategiesLayout(): ReactNode {
       }),
     toggleArchive: (s) => {
       if (s.state !== "ARCHIVED") {
-        openModal({ type: "confirm", s, action: "archive" });
+        openModal({ type: "archive", s });
         return;
       }
       void run(s.sid, async () => {
         await strategiesApi.unarchive(s.sid, { actor: "web:operator" });
-        return `已取消归档 ${s.sid}`;
+        return `已取消归档 ${s.sid}。共享账户份额不会自动恢复，请到分账页激活成员并重新划拨`;
       });
     },
   };
@@ -219,6 +221,7 @@ export function StrategiesLayout(): ReactNode {
       {modal?.type === "confirm" && (
         <ConfirmActionDialog strategy={modal.s} action={modal.action} onClose={close} onDone={done} />
       )}
+      {modal?.type === "archive" && <ArchiveStrategyDialog sid={modal.s.sid} onClose={close} onDone={done} />}
       {modal?.type === "rename" && <RenameStrategyDialog strategy={modal.s} onClose={close} onDone={done} />}
       {modal?.type === "stop_all" && <StopAllDialog onClose={close} onDone={done} />}
       {modal?.type === "create" && (

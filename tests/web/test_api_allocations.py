@@ -14,12 +14,15 @@ import httpx  # noqa: E402
 
 from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
+from qmt_gateway.constants import E_INTERNAL  # noqa: E402
 from qmt_gateway.core.quotes import LvcEntry  # noqa: E402
-from qmt_gateway.core.strategy_registry import StrategyRevConfig  # noqa: E402
+from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig  # noqa: E402
 from qmt_gateway.domain.models import Position, QuoteSnapshot, StockAsset  # noqa: E402
+from qmt_gateway.errors import GatewayError  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
+from tests.helpers.b_series_kit import seed_owner_ledger  # noqa: E402
 
 pytestmark = pytest.mark.trading_days("20261221", "20261222")
 
@@ -505,5 +508,95 @@ async def test_account_fees_http_get_put_replay_cas_and_validation(tmp_path: Pat
                     assert r_bad.status_code == 422, bp["request_id"]
 
                 assert int(svc._app.db.conn.execute("SELECT MAX(rev) FROM account_fee_revs").fetchone()[0]) == 1
+    finally:
+        await svc.stop(0.2)
+
+
+async def test_retire_owner_reclaims_balance_with_both_versions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = await GatewayService.start(_make_cfg(tmp_path), clock=_clock_at(), run_ticker=False)
+    try:
+        reg = svc.strategy_registry
+        reg.create_strategy(
+            "s1",
+            StrategyRevConfig(
+                kind="external_host", mode="paper", entry="strategies.grid:GridStrategy",
+                allowed_accounts=("acc_s",), can_trade=False,
+            ),
+            request_id="cr-s1", actor="op", publish=True,
+        )
+        reg.enable_allocation(
+            "acc_s", owners=["s1"], alloc_cfg=AllocConfig(), fee_ver=None, account_day="20261222",
+            request_id="en", actor="op",
+        )
+        seed_owner_ledger(svc._app.db, "acc_s", "s1", cash_e4=12_345)
+        app = create_app(svc, token=WEB_TOKEN)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                plan = (
+                    await client.get("/api/v1/strategies/s1/exit-plan?account_id=acc_s", headers=_headers())
+                ).json()
+                (acc,) = plan["accounts"]
+                assert plan["ok"] is True
+                reclaim = {"request_id": "ret-1", "reclaim_owner_version": acc["owner_version"]}
+
+                async def _retire(**over: Any) -> tuple[int, dict[str, Any]]:
+                    r = await client.post(
+                        "/api/v1/accounts/acc_s/allocations/retire-owner",
+                        headers=_headers(),
+                        json={
+                            "confirm_account_id": "acc_s",
+                            "expected_members_version": acc["members_version"],
+                            "sid": "s1",
+                            **over,
+                        },
+                    )
+                    return r.status_code, r.json().get("error", {}).get("data") or r.json()
+
+                for bad in ({**reclaim, "reclaim_owner_version": -1}, {**reclaim, "request_id": " "}):
+                    assert (await _retire(**bad))[0] == 422, bad
+                assert await _retire() == (
+                    409,
+                    {
+                        "reason": "owner_not_empty",
+                        "account_id": "acc_s",
+                        "cash_e4": 12_345,
+                        "fin_debt_e4": 0,
+                        "positions": [],
+                    },
+                )
+                svc.spm._rt("s1").state = "BACKOFF"
+                assert await _retire(**reclaim) == (409, {"reason": "strategy_running"})
+                svc.spm._rt("s1").state = "STOPPED"
+                status, data = await _retire(**{**reclaim, "reclaim_owner_version": acc["owner_version"] + 1})
+                assert (status, data["resource"]) == (409, "alloc_owner")
+
+                def _unreadable(_rid: str) -> dict[str, Any]:
+                    raise GatewayError(E_INTERNAL, "read failed")
+
+                with monkeypatch.context() as m:
+                    m.setattr(svc, "_committed_alloc_result", _unreadable)
+                    assert (await _retire(**{**reclaim, "request_id": "ret-2"}))[0] == 500
+                journal = (tmp_path / "bkp" / "ops-journal.jsonl").read_text(encoding="utf-8").splitlines()
+                assert [r["phase"] for r in map(json.loads, journal) if r["request_id"] == "ret-2"] == ["intent"]
+
+                new_mv = acc["members_version"] + 1
+                assert await _retire(**{**reclaim, "request_id": "ret-2"}) == (
+                    200,
+                    {
+                        "account_id": "acc_s",
+                        "sid": "s1",
+                        "state": "RETIRED",
+                        "members_version": new_mv,
+                        "reclaimed": {
+                            "account_id": "acc_s",
+                            "members_version": new_mv,
+                            "cash_e4": 12_345,
+                            "positions": [],
+                        },
+                    },
+                )
+                assert reg.generation.strategies["s1"].state == "ACTIVE"
     finally:
         await svc.stop(0.2)

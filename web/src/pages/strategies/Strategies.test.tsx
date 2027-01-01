@@ -9,6 +9,8 @@ import {
   followStrategyLogs,
   newRequestId,
   shouldReconnectLogSse,
+  strategiesApi,
+  type ExitPlanResp,
   type StrategiesListResp,
   type StrategiesPnlResp,
   type StrategyEntrySchema,
@@ -33,6 +35,7 @@ import {
   validateParamsAgainstSchema,
 } from "./helpers";
 import { mountDom } from "../../test/dom";
+import { ArchiveStrategyDialog } from "../allocations/ExitDialogs";
 import { ParamsForm } from "./ParamsForm";
 import { pnlAmount, pnlText } from "./pnl";
 import { StrategiesPage } from "./StrategiesPage";
@@ -814,7 +817,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(dlgHtml).toContain("格距（基点）");
   });
 
-  it("N1 & N5: archive/apply 均须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
+  it("N1 & N5: apply 须二次确认 confirm_sid，start 弹窗允许选择 current/effective/restorable 版本", () => {
     const opts = launchRevisionOptions(SAMPLE_LIVE);
     expect(opts.map((o) => o.rev)).toEqual([2, 1]);
     expect(opts[0]!.label).toContain("current");
@@ -827,18 +830,137 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(startHtml).toContain("rev 2 (current)");
     expect(startHtml).toContain("rev 1 (effective / restorable)");
 
-    const archHtml = renderToStaticMarkup(
-      <ConfirmActionDialog strategy={SAMPLE_LIVE} action="archive" onClose={NOOP} onDone={NOOP} />,
-    );
-    expect(archHtml).toContain("归档策略 s_live");
-    expect(archHtml).toContain("立即吊销");
-    expect(archHtml).toContain('disabled="">确认执行</button>');
-
     const applyHtml = renderToStaticMarkup(
       <ConfirmActionDialog strategy={SAMPLE_LIVE} action="apply" onClose={NOOP} onDone={NOOP} />,
     );
     expect(applyHtml).toContain("应用外部策略配置 s_live");
     expect(applyHtml).toContain('disabled="">确认执行</button>');
+  });
+
+  const exitPlan = (over: Partial<ExitPlanResp> = {}): ExitPlanResp => ({
+    sid: "s_live",
+    display_name: null,
+    state: "ACTIVE",
+    action_rev: 7,
+    run_id: null,
+    ok: true,
+    blockers: [],
+    accounts: [
+      {
+        account_id: "acc_a",
+        account_type: "STOCK",
+        account_state: "ACTIVE",
+        members_version: 5,
+        owner_version: 2,
+        cash_e4: 1_000_000_037,
+        fin_debt_e4: 0,
+        positions: [
+          { symbol: "588000.SH", total_qty: 1000, sellable_qty: 800, cost_e4: 10_500_000 },
+          { symbol: "000001.SZ", total_qty: 0, sellable_qty: 0, cost_e4: -25 },
+        ],
+      },
+    ],
+    residuals: [],
+    ...over,
+  });
+
+  it("归档弹窗列出将退回的余额；有阻塞原因时不能提交", async () => {
+    const plan = vi.spyOn(strategiesApi, "exitPlan").mockResolvedValue(exitPlan());
+    const dom = await mountDom(<ArchiveStrategyDialog sid="s_live" onClose={NOOP} onDone={NOOP} />);
+    expect(dom.host.textContent).toContain("资金 100,000.0037 元");
+    expect(dom.host.textContent).toContain("588000.SH 1,000 股（其中 200 股暂不可卖）");
+    expect(dom.host.textContent).toContain("000001.SZ 残余成本 -0.0025 元（0 股，将清零）");
+    expect(dom.button("退回并归档").disabled).toBe(true);
+
+    plan.mockResolvedValue(
+      exitPlan({
+        ok: false,
+        blockers: [{ code: "strategy_running" }, { code: "negative_cash", account_id: "acc_b", cash_e4: -50 }],
+      }),
+    );
+    await dom.unmount();
+    const blockedDom = await mountDom(<ArchiveStrategyDialog sid="s_live" onClose={NOOP} onDone={NOOP} />);
+    await blockedDom.change(blockedDom.find<HTMLInputElement>('[placeholder="s_live"]'), "s_live");
+    expect(blockedDom.button("退回并归档").disabled).toBe(true);
+    expect(blockedDom.host.textContent).toContain("等待自动重启");
+    expect(blockedDom.host.textContent).toContain("账户 acc_b 的策略资金为 −0.0050 元");
+
+    plan.mockResolvedValue(exitPlan());
+    await blockedDom.click(blockedDom.button("重新检查"));
+    expect(blockedDom.button("退回并归档").disabled).toBe(false);
+    await blockedDom.unmount();
+    vi.restoreAllMocks();
+  });
+
+  it("归档提交用计划中的版本；结果未知时沿用 request_id 重试，4xx 后换新，余额变化后须重新确认", async () => {
+    const plan = vi.spyOn(strategiesApi, "exitPlan").mockResolvedValue(exitPlan());
+    const conflict = (data: unknown): ApiHttpError => new ApiHttpError(409, "E_CONFLICT", "raw english", data, "");
+    const archive = vi
+      .spyOn(strategiesApi, "archive")
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(new ApiHttpError(500, "E_INTERNAL", "read failed", null, ""))
+      .mockRejectedValueOnce(conflict({ reason: "active_session" }))
+      .mockRejectedValueOnce(conflict({ reason: "stale_rev", resource: "alloc_owner" }))
+      .mockResolvedValueOnce({ sid: "s_live", state: "ARCHIVED", action_rev: 9, reclaimed: [] });
+    const onDone = vi.fn();
+    const dom = await mountDom(<ArchiveStrategyDialog sid="s_live" onClose={NOOP} onDone={onDone} />);
+    const confirmInput = (): HTMLInputElement => dom.find('[placeholder="s_live"]');
+    const submit = (): Promise<void> => dom.submit(dom.find("form"));
+    const idOf = (call: number): string => archive.mock.calls[call]![1].request_id;
+
+    await dom.change(confirmInput(), "s_live");
+    await submit();
+    expect(archive.mock.calls[0]![1]).toMatchObject({
+      confirm_sid: "s_live",
+      expected_rev: 7,
+      expected_run_id: null,
+      reclaim_owner_versions: { acc_a: 2 },
+    });
+    expect(dom.host.textContent).toContain("可以直接重试");
+    await submit();
+    await submit();
+    expect([idOf(1), idOf(2)]).toEqual([idOf(0), idOf(0)]);
+    expect(dom.host.textContent).toContain("策略程序仍连接着网关");
+
+    plan.mockResolvedValue(exitPlan({ action_rev: 8, accounts: [] }));
+    await submit();
+    expect(idOf(3)).not.toBe(idOf(0));
+    expect(dom.host.textContent).toContain("请重新核对");
+    expect(confirmInput().value).toBe("");
+    expect(dom.button("归档").disabled).toBe(true);
+
+    await dom.change(confirmInput(), "s_live");
+    await submit();
+    expect(archive.mock.calls[4]![1]).toMatchObject({ expected_rev: 8, reclaim_owner_versions: {} });
+    expect(new Set([idOf(0), idOf(3), idOf(4)]).size).toBe(3);
+    expect(onDone).toHaveBeenCalledOnce();
+    await dom.unmount();
+    vi.restoreAllMocks();
+  });
+
+  it("归档与退役的 409 全部翻译为中文，不带出服务端英文原文", () => {
+    for (const [data, expected] of [
+      [{ reason: "strategy_running" }, "请先停止并等待完全退出"],
+      [{ reason: "active_session" }, "请先断开"],
+      [
+        {
+          reason: "exit_blocked",
+          blockers: [
+            { code: "open_orders", account_id: "acc_a", count: 2 },
+            { code: "fin_debt", account_id: "acc_a", fin_debt_e4: 12_345 },
+          ],
+        },
+        "暂时不能执行：账户 acc_a 有 2 笔未完成委托，请先撤单并等待结果；账户 acc_a 还有 1.2345 元融资负债",
+      ],
+      [
+        { reason: "reclaim_accounts_mismatch", expected: ["acc_a"], actual: ["acc_a", "acc_b"] },
+        "当前共享账户（acc_a、acc_b）超出原操作授权的范围（acc_a）",
+      ],
+    ] as const) {
+      const text = formatStrategyError(new ApiHttpError(409, "E_CONFLICT", "raw english", data, ""));
+      expect(text).toContain(expected);
+      expect(text).not.toContain("raw english");
+    }
   });
 
   it("StrategyConfigDialog 新建模式为已启用共享账户展开初始资金/持仓与核对；编辑模式不重复划拨且提示未加入成员", () => {

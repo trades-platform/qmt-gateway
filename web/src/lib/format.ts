@@ -35,6 +35,11 @@ export function fmtE4(v: number | null | undefined, dp = 2): string {
   return (neg ? "-" : "") + groupThousands(intPart) + fracStr;
 }
 
+/** e4 金额，不丢失零头：整分显示 2 位小数，否则显示 4 位。 */
+export function fmtE4Exact(v: number | null | undefined): string {
+  return fmtE4(v, v == null || v % 100 === 0 ? 2 : 4);
+}
+
 /** 最小变动价位 → 价格显示小数位：≥100(0.01)→2；10(0.001)→3；否则 4。 */
 export function priceDp(tickE4: number | null | undefined): number {
   if (tickE4 === null || tickE4 === undefined) return 4;
