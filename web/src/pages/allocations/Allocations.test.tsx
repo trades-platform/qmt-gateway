@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { renderToStaticMarkup } from "react-dom/server";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -10,11 +11,13 @@ import {
   type AllocPrecheckResp,
 } from "../../api/allocations";
 import { strategiesApi } from "../../api/strategies";
+import { ShellContext, type ShellState } from "../../shell/context";
 import { mountDom } from "../../test/dom";
 import { shouldCloseModalOnKey } from "../../ui/Modal";
 import { AccountFeesDialog } from "./AccountFeesDialog";
 import { AllocActionDialog } from "./AllocationDialogs";
-import { AllocationsView } from "./AllocationsPage";
+import { AllocationsPage, AllocationsView } from "./AllocationsPage";
+import { allocTabs, sortedAlerts } from "./allocTabs";
 import { reclaimedSummary, RetireOwnerDialog } from "./ExitDialogs";
 import {
   bpToPctInput,
@@ -40,6 +43,7 @@ import {
   wanToPpm,
   yuanToE4,
 } from "./helpers";
+import { DEFAULT_MEMBER_FILTER, filterMembers, memberIssues, toMembers } from "./memberLedger";
 
 const NOOP = (): void => undefined;
 
@@ -122,8 +126,13 @@ const SAMPLE_ALLOC: AccountAllocationsResp = {
 
 const FORBIDDEN_JARGON = /\b(V1|V2|v1|v2|R7\.5-C|SA-[1-6]|B10|C4b|E4|CAS)\b/;
 
+const tabLabels = (html: string): string[] =>
+  [...html.matchAll(/role="tab"[^>]*>([^<]+)/g)].map((m) => m[1]!);
+const activeTabLabel = (html: string): string | undefined =>
+  /role="tab" aria-selected="true"[^>]*>([^<]+)/.exec(html)?.[1];
+
 describe("共享账户分账页面与统一弹窗测试", () => {
-  it("STOCK 账户展示未归属余量、负账提示、成员台账且不渲染任何冻结/解冻与两融卡片", () => {
+  it("STOCK 账户默认打开未归属余量，欠款成员留在台账，且不出现冻结/解冻与两融内容", () => {
     const html = renderToStaticMarkup(
       <AllocationsView
         accounts={["acc_s"]}
@@ -138,20 +147,19 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onRetire={NOOP}
       />,
     );
-    expect(html).toContain("未归属余量（手工持仓 / 新入金，策略不可动用）");
-    expect(html).toContain("未归属空闲资金（元）");
-    expect(html).toContain("成员正权益现金合计（元）");
-    expect(html).toContain("50,000.00");
-    expect(html).toContain("账户现金守恒合计 100,000.00 元");
-    expect(html).toContain("负账缺口提示");
-    expect(html).toContain("已退役");
-    expect(html).toContain("已暂停");
-    expect(html).toContain("滞后");
+    expect(tabLabels(html)).toEqual(["未归属余量", "成员台账", "账务与设置"]);
+    expect(activeTabLabel(html)).toBe("未归属余量");
+    expect(html).toMatch(/账户现金（元）.*?100,000\.00.*?成员资金.*?50,000\.00.*?未归属资金.*?50,000\.00/s);
+    expect(html).toContain("未归属部分策略不可动用");
+    expect(html).toContain("成员欠款不计入，在台账中单独标出");
+    expect(html).toContain("资金为负");
+    expect(html).toContain("已退役，仍有余额");
+    expect(html).toContain("1 个需处理");
     expect(html).not.toContain("分账冻结清单");
     expect(html).not.toContain("解除冻结");
     expect(html).not.toContain("解除阻断");
-    expect(html).not.toContain("两融账户总览");
-    expect(html).toContain("分账设置");
+    expect(html).not.toContain("两融监控");
+    expect(html).toContain("修改规则");
     expect(FORBIDDEN_JARGON.test(html)).toBe(false);
   });
 
@@ -435,7 +443,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(FORBIDDEN_JARGON.test(stockHtml)).toBe(false);
   });
 
-  it("活跃 CREDIT 页面展示账户级只读总览、68 笔折叠合约表、偏差告警、修改担保比按钮及停用自动回填", () => {
+  it("CREDIT 账户默认打开两融监控，展示担保、68 笔合约与最重告警；停用弹窗自动回填", () => {
     const creditAlloc: AccountAllocationsResp = {
       ...SAMPLE_ALLOC,
       account_id: "acc_credit",
@@ -515,14 +523,17 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onRetire={NOOP}
       />,
     );
-    expect(pageHtml).toContain("分账设置");
-    expect(pageHtml).toContain("偏差与风险告警 (2) — 仅提醒，不冻结其他策略");
-    expect(pageHtml).toContain("已暂停新买单与融资买入，卖出与还款正常放行");
-    expect(pageHtml).toContain("两融账户总览（账户级只读监控，与策略账本独立）");
-    expect(pageHtml).toContain("145.00%");
-    expect(pageHtml).toContain("低于最低担保比（暂停买入）");
-    expect(pageHtml).toContain("68 笔");
-    expect(pageHtml).toContain("策略融资负债（元）");
+    expect(tabLabels(pageHtml)).toEqual(["两融监控", "未归属余量", "成员台账", "账务与设置"]);
+    expect(activeTabLabel(pageHtml)).toBe("两融监控");
+    expect(pageHtml).toContain("修改规则");
+    expect(pageHtml).toMatch(
+      /banner-danger[^>]*><span>维持担保比 145\.00%，低于下限 150\.00%：已暂停买入，卖出和还款不受影响/,
+    );
+    expect(pageHtml).toContain("其他提醒 1 条");
+    expect(pageHtml).toMatch(/维持担保比<\/dt><dd[^>]*data-tone="danger">145\.00%/);
+    expect(pageHtml).toContain("资产与负债（元）");
+    expect(pageHtml).toContain("融资合约 68 笔");
+    expect(pageHtml).toContain("融资负债（元）");
     expect(pageHtml).toContain("10,000.00");
     expect(pageHtml).toContain("MANUAL-001");
     expect(pageHtml).not.toContain("解除阻断");
@@ -562,11 +573,13 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onRetire={NOOP}
       />,
     );
-    expect(budgetHtml).toMatch(/剩余可分配额度（元）.*?123,456\.00.*?不能银证转出.*?实际现金（元）.*?100,000\.00.*?银证转出参考/s);
-    expect(budgetHtml).not.toContain("未归属空闲资金（元）");
-    expect(budgetHtml).not.toContain("账户现金守恒合计");
-    expect(budgetHtml).toContain("（100,000.00 元）超过账户可分配容量（88,000.61 元），差额 11,999.39 元");
-    expect(budgetHtml).toContain("暂时无法核对策略份额合计");
+    expect(budgetHtml).toMatch(
+      /剩余可分配（含可融）.*?123,456\.00.*?可用现金.*?100,000\.00.*?不能银证转出/s,
+    );
+    expect(budgetHtml).not.toContain("未归属资金");
+    expect(budgetHtml).not.toContain("账户现金（元）");
+    expect(budgetHtml).toContain("成员额度 100,000.00 元，超出可分配容量 88,000.61 元，差额 11,999.39 元");
+    expect(budgetHtml).toContain("券商数据不完整，无法核对成员额度");
     expect(budgetHtml).not.toContain("ALLOC_CREDIT_");
 
     // 修改担保比弹窗
@@ -661,7 +674,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     expect(calls).toEqual(["s1:r-s1", "s3:r-s3"]);
   });
 
-  it("未启用账户保留账户费率入口、启用弹窗无费率下拉、默认/旧版横幅展示及三档表单换算", () => {
+  it("未启用账户保留账户费率入口、启用弹窗无费率下拉、已启用账户提示核对费率及三档表单换算", () => {
     const defaultFees: AccountFeesResp = {
       account_id: "acc1",
       account_type: "STOCK",
@@ -688,7 +701,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
       deficits: [],
     };
 
-    // 未启用账户仍有「账户费率」入口，顶部显示「默认费率 · 待核对」，且无启用态横幅
+    // 未启用账户仍有「账户费率」入口，顶部显示「默认费率 · 待核对」
     const disHtml = renderToStaticMarkup(
       <AllocationsView
         accounts={["acc1"]}
@@ -707,7 +720,7 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     );
     expect(disHtml).toContain(">账户费率<");
     expect(disHtml).toContain("默认费率 · 待核对");
-    expect(disHtml).not.toContain("当前使用默认费率，请按券商协议核对");
+    expect(tabLabels(disHtml)).toEqual([]);
 
     // 启用弹窗中无费率下拉框
     const enHtml = renderToStaticMarkup(
@@ -721,8 +734,8 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     );
     expect(enHtml).not.toContain("<select");
 
-    // 已启用 + DEFAULT / LEGACY 分别展示对应核对横幅；OPERATOR 显示费率版本且无横幅
-    const defBannerHtml = renderToStaticMarkup(
+    // 已启用时在「账务与设置」提示核对，页签悬停给出完整原因；已核对只显示费率版本
+    const defFeesHtml = renderToStaticMarkup(
       <AllocationsView
         accounts={["acc1"]}
         selectedAcc="acc1"
@@ -738,11 +751,12 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onOpenFees={NOOP}
       />,
     );
-    expect(defBannerHtml).toContain("当前使用默认费率，请按券商协议核对");
-    expect(defBannerHtml).toContain("未归属持仓明细（1 只）");
-    expect(defBannerHtml).toContain('aria-expanded="true"');
+    expect(defFeesHtml).toContain("费率待核对");
+    expect(defFeesHtml).toContain("默认费率，待核对");
+    expect(defFeesHtml).toContain('title="当前使用默认费率，请按券商协议核对。"');
+    expect(defFeesHtml).not.toContain("按股票收税费");
 
-    const legBannerHtml = renderToStaticMarkup(
+    const legFeesHtml = renderToStaticMarkup(
       <AllocationsView
         accounts={["acc1"]}
         selectedAcc="acc1"
@@ -758,7 +772,8 @@ describe("共享账户分账页面与统一弹窗测试", () => {
         onOpenFees={NOOP}
       />,
     );
-    expect(legBannerHtml).toContain("旧版统一费率，基金和债券也按股票收税费");
+    expect(legFeesHtml).toContain("旧版统一费率，待核对");
+    expect(legFeesHtml).toContain("旧版统一费率下，基金和债券也按股票收税费，请按券商协议核对。");
 
     const opHtml = renderToStaticMarkup(
       <AllocationsView
@@ -814,5 +829,200 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     const bad = parseAccountFeeTiersForm({ ...form, bond: { ...form.bond, commWan: "-1" } });
     expect(bad.tiers).toBeNull();
     expect(bad.errors.bond).toBeTruthy();
+  });
+
+  const member = (owner: string, over: Partial<AllocOwnerView> = {}): AllocOwnerView => ({
+    owner,
+    state: "RETIRED",
+    trade_suspended: true,
+    version: 1,
+    cash_e4: 0,
+    fin_debt_e4: 0,
+    reserved_cash_e4: 0,
+    free_cash_e4: 0,
+    unrealized_pnl_e4: 0,
+    pnl_stale: false,
+    positions: [],
+    ...over,
+  });
+  const holding = (total_qty: number, sellable_qty: number, cost_e4: number): AllocOwnerView["positions"][number] => ({
+    symbol: "600000.SH",
+    total_qty,
+    sellable_qty,
+    reserved_sell_qty: 0,
+    free_sellable_qty: sellable_qty,
+    cost_e4,
+    last_px_e4: 100_000,
+    unrealized_pnl_e4: 0,
+    pnl_stale: false,
+  });
+  const creditOf = (over: Partial<NonNullable<AccountAllocationsResp["credit"]>> = {}): AccountAllocationsResp => ({
+    ...SAMPLE_ALLOC,
+    account_id: "acc_c",
+    account_type: "CREDIT",
+    credit: {
+      ready: true,
+      thresholds: { r_min_bp: 15000, warn_bp: 16000, due_warn_days: 7 },
+      owners: {},
+      compacts: [],
+      due_soon_compacts: [],
+      deviation_alerts: [],
+      account: {
+        total_asset_e4: 0,
+        total_debt_e4: 0,
+        available_cash_e4: 0,
+        fin_quota_available_e4: 0,
+        available_margin_e4: 0,
+        maintenance_ratio_bp: 20000,
+        broker_maintenance_ratio_bp: 20000,
+        delta_l_max_e4: 0,
+        capacity_e4: 1_000_000_000,
+        sum_strategy_fin_debt_e4: 0,
+        has_slo: false,
+        fin_compact_count: 0,
+        fin_principal_sum_e4: 0,
+        fin_interest_sum_e4: 0,
+      },
+      ...over,
+    },
+  });
+
+  it("退役成员只要还有余额或负债未知就留在当前范围并标为需处理；清空的才隐藏", () => {
+    const cases: [AllocOwnerView, "STOCK" | "CREDIT", string[]][] = [
+      [member("empty", { positions: [holding(0, 0, 0)] }), "STOCK", []],
+      [member("dust", { cash_e4: 37, free_cash_e4: 37 }), "STOCK", ["residual"]],
+      [member("debt", { fin_debt_e4: 5 }), "STOCK", ["residual"]],
+      [member("shares", { positions: [holding(100, 100, 1)] }), "STOCK", ["residual"]],
+      [member("cost", { positions: [holding(0, 0, 12_345)] }), "STOCK", ["residual"]],
+      [member("owed", { cash_e4: -1, free_cash_e4: -1 }), "STOCK", ["negative_cash", "residual"]],
+      [member("unknown", { fin_debt_e4: undefined }), "CREDIT", ["unknown_debt", "residual"]],
+      [member("from_credit", { fin_debt_e4: undefined }), "CREDIT", ["residual"]],
+      [member("live", { state: "ACTIVE", positions: [holding(100, 200, 1)] }), "STOCK", ["bad_position"]],
+    ];
+    for (const [owner, account_type, issues] of cases) {
+      const base = account_type === "CREDIT" ? creditOf() : SAMPLE_ALLOC;
+      const data = { ...base, owners: [owner] };
+      if (owner.owner === "from_credit") {
+        data.credit!.owners = { from_credit: { fin_debt_e4: 9, principal_debt_e4: 9, interest_e4: 0, fee_e4: 0 } };
+      }
+      const [m] = toMembers(data);
+      expect(memberIssues(m!), owner.owner).toEqual(issues);
+      expect(filterMembers([m!], DEFAULT_MEMBER_FILTER).length, owner.owner).toBe(issues.length > 0 ? 1 : 0);
+    }
+
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_s"]}
+        selectedAcc="acc_s"
+        onSelectAcc={NOOP}
+        data={{ ...SAMPLE_ALLOC, owners: [cases[4]![0]] }}
+        tab="members"
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onRetire={NOOP}
+      />,
+    );
+    const row = /<tbody>.*?<\/tbody>/s.exec(html.slice(html.indexOf("member-table")))![0];
+    expect(row).toContain("600000.SH 残余成本 1.2345 元");
+    expect(row).not.toContain("0 股");
+    expect(row.match(/>0\.00</g)).toHaveLength(1);
+  });
+
+  it("暂停买入的告警始终排最前，不认识的告警其次，都不会被折叠到后面", () => {
+    const codes = ["ALLOC_MAINT_WARN", "ALLOC_NEW_RISK", "ALLOC_CREDIT_BUDGET_EXCEEDED", "ALLOC_MAINT_BELOW_R_MIN"];
+    const sorted = (list: string[]): string[] =>
+      sortedAlerts(creditOf({ deviation_alerts: list.map((code) => ({ code, level: "WARNING" })) })).map((a) => a.code);
+    expect(sorted(codes)).toEqual([codes[3], codes[1], codes[2], codes[0]]);
+    expect(sorted(codes.slice(0, 3))[0]).toBe("ALLOC_NEW_RISK");
+  });
+
+  it("两融快照缺失时仍有两融监控页签，且不把额度说成可转出的现金", () => {
+    const data: AccountAllocationsResp = { ...creditOf(), credit: null };
+    expect(allocTabs(data, null, null)[0]).toMatchObject({ id: "credit", note: "等待快照", tone: "warn" });
+    const html = renderToStaticMarkup(
+      <AllocationsView
+        accounts={["acc_c"]}
+        selectedAcc="acc_c"
+        onSelectAcc={NOOP}
+        data={data}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onRetire={NOOP}
+      />,
+    );
+    expect(activeTabLabel(html)).toBe("两融监控");
+    expect(html).toContain("等待券商两融快照。");
+    expect(html).not.toContain("可手工交易或银证转出");
+    expect(html).not.toContain("未归属资金");
+  });
+
+  it("切换页签保留台账筛选与展开及其他 URL 参数；换账户时缺少的页签落回第一个", async () => {
+    const stock: AccountAllocationsResp = {
+      ...SAMPLE_ALLOC,
+      owners: [
+        { ...SAMPLE_ALLOC.owners[0]!, positions: [holding(100, 100, 1)] },
+        member("s2", { cash_e4: -5, free_cash_e4: -5 }),
+      ],
+    };
+    const credit = creditOf({
+      deviation_alerts: [
+        { code: "ALLOC_MAINT_WARN", level: "WARNING", maint_bp: 15500, warn_bp: 16000 },
+        { code: "ALLOC_SLO_PRESENT", level: "WARNING" },
+      ],
+    });
+    const get = vi
+      .spyOn(allocationsApi, "get")
+      .mockImplementation(async (acc) => (acc === "acc_c" ? credit : stock));
+    vi.spyOn(allocationsApi, "getFees").mockRejectedValue(new Error("no fees"));
+    vi.spyOn(strategiesApi, "list").mockRejectedValue(new Error("no list"));
+    const shell = {
+      health: null,
+      accountId: "acc_s",
+      accounts: [{ account_id: "acc_s" }, { account_id: "acc_c" }],
+      hasToken: true,
+    } as unknown as ShellState;
+    const router = createMemoryRouter([{ path: "/allocations", element: <AllocationsPage /> }], {
+      initialEntries: ["/allocations?keep=1"],
+    });
+    const dom = await mountDom(
+      <ShellContext.Provider value={shell}>
+        <RouterProvider router={router} />
+      </ShellContext.Provider>,
+    );
+    const active = (): string => dom.find('[role="tab"][aria-selected="true"]').firstChild!.textContent!;
+    const tab = (label: string): HTMLElement =>
+      [...dom.host.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) => t.textContent?.startsWith(label))!;
+    const search = (): HTMLInputElement => dom.find('[aria-label="搜索成员"]');
+    const account = (): HTMLSelectElement => dom.find('[aria-label="选择账户"]');
+    expect(active()).toBe("未归属余量");
+
+    await dom.click(tab("成员台账"));
+    await dom.change(search(), "s1");
+    await dom.click(dom.find('[aria-label="s1 持仓明细"]'));
+    await dom.click(tab("账务与设置"));
+    expect(router.state.location.search).toBe("?keep=1&tab=settings");
+    await dom.click(tab("成员台账"));
+    expect(search().value).toBe("s1");
+    expect(dom.host.querySelector(".member-positions")).not.toBeNull();
+    expect(get).toHaveBeenCalledTimes(1);
+
+    await dom.click(dom.button("1 个需处理成员未显示"));
+    expect(dom.find(".member-table tbody").textContent).toContain("s2");
+
+    await dom.change(account(), "acc_c");
+    expect(active()).toBe("成员台账");
+    expect(search().value).toBe("");
+    await dom.click(dom.button("另有 1 条提醒"));
+    expect(active()).toBe("两融监控");
+    await dom.change(account(), "acc_s");
+    expect(active()).toBe("未归属余量");
+    await dom.unmount();
+    vi.restoreAllMocks();
   });
 });

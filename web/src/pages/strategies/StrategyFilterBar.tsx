@@ -1,8 +1,9 @@
 /* 策略列表的范围页签与筛选栏。选中的条件在原位变蓝并出现 ×，不另起一行重复显示。 */
 
-import type { KeyboardEvent, MouseEvent, ReactNode, RefObject } from "react";
+import type { MouseEvent, ReactNode, RefObject } from "react";
 
 import { Button } from "../../ui/Button";
+import { LedgerSearch, QuickFilters, ScopeTabs } from "../../ui/LedgerFilter";
 import { Select, type SelectOption } from "../../ui/Select";
 
 import { STRATEGY_KIND_SHORT, STRATEGY_MODE_OPTIONS } from "./helpers";
@@ -40,18 +41,12 @@ interface FilterProps {
 
 export function StrategyScopeTabs({ filter, meta, onChange }: FilterProps): ReactNode {
   return (
-    <div className="strategy-scope" role="group" aria-label="范围">
-      {SCOPES.map(({ id, label }) => (
-        <button
-          key={id}
-          type="button"
-          aria-pressed={filter.scope === id}
-          onClick={() => onChange(withScope(filter, id))}
-        >
-          {label} <span className="strategy-count">{meta.scope[id]}</span>
-        </button>
-      ))}
-    </div>
+    <ScopeTabs
+      ariaLabel="范围"
+      options={SCOPES.map((o) => ({ ...o, count: meta.scope[o.id] }))}
+      value={filter.scope}
+      onChange={(id) => onChange(withScope(filter, id))}
+    />
   );
 }
 
@@ -75,7 +70,7 @@ function FilterSelect({
   }
 
   return (
-    <span className="strategy-filter-select" data-active={value !== "" || undefined}>
+    <span className="ledger-filter-select" data-active={value !== "" || undefined}>
       <span aria-hidden="true">{label}</span>
       <Select
         ariaLabel={`按${label}筛选`}
@@ -84,7 +79,7 @@ function FilterSelect({
         onChange={onChange}
       />
       {value !== "" && (
-        <button type="button" className="strategy-filter-clear" aria-label={`清除${label}筛选`} onClick={clear}>
+        <button type="button" className="ledger-filter-clear" aria-label={`清除${label}筛选`} onClick={clear}>
           ×
         </button>
       )}
@@ -124,39 +119,20 @@ export function StrategyFilterBar({
     accountOptions.push({ value: UNASSIGNED_ACCOUNT, label: "未分配账户" });
   }
 
-  function clearQuery(): void {
-    set({ query: "" });
-    searchRef.current?.focus();
-  }
-
-  function onSearchKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
-    // 输入法组字时 Esc 用来取消组字
-    if (e.key !== "Escape" || e.nativeEvent.isComposing || filter.query === "") return;
-    e.stopPropagation();
-    clearQuery();
-  }
-
   return (
-    <div className="strategy-filter-bar">
-      <div className="strategy-filter-status">
+    <div className="ledger-filter-bar">
+      <div className="ledger-filter-quick">
         {filter.scope === "archived" ? (
           <span className="muted">归档策略保留配置与收益，可在详情页取消归档</span>
         ) : (
-          <div className="strategy-status-group" role="group" aria-label="运行状态">
-            {STATUSES.filter(
+          <QuickFilters
+            ariaLabel="运行状态"
+            options={STATUSES.filter(
               ({ id }) => id !== "risk_paused" || meta.status.risk_paused > 0 || filter.status === "risk_paused",
-            ).map(({ id, label, alert }) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={filter.status === id}
-                data-alert={(alert && meta.status[id] > 0) || undefined}
-                onClick={() => set({ status: id })}
-              >
-                {label} <span className="strategy-count">{meta.status[id]}</span>
-              </button>
-            ))}
-          </div>
+            ).map((o) => ({ ...o, count: meta.status[o.id] }))}
+            value={filter.status}
+            onChange={(id) => set({ status: id })}
+          />
         )}
         {meta.hiddenProblems > 0 && (
           <Button
@@ -168,10 +144,10 @@ export function StrategyFilterBar({
           </Button>
         )}
       </div>
-      <div className="strategy-filter-query" role="search" aria-label="筛选策略">
+      <div className="ledger-filter-query" role="search" aria-label="筛选策略">
         {hasActiveFilter(filter) && (
           <>
-            <span className="strategy-filter-result" aria-live="polite">
+            <span className="ledger-filter-result" aria-live="polite">
               {shown} / {meta.scope[filter.scope]}
             </span>
             <Button size="sm" variant="ghost" onClick={onReset}>
@@ -179,36 +155,13 @@ export function StrategyFilterBar({
             </Button>
           </>
         )}
-        <span className="strategy-filter-search">
-          <svg
-            viewBox="0 0 16 16"
-            width="14"
-            height="14"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            aria-hidden="true"
-          >
-            <circle cx="7" cy="7" r="4.5" />
-            <path d="m10.5 10.5 3 3" />
-          </svg>
-          <input
-            ref={searchRef}
-            type="text"
-            inputMode="search"
-            autoComplete="off"
-            aria-label="搜索策略"
-            placeholder="搜索名称、ID 或策略入口"
-            value={filter.query}
-            onChange={(e) => set({ query: e.target.value })}
-            onKeyDown={onSearchKeyDown}
-          />
-          {filter.query !== "" && (
-            <button type="button" className="strategy-filter-clear" aria-label="清空搜索" onClick={clearQuery}>
-              ×
-            </button>
-          )}
-        </span>
+        <LedgerSearch
+          value={filter.query}
+          onChange={(query) => set({ query })}
+          inputRef={searchRef}
+          ariaLabel="搜索策略"
+          placeholder="搜索名称、ID 或策略入口"
+        />
         <FilterSelect
           label="模式"
           value={filter.mode}
