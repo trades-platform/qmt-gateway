@@ -10,7 +10,7 @@ import { fmtE4 } from "../../lib/format";
 import type { PageTab } from "../../ui/PageTabs";
 
 import { bpToPctLabel, maintRatioTone, resolveCreditThresholds } from "./helpers";
-import { memberIssues, toMembers } from "./memberLedger";
+import { memberIssues, toMembers } from "./memberLedgerData";
 
 export type AllocTab = "credit" | "unassigned" | "members" | "settings";
 

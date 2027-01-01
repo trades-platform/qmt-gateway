@@ -43,7 +43,7 @@ import {
   wanToPpm,
   yuanToE4,
 } from "./helpers";
-import { DEFAULT_MEMBER_FILTER, filterMembers, memberIssues, toMembers } from "./memberLedger";
+import { DEFAULT_MEMBER_FILTER, filterMembers, memberIssues, toMembers } from "./memberLedgerData";
 
 const NOOP = (): void => undefined;
 

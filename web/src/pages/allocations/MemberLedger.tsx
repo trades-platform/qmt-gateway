@@ -26,7 +26,7 @@ import {
   type MemberIssue,
   type MemberQuick,
   type MemberScope,
-} from "./memberLedger";
+} from "./memberLedgerData";
 
 const SCOPES: readonly { id: MemberScope; label: string; title?: string }[] = [
   { id: "current", label: "当前", title: "使用中的成员，以及退役后仍有余额的成员" },

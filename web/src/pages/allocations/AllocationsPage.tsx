@@ -20,7 +20,7 @@ import { CreditPanel, SettingsPanel, UnassignedPanel } from "./AllocPanels";
 import { allocTabs, sortedAlerts, type AllocTab } from "./allocTabs";
 import { deviationAlertLabel } from "./helpers";
 import { MemberLedger } from "./MemberLedger";
-import { toMembers } from "./memberLedger";
+import { toMembers } from "./memberLedgerData";
 
 export interface AllocActionPreset {
   sid?: string;
