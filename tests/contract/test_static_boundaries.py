@@ -69,11 +69,13 @@ def test_sta_01_no_xtquant_and_agent_ast_safety() -> None:
 
 @pytest.mark.contract
 def test_sta_03_no_threading_in_core_domain_storage() -> None:
-    for sub in ("core", "domain", "storage", "web", "northbound", "sdk"):
-        for p in _py_files(SRC_DIR / sub):
-            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-            for mod in _import_modules(tree):
-                assert mod != "threading" and not mod.startswith("threading."), f"threading import forbidden in {p}"
+    files = [SRC_DIR / "telemetry.py"]
+    for sub in ("core", "domain", "storage", "protocol", "web", "northbound", "sdk"):
+        files.extend(_py_files(SRC_DIR / sub))
+    for p in files:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for mod in _import_modules(tree):
+            assert mod != "threading" and not mod.startswith("threading."), f"threading import forbidden in {p}"
 
 
 @pytest.mark.contract

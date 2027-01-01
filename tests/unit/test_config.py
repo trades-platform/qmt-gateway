@@ -304,6 +304,25 @@ def test_worker_runner_resolution_and_field_limits(tmp_path: Path) -> None:
         resolve(memory + "worker_runner: {enabled: true}\n")
 
 
+def test_metrics_limits_do_not_reject_a_config_without_the_section() -> None:
+    def load(metrics: str, place_order_ms: int = 3000) -> None:
+        load_config_text(
+            'node_id: "1"\nagent_listen: {endpoints: ["tcp://127.0.0.1:7101"], '
+            f"rpc_timeouts_ms: {{place_order: {place_order_ms}}}}}\n{metrics}\n"
+        )
+
+    load("", place_order_ms=15_000)  # the default alert threshold adapts to a long RPC timeout
+    load("metrics: {alerts: {unconfirmed_timeout_s: 0}}", place_order_ms=15_000)
+    load("metrics: {alerts: {unconfirmed_timeout_s: 5}}")
+    for text, match in (
+        ("metrics: {alerts: {unconfirmed_timeout_s: 4}}", "unconfirmed_timeout_s"),
+        ("metrics: {store: {retention_days: 91}}", "retention_days"),
+        ("metrics: {store: {min_free_bytes: 2, resume_free_bytes: 1}}", "min_free_bytes"),
+    ):
+        with pytest.raises(ConfigError, match=match):
+            load(text)
+
+
 def test_worker_prefix_is_reserved_for_new_strategies() -> None:
     text = (
         'node_id: "1"\nagents: {a: {provider: htsc, auth_token: "' + "Ag3nt_token-" * 4 + '"}}\n'

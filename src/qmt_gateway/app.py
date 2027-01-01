@@ -32,6 +32,7 @@ from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, szse_fetcher
 from qmt_gateway.core.instrument_names import InstrumentNames
+from qmt_gateway.core.metrics_hub import MetricsHub
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -143,6 +144,7 @@ class GatewayApp:
             extra_secrets=extra_sec_tuple,
             extra_strategy_secrets=import_secrets,
         )
+        self.metrics = MetricsHub(config.metrics, clock=self.clock)
         self.alerts = AlertSink(clock=self.clock, redactor=self.redactor)
         self.router = AccountRouter(config.build_account_refs())
         # D13 / R§9.10: lifecycle lock acquired by entry (or here) before opening DB; released after db.close().
@@ -760,6 +762,7 @@ class GatewayApp:
                 if not self._running:
                     break
                 for step_name, fn in (
+                    ("metrics.tick", self.metrics.tick),
                     ("agents.tick", self.agents.tick),
                     ("reconciler.tick", self.reconciler.tick),
                     ("quotes.tick", self.quotes.tick),

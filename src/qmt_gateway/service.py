@@ -74,6 +74,7 @@ from qmt_gateway.core.event_bus import (
     StoredEvent,
     StreamMarker,
 )
+from qmt_gateway.core.metrics_hub import MetricsHub
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
 from qmt_gateway.core.oms import DisconnectCancelItem as DisconnectCancelItem
 from qmt_gateway.core.oms import DisconnectCancelReport as DisconnectCancelReport
@@ -275,6 +276,11 @@ class GatewayService:
 
     async def stop(self, grace_s: float = 5.0, *, external_errors: Sequence[str] = ()) -> StopReport:
         return await self._app.stop(grace_s=grace_s, external_errors=external_errors)
+
+    @property
+    def telemetry(self) -> MetricsHub:
+        """Live metrics: ``registry`` to register and record, ``window_view`` to read."""
+        return self._app.metrics
 
     @property
     def strategy_registry(self) -> StrategyRegistry:
