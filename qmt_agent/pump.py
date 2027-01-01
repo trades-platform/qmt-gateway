@@ -840,6 +840,7 @@ class ResidentPump(object):
                 msg="slow RPC %s" % item.spec.name,
                 data={"method": item.spec.name, "slot": "resident", "elapsed_ms": int(elapsed_ms)},
             )
+            self.log.warning("slow rpc %s req_id=%s elapsed=%.1fms", item.spec.name, item.req_id, elapsed_ms)
         return True
 
     # ---- trade events ----

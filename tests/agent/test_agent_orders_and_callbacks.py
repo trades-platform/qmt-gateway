@@ -20,7 +20,7 @@ from qmt_agent.constants import (
 from qmt_agent.framing import FrameDecoder, encode_frame
 from qmt_agent.journal import DispatchJournal
 from qmt_agent.link import Conn
-from qmt_agent.methods import m_subscribe_whole_quote
+from qmt_agent.methods import get_method, m_subscribe_whole_quote
 from qmt_agent.ordercache import OrderCallbackCache
 from qmt_agent.resolver import ApiResolver
 from qmt_agent.sched import OutboundBuffer
@@ -131,6 +131,97 @@ class TestPhase1aRuntime(unittest.TestCase):
         rt.pump.next_hb_due = mono() + 100
         rt.pump.next_quote_poll = mono() + 100
         return conn
+
+    def _lines(self, rt, min_level="INFO"):
+        return ["%s %s" % (r[2], r[4]) for r in rt.snapshot_logs(since_seq=0, min_level=min_level, limit=200)[0]]
+
+    def test_connection_and_shutdown_are_logged_once_with_replay_count(self):
+        ack = {"p": {"session_id": "sess-1", "codec": "json", "last_aseq": 1, "link_epoch": 11}}
+        for boot in (self._runtime, lambda: self._boot("log-lifecycle")):
+            rt, _ = boot()
+            for _i in range(3):
+                rt.link.emit_reliable(MSG_ORDER_UPDATE, {"broker_account_id": "acct-A", "account_type": "STOCK"})
+            conn = Conn(4, mock.Mock(), OutboundBuffer(), MAX_FRAME)
+            with mock.patch.object(OutboundBuffer, "push_hi", return_value=False):
+                rt.link._handle_register_ack(conn, ack)
+            self.assertFalse([line for line in self._lines(rt) if "gateway connected" in line])
+            rt.link._handle_register_ack(conn, ack)
+            rt.begin_shutdown("unit")
+            rt.begin_shutdown("again")
+            lines = [line for line in self._lines(rt) if "gateway connected" in line or "shutting down" in line]
+            self.assertEqual(lines, [
+                "INFO gateway connected gen=4 url=tcp://127.0.0.1:9 sid=11 session=sess-1 codec=json replayed=2",
+                "INFO agent shutting down reason=unit",
+            ])
+
+    def test_trade_rpc_logs_mask_accounts_even_when_host_error_echoes_them(self):
+        acct = "88800012345"
+        rt, _ = self._runtime(
+            accounts=[{"broker_account_id": acct, "account_type": "STOCK"}], log_level="DEBUG", dispatch_slow_ms=60000)
+        conn = self._live(rt)
+        base = {"broker_account_id": acct, "account_type": "STOCK"}
+        order = dict(base, op_type=23, order_type=1101, symbol=SYMBOL, pr_type=11, price=9.5, volume=100,
+                     strategy_name="alpha", broker_tag=TAG, quick_trade=2, ttl_ms=5000)
+        cancel = dict(base, broker_order_id="136482", cancel_key="k1")
+
+        def run(req_id, method, params):
+            rt.dispatcher.submit(conn, _rpc_env(req_id, method, params))
+            rt.pump._execute_rpc(rt.dispatcher.pop_resident())
+
+        # The id straddles the truncation limit: masking must happen before the cut.
+        host_error = RuntimeError("x" * 280 + acct + "y" * 100)
+        with mock.patch.object(rt.backend, "passorder") as passorder, \
+                mock.patch.object(rt.backend, "cancel", side_effect=[True, host_error]):
+            run(1, "place_order", order)
+            run(2, "cancel_order", cancel)
+            run(3, "cancel_order", dict(cancel, cancel_key="k2"))
+            with mock.patch.object(rt, "log", None):
+                self.assertTrue(get_method("place_order").fn(rt, order)["dispatched"])
+            self.assertEqual(passorder.call_count, 2)
+
+        lines = self._lines(rt, "DEBUG")
+        self.assertIn("INFO place_order acc=88*******45 account_type=STOCK symbol=600001.SH op=23 pr=11 price=9.5 "
+                      "vol=100 tag=%s strategy=alpha" % TAG, lines)
+        self.assertIn("INFO cancel_order acc=88*******45 account_type=STOCK order_id=136482 cancel_key=k1 "
+                      "accepted=True", lines)
+        self.assertIn("DEBUG rpc ok place_order req_id=1", lines)
+        failed = [line for line in lines if line.startswith("WARNING rpc failed cancel_order req_id=3 code=")]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(len(failed[0].split(" msg=", 1)[1]), 300)
+        self.assertNotIn(acct[:3], "".join(lines))
+
+    def test_rejected_and_slow_rpcs_are_logged_as_warnings(self):
+        rt, _ = self._runtime()
+        conn = self._live(rt)
+        disp = rt.dispatcher
+        disp.submit(conn, _rpc_env(1, "os.system"))
+        disp.submit(conn, _rpc_env(2, "sys.ping", sid=6))
+        query = {"broker_account_id": "acct-A", "account_type": "STOCK"}
+        with mock.patch("qmt_agent.dispatcher.QUEUE_MAX_SIZE", 0):
+            disp.submit(conn, _rpc_env(3, "query_account", query))
+        disp.submit(conn, _rpc_env(4, "query_account", query))
+        item = disp.pop_resident()
+        with mock.patch.object(disp, "execute_resident", return_value=rt.config.dispatch_slow_ms + 0.5):
+            rt.pump._execute_rpc(item)
+        lines = self._lines(rt, "WARNING")
+        for expected in (
+            "rpc rejected: unknown method 'os.system' req_id=1",
+            "rpc rejected: stale session sys.ping req_id=2 req_sid=6 conn_sid=7",
+            "rpc rejected: E_BUSY queue full query_account req_id=3",
+            "slow rpc query_account req_id=4 elapsed=%.1fms" % (rt.config.dispatch_slow_ms + 0.5),
+        ):
+            self.assertEqual(len([line for line in lines if expected in line]), 1, expected)
+
+    def test_quote_subscribe_failures_are_logged_with_bounded_symbol_list(self):
+        rt, host = self._runtime()
+        host.fail_quote = True
+        symbols = ["%06d.SH" % (600000 + i) for i in range(12)]
+        get_method("subscribe_quote").fn(rt, {"symbols": symbols})
+        lines = [line for line in self._lines(rt, "WARNING") if "subscribe_quote" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("failed=12", lines[0])
+        self.assertIn(symbols[9], lines[0])
+        self.assertNotIn(symbols[10], lines[0])
 
     def test_config_defaults_validation_and_capabilities(self):
         cfg = AgentConfig(_cfg("phase1a-cfg"))

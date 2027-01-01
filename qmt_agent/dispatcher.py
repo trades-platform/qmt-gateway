@@ -28,11 +28,13 @@ from qmt_agent.constants import (
     PROTOCOL_VERSION,
 )
 from qmt_agent.journal import DispatchJournal
+from qmt_agent.logsink import _mask_account
 from qmt_agent.methods import RpcError, classify_host_exc, get_method, validate
 
 log = logging.getLogger("qmt_agent.dispatcher")
 QUEUE_MAX_SIZE = 1024
 COALESCE_SCAN_LIMIT = 64
+LOG_TEXT_MAX = 300
 
 
 class _DispatchItem(object):
@@ -85,6 +87,19 @@ class Dispatcher(object):
         with self._lock:
             return len(self._heap)
 
+    def _log_text(self, text, params=None):
+        """Mask account ids (host exceptions may echo them) before truncating, so no partial id survives."""
+        out = str(text or "")
+        ids = {a["broker_account_id"] for a in self.config.accounts}
+        if isinstance(params, dict):
+            ids.add(params.get("broker_account_id"))
+        for acc in sorted((i for i in ids if isinstance(i, str) and i), key=len, reverse=True):
+            out = out.replace(acc, _mask_account(acc))
+        return out[:LOG_TEXT_MAX]
+
+    def _log_failed(self, spec, req_id, code, msg, params):
+        self.log.warning("rpc failed %s req_id=%s code=%s msg=%s", spec.name, req_id, code, self._log_text(msg, params))
+
     def _fence_ok(self, conn, req_sid):
         if conn.sid == 0 or not conn.live or conn.closed:
             return False
@@ -103,6 +118,7 @@ class Dispatcher(object):
 
         spec = get_method(method)
         if spec is None:
+            self.log.warning("rpc rejected: unknown method %s req_id=%s", self._log_text(repr(method)), req_id)
             self._send_err(conn, req_id, E_METHOD_NOT_FOUND, "method not allowed: %r" % (method,))
             return
 
@@ -173,6 +189,9 @@ class Dispatcher(object):
         with self._lock:
             if len(self._heap) >= QUEUE_MAX_SIZE:
                 self._abort_queued_journal(jkey, JOURNAL_DROPPED_STALE)
+                self.log.warning(
+                    "rpc rejected: %s queue full %s req_id=%s depth=%d", E_BUSY, spec.name, req_id, len(self._heap)
+                )
                 self._send_err(conn, req_id, E_BUSY, "dispatch queue full")
                 return
             self._seq += 1
@@ -253,6 +272,9 @@ class Dispatcher(object):
                             now_us(),
                         )
                         je.t_done_us = je.t_recv_us
+        self.log.warning(
+            "rpc rejected: stale session %s req_id=%s req_sid=%s conn_sid=%s", spec.name, req_id, req_sid, conn.sid
+        )
         self._send_err(conn, req_id, E_SESSION_EXPIRED, "stale session epoch")
 
     def on_conn_lost(self, conn_gen):
@@ -289,11 +311,16 @@ class Dispatcher(object):
     def _run_inline(self, conn, req_id, spec, params):
         try:
             res = spec.fn(self.rt, params)
+            self.log.debug("rpc ok %s req_id=%s", spec.name, req_id)
             self._send_ok(conn, req_id, res)
         except RpcError as exc:
+            self._log_failed(spec, req_id, exc.code, exc.msg, params)
             self._send_err(conn, req_id, exc.code, exc.msg, exc.data)
         except Exception as exc:
-            self._send_err(conn, req_id, classify_host_exc(exc), "%s: %s" % (type(exc).__name__, str(exc)[:500]))
+            code = classify_host_exc(exc)
+            msg = "%s: %s" % (type(exc).__name__, str(exc)[:500])
+            self._log_failed(spec, req_id, code, msg, params)
+            self._send_err(conn, req_id, code, msg)
 
     def _invoke_coalesced(self, item):
         if not item.duplicates:
@@ -370,6 +397,11 @@ class Dispatcher(object):
                         je.t_done_us = now_us()
                     waiters = list(je.waiters)
                     je.waiters = []
+
+        if ok:
+            self.log.debug("rpc ok %s req_id=%s", item.spec.name, item.req_id)
+        else:
+            self._log_failed(item.spec, item.req_id, err_code or E_QMT_EXCEPTION, err_msg, item.params)
 
         targets = [(item.req_id, item.conn)] + waiters
         for req_id, conn in targets:
