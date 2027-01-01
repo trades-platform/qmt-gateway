@@ -264,6 +264,7 @@ async function open(path: string, items: StrategySummaryView[], shell = SHELL): 
 
 const settle = (): Promise<void> => act(async () => new Promise((r) => setTimeout(r, 5)));
 const tabNames = (): (string | null)[] => [...dom!.host.querySelectorAll('[role="tab"]')].map((t) => t.textContent);
+const scopeText = (): string | null => dom!.find('[aria-label="范围"] [aria-pressed="true"]').textContent;
 const activeTab = (): string | null | undefined => dom!.host.querySelector('[role="tab"][aria-selected="true"]')?.textContent;
 const liveStreams = (): string[] => streams.filter((s) => !s.signal.aborted).map((s) => s.url);
 
@@ -312,10 +313,41 @@ describe("策略列表与详情页路由", () => {
     await act(async () => router.navigate(-1));
     await settle();
     expect(router.state.location.pathname).toBe("/strategies");
-    expect(dom!.host.textContent).toContain("策略列表 (2)");
+    expect(scopeText()).toBe("使用中 2");
 
     await dom!.click(dom!.find("tbody tr:nth-child(2) td:nth-child(5)"));
     expect(router.state.location.pathname).toBe("/strategies/s2");
+  });
+
+  it("列表筛选在轮询和进出详情后保留；新建策略成功后恢复默认，不会挡住新策略", async () => {
+    let poll: () => void = () => undefined;
+    vi.spyOn(window, "setInterval").mockImplementation(((fn: () => void, ms: number) => {
+      if (ms === 4000) poll = fn;
+      return 0;
+    }) as unknown as typeof window.setInterval);
+    const router = await open("/strategies", [strategy("grid"), strategy("sma")]);
+    const search = (): HTMLInputElement => dom!.find('[aria-label="搜索策略"]');
+    const rows = (): number => dom!.host.querySelectorAll("tbody tr").length;
+    await dom!.change(search(), "sma");
+    const calls = vi.mocked(strategiesApi.list).mock.calls.length;
+    await act(async () => poll());
+    await settle();
+    expect(vi.mocked(strategiesApi.list).mock.calls.length).toBe(calls + 1);
+    expect([search().value, rows()]).toEqual(["sma", 1]);
+
+    await dom!.click(dom!.find('a[href="/strategies/sma"]'));
+    await act(async () => router.navigate(-1));
+    await settle();
+    expect([search().value, rows()]).toEqual(["sma", 1]);
+
+    const create = vi.spyOn(strategiesApi, "create").mockResolvedValue({} as never);
+    await dom!.click(dom!.button("+ 新建策略"));
+    const kind = [...dom!.host.querySelectorAll("select")].find((el) => el.value === "managed" && el.closest("form"))!;
+    await dom!.change(kind, "unmanaged_sdk");
+    await dom!.submit(dom!.find("form"));
+    await settle();
+    expect(create).toHaveBeenCalledOnce();
+    expect([search().value, rows()]).toEqual(["", 2]);
   });
 
   it("离开日志标签或换策略时断开日志流，内容不串到另一个策略", async () => {
@@ -757,7 +789,7 @@ describe("策略列表与详情页路由", () => {
     expect(pnl).toHaveBeenCalledTimes(1);
     expect(setIntervalSpy.mock.calls.map((c) => c[1])).toEqual(expect.arrayContaining([4000, 10_000]));
     // 收益还没返回时，策略列表已经可用
-    expect(dom!.host.textContent).toContain("策略列表 (1)");
+    expect(scopeText()).toBe("使用中 1");
     later[0]!();
     await act(async () => pending[1]!.resolve(pnlResp({ today_e4: 20_000 })));
     await act(async () => pending[0]!.resolve(pnlResp({ today_e4: 10_000 })));

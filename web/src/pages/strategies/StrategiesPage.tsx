@@ -1,6 +1,6 @@
 /* 策略列表页：全局状态与操作 + 每个策略一行，点进去是详情页。 */
 
-import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, type MouseEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
 import type { PnlMetric, StrategiesPnlResp, StrategySummaryView } from "../../api/strategies";
@@ -8,12 +8,22 @@ import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
 import { Tag } from "../../ui/Tag";
 
-import { formatStrategyLabel, isPendingRestart, runnerDisabledText, strategyRowStatus } from "./helpers";
+import {
+  findSelectOption,
+  formatStrategyLabel,
+  isPendingRestart,
+  runnerDisabledText,
+  STRATEGY_KIND_SHORT,
+  STRATEGY_MODE_OPTIONS,
+  strategyRowStatus,
+} from "./helpers";
 import { fmtPnlDay, pnlAmount, pnlText, untrackedText, type PnlState } from "./pnl";
 import { shutdownStatus } from "./shutdown";
 import { ShutdownBadge, ShutdownBanner } from "./ShutdownStatus";
 import { strategyPath, useStrategies } from "./strategiesContext";
 import { StrategyRunActions } from "./StrategyActions";
+import { clearFilters, filterMeta, filterStrategies, hasActiveFilter, withScope } from "./strategyFilter";
+import { StrategyFilterBar, StrategyScopeTabs } from "./StrategyFilterBar";
 
 function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
   const it = pnl.data?.items.find((x) => x.sid === sid);
@@ -38,7 +48,16 @@ function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
   });
 }
 
-function PnlTotals({ pnl, nameOf }: { pnl: PnlState; nameOf: (sid: string) => string }): ReactNode {
+function PnlTotals({
+  pnl,
+  nameOf,
+  partial,
+}: {
+  pnl: PnlState;
+  nameOf: (sid: string) => string;
+  /** 有策略没有显示在列表中；合计始终覆盖全部策略 */
+  partial: boolean;
+}): ReactNode {
   if (!pnl.data) return pnl.failed && <Tag tone="warn">收益加载失败</Tag>;
   const { items, totals }: StrategiesPnlResp = pnl.data;
   const tracked = items.filter((it) => it.status !== "not_tracked");
@@ -61,6 +80,11 @@ function PnlTotals({ pnl, nameOf }: { pnl: PnlState; nameOf: (sid: string) => st
   const asOf = tracked.flatMap((it) => it.as_of_day ?? []).sort()[0];
   return (
     <span className="pnl-totals">
+      {partial && (
+        <span className="muted" title="包含已归档和当前未显示的策略">
+          全部策略
+        </span>
+      )}
       {total("today", "今日合计")}
       {total("total", "累计合计")}
       {asOf && <span className="muted">截至 {fmtPnlDay(asOf, null)}</span>}
@@ -80,41 +104,57 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
     navigate(strategyPath(s.sid));
   }
 
+  const mode = findSelectOption(STRATEGY_MODE_OPTIONS, s.mode ?? "");
+  // 正常状态合并成一行灰字，只有需要留意的才用标签
+  const facts = [
+    status.detail,
+    s.kind === "managed" && s.connected && "已连接",
+    s.takeover_confirmed && "已接管",
+  ].filter(Boolean);
+
   return (
     <tr className={status.running ? "b10-row-link b10-row-running" : "b10-row-link"} onClick={openDetail}>
       <td>
-        <Link to={strategyPath(s.sid)} className={name ? undefined : "mono"}>
-          <strong>{name || s.sid}</strong>
+        <Link
+          to={strategyPath(s.sid)}
+          className={name ? "strategy-name" : "strategy-name mono"}
+          title={name || s.sid}
+        >
+          {name || s.sid}
         </Link>
-        {name && <div className="muted mono">{s.sid}</div>}
-        {s.risk_paused && (
-          <div>
-            <Tag tone="danger">风控已暂停</Tag>
-          </div>
-        )}
-        {s.action === "switch_wait" && (
-          <div>
-            <Tag tone="warn">switch_wait → rev {s.target_rev ?? "?"}</Tag>
+        {name && (
+          <div className="strategy-sub mono" title={s.sid}>
+            {s.sid}
           </div>
         )}
       </td>
       <td>
-        <Tag>{s.kind ?? "-"}</Tag>{" "}
-        {s.mode && <Tag tone={s.mode === "live" ? "accent" : "default"}>{s.mode}</Tag>}
+        {s.mode === "live" ? <Tag tone="accent">实盘</Tag> : <div>{mode?.label ?? "未指定"}</div>}
+        <div className="strategy-sub" title={s.kind ?? undefined}>
+          {STRATEGY_KIND_SHORT[s.kind ?? ""] ?? "未配置"}
+        </div>
       </td>
       <td>
-        <div className={`b10-status b10-status-${status.tone}`}>{status.label}</div>
-        {status.detail && <div className="b10-hint b10-status-detail mono">{status.detail}</div>}
-        {s.kind === "managed" && s.connected && <Tag tone="ok">已连接</Tag>}
-        {s.takeover_confirmed && <Tag tone="ok">已接管</Tag>}
-        {isPendingRestart(s) && (
-          <div title={`生效版本 rev ${s.effective_rev}，最新版本 rev ${s.current_rev}`}>
-            <Tag tone="warn">待重启生效</Tag>
-          </div>
-        )}
+        <div className="strategy-status">
+          <span className={`b10-status b10-status-${status.tone}`}>{status.label}</span>
+          {s.risk_paused && <Tag tone="danger">风控已暂停</Tag>}
+          {s.action === "switch_wait" && <Tag tone="warn">switch_wait → rev {s.target_rev ?? "?"}</Tag>}
+          {isPendingRestart(s) && (
+            <span title={`生效版本 rev ${s.effective_rev}，最新版本 rev ${s.current_rev}`}>
+              <Tag tone="warn">待重启生效</Tag>
+            </span>
+          )}
+        </div>
+        {facts.length > 0 && <div className="strategy-sub b10-status-detail">{facts.join(" · ")}</div>}
       </td>
       <PnlCells sid={s.sid} pnl={pnl} />
-      <td className="mono">{s.allowed_accounts.join(", ") || "-"}</td>
+      <td className="mono strategy-accounts" title={s.allowed_accounts.join("、") || undefined}>
+        {s.allowed_accounts.slice(0, 2).map((a) => (
+          <div key={a}>{a}</div>
+        ))}
+        {s.allowed_accounts.length > 2 && <div className="strategy-sub">另有 {s.allowed_accounts.length - 2} 个</div>}
+        {s.allowed_accounts.length === 0 && "—"}
+      </td>
       <td>
         <div className="b10-actions">
           <StrategyRunActions s={s} />
@@ -124,6 +164,16 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
         </div>
       </td>
     </tr>
+  );
+}
+
+function emptyBox(title: ReactNode, desc: string | null, actions: ReactNode): ReactNode {
+  return (
+    <div className="strategy-empty" role="status">
+      <strong>{title}</strong>
+      {desc && <div className="muted">{desc}</div>}
+      {actions && <div className="b10-actions">{actions}</div>}
+    </div>
   );
 }
 
@@ -141,15 +191,22 @@ export function StrategiesPage(): ReactNode {
     toggleRestoreSid,
     restoreSelected,
     listScroll,
+    listFilter,
+    setListFilter,
     openStopAll,
     openCreate,
   } = useStrategies();
   const pageRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const shutdown = shutdownStatus(data, pollFailed);
   const lastRun = data?.last_run ?? null;
   const runnerOffText = runnerDisabledText(data);
   const runnerOff = runnerOffText !== null;
   const displayNameBySid = new Map((data?.items ?? []).map((s) => [s.sid, s.display_name ?? null]));
+
+  const items = data?.items;
+  const shown = useMemo(() => filterStrategies(items ?? [], listFilter), [items, listFilter]);
+  const meta = useMemo(() => filterMeta(items ?? [], shown, listFilter), [items, shown, listFilter]);
 
   // 整页在外层容器里滚动，路由切换不会自动恢复位置
   useLayoutEffect(() => {
@@ -160,6 +217,76 @@ export function StrategiesPage(): ReactNode {
       listScroll.current = scroller.scrollTop;
     };
   }, [listScroll]);
+
+  // 空状态里的「重置筛选」点完就消失，焦点也要交还给搜索框
+  function resetFilter(): void {
+    setListFilter(clearFilters(listFilter));
+    searchRef.current?.focus();
+  }
+
+  function emptyState(): ReactNode {
+    if (!data && !error) {
+      return emptyBox(
+        <>
+          <Spinner /> 正在加载策略列表
+        </>,
+        null,
+        null,
+      );
+    }
+    if (!data) {
+      return emptyBox(
+        "策略列表加载失败",
+        "原因见上方提示，页面会自动重试。",
+        <Button size="sm" onClick={refresh}>
+          立即重试
+        </Button>,
+      );
+    }
+    if (meta.scope.all === 0) {
+      return emptyBox(
+        "还没有策略",
+        "新建时可选实盘、模拟盘或只读观察。",
+        <Button size="sm" variant="primary" disabled={safeMode} onClick={openCreate}>
+          + 新建策略
+        </Button>,
+      );
+    }
+    if (hasActiveFilter(listFilter)) {
+      const widened = withScope(listFilter, "all");
+      const elsewhere = filterStrategies(data.items, widened).length;
+      return emptyBox(
+        "没有符合条件的策略",
+        elsewhere > 0 ? "其他范围中有匹配的策略。" : "请调整关键词或筛选条件。",
+        <>
+          {elsewhere > 0 && (
+            <Button size="sm" variant="primary" onClick={() => setListFilter(widened)}>
+              在全部范围中查看 ({elsewhere})
+            </Button>
+          )}
+          <Button size="sm" onClick={resetFilter}>
+            重置筛选
+          </Button>
+        </>,
+      );
+    }
+    if (listFilter.scope === "archived") {
+      return emptyBox(
+        "没有已归档的策略",
+        "归档后的策略会移到这里。",
+        <Button size="sm" onClick={() => setListFilter(withScope(listFilter, "active"))}>
+          查看使用中
+        </Button>,
+      );
+    }
+    return emptyBox(
+      "没有使用中的策略",
+      `${meta.scope.archived} 个策略已归档，配置和收益仍可查看。`,
+      <Button size="sm" onClick={() => setListFilter(withScope(listFilter, "archived"))}>
+        查看已归档 ({meta.scope.archived})
+      </Button>,
+    );
+  }
 
   return (
     <div className="b10-page" ref={pageRef}>
@@ -223,39 +350,56 @@ export function StrategiesPage(): ReactNode {
       )}
       {error && <div className="banner banner-danger">{error}</div>}
 
-      <div className="panel">
-        <div className="panel-head pnl-head">
-          <span className="title">策略列表 ({data?.items.length ?? 0})</span>
-          <PnlTotals pnl={pnl} nameOf={(sid) => formatStrategyLabel(sid, displayNameBySid.get(sid))} />
-          <span className="spacer" />
-          <span className="muted mono">gen #{data?.gen_id ?? "-"}</span>
+      <div className="panel strategies-list">
+        <div className="panel-head strategy-list-head">
+          <span className="title">策略列表</span>
+          {meta.scope.all > 0 && <StrategyScopeTabs filter={listFilter} meta={meta} onChange={setListFilter} />}
+          <PnlTotals
+            pnl={pnl}
+            nameOf={(sid) => formatStrategyLabel(sid, displayNameBySid.get(sid))}
+            partial={shown.length < meta.scope.all}
+          />
+          <span className="strategy-gen mono" title="策略配置版本">
+            gen #{data?.gen_id ?? "-"}
+          </span>
         </div>
+        {meta.scope.all > 0 && (
+          <StrategyFilterBar
+            filter={listFilter}
+            meta={meta}
+            shown={shown.length}
+            searchRef={searchRef}
+            onChange={setListFilter}
+            onReset={resetFilter}
+          />
+        )}
         <div className="panel-body">
-          <table className="b10-table">
-            <thead>
-              <tr>
-                <th>策略名称 / ID</th>
-                <th>类型 / 模式</th>
-                <th>状态</th>
-                <th className="b10-num">今日收益（元）</th>
-                <th className="b10-num">累计收益（元）</th>
-                <th>账户</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(data?.items ?? []).map((s) => (
-                <StrategyRow key={s.sid} s={s} pnl={pnl} />
-              ))}
-              {(!data || data.items.length === 0) && (
+          {shown.length > 0 ? (
+            <table className="b10-table strategies-table">
+              <thead>
                 <tr>
-                  <td colSpan={7} className="muted">
-                    {data ? "暂无策略配置" : "正在加载策略列表..."}
-                  </td>
+                  <th scope="col">策略名称 / ID</th>
+                  <th scope="col">模式 / 托管方式</th>
+                  <th scope="col">状态</th>
+                  <th scope="col" className="b10-num">
+                    今日收益（元）
+                  </th>
+                  <th scope="col" className="b10-num">
+                    累计收益（元）
+                  </th>
+                  <th scope="col">账户</th>
+                  <th scope="col">操作</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {shown.map((s) => (
+                  <StrategyRow key={s.sid} s={s} pnl={pnl} />
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            emptyState()
+          )}
         </div>
       </div>
     </div>
