@@ -1515,6 +1515,18 @@ async def test_grid_recovers_from_kill_and_reconnect_and_halts_when_records_are_
         proc.kill()
         await proc.wait()
 
+    async def once_released(op: Callable[[], object]) -> None:
+        # Windows may still hold a killed process's files for a moment after it has exited.
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                op()
+                return
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+            await asyncio.sleep(0.05)
+
     svc, handle, nb_url, exchange = await gateway(tmp_path / "gw")
     proc = await launch(nb_url)
     try:
@@ -1545,7 +1557,7 @@ async def test_grid_recovers_from_kill_and_reconnect_and_halts_when_records_are_
 
         # The state directory is gone, the orders are not.
         kept = tmp_path / "kept"
-        state_root.rename(kept)
+        await once_released(lambda: state_root.rename(kept))
         proc = await launch(nb_url)
         await until("halting without state", lambda: saved().get("phase") == "halted" and not exchange.open())
         assert saved()["anchor"] is None
@@ -1555,8 +1567,8 @@ async def test_grid_recovers_from_kill_and_reconnect_and_halts_when_records_are_
         await svc.stop(0.2)
 
         # The state is back, but the gateway's data is a different one that never saw the open order.
-        shutil.rmtree(state_root)
-        kept.rename(state_root)
+        await once_released(lambda: shutil.rmtree(state_root))
+        await once_released(lambda: kept.rename(state_root))
         svc, handle, nb_url, exchange = await gateway(tmp_path / "other-gw")
         proc = await launch(nb_url)
         # The takeover itself asks an operator about the orders it cannot find. Even if they are declared unsent, the
