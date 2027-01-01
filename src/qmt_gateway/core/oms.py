@@ -49,6 +49,7 @@ from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.allocation import AllocationEngine
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.event_bus import EventBus
+from qmt_gateway.core.instrument_names import NameSink
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.risk import RiskEngine
 from qmt_gateway.core.strategy_registry import StrategyRegistry
@@ -289,7 +290,9 @@ class OMS:
         alerts: AlertSink,
         *,
         clock: Clock | None = None,
+        name_sink: NameSink | None = None,
     ) -> None:
+        self._name_sink = name_sink
         self.config = config
         self.router = router
         self.db = db
@@ -2013,6 +2016,8 @@ class OMS:
         matched_uids: set[int] | None = None,
     ) -> None:
         b = broker_order_dto_to_obs(dto)
+        if self._name_sink is not None:
+            self._name_sink(b.symbol, dto.name)
         tday = dto.insert_date if (dto.insert_date and len(dto.insert_date) == 8) else self._clock.trading_day()
         now_us = self._clock.now_us()
         sysid = clean_sysid(b.order_sys_id)
@@ -2139,6 +2144,8 @@ class OMS:
         source: str,
     ) -> None:
         t_obs = broker_trade_dto_to_obs(dto)
+        if self._name_sink is not None:
+            self._name_sink(t_obs.symbol, dto.name)
         tday = dto.trade_date if (dto.trade_date and len(dto.trade_date) == 8) else self._clock.trading_day()
         exch = t_obs.exchange or "NA"
         sysid = clean_sysid(t_obs.order_sys_id) or ""

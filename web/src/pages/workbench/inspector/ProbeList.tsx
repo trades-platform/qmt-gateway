@@ -8,6 +8,7 @@ import { useShell } from "../../../shell/context";
 import { Button } from "../../../ui/Button";
 import { Dot, type DotTone } from "../../../ui/Dot";
 import { Spinner } from "../../../ui/Spinner";
+import { SymbolEcho } from "../../../ui/SymbolLabel";
 import { toast } from "../../../ui/Toast";
 
 export interface ProbeRun {
@@ -165,6 +166,7 @@ export function ProbeList({ onSelect }: { onSelect: (sel: ProbeSelection | null)
           placeholder="symbol，如 510300.SH"
           aria-label="点测 symbol"
         />
+        <SymbolEcho value={symbol} />
         <Button
           variant="primary"
           disabled={!defs || !agent || selfTesting || busyBench}

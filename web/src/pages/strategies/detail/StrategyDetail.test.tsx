@@ -4,6 +4,7 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { allocationsApi, type AccountAllocationsResp, type AllocPositionView } from "../../../api/allocations";
+import { api, setToken } from "../../../api/client";
 import * as strategies from "../../../api/strategies";
 import type {
   PnlDailyRowView,
@@ -592,6 +593,32 @@ describe("策略列表与详情页路由", () => {
     expect(panels.plain!.textContent).toContain("未启用共享分账，无法按策略归属独立资金与持仓");
     expect(panels.plain!.querySelector('a[href="/allocations"]')).not.toBeNull();
     expect(panels.down!.textContent).toContain("读取失败，将自动重试：offline");
+  });
+
+  it("持仓、委托和策略名中的代码后面显示证券名称；查询失败不影响业务数据", async () => {
+    const CODE = "588200.SH";
+    const names = vi.spyOn(api, "instrumentNames").mockRejectedValueOnce(new Error("down"));
+    names.mockResolvedValue({ names: { [CODE]: "科创芯片ETF" }, pending: [] });
+    vi.spyOn(allocationsApi, "get").mockResolvedValue(allocResp([position(CODE)]));
+    vi.spyOn(strategiesApi, "orders").mockResolvedValue(pageOf([order({ symbol: CODE })]));
+    vi.spyOn(strategiesApi, "trades").mockResolvedValue(pageOf([]));
+    setToken("t");
+    try {
+      await open("/strategies/s1", [strategy("s1", { display_name: `grid ${CODE}` })]);
+      const cells = (): (string | null)[] => [...dom!.host.querySelectorAll("td.sym-col")].map((td) => td.textContent);
+      expect(cells()).toEqual([CODE]);
+      expect(dom!.find("h2").textContent).toBe(`grid ${CODE}`);
+      // 重新登录立即重试，不必等退避
+      await act(async () => setToken("t"));
+      await settle();
+      expect(cells()).toEqual([`${CODE} 科创芯片ETF`]);
+      expect(dom!.find("h2").textContent).toBe(`grid ${CODE} 科创芯片ETF`);
+      await dom!.click(dom!.button("委托与成交"));
+      await settle();
+      expect(cells()).toEqual([`${CODE} 科创芯片ETF`, `${CODE} 科创芯片ETF`]);
+    } finally {
+      sessionStorage.clear();
+    }
   });
 
   it("委托与成交：分别显示活跃挂单、委托与成交；换日期后丢弃晚到的旧响应", async () => {

@@ -15,8 +15,10 @@ import {
   worstTone,
   type AlertTone,
 } from "../lib/alerts";
+import { useAnnotate } from "../lib/symbolNames";
 import { Dot } from "../ui/Dot";
 import { Popover } from "../ui/Popover";
+import { SymbolLabel, SymbolText } from "../ui/SymbolLabel";
 import { Tag } from "../ui/Tag";
 
 function readSeen(key: string): number | null {
@@ -39,6 +41,7 @@ function AlertRow({ a, isNew }: { a: AlertView; isNew: boolean }): ReactNode {
   const tone = alertTone(a.level);
   const rawAgent = a.data?.["agent_id"];
   const agentId = typeof rawAgent === "string" ? rawAgent : null;
+  const symbol = a.data?.["symbol"];
   return (
     <div className={`alert-row${isNew ? " new" : ""}`}>
       <div className="alert-row-head">
@@ -55,7 +58,15 @@ function AlertRow({ a, isNew }: { a: AlertView; isNew: boolean }): ReactNode {
         <span className="alert-spacer" />
         <span className="alert-time">{fmtAlertTime(a.ts_us)}</span>
       </div>
-      <div className="alert-msg">{a.msg}</div>
+      <div className="alert-msg">
+        <SymbolText>{a.msg}</SymbolText>
+        {typeof symbol === "string" && symbol !== "" && !a.msg.includes(symbol) && (
+          <>
+            {" "}
+            <SymbolLabel symbol={symbol} />
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -83,6 +94,8 @@ function AlertCenter({
   const hasNew = unseen.length > 0;
   const head = headlineAlert(hasNew ? unseen : alerts);
   const tone: AlertTone = hasNew ? worstTone(unseen) : "muted";
+  const headText = head ? `${head.level} ${head.code}: ${head.msg}` : "";
+  const annotate = useAnnotate([headText]);
 
   const dispatch = useCallback(
     (action: "toggle" | "close"): void => {
@@ -107,7 +120,7 @@ function AlertCenter({
         onClick={toggle}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={head ? `${head.level} ${head.code}: ${head.msg}` : undefined}
+        title={annotate(headText) || undefined}
       >
         <Dot tone={tone} />
         <span className="num">告警 {alertCountLabel(hasNew ? unseen.length : alerts.length)}</span>

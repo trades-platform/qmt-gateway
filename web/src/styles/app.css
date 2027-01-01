@@ -1382,6 +1382,9 @@ button:disabled {
   border-bottom: 1px solid var(--line);
   flex: none;
 }
+.probe-toolbar .b10-hint {
+  align-self: center;
+}
 .probe-toolbar input {
   flex: 1;
   min-width: 0;
@@ -1704,6 +1707,32 @@ button:disabled {
 }
 .mono {
   font-family: var(--mono);
+}
+/* 证券代码 + 名称。颜色继承父级：无效标的的芯片保持红色 */
+.sym-label {
+  white-space: nowrap;
+  word-spacing: 3px;
+}
+.sym-name {
+  display: inline-block;
+  max-width: 9em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+  font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+/* 预留名称宽度，名称晚到时列宽不变 */
+.b10-table .sym-col {
+  min-width: 16em;
+}
+@media (max-width: 640px) {
+  .b10-table .sym-col {
+    min-width: 0;
+  }
+  .b10-table .sym-col .sym-name {
+    display: block;
+  }
 }
 .tone-up {
   color: var(--up);

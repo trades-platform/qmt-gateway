@@ -27,6 +27,7 @@ import { DataTable, type Column } from "../../../ui/DataTable";
 import { Dot } from "../../../ui/Dot";
 import { KvTable } from "../../../ui/KvTable";
 import { Segmented } from "../../../ui/Segmented";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tabs } from "../../../ui/Tabs";
 import { CellView, StatStrip } from "./CellView";
 import { JsonViewer } from "./JsonViewer";
@@ -356,7 +357,7 @@ export function ResultPane({
       {resp && (
         <div className="result-summary">
           <span className="rs-summary" title={resp.summary}>
-            {resp.summary}
+            <SymbolText>{resp.summary}</SymbolText>
           </span>
           {resp.error && (
             <span className="err-text" title={`${resp.error.code}: ${resp.error.msg}`}>

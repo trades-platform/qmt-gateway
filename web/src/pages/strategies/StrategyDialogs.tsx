@@ -18,9 +18,11 @@ import {
   type StrategySummaryView,
 } from "../../api/strategies";
 import { fmtInt } from "../../lib/format";
+import { useAnnotate } from "../../lib/symbolNames";
 import { Button } from "../../ui/Button";
 import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
@@ -198,7 +200,11 @@ export function ConfirmActionDialog({
   return (
     <Modal title={titleMap[action]} ariaLabel={titleMap[action]} size="md" busy={submitting} onClose={onClose}>
       <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           {action === "cancel_all" && (
             <div className="banner banner-warn">
               将撤销该策略在<strong>全部账户</strong>的未完成挂单，并<strong>暂停该策略的风控</strong>
@@ -305,7 +311,11 @@ export function StopAllDialog({ onClose, onDone }: { onClose: () => void; onDone
       onClose={onClose}
     >
       <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           <div className="banner banner-warn">
             该操作将停止全部运行中的托管策略，并同步清理已停止托管策略的期望状态及撤单任务。
           </div>
@@ -636,6 +646,7 @@ export function StrategyConfigDialog({
   const sid = sidInput ?? suggestion.sid;
   const displayName = displayNameInput ?? suggestion.displayName;
   const heldSymbols = unassignedHoldings(activeSharedAccounts, allocByAcc);
+  const annotateHeld = useAnnotate(heldSymbols.map((h) => h.symbol));
   const conflictAccounts = isStrategyHosted ? selfTradeConflicts(selectedSchema, selectedAccounts, allocByAcc) : [];
 
   const savedParams = (cur.params ?? {}) as Record<string, unknown>;
@@ -1158,7 +1169,11 @@ export function StrategyConfigDialog({
                         )}
                       </div>
 
-                      {accErr && <div className="banner banner-danger">{accErr}</div>}
+                      {accErr && (
+                        <div className="banner banner-danger">
+                          <SymbolText>{accErr}</SymbolText>
+                        </div>
+                      )}
 
                       <label className="b10-field">
                         <span>初始资金（元）</span>
@@ -1235,7 +1250,10 @@ export function StrategyConfigDialog({
                         ))}
                         {strayRows.length > 0 && (
                           <span className="b10-hint warn">
-                            <span className="mono">{strayRows.join("、")}</span> 不在策略代码中，划拨后策略不会交易。
+                            <span className="mono">
+                              <SymbolText>{strayRows.join("、")}</SymbolText>
+                            </span>{" "}
+                            不在策略代码中，划拨后策略不会交易。
                           </span>
                         )}
                         <div className="b10-actions">
@@ -1254,13 +1272,14 @@ export function StrategyConfigDialog({
                           {bringIn.length > 0 && (
                             <Button
                               size="sm"
-                              title={bringIn.map(describeRow).join("\n")}
+                              title={annotateHeld(bringIn.map(describeRow).join("\n"))}
                               onClick={() =>
                                 updateDraft(acc, (prev) => ({ ...prev, holdings: [...prev.holdings, ...bringIn] }))
                               }
                             >
-                              一键带入策略标的
-                              {bringIn.length === 1 ? `：${describeRow(bringIn[0]!)}` : `（${bringIn.length} 个）`}
+                              <SymbolText>
+                                {`一键带入策略标的${bringIn.length === 1 ? `：${describeRow(bringIn[0]!)}` : `（${bringIn.length} 个）`}`}
+                              </SymbolText>
                             </Button>
                           )}
                           <Button
@@ -1314,7 +1333,9 @@ export function StrategyConfigDialog({
                             <div className="banner banner-warn">
                               <ul className="b10-list">
                                 {pc.warnings.map((w) => (
-                                  <li key={w}>{precheckWarningLabel(w, pc)}</li>
+                                  <li key={w}>
+                                    <SymbolText>{precheckWarningLabel(w, pc)}</SymbolText>
+                                  </li>
                                 ))}
                               </ul>
                             </div>
@@ -1334,7 +1355,9 @@ export function StrategyConfigDialog({
                                 const isQty = it.code.startsWith("HOLDING_");
                                 return (
                                   <tr key={it.code}>
-                                    <td>{precheckItemLabel(it.code)}</td>
+                                    <td>
+                                      <SymbolText>{precheckItemLabel(it.code)}</SymbolText>
+                                    </td>
                                     <td className="mono b10-num">
                                       {isQty ? `${fmtInt(it.need_e4)} 股` : `${fmtE4OrPending(it.need_e4)} 元`}
                                     </td>
@@ -1528,11 +1551,13 @@ export function StrategyConfigDialog({
           <div className="b10-dialog-foot">
             {error && (
               <div className="banner banner-danger" role="alert">
-                {error}
+                <SymbolText>{error}</SymbolText>
               </div>
             )}
             <div className="modal-foot">
-              <span className="b10-grow muted">{summary}</span>
+              <span className="b10-grow muted">
+                <SymbolText>{summary}</SymbolText>
+              </span>
               <Button onClick={onClose} disabled={submitting}>取消</Button>
               <Button
                 type="submit"
@@ -1636,7 +1661,11 @@ export function LimitsAutoRestoreDialog({
       onClose={onClose}
     >
       <div className="modal-body">
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           <div className="b10-section">
             <div className="b10-section-title">
               风控限额 <code className="mono">limits_version={detail.limits.version}</code>
@@ -1726,7 +1755,11 @@ export function RenameStrategyDialog({
       onClose={onClose}
     >
       <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           <label className="b10-field">
             <span>策略名称（展示用，留空则清除）</span>
             <input
@@ -1802,7 +1835,11 @@ export function CredentialOnceModal({
       onClose={onClose}
     >
       <div className="modal-body">
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           {result ? (
             result.already_issued || !result.secret ? (
               <div className="banner banner-warn">

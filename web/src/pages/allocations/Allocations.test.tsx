@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
   type AllocOwnerView,
   type AllocPrecheckResp,
 } from "../../api/allocations";
+import { api, setToken } from "../../api/client";
 import { strategiesApi } from "../../api/strategies";
 import { ShellContext, type ShellState } from "../../shell/context";
 import { mountDom } from "../../test/dom";
@@ -1023,6 +1025,60 @@ describe("共享账户分账页面与统一弹窗测试", () => {
     await dom.change(account(), "acc_s");
     expect(active()).toBe("未归属余量");
     await dom.unmount();
+    vi.restoreAllMocks();
+  });
+
+  it("未归属持仓、融资合约、成员持仓和成员名称都显示证券名称", async () => {
+    const symbol = "512880.SH";
+    vi.spyOn(api, "instrumentNames").mockResolvedValue({ names: { [symbol]: "证券ETF" }, pending: [] });
+    const compact = {
+      compact_id: "c1",
+      kind: "FIN",
+      symbol,
+      open_date: "20261201",
+      principal_e4: 10_000,
+      fee_e4: 0,
+      interest_e4: 0,
+      repaid_e4: 0,
+      due_date: "20270601",
+      due_soon: false,
+      overdue: false,
+    };
+    const data = creditOf({ compacts: [compact] });
+    data.owners = [
+      member("s1", {
+        display_name: `网格 ${symbol}`,
+        state: "ACTIVE",
+        positions: [{ ...holding(100, 100, 1), symbol }],
+      }),
+    ];
+    data.unassigned = { ...SAMPLE_ALLOC.unassigned!, positions: [{ ...SAMPLE_ALLOC.unassigned!.positions[0]!, symbol }] };
+    const dom = await mountDom(
+      <AllocationsView
+        accounts={["acc_c"]}
+        selectedAcc="acc_c"
+        onSelectAcc={NOOP}
+        data={data}
+        safeMode={false}
+        loading={false}
+        error={null}
+        onRefresh={NOOP}
+        onOpenAction={NOOP}
+        onRetire={NOOP}
+      />,
+    );
+    await act(async () => {
+      setToken("t");
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    await dom.click(dom.find('[aria-label$="持仓明细"]'));
+    const cells = [...dom.host.querySelectorAll("td.sym-col")].map((x) => x.textContent);
+    expect(cells).toEqual(Array(3).fill(`${symbol} 证券ETF`));
+    expect(dom.find(".member-table .ledger-name").textContent).toBe(`网格 ${symbol} 证券ETF`);
+    expect(dom.find(".member-table .ledger-name").title).toBe(`网格 ${symbol} 证券ETF`);
+    expect(dom.find(".member-hold").textContent).toContain(`${symbol} 证券ETF`);
+    await dom.unmount();
+    sessionStorage.clear();
     vi.restoreAllMocks();
   });
 });

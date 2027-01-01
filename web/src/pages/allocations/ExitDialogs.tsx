@@ -16,6 +16,7 @@ import { fmtE4Exact, fmtInt } from "../../lib/format";
 import { Button } from "../../ui/Button";
 import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolLabel, SymbolText } from "../../ui/SymbolLabel";
 import { toast } from "../../ui/Toast";
 
 import { exitBlockerText, formatStrategyError } from "../strategies/helpers";
@@ -103,7 +104,7 @@ function AccountBalance({ account }: { account: ExitAccountView }): ReactNode {
         const locked = p.total_qty - p.sellable_qty;
         return (
           <div key={p.symbol}>
-            <span className="mono">{p.symbol}</span>{" "}
+            <SymbolLabel symbol={p.symbol} />{" "}
             {p.total_qty === 0
               ? `残余成本 ${fmtE4Exact(p.cost_e4)} 元（0 股，将清零）`
               : `${fmtInt(p.total_qty)} 股${locked > 0 ? `（其中 ${fmtInt(locked)} 股暂不可卖）` : ""}`}
@@ -127,7 +128,7 @@ export function ExitPlanView({ state }: { state: ExitPlanState }): ReactNode {
   if (!plan) {
     return (
       <div className="banner banner-danger">
-        {error ?? "读取失败"}{" "}
+        <SymbolText>{error ?? "读取失败"}</SymbolText>{" "}
         <Button size="sm" onClick={reload}>
           重试
         </Button>
@@ -142,7 +143,9 @@ export function ExitPlanView({ state }: { state: ExitPlanState }): ReactNode {
           <strong>暂时不能执行，请先处理：</strong>
           <ul className="b10-list">
             {plan.blockers.map((b, i) => (
-              <li key={`${b.code}-${i}`}>{exitBlockerText(b)}</li>
+              <li key={`${b.code}-${i}`}>
+                <SymbolText>{exitBlockerText(b)}</SymbolText>
+              </li>
             ))}
           </ul>
           <Button size="sm" onClick={reload}>
@@ -244,7 +247,11 @@ function ExitDialog({
   return (
     <Modal title={title} ariaLabel={title} size="md" busy={submitting} onClose={onClose}>
       <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-        {error && <div className="banner banner-danger">{error}</div>}
+        {error && (
+          <div className="banner banner-danger">
+            <SymbolText>{error}</SymbolText>
+          </div>
+        )}
         {before}
         <ExitPlanView state={state} />
         <div className="banner banner-warn">{notes}</div>

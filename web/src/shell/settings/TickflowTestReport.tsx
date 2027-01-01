@@ -4,6 +4,7 @@ import type { TickflowTestResult } from "../../api/systemSettings";
 import { fmtE4, fmtEpochMs, fmtInt } from "../../lib/format";
 import { describeTest, inferVolumeUnit } from "../../lib/quoteFallback";
 import { Dot } from "../../ui/Dot";
+import { SymbolLabel } from "../../ui/SymbolLabel";
 
 /** 测试连接结果；附带两侧原始成交量，用于核对单位（股 / 手）。 */
 export function TickflowTestReport({ result }: { result: TickflowTestResult }): ReactNode {
@@ -20,7 +21,9 @@ export function TickflowTestReport({ result }: { result: TickflowTestResult }): 
         <table>
           <thead>
             <tr>
-              <th>{s.symbol}</th>
+              <th>
+                <SymbolLabel symbol={s.symbol} />
+              </th>
               <th>最新价</th>
               <th>原始成交量</th>
               <th>推算单位</th>

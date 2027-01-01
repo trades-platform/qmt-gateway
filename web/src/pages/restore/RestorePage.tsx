@@ -6,6 +6,7 @@ import { restoreApi, type RestoreStatusResp } from "../../api/restore";
 import { useShell } from "../../shell/context";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolLabel, SymbolsMentioned, SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
@@ -88,7 +89,11 @@ export function RestoreView({
         </Button>
       </div>
 
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
 
       {reissuedSecret && (
         <div className="banner banner-warn">
@@ -192,7 +197,10 @@ export function RestoreView({
                           <Tag>{it.kind}</Tag>
                         </td>
                         <td className="mono">{it.item_key}</td>
-                        <td className="mono">{JSON.stringify(it.detail)}</td>
+                        <td className="mono">
+                          <SymbolsMentioned text={JSON.stringify(it.detail)} />
+                          {JSON.stringify(it.detail)}
+                        </td>
                         <td>
                           <Tag tone={isOpen ? "warn" : "ok"}>{it.state}</Tag>
                         </td>
@@ -276,7 +284,7 @@ export function RestoreView({
                           {ic.strategy_id} / {ic.client_order_id}
                         </td>
                         <td className="mono">
-                          {ic.account_id} · {ic.symbol} · {ic.side}
+                          {ic.account_id} · <SymbolLabel symbol={ic.symbol} /> · {ic.side}
                         </td>
                         <td className="mono">{ic.qty}</td>
                         <td>
@@ -343,7 +351,7 @@ export function RestoreView({
                           {o.account_id} / {o.broker_trade_id}
                         </td>
                         <td className="mono">
-                          {o.symbol} · {o.side} · {o.qty}
+                          <SymbolLabel symbol={o.symbol} /> · {o.side} · {o.qty}
                         </td>
                         <td>
                           <div className="b10-actions">

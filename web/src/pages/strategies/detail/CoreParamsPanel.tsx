@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 
 import { strategiesApi } from "../../../api/strategies";
 import { Button } from "../../../ui/Button";
+import { SymbolLabel, SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
 import { isPendingRestart } from "../helpers";
 import { strategyPath, useStrategies } from "../strategiesContext";
@@ -21,7 +22,9 @@ function SymbolChips({ symbols }: { symbols: readonly string[] }): ReactNode {
   return (
     <span className="sd-chips">
       {(expanded ? symbols : symbols.slice(0, COLLAPSED_SYMBOLS)).map((c) => (
-        <Tag key={c}>{c}</Tag>
+        <Tag key={c}>
+          <SymbolLabel symbol={c} />
+        </Tag>
       ))}
       {symbols.length > COLLAPSED_SYMBOLS && (
         <Button size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
@@ -53,7 +56,7 @@ export function CoreParamsPanel({ s }: StrategyTabContext): ReactNode {
         </Link>
       </div>
       <div className="panel-body sd-stack">
-        {error && <div className="banner banner-warn">核心参数读取失败：{error}</div>}
+        {error && <div className="banner banner-warn">核心参数读取失败：<SymbolText>{error}</SymbolText></div>}
         {!config && !error && <div className="muted">{data ? "没有配置内容" : "正在加载参数..."}</div>}
         {config && params.length === 0 && (
           <div className="muted">这个策略没有标明核心参数，请在「配置与版本」查看全部参数。</div>

@@ -4,8 +4,10 @@ import { useLayoutEffect, useMemo, useRef, type MouseEvent, type ReactNode } fro
 import { Link, useNavigate } from "react-router-dom";
 
 import type { PnlMetric, StrategiesPnlResp, StrategySummaryView } from "../../api/strategies";
+import { useAnnotate } from "../../lib/symbolNames";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import {
@@ -28,6 +30,8 @@ import { StrategyFilterBar, StrategyScopeTabs } from "./StrategyFilterBar";
 function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
   const it = pnl.data?.items.find((x) => x.sid === sid);
   const untracked = it ? untrackedText(it) : null;
+  const cells = it ? (["today", "total"] as const).map((metric) => ({ metric, ...pnlText(it, metric) })) : [];
+  const annotate = useAnnotate(cells.map((v) => v.title ?? ""));
   if (!it || untracked) {
     return (
       <td colSpan={2} className="b10-num muted" title={untracked?.long}>
@@ -35,17 +39,18 @@ function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
       </td>
     );
   }
-  return (["today", "total"] as const).map((metric) => {
-    const v = pnlText(it, metric);
-    return (
-      <td key={metric} className="b10-num" title={v.title}>
-        <Link to={strategyPath(sid, "pnl")} className="pnl-link">
-          <div className={`mono ${v.cls}`}>{v.text}</div>
-          {v.note && <div className="b10-hint pnl-note">{v.note}</div>}
-        </Link>
-      </td>
-    );
-  });
+  return cells.map((v) => (
+    <td key={v.metric} className="b10-num" title={v.title && annotate(v.title)}>
+      <Link to={strategyPath(sid, "pnl")} className="pnl-link">
+        <div className={`mono ${v.cls}`}>{v.text}</div>
+        {v.note && (
+          <div className="b10-hint pnl-note">
+            <SymbolText>{v.note}</SymbolText>
+          </div>
+        )}
+      </Link>
+    </td>
+  ));
 }
 
 function PnlTotals({
@@ -58,6 +63,7 @@ function PnlTotals({
   /** 有策略没有显示在列表中；合计始终覆盖全部策略 */
   partial: boolean;
 }): ReactNode {
+  const annotate = useAnnotate((pnl.data?.items ?? []).map((it) => nameOf(it.sid)));
   if (!pnl.data) return pnl.failed && <Tag tone="warn">收益加载失败</Tag>;
   const { items, totals }: StrategiesPnlResp = pnl.data;
   const tracked = items.filter((it) => it.status !== "not_tracked");
@@ -70,7 +76,7 @@ function PnlTotals({
       excluded.length > 0 && `不含 ${excluded.length} 个`,
     ].filter(Boolean);
     return (
-      <span title={excluded.length > 0 ? `暂时算不出收益：${excluded.map(nameOf).join("、")}` : undefined}>
+      <span title={excluded.length > 0 ? annotate(`暂时算不出收益：${excluded.map(nameOf).join("、")}`) : undefined}>
         {label} <strong className={`mono ${v.cls}`}>{v.text}</strong>
         {notes.length > 0 && <span className="muted">（{notes.join("，")}）</span>}
       </span>
@@ -97,6 +103,7 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
   const navigate = useNavigate();
   const status = strategyRowStatus(s);
   const name = s.display_name?.trim();
+  const annotate = useAnnotate([name ?? ""]);
 
   function openDetail(e: MouseEvent<HTMLTableRowElement>): void {
     // 链接和按钮自行处理；选中文字不算点击
@@ -118,9 +125,9 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
         <Link
           to={strategyPath(s.sid)}
           className={name ? "ledger-name" : "ledger-name mono"}
-          title={name || s.sid}
+          title={annotate(name || s.sid)}
         >
-          {name || s.sid}
+          <SymbolText>{name || s.sid}</SymbolText>
         </Link>
         {name && (
           <div className="ledger-sub mono" title={s.sid}>
@@ -331,9 +338,9 @@ export function StrategiesPage(): ReactNode {
                     checked={selectedRestoreSids.has(item.sid)}
                     onChange={() => toggleRestoreSid(item.sid)}
                   />
-                  <span>
-                    {formatStrategyLabel(item.sid, displayNameBySid.get(item.sid))} (rev {item.rev})
-                  </span>
+                  <SymbolText>
+                    {`${formatStrategyLabel(item.sid, displayNameBySid.get(item.sid))} (rev ${item.rev})`}
+                  </SymbolText>
                 </label>
               ))}
             </div>
@@ -348,7 +355,11 @@ export function StrategiesPage(): ReactNode {
           </Button>
         </div>
       )}
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
 
       <div className="panel ledger">
         <div className="panel-head ledger-head">

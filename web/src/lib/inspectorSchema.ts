@@ -75,6 +75,8 @@ export interface Cell {
   /** 芯片组（caps / missing_api / 订阅标的等字符串数组） */
   chips?: Cell[];
   mono?: boolean;
+  /** `text` 中有证券代码，显示时补名称；已有名称列的表格不要设置 */
+  codes?: true;
 }
 
 export type SortDir = "asc" | "desc";
@@ -363,6 +365,11 @@ function textCell(v: unknown, opt: { mono?: boolean; tone?: Tone; title?: string
   return c;
 }
 
+/** 证券代码，显示时补名称。 */
+function symbolCell(v: unknown): Cell {
+  return { ...textCell(v, { mono: true }), codes: true };
+}
+
 function shortIdCell(v: unknown, n = 8): Cell {
   const s = str(v);
   if (s === null || s === "") return dash();
@@ -397,12 +404,12 @@ export function enumCell(
   return c;
 }
 
-function chipsCell(v: unknown, opt: { tone?: Tone; empty?: Cell; countSuffix?: string } = {}): Cell {
+function chipsCell(v: unknown, opt: { tone?: Tone; empty?: Cell; countSuffix?: string; codes?: true } = {}): Cell {
   if (!Array.isArray(v)) return dash();
   if (v.length === 0) return opt.empty ?? { text: "无", tone: "muted" };
   const chips = v.map((x): Cell => {
     const s = typeof x === "string" ? x : safeJson(x);
-    return opt.tone ? { text: s, title: s, tone: opt.tone } : { text: s, title: s };
+    return { text: s, title: s, ...(opt.tone && { tone: opt.tone }), ...(opt.codes && { codes: true }) };
   });
   return { text: `${fmtInt(v.length)}${opt.countSuffix ?? " 项"}`, chips };
 }
@@ -750,7 +757,7 @@ const INFO_LOG: KvDef[] = [
 ];
 const INFO_QUOTE: KvDef[] = [
   { key: "whole_quote_active", label: "全推行情启用", cell: (v) => boolCell(v) },
-  { key: "active_quote_subs", label: "活跃订阅标的", cell: (v) => chipsCell(v, { countSuffix: " 个" }) },
+  { key: "active_quote_subs", label: "活跃订阅标的", cell: (v) => chipsCell(v, { countSuffix: " 个", codes: true }) },
   { key: "orphan_subs_pending", label: "待回收孤儿订阅", cell: (v) => intCell(v, "", gtZero("warn")) },
   { key: "orphan_subs_reclaimed", label: "已回收孤儿订阅", cell: (v) => intCell(v) },
   { key: "orphan_subs_discarded", label: "已丢弃孤儿订阅", cell: (v) => intCell(v, "", gtZero("warn")) },
@@ -1846,7 +1853,7 @@ function buildMarketData(r: unknown): Parts {
   const st = str(r["start_time"]) ?? "";
   const et = str(r["end_time"]) ?? "";
   const kpis = [
-    stat("标的", "symbol", textCell(r["symbol"], { mono: true })),
+    stat("标的", "symbol", symbolCell(r["symbol"])),
     stat("周期", "period", enumCell(KLINE_PERIOD, r["period"], { rawFallback: true })),
     stat(
       "总根数",
@@ -1902,7 +1909,7 @@ export function buildQuoteView(
   const chg = last !== null && pre !== null ? changeBp(last, pre) : null;
   const stale = info.stale ?? q["stale"] === true;
   const head: StatItem[] = [
-    stat("标的", "symbol", textCell(q["symbol"], { mono: true })),
+    stat("标的", "symbol", symbolCell(q["symbol"])),
     stat("最新价", "last_e4", e4Cell(last, dp, diff !== null ? { tone: signTone(diff) ?? "muted" } : {})),
     stat("涨跌额", "last_e4 − pre_close_e4", diff === null ? dash() : e4Cell(diff, dp, { signed: true, tone: "sign" })),
     stat("涨跌幅", "(last_e4 − pre_close_e4) / pre_close_e4", chg === null ? dash() : bpCell(chg, { signed: true, tone: "sign" })),
@@ -1929,7 +1936,7 @@ export function buildQuoteView(
   ];
   if (info.mode === "subscribe") {
     const subs = Array.isArray(info.subscribed) ? (info.subscribed as unknown[]).map(String) : [];
-    foot.push(stat("订阅标的", "subscribed", subs.length > 0 ? { text: subs.join(", "), mono: true } : dash()));
+    foot.push(stat("订阅标的", "subscribed", subs.length > 0 ? { text: subs.join(", "), mono: true, codes: true } : dash()));
   }
   for (const [k, v] of Object.entries(q)) if (!QUOTE_KNOWN.has(k)) foot.push(stat(k, k, genericCell(k, v)));
   const vm: QuoteVM = { kind: "quote", mode: info.mode, dp, book, head, foot };
@@ -1994,7 +2001,7 @@ function buildReconcile(r: unknown): Parts {
 
 /* #15 etf_valuation */
 const ETFV_DEFS: KvDef[] = [
-  { key: "symbol", label: "标的代码", cell: (v) => textCell(v, { mono: true }) },
+  { key: "symbol", label: "标的代码", cell: symbolCell },
   { key: "last_e4", label: "最新价", cell: (v) => e4Cell(v, 4) },
   { key: "iopv_e4", label: "实时参考净值 IOPV", cell: (v) => e4Cell(v, 4) },
   { key: "iopv_premium_ratio_bp", label: "IOPV 折溢价率", cell: (v) => bpCell(v, { signed: true, tone: "sign" }) },
@@ -2020,7 +2027,7 @@ function buildEtfValuation(r: unknown): Parts {
 /* #16 etf_info */
 const allowCell = (v: unknown): Cell => boolCell(v, "允许", "禁止", { yes: "ok", no: "danger" });
 const ETFI_BASIC: KvDef[] = [
-  { key: "symbol", label: "标的代码", cell: (v) => textCell(v, { mono: true }) },
+  { key: "symbol", label: "标的代码", cell: symbolCell },
   { key: "exchange", label: "交易所" },
   { key: "pr_code", label: "申赎代码", cell: (v) => textCell(v, { mono: true }) },
   { key: "pre_trading_day", label: "前交易日", cell: date8Cell },
@@ -2167,7 +2174,7 @@ function buildEtfInfo(r: unknown): Parts {
   const stocks = parseEtfConstituents(isRecord(raw) ? raw["stocks"] : undefined);
   const stockNames = isRecord(raw) && isRecord(raw["names"]) ? raw["names"] : undefined;
   const kpis = [
-    stat("标的", "symbol", textCell(r["symbol"], { mono: true })),
+    stat("标的", "symbol", symbolCell(r["symbol"])),
     stat("单位净值 NAV", "nav_e4", e4Cell(r["nav_e4"], 4)),
     stat("最小申赎单位", "report_unit_qty", intCell(r["report_unit_qty"], " 份")),
     stat("篮子净值(元)", "nav_per_cu_e4", amt(r["nav_per_cu_e4"])),
@@ -2312,7 +2319,7 @@ function buildDividFactors(r: unknown): Parts {
   const first = rows.length > 0 ? fmtDate8(str(rows[0]!["ex_date"])) : null;
   const last = rows.length > 0 ? fmtDate8(str(rows[rows.length - 1]!["ex_date"])) : null;
   const kpis = [
-    stat("标的", "symbol", textCell(r["symbol"], { mono: true })),
+    stat("标的", "symbol", symbolCell(r["symbol"])),
     stat("除权记录数", "factors.length", intCell(rows.length)),
     stat("日期跨度", "ex_date", first !== null ? { text: `${first} ~ ${last}` } : dash()),
     ...extraStats(r, new Set(["symbol", "factors"])),
@@ -2325,7 +2332,7 @@ function buildDividFactors(r: unknown): Parts {
 const bondPx = (v: unknown, minDp: number): Cell => e4Cell(v, inferE4Dp([num(v)], minDp));
 const BOND_LIVE: KvDef[] = [
   { key: "cb_state", label: "转债状态", cell: (v) => enumCell(CB_STATE, v, { as: "tag", rawFallback: true }) },
-  { key: "underlying_symbol", label: "正股代码", cell: (v) => textCell(v, { mono: true }) },
+  { key: "underlying_symbol", label: "正股代码", cell: symbolCell },
   { key: "bond_last_e4", label: "债券最新价", cell: (v) => bondPx(v, 3) },
   { key: "underlying_last_e4", label: "正股最新价", cell: (v) => bondPx(v, 2) },
   { key: "conv_price_e4", label: "转股价", cell: (v) => bondPx(v, 2) },
@@ -2333,7 +2340,7 @@ const BOND_LIVE: KvDef[] = [
   { key: "conv_premium_ratio_bp", label: "转股溢价率", cell: (v) => bpCell(v, { signed: true, tone: "sign" }) },
 ];
 const BOND_STATIC: KvDef[] = [
-  { key: "symbol", label: "标的代码", cell: (v) => textCell(v, { mono: true }) },
+  { key: "symbol", label: "标的代码", cell: symbolCell },
   { key: "exchange", label: "交易所" },
   { key: "bond_type", label: "债券类型" },
   { key: "rating", label: "信用评级" },
@@ -2354,10 +2361,10 @@ function buildBond(r: unknown): Parts {
   const under = str(r["underlying_symbol"]);
   const underPx = bondPx(r["underlying_last_e4"], 2);
   const kpis = [
-    stat("标的", "symbol", textCell(r["symbol"], { mono: true })),
+    stat("标的", "symbol", symbolCell(r["symbol"])),
     stat("转债状态", "cb_state", enumCell(CB_STATE, r["cb_state"], { as: "tag", rawFallback: true })),
     stat("转债现价", "bond_last_e4", bondPx(r["bond_last_e4"], 3)),
-    stat("正股 / 现价", "underlying_symbol / underlying_last_e4", { text: `${under ?? "--"} ${underPx.text}` }),
+    stat("正股 / 现价", "underlying_symbol / underlying_last_e4", { text: `${under ?? "--"} ${underPx.text}`, codes: true }),
     stat("转股价", "conv_price_e4", bondPx(r["conv_price_e4"], 2)),
     stat("转股价值", "conv_value_e4", bondPx(r["conv_value_e4"], 2)),
     stat("转股溢价率", "conv_premium_ratio_bp", bpCell(r["conv_premium_ratio_bp"], { signed: true, tone: "sign" })),
@@ -2650,7 +2657,7 @@ export function loopSummary(view: LoopView): StatItem[] {
         : { text: "进行中", tone: "accent" },
     ),
     // 网格单元可能截断价格：title 携带完整明细，悬停可读
-    stat("下单明细", "biz / symbol / qty / price_e4", { text: detail, title: `${detail} (biz=${view.biz})` }),
+    stat("下单明细", "biz / symbol / qty / price_e4", { text: detail, title: `${detail} (biz=${view.biz})`, codes: true }),
     stat("订单状态", "order.state", os),
     stat(
       "成交数量",

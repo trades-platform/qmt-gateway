@@ -22,6 +22,7 @@ from qmt_gateway.constants import (
 )
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.caller import CallerContext
+from qmt_gateway.core.instrument_names import INSTRUMENT, NameSink
 from qmt_gateway.domain.enums import QuoteLevel
 from qmt_gateway.domain.models import InstrumentDetail, QuoteSnapshot
 from qmt_gateway.domain.money import INT64_MAX, float_to_e4
@@ -295,9 +296,11 @@ class QuoteHub:
         alerts: AlertSink,
         *,
         clock: Clock | None = None,
+        name_sink: NameSink | None = None,
     ) -> None:
         self.config = config
         self.alerts = alerts
+        self._name_sink = name_sink
         self._clock = clock or SystemClock()
 
         self.lvc: dict[str, LvcEntry] = {}
@@ -1720,6 +1723,8 @@ class QuoteHub:
         res = await self._rpc_caller(src, "get_instrument_detail", {"symbol": canon})
         detail = parse_instrument_detail(canon, res.get("detail") or {})
         self._instruments[canon] = (detail, self._clock.now_us())
+        if self._name_sink is not None:
+            self._name_sink(canon, detail.name, INSTRUMENT)
         return detail
 
     async def get_market_data(self, q: MarketDataQuery) -> MarketDataResult:

@@ -27,12 +27,23 @@ export function getToken(): string | null {
   }
 }
 
+const tokenListeners = new Set<() => void>();
+
+/** 每次存入令牌后调用，包括失效后重新登录。 */
+export function onTokenSet(fn: () => void): () => void {
+  tokenListeners.add(fn);
+  return () => {
+    tokenListeners.delete(fn);
+  };
+}
+
 export function setToken(token: string): void {
   try {
     sessionStorage.setItem(TOKEN_KEY, token);
   } catch {
     /* sessionStorage 不可用时忽略 */
   }
+  for (const fn of tokenListeners) fn();
 }
 
 export function captureHashToken(): void {
@@ -136,6 +147,11 @@ export const api = {
     getJson<DebtsResp>(
       `/debts?account_id=${encodeURIComponent(accountId)}&refresh=${opts?.refresh ? 1 : 0}`,
       opts?.signal,
+    ),
+  /** `pending` 中的代码稍后再问会有新结果；两处都没有的代码没有名称。 */
+  instrumentNames: (codes: readonly string[]) =>
+    getJson<{ names: Record<string, string>; pending: string[] }>(
+      `/instruments/names?symbols=${encodeURIComponent(codes.join(","))}`,
     ),
   cleanup: (accountId: string | null) => postJson<CleanupResp>("/workbench/cleanup", { account_id: accountId }),
   probes: () => getJson<{ probes: ProbeDef[] }>("/workbench/probes"),

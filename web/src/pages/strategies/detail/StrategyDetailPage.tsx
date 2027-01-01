@@ -8,6 +8,7 @@ import { Button } from "../../../ui/Button";
 import { ErrorBoundary } from "../../../ui/ErrorBoundary";
 import { Popover } from "../../../ui/Popover";
 import { Spinner } from "../../../ui/Spinner";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tabs } from "../../../ui/Tabs";
 import { Tag } from "../../../ui/Tag";
 import { findSelectOption, runnerDisabledText, STRATEGY_MODE_OPTIONS, strategyRowStatus } from "../helpers";
@@ -61,10 +62,12 @@ function DetailHeader({ s }: { s: StrategySummaryView }): ReactNode {
       <nav aria-label="面包屑" className="sd-crumbs">
         <Link to="/strategies">策略</Link>
         <span className="muted">/</span>
-        <span>{name || s.sid}</span>
+        <SymbolText>{name || s.sid}</SymbolText>
       </nav>
       <div className="b10-toolbar">
-        <h2 className="b10-title">{name || s.sid}</h2>
+        <h2 className="b10-title">
+          <SymbolText>{name || s.sid}</SymbolText>
+        </h2>
         {name && <span className="muted mono">{s.sid}</span>}
         <span className={`b10-status b10-status-${status.tone}`}>{status.label}</span>
         {mode && <Tag tone={s.mode === "live" ? "accent" : "default"}>{mode.label}</Tag>}
@@ -122,7 +125,11 @@ function StrategyDetail({ s }: { s: StrategySummaryView }): ReactNode {
           onChange={(id) => setParams({ tab: id }, { replace: true })}
         />
       </header>
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
       {safeMode && (
         <div className="banner banner-danger">
           当前处于 <strong>SAFE_MODE</strong> 只读保护，禁止启动/修改/归档策略。
@@ -158,7 +165,11 @@ export function StrategyDetailPage(): ReactNode {
         <span className="muted">/</span>
         <span className="mono">{sid}</span>
       </nav>
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
       {data ? (
         <div className="banner banner-warn">
           <strong>策略不存在：</strong>没有 ID 为 <code className="mono">{sid}</code> 的策略。{" "}

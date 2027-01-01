@@ -16,6 +16,7 @@ from starlette.types import Scope
 from qmt_gateway.service import GatewayService
 from qmt_gateway.web.api_allocations import build_allocations_router
 from qmt_gateway.web.api_bench import build_bench_router
+from qmt_gateway.web.api_instruments import build_instruments_router
 from qmt_gateway.web.api_order_loop import build_order_loop_router
 from qmt_gateway.web.api_probe import build_probe_router
 from qmt_gateway.web.api_restore import build_restore_router
@@ -120,6 +121,7 @@ def create_app_runtime(
     app.include_router(build_system_settings_router(svc))
     app.include_router(build_tickflow_bench_router(svc))
     app.include_router(build_workers_router(svc))
+    app.include_router(build_instruments_router(svc))
 
     if static_root is not None:
         app.mount("/assets", _ImmutableStaticFiles(directory=static_root / "assets", check_dir=False), name="assets")

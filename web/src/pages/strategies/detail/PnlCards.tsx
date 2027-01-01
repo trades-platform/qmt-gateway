@@ -4,6 +4,8 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import type { PnlMetric, StrategyPnlView } from "../../../api/strategies";
+import { useAnnotate } from "../../../lib/symbolNames";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
 import { fmtPnlDay, pnlText, untrackedText } from "../pnl";
 import { strategyPath, useStrategies } from "../strategiesContext";
@@ -21,11 +23,14 @@ function Card({ it, metric, label }: { it: StrategyPnlView; metric: PnlMetric; l
     metric === "total" && it.total_e4 !== null && it.since_day && !it.since_limited.includes("total")
       ? `自 ${fmtPnlDay(it.since_day, it.as_of_day)} 起`
       : null;
+  const annotate = useAnnotate([v.title ?? ""]);
   return (
-    <div className="b10-alloc-tile" title={v.title}>
+    <div className="b10-alloc-tile" title={v.title && annotate(v.title)}>
       <span className="b10-alloc-tile-label">{label}</span>
       <strong className={`b10-alloc-tile-val mono ${v.cls}`}>{v.text}</strong>
-      <span className="b10-alloc-tile-sub">{[v.note, since].filter(Boolean).join(" · ")}</span>
+      <span className="b10-alloc-tile-sub">
+        <SymbolText>{[v.note, since].filter(Boolean).join(" · ")}</SymbolText>
+      </span>
     </div>
   );
 }

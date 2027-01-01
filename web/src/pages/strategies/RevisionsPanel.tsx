@@ -9,6 +9,7 @@ import {
   type StrategyRevisionsResp,
 } from "../../api/strategies";
 import { Button } from "../../ui/Button";
+import { SymbolsMentioned, SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
@@ -61,7 +62,11 @@ export function RevisionsPanel({
 
   return (
     <>
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
       {data.revisions.map((r) => (
         <div key={r.rev} className="b10-rev-card">
           <div className="b10-rev-head">
@@ -98,7 +103,12 @@ export function RevisionsPanel({
               </div>
             </div>
           )}
-          {Object.keys(r.diff).length > 0 && <pre className="b10-diff mono">{JSON.stringify(r.diff, null, 2)}</pre>}
+          {Object.keys(r.diff).length > 0 && (
+            <>
+              <SymbolsMentioned text={JSON.stringify(r.diff)} />
+              <pre className="b10-diff mono">{JSON.stringify(r.diff, null, 2)}</pre>
+            </>
+          )}
         </div>
       ))}
     </>

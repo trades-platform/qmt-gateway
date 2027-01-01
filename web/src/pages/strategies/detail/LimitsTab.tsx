@@ -6,6 +6,7 @@ import { strategiesApi } from "../../../api/strategies";
 import { fmtE4 } from "../../../lib/format";
 import { Button } from "../../../ui/Button";
 import { KvTable } from "../../../ui/KvTable";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import { useStrategies } from "../strategiesContext";
 
 import type { StrategyTabContext } from "./tabs";
@@ -33,7 +34,11 @@ export function LimitsTab({ s }: StrategyTabContext): ReactNode {
           </Button>
         </div>
         <div className="panel-body flush">
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
           {limits ? (
             <KvTable
               rows={[
