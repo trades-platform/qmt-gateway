@@ -1,0 +1,352 @@
+"""Event-loop side of the gateway metrics: snapshot ring, live windows, day accumulator, and minute batches.
+
+``tick`` runs on the 100 ms ticker. Every 10 s it samples the gauges and stores a snapshot of the cumulative values;
+short windows are the difference between the current values and an old snapshot.
+
+Values are also cut at each wall-clock minute so that an event is attributed to the minute, and the day, in which it
+happened. Shortly before a boundary the hub installs ``Registry.guard``: the first record after the boundary then cuts
+before it is applied. Only when the loop was blocked across the boundary, so that no tick could install the guard, may
+events of the new minute end up in the old batch. That batch is flagged ``LATE_CUT``.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime
+import logging
+from typing import Final, Literal
+
+import msgspec
+
+from qmt_gateway.clock import Clock
+from qmt_gateway.config import MetricsConfig
+from qmt_gateway.telemetry import (
+    COUNT_SLOT,
+    HISTOGRAM_SLOTS,
+    N_BUCKETS,
+    SUM_SLOT,
+    GaugeKey,
+    Registry,
+    SeriesKey,
+    Totals,
+    bucket_bound,
+    percentile,
+)
+
+log = logging.getLogger("qmt_gateway.core.metrics_hub")
+
+Window = Literal["1m", "5m", "15m", "day"]
+
+_MINUTE_US: Final = 60_000_000
+_SNAPSHOT_INTERVAL_US: Final = 10_000_000
+_MAX_SNAPSHOTS: Final = 91  # 90 intervals cover the longest short window
+_ARM_BEFORE_US: Final = 300_000
+_CLOCK_STEP_US: Final = 2_000_000
+_WINDOW_US: Final[Mapping[str, int]] = {"1m": _MINUTE_US, "5m": 5 * _MINUTE_US, "15m": 15 * _MINUTE_US}
+_ZERO_HISTOGRAM: Final = (0,) * HISTOGRAM_SLOTS
+
+# Batch flags. Any of the last three means the interval cannot be trusted to match its events exactly.
+EDGE: Final = 1  # first batch after start, shorter than a minute
+LATE_CUT: Final = 2
+MULTI_MINUTE: Final = 4
+CLOCK_STEP: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    """Changes within ``[start_us, end_us)``. ``seq`` is never reused, so a missing one is a lost batch."""
+
+    seq: int
+    start_us: int
+    end_us: int
+    flags: int
+    counters: tuple[tuple[SeriesKey, int], ...]
+    histograms: tuple[tuple[SeriesKey, tuple[int, ...]], ...]
+    gauges: tuple[tuple[GaugeKey, int, int], ...]  # (key, last, max)
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    mono_us: int
+    totals: Totals
+    gauges: Mapping[GaugeKey, int]
+
+
+class CounterView(msgspec.Struct, frozen=True):
+    name: str
+    labels: dict[str, str]
+    total: int
+    delta: int
+
+
+class GaugeView(msgspec.Struct, frozen=True):
+    name: str
+    labels: dict[str, str]
+    value: int
+    max: int | None
+
+
+class HistogramView(msgspec.Struct, frozen=True):
+    name: str
+    labels: dict[str, str]
+    n: int
+    sum_us: int
+    p50: int | None
+    p95: int | None
+    p99: int | None
+    max_le: int
+    over: bool  # samples above the largest finite bound: a value equal to that bound means "more than"
+    buckets: list[int]
+
+
+class WindowView(msgspec.Struct, frozen=True):
+    """Activity within one window. Counters and histograms without activity are omitted."""
+
+    window: Window
+    window_ms: int
+    covered_ms: int
+    uncovered_ms: int
+    partial: bool
+    partial_reasons: list[str]
+    counters: list[CounterView]
+    gauges: list[GaugeView]
+    histograms: list[HistogramView]
+
+
+def _delta(now: tuple[int, ...], base: tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(a - b for a, b in zip(now, base))
+
+
+def _counter_deltas(now: Totals, base: Totals) -> list[tuple[SeriesKey, int]]:
+    return [(k, d) for k, v in now.counters.items() if (d := v - base.counters.get(k, 0)) > 0]
+
+
+def _histogram_deltas(now: Totals, base: Totals) -> list[tuple[SeriesKey, tuple[int, ...]]]:
+    out = []
+    for key, cell in now.histograms.items():
+        old = base.histograms.get(key, _ZERO_HISTOGRAM)
+        if cell[COUNT_SLOT] > old[COUNT_SLOT]:
+            out.append((key, _delta(cell, old)))
+    return out
+
+
+class MetricsHub:
+    """Owns the metric registry of one gateway and everything derived from it."""
+
+    def __init__(
+        self,
+        config: MetricsConfig,
+        *,
+        clock: Clock,
+        on_batch: Callable[[Batch], None] | None = None,
+    ) -> None:
+        self.registry = Registry(enabled=config.enabled)
+        self._clock = clock
+        self._on_batch = on_batch
+        now_us = clock.now_us()
+        mono_us = self._mono_us()
+        self.started_us = now_us
+        totals = self.registry.totals()
+
+        self._ring: deque[_Snapshot] = deque([_Snapshot(mono_us, totals, {})], maxlen=_MAX_SNAPSHOTS)
+        self._next_snapshot_us = mono_us
+
+        self._seq = 0
+        self._batch_start_us = now_us
+        self._batch_base = totals
+        self._batch_gauges: dict[GaugeKey, tuple[int, int]] = {}
+        self._boundary_us = now_us - now_us % _MINUTE_US + _MINUTE_US
+        # Both clocks as of the last cut; their later disagreement reveals a wall-clock step.
+        self._cut_wall_us = now_us
+        self._cut_mono_us = mono_us
+
+        self._day = self._local_date(now_us)
+        self._day_base = totals
+        self._day_from_us = now_us
+        self._day_late_cut = False
+
+    # ---- ticker
+
+    def tick(self) -> None:
+        if not self.registry.enabled:
+            return
+        now_us = self._clock.now_us()
+        self._cut_if_due(now_us)
+        if self.registry.guard is None and self._boundary_us - now_us < _ARM_BEFORE_US:
+            self.registry.guard = self._guard
+        mono_us = self._mono_us()
+        if mono_us >= self._next_snapshot_us:
+            # Not on a fixed grid: intervals of at least 10 s keep the full ring at least 15 minutes long.
+            self._next_snapshot_us = mono_us + _SNAPSHOT_INTERVAL_US
+            self._take_snapshot(mono_us)
+
+    def _take_snapshot(self, mono_us: int) -> None:
+        gauges = self.registry.collect()
+        for key, value in gauges.items():
+            seen = self._batch_gauges.get(key)
+            self._batch_gauges[key] = (value, value if seen is None else max(seen[1], value))
+        self._ring.append(_Snapshot(mono_us, self.registry.totals(), gauges))
+
+    # ---- minute boundaries
+
+    def _guard(self) -> None:
+        now_us = self._clock.now_us()
+        if now_us >= self._boundary_us:
+            self._cut(now_us)
+
+    def _cut_if_due(self, now_us: int) -> None:
+        # The second condition is a wall clock set back; small corrections are left to the regular cut.
+        if now_us >= self._boundary_us or self._boundary_us - now_us > _MINUTE_US + _CLOCK_STEP_US:
+            self._cut(now_us)
+
+    def _cut(self, now_us: int) -> None:
+        # An armed guard has seen no record since the boundary, so cutting at the boundary is exact however late.
+        exact = self.registry.guard is not None
+        self.registry.guard = None
+        mono_us = self._mono_us()
+        elapsed_us = mono_us - self._cut_mono_us
+        flags = CLOCK_STEP if abs(now_us - self._cut_wall_us - elapsed_us) > _CLOCK_STEP_US else 0
+        minute_us = now_us - now_us % _MINUTE_US
+        boundary_us = self._boundary_us
+        self._boundary_us = minute_us + _MINUTE_US
+        self._cut_wall_us = now_us
+        self._cut_mono_us = mono_us
+
+        if now_us < boundary_us:
+            # Set back: the interval is rebuilt from the monotonic clock and may overlap earlier batches.
+            self._batch_start_us = min(self._batch_start_us, now_us - max(1, elapsed_us))
+            self._close_batch(now_us, flags)
+        elif exact:
+            self._close_batch(boundary_us, flags)
+            if minute_us > boundary_us:
+                # Whole minutes went by without a record. Close them too, or the next event would be
+                # attributed to the minute (or the day) in which the stall began.
+                self._close_batch(minute_us, flags)
+        else:
+            self._close_batch(now_us, flags | LATE_CUT)
+
+    def _close_batch(self, end_us: int, flags: int) -> None:
+        start_us = self._batch_start_us
+        base = self._batch_base
+        gauges = self._batch_gauges
+        totals = self.registry.totals()
+        self._seq += 1
+        self._batch_start_us = end_us
+        self._batch_base = totals
+        self._batch_gauges = {}
+        if end_us // _MINUTE_US - start_us // _MINUTE_US > 1:
+            flags |= MULTI_MINUTE
+        if self._seq == 1 and end_us - start_us < _MINUTE_US:
+            flags |= EDGE
+        self._roll_day(end_us, totals, late=bool(flags & LATE_CUT))
+        if self._on_batch is None:
+            return
+        batch = Batch(
+            seq=self._seq,
+            start_us=start_us,
+            end_us=end_us,
+            flags=flags,
+            counters=tuple(_counter_deltas(totals, base)),
+            histograms=tuple(_histogram_deltas(totals, base)),
+            gauges=tuple((key, last, peak) for key, (last, peak) in gauges.items()),
+        )
+        try:
+            self._on_batch(batch)
+        except Exception:
+            log.exception("metrics batch %d could not be handed over", batch.seq)
+
+    def _roll_day(self, start_us: int, totals: Totals, *, late: bool) -> None:
+        """Start a new day when the batch beginning at ``start_us`` belongs to another local date."""
+        day = self._local_date(start_us)
+        if day == self._day:
+            return
+        # After a step back to an earlier date, only the time from now on is known to belong to it.
+        self._day_from_us = self._day_start_us(day) if day > self._day else start_us
+        self._day = day
+        self._day_base = totals
+        self._day_late_cut = late
+
+    # ---- windows
+
+    def window_view(self, window: Window = "5m") -> WindowView:
+        """Current values of one window, over all origins and sorted by name and label values.
+
+        ``1m``/``5m``/``15m`` only know this process. So does ``day``, whose earlier part is then missing.
+        """
+        now_us = self._clock.now_us()
+        if self.registry.enabled:
+            self._cut_if_due(now_us)
+        now = self.registry.totals()
+        latest = self._ring[-1].gauges
+        peaks: dict[GaugeKey, int] | None = None
+        reasons: list[str] = []
+        if window == "day":
+            base = self._day_base
+            window_us = max(0, now_us - self._day_start_us(self._day))
+            covered_us = min(window_us, max(0, now_us - self._day_from_us))
+            reasons.append("no_store")
+            if covered_us < window_us:
+                reasons.append("downtime")
+            if self._day_late_cut:
+                reasons.append("late_cut")
+        else:
+            window_us = _WINDOW_US[window]
+            oldest_us = self._mono_us() - window_us
+            snap = next((s for s in reversed(self._ring) if s.mono_us <= oldest_us), self._ring[0])
+            base = snap.totals
+            covered_us = min(window_us, window_us + oldest_us - snap.mono_us)
+            if covered_us < window_us:
+                reasons.append("warming_up")
+            peaks = {}
+            for s in self._ring:
+                if s.mono_us >= oldest_us:
+                    for key, value in s.gauges.items():
+                        peaks[key] = max(value, peaks.get(key, value))
+        window_ms = window_us // 1000
+        covered_ms = covered_us // 1000
+        return WindowView(
+            window=window,
+            window_ms=window_ms,
+            covered_ms=covered_ms,
+            uncovered_ms=window_ms - covered_ms,
+            partial=bool(reasons),
+            partial_reasons=reasons,
+            counters=[
+                CounterView(key[0], self.registry.labels_of(key), now.counters[key], delta)
+                for key, delta in sorted(_counter_deltas(now, base))
+            ],
+            gauges=[
+                GaugeView(name, dict(labels), value, None if peaks is None else peaks.get((name, labels), value))
+                for (name, labels), value in sorted(latest.items())
+            ],
+            histograms=[self._histogram_view(key, cell) for key, cell in sorted(_histogram_deltas(now, base))],
+        )
+
+    def _histogram_view(self, key: SeriesKey, cell: tuple[int, ...]) -> HistogramView:
+        buckets = list(cell[:N_BUCKETS])
+        return HistogramView(
+            name=key[0],
+            labels=self.registry.labels_of(key),
+            n=cell[COUNT_SLOT],
+            sum_us=cell[SUM_SLOT],
+            p50=percentile(buckets, 50),
+            p95=percentile(buckets, 95),
+            p99=percentile(buckets, 99),
+            max_le=bucket_bound(max(i for i, count in enumerate(buckets) if count)),
+            over=buckets[-1] > 0,
+            buckets=buckets,
+        )
+
+    # ---- time helpers
+
+    def _mono_us(self) -> int:
+        return round(self._clock.mono() * 1_000_000)
+
+    def _local_date(self, us: int) -> date:
+        return datetime.fromtimestamp(us // 1_000_000, tz=self._clock.tz).date()
+
+    def _day_start_us(self, day: date) -> int:
+        midnight = datetime(day.year, day.month, day.day, tzinfo=self._clock.tz)
+        return int(midnight.timestamp()) * 1_000_000

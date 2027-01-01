@@ -117,11 +117,19 @@ source_modules = [
   "qmt_gateway.clock",
   "qmt_gateway.constants",
   "qmt_gateway.errors",
+  "qmt_gateway.telemetry",
   "qmt_gateway.__main__",
   "qmt_gateway.northbound",
   "qmt_gateway.sdk",
 ]
 forbidden_modules = ["fastapi", "starlette", "uvicorn", "pydantic", "websockets", "cryptography"]
+
+# The wildcard also matches telemetry itself; import-linter skips that overlap.
+[[tool.importlinter.contracts]]
+name = "telemetry-leaf"
+type = "forbidden"
+source_modules = ["qmt_gateway.telemetry"]
+forbidden_modules = ["qmt_gateway.*", "threading", "sqlite3"]
 
 [[tool.importlinter.contracts]]
 name = "web-through-service-facade"

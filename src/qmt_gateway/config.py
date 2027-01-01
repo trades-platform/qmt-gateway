@@ -353,6 +353,27 @@ class AlertsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     daily_selfcheck_time: str = "09:00"
 
 
+class MetricsStoreConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    enabled: bool = True
+    path: str = ""  # "" = <database file>.metrics.db next to the database
+    retention_days: int = 30
+    max_bytes: int = 512 * 1024 * 1024
+    min_free_bytes: int = 2 * 1024 * 1024 * 1024  # pause writing below this much free space
+    resume_free_bytes: int = 3 * 1024 * 1024 * 1024
+
+
+class MetricsAlertsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    # 0 = off. None = 10, or 2 s above the place_order RPC timeout when that is longer.
+    unconfirmed_timeout_s: int | None = None
+
+
+class MetricsConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    enabled: bool = True
+    summary_log_s: int = 60  # 0 = off
+    store: MetricsStoreConfig = msgspec.field(default_factory=MetricsStoreConfig)
+    alerts: MetricsAlertsConfig = msgspec.field(default_factory=MetricsAlertsConfig)
+
+
 class QuotesConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     source_agents: list[str] = msgspec.field(default_factory=list)
     sub_mode: str = "per_symbol"
@@ -626,6 +647,7 @@ class GatewayConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     strategy_runner: StrategyRunnerConfig = msgspec.field(default_factory=StrategyRunnerConfig)
     worker_runner: WorkerRunnerConfig = msgspec.field(default_factory=WorkerRunnerConfig)
     alerts: AlertsConfig = msgspec.field(default_factory=AlertsConfig)
+    metrics: MetricsConfig = msgspec.field(default_factory=MetricsConfig)
     northbound: NorthboundConfig | None = None
     strategies: dict[str, StrategyConfig] = msgspec.field(default_factory=dict)
 
@@ -1334,6 +1356,23 @@ def _validate_alerts(cfg: GatewayConfig) -> None:
         _check_int_range(f"{where}.timeout_s", wh.timeout_s, 1, 60)
 
 
+def _validate_metrics(cfg: GatewayConfig) -> None:
+    m = cfg.metrics
+    _check_int_range("metrics.summary_log_s", m.summary_log_s, 0, 3600)
+    _check_int_range("metrics.store.retention_days", m.store.retention_days, 1, 90)
+    _check_int_range("metrics.store.max_bytes", m.store.max_bytes, 1 << 20, 1 << 40)
+    if not 0 <= m.store.min_free_bytes <= m.store.resume_free_bytes:
+        raise ConfigError("metrics.store.min_free_bytes must be in [0, resume_free_bytes]")
+    timeout_s = m.alerts.unconfirmed_timeout_s
+    if timeout_s:  # an order still waiting for its own RPC is not overdue yet
+        floor_s = -(-cfg.agent_listen.rpc_timeouts_ms.place_order // 1000) + 2
+        if timeout_s < floor_s:
+            raise ConfigError(
+                f"metrics.alerts.unconfirmed_timeout_s must be 0 or at least {floor_s} "
+                "(agent_listen.rpc_timeouts_ms.place_order plus 2 s)"
+            )
+
+
 def _collect_strategy_validation_errors(
     strategies: Mapping[str, StrategyConfig],
     *,
@@ -1599,6 +1638,7 @@ def validate_config(cfg: GatewayConfig, *, platform: str | None = None) -> Gatew
     _validate_strategy_runner(cfg)
     _validate_worker_runner(cfg)
     _validate_alerts(cfg)
+    _validate_metrics(cfg)
     _validate_strategies(cfg)
     _validate_secret_uniqueness(cfg)
     return cfg
