@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 import functools
 from typing import Any, TypeVar
@@ -14,6 +14,7 @@ from qmt_gateway.clock import Clock, SystemClock
 from qmt_gateway.constants import E_AGENT_DEGRADED
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.credit_snapshot import CreditReadSnapshot, build_credit_read_snapshot
+from qmt_gateway.core.instrument_names import NameSink
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.domain.enums import AccountType
 from qmt_gateway.domain.models import CreditAsset, CreditDebt, Position, StockAsset
@@ -197,9 +198,12 @@ def broker_debt_to_domain(
 class AccountCache:
     """In-memory account asset/position/debt snapshot cache updated by state notices and queries."""
 
-    def __init__(self, clock: Clock | None = None, alerts: AlertSink | None = None) -> None:
+    def __init__(
+        self, clock: Clock | None = None, alerts: AlertSink | None = None, *, name_sink: NameSink | None = None
+    ) -> None:
         self._clock = clock or SystemClock()
         self._alerts = alerts
+        self._name_sink = name_sink
         self._entries: dict[str, _AccountCacheEntry] = {}
         self._rpc_caller: AgentRpcCaller | None = None
         self._link_epoch_lookup: Callable[[str], int | None] | None = None
@@ -276,7 +280,13 @@ class AccountCache:
         e.asset_obs_us = obs_us
         return asset
 
+    def _note_names(self, rows: Iterable[BrokerPositionDTO | BrokerDebtDTO]) -> None:
+        if self._name_sink is not None:
+            for row in rows:
+                self._name_sink(row.symbol, row.name)
+
     def update_position(self, acct: AccountRef, dto: BrokerPositionDTO) -> Position:
+        self._note_names((dto,))
         obs_us = self._clock.now_us()
         pos = broker_position_to_domain(acct, dto, obs_us)
         e = self._entry(acct.account_id)
@@ -286,6 +296,7 @@ class AccountCache:
         return pos
 
     def replace_positions(self, acct: AccountRef, dtos: list[BrokerPositionDTO]) -> list[Position]:
+        self._note_names(dtos)
         obs_us = self._clock.now_us()
         e = self._entry(acct.account_id)
         new_map: dict[str, Position] = {}
@@ -298,6 +309,7 @@ class AccountCache:
         return list(new_map.values())
 
     def replace_debts(self, acct: AccountRef, dtos: list[BrokerDebtDTO]) -> list[CreditDebt]:
+        self._note_names(dtos)
         obs_us = self._clock.now_us()
         e = self._entry(acct.account_id)
         e.debts = [broker_debt_to_domain(d, alerts=self._alerts, account_id=acct.account_id) for d in dtos]

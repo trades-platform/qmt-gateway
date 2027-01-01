@@ -5,6 +5,7 @@ import { benchPhaseLabel, L1_MAX_SECTOR_LEN, L1_MAX_SYMBOL_COUNT, L1_TARGET, val
 import { useShell } from "../../../shell/context";
 import { Button } from "../../../ui/Button";
 import { Segmented } from "../../../ui/Segmented";
+import { SymbolEcho } from "../../../ui/SymbolLabel";
 import { toast } from "../../../ui/Toast";
 
 export interface BenchFormState {
@@ -140,6 +141,7 @@ export function BenchForm({
                 style={{ width: 130, fontFamily: "var(--mono)" }}
                 disabled={running}
               />
+              <SymbolEcho value={form.symbol} />
             </div>
           )}
           <div className="row">

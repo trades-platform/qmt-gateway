@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react";
 import { Button } from "../../ui/Button";
 import { Dot, type DotTone } from "../../ui/Dot";
 import { Popover } from "../../ui/Popover";
+import { SymbolText } from "../../ui/SymbolLabel";
 
 import type { ShutdownItem, ShutdownStatus } from "./shutdown";
 
@@ -40,7 +41,11 @@ function ItemList({ items }: { items: ShutdownItem[] }): ReactNode {
     <ul className="b10-list">
       {items.map((it, i) => (
         <li key={i} title={it.codes.join(", ") || undefined}>
-          {it.who && <strong>{it.who}：</strong>}
+          {it.who && (
+            <strong>
+              <SymbolText>{it.who}</SymbolText>：
+            </strong>
+          )}
           {it.text}
         </li>
       ))}

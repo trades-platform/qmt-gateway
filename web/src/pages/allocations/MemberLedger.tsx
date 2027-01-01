@@ -4,9 +4,11 @@ import { Fragment, useRef, useState, type ReactNode } from "react";
 
 import type { AllocOwnerView, AllocPositionView } from "../../api/allocations";
 import { fmtE4, fmtE4Exact, fmtInt, inferE4Dp } from "../../lib/format";
+import { useAnnotate } from "../../lib/symbolNames";
 import { Button } from "../../ui/Button";
 import { LedgerSearch } from "../../ui/LedgerFilter";
 import { Segmented } from "../../ui/Segmented";
+import { SymbolLabel, SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import { summarizeFunds } from "../strategies/detail/holdings";
@@ -52,7 +54,9 @@ function Positions({ o, query }: { o: AllocOwnerView; query: string }): ReactNod
     <table className="b10-table member-positions">
       <thead>
         <tr>
-          <th scope="col">代码</th>
+          <th scope="col" className="sym-col">
+            标的
+          </th>
           {["持仓", "可卖", "锁定", "卖单占用", "成本（元）", "现价（元）", "市值（元）", "浮盈（元）"].map((h) => (
             <th key={h} scope="col" className="b10-num">
               {h}
@@ -66,7 +70,9 @@ function Positions({ o, query }: { o: AllocOwnerView; query: string }): ReactNod
           const pnl = pnlAmount(p.unrealized_pnl_e4);
           return (
             <tr key={p.symbol} data-match={(query.trim() !== "" && symbolMatches(p.symbol, query)) || undefined}>
-              <td className="mono">{p.symbol}</td>
+              <td className="sym-col">
+                <SymbolLabel symbol={p.symbol} />
+              </td>
               <td className="b10-num mono">{fmtInt(p.total_qty)}</td>
               <td className="b10-num mono">{fmtInt(p.sellable_qty)}</td>
               <td className="b10-num mono">{fmtInt(Math.max(0, p.total_qty - p.sellable_qty))}</td>
@@ -128,6 +134,7 @@ export function MemberLedger({
   const searchRef = useRef<HTMLInputElement>(null);
   const shown = filterMembers(owners, filter);
   const meta = memberMeta(owners, shown, filter);
+  const annotate = useAnnotate(owners.map((o) => o.display_name ?? ""));
   // 按全部成员决定显示哪些，搜索时按钮不会忽隐忽现
   const quickShown = QUICK.filter((x) => filter.quick === x.id || owners.some((o) => matchesQuick(o, x.id)));
   const showDebt = credit || owners.some((o) => o.debt_e4 !== 0);
@@ -164,8 +171,8 @@ export function MemberLedger({
         <tr data-expanded={expanded || undefined}>
           <td>
             <div className="member-id">
-              <span className={name ? "ledger-name" : "ledger-name mono"} title={name || o.owner}>
-                {name || o.owner}
+              <span className={name ? "ledger-name" : "ledger-name mono"} title={annotate(name || o.owner)}>
+                <SymbolText>{name || o.owner}</SymbolText>
               </span>
               {o.state === "RETIRED" && !issues.includes("residual") && <Tag>已退役</Tag>}
               {issues.map((i) => (
@@ -217,11 +224,12 @@ export function MemberLedger({
               >
                 <span className="member-caret" aria-hidden="true" />
                 <span>
-                  <span className={rows.length === 1 ? "mono" : undefined}>{heldText(rows)}</span>
+                  <span className={rows.length === 1 ? "mono" : undefined}>
+                    <SymbolText>{heldText(rows)}</SymbolText>
+                  </span>
                   {rows.length > 1 && (
                     <span className="ledger-sub mono">
-                      {symbols.slice(0, 2).join("、")}
-                      {symbols.length > 2 && " 等"}
+                      <SymbolText>{`${symbols.slice(0, 2).join("、")}${symbols.length > 2 ? " 等" : ""}`}</SymbolText>
                     </span>
                   )}
                 </span>

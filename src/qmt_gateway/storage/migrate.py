@@ -18,6 +18,7 @@ _REQUIRED_V1_TABLES: tuple[str, ...] = ("account_fee_revs", "system_settings", "
 _SCHEMA_SQL_PATH: Path = Path(__file__).with_name("schema.sql")
 _PNL_SCHEMA_SQL_PATH: Path = Path(__file__).with_name("pnl_schema.sql")
 _WORKER_SCHEMA_SQL_PATH: Path = Path(__file__).with_name("worker_schema.sql")
+_INSTRUMENT_SCHEMA_SQL_PATH: Path = Path(__file__).with_name("instrument_schema.sql")
 
 log = logging.getLogger("qmt_gateway.storage.migrate")
 
@@ -32,6 +33,10 @@ def read_pnl_schema_sql() -> str:
 
 def read_worker_schema_sql() -> str:
     return _WORKER_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+
+
+def read_instrument_schema_sql() -> str:
+    return _INSTRUMENT_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
 
 
 def _ensure_optional_tables(db: Database, read_sql: Callable[[], str], what: str) -> None:
@@ -150,6 +155,7 @@ def migrate(
 
     _ensure_optional_tables(db, read_pnl_schema_sql, "strategy PnL")
     _ensure_optional_tables(db, read_worker_schema_sql, "background worker")
+    _ensure_optional_tables(db, read_instrument_schema_sql, "instrument name")
 
     db_uuid_row = db.conn.execute("SELECT value FROM meta WHERE key = 'db_uuid'").fetchone()
     if db_uuid_row is None:

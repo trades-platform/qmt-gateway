@@ -920,7 +920,7 @@ def _run_row(run_id: str, **over: Any) -> WorkerRunRow:
     return WorkerRunRow(**(base | over))
 
 
-def test_worker_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -> None:
+def test_optional_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -> None:
     fresh = Database(tmp_path / "fresh.db")
     try:
         migrate(fresh, node_id="1")
@@ -928,7 +928,7 @@ def test_worker_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -
     finally:
         fresh.close()
 
-    # A v1 database from before the worker tables, holding strategies and allocations.
+    # A v1 database from before the optional tables, holding strategies and allocations.
     db = Database(tmp_path / "old.db")
     try:
         db.conn.executescript(read_schema_sql())
@@ -958,7 +958,8 @@ def test_worker_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -
             )
 
         def dump() -> list[str]:
-            return [ln for ln in db.conn.iterdump() if "worker" not in ln and "pnl_" not in ln]
+            added = ("worker", "pnl_", "instrument_names")
+            return [ln for ln in db.conn.iterdump() if not any(name in ln for name in added)]
 
         before = dump()
         assert any("acc_stock" in ln and "alloc_accounts" in ln for ln in before)
@@ -966,6 +967,7 @@ def test_worker_tables_are_added_to_new_and_existing_databases(tmp_path: Path) -
             assert migrate(db, node_id="1") == "db-old"
             assert dump() == before
             assert WorkerStore(db).problem is None
+            assert db.conn.execute("SELECT COUNT(*) FROM instrument_names").fetchone()[0] == 0
             assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 1
             assert db.pragma_snapshot()["recursive_triggers"] == 1
     finally:

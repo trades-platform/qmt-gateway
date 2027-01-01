@@ -8,6 +8,7 @@ import { useSettingsDialog, useShell } from "../../../shell/context";
 import { FALLBACK_SECTION } from "../../../shell/settings/sectionIds";
 import { Button } from "../../../ui/Button";
 import { Spinner } from "../../../ui/Spinner";
+import { SymbolsMentioned } from "../../../ui/SymbolLabel";
 import { toast } from "../../../ui/Toast";
 import { TickflowBenchResult } from "./TickflowBenchResult";
 
@@ -134,6 +135,7 @@ export function TickflowSection({ visible }: { visible: boolean }): ReactNode {
                 onChange={(e) => patch({ symbols: e.target.value })}
               />
             </div>
+            <SymbolsMentioned text={form.symbols.toUpperCase()} />
             <div className="row">
               <label htmlFor="tf-rounds">次数</label>
               <input

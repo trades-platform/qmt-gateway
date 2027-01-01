@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { strategiesApi } from "../../../api/strategies";
 import { Button } from "../../../ui/Button";
 import { KvTable } from "../../../ui/KvTable";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import {
   findSelectOption,
   isPendingRestart,
@@ -49,7 +50,11 @@ function PreflightPanel({ s }: StrategyTabContext): ReactNode {
         </Button>
       </div>
       <div className="panel-body sd-stack">
-        {error && <div className="banner banner-danger">{error}</div>}
+        {error && (
+          <div className="banner banner-danger">
+            <SymbolText>{error}</SymbolText>
+          </div>
+        )}
         {data && !error && (
           <>
             {issues("启动前必须处理：", data.blockers, "banner-danger")}

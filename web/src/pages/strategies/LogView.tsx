@@ -6,6 +6,7 @@ import type { LogItemView } from "../../api/strategies";
 import { fmtDate8 } from "../../lib/format";
 import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
+import { SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import { formatLogLineText, type LogViewerState } from "./helpers";
@@ -152,7 +153,11 @@ export function LogView({
       </div>
       <div className="panel-body b10-log-body">
         {notices}
-        {error && <div className="banner banner-danger">{error}</div>}
+        {error && (
+          <div className="banner banner-danger">
+            <SymbolText>{error}</SymbolText>
+          </div>
+        )}
         {onLoadOlder && (
           <div>
             <Button size="sm" onClick={onLoadOlder}>

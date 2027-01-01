@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import type { AccountAllocationsResp, AccountFeesResp, CreditCompactView, FeeTierView } from "../../api/allocations";
 import { fmtDate8, fmtE4, fmtInt, inferE4Dp } from "../../lib/format";
 import { Button } from "../../ui/Button";
+import { SymbolLabel } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import type { AllocDialogKind } from "./AllocationDialogs";
@@ -110,7 +111,9 @@ export function UnassignedPanel({ data }: { data: AccountAllocationsResp }): Rea
             <table className="b10-table">
               <thead>
                 <tr>
-                  <th scope="col">代码</th>
+                  <th scope="col" className="sym-col">
+                    标的
+                  </th>
                   {["持仓", "可卖", "锁定", "现价（元）", "市值（元）"].map((h) => (
                     <th key={h} scope="col" className="b10-num">
                       {h}
@@ -123,7 +126,9 @@ export function UnassignedPanel({ data }: { data: AccountAllocationsResp }): Rea
                   const v = computePositionMarketValueE4(p.total_qty, p.last_px_e4);
                   return (
                     <tr key={p.symbol}>
-                      <td className="mono">{p.symbol}</td>
+                      <td className="sym-col">
+                        <SymbolLabel symbol={p.symbol} />
+                      </td>
                       <td className={`b10-num mono${p.total_qty < 0 ? " warn-text" : ""}`}>{fmtInt(p.total_qty)}</td>
                       <td className="b10-num mono">{fmtInt(p.sellable_qty)}</td>
                       <td className="b10-num mono">{fmtInt(p.locked_qty)}</td>
@@ -267,7 +272,9 @@ export function CreditPanel({ data }: { data: AccountAllocationsResp }): ReactNo
               <thead>
                 <tr>
                   <th scope="col">合约编号</th>
-                  <th scope="col">代码</th>
+                  <th scope="col" className="sym-col">
+                    标的
+                  </th>
                   <th scope="col" className="b10-num">
                     剩余本金（元）
                   </th>
@@ -283,7 +290,7 @@ export function CreditPanel({ data }: { data: AccountAllocationsResp }): ReactNo
                 {[...credit.compacts].sort(byUrgency).map((c, i) => (
                   <tr key={`${c.compact_id}-${i}`}>
                     <td className="mono">{c.compact_id || "—"}</td>
-                    <td className="mono">{c.symbol || "—"}</td>
+                    <td className="sym-col">{c.symbol ? <SymbolLabel symbol={c.symbol} /> : "—"}</td>
                     <td className="b10-num mono">{fmtE4OrPending(c.principal_e4)}</td>
                     <td className="b10-num mono">{fmtE4OrPending(c.interest_e4)}</td>
                     <td className="mono">{c.open_date ? fmtDate8(c.open_date) : "待核实"}</td>

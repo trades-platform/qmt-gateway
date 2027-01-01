@@ -756,7 +756,7 @@ describe("受控挂撤单闭环：状态徽章 / 阶段耗时 / 结构化摘要"
     const by = Object.fromEntries(items.map((i) => [i.label, i.value]));
     expect(by["运行编号"]).toEqual({ text: "run-01234567…", title: "run-0123456789abcdef", mono: true });
     expect(by["总耗时"]).toEqual({ text: "进行中", tone: "accent" });
-    expect(by["下单明细"]).toEqual({ text: "买入 510300.SH 100股 @ 3.587", title: "买入 510300.SH 100股 @ 3.587 (biz=BUY)" });
+    expect(by["下单明细"]).toEqual({ text: "买入 510300.SH 100股 @ 3.587", title: "买入 510300.SH 100股 @ 3.587 (biz=BUY)", codes: true });
     expect(by["订单状态"]).toMatchObject({ text: "已受理", as: "dot", title: "ACCEPTED" });
     expect(by["成交数量"]).toEqual({ text: "0 / 100" });
     const done = loopSummary({ ...v, state: "PASSED", ended_us: OBS_US + 250_000, order: { state: "FILLED", filled_qty: 100 } });

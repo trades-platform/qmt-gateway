@@ -10,6 +10,7 @@ import { ACCOUNT_TYPE, enumZh, INSTRUMENT_CLASS, LOOP_BIZ_LABEL } from "../../..
 import { useShell } from "../../../shell/context";
 import { Button } from "../../../ui/Button";
 import { Segmented } from "../../../ui/Segmented";
+import { SymbolEcho, SymbolLabel } from "../../../ui/SymbolLabel";
 import { Tag, type TagTone } from "../../../ui/Tag";
 import { toast } from "../../../ui/Toast";
 import { CellView } from "./CellView";
@@ -336,6 +337,7 @@ export function OrderLoopCard({
               style={{ width: 120 }}
               aria-label="闭环 symbol"
             />
+            <SymbolEcho value={symbol} />
             <Button variant="primary" disabled={!account || prefilling || running} onClick={() => void doPrefill()}>
               {prefilling ? "评估中…" : "一键填入安全价"}
             </Button>
@@ -346,7 +348,7 @@ export function OrderLoopCard({
             <>
               <div className="loop-info">
                 <span>
-                  {prefill.name ?? prefill.symbol}{" "}
+                  <SymbolLabel symbol={prefill.symbol} name={prefill.name} />{" "}
                   <Tag title={prefill.instrument_class}>{enumZh(INSTRUMENT_CLASS, prefill.instrument_class).label}</Tag>{" "}
                   <Tag tone={prefill.account_type === "CREDIT" ? "accent" : "default"} title={prefill.account_type}>
                     {enumZh(ACCOUNT_TYPE, prefill.account_type).label}

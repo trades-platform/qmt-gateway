@@ -10,6 +10,7 @@ import { useShell } from "../../shell/context";
 import { Button } from "../../ui/Button";
 import { PagePanel, PageTabs } from "../../ui/PageTabs";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import { formatStrategyError } from "../strategies/helpers";
@@ -151,7 +152,11 @@ export function AllocationsView({
       </div>
 
       {safeMode && <div className="banner banner-danger">安全模式：分账操作已禁用。</div>}
-      {error && <div className="banner banner-danger">{error}</div>}
+      {error && (
+        <div className="banner banner-danger">
+          <SymbolText>{error}</SymbolText>
+        </div>
+      )}
       {alerts.length > 0 && (
         <div className={`banner ${severe ? "banner-danger" : "banner-warn"} alloc-notice`} role="status">
           <span>{deviationAlertLabel(alerts[0]!)}</span>

@@ -185,6 +185,7 @@ flowchart LR
 * 日志：`QueueHandler` → 后台 `QueueListener` 落盘。
 * 定时：单个 `Ticker` 协程（100ms）负责 RPC 超时扫描、心跳判活、宽限期跟进、日切；令牌桶惰性补充无需定时器。
 * 后台服务（`core/worker_manager.py`，说明见 [background-workers.md](background-workers.md)）：服务代码在各自的进程中运行，loop 只做状态判断与调度，由 `Ticker` 的 `workers.tick` 驱动，触发时刻每秒比较一次。拉起与终止进程用专属 2 线程池，参数校验用另一个线程池，卡住的校验不会堵住启停；管道的读、写、等待用 `_thread` 线程，孙进程占住管道时不影响网关退出。控制消息经 `call_soon_threadsafe` 回到 loop，每轮最多处理 100 条，队列满时读线程等待。运行记录走 `WorkerStore` 的独立事务，写入失败不会进入 `SAFE_MODE`。需要读取网关数据的服务以只读身份连接北向（§20.8）。
+* 证券名称（`core/instrument_names.py`）：只供显示。持仓、委托、成交、负债行自带的名称先记入内存，页面查询时再由后台向 QMT 读取合约名称（最多 4 个并发、512 个排队），查到后不再被券商名称覆盖。名称超过 6 小时，或早于当天 09:15 而现在已过 09:15，就先返回旧值再刷新。`names.tick` 最多每 5 秒用独立事务写一次 `instrument_names`，失败只记日志，不会进入 `SAFE_MODE`；重启后 QMT 离线时仍有名称。**不能通过 `QuoteHub.get_instrument_detail` 取名称**：它会写入合约缓存，而 OMS 直接用其中的涨跌停价检查委托，不看时效。
 
 ---
 
@@ -2133,6 +2134,8 @@ CREATE TABLE system_secrets (              -- 系统设置的密钥（明文）�
 **系统设置接口**：`GET`/`PUT /api/v1/system-settings/{section}`，当前 section 为 `quote_fallback.tickflow`。`GET` 只返回 `has_api_key` 与掩码。`PUT` 提交完整 `config` 与 `expected_version`（无记录时为 0，过期返回 `409`）；`api_key` 留空表示保留原值，清除须显式传 `clear_api_key=true`；更换 `base_url` 不影响已存密钥，它会发往新地址（便于自托管代理或镜像复用同一密钥）。备用行情生效期间停用须带 `confirm_disable_active=true`，否则返回 `409`。`GET .../status` 返回备用行情状态；`POST .../test` 用表单值（留空则用已存值）测试连接，不保存、不改变状态，间隔至少 3 秒。
 
 **TickFlow 延时测试**：`POST /api/v1/workbench/tickflow-bench`（工作台「模式 4」）用已保存的设置向 TickFlow 发送真实请求，最多 20 次、20 个标的，分别统计行情与五档的往返延时；不依赖 Agent，不写 LVC。密钥无效、无行情权限、被限流、连续 3 次失败、超过 60 秒或客户端断开时提前停止。
+
+**证券名称接口**：`GET /api/v1/instruments/names?symbols=588000.SH,110059.SH` 返回 `{"names": {代码: 名称}, "pending": [代码]}`，一次最多 200 个代码、4096 个字符，超出返回 `422`（`field=symbols`）。接口从不等待 Agent：`pending` 中的代码稍后再问会有新结果，同一代码可以同时有旧名称；两处都没有的代码没有名称或无效。业务接口只返回代码，页面统一由 `web/src/lib/symbolNames.ts` 合并查询并显示。表 `instrument_names`（`storage/instrument_schema.sql`）与收益、后台服务的表一样在每次启动时补建，不改变 `SCHEMA_VERSION`。
 
 ### 7.3 订单状态机（图 5）
 

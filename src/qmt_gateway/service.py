@@ -3980,6 +3980,10 @@ class GatewayService:
     ) -> InstrumentDetail:
         return await self._app.quotes.get_instrument_detail(symbol, max_age_s=max_age_s)
 
+    def instrument_names(self, symbols: Iterable[str]) -> tuple[dict[str, str], list[str]]:
+        """Known security names, and the symbols worth asking for again soon; never waits for an Agent."""
+        return self._app.names.lookup(symbols)
+
     async def get_market_data(self, ctx: CallerContext, q: MarketDataQuery) -> MarketDataResult:
         return await self._app.quotes.get_market_data(q)
 

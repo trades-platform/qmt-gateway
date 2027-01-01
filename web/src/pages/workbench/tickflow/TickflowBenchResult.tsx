@@ -6,6 +6,7 @@ import { inferVolumeUnit } from "../../../lib/quoteFallback";
 import { groupBenchErrors, summarizeBench } from "../../../lib/tickflowBench";
 import { Dot } from "../../../ui/Dot";
 import { Segmented } from "../../../ui/Segmented";
+import { SymbolLabel } from "../../../ui/SymbolLabel";
 import { SeqChart } from "../bench/SeqChart";
 import { StatsGrid } from "../bench/StatsGrid";
 
@@ -96,7 +97,9 @@ export function TickflowBenchResult({ result }: { result: TickflowBenchView | nu
             <tbody>
               {(result?.samples ?? []).map((s) => (
                 <tr key={s.symbol}>
-                  <td className="mono">{s.symbol}</td>
+                  <td>
+                    <SymbolLabel symbol={s.symbol} />
+                  </td>
                   <td className="num">{fmtEpochMs(s.exch_ts_ms, "datetime")}</td>
                   <td className="num">{fmtE4(s.last_e4)}</td>
                   <td className="num">{volumeText(s.raw_volume, s.amount_e4, s.last_e4)}</td>

@@ -9,6 +9,7 @@ import { Button } from "../../../ui/Button";
 import { Segmented, type SegmentedOption } from "../../../ui/Segmented";
 import { Select } from "../../../ui/Select";
 import { Spinner } from "../../../ui/Spinner";
+import { SymbolLabel, SymbolText } from "../../../ui/SymbolLabel";
 import { fmtPnlDay, pnlAmount, reasonText, untrackedText } from "../pnl";
 import { useStrategies } from "../strategiesContext";
 
@@ -102,7 +103,7 @@ function Flows({ resp, showAccount }: { resp: StrategyPnlDailyResp; showAccount:
                   <th>日期</th>
                   {showAccount && <th>账户</th>}
                   <th>类型</th>
-                  <th>标的</th>
+                  <th className="sym-col">标的</th>
                   <th className="b10-num">数量</th>
                   <th className="b10-num">计价（元）</th>
                   <th className="b10-num">金额（元）</th>
@@ -115,7 +116,7 @@ function Flows({ resp, showAccount }: { resp: StrategyPnlDailyResp; showAccount:
                     <td className="mono">{fmtDate8(f.trading_day)}</td>
                     {showAccount && <td className="mono">{f.account_id}</td>}
                     <td>{flowLabel(f)}</td>
-                    <td className="mono">{f.symbol ?? "-"}</td>
+                    <td className="sym-col">{f.symbol !== null ? <SymbolLabel symbol={f.symbol} /> : "-"}</td>
                     <td className="b10-num mono">{f.symbol !== null ? fmtInt(f.qty) : "-"}</td>
                     <td className="b10-num mono">{f.price_e4 !== null ? fmtE4(f.price_e4, priceDp) : "-"}</td>
                     <td className="b10-num mono">
@@ -140,13 +141,13 @@ function Warnings({ resp }: { resp: StrategyPnlDailyResp }): ReactNode {
       {it.ex_rights_symbols.length > 0 && (
         <div className="banner banner-warn">
           <strong>疑似除权未录入：</strong>
-          {it.ex_rights_symbols.join("、")}。录入公司行为前，今日收益可能不准。
+          <SymbolText>{it.ex_rights_symbols.join("、")}</SymbolText>。录入公司行为前，今日收益可能不准。
         </div>
       )}
       {(it.status === "partial" || it.status === "unavailable") && (
         <div className="banner banner-warn">
           <strong>部分收益暂时算不出：</strong>
-          {reasonText(it)}
+          <SymbolText>{reasonText(it)}</SymbolText>
         </div>
       )}
       {it.since_limited.includes("total") && it.since_day && (
@@ -240,7 +241,7 @@ function PnlBody({ sid, range, accountId }: { sid: string; range: PnlRange; acco
       {error && (
         <div className="banner banner-warn">
           {data ? "收益更新失败，显示的是上次结果，将自动重试：" : "收益加载失败，将自动重试："}
-          {error}{" "}
+          <SymbolText>{error}</SymbolText>{" "}
           <Button size="sm" disabled={loading} onClick={reload}>
             重试
           </Button>

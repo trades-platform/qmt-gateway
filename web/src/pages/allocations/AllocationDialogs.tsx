@@ -9,9 +9,11 @@ import {
 } from "../../api/allocations";
 import { newRequestId, type StrategySummaryView } from "../../api/strategies";
 import { fmtE4, fmtInt } from "../../lib/format";
+import { useAnnotate } from "../../lib/symbolNames";
 import { Button } from "../../ui/Button";
 import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolEcho, SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
@@ -154,6 +156,7 @@ export function AllocActionDialog({
   const [error, setError] = useState<string | null>(initialError);
 
   const ownerOptions = buildOwnerSelectOptions(alloc?.owners ?? [], [fromOwner, toOwner]);
+  const annotate = useAnnotate(ownerOptions.map((o) => o.label));
   const sameOwnerError = kind === "transfer" && fromOwner.trim() === toOwner.trim() ? "转出方与转入方不能相同" : null;
 
   const parsedCashE4 = transferKind === "cash" ? yuanToE4(amountYuan) : null;
@@ -496,7 +499,11 @@ export function AllocActionDialog({
       onClose={onClose}
     >
       <form className="modal-body" onSubmit={(e) => void handleSubmit(e)}>
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
 
           {kind === "enable" && (
             <>
@@ -575,7 +582,9 @@ export function AllocActionDialog({
                     <div className="banner banner-warn">
                       <ul className="b10-list">
                         {precheckRes.warnings.map((w) => (
-                          <li key={w}>{precheckWarningLabel(w, precheckRes)}</li>
+                          <li key={w}>
+                            <SymbolText>{precheckWarningLabel(w, precheckRes)}</SymbolText>
+                          </li>
                         ))}
                       </ul>
                     </div>
@@ -595,7 +604,9 @@ export function AllocActionDialog({
                         const isQty = it.code.startsWith("HOLDING_");
                         return (
                           <tr key={it.code}>
-                            <td>{precheckItemLabel(it.code)}</td>
+                            <td>
+                              <SymbolText>{precheckItemLabel(it.code)}</SymbolText>
+                            </td>
                             <td className="mono b10-num">
                               {isQty ? `${fmtInt(it.need_e4)} 股` : `${fmtE4OrPending(it.need_e4)} 元`}
                             </td>
@@ -712,7 +723,7 @@ export function AllocActionDialog({
                   <select aria-label="转出方" value={fromOwner} onChange={(e) => setFromOwner(e.target.value)}>
                     {ownerOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {annotate(opt.label)}
                       </option>
                     ))}
                   </select>
@@ -722,7 +733,7 @@ export function AllocActionDialog({
                   <select aria-label="转入方" value={toOwner} onChange={(e) => setToOwner(e.target.value)}>
                     {ownerOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
-                        {opt.label}
+                        {annotate(opt.label)}
                       </option>
                     ))}
                   </select>
@@ -757,6 +768,7 @@ export function AllocActionDialog({
                       onChange={(e) => setSymbol(e.target.value)}
                       required
                     />
+                    <SymbolEcho value={symbol} />
                     <span className="b10-hint">带交易所后缀：上交所 .SH，深交所 .SZ。</span>
                   </label>
                   <div className="b10-grid-2">
@@ -814,7 +826,9 @@ export function AllocActionDialog({
                     return (
                       <tr key={r.owner}>
                         <td className="mono">
-                          <strong>{formatStrategyLabel(r.owner, r.displayName)}</strong>
+                          <strong>
+                            <SymbolText>{formatStrategyLabel(r.owner, r.displayName)}</SymbolText>
+                          </strong>
                         </td>
                         <td className="mono">
                           {fmtE4(r.currentCashE4)} / {fmtE4(r.freeCashE4)}
@@ -847,7 +861,9 @@ export function AllocActionDialog({
                           ) : execRes?.status === "failed" ? (
                             <div>
                               <Tag tone="danger">失败</Tag>{" "}
-                              <span className="b10-hint warn">{execRes.error}</span>
+                              <span className="b10-hint warn">
+                                <SymbolText>{execRes.error ?? ""}</SymbolText>
+                              </span>
                             </div>
                           ) : r.error ? (
                             <span className="b10-hint warn">{r.error}</span>
@@ -904,6 +920,7 @@ export function AllocActionDialog({
                 <label className="b10-field">
                   <span>股票代码（仅调资金/负债请留空）</span>
                   <input type="text" placeholder="如 600519.SH" value={symbol} onChange={(e) => setSymbol(e.target.value)} />
+                  <SymbolEcho value={symbol} />
                 </label>
                 <label className="b10-field">
                   <span>资金调整（元，正增负减）</span>
@@ -963,6 +980,7 @@ export function AllocActionDialog({
               <label className="b10-field">
                 <span>股票代码</span>
                 <input type="text" placeholder="如 600519.SH" value={symbol} onChange={(e) => setSymbol(e.target.value)} required />
+                <SymbolEcho value={symbol} />
               </label>
               <label className="b10-field">
                 <span>权益登记日（YYYYMMDD）</span>

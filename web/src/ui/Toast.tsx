@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 
+import { SymbolText } from "./SymbolLabel";
+
 export type ToastKind = "info" | "ok" | "warn" | "danger";
 
 interface ToastItem {
@@ -40,7 +42,7 @@ export function ToastHost(): ReactNode {
       {items.map((t) => (
         <div key={t.id} className={`toast toast-${t.kind}`} role="status">
           <span className="muted">{KIND_TEXT[t.kind]}</span>
-          <span>{t.text}</span>
+          <SymbolText>{t.text}</SymbolText>
         </div>
       ))}
     </div>

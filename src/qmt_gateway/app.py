@@ -31,6 +31,7 @@ from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, szse_fetcher
+from qmt_gateway.core.instrument_names import InstrumentNames
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -210,8 +211,14 @@ class GatewayApp:
                 self.strategy_registry.bind_ops_journal(self.ops_journal)
             self.allocation = AllocationEngine(self.db, self.repo, clock=self.clock, alerts=self.alerts)
 
-            self.cache = AccountCache(clock=self.clock, alerts=self.alerts)
-            self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock)
+            self.names = InstrumentNames(
+                self.db,
+                clock=self.clock,
+                pick_agent=self._any_ready_agent,
+                call_agent=lambda agent_id, method, params: self.agents.call_agent(agent_id, method, params),
+            )
+            self.cache = AccountCache(clock=self.clock, alerts=self.alerts, name_sink=self.names.observe)
+            self.quotes = QuoteHub(config.quotes, self.alerts, clock=self.clock, name_sink=self.names.observe)
             self.bus = EventBus(self.db, self.repo, clock=self.clock)
             online = str(db_path) != ":memory:" and os.environ.get(CALENDAR_SYNC_ENV) != "off"
             self.exchange_calendar = ExchangeCalendar(
@@ -269,6 +276,7 @@ class GatewayApp:
                 self.quotes,
                 self.alerts,
                 clock=self.clock,
+                name_sink=self.names.observe,
             )
             self.reconciler = Reconciler(
                 config,
@@ -320,7 +328,7 @@ class GatewayApp:
             )
             self.calendar.bind_agent_bridge(
                 rpc_caller=self.agents.call_agent,
-                source_selector=self._calendar_source_agent,
+                source_selector=self._any_ready_agent,
                 spawn=self.reconciler._spawn,
                 should_enforce=self._is_calendar_enforced,
             )
@@ -531,7 +539,8 @@ class GatewayApp:
             for aa in self.strategy_registry.generation.alloc_accounts.values()
         )
 
-    def _calendar_source_agent(self) -> str | None:
+    def _any_ready_agent(self) -> str | None:
+        """Agent for reference data: a ready quote source if there is one, without switching the active source."""
         for aid in self.config.quotes.source_agents:
             if self.agents.is_agent_ready(aid):
                 return aid
@@ -541,7 +550,7 @@ class GatewayApp:
         return None
 
     async def _fetch_trading_days(self, start: str, end: str) -> list[Any]:
-        agent_id = self._calendar_source_agent()
+        agent_id = self._any_ready_agent()
         if agent_id is None:
             raise RuntimeError("no agent is ready")
         resp = await self.agents.call_agent(
@@ -764,6 +773,7 @@ class GatewayApp:
                     ("spm.tick", self.spm.tick),
                     ("notifier.tick", self.notifier.tick),
                     ("pnl.tick", self.pnl.tick),
+                    ("names.tick", self.names.tick),
                 ):
                     try:
                         fn()
@@ -822,6 +832,7 @@ class GatewayApp:
             ("quotes", self.quotes.shutdown()),
             ("exchange_calendar", self.exchange_calendar.shutdown()),
             ("reconciler", self.reconciler.shutdown()),
+            ("names", self.names.shutdown()),
             ("agents", self.agents.shutdown()),
         ):
             try:

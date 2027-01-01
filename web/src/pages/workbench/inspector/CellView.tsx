@@ -1,7 +1,8 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import type { Cell, StatItem, Tone } from "../../../lib/inspectorSchema";
 import { Dot, type DotTone } from "../../../ui/Dot";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tag, type TagTone } from "../../../ui/Tag";
 
 /** 芯片超过该数量时折叠其余（活跃订阅标的等长列表）。 */
@@ -34,13 +35,19 @@ function dotTone(t: Tone | undefined): DotTone {
   }
 }
 
+function cellText(c: Cell): ReactNode {
+  return c.codes ? <SymbolText>{c.text}</SymbolText> : c.text;
+}
+
 function ChipList({ cell }: { cell: Cell }): ReactNode {
+  // 原生折叠仍会挂载内容；压测时有数百个代码，展开后才渲染，避免全部查名
+  const [open, setOpen] = useState(false);
   const chips = cell.chips ?? [];
   const head = chips.slice(0, CHIP_FOLD);
   const rest = chips.slice(CHIP_FOLD);
   const render = (c: Cell, i: number): ReactNode => (
     <Tag key={i} tone={tagTone(c.tone)} title={c.title}>
-      {c.text}
+      {cellText(c)}
     </Tag>
   );
   return (
@@ -48,9 +55,9 @@ function ChipList({ cell }: { cell: Cell }): ReactNode {
       <span className="chip-count">{cell.text}</span>
       {head.map(render)}
       {rest.length > 0 && (
-        <details className="chip-more">
+        <details className="chip-more" onToggle={(e) => setOpen(e.currentTarget.open)}>
           <summary>展开其余 {rest.length} 个</summary>
-          <span className="chip-list">{rest.map(render)}</span>
+          {open && <span className="chip-list">{rest.map(render)}</span>}
         </details>
       )}
     </span>
@@ -79,7 +86,7 @@ export function CellView({ cell }: { cell: Cell | undefined }): ReactNode {
   const cls = [cell.tone ? `tone-${cell.tone}` : "", cell.mono ? "mono" : ""].filter(Boolean).join(" ");
   return (
     <span className={cls || undefined} title={cell.title}>
-      {cell.text}
+      {cellText(cell)}
     </span>
   );
 }

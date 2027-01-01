@@ -12,6 +12,7 @@ import { fmtDate8, fmtE4, fmtEpochMs, fmtEpochUs, fmtInt, fmtTime6, inferE4Dp } 
 import { CANCEL_STATE, enumZh, ORDER_BIZ, ORDER_STATE, PRICE_TYPE } from "../../../lib/qmtEnums";
 import { Button } from "../../../ui/Button";
 import { Select } from "../../../ui/Select";
+import { SymbolLabel, SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
 import { useStrategies } from "../strategiesContext";
 
@@ -44,7 +45,7 @@ function OrdersTable({ items, withDate }: { items: readonly StrategyOrderView[];
           <tr>
             <th>委托时间</th>
             <th>账户</th>
-            <th>标的</th>
+            <th className="sym-col">标的</th>
             <th>方向</th>
             <th className="b10-num">委托价（元）</th>
             <th className="b10-num">委托量（股）</th>
@@ -60,7 +61,7 @@ function OrdersTable({ items, withDate }: { items: readonly StrategyOrderView[];
               <tr key={o.order_uid} title={`order_uid：${o.order_uid}，柜台委托号：${o.broker_order_id ?? "未返回"}`}>
                 <td className="mono">{fmtEpochUs(o.created_us, withDate ? "datetime" : "time")}</td>
                 <td className="mono">{o.account_id}</td>
-                <td className="mono">{o.symbol || "-"}</td>
+                <td className="sym-col">{o.symbol ? <SymbolLabel symbol={o.symbol} /> : "-"}</td>
                 <td>
                   <Direction biz={o.biz} side={o.side} />
                 </td>
@@ -78,7 +79,7 @@ function OrdersTable({ items, withDate }: { items: readonly StrategyOrderView[];
                   )}
                 </td>
                 <td className="sd-reason" title={o.reject_code}>
-                  {o.reject_msg ?? o.reject_code ?? ""}
+                  <SymbolText>{o.reject_msg ?? o.reject_code ?? ""}</SymbolText>
                 </td>
               </tr>
             );
@@ -98,7 +99,7 @@ function TradesTable({ items }: { items: readonly StrategyTradeView[] }): ReactN
           <tr>
             <th>成交时间</th>
             <th>账户</th>
-            <th>标的</th>
+            <th className="sym-col">标的</th>
             <th>方向</th>
             <th className="b10-num">成交价（元）</th>
             <th className="b10-num">成交量（股）</th>
@@ -113,7 +114,9 @@ function TradesTable({ items }: { items: readonly StrategyTradeView[] }): ReactN
             <tr key={t.trade_uid} title={`order_uid：${t.order_uid ?? "-"}，成交编号：${t.broker_trade_id}`}>
               <td className="mono">{t.trade_time ? fmtTime6(t.trade_time) : fmtEpochUs(t.recv_us, "time")}</td>
               <td className="mono">{t.account_id}</td>
-              <td className="mono">{t.symbol}</td>
+              <td className="sym-col">
+                <SymbolLabel symbol={t.symbol} />
+              </td>
               <td>
                 <Direction biz={t.biz} side={t.side} />
               </td>
@@ -145,7 +148,7 @@ function PageBody<T>({
       {error && (
         <div className="banner banner-warn">
           {data ? "更新失败，显示的是上次结果，将自动重试：" : "读取失败，将自动重试："}
-          {error}
+          <SymbolText>{error}</SymbolText>
         </div>
       )}
       {!data && !error && <div className="muted">正在加载...</div>}

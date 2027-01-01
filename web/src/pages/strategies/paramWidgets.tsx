@@ -6,9 +6,11 @@ import type { ParamsFieldSchema } from "../../api/strategies";
 import type { AccountView } from "../../api/types";
 import { Button } from "../../ui/Button";
 import { Segmented } from "../../ui/Segmented";
+import { SymbolEcho, SymbolLabel, SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 
 import { fmtInt } from "../../lib/format";
+import { useAnnotate } from "../../lib/symbolNames";
 
 import { isAccountField } from "./helpers";
 import type { HeldSymbol } from "./linkage";
@@ -302,11 +304,12 @@ export function SymbolInput({
       {check.kind === "suggest" && (
         <div className="b10-actions">
           <Button size="sm" onClick={() => onChange(check.symbol)}>
-            使用 {check.symbol}
+            <SymbolText>{`使用 ${check.symbol}`}</SymbolText>
           </Button>
           <span className="b10-hint">{check.message}</span>
         </div>
       )}
+      <SymbolEcho value={value} />
     </>
   );
 }
@@ -319,6 +322,7 @@ function describeHeld(h: HeldSymbol): string {
 
 function SymbolField({ label, base, value, onChange, heldSymbols }: ParamWidgetProps): ReactNode {
   const current = typeof value === "string" ? value : "";
+  const annotate = useAnnotate(heldSymbols.map((h) => h.symbol));
   return (
     <>
       <SymbolInput label={label} value={current} placeholder={base["x-qgw-placeholder"]} onChange={onChange} />
@@ -333,7 +337,7 @@ function SymbolField({ label, base, value, onChange, heldSymbols }: ParamWidgetP
           <option value="">从未分配持仓选择...</option>
           {heldSymbols.map((h) => (
             <option key={h.symbol} value={h.symbol}>
-              {h.symbol} · {describeHeld(h)}
+              {annotate(`${h.symbol} · ${describeHeld(h)}`)}
             </option>
           ))}
         </select>
@@ -369,7 +373,7 @@ function HeldSymbolPicker({
                 disabled={!checked && room <= 0}
                 onChange={() => onChange(checked ? symbols.filter((s) => s !== h.symbol) : [...symbols, h.symbol])}
               />
-              <span className="mono">{h.symbol}</span>
+              <SymbolLabel symbol={h.symbol} />
               <span className="muted">{describeHeld(h)}</span>
             </label>
           );
@@ -483,7 +487,7 @@ export function SymbolListInput({
         <div className="b10-actions">
           {visible.map(({ symbol, idx }) => (
             <Tag key={`${symbol}-${idx}`} tone={invalidItems.has(idx) ? "danger" : "default"}>
-              <span className="mono">{symbol}</span>{" "}
+              <SymbolLabel symbol={symbol} />{" "}
               <button
                 type="button"
                 className="b10-tag-remove"
@@ -532,13 +536,16 @@ export function SymbolListInput({
               onKeyDown={handleKeyDown}
             />
             <Button size="sm" disabled={!draft.trim()} onClick={commitDraft}>
-              {isSingle && check.kind === "suggest" ? `添加 ${check.symbol}` : "添加"}
+              <SymbolText>{isSingle && check.kind === "suggest" ? `添加 ${check.symbol}` : "添加"}</SymbolText>
             </Button>
           </div>
           {notice ? (
-            <span className="b10-hint warn">{notice}</span>
+            <span className="b10-hint warn">
+              <SymbolText>{notice}</SymbolText>
+            </span>
           ) : (
-            isSingle && check.kind === "suggest" && <span className="b10-hint">{check.message}</span>
+            isSingle &&
+            (check.kind === "suggest" ? <span className="b10-hint">{check.message}</span> : <SymbolEcho value={draft} />)
           )}
         </>
       )}
@@ -573,18 +580,26 @@ export function SymbolPastePreview({
     <div className="b10-section" role="group" aria-label="粘贴预览">
       {ready.length > 0 && (
         <div>
-          可直接加入 {ready.length} 个：<span className="mono">{ready.join("、")}</span>
+          可直接加入 {ready.length} 个：
+          <span className="mono">
+            <SymbolText>{ready.join("、")}</SymbolText>
+          </span>
         </div>
       )}
       {suggested.length > 0 && (
         <div>
           待确认后缀 {suggested.length} 个：
-          <span className="mono">{suggested.map((s) => `${s.raw} → ${s.symbol}`).join("、")}</span>
+          <span className="mono">
+            <SymbolText>{suggested.map((s) => `${s.raw} → ${s.symbol}`).join("、")}</SymbolText>
+          </span>
         </div>
       )}
       {duplicates.length > 0 && (
         <div className="muted">
-          重复，将跳过 {duplicates.length} 个：<span className="mono">{duplicates.join("、")}</span>
+          重复，将跳过 {duplicates.length} 个：
+          <span className="mono">
+            <SymbolText>{duplicates.join("、")}</SymbolText>
+          </span>
         </div>
       )}
       {invalid.length > 0 && (

@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 
 import { allocationsApi, type AccountAllocationsResp, type AllocOwnerView } from "../../../api/allocations";
 import { fmtBp, fmtE4, fmtInt, inferE4Dp } from "../../../lib/format";
+import { SymbolLabel, SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
 import { computePositionMarketValueE4, fmtE4OrPending } from "../../allocations/helpers";
 import { pnlAmount } from "../pnl";
@@ -20,7 +21,11 @@ function Tile({ label, value, note }: { label: string; value: string; note?: str
     <div className="b10-alloc-tile">
       <span className="b10-alloc-tile-label">{label}</span>
       <strong className="b10-alloc-tile-val mono">{value}</strong>
-      {note && <span className="b10-alloc-tile-sub">{note}</span>}
+      {note && (
+        <span className="b10-alloc-tile-sub">
+          <SymbolText>{note}</SymbolText>
+        </span>
+      )}
     </div>
   );
 }
@@ -59,7 +64,7 @@ function Positions({ owner }: { owner: AllocOwnerView }): ReactNode {
       <table className="b10-table b10-table-sticky">
         <thead>
           <tr>
-            <th>标的代码</th>
+            <th className="sym-col">标的</th>
             <th className="b10-num">持仓（股）</th>
             <th className="b10-num">可卖（股）</th>
             <th className="b10-num">成本价（元）</th>
@@ -75,7 +80,9 @@ function Positions({ owner }: { owner: AllocOwnerView }): ReactNode {
             const pnl = pnlAmount(p.unrealized_pnl_e4);
             return (
               <tr key={p.symbol}>
-                <td className="mono">{p.symbol}</td>
+                <td className="sym-col">
+                  <SymbolLabel symbol={p.symbol} />
+                </td>
                 <td className="b10-num mono">{fmtInt(p.total_qty)}</td>
                 <td className="b10-num mono">
                   {fmtInt(p.sellable_qty)}
@@ -140,7 +147,7 @@ function AccountPanel({ s, account }: StrategyTabContext & { account: string }):
         {data ? (
           <AccountBody s={s} data={data} />
         ) : error ? (
-          <div className="banner banner-warn">资金与持仓读取失败，将自动重试：{error}</div>
+          <div className="banner banner-warn">资金与持仓读取失败，将自动重试：<SymbolText>{error}</SymbolText></div>
         ) : (
           <div className="muted">正在加载资金与持仓...</div>
         )}

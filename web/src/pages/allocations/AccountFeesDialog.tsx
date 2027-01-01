@@ -12,6 +12,7 @@ import { newRequestId } from "../../api/strategies";
 import { Button } from "../../ui/Button";
 import { Modal } from "../../ui/Modal";
 import { Spinner } from "../../ui/Spinner";
+import { SymbolText } from "../../ui/SymbolLabel";
 import { Tag } from "../../ui/Tag";
 import { toast } from "../../ui/Toast";
 
@@ -184,7 +185,11 @@ export function AccountFeesDialog({
               </Button>
             </div>
           )}
-          {error && <div className="banner banner-danger">{error}</div>}
+          {error && (
+            <div className="banner banner-danger">
+              <SymbolText>{error}</SymbolText>
+            </div>
+          )}
 
           {conflictLatest && (
             <div className="banner banner-warn">

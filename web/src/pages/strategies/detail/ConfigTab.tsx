@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react";
 import { strategiesApi, type StrategyEntrySchema } from "../../../api/strategies";
 import { KvTable, type KvRow } from "../../../ui/KvTable";
 import { Segmented } from "../../../ui/Segmented";
+import { SymbolText } from "../../../ui/SymbolLabel";
 import {
   configValueText,
   DUPLICATE_SESSION_OPTIONS,
@@ -53,7 +54,11 @@ function paramRows(config: Record<string, unknown>, entry: StrategyEntrySchema |
   const params = config.params;
   if (!params || typeof params !== "object") return [];
   const props = resolveParamsProperties(entry?.params_schema);
-  return Object.entries(params).map(([k, v]) => ({ k: props[k]?.title ?? k, v: configValueText(v), title: k }));
+  return Object.entries(params).map(([k, v]) => ({
+    k: props[k]?.title ?? k,
+    v: <SymbolText>{configValueText(v)}</SymbolText>,
+    title: k,
+  }));
 }
 
 export function ConfigTab({ s }: StrategyTabContext): ReactNode {
@@ -86,7 +91,11 @@ export function ConfigTab({ s }: StrategyTabContext): ReactNode {
           )}
         </div>
         <div className="panel-body flush">
-          {detail.error && <div className="banner banner-danger">{detail.error}</div>}
+          {detail.error && (
+            <div className="banner banner-danger">
+              <SymbolText>{detail.error}</SymbolText>
+            </div>
+          )}
           {config ? (
             <KvTable
               groups={[
@@ -104,7 +113,11 @@ export function ConfigTab({ s }: StrategyTabContext): ReactNode {
           <span className="title">历史版本与差异</span>
         </div>
         <div className="panel-body sd-stack">
-          {history.error && <div className="banner banner-danger">{history.error}</div>}
+          {history.error && (
+            <div className="banner banner-danger">
+              <SymbolText>{history.error}</SymbolText>
+            </div>
+          )}
           {history.data ? (
             <RevisionsPanel
               data={history.data}
