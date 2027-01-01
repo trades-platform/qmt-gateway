@@ -44,6 +44,7 @@ from qmt_agent.lease import (
 )
 from qmt_agent.link import AgentLink
 from qmt_agent.logsink import (
+    _mask_account,
     InlineRedactingHandler,
     MemoryRingHandler,
     SafeRotatingFileHandler,
@@ -205,13 +206,6 @@ def _order_error_dedup_key(norm):
         norm.get("volume"),
         err,
     )
-
-
-def _mask_account(acc):
-    s = str(acc or "")
-    if len(s) <= 4:
-        return "*" * len(s)
-    return s[:2] + "*" * (len(s) - 4) + s[-2:]
 
 
 def _collect_active_secrets(own_secret=""):
@@ -1100,6 +1094,7 @@ class AgentRuntime(object):
                 release_accounts(self)
         owner = threading.get_ident() == self.main_thread_ident
         if first:
+            self._log_lifecycle(logging.INFO, "agent shutting down reason=%s", reason)
             self.link.begin_shutdown(reason)
             if self.downloader is not None:
                 self.downloader.stop()
@@ -1179,6 +1174,7 @@ class AgentRuntime(object):
         if self._stopping:
             return None
         self._stopping = True
+        self._log_lifecycle(logging.INFO, "agent shutting down reason=%s", reason)
         with self._quote_subs_lock:
             self._whole_gen += 1
             self._whole_latest.clear()

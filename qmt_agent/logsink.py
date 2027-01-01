@@ -24,6 +24,13 @@ def redact_text(text, secrets):
     return out
 
 
+def _mask_account(acc):
+    s = str(acc or "")
+    if len(s) <= 4:
+        return "*" * len(s)
+    return s[:2] + "*" * (len(s) - 4) + s[-2:]
+
+
 class InlineRedactingHandler(logging.Handler):
     """Synchronous zero-thread logging handler for the resident agent.
 

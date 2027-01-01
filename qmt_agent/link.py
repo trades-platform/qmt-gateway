@@ -487,6 +487,7 @@ class AgentLink(object):
         conn.acked = True
         self.failover.on_reachable()
         overflow = False
+        replayed = 0
         with self.emit_lock:
             if last_aseq > self.acked_aseq:
                 self.acked_aseq = last_aseq
@@ -495,6 +496,7 @@ class AgentLink(object):
                     if not conn.sched.push_hi(("ev", entry), 1024):
                         overflow = True
                         break
+                    replayed += 1
             if not overflow:
                 conn.sid = link_epoch
                 conn.live = True
@@ -502,6 +504,10 @@ class AgentLink(object):
         if overflow:
             self.request_disconnect(conn, "hi_overflow")
             return
+        self.log.info(
+            "gateway connected gen=%d url=%s sid=%d session=%s codec=%s replayed=%d",
+            conn.gen, self.failover.current_url(), link_epoch, conn.session_id, conn.codec, replayed,
+        )
         self._backoff.on_handshake_ok(mono())
         self.rt.flush_pending_alerts()
         if self._on_connect_hook is not None:

@@ -2,6 +2,7 @@
 """@rpc_method whitelist registry and strict parameter validation (Py3.6, §5.6, §5.7)."""
 
 from datetime import date
+import logging
 import math
 import re
 
@@ -23,6 +24,7 @@ from qmt_agent.constants import (
     VALID_ORDER_TYPES,
     VALID_PR_TYPES,
 )
+from qmt_agent.logsink import _mask_account
 from qmt_agent.normalize import (
     _MISSING,
     _attr_names,
@@ -64,8 +66,15 @@ _VALID_DL_PERIODS = frozenset(("tick", "1m", "5m", "1d"))
 _NAV_CACHE_TTL_S = 300.0
 _NAV_CACHE_MAX = 4096
 _INST_NAME_CACHE_MAX = 16384
+_LOG_LIST_MAX = 10
 _ETF_STOCK_CODE_KEYS = ("symbol", "code", "stock_code", "componentCode", "stockCode")
 _ETF_STOCK_NAME_KEYS = ("componentName", "name", "stockName")
+
+
+def _log_call(rt, level, msg, *args):
+    logger = getattr(rt, "log", None)
+    if logger is not None:
+        logger.log(level, msg, *args)
 
 
 def _lookup_inst_name(rt, sym):
@@ -368,6 +377,13 @@ def _post_validate_quote_level(p):
     needs_api=True,
 )
 def m_place_order(rt, p):
+    # Logged before dispatch so a host failure (reported by the dispatcher) still has its order details.
+    _log_call(
+        rt, logging.INFO,
+        "place_order acc=%s account_type=%s symbol=%s op=%s pr=%s price=%s vol=%s tag=%s strategy=%s",
+        _mask_account(p["broker_account_id"]), p["account_type"], p["symbol"], p["op_type"], p["pr_type"],
+        p["price"], p["volume"], p["broker_tag"], p["strategy_name"],
+    )
     aseq_at = rt.link.aseq_head()
     pull = getattr(rt, "pull", None)
     if pull is not None:
@@ -406,6 +422,10 @@ def m_place_order(rt, p):
 def m_cancel_order(rt, p):
     aseq_at = rt.link.aseq_head()
     accepted = bool(rt.backend.cancel(p["broker_account_id"], p["account_type"], p["broker_order_id"]))
+    _log_call(
+        rt, logging.INFO, "cancel_order acc=%s account_type=%s order_id=%s cancel_key=%s accepted=%s",
+        _mask_account(p["broker_account_id"]), p["account_type"], p["broker_order_id"], p["cancel_key"], accepted,
+    )
     out = {"accepted": accepted, "aseq_at": aseq_at}
     if not accepted and rt.config.cancel_precheck == "on_fail" and rt.backend.has_api("can_cancel_order"):
         try:
@@ -772,6 +792,16 @@ def m_subscribe_quote(rt, p):
     out = {"subscribed": subscribed, "already": already, "aseq_at": aseq_at}
     if failed:
         out["failed"] = failed
+        _log_call(
+            rt, logging.WARNING, "subscribe_quote period=%s subscribed=%d already=%d failed=%d first_failed=%s",
+            period, len(subscribed), len(already), len(failed),
+            ",".join("%s:%s" % (s, failed[s]) for s in list(failed)[:_LOG_LIST_MAX]),
+        )
+    elif subscribed:
+        _log_call(
+            rt, logging.INFO, "subscribe_quote period=%s subscribed=%d already=%d",
+            period, len(subscribed), len(already),
+        )
     return out
 
 
@@ -796,6 +826,7 @@ def m_unsubscribe_quote(rt, p):
     if unsubscribed:
         rt.link.drop_quote_lo(unsubscribed)
         _clear_quote_fingerprints(rt, unsubscribed)
+        _log_call(rt, logging.INFO, "unsubscribe_quote unsubscribed=%d", len(unsubscribed))
     return {"unsubscribed": unsubscribed, "aseq_at": aseq_at}
 
 
@@ -871,6 +902,7 @@ def m_subscribe_whole_quote(rt, p):
         except Exception:
             rt.log.debug("unsubscribe whole quote failed", exc_info=True)
     if not codes:
+        _log_call(rt, logging.INFO, "subscribe_whole_quote released=%s", old_sub is not None)
         return {"sub_id": None, "released": old_sub is not None, "aseq_at": aseq_at}
 
     if replace:
@@ -888,6 +920,11 @@ def m_subscribe_whole_quote(rt, p):
                 rt.whole_quote_codes = norm_codes
         if not committed:
             _release_uncommitted_quote(rt, sub_id)
+    if replace or filter_changed:
+        _log_call(
+            rt, logging.INFO, "subscribe_whole_quote codes=%d:%s sub_id=%s filter=%s",
+            len(codes), ",".join(codes[:_LOG_LIST_MAX]), rt.whole_quote_sub_id, "all" if filt is None else len(filt),
+        )
     return {"sub_id": rt.whole_quote_sub_id, "aseq_at": aseq_at}
 
 
@@ -1469,6 +1506,10 @@ def m_download_history_data(rt, p):
         p["start_date"],
         p.get("end_date", ""),
         client_job_id=p.get("client_job_id"),
+    )
+    _log_call(
+        rt, logging.INFO, "download_history_data job_id=%s symbols=%d period=%s range=%s-%s deduped=%s",
+        res.get("job_id"), len(p["symbols"]), p["period"], p["start_date"], p.get("end_date", ""), res.get("deduped"),
     )
     res["aseq_at"] = aseq_at
     return res
