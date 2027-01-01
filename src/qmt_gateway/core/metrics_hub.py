@@ -14,9 +14,10 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import hashlib
 import hmac
+import json
 import logging
 import re
 from typing import Final, Literal, cast, get_args
@@ -27,10 +28,13 @@ from qmt_gateway.clock import Clock
 from qmt_gateway.config import MetricsConfig
 from qmt_gateway.constants import E_INVALID_PARAM, E_NOT_FOUND
 from qmt_gateway.core.alerts import AlertRecord, AlertSink
+from qmt_gateway.core.metrics_history import MAX_RANGE_S, STEPS_S, HistoryQuery, HistoryView, align, invalid
+from qmt_gateway.core.metrics_persist import DaySpan, MetricsPersistence
 from qmt_gateway.core.metrics_summary import build_summary
 from qmt_gateway.core.order_watch import AttentionView
 from qmt_gateway.domain.accounts import AccountRef
 from qmt_gateway.errors import GatewayError
+from qmt_gateway.storage.metrics_store import KIND_COUNTER, KIND_GAUGE, KIND_HISTOGRAM, DayTotals
 from qmt_gateway.telemetry import (
     COUNT_SLOT,
     HISTOGRAM_SLOTS,
@@ -62,7 +66,7 @@ _VIEW_CACHE_US: Final = 1_000_000
 _ZERO_HISTOGRAM: Final = (0,) * HISTOGRAM_SLOTS
 
 # Batch flags. Any of the last three means the interval cannot be trusted to match its events exactly.
-EDGE: Final = 1  # first batch after start, shorter than a minute
+EDGE: Final = 1  # first batch after start or last before stop, shorter than a minute
 LATE_CUT: Final = 2
 MULTI_MINUTE: Final = 4
 CLOCK_STEP: Final = 8
@@ -130,7 +134,7 @@ class WindowView(msgspec.Struct, frozen=True):
 
 
 class StoreView(msgspec.Struct, frozen=True):
-    """State of the metrics database. There is none yet: history starts with this process."""
+    """State of the metrics database; ``reason`` tells why it is ``disabled``."""
 
     state: str
     reason: str | None
@@ -228,6 +232,7 @@ class MetricsHub:
         on_batch: Callable[[Batch], None] | None = None,
         agents: Iterable[str] = (),
     ) -> None:
+        """``on_batch`` receives every minute batch until ``attach_store`` takes its place."""
         self.registry = Registry(enabled=config.enabled)
         self.account_keys: dict[str, str] = {}  # account alias -> label value; set once the database is open
         self.attention_source: Callable[[], AttentionView] | None = None
@@ -260,6 +265,52 @@ class MetricsHub:
         self._day_base = totals
         self._day_from_us = now_us
         self._day_late_cut = False
+        # Recorded today by earlier processes; known once the database has been read, and empty for later days.
+        self._store: MetricsPersistence | None = None
+        self._earlier: DayTotals | None = None
+        self._earlier_values: list[tuple[str, int, dict[str, str], int, int]] = []
+        self._recovering = False
+
+    # ---- database
+
+    def attach_store(self, store: MetricsPersistence) -> None:
+        self._store = store
+        self._on_batch = store.submit
+
+    def start(self) -> None:
+        """Open the database in the background (needs the running event loop)."""
+        if self._store is None or self._store.state == "disabled" or not self.registry.enabled:
+            return
+        self._recovering = True
+        self._store.start(DaySpan(self._day, self._day_start_us(self._day), self._day_start_us(self._day, 1)))
+
+    async def stop(self) -> None:
+        """Hand over the unfinished minute and close the database."""
+        if self._store is None:
+            return
+        now_us = self._clock.now_us()
+        if self.registry.enabled:
+            self._cut_if_due(now_us)
+            self.registry.guard = None
+            if now_us > self._batch_start_us:
+                self._close_batch(now_us, EDGE if now_us - self._batch_start_us < _MINUTE_US else 0)
+        await self._store.stop()
+
+    def on_recovered(self, day: date, totals: DayTotals | None) -> None:
+        if day != self._day or not self._recovering:
+            return  # midnight has passed meanwhile: these are yesterday's numbers
+        self._recovering = False
+        self._earlier = totals
+        if totals is not None:
+            self._earlier_values = [
+                (name, kind, json.loads(labels), slot, value) for name, kind, labels, slot, value in totals.values
+            ]
+            self._view_cache.clear()
+
+    def retention_cutoff(self) -> tuple[date, int]:
+        """Today, and the local midnight before which batches have expired."""
+        today = self._local_date(self._clock.now_us())
+        return today, self._day_start_us(today, -self._config.store.retention_days)
 
     def watch_alerts(self, alerts: AlertSink) -> None:
         """Count every alert. Codes also come from Agents, so only a bounded number of plausible ones gets a label."""
@@ -293,6 +344,8 @@ class MetricsHub:
             self._take_snapshot(mono_us)
         if self._summary_to is not None:
             self._log_summary(self._summary_to)
+        if self._store is not None:
+            self._store.tick()
 
     def _log_summary(self, end: tuple[int, Totals]) -> None:
         self._summary_to = None
@@ -405,13 +458,14 @@ class MetricsHub:
         self._day = day
         self._day_base = totals
         self._day_late_cut = late
+        self._earlier, self._earlier_values, self._recovering = None, [], False
 
     # ---- windows
 
     def window_view(self, window: Window = "5m") -> WindowView:
         """Current values of one window, over all origins and sorted by name and label values.
 
-        ``1m``/``5m``/``15m`` only know this process. So does ``day``, whose earlier part is then missing.
+        ``1m``/``5m``/``15m`` only know this process. ``day`` includes earlier processes of the same trading database.
         """
         now_us = self._clock.now_us()
         if self.registry.enabled:
@@ -420,15 +474,28 @@ class MetricsHub:
         latest = self._ring[-1].gauges
         peaks: dict[GaugeKey, int] | None = None
         reasons: list[str] = []
+        counters: dict[SeriesKey, int]
+        histograms: dict[SeriesKey, tuple[int, ...]]
         if window == "day":
             base = self._day_base
             window_us = max(0, now_us - self._day_start_us(self._day))
-            covered_us = min(window_us, max(0, now_us - self._day_from_us))
-            reasons.append("no_store")
+            earlier = self._earlier
+            covered_us = max(0, now_us - self._day_from_us) + (earlier.covered_us if earlier is not None else 0)
+            covered_us = min(window_us, covered_us)
+            if self._recovering:
+                reasons.append("recovering")
+            elif self._store is None or self._store.state == "disabled":
+                reasons.append("no_store")
             if covered_us < window_us:
                 reasons.append("downtime")
+            if earlier is not None and earlier.lost_batches:
+                reasons.append("lost_batches")
+            if earlier is not None and earlier.inexact:
+                reasons.append("incomplete_batches")
             if self._day_late_cut:
                 reasons.append("late_cut")
+            if earlier is not None and earlier.other_epoch:
+                reasons.append("epoch_changed")
         else:
             window_us = _WINDOW_US[window]
             oldest_us = self._mono_us() - window_us
@@ -442,6 +509,10 @@ class MetricsHub:
                 if s.mono_us >= oldest_us:
                     for key, value in s.gauges.items():
                         peaks[key] = max(value, peaks.get(key, value))
+        counters = dict(_counter_deltas(now, base))
+        histograms = dict(_histogram_deltas(now, base))
+        if window == "day":
+            self._add_earlier(counters, histograms)
         window_ms = window_us // 1000
         covered_ms = covered_us // 1000
         return WindowView(
@@ -452,14 +523,77 @@ class MetricsHub:
             partial=bool(reasons),
             partial_reasons=reasons,
             counters=[
-                CounterView(key[0], self.registry.labels_of(key), now.counters[key], delta)
-                for key, delta in sorted(_counter_deltas(now, base))
+                CounterView(key[0], self.registry.labels_of(key), now.counters.get(key, 0), delta)
+                for key, delta in sorted(counters.items())
             ],
             gauges=[
                 GaugeView(name, dict(labels), value, None if peaks is None else peaks.get((name, labels), value))
                 for (name, labels), value in sorted(latest.items())
             ],
-            histograms=[self._histogram_view(key, cell) for key, cell in sorted(_histogram_deltas(now, base))],
+            histograms=[self._histogram_view(key, cell) for key, cell in sorted(histograms.items())],
+        )
+
+    def _add_earlier(self, counters: dict[SeriesKey, int], histograms: dict[SeriesKey, tuple[int, ...]]) -> None:
+        cells: dict[SeriesKey, list[int]] = {}
+        for name, kind, labels, slot, value in self._earlier_values:
+            known = self.registry.describe(name)
+            if known is None or known[0] is not (kind == KIND_HISTOGRAM) or set(known[1]) != set(labels):
+                continue  # not recorded by this version
+            key = (name, tuple(labels[label] for label in known[1]))
+            if kind == KIND_COUNTER:
+                counters[key] = counters.get(key, 0) + value
+                continue
+            cell = cells.setdefault(key, list(histograms.get(key, _ZERO_HISTOGRAM)))
+            cell[slot] += value
+            if slot < N_BUCKETS:
+                cell[COUNT_SLOT] += value
+        histograms.update((key, tuple(cell)) for key, cell in cells.items())
+
+    async def metrics_history(
+        self,
+        *,
+        name: str,
+        from_s: int,
+        to_s: int,
+        step: str = "5m",
+        epoch: str | None = None,
+        origin: str = "real",
+        filters: Mapping[str, str] | None = None,
+        group_by: Iterable[str] | None = None,
+    ) -> HistoryView:
+        """Body of ``GET /api/v1/metrics/history``."""
+        if not self.registry.enabled or self._store is None:
+            raise GatewayError(E_NOT_FOUND, "metrics are disabled")
+        step_s = STEPS_S.get(step)
+        if step_s is None:
+            raise invalid("step", "invalid step")
+        if origin not in get_args(OriginFilter):
+            raise invalid("origin", "invalid origin")
+        if not 0 <= from_s < to_s <= 1 << 40:
+            raise invalid("from", "from must be before to")
+        if to_s - from_s > MAX_RANGE_S:
+            raise invalid("from", "the range is longer than 90 days")
+        known: tuple[int, tuple[str, ...]] | None = None
+        if (metric := self.registry.describe(name)) is not None:
+            known = (KIND_HISTOGRAM if metric[0] else KIND_COUNTER), metric[1]
+        elif gauge := next((labels for n, labels in self._ring[-1].gauges if n == name), None):
+            known = KIND_GAUGE, tuple(label for label, _value in gauge)
+        offset = datetime.fromtimestamp(self._clock.now_us() // 1_000_000, tz=self._clock.tz).utcoffset()
+        tz_offset_s = int(offset.total_seconds()) if offset is not None else 0
+        lo, hi = align(from_s, to_s, step_s, tz_offset_s)
+        return await self._store.history(
+            HistoryQuery(
+                name=name,
+                from_s=lo,
+                to_s=hi,
+                step_s=step_s,
+                tz_offset_s=tz_offset_s,
+                epoch=epoch,
+                origin=origin,
+                filters=dict(filters or {}),
+                group_by=None if group_by is None else tuple(dict.fromkeys(group_by)),
+                known=known,
+            )
         )
 
     def metrics_view(
@@ -477,14 +611,14 @@ class MetricsHub:
                 raise GatewayError(E_INVALID_PARAM, f"invalid {name}", data={"field": name})
         server_us = self._clock.now_us()
         if only is not None:
-            return AttentionOnlyView(server_us, self.started_us, None, self._attention(), self._store_view())
+            return AttentionOnlyView(server_us, self.started_us, self._boot_id, self._attention(), self._store_view())
         flt = cast(OriginFilter, origin)
         view = self._cached_window(cast(Window, window), flt)
         shared = self.registry.shared_names() | {g.name for g in view.gauges if "origin" not in g.labels}
         return MetricsView(
             server_us=server_us,
             started_us=self.started_us,
-            boot_id=None,
+            boot_id=self._boot_id,
             window=view.window,
             window_ms=view.window_ms,
             covered_ms=view.covered_ms,
@@ -522,9 +656,27 @@ class MetricsHub:
             raise RuntimeError("no attention source")
         return self.attention_source()
 
+    @property
+    def _boot_id(self) -> int | None:
+        return self._store.boot_id if self._store is not None else None
+
     def _store_view(self) -> StoreView:
-        store = self._config.store
-        return StoreView("disabled", None, None, 0, 0, 0, 0, None, None, store.max_bytes, store.retention_days)
+        cfg, store = self._config.store, self._store
+        if store is None:
+            return StoreView("disabled", None, None, 0, 0, 0, 0, None, None, cfg.max_bytes, cfg.retention_days)
+        return StoreView(
+            state="disabled" if store.state == "opening" else store.state,
+            reason=store.reason,
+            last_ok_us=store.last_ok_us,
+            pending=store.pending,
+            dropped_batches=store.counts["dropped"],
+            failed_batches=store.counts["failed"],
+            skipped_batches=store.counts["skipped"],
+            oldest_us=store.oldest_us,
+            live_bytes=store.live_bytes,
+            max_bytes=cfg.max_bytes,
+            retention_days=cfg.retention_days,
+        )
 
     def _histogram_view(self, key: SeriesKey, cell: tuple[int, ...]) -> HistogramView:
         buckets = list(cell[:N_BUCKETS])
@@ -549,6 +701,7 @@ class MetricsHub:
     def _local_date(self, us: int) -> date:
         return datetime.fromtimestamp(us // 1_000_000, tz=self._clock.tz).date()
 
-    def _day_start_us(self, day: date) -> int:
+    def _day_start_us(self, day: date, offset_days: int = 0) -> int:
+        day += timedelta(days=offset_days)
         midnight = datetime(day.year, day.month, day.day, tzinfo=self._clock.tz)
         return int(midnight.timestamp()) * 1_000_000

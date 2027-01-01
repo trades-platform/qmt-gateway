@@ -316,5 +316,10 @@ class Registry:
         """Counters and histograms without an origin: real traffic and probes cannot be told apart in them."""
         return {name for name, metric in self._metrics.items() if "origin" not in metric.labels}
 
+    def describe(self, name: str) -> tuple[bool, tuple[str, ...]] | None:
+        """(is a histogram, label names) of a registered counter or histogram."""
+        metric = self._metrics.get(name)
+        return None if metric is None else (isinstance(metric, Histogram), metric.labels)
+
     def labels_of(self, key: SeriesKey) -> dict[str, str]:
         return dict(zip(self._metrics[key[0]].labels, key[1]))

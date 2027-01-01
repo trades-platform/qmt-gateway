@@ -39,7 +39,7 @@ log = logging.getLogger("qmt_gateway.core.backup")
 RESTORE_CONFIRM_PHRASE = "RESTORE-OK"
 DEFAULT_BACKUP_RETAIN = 30
 _TERMINAL_ORDER_STATES = ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")
-_BACKUP_FILENAME_RE = re.compile(
+BACKUP_FILENAME_RE = re.compile(
     r"^qgw-backup-(?P<ident>[0-9a-f]{12})-[A-Za-z0-9_-]+-v\d+(?:-raw)?-\d+-[0-9a-f]{8}\.db$"
 )
 
@@ -178,7 +178,7 @@ def _prune_old_backups(backup_dir: Path, retain: int, *, db_ident: str, source_d
     for p in backup_dir.iterdir():
         if p.is_symlink() or not p.is_file():
             continue
-        m = _BACKUP_FILENAME_RE.fullmatch(p.name)
+        m = BACKUP_FILENAME_RE.fullmatch(p.name)
         if m is None or m.group("ident") != db_ident:
             continue
         if canonical_db_path(p) == src_real:

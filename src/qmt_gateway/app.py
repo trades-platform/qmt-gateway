@@ -27,13 +27,14 @@ from qmt_gateway.core.account_cache import AccountCache
 from qmt_gateway.core.agent_manager import AgentManager
 from qmt_gateway.core.alerts import AlertSink
 from qmt_gateway.core.allocation import AllocationEngine
-from qmt_gateway.core.backup import create_locked_backup, default_backup_dir
+from qmt_gateway.core.backup import BACKUP_FILENAME_RE, create_locked_backup, default_backup_dir
 from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.cancel_jobs import CancelJobExecutor
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.exchange_calendar import ExchangeCalendar, hkex_fetcher, szse_fetcher
 from qmt_gateway.core.instrument_names import InstrumentNames
 from qmt_gateway.core.metrics_hub import MetricsHub, safe_account_keys
+from qmt_gateway.core.metrics_persist import MetricsPersistence
 from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.oms import OMS
 from qmt_gateway.core.ops_journal import OpsJournal
@@ -63,8 +64,10 @@ from qmt_gateway.redaction import (
     set_process_pinned_redaction_secrets,
 )
 from qmt_gateway.storage.db import Database, DbLifecycleLock, acquire_db_lifecycle_lock, canonical_db_path
+from qmt_gateway.storage.metrics_store import MetricsStore, StoreSettings, default_path
 from qmt_gateway.storage.migrate import migrate
 from qmt_gateway.storage.repos import GatewayRepo
+from qmt_gateway.telemetry import BUCKETS_US
 from qmt_gateway.transport.limits import ConnectionLimiter
 from qmt_gateway.transport.registry import create_server
 from qmt_gateway.transport.spi import ServerTransport, TransportOptions
@@ -280,6 +283,7 @@ class GatewayApp:
                 auth_fail_delay_range=auth_fail_delay_range,
                 telemetry=registry,
             )
+            self.metrics.attach_store(self._metrics_persistence())
             self.metrics.account_keys = safe_account_keys(self.router.all_accounts(), self.db_uuid)
             self.oms = OMS(
                 config,
@@ -515,6 +519,42 @@ class GatewayApp:
         self._log_handler: logging.Handler | None = None
         self._log_file_handler: logging.Handler | None = None
         self._log_redaction: LogRedactionInstall | None = None
+
+    def _metrics_persistence(self) -> MetricsPersistence:
+        """History of the gateway's metrics in a file of its own, next to the trading database by default."""
+        cfg, hub = self.config.metrics.store, self.metrics
+        main = None if str(self.db.path) == ":memory:" else canonical_db_path(self.db.path)
+        store: MetricsStore | None = None
+        reason: str | None = None
+        if not cfg.enabled:
+            reason = "config"
+        elif main is None and not cfg.path:
+            reason = "memory_main"
+        else:
+            offset = self.clock.now_dt().utcoffset()
+            store = MetricsStore(
+                StoreSettings(
+                    path=Path(cfg.path) if cfg.path or main is None else default_path(main),
+                    main_path=main,
+                    backup_dir=None if main is None else default_backup_dir(main, self.config.database.backup_dir),
+                    reserved_name=BACKUP_FILENAME_RE,
+                    db_uuid=self.db_uuid,
+                    started_us=hub.started_us,
+                    tz_offset_min=int(offset.total_seconds()) // 60 if offset is not None else 0,
+                    buckets_us=BUCKETS_US,
+                    max_bytes=cfg.max_bytes,
+                    min_free_bytes=cfg.min_free_bytes,
+                    resume_free_bytes=cfg.resume_free_bytes,
+                )
+            )
+        return MetricsPersistence(
+            store,
+            hub.registry,
+            clock=self.clock,
+            retention_cutoff=hub.retention_cutoff,
+            on_recovered=hub.on_recovered,
+            reason=reason,
+        )
 
     def _upgrade_synchronous(self, _old: ConfigGeneration | None, gen: ConfigGeneration) -> None:
         has_managed = any(
@@ -775,6 +815,7 @@ class GatewayApp:
             raise
 
         self._running = True
+        self.metrics.start()
         set_windows_anti_sleep(True)
         if run_ticker:
             self._ticker_task = asyncio.get_running_loop().create_task(self._ticker_loop(), name="qgw-ticker")
@@ -879,6 +920,11 @@ class GatewayApp:
                 log.exception("error stopping transport server %s", srv.bound_address)
                 errors.append(f"server_stop:{srv.bound_address}:{type(exc).__name__}")
         self.servers.clear()
+
+        try:
+            await self.metrics.stop()
+        except Exception:  # its loss says nothing about a clean stop of trading
+            log.exception("error stopping the metrics history")
 
         try:
             self.db.checkpoint("PASSIVE")

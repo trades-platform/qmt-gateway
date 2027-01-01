@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import socket
 from types import SimpleNamespace
@@ -22,6 +23,7 @@ from tests.web.conftest import (  # noqa: E402
     WEB_TOKEN,
     WorkbenchEnv,
     make_web_gw_cfg,
+    wait_until,
 )
 from tests.unit.test_state_machine import _order  # noqa: E402
 from qmt_gateway.constants import E_QMT_REJECTED  # noqa: E402
@@ -138,10 +140,48 @@ async def test_metrics_endpoint_separates_real_calls_from_probes(wb_env: Workben
     assert (few["p50"], many["p50"], many["p95"], many["p99"]) == (None, 1000, 1000, None)
     assert len(many["buckets"]) == 18 and sum(many["buckets"]) == many["n"] == 20
     assert (body["window_ms"], body["covered_ms"] + body["uncovered_ms"]) == (60_000, 60_000)
-    assert body["partial_reasons"] == ["warming_up"] and body["store"]["state"] == "disabled"
+    assert body["partial_reasons"] == ["warming_up"]
 
     only = (await c.get("/api/v1/metrics?only=attention", headers=hdr)).json()
     assert set(only) == {"schema", "server_us", "started_us", "boot_id", "attention", "store"}
+
+
+async def test_metrics_history_endpoint(wb_env: WorkbenchEnv) -> None:
+    c, hdr, hub = wb_env.client, wb_env.auth_headers, wb_env.svc.telemetry
+    url = "/api/v1/metrics/history"
+    assert (await c.get(f"{url}?name=alert_total&from=0&to=60")).status_code == 401
+    await wait_until(lambda: wb_env.svc.metrics_view().store.reason is None)
+    hub.registry.counter("t_hist", ("agent", "origin"), {"agent": {"a", "b"}}).inc("a", "strategy", n=3)
+    hub.registry.counter("t_hist", ("agent", "origin"), {"agent": {"a", "b"}}).inc("b", "diag", n=4)
+    await asyncio.sleep(0.01)
+    hub._close_batch(wb_env.svc.now_us(), 0)
+    await wait_until(lambda: wb_env.svc.metrics_view().store.last_ok_us is not None)
+
+    now = wb_env.svc.now_us() // 1_000_000
+    rng = f"from={now - 600}&to={now + 60}"
+    r = await c.get(f"{url}?name=t_hist&{rng}&step=1m", headers=hdr)
+    body = r.json()
+    assert r.status_code == 200 and body["available"] is True and body["kind"] == "counter"
+    assert (body["from"], body["to"]) == (body["t"][0], body["t"][-1] + 60)
+    assert len(body["t"]) == len(body["quality"]) == len(body["covered_ms"]) == len(body["series"][0]["delta"])
+    assert [(s["labels"], s["total"]) for s in body["series"]] == [({"agent": "a", "origin": "strategy"}, {"delta": 3})]
+    merged = (await c.get(f"{url}?name=t_hist&{rng}&origin=all&group_by=", headers=hdr)).json()
+    assert [(s["labels"], s["total"]) for s in merged["series"]] == [({}, {"delta": 7})]
+    only_b = (await c.get(f"{url}?name=t_hist&{rng}&origin=all&l.agent=b", headers=hdr)).json()
+    assert [s["total"]["delta"] for s in only_b["series"]] == [4]
+
+    for query, status, code in (
+        (f"name=t_hist&from={now}&to={now}", 422, "E_INVALID_PARAM"),
+        (f"name=t_hist&from=x&to={now}", 422, "E_INVALID_PARAM"),
+        (f"name=t_hist&{rng}&step=2m", 422, "E_INVALID_PARAM"),
+        (f"name=t_hist&{rng}&l.nope=1", 422, "E_INVALID_PARAM"),
+        (f"name=t_hist&from={now - 91 * 86400}&to={now}", 422, "E_INVALID_PARAM"),
+        (f"name=t_hist&from={now - 86400 * 3}&to={now}&step=1m", 413, "E_PAYLOAD_TOO_LARGE"),
+        (f"name=nothing&{rng}", 404, "E_NOT_FOUND"),
+        (f"name=t_hist&{rng}&epoch=0123456789abcdef", 404, "E_NOT_FOUND"),
+    ):
+        r = await c.get(f"{url}?{query}", headers=hdr)
+        assert (r.status_code, r.json()["error"]["code"]) == (status, code), query
 
 
 async def test_web_09_static_spa_fallback_traversal_and_unbuilt_hint(

@@ -74,6 +74,7 @@ from qmt_gateway.core.event_bus import (
     StoredEvent,
     StreamMarker,
 )
+from qmt_gateway.core.metrics_history import HistoryView
 from qmt_gateway.core.metrics_hub import AttentionOnlyView, MetricsView
 from qmt_gateway.core.metrics_hub import MetricsHub as MetricsHub
 from qmt_gateway.core.oms import CancelAllResult, CancelResult, OrderQuery, PlaceOrderResult, TradeQuery
@@ -4358,3 +4359,27 @@ class GatewayService:
         """Live metrics of one window (``origin``: real | diag | all), or with ``only="attention"`` just the orders
         that need attention now."""
         return self._app.metrics.metrics_view(window, origin, only)
+
+    async def metrics_history(
+        self,
+        *,
+        name: str,
+        from_s: int,
+        to_s: int,
+        step: str = "5m",
+        epoch: str | None = None,
+        origin: str = "real",
+        filters: Mapping[str, str] | None = None,
+        group_by: Iterable[str] | None = None,
+    ) -> HistoryView:
+        """Stored values of one metric over ``[from_s, to_s)`` (UTC seconds), for one generation of the database."""
+        return await self._app.metrics.metrics_history(
+            name=name,
+            from_s=from_s,
+            to_s=to_s,
+            step=step,
+            epoch=epoch,
+            origin=origin,
+            filters=filters,
+            group_by=group_by,
+        )
