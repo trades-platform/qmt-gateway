@@ -38,7 +38,7 @@ from qmt_gateway.core.calendar import TradingCalendar
 from qmt_gateway.core.credit_snapshot import CreditReadSnapshot
 from qmt_gateway.core.event_bus import EventBus
 from qmt_gateway.core.oms import OMS, broker_order_digest
-from qmt_gateway.core.order_metrics import rpc_origin
+from qmt_gateway.core.order_metrics import order_origin, rpc_origin
 from qmt_gateway.core.quotes import QuoteHub
 from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.domain.accounts import AccountRef, AccountRouter
@@ -128,6 +128,8 @@ class Reconciler:
         self._last_grace_mono: dict[str, float] = {}
         self._last_grace_miss_us: dict[int, int] = {}
         self._deferred_stuck_alerted: set[int] = set()
+        self._unknown_alerted: set[int] = set()  # orders whose current UNKNOWN state has been reported
+        self._was_timeout_reported: Callable[[int], bool] = lambda _uid: False
         self._last_eod_day: str | None = None
         self._pending_eod_passed_alert_day: str | None = None
         self._last_rollover_day: str = self._clock.trading_day()
@@ -159,6 +161,10 @@ class Reconciler:
         self.strategy_registry = strategy_registry
         self.calendar = calendar
 
+    def bind_timeout_reported(self, was_reported: Callable[[int], bool]) -> None:
+        """Whether an order was the subject of an ``ORDER_UNCONFIRMED_TIMEOUT`` alert before."""
+        self._was_timeout_reported = was_reported
+
     def _eod_cutoff_us(self, day_dt: date) -> int:
         hh, mm = divmod(self._eod_minutes, 60)
         cutoff = datetime(day_dt.year, day_dt.month, day_dt.day, hh, mm, 0, tzinfo=self._clock.tz)
@@ -166,6 +172,8 @@ class Reconciler:
 
     def load_from_db(self) -> None:
         self._query_seq = self.repo.max_obs_qseq()
+        # Reported by the process in which they became UNKNOWN.
+        self._unknown_alerted = {o.order_uid for o in self.oms.open_orders() if o.state is OrderState.UNKNOWN}
         dt = self._clock.now_dt()
         today = dt.strftime("%Y%m%d")
         now_mins = dt.hour * 60 + dt.minute
@@ -776,19 +784,34 @@ class Reconciler:
                     n.recon_flag = "NOT_FOUND"
                     n.version = fresh.version + 1
                     self.oms._commit_order_change(uow, fresh, n, emit_update=True)
-                    uid = n.order_uid
-                    uow.after_commit_io(
-                        partial(
-                            self.alerts.emit,
-                            "ORDER_UNKNOWN",
-                            level="ERROR",
-                            msg=f"order {uid} not found at broker after grace period -> UNKNOWN",
-                            data={"order_uid": uid, "account_id": acct.account_id},
-                        )
-                    )
+                    uow.after_commit_io(partial(self._alert_unknown, n.order_uid))
                 else:
                     self.oms._commit_order_change(uow, fresh, n, emit_update=False)
                 uow.after_commit_state(partial(self._last_grace_miss_us.__setitem__, fresh.order_uid, now_us))
+
+    def _alert_unknown(self, order_uid: int) -> None:
+        """Runs after the commit: the same transaction may have moved the order on, e.g. to EXPIRED at end of day."""
+        o = self.oms.orders.get(order_uid)
+        if o is None or o.state is not OrderState.UNKNOWN or order_uid in self._unknown_alerted:
+            return
+        self._unknown_alerted.add(order_uid)
+        age_ms, _inherited = self.oms.metrics.age_ms(o)
+        self.alerts.emit(
+            "ORDER_UNKNOWN",
+            level="ERROR",
+            msg=f"order {order_uid} not found at broker after grace period -> UNKNOWN",
+            data={
+                "order_uid": order_uid,
+                "account_id": o.account_id,
+                "agent_id": o.agent_id,
+                "strategy_id": o.strategy_id,
+                "origin": order_origin(o.strategy_id),
+                "age_ms": age_ms,
+                "was_timeout_reported": self._was_timeout_reported(order_uid),
+            },
+            notify=True,  # every order counts: the notifier's 5-minute limit per code would hide the second one
+            dedupe_key=f"ORDER_UNKNOWN:{order_uid}",
+        )
 
     def _flag_missing_known(self, uow: UnitOfWork, acct: AccountRef, raw_orders: list[BrokerOrderDTO]) -> None:
         seen_sysids: set[tuple[str, str]] = set()
@@ -1270,7 +1293,10 @@ class Reconciler:
         now_us = self._clock.now_us()
         stuck_us = max(30_000, self.config.recon.grace_ms) * 1000
         active_deferred: set[int] = set()
+        unknown: set[int] = set()
         for o in self.oms.open_orders():
+            if o.state is OrderState.UNKNOWN:
+                unknown.add(o.order_uid)
             if o.cancel_state is CancelState.DEFERRED:
                 active_deferred.add(o.order_uid)
                 if (
@@ -1287,6 +1313,7 @@ class Reconciler:
                         data={"order_uid": o.order_uid, "account_id": o.account_id},
                     )
         self._deferred_stuck_alerted &= active_deferred
+        self._unknown_alerted &= unknown  # one that becomes UNKNOWN again is reported again
 
         # Idle WAL PASSIVE checkpoint every 60s
         if (now_m - self._last_checkpoint_mono) >= 60.0:

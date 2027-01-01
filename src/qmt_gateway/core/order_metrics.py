@@ -136,6 +136,20 @@ class OrderMetrics:
     def _account(self, order: Order) -> str:
         return self._account_keys.get(order.account_id, "")
 
+    def age_ms(self, order: Order) -> tuple[int, bool]:
+        """(time since dispatch, whether an earlier process dispatched it); only the latter needs the wall clock."""
+        mark = self.place_marks.get(order.order_uid)
+        if mark is not None:
+            return max(0, round((self._clock.mono() - mark.mono) * 1000)), False
+        since_us = order.sent_us if order.sent_us is not None else order.created_us
+        return max(0, (self._clock.now_us() - since_us) // 1000), True
+
+    def has_broker_evidence(self, order: Order) -> bool:
+        """Whether the broker has reported this order at all, be it without an order id."""
+        return (
+            order.broker_order_id is not None or order.broker_status is not None or order.order_uid in self.broker_seen
+        )
+
     def _elapsed_us(self, since_mono: float) -> int:
         return round((self._clock.mono() - since_mono) * 1_000_000)
 

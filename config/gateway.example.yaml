@@ -107,6 +107,8 @@ logging: {dir: /var/log/qgw, level: INFO, json: true}   # strategy_log_root 缺�
 #     max_bytes: 536870912                 # 文件大小硬上限；调到小于现有文件会停写，不会删除数据
 #     min_free_bytes: 2147483648           # 磁盘剩余空间低于此值时暂停写入
 #     resume_free_bytes: 3221225472        # 高于此值后恢复
+#   alerts:
+#     unconfirmed_timeout_s: 10            # 订单多久没有任何柜台回报即告警（秒），0 = 关闭；缺省不小于下单 RPC 超时 + 2
 northbound:                                # 北向（策略接入）；省略本段或 listeners: [] 即不启用
   # gateway_id: "qgw-1"                    # 缺省 "qgw-" + node_id；^[A-Za-z0-9_.-]{1,64}$
   listeners:

@@ -13,7 +13,7 @@ import msgspec
 import pytest
 
 from qmt_gateway.clock import FakeClock
-from qmt_gateway.config import load_config_text
+from qmt_gateway.config import AlertsConfig, AlertWebhookConfig, load_config_text
 from qmt_gateway.constants import (
     E_IDEMPOTENCY_CONFLICT,
     E_NOT_DELIVERED,
@@ -25,8 +25,10 @@ from qmt_gateway.constants import (
     MSG_RPC_RESP,
 )
 from qmt_gateway.core.account_cache import broker_account_to_domain, broker_debt_to_domain
+from qmt_gateway.core.alerts import AlertRecord
 from qmt_gateway.core.caller import CallerContext
 from qmt_gateway.core.metrics_hub import safe_account_keys
+from qmt_gateway.core.notify import OpsNotifier
 from qmt_gateway.core.order_watch import AttentionView
 from qmt_gateway.core.risk import ZERO_CONTRIB, RiskContrib, order_risk_contrib
 from qmt_gateway.domain.accounts import AccountRef
@@ -743,6 +745,9 @@ class _MetricsEnv:
         self.ctx = CallerContext.internal("metrics")
         self.acct = self.app.router.get("htsc_stock_01")
         self.seq = 0
+        self.raised: list[AlertRecord] = []
+        self.seen_alerts = 0
+        self.app.alerts.add_hook(self.raised.append)
 
     async def place(self, cid: str, strategy: str = "s1") -> Any:
         res = await self.svc.place_order(
@@ -779,6 +784,29 @@ class _MetricsEnv:
             self.app.oms.ingest_order(
                 uow, self.acct, dto, ObsKey(1, self.seq, 0), source, recon_trigger=trigger
             )
+
+    def lose(self, order: Any, *, end_of_day: bool = False) -> None:
+        """The last query after the grace period finds nothing; optionally the same commit then ends the day."""
+        oms, recon, now_us = self.app.oms, self.app.reconciler, self.clock.now_us()
+        old = oms.orders[order.order_uid]
+        new = old.evolve()
+        new.recon_flag, new.grace_misses, new.grace_deadline_us = "GRACE", 99, now_us
+        new.grace_enter_gen, new.grace_enter_aseq = 0, 0
+        new.version = old.version + 1
+        with UnitOfWork(self.app.db) as uow:
+            oms._commit_order_change(uow, old, new)
+        link = self.app.agents.current_link("htsc-01")
+        with UnitOfWork(self.app.db) as uow:
+            recon._advance_grace(uow, self.acct, None, link, ObsKey(1, 10_000, 0), trigger="grace")
+            if end_of_day:
+                lost = oms.reload_in_uow(uow, order.order_uid)
+                assert lost is not None and lost.state is OrderState.UNKNOWN
+                recon._expire_order_eod(uow, lost, now_us)
+
+    def alerts(self, code: str) -> list[AlertRecord]:
+        """Alerts since the last call."""
+        new, self.seen_alerts = self.raised[self.seen_alerts :], len(self.raised)
+        return [r for r in new if r.code == code]
 
     def trade(self, remark: str | None, trade_id: str, sysid: str) -> BrokerTradeDTO:
         return BrokerTradeDTO(
@@ -1013,6 +1041,175 @@ async def test_attention_tells_unconfirmed_orders_from_accepted_ones_and_follows
         assert ("orders_unresolved", "unknown", "strategy") not in {
             (n, *(v for _k, v in labels)) for n, labels in hub.registry.collect()
         }
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_every_order_with_an_unknown_outcome_is_pushed_once(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "unknown.db")
+    oms, recon = env.app.oms, env.app.reconciler
+    sent: list[int] = []
+    notifier = OpsNotifier(
+        AlertsConfig(webhooks=(AlertWebhookConfig(type="generic", url="http://127.0.0.1/x", min_level="CRITICAL"),)),
+        env.app.alerts,
+        clock=env.clock,
+        post_fn=lambda _url, payload, _timeout: sent.append(payload["data"]["order_uid"]),
+    )
+    try:
+        first, second, expired, late = [await env.place(f"c{i}") for i in range(4)]
+        env.clock.advance(3)
+        env.lose(first)
+        env.lose(second)
+        env.lose(expired, end_of_day=True)
+        assert oms.orders.get(expired.order_uid) is None or oms.orders[expired.order_uid].is_terminal
+        one, two = env.alerts("ORDER_UNKNOWN")
+        assert (one.level, one.data) == (
+            "ERROR",
+            {
+                "order_uid": first.order_uid,
+                "account_id": "htsc_stock_01",
+                "agent_id": "htsc-01",
+                "strategy_id": "s1",
+                "origin": "strategy",
+                "age_ms": 3_000,
+                "was_timeout_reported": False,
+            },
+        )
+        assert two.data["order_uid"] == second.order_uid
+        await _wait_until(lambda: len(sent) == 2)
+        assert sent == [first.order_uid, second.order_uid]
+
+        # Known again and lost again is news; merely still being unknown is not, nor is it after a restart.
+        recon.tick()
+        recon._alert_unknown(second.order_uid)
+        env.report(first, 50, sysid="")
+        assert oms.orders[first.order_uid].state is not OrderState.UNKNOWN
+        recon.tick()
+        env.lose(first)
+        assert [r.data["order_uid"] for r in env.alerts("ORDER_UNKNOWN")] == [first.order_uid]
+        recon._unknown_alerted.clear()
+        recon.load_from_db()
+        recon._alert_unknown(second.order_uid)
+        assert env.alerts("ORDER_UNKNOWN") == []
+
+        env.clock.advance(7)
+        env.app.order_watch.tick()
+        env.lose(late)
+        assert [r.data["was_timeout_reported"] for r in env.alerts("ORDER_UNKNOWN")] == [True]
+    finally:
+        notifier.close()
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_unconfirmed_orders_alert_once_then_grow_and_close_by_what_became_of_them(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "unconfirmed.db")
+
+    def scan(advance_s: float = 0.0) -> list[AlertRecord]:
+        env.clock.advance(advance_s)
+        env.app.order_watch.tick()
+        return env.alerts("ORDER_UNCONFIRMED_TIMEOUT")
+
+    def brief(recs: list[AlertRecord]) -> list[tuple[Any, ...]]:
+        return [(r.level, r.data["state"], r.data["origin"], r.data["count"], r.data["added"]) for r in recs]
+
+    try:
+        a, auction, probe = await env.place("a"), await env.place("auction"), await env.place("p", strategy="wb_probe")
+        env.report(auction, 48, sysid="0")  # known to the broker, which has not numbered it yet
+        assert scan(9.9) == []
+        opened = scan(1)
+        assert sorted(brief(opened)) == [("ERROR", "opened", "diag", 1, 1), ("ERROR", "opened", "strategy", 1, 1)]
+        (rec,) = [r for r in opened if r.data["origin"] == "strategy"]
+        assert rec.notify and rec.dedupe_key == "ORDER_UNCONFIRMED_TIMEOUT:htsc_stock_01:strategy"
+        assert rec.data == {
+            "state": "opened",
+            "account_id": "htsc_stock_01",
+            "agent_id": "htsc-01",
+            "origin": "strategy",
+            "count": 1,
+            "added": 1,
+            "oldest_age_ms": 10_900,
+            "threshold_ms": 10_000,
+            "inherited": 0,
+            "pending_sysid": 1,
+            "order_uids": [a.order_uid],
+        }
+
+        # Later ones are saved up for a minute; one that is settled by then only counts at the end.
+        b, c, settled = [await env.place(x) for x in ("b", "c", "settled")]
+        assert scan(20) == []
+        env.report(settled, 50)
+        assert scan(39) == []
+        (grown,) = scan(1)
+        assert brief([grown]) == [("ERROR", "grown", "strategy", 3, 2)]
+        assert grown.data["order_uids"] == [b.order_uid, c.order_uid, a.order_uid]
+        assert scan(120) == []
+
+        # A failing scan is no all-clear.
+        open_orders, env.app.order_watch._open_orders = env.app.order_watch._open_orders, lambda: 1 / 0  # type: ignore
+        assert scan(1) == []
+        env.app.order_watch._open_orders = open_orders
+
+        env.report(probe, 50)
+        env.report(a, 50)
+        env.report(b, 48, sysid="0")
+        (resolved,) = scan(1)
+        assert brief([resolved]) == [("INFO", "resolved", "diag", 0, 0)]
+        env.report(c, 54)
+        (resolved,) = scan(1)
+        assert brief([resolved]) == [("INFO", "resolved", "strategy", 0, 0)]
+        assert [resolved.data[k] for k in ("confirmed", "terminal", "escalated")] == [3, 1, 0]
+
+        # An order that ends up unknown is no recovery, even if the others did recover.
+        lost, fine = await env.place("lost"), await env.place("fine")
+        assert brief(scan(11)) == [("ERROR", "opened", "strategy", 2, 2)]
+        env.lose(lost)
+        assert scan(1) == []
+        env.report(fine, 50)
+        (closed,) = scan(1)
+        assert brief([closed]) == [("ERROR", "escalated", "strategy", 0, 0)]
+        assert [closed.data[k] for k in ("confirmed", "terminal", "escalated")] == [1, 0, 1]
+        assert closed.data["order_uids"] == [lost.order_uid]
+        assert env.app.order_watch.attention().unknown.groups[0].escalated_from_timeout == 1
+
+        env.app.order_watch._threshold_ms = 0
+        await env.place("off")
+        assert scan(600) == []
+    finally:
+        cli.close()
+        await env.svc.stop()
+
+
+async def test_orders_of_an_earlier_process_alert_only_after_the_broker_was_asked(tmp_path: Path) -> None:
+    env, cli = await _metrics_env(tmp_path / "inherited.db")
+    asked: set[str] = set()
+    env.app.order_watch._is_reconciled = asked.__contains__
+
+    def scan(advance_s: float) -> list[AlertRecord]:
+        env.clock.advance(advance_s)
+        env.app.order_watch.tick()
+        return env.alerts("ORDER_UNCONFIRMED_TIMEOUT")
+
+    try:
+        order = await env.place("c1")
+        env.app.oms.metrics.place_marks.clear()
+        for known in (True, False):  # the query answers in time, or no Agent is there to be asked
+            old = env.app.oms.orders[order.order_uid]
+            new = old.evolve()
+            new.sent_us = env.clock.now_us() - 300_000_000
+            new.version = old.version + 1
+            with UnitOfWork(env.app.db) as uow:
+                env.app.oms._commit_order_change(uow, old, new)
+            watch = env.app.order_watch
+            watch._started_mono, watch._overdue, watch._episodes = env.clock.mono(), set(), {}
+            asked.clear()
+            assert scan(1) == []
+            if known:
+                asked.add("htsc_stock_01")
+            (rec,) = scan(1 if known else 9)
+            assert (rec.data["state"], rec.data["inherited"]) == ("opened", 1)
+            assert rec.data["oldest_age_ms"] == (302_000 if known else 310_000)
     finally:
         cli.close()
         await env.svc.stop()
