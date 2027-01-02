@@ -2,7 +2,7 @@
 
 import { useCallback, useState, type ReactNode } from "react";
 
-import type { PerfGroup, StrategiesPerformanceResp } from "../../api/strategies";
+import type { PerfExcludedView, PerfGroup, StrategiesPerformanceResp } from "../../api/strategies";
 import { useAnnotate } from "../../lib/symbolNames";
 import { Popover } from "../../ui/Popover";
 
@@ -36,44 +36,66 @@ function Section({ title, lines }: { title: string; lines: readonly (string | fa
   );
 }
 
+/** 浮层的内容；来自组合面板或历史回看。 */
+export interface NotesSource {
+  /** 单个策略不写名单和「按当前名单回看」 */
+  single: boolean;
+  /** 实际参与计算的策略数 */
+  included: number;
+  excluded: readonly PerfExcludedView[];
+  /** 不统计的策略和原因 */
+  untracked: readonly { sid: string; reason: string | null }[];
+  /** 各项金额没有计入的策略 */
+  amounts: readonly { label: string; sids: readonly string[] }[];
+  mixed: boolean;
+  flags: ReadonlySet<string>;
+  flowDays: number;
+  /** 未运行、也没有分账的策略数 */
+  noLedger: number;
+}
+
+export function groupNotes(g: PerfGroup, data: StrategiesPerformanceResp): NotesSource {
+  const sides = g.perf.by_basis ? BASES.map((b) => g.perf.by_basis![b]) : [g.perf];
+  const pnlOf = new Map(data.items.map((i) => [i.sid, i.pnl]));
+  return {
+    single: false,
+    included: new Set(sides.flatMap((p) => p.coverage?.sids ?? [])).size,
+    excluded: g.excluded,
+    untracked: g.untracked_sids.map((sid) => ({ sid, reason: pnlOf.get(sid)?.reasons[0] ?? null })),
+    amounts: [
+      { label: "今日", sids: g.pnl.today_excluded_sids },
+      { label: "累计", sids: g.pnl.total_excluded_sids },
+    ],
+    mixed: g.perf.by_basis !== null,
+    flags: flagsOf(g.perf),
+    flowDays: Math.max(0, ...sides.map((p) => p.rates?.window.flow_days ?? 0)),
+    noLedger: data.not_running_with_capital.untracked_sids.length,
+  };
+}
+
 interface NotesProps {
-  group: PerfGroup;
-  data: StrategiesPerformanceResp;
+  source: NotesSource;
   nameOf: (sid: string) => string;
 }
 
-function NotesBody({ group: g, data, nameOf }: NotesProps): ReactNode {
-  const pnlOf = new Map(data.items.map((i) => [i.sid, i.pnl]));
-  const mixed = g.perf.by_basis !== null;
-  const annotate = useAnnotate([...g.excluded.map((x) => x.sid), ...g.untracked_sids].map(nameOf));
+function NotesBody({ source: s, nameOf }: NotesProps): ReactNode {
+  const annotate = useAnnotate([...s.excluded, ...s.untracked].map((x) => nameOf(x.sid)));
   const names = (sids: readonly string[]): string => annotate(sids.map(nameOf).join("、"));
-
-  const left = new Set(g.excluded.map((x) => x.sid));
-  const amounts = (["today", "total"] as const).map((m) => [m, g.pnl[`${m}_excluded_sids`]] as const);
-  const differs = amounts.some(([, sids]) => sids.length !== left.size || sids.some((sid) => !left.has(sid)));
-
-  const flags = flagsOf(g.perf);
-  const sides = mixed ? BASES.map((b) => g.perf.by_basis![b].rates) : [g.perf.rates];
-  const parts = mixed ? BASES.map((b) => g.perf.by_basis![b].coverage) : [g.perf.coverage];
-  const included = new Set(parts.flatMap((c) => c?.sids ?? [])).size;
-  const flowDays = Math.max(0, ...sides.map((r) => r?.window.flow_days ?? 0));
-  const noLedger = data.not_running_with_capital.untracked_sids.length;
-
+  const left = new Set(s.excluded.map((x) => x.sid));
+  const differs = s.amounts.some(({ sids }) => sids.length !== left.size || sids.some((sid) => !left.has(sid)));
   return (
     <div className="perf-notes">
       <Section
         title="名单"
         lines={[
-          `参与 ${included} 个策略。`,
-          ...g.excluded.map(
+          !s.single && `参与 ${s.included} 个策略。`,
+          ...s.excluded.map(
             (x) =>
-              `缺数未计入：${names([x.sid])}${mixed ? `（${BASIS_NAME[x.basis]}账户）` : ""}，${reasonCodeText(x.reason)}。`,
+              `缺数未计入：${names([x.sid])}${s.mixed ? `（${BASIS_NAME[x.basis]}账户）` : ""}，${reasonCodeText(x.reason)}。`,
           ),
-          ...g.untracked_sids.map(
-            (sid) => `不统计：${names([sid])}，${reasonCodeText(pnlOf.get(sid)?.reasons[0] ?? null)}。`,
-          ),
-          mixed && "同时用两种账户的策略在两行里都算，所以两行的策略数之和可能大于总数。",
-          noLedger > 0 && `${noLedger} 个未运行策略没有分账，不知道是否有资金。`,
+          ...s.untracked.map((x) => `不统计：${names([x.sid])}${x.reason ? `，${reasonCodeText(x.reason)}` : ""}。`),
+          !s.single && s.mixed && "同时用两种账户的策略在两行里都算，所以两行的策略数之和可能大于总数。",
+          s.noLedger > 0 && `${s.noLedger} 个未运行策略没有分账，不知道是否有资金。`,
         ]}
       />
       <Section
@@ -81,10 +103,7 @@ function NotesBody({ group: g, data, nameOf }: NotesProps): ReactNode {
         lines={
           differs
             ? [
-                ...amounts.map(
-                  ([m, sids]) =>
-                    sids.length > 0 && `${m === "today" ? "今日" : "累计"}金额未计入：${names(sids)}。`,
-                ),
+                ...s.amounts.map(({ label, sids }) => sids.length > 0 && `${label}金额未计入：${names(sids)}。`),
                 "金额按指标逐项排除缺数的策略，比率把缺数的策略整个排除。",
               ]
             : []
@@ -93,8 +112,8 @@ function NotesBody({ group: g, data, nameOf }: NotesProps): ReactNode {
       <Section
         title="本次结果"
         lines={[
-          ...FLAG_TEXT.map(([flag, text]) => flags.has(flag) && text),
-          flags.has("flow_timing_assumed") && flowDays > 0 && `所选区间含 ${flowDays} 个资金进出日。`,
+          ...FLAG_TEXT.map(([flag, text]) => s.flags.has(flag) && text),
+          s.flags.has("flow_timing_assumed") && s.flowDays > 0 && `所选区间含 ${s.flowDays} 个资金进出日。`,
         ]}
       />
       <Section
@@ -103,7 +122,7 @@ function NotesBody({ group: g, data, nameOf }: NotesProps): ReactNode {
           "收益率按日连乘。当天转入的钱按开盘前到账算，转出的钱按收盘后离开算。",
           "资金在不同时间多少不同，所以收益金额和收益率可能一正一负，这是正确结果。",
           "回撤按每日收盘计算，不含盘中最低点。",
-          "组合按当前名单回看，不是历史上每天实际在运行的策略。",
+          !s.single && "组合按当前名单回看，不是历史上每天实际在运行的策略。",
           "两融按买入额度计算，不是净资产收益率，未扣融资利息。",
         ]}
       />
@@ -111,7 +130,7 @@ function NotesBody({ group: g, data, nameOf }: NotesProps): ReactNode {
   );
 }
 
-export function PerfNotes(props: NotesProps): ReactNode {
+export function PerfNotes({ align, ...props }: NotesProps & { align?: "left" | "right" }): ReactNode {
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
   return (
@@ -125,7 +144,7 @@ export function PerfNotes(props: NotesProps): ReactNode {
       >
         口径与覆盖
       </button>
-      <Popover open={open} onClose={close} ariaLabel="口径与覆盖">
+      <Popover open={open} onClose={close} align={align} ariaLabel="口径与覆盖">
         <NotesBody {...props} />
       </Popover>
     </>

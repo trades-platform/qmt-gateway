@@ -66,7 +66,7 @@ export function reasonText(it: StrategyPnlView): string {
 }
 
 /** 不统计收益的策略返回原因，其余返回 null。 */
-export function untrackedText(it: StrategyPnlView): { short: string; long: string } | null {
+export function untrackedText(it: { status: string; reasons: readonly string[] }): { short: string; long: string } | null {
   if (it.status !== "not_tracked") return null;
   if (it.reasons.includes("paper")) return { short: "模拟盘暂不统计", long: "模拟盘暂不统计收益。" };
   if (it.reasons.includes("observe")) return { short: "—", long: "观察模式不下单，没有收益。" };

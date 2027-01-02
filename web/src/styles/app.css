@@ -3756,6 +3756,68 @@ details.b10-section > summary ~ * {
   }
 }
 
+/* ---------- 历史回看 ---------- */
+.ret-summary > .perf-block {
+  flex-grow: 1;
+}
+/* 「估」固定留位，数字始终对齐 */
+.est {
+  display: inline-block;
+  width: 14px;
+  text-align: right;
+  color: var(--fg2);
+  font:
+    10px/1 -apple-system,
+    "Noto Sans CJK SC",
+    sans-serif;
+}
+.ret-table {
+  min-width: 860px;
+}
+.ret-table .b10-num {
+  width: 1%;
+}
+.ret-table :is(th, td):first-child {
+  padding-left: 12px;
+  white-space: nowrap;
+}
+.ret-table :is(th, td):last-child {
+  padding-left: 20px;
+}
+.ret-table th.est-slot {
+  padding-right: 22px;
+}
+/* 面板标题已经写了，这里只给读屏 */
+.ret-caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+/* 只改底色，不设 color：今日数字照常红绿 */
+.ret-live > td {
+  background: var(--bg);
+}
+.ret-chart {
+  height: clamp(260px, 44vh, 420px);
+}
+.ret-breaks {
+  max-height: 200px;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow-y: auto;
+}
+.ret-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px;
+  color: var(--fg2);
+  font-size: 12px;
+}
+
 /* ---------- 共享账户分账：页签、成员台账与各页签内容 ---------- */
 .alloc-notice {
   display: flex;

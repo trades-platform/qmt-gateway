@@ -7,7 +7,7 @@ import { allocationsApi, type AccountAllocationsResp, type AllocPositionView } f
 import { ApiHttpError, api, setToken } from "../../../api/client";
 import * as strategies from "../../../api/strategies";
 import type {
-  PnlDailyRowView,
+  HistoryResp,
   StrategiesPerformanceResp,
   StrategyConfigDetailResp,
   StrategyOrderView,
@@ -20,15 +20,30 @@ import type {
 import { NAV } from "../../../nav";
 import { ShellContext, type ShellState } from "../../../shell/context";
 import { mountDom, type MountedDom } from "../../../test/dom";
-import { basisPerf, cashPerf, mixedPerf, notTrackedPerf, perfGroup, perfItem, perfRates, perfResp, pnlView } from "../../../test/perf";
+import {
+  basisPerf,
+  cashPerf,
+  historyBucket,
+  historyResp,
+  mixedPerf,
+  notTrackedPerf,
+  perfGroup,
+  perfItem,
+  perfRates,
+  perfResp,
+  perfWindow,
+  pnlView,
+} from "../../../test/perf";
 
-import { dailyPoints, monthlyPnl, partialMonthStart, rangeStart, sumPnl, type PnlPoint } from "./pnlSeries";
+import type { ReturnsChartProps } from "../returns/ReturnsChart";
+
+import { rangeStart } from "./pnlSeries";
 import { STRATEGY_TABS } from "./tabs";
 
 // 测试环境没有 canvas，只检查传给图表的数据
-vi.mock("./PnlChart", () => ({
-  PnlChart: ({ points }: { points: PnlPoint[] }) => (
-    <div className="chart-stub">{points.map((p) => `${p.day}:${p.cum_e4}`).join(" ")}</div>
+vi.mock("../returns/ReturnsChart", () => ({
+  ReturnsChart: ({ buckets, cum }: ReturnsChartProps) => (
+    <div className="chart-stub">{buckets.map((b, i) => `${b.key}:${cum[i]}`).join(" ")}</div>
   ),
 }));
 
@@ -78,21 +93,6 @@ function pnlOf(over: Partial<StrategyPnlView>): StrategyPnlView {
 const performanceOf = (over: Partial<StrategyPnlView>, perf = cashPerf()): StrategiesPerformanceResp =>
   perfResp([perfItem(pnlOf(over), perf)]);
 
-function dailyRow(trading_day: string, pnl_e4: number | null, cum_pnl_e4: number | null): PnlDailyRowView {
-  return {
-    trading_day,
-    pnl_e4,
-    cum_pnl_e4,
-    equity_e4: 0,
-    cash_e4: 0,
-    mv_e4: 0,
-    inflow_e4: 0,
-    outflow_e4: 0,
-    quality: pnl_e4 === null ? null : "OK",
-    finalized: true,
-  };
-}
-
 function dailyResp(
   summary: Partial<StrategyPnlView> = {},
   over: Partial<StrategyPnlDailyResp> = {},
@@ -103,11 +103,7 @@ function dailyResp(
     from: "20261116",
     to: "20261227",
     summary: pnlOf(summary),
-    rows: [
-      dailyRow("20261127", 10_000, 10_000),
-      dailyRow("20261130", 20_000, 30_000),
-      dailyRow("20261224", -40_000, 30_000),
-    ],
+    rows: [],
     rows_truncated: false,
     flows: [],
     flows_truncated: false,
@@ -688,42 +684,20 @@ describe("策略列表与详情页路由", () => {
     expect(dom!.button("暂停并全部撤单").disabled).toBe(true);
   });
 
-  it("收益序列补上未收盘的今日；合计不受中间缺数影响，首尾缺数才不给数", () => {
-    // 12-25 尚无日终行：今日 +1.00，累计 4.00
-    const points = dailyPoints(dailyResp());
-    expect(points.map((p) => [p.day, p.pnl_e4, p.cum_e4, p.live])).toEqual([
-      ["20261127", 10_000, 10_000, false],
-      ["20261130", 20_000, 30_000, false],
-      ["20261224", -40_000, 30_000, false],
-      ["20261225", 10_000, 40_000, true],
-    ]);
-    // 当日已有日终行，或今日算不出时，都不再追加
-    expect(dailyPoints(dailyResp({ as_of_day: "20261224" }))).toHaveLength(3);
-    expect(dailyPoints(dailyResp({ today_e4: null }))).toHaveLength(3);
-
-    expect(monthlyPnl(points).map((m) => [m.month, m.pnl_e4, m.days])).toEqual([
-      ["202612", -30_000, 2],
-      ["202611", 30_000, 2],
-    ]);
-    const gap = [dailyRow("20261223", 5, 105), dailyRow("20261224", null, null)];
-    expect(sumPnl(dailyPoints(dailyResp({}, { rows: gap })))).toMatchObject({ pnl_e4: 39_900, days: 3, missing: 1 });
-    expect(sumPnl(dailyPoints(dailyResp({ today_e4: null }, { rows: gap }))).pnl_e4).toBeNull();
-    expect(sumPnl([]).pnl_e4).toBeNull();
-
-    expect(partialMonthStart(dailyResp())).toBe("20261116");
-    expect(partialMonthStart(dailyResp({ since_day: "20261120" }))).toBeNull();
+  it("时间范围按北京日期推算，含今天", () => {
     // 北京时间 2027-01-01 00:30，UTC 还在前一年
     const now = Date.UTC(2026, 11, 31, 16, 30);
-    expect(rangeStart("ytd", now)).toBe("20270101");
-    expect(rangeStart("30d", now)).toBe("20261203");
+    const starts = (["ytd", "30d", "1y", "all"] as const).map((r) => rangeStart(r, now));
+    expect(starts).toEqual(["20270101", "20261203", "20260102", "19900101"]);
   });
 
-  it("点列表的收益金额直达收益标签，显示曲线、分月、本金进出与口径，可换时间范围", async () => {
-    vi.spyOn(strategiesApi, "performance").mockResolvedValue(performanceOf({}));
+  it("点列表的收益金额直达收益标签，显示曲线、明细和本金进出；范围与下钻同时作用于两个接口，不丢标签", async () => {
+    const perf = performanceOf({ ex_rights_symbols: ["600000.SH"] });
+    vi.spyOn(strategiesApi, "performance").mockResolvedValue({ ...perf, window: "all" });
     const flow = { account_id: "acc_a", trading_day: "20261127", ts_us: 1, request_id: "r1", note: null };
     const daily = vi.spyOn(strategiesApi, "pnlDaily").mockResolvedValue(
       dailyResp(
-        { basis: "credit_limit", ex_rights_symbols: ["600000.SH"] },
+        { basis: "credit_limit" },
         {
           flows: [
             { ...flow, jid: 2, kind: "TRANSFER", symbol: "600000.SH", qty: -100, cash_e4: 0, price_e4: 105_000, amount_e4: -10_500_000, estimated: true },
@@ -733,56 +707,92 @@ describe("策略列表与详情页路由", () => {
         },
       ),
     );
+    const days = historyResp([
+      historyBucket("20261223", { pnl_e4: 30_000 }),
+      historyBucket("20261224", { pnl_e4: 20_000, inflow_e4: 50_000_000, outflow_e4: 10_500_000 }),
+    ]);
+    const history = vi
+      .spyOn(strategiesApi, "performanceHistory")
+      .mockImplementation(async (q) => (q.period === "day" ? days : historyResp([historyBucket("202611")], { period: "month" })));
+    const sent = (): (string | undefined)[][] => {
+      const [h, d] = [history.mock.lastCall![0], daily.mock.lastCall![1]!];
+      return [
+        [h.from, h.to],
+        [d.from, d.to],
+      ];
+    };
     const router = await open("/strategies", [strategy("s1")]);
-    await dom!.click(dom!.find("tbody td.b10-num a > div"));
+    await dom!.click(dom!.find(".strategy-table tbody td.b10-num a > div"));
     await settle();
     expect(router.state.location.pathname + router.state.location.search).toBe("/strategies/s1?tab=pnl");
     expect(activeTab()).toBe("收益");
+    expect(sent()).toEqual([["20260927", undefined], ["20260927", undefined]]);
     const text = (): string => dom!.host.textContent ?? "";
-    expect(dom!.find(".chart-stub").textContent).toContain("20261224:30000 20261225:40000");
+    expect(dom!.find(".chart-stub").textContent).toBe("20261223:30000 20261224:50000");
     expect(text()).toContain("疑似除权未录入：600000.SH");
     expect(text()).toContain("收益未扣除融资利息");
     const rows = [...dom!.host.querySelectorAll(".b10-table tbody tr")].map((r) =>
       [...r.querySelectorAll("td")].map((td) => td.textContent),
     );
     expect(rows).toEqual([
-      ["2026-12", "-3.00", "2", ""],
-      ["2026-11", "+3.00", "2", "仅含 11-16 起"],
+      ["2026-12-24", "+2.00", "+0.10%", "0.50%", "1.0200", "100.00", "+5,000.00-1,050.00", ""],
+      ["2026-12-23", "+3.00", "+0.10%", "0.50%", "1.0200", "100.00", "—", ""],
       ["2026-11-27", "持仓划出", "600000.SH", "-100", "10.50", "-1,050.00", "估算"],
       ["2026-11-27", "资金划入", "-", "-", "-", "+5,000.00", ""],
     ]);
 
-    await dom!.click(dom!.button("全部"));
+    await dom!.click([...dom!.find('[aria-label="时间范围"]').querySelectorAll("button")].at(-1)!);
     await settle();
-    expect(daily.mock.calls.map((c) => c[1]?.from).pop()).toBe("19900101");
+    expect(sent()).toEqual([["all", undefined], ["19900101", undefined]]);
+
+    await dom!.click(dom!.button("每月"));
+    await settle();
+    const before = history.mock.calls.length;
+    await dom!.click([...dom!.host.querySelectorAll("a")].find((a) => a.textContent === "2026-11")!);
+    await settle();
+    expect(history.mock.calls[before]![0]).toMatchObject({ period: "day", from: "20261101", to: "20261130" });
+    expect(sent()).toEqual([["20261101", "20261130"], ["20261101", "20261130"]]);
+    expect(router.state.location.search).toContain("tab=pnl");
+    expect(activeTab()).toBe("收益");
+    // 下钻可以后退，回到月表
+    await act(async () => router.navigate(-1));
+    await settle();
+    expect(router.state.location.search).toBe("?tab=pnl&range=all&period=month");
   });
 
-  it("收益标签在未启用分账、没有流水、历史未补齐和加载失败时给出说明，不画图", async () => {
-    const none = { today_e4: null, month_e4: null, year_e4: null, total_e4: null };
-    const cases: [StrategyPnlDailyResp, string][] = [
-      [dailyResp({ ...none, status: "not_tracked", reasons: ["not_shared"] }, { rows: [] }), "未启用共享分账"],
-      [dailyResp({ ...none, status: "not_tracked", reasons: ["paper"] }, { rows: [] }), "模拟盘暂不统计"],
-      [dailyResp({ since_day: null }, { rows: [] }), "还没有分账流水"],
+  it("收益标签在未启用分账、没有流水、历史未补齐和加载失败时给出说明，不画图；本金进出失败不影响回看", async () => {
+    const empty = { coverage: null, basis: null, basis_available: [], range: null, series_start: null };
+    const cases: [HistoryResp, string][] = [
+      [historyResp([], { ...empty, status: "not_tracked", reasons: ["not_shared"] }), "未启用共享分账"],
+      [historyResp([], { ...empty, status: "not_tracked", reasons: ["paper"] }), "模拟盘暂不统计"],
       [
-        dailyResp({ ...none, status: "unavailable", reasons: ["backfilling"] }, { rows: [dailyRow("20261224", null, null)] }),
-        "历史收盘价补算中",
+        historyResp([], {
+          status: "no_capital",
+          series_start: null,
+          range: perfWindow({ return_ppm: null, null_reason: "no_capital" }),
+        }),
+        "还没有分账流水",
       ],
+      [historyResp([], { ...empty, status: "unavailable", reasons: ["backfilling"] }), "历史收盘价补算中"],
     ];
-    const daily = vi.spyOn(strategiesApi, "pnlDaily");
+    vi.spyOn(strategiesApi, "pnlDaily").mockRejectedValue(new Error("audit down"));
+    const history = vi.spyOn(strategiesApi, "performanceHistory");
     for (const [resp, text] of cases) {
-      daily.mockResolvedValue(resp);
+      history.mockResolvedValue(resp);
       await open("/strategies/s1?tab=pnl", [strategy("s1")]);
       expect(dom!.host.textContent).toContain(text);
       expect(dom!.host.querySelector(".chart-stub"), text).toBeNull();
       expect(dom!.host.querySelector('a[href="/allocations"]') !== null, text).toBe(text === "未启用共享分账");
       await dom!.unmount();
     }
-    daily.mockRejectedValueOnce(new Error("down")).mockResolvedValue(dailyResp());
+    const two = historyResp([historyBucket("20261223"), historyBucket("20261224")]);
+    history.mockRejectedValueOnce(new Error("down")).mockResolvedValue(two);
     await open("/strategies/s1?tab=pnl", [strategy("s1")]);
-    expect(dom!.host.textContent).toContain("收益加载失败");
+    expect(dom!.host.textContent).toContain("历史收益加载失败");
     await dom!.click(dom!.button("重试"));
     await settle();
-    expect(dom!.host.textContent).not.toContain("收益加载失败");
+    expect(dom!.host.textContent).not.toContain("历史收益加载失败");
+    expect(dom!.host.textContent).toContain("本金进出加载失败");
     expect(dom!.host.querySelector(".chart-stub")).not.toBeNull();
   });
 

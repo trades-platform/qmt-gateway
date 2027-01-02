@@ -36,7 +36,8 @@ import {
   type PerfCell,
   type PerfSelection,
 } from "./perf";
-import { PerfNotes } from "./PerfNotes";
+import { Block, Fig, noteText } from "./PerfFigs";
+import { groupNotes, PerfNotes } from "./PerfNotes";
 import { reasonCodeText } from "./pnl";
 import { useStrategies } from "./strategiesContext";
 import { DEFAULT_STRATEGY_FILTER, offersSelection } from "./strategyFilter";
@@ -48,40 +49,6 @@ const GROUP_LABEL: Record<PerfSelection, string> = {
   all: "全部",
 };
 const TOO_MANY = "最多汇总 200 个策略，请缩小筛选范围";
-
-const noteText = (cell: PerfCell): string => cell.notes.map((n) => n.text).join(" · ");
-
-function Fig({ label, cell, className }: { label: string; cell: PerfCell; className?: string }): ReactNode {
-  return (
-    <div className={className} title={cell.title}>
-      <dt>{label}</dt>
-      <dd>
-        {cell.amount && <span className={`perf-val ${cell.amount.cls}`}>{cell.amount.text}</span>}
-        {cell.lines.map((l, i) =>
-          l.plain ? (
-            <div key={i} className="perf-sub">
-              {l.text}
-            </div>
-          ) : (
-            <span key={i} className={`perf-rate ${l.cls}`}>
-              {l.text}
-            </span>
-          ),
-        )}
-        {cell.notes.length > 0 && <div className="perf-sub">{noteText(cell)}</div>}
-      </dd>
-    </div>
-  );
-}
-
-function Block({ caption, className, children }: { caption: string; className?: string; children: ReactNode }): ReactNode {
-  return (
-    <section className={className ? `perf-block ${className}` : "perf-block"}>
-      <h3 className="perf-cap">{caption}</h3>
-      <dl className="perf-dl">{children}</dl>
-    </section>
-  );
-}
 
 const LOADING: PerfCell = { amount: { text: "加载中", cls: "muted" }, lines: [], notes: [] };
 
@@ -99,15 +66,15 @@ function Figures({ g, window, closedDate }: { g: PerfGroup | null; window: PerfW
         <Fig label="累计" cell={g ? groupCell(g, "total", closedDate) : LOADING} />
       </Block>
       <Block caption={`${windowLabel(window)}${toDay ? `，收盘至 ${fmtDate8(toDay)}` : ""}`}>
-        {window !== "all" && <Fig label="区间收益" cell={g ? windowCell(g.perf, closedDate) : LOADING} />}
-        <Fig label="最大回撤" cell={g ? maxDrawdownCell(g.perf, closedDate) : LOADING} />
-        <Fig label="当前回撤" cell={g ? currentDrawdownCell(g.perf, closedDate) : LOADING} className="dd-now" />
+        {window !== "all" && <Fig label="区间收益" cell={g ? windowCell(g.perf) : LOADING} />}
+        <Fig label="最大回撤" cell={g ? maxDrawdownCell(g.perf) : LOADING} />
+        <Fig label="当前回撤" cell={g ? currentDrawdownCell(g.perf) : LOADING} className="dd-now" />
       </Block>
       <Block caption="本金" className="capital">
         {capital ? (
           <Fig {...capital} />
         ) : (
-          <Fig label="净投入" cell={g ? missingCell(g.perf, closedDate) : LOADING} />
+          <Fig label="净投入" cell={g ? missingCell(g.perf) : LOADING} />
         )}
       </Block>
     </div>
@@ -164,9 +131,9 @@ function SideRow({
         <>
           <NumTd cell={rate("today")} />
           <NumTd cell={rate("total")} />
-          {showWindow && <NumTd cell={windowCell(p, closedDate)} />}
-          <NumTd cell={maxDrawdownCell(p, closedDate)} />
-          <NumTd cell={currentDrawdownCell(p, closedDate)} />
+          {showWindow && <NumTd cell={windowCell(p)} />}
+          <NumTd cell={maxDrawdownCell(p)} />
+          <NumTd cell={currentDrawdownCell(p)} />
           <NumTd cell={capital} />
         </>
       )}
@@ -375,7 +342,7 @@ export function PortfolioSummary(): ReactNode {
           {group && (
             <>
               <span>{memberText(group)}</span>
-              <PerfNotes group={group} data={data} nameOf={nameOf} />
+              <PerfNotes source={groupNotes(group, data)} nameOf={nameOf} />
             </>
           )}
           {idleText && (

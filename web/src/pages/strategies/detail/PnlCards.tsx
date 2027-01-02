@@ -61,7 +61,7 @@ export function PnlCards({ sid }: { sid: string }): ReactNode {
   const untracked = it ? untrackedText(it.pnl) : null;
   let empty: string | null = untracked?.long ?? null;
   if (!it) empty = failed ? "收益加载失败，将自动重试。" : data ? "暂无收益数据。" : "正在加载收益...";
-  const drawdown = it && data && empty === null ? drawdownCell(it.perf, data.closed_date) : null;
+  const drawdown = it && data && empty === null ? drawdownCell(it.perf) : null;
   // 有合计时只写合计；算不出时只写原因，混合口径写两种口径
   const drawdownTexts =
     drawdown?.amount && drawdown.amount.text !== "—" ? [drawdown.amount.text] : drawdown?.lines.map(lineText);

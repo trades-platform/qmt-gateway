@@ -18,7 +18,7 @@ import {
   type StrategiesPerformanceResp,
   type StrategyPerfView,
 } from "../../api/strategies";
-import { fmtE4, fmtPpm } from "../../lib/format";
+import { fmtE4, fmtE8, fmtPpm } from "../../lib/format";
 
 import { fmtPnlDay, pnlAmount, reasonCodeText, reasonText, type PnlState } from "./pnl";
 import type { StrategyFilterFacts } from "./strategyFilter";
@@ -153,18 +153,23 @@ export function filterFactsOf(data: StrategiesPerformanceResp | null): StrategyF
 /* ---------- 格式 ---------- */
 
 /** 收益率带正负号并着色；与 `pnlAmount` 同构，按显示精度判断颜色。 */
-function ratioText(v: number | null): { text: string; cls: string } {
+export function ratioText(v: number | null): { text: string; cls: string } {
   if (v === null || !Number.isSafeInteger(v)) return { text: "—", cls: "muted" };
   if (Math.abs(v) < 50) return { text: "0.00%", cls: "" };
   return v > 0 ? { text: `+${fmtPpm(v)}`, cls: "tone-up" } : { text: fmtPpm(v), cls: "tone-down" };
 }
 
+/** 净值，4 位小数。 */
+export function navText(v: number | null): string {
+  return v === null || !Number.isSafeInteger(v * 100) ? "—" : fmtE8(v * 100, 4);
+}
+
 /** 回撤是幅度，不带符号也不着色；极小的回撤要和「处于高点」区分开。 */
-function drawdownText(v: number): string {
+export function drawdownText(v: number): string {
   return v > 0 && v < 50 ? "<0.01%" : fmtPpm(v);
 }
 
-function sinceText(day: string, atClose: boolean, ref: string | null): string {
+export function sinceText(day: string, atClose: boolean, ref: string | null): string {
   return `自 ${fmtPnlDay(day, ref)} ${atClose ? "收盘起" : "起"}`;
 }
 
@@ -180,6 +185,12 @@ export const BASES: readonly PerfBasis[] = ["cash", "credit_limit"];
 const SIDE_LABEL: Record<PerfBasis, string> = { cash: "现金", credit_limit: "额度" };
 
 type Scope = Pick<BasisPerf | Perf, "rates" | "reasons">;
+
+/** 只用到收盘区间的部分；历史回看只有区间，没有今日和累计。 */
+export interface WindowScope {
+  rates: { window: PerfWindow } | null;
+  reasons: readonly string[];
+}
 
 export interface PerfLine {
   /** 混合口径时标明是哪一种 */
@@ -209,15 +220,13 @@ export interface PerfCell {
 
 const MAX_NOTES = 2;
 
-function returnPpm(r: PerfRates | null, metric: PerfMetric): number | null {
-  if (!r) return null;
-  return metric === "window" ? r.window.return_ppm : r[`return_${metric}_ppm`];
+function nullCode(p: Scope, metric: PerfMetric): string | null {
+  if (metric === "window") return windowNullCode(p);
+  return (p.rates ? p.rates.nulls[metric] : p.reasons[0]) ?? null;
 }
 
-function nullCode(p: Scope, metric: PerfMetric): string | null {
-  const r = p.rates;
-  if (!r) return p.reasons[0] ?? null;
-  return (metric === "window" ? r.window.null_reason : r.nulls[metric]) ?? null;
+function windowNullCode(p: WindowScope): string | null {
+  return (p.rates ? p.rates.window.null_reason : p.reasons[0]) ?? null;
 }
 
 /** 已收盘、但当日收盘价还没到。 */
@@ -238,27 +247,28 @@ const plainLine = (text: string, label: string | null = null): PerfLine => ({ la
 
 /** 收益率；算不出时是原因。 */
 export function returnLine(p: Scope, metric: PerfMetric, closedDate: string, label: string | null = null): PerfLine {
-  const v = returnPpm(p.rates, metric);
+  const v = (metric === "window" ? p.rates?.window.return_ppm : p.rates?.[`return_${metric}_ppm`]) ?? null;
   return v === null ? plainLine(nullText(p, metric, closedDate), label) : { label, ...ratioText(v), plain: false };
 }
 
 /** 「缺收盘价」要说明缺的是哪个数；「无资金」「计算中」这类不用。 */
 const ofFigure = (name: string, reason: string): string => (reason.startsWith("缺") ? `${name}${reason}` : reason);
 
-function rateNotes(r: PerfRates, metric: PerfMetric): PerfNote[] {
+function windowNotes(w: PerfWindow): PerfNote[] {
   const notes: PerfNote[] = [];
-  if (metric === "window") {
-    const w = r.window;
-    if (!w.end_anchored && w.to_day) notes.push(endNote(w.to_day));
-    if (w.return_ppm !== null && !w.start_anchored && w.effective_from) {
-      notes.push({ rank: 3, text: sinceText(w.effective_from, w.from_kind === "close", w.to_day) });
-    }
-  } else if (metric !== "today" && r.since_limited.includes(metric)) {
-    const day = r.since[metric];
-    const text = metric === "total" ? totalSinceText(r) : day && sinceText(day, false, r.as_of_day);
-    if (text) notes.push({ rank: 3, text, title: `收益率${text}：更早的数据不完整` });
+  if (!w.end_anchored && w.to_day) notes.push(endNote(w.to_day));
+  if (w.return_ppm !== null && !w.start_anchored && w.effective_from) {
+    notes.push({ rank: 3, text: sinceText(w.effective_from, w.from_kind === "close", w.to_day) });
   }
   return notes;
+}
+
+function rateNotes(r: PerfRates, metric: PerfMetric): PerfNote[] {
+  if (metric === "window") return windowNotes(r.window);
+  if (metric === "today" || !r.since_limited.includes(metric)) return [];
+  const day = r.since[metric];
+  const text = metric === "total" ? totalSinceText(r) : day && sinceText(day, false, r.as_of_day);
+  return text ? [{ rank: 3, text, title: `收益率${text}：更早的数据不完整` }] : [];
 }
 
 const endNote = (day: string): PerfNote => ({
@@ -276,31 +286,47 @@ interface AmountSource {
   missing?: readonly string[];
   estimated: boolean;
   /** 金额自己的起算日，与收益率的可以不同 */
-  since: { text: string; day: string } | null;
+  since: { day: string; text: string; title: string } | null;
   notes: PerfNote[];
 }
 
+interface RateSource {
+  ppm: number | null;
+  code: string | null;
+  line: PerfLine;
+  estimated: boolean;
+  since?: string;
+  notes: PerfNote[];
+}
+
+function toDateRate(p: Scope, metric: PnlMetric, closedDate: string): RateSource {
+  const r = p.rates;
+  return {
+    ppm: r?.[`return_${metric}_ppm`] ?? null,
+    code: nullCode(p, metric),
+    line: returnLine(p, metric, closedDate),
+    estimated: r?.estimated.includes(metric) ?? false,
+    since: r?.since[metric],
+    notes: r ? rateNotes(r, metric) : [],
+  };
+}
+
 /** 金额和收益率各自显示：一个算不出时不影响另一个，原因相同时只写一次。 */
-function buildCell(p: Scope, metric: PerfMetric, closedDate: string, src: AmountSource): PerfCell {
-  const ppm = returnPpm(p.rates, metric);
-  const line = returnLine(p, metric, closedDate);
-  const notes = [...src.notes, ...(p.rates ? rateNotes(p.rates, metric) : [])];
+function buildCell(rate: RateSource, src: AmountSource): PerfCell {
+  const { ppm, code } = rate;
+  const line = { ...rate.line };
+  const notes = [...src.notes, ...rate.notes];
 
   if (src.e4 === null) {
-    const code = nullCode(p, metric);
     if (ppm === null && code !== null && src.codes.includes(code)) line.text = src.reason;
     else notes.push({ rank: -1, text: ofFigure("金额", src.reason) });
   }
   if (ppm === null && line.text !== src.reason) line.text = ofFigure("收益率", line.text);
 
-  if (src.since && src.e4 !== null) {
-    const day = p.rates && metric !== "window" ? p.rates.since[metric] : undefined;
-    if (day !== src.since.day) notes.push({ rank: 3, text: src.since.text, title: `金额${src.since.text}` });
+  if (src.since && src.e4 !== null && rate.since !== src.since.day) {
+    notes.push({ rank: 3, text: src.since.text, title: src.since.title });
   }
-  const est = [
-    src.estimated && src.e4 !== null && "金额",
-    p.rates?.estimated.includes(metric) && ppm !== null && "收益率",
-  ].filter(Boolean);
+  const est = [src.estimated && src.e4 !== null && "金额", rate.estimated && ppm !== null && "收益率"].filter(Boolean);
   if (est.length > 0) {
     notes.push({ rank: 4, text: "估算", title: `部分价格不是最新行情或当日收盘价，${est.join("和")}为估算` });
   }
@@ -324,29 +350,39 @@ function settleNotes(notes: PerfNote[], extraTitle: (string | false | null)[] = 
   return { notes: sorted.slice(0, MAX_NOTES), title: title || undefined };
 }
 
-function windowAmount(p: Scope, closedDate: string): AmountSource {
+/** 一个口径在收盘区间内的金额和收益率。 */
+export function windowCell(p: WindowScope): PerfCell {
   const w = p.rates?.window;
+  const code = windowNullCode(p);
+  const ppm = w?.return_ppm ?? null;
   const from = w?.pnl_from;
-  return {
-    e4: w?.pnl_e4 ?? null,
-    reason: nullText(p, "window", closedDate),
-    codes: [nullCode(p, "window") ?? ""],
-    // 区间的估算标记不区分金额和收益率
-    estimated: w?.estimated ?? false,
-    since: w && from && !w.pnl_complete && from !== w.effective_from
-      ? { day: from, text: sinceText(from, false, w.to_day) }
-      : null,
-    notes: [],
-  };
-}
-
-/** 一个口径在窗口内的金额和收益率。 */
-export function windowCell(p: Scope, closedDate: string): PerfCell {
-  return buildCell(p, "window", closedDate, windowAmount(p, closedDate));
+  // 金额不受断链影响，起点可以比收益率早；没有收益率时，只在起点不完整时才写
+  const ownText = w && from && `金额${sinceText(from, false, w.to_day)}`;
+  const ownStart = w && from && from !== w.effective_from && (w.effective_from !== null || !w.pnl_complete);
+  return buildCell(
+    {
+      ppm,
+      code,
+      line: ppm === null ? plainLine(reasonCodeText(code)) : { label: null, ...ratioText(ppm), plain: false },
+      estimated: w?.estimated ?? false,
+      notes: w ? windowNotes(w) : [],
+    },
+    {
+      e4: w?.pnl_e4 ?? null,
+      reason: reasonCodeText(code),
+      codes: [code ?? ""],
+      // 区间的估算标记不区分金额和收益率
+      estimated: w?.estimated ?? false,
+      since: ownStart && ownText ? { day: from, text: ownText, title: ownText } : null,
+      notes: [],
+    },
+  );
 }
 
 function strategyAmount(it: StrategyPerfView, metric: PnlMetric): AmountSource {
   const { pnl } = it;
+  const limited =
+    pnl.since_limited.includes(metric) && pnl.since_day && sinceText(pnl.since_day, false, pnl.as_of_day);
   const exRights = metric === "today" && pnl.ex_rights_symbols.length > 0;
   return {
     e4: pnl[`${metric}_e4`],
@@ -354,10 +390,7 @@ function strategyAmount(it: StrategyPerfView, metric: PnlMetric): AmountSource {
     codes: pnl.reasons,
     missing: pnl.missing_symbols,
     estimated: pnl.estimated.includes(metric),
-    since:
-      pnl.since_limited.includes(metric) && pnl.since_day
-        ? { day: pnl.since_day, text: sinceText(pnl.since_day, false, pnl.as_of_day) }
-        : null,
+    since: limited ? { day: pnl.since_day!, text: limited, title: `金额${limited}` } : null,
     notes: exRights
       ? [
           {
@@ -382,11 +415,11 @@ function sideLines(
 }
 
 /** 混合口径的说明全部进悬停；窗口金额也在这里，两种口径不能相加。 */
-function sideTitles(sides: Record<PerfBasis, BasisPerf>, metric: PerfMetric, closedDate: string): (string | false)[] {
+function sideTitles(sides: Record<PerfBasis, BasisPerf>, metric: PerfMetric): (string | false)[] {
   return BASES.map((b) => {
     const cell =
       metric === "window"
-        ? windowCell(sides[b], closedDate)
+        ? windowCell(sides[b])
         : { amount: null, ...settleNotes(sides[b].rates ? rateNotes(sides[b].rates!, metric) : []) };
     const parts = [cell.amount && cell.amount.text !== "—" && `收益 ${cell.amount.text} 元`, cell.title].filter(Boolean);
     return parts.length > 0 && `${SIDE_LABEL[b]}：${parts.join("，")}`;
@@ -398,18 +431,20 @@ export function strategyCell(it: StrategyPerfView, metric: PerfMetric, closedDat
   const sides = it.perf.by_basis;
   const interest = (it.pnl.basis === "credit_limit" || it.pnl.basis === "mixed") && "两融账户未扣融资利息";
   if (!sides) {
-    const src = metric === "window" ? windowAmount(it.perf, closedDate) : strategyAmount(it, metric);
-    const cell = buildCell(it.perf, metric, closedDate, src);
+    const cell =
+      metric === "window"
+        ? windowCell(it.perf)
+        : buildCell(toDateRate(it.perf, metric, closedDate), strategyAmount(it, metric));
     return { ...cell, title: [cell.title, interest].filter(Boolean).join("；") || undefined };
   }
   const lines = sideLines(sides, (p, label) => returnLine(p, metric, closedDate, label));
-  const titles = [...sideTitles(sides, metric, closedDate), interest];
+  const titles = [...sideTitles(sides, metric), interest];
   if (metric === "window") return { amount: null, lines, ...settleNotes([], titles) };
 
   const src = strategyAmount(it, metric);
   const hidden = [
     ...src.notes,
-    ...(src.since ? [{ rank: 3, text: `金额${src.since.text}` }] : []),
+    ...(src.since ? [{ rank: 3, text: src.since.title }] : []),
     ...(src.estimated ? [{ rank: 4, text: "金额为估算" }] : []),
   ];
   const { title } = settleNotes(hidden, [missingTitle(src), ...titles]);
@@ -427,8 +462,8 @@ export function strategyCell(it: StrategyPerfView, metric: PerfMetric, closedDat
 }
 
 /** 收益率有值而回撤为空，只会是区间跨了缺价日。 */
-function noDrawdownText(p: Scope, closedDate: string): string {
-  return p.rates && p.rates.window.return_ppm !== null ? "跨缺价日，无法计算" : nullText(p, "window", closedDate);
+function noDrawdownText(p: WindowScope): string {
+  return p.rates && p.rates.window.return_ppm !== null ? "跨缺价日，无法计算" : reasonCodeText(windowNullCode(p));
 }
 
 const figureCell = (text: string, sub: string | null): PerfCell => ({
@@ -438,41 +473,41 @@ const figureCell = (text: string, sub: string | null): PerfCell => ({
 });
 
 /** 整条序列都没有时，收盘区间的每一项都只写原因。 */
-export function missingCell(p: Scope, closedDate: string): PerfCell {
-  return figureCell("—", nullText(p, "window", closedDate));
+export function missingCell(p: WindowScope): PerfCell {
+  return figureCell("—", reasonCodeText(windowNullCode(p)));
 }
 
 /** 最大回撤，下面写起止和不完整的范围。 */
-export function maxDrawdownCell(p: Scope, closedDate: string): PerfCell {
+export function maxDrawdownCell(p: WindowScope): PerfCell {
   const w = p.rates?.window;
-  if (!w || w.max_drawdown_ppm === null) return figureCell("—", noDrawdownText(p, closedDate));
+  if (!w || w.max_drawdown_ppm === null) return figureCell("—", noDrawdownText(p));
   const sub = [drawdownPeriod(w), ...drawdownNotes(w).map((n) => n.text)].filter(Boolean).join(" · ");
   return figureCell(drawdownText(w.max_drawdown_ppm), sub);
 }
 
 /** 当前回撤与最大回撤同一个峰；接口没有给出峰日，不能借用最大回撤的。 */
-export function currentDrawdownCell(p: Scope, closedDate: string): PerfCell {
+export function currentDrawdownCell(p: WindowScope): PerfCell {
   const v = p.rates?.window.current_drawdown_ppm ?? null;
-  if (v === null) return figureCell("—", noDrawdownText(p, closedDate));
+  if (v === null) return figureCell("—", noDrawdownText(p));
   return figureCell(drawdownText(v), v === 0 ? "处于高点" : null);
 }
 
 /** 策略行的回撤：第二行是当前回撤；混合口径时两种口径各一行。 */
-export function drawdownCell(perf: Perf, closedDate: string): PerfCell {
+export function drawdownCell(perf: Perf): PerfCell {
   if (perf.by_basis) {
     const lines = sideLines(perf.by_basis, (p, label) => {
       const max = p.rates?.window.max_drawdown_ppm ?? null;
       if (max !== null) return { label, text: drawdownText(max), cls: "", plain: false };
-      return plainLine(noDrawdownText(p, closedDate).replace("，无法计算", ""), label);
+      return plainLine(noDrawdownText(p).replace("，无法计算", ""), label);
     });
     const titles = BASES.map((b) => {
-      const sub = maxDrawdownCell(perf.by_basis![b], closedDate).lines[0];
+      const sub = maxDrawdownCell(perf.by_basis![b]).lines[0];
       return sub ? `${SIDE_LABEL[b]}：${sub.text}` : null;
     });
     return { amount: null, lines, ...settleNotes([], titles) };
   }
   const w = perf.rates?.window;
-  if (!w || w.max_drawdown_ppm === null) return maxDrawdownCell(perf, closedDate);
+  if (!w || w.max_drawdown_ppm === null) return maxDrawdownCell(perf);
   return {
     amount: { text: drawdownText(w.max_drawdown_ppm), cls: "" },
     lines: w.current_drawdown_ppm === null ? [] : [plainLine(`当前 ${drawdownText(w.current_drawdown_ppm)}`)],
@@ -512,7 +547,7 @@ export function groupCell(g: PerfGroup, metric: "today" | "total", closedDate: s
   }
   const since = metric === "total" && r && r.return_total_ppm !== null ? totalSinceText(r) : null;
   if (since && !r!.since_limited.includes("total")) notes.push({ rank: 3, text: since });
-  const cell = buildCell(g.perf, metric, closedDate, {
+  const cell = buildCell(toDateRate(g.perf, metric, closedDate), {
     e4: g.pnl[`${metric}_e4`],
     reason: excluded > 0 ? `${excluded} 个策略算不出金额` : reasonCodeText(g.perf.reasons[0] ?? null),
     codes: excluded > 0 ? [] : g.perf.reasons,

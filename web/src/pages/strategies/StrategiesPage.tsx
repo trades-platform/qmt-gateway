@@ -75,7 +75,7 @@ function PerfCells({ sid, it, perf }: { sid: string; it: StrategyPerfView | unde
         cell={strategyCell(it, window === "all" ? "total" : "window", closed_date)}
         to={`${tab}&range=${window}`}
       />
-      <PerfTd cell={drawdownCell(it.perf, closed_date)} to={`${tab}&range=${window}`} />
+      <PerfTd cell={drawdownCell(it.perf)} to={`${tab}&range=${window}`} />
     </>
   );
 }

@@ -2,6 +2,8 @@
 
 import type {
   BasisPerf,
+  HistoryBucket,
+  HistoryResp,
   Perf,
   PerfGroup,
   PerfRates,
@@ -189,6 +191,82 @@ export function perfResp(
       untracked_sids: [],
       by_basis: { cash: none, credit_limit: none },
     },
+    ...over,
+  };
+}
+
+/** `key` 为 YYYYMMDD 时是日桶，YYYYMM、YYYY 是月、年桶；默认已结束、各项齐全。 */
+export function historyBucket(key: string, over: Partial<HistoryBucket> = {}): HistoryBucket {
+  const day = key.length === 8;
+  return {
+    key,
+    kind: day ? "point" : "bucket",
+    from_day: day ? key : `${key}01`,
+    to_day: day ? key : `${key}28`,
+    partial: false,
+    ended: true,
+    finalized: true,
+    estimated: false,
+    nav_estimated: false,
+    drawdown_estimated: false,
+    reasons: [],
+    flags: [],
+    pnl_e4: 10_000,
+    return_ppm: 1_000,
+    effective_from: null,
+    from_kind: null,
+    max_drawdown_ppm: day ? null : 20_000,
+    drawdown_ppm: 5_000,
+    nav_e6: 1_020_000,
+    equity_e4: 1_000_000,
+    inflow_e4: 0,
+    outflow_e4: 0,
+    days: day ? 1 : 20,
+    ...over,
+  };
+}
+
+/** 缺收盘价的日子。 */
+export function gapBucket(key: string): HistoryBucket {
+  const none = { from_day: null, to_day: null, pnl_e4: null, return_ppm: null, drawdown_ppm: null, nav_e6: null };
+  return historyBucket(key, { ...none, kind: "gap", equity_e4: null, days: 0, reasons: ["gap"] });
+}
+
+export function historyResp(buckets: HistoryBucket[], over: Partial<HistoryResp> = {}): HistoryResp {
+  return {
+    ts_us: Date.parse("2026-12-25T10:32:05+08:00") * 1000,
+    gen_id: 1,
+    method: "twr",
+    status: "ok",
+    reasons: [],
+    target: {
+      kind: "strategy",
+      key: "s1",
+      account_id: null,
+      membership_policy: "current_snapshot",
+      sids: ["s1"],
+      untracked_sids: [],
+      excluded: [],
+      member_hash: "m",
+    },
+    basis: "cash",
+    basis_available: ["cash"],
+    coverage: { sids: ["s1"], ledger_count: 1, ledger_hash: "h", series_rev: "r" },
+    period: "day",
+    request: { from: "20260927", to: "20261225", page_to: null },
+    normalized: { from: "20260927", to: "20261224" },
+    page: null,
+    closed_date: "20261224",
+    closed_through: "20261224",
+    series_start: { day: "20261201", kind: "inception" },
+    live_state: "live",
+    live_reason: null,
+    buckets,
+    breaks: [],
+    truncated: false,
+    next_page_to: null,
+    live: null,
+    range: perfWindow({ key: "custom" }),
     ...over,
   };
 }
