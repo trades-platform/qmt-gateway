@@ -12,7 +12,8 @@ a past day, so sealing a day and backfilling it are the same idempotent operatio
 
 ``performance`` chains the same curves into returns (``strategy_stats``). Those series are derived on request, kept in
 memory only and never computed by ``tick`` or ``on_eod``. Building them cold blocks the event loop, so one request
-builds for ``BUILD_BUDGET_MS`` and reports the rest as ``warming``.
+builds for ``BUILD_BUDGET_MS`` and reports the rest as ``warming``. ``history`` cuts the same series into days, months
+or years; it needs one series per basis and always builds it.
 """
 
 from __future__ import annotations
@@ -20,11 +21,11 @@ from __future__ import annotations
 import datetime
 import logging
 import sqlite3
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from typing import Any
+from typing import Any, Literal, get_args
 
 from qmt_gateway.clock import Clock
 from qmt_gateway.constants import E_ACCOUNT_NOT_READY, E_INTERNAL, E_INVALID_PARAM, E_NOT_FOUND
@@ -51,6 +52,7 @@ from qmt_gateway.core.strategy_registry import StrategyRegistry
 from qmt_gateway.core.strategy_stats import (
     METHOD,
     Basis,
+    Bucket,
     FlowPrice,
     Key,
     Ledger,
@@ -59,17 +61,25 @@ from qmt_gateway.core.strategy_stats import (
     Leg,
     Live,
     Pairing,
+    Period,
     Rates,
     Series,
     Window,
     build_series,
+    combined_rev,
     external_legs,
     ledger_hash,
     ledger_state,
+    list_breaks,
+    make_buckets,
     make_ledger,
     make_rates,
     measure_window,
     member_hash,
+    merge_buckets,
+    nav_base,
+    normalize_range,
+    page_buckets,
     pair_legs,
     rate_status,
     window_start,
@@ -103,6 +113,7 @@ MAX_FLOW_ROWS = 500
 BUILD_BUDGET_MS = 50.0  # time one request may spend on building series that are not cached
 AD_HOC_SERIES = 16  # series of ad-hoc selections kept, per selection and basis
 WINDOWS_PER_SERIES = 8
+PAGE_LIMITS: Mapping[Period, int] = {"day": 1_000, "month": 240, "year": 50}
 
 METRICS = ("today", "month", "year", "total")
 WINDOWS = ("all", "ytd", "1y", "90d", "30d")
@@ -208,6 +219,8 @@ class _Request:
     today: str
     closed_date: str = ""
     window_from: str | None = None
+    window_to: str = ""
+    budgeted: bool = True  # False: build whatever is asked for
     keys: dict[str, list[Key]] | None = None  # ledgers by strategy
     views: dict[Key, _LedgerView] = field(default_factory=dict)
     facts: dict[Key, _Facts] = field(default_factory=dict)
@@ -218,6 +231,23 @@ class _Request:
     builds: int = 0
     build_ms: float = 0.0
     warming: bool = False
+
+
+@dataclass(slots=True)
+class _Part:
+    """The ledgers of a scope on one basis. One that cannot be valued leaves out its strategy, for the whole window."""
+
+    basis: Basis
+    included: list[Key] = field(default_factory=list)
+    left_out: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _Rated:
+    series: Series
+    rates: Rates
+    status: str
+    reasons: list[str]
 
 
 class StrategyPnlService:
@@ -257,7 +287,7 @@ class StrategyPnlService:
         self._curves: dict[Key, tuple[Any, Curve]] = {}
         self._persisted: dict[Key, Any] = {}
 
-        self._request: _Request | None = None  # set while ``performance`` runs
+        self._request: _Request | None = None  # set while ``performance`` or ``history`` runs
         self._index = _TransferIndex()
         self._slots: dict[Any, _Slot] = {}  # by ("sid" | "group", name, basis)
         self._ad_hoc: dict[Any, _Slot] = {}  # by (ledgers, basis), least recently used first
@@ -925,6 +955,16 @@ class StrategyPnlService:
     def _ready(self) -> bool:
         return self._pump(LOAD_ROWS_PER_REQUEST)
 
+    def _ready_or_failed(self) -> bool:
+        """Still loading and failing to load are different answers."""
+        try:
+            return self._ready()
+        except Exception as exc:
+            log.exception("strategy pnl: reading the ledger failed")
+            raise GatewayError(
+                E_INTERNAL, "PnL statistics could not be read", data={"reason": "pnl_read_failed"}
+            ) from exc
+
     def overview(self) -> dict[str, Any]:
         """PnL of every strategy. One failing strategy becomes ``unavailable`` without hiding the others."""
         items = self._items(self._ready())
@@ -961,14 +1001,10 @@ class StrategyPnlService:
         if frm > to:
             raise GatewayError(E_INVALID_PARAM, "from must not be later than to", data={"field": "from"})
         if not self._ready():
-            raise GatewayError(
-                E_ACCOUNT_NOT_READY, "PnL statistics are still loading", data={"reason": "pnl_initializing"}
-            )
+            raise _still_loading()
         keys = [k for k in self._keys_of(sid) if account_id is None or k[0] == account_id]
         if account_id is not None and not keys:
-            raise GatewayError(
-                E_NOT_FOUND, f"strategy {sid!r} has no ledger on {account_id!r}", data={"field": "account_id"}
-            )
+            raise _no_ledger_on(sid, account_id)
         summary = _render_item(sid, [self._ledger_view(k) for k in keys]) if keys else self._item(sid)
         rows = self._daily_rows(keys, frm, to)
         flows, flows_truncated = self._external_flows(keys, frm, to)
@@ -1104,14 +1140,8 @@ class StrategyPnlService:
         if window not in WINDOWS:
             raise GatewayError(E_INVALID_PARAM, f"window must be one of {WINDOWS}", data={"field": "window"})
         with self._frozen() as req:
-            try:
-                ready = self._ready()
-            except Exception as exc:
-                log.exception("strategy pnl: reading the ledger failed")
-                raise GatewayError(
-                    E_INTERNAL, "PnL statistics could not be read", data={"reason": "pnl_read_failed"}
-                ) from exc
-            req.window_from = window_start(window, req.today)
+            ready = self._ready_or_failed()
+            req.window_from, req.window_to = window_start(window, req.today), req.today
             if ready:
                 req.keys = self._ledgers_by_sid()
             items = self._items(ready)
@@ -1254,68 +1284,79 @@ class StrategyPnlService:
             return _no_perf(*sorted({self._untracked_reason(sid) for sid in sids}), status="not_tracked"), []
         parts: dict[str, dict[str, Any]] = {}
         excluded: list[dict[str, str]] = []
-        for basis in BASES:
-            of_basis = {sid: own for sid in sids if (own := [k for k in keys[sid] if self._basis(k[0]) == basis])}
-            if not of_basis:
-                continue
-            included: list[Key] = []
-            left_out: list[str] = []
-            for sid, own in of_basis.items():
-                # One ledger that cannot be valued hides the strategy on this basis, for the whole window.
-                unknown = next((f for f in map(self._facts, own) if f.state == "unknown"), None)
-                if unknown is None:
-                    included += own
-                else:
-                    left_out.append(unknown.reason or "backfilling")
-                    excluded.append({"sid": sid, "basis": basis, "reason": left_out[-1]})
+        for part in self._by_basis(keys):
+            basis, included = part.basis, part.included
+            excluded += part.left_out
             if not included:
-                reasons = left_out if kind == "sid" else ["members_excluded"]
-                parts[basis] = self._basis_perf("unavailable", reasons, basis, included)
+                parts[basis] = self._basis_perf("unavailable", _all_left_out(kind, part), included)
                 continue
-            included.sort()
             try:
-                parts[basis] = self._rate(req, window, kind, name, basis, included, bool(left_out))
+                parts[basis] = self._rate(req, window, kind, name, part)
             except _Failed:
-                parts[basis] = self._basis_perf("unavailable", ["internal_error"], basis, included)
+                parts[basis] = self._basis_perf("unavailable", ["internal_error"], included)
             except Exception:
                 log.exception("strategy performance of %s (%s) failed", name or sids, basis)
-                parts[basis] = self._basis_perf("unavailable", ["internal_error"], basis, included)
+                parts[basis] = self._basis_perf("unavailable", ["internal_error"], included)
         if len(parts) == 1:
-            ((only, part),) = parts.items()
-            return {**part, "basis": only, "by_basis": None}, excluded
-        reasons_of = {r for part in parts.values() for r in part["reasons"]}
+            ((only, perf),) = parts.items()
+            return {**perf, "basis": only, "by_basis": None}, excluded
+        reasons_of = {r for p in parts.values() for r in p["reasons"]}
         perf = _no_perf(*sorted({*reasons_of, "mixed_basis"}), status=_worst(p["status"] for p in parts.values()))
         return {**perf, "basis": "mixed", "by_basis": parts}, excluded
+
+    def _by_basis(self, keys: Mapping[str, Sequence[Key]]) -> list[_Part]:
+        """Ledgers by strategy, split by basis. A basis without any ledger has no part."""
+        out = []
+        for basis in BASES:
+            part = _Part(basis)
+            for sid in sorted(keys):
+                own = [k for k in keys[sid] if self._basis(k[0]) == basis]
+                unknown = next((f for f in map(self._facts, own) if f.state == "unknown"), None)
+                if unknown is None:
+                    part.included += own
+                else:
+                    part.left_out.append({"sid": sid, "basis": basis, "reason": unknown.reason or "backfilling"})
+            if part.included or part.left_out:
+                part.included.sort()
+                out.append(part)
+        return out
+
+    def _coverage(self, keys: Sequence[Key], series_rev: str | None) -> dict[str, Any]:
+        return {
+            "sids": sorted({sid for _acc, sid in keys}),
+            "ledger_count": len(keys),
+            "ledger_hash": ledger_hash(Ledger(k, self._basis(k[0]), "zero") for k in keys),
+            "series_rev": series_rev,
+        }
 
     def _basis_perf(
         self,
         status: str,
         reasons: list[str],
-        basis: Basis,
         keys: Sequence[Key],
         *,
         rates: dict[str, Any] | None = None,
         series_rev: str | None = None,
     ) -> dict[str, Any]:
-        coverage = {
-            "sids": sorted({sid for _acc, sid in keys}),
-            "ledger_count": len(keys),
-            "ledger_hash": ledger_hash(Ledger(k, basis, "zero") for k in keys),
-            "series_rev": series_rev,
-        }
-        return {"status": status, "reasons": reasons, "coverage": coverage, "rates": rates}
+        return {"status": status, "reasons": reasons, "coverage": self._coverage(keys, series_rev), "rates": rates}
 
-    def _rate(
-        self, req: _Request, window: str, kind: str, name: str | None, basis: Basis, keys: list[Key], partly: bool
-    ) -> dict[str, Any]:
-        got = self._series(req, kind, name, basis, keys)
+    def _rated(self, req: _Request, kind: str, name: str | None, part: _Part) -> _Rated | None:
+        """None when the time of this request is used up."""
+        got = self._series(req, kind, name, part.basis, part.included)
         if got is None:
-            req.warming = True
-            return self._basis_perf("unavailable", ["warming"], basis, keys)
+            return None
         series, measured = got
-        now, pairing = self._now(req, series, keys)
+        now, pairing = self._now(req, series, part.included)
         rates = make_rates(series, now, measured, pairing=pairing)
-        status, reasons = rate_status(rates, members_excluded=partly)
+        return _Rated(series, rates, *rate_status(rates, members_excluded=bool(part.left_out)))
+
+    def _rate(self, req: _Request, window: str, kind: str, name: str | None, part: _Part) -> dict[str, Any]:
+        keys = part.included
+        rated = self._rated(req, kind, name, part)
+        if rated is None:
+            req.warming = True
+            return self._basis_perf("unavailable", ["warming"], keys)
+        series, rates = rated.series, rated.rates
         accounts = self._registry.generation.alloc_accounts
         last = series.days[-1] if series.days else None
         if last is not None and any(
@@ -1327,7 +1368,7 @@ class StrategyPnlService:
         if any(self._simulated(sid) for _acc, sid in keys):
             rates.flags.append("legacy_ledger")
         return self._basis_perf(
-            status, reasons, basis, keys, rates=_render_rates(rates, window), series_rev=series.series_rev
+            rated.status, rated.reasons, keys, rates=_render_rates(rates, window), series_rev=series.series_rev
         )
 
     def _facts(self, key: Key) -> _Facts:
@@ -1362,11 +1403,11 @@ class StrategyPnlService:
         where: Any = (kind, name, basis) if name is not None else (tuple(keys), basis)
         req.used.add(where)
         slot = slots.get(where)
-        wanted = (req.window_from, req.today)
+        wanted = (req.window_from, req.window_to)
         fresh = slot is not None and slot.version == version
         if slot is None or not fresh or (slot.series is not None and wanted not in slot.windows):
             # Measuring a window walks through every day, so it is paid from the same budget.
-            if req.builds and req.build_ms >= BUILD_BUDGET_MS:
+            if req.budgeted and req.builds and req.build_ms >= BUILD_BUDGET_MS:
                 return None
             started = self._clock.mono()
             try:
@@ -1463,6 +1504,200 @@ class StrategyPnlService:
             for k, v in zip(keys, views, strict=True)
         ]
         return now, self._pair(req, [leg for own in legs.values() for leg in own], price_on)
+
+
+    # ------------------------------------------------------------------ history
+
+    def history(
+        self,
+        *,
+        kind: Literal["strategy", "group"],
+        key: str,
+        members: Iterable[str],
+        period: str = "day",
+        from_day: str | None = None,
+        to_day: str | None = None,
+        page_to: str | None = None,
+        basis: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Days, months or years of one strategy or group, with the performance of the whole range.
+
+        ``page_to`` only selects the page: range, breaks and coverage always describe the whole request. Pages belong
+        together only while (ledger_hash, series_rev, normalized from, normalized to) stay the same. The client has to
+        check that, because nothing is remembered between two requests.
+        """
+        if kind == "strategy" and key not in self._registry.generation.strategies:
+            raise GatewayError(E_NOT_FOUND, f"strategy {key!r} not found")
+        unit: Period | None = next((p for p in PAGE_LIMITS if p == period), None)
+        if unit is None:
+            raise GatewayError(E_INVALID_PARAM, f"period must be one of {get_args(Period)}", data={"field": "period"})
+        if basis is not None and basis not in BASES:
+            raise GatewayError(E_INVALID_PARAM, f"basis must be one of {BASES}", data={"field": "basis"})
+        with self._frozen() as req:
+            to = _history_day(to_day, "to") or req.today
+            if from_day == "all" or (not from_day and unit != "day"):
+                frm = None
+            else:
+                frm = _history_day(from_day, "from") or shift_day(to, -DEFAULT_DAILY_RANGE_DAYS)
+            if frm is not None and frm > to:
+                raise GatewayError(E_INVALID_PARAM, "from must not be later than to", data={"field": "from"})
+            cursor = check_day(page_to, "page_to")
+            if not self._ready_or_failed():
+                raise _still_loading()
+            req.keys = self._ledgers_by_sid()
+            req.budgeted = False
+            req.window_from, req.window_to = normalize_range(unit, frm, to, req.closed_date)
+            sids = sorted(set(members))
+            keys = {sid: [k for k in self._keys_of(sid) if account_id in (None, k[0])] for sid in sids}
+            if account_id is not None and not any(keys.values()):
+                raise _no_ledger_on(key, account_id)
+            parts = self._by_basis(keys)
+            if basis is not None and sids and basis not in [p.basis for p in parts]:
+                raise GatewayError(
+                    E_INVALID_PARAM,
+                    f"there is no ledger on basis {basis!r}",
+                    data={
+                        "field": "basis", "reason": "basis_unavailable", "basis_available": [p.basis for p in parts],
+                    },
+                )  # fmt: skip
+            used = [p for p in parts if basis in (None, p.basis)]
+            head = {
+                "ts_us": req.now_us,
+                "gen_id": self._registry.generation.gen_id,
+                "method": METHOD,
+                "target": {
+                    "kind": kind,
+                    "key": key,
+                    "account_id": account_id,
+                    "membership_policy": "current_snapshot",
+                    "sids": sids,
+                    "untracked_sids": [sid for sid, own in keys.items() if not own],
+                    "excluded": [x for p in used for x in p.left_out],
+                    "member_hash": member_hash(sids),
+                },
+                "basis_available": [p.basis for p in parts] if any(p.included for p in parts) else [],
+                "period": unit,
+                "request": {"from": frm or "all", "to": to, "page_to": cursor},
+                "normalized": {"from": req.window_from, "to": req.window_to},
+                "closed_date": req.closed_date,
+                "closed_through": self.days.last_on_or_before(req.closed_date),
+            }
+            if not sids:
+                return {**head, **_no_history("unavailable", ["empty"])}
+            if not used:
+                return {**head, **_no_history("not_tracked", sorted({self._untracked_reason(sid) for sid in sids}))}
+            if not any(p.included for p in used):
+                reasons = sorted({r for p in used for r in _all_left_out(kind, p)})
+                return {**head, **_no_history("unavailable", reasons)}
+            try:
+                return {**head, **self._history_of(req, kind, key, unit, to, cursor, used)}
+            except _Failed:
+                pass
+            except Exception:
+                log.exception("strategy performance history of %s failed", key)
+            failed = {
+                **_no_history("unavailable", ["internal_error"]),
+                "basis": used[0].basis if len(used) == 1 else "mixed",
+                "coverage": self._coverage([k for p in used for k in p.included], None),
+            }
+            return {**head, **failed}
+
+    def _history_of(
+        self,
+        req: _Request,
+        kind: str,
+        key: str,
+        period: Period,
+        to: str,
+        cursor: str | None,
+        used: Sequence[_Part],
+    ) -> dict[str, Any]:
+        rated: list[_Rated] = []
+        for p in used:
+            if not p.included:
+                continue
+            # The slots of ``performance``, so that neither keeps a second copy nor evicts what the other needs.
+            if kind == "group":
+                got = self._rated(req, "group", key if key != "selected" else None, p)
+            else:
+                whole = sum(self._basis(acc) == p.basis for acc, _sid in self._keys_of(key)) == len(p.included)
+                got = self._rated(req, "sid", key if whole else None, p)
+            assert got is not None  # no budget, no warming
+            rated.append(got)
+        series = [x.series for x in rated]
+        covered = [k for p in used for k in p.included]
+        frm, last = req.window_from, req.window_to
+        out: dict[str, Any] = {}
+        if len(used) == 1:
+            (one,) = rated
+            rates, s = one.rates, one.series
+            every = make_buckets(s, period, frm, last)
+            live = rates.live if rates.as_of_day is not None and to >= rates.as_of_day else None
+            out = {
+                "status": one.status,
+                "reasons": one.reasons,
+                "basis": used[0].basis,
+                "coverage": self._coverage(covered, s.series_rev),
+                "series_start": (
+                    {"day": s.start_day, "kind": "rebased" if s.rebased else "inception"} if s.start_day else None
+                ),
+                "live_state": rates.live_state,
+                "live_reason": rates.live_reason,
+                "breaks": [_plain(b, [f.name for f in fields(b)]) for b in list_breaks(s, frm, last)],
+                "live": _plain(live, _LIVE_FIELDS) if live is not None else None,
+                "range": {"key": "custom", **_plain(rates.window, _WINDOW_FIELDS)},
+            }
+        else:
+            every = merge_buckets(series, period, frm, last)
+            states = [x.status for x in rated] + ["unavailable" for p in used if not p.included]
+            reasons = {r for x in rated for r in x.reasons} | {r for p in used for r in _all_left_out(kind, p)}
+            out = {
+                **_no_history(_worst(states), sorted({*reasons, "mixed_basis"})),
+                "basis": "mixed",
+                "coverage": self._coverage(covered, combined_rev(series)),
+                "live_reason": "mixed_basis",
+            }
+        page, older = page_buckets(every, cursor, PAGE_LIMITS[period])
+        if page:
+            base = nav_base(series[0], page[0]) if len(used) == 1 else None
+            out["page"] = {
+                "from": page[0].start,
+                "to": min(page[-1].end, last),
+                "nav_base": {"day": base.first_day, "kind": base.kind} if base is not None else None,
+            }
+        else:
+            out["page"] = None
+        unsealed = self._unsealed_days(req, covered)
+        out["buckets"] = [_render_bucket(b, unsealed, mixed=len(used) > 1) for b in page]
+        out["truncated"], out["next_page_to"] = older is not None, older
+        return out
+
+    def _unsealed_days(self, req: _Request, keys: Iterable[Key]) -> list[str]:
+        """Closed sessions that the account of some ledger has not rolled over yet, in ascending order."""
+        found: set[str] = set()
+        for k in keys:
+            aa, book = self._registry.generation.alloc_accounts.get(k[0]), self._books.get(k)
+            if aa is not None and book is not None and book.first_day is not None:
+                found.update(self.days.between(max(aa.account_day, book.first_day), req.closed_date)[0])
+        return sorted(found)
+
+
+def _still_loading() -> GatewayError:
+    return GatewayError(E_ACCOUNT_NOT_READY, "PnL statistics are still loading", data={"reason": "pnl_initializing"})
+
+
+def _no_ledger_on(sid: str, account_id: str) -> GatewayError:
+    return GatewayError(
+        E_NOT_FOUND, f"strategy {sid!r} has no ledger on {account_id!r}", data={"field": "account_id"}
+    )
+
+
+def _history_day(raw: str | None, name: str) -> str | None:
+    day = check_day(raw, name)
+    if day is not None and day < "19000101":  # date arithmetic must not leave the calendar
+        raise GatewayError(E_INVALID_PARAM, f"{name} is out of range", data={"field": name})
+    return day
 
 
 def check_day(raw: str | None, name: str) -> str | None:
@@ -1570,6 +1805,21 @@ def _no_perf(*reasons: str, status: str = "unavailable") -> dict[str, Any]:
     }  # fmt: skip
 
 
+def _all_left_out(kind: str, part: _Part) -> list[str]:
+    """Why a basis has no series; empty when it has one."""
+    if part.included:
+        return []
+    return ["members_excluded"] if kind == "group" else [x["reason"] for x in part.left_out]
+
+
+def _no_history(status: str, reasons: list[str]) -> dict[str, Any]:
+    return {
+        "status": status, "reasons": reasons, "basis": None, "coverage": None, "page": None, "series_start": None,
+        "live_state": "unavailable", "live_reason": reasons[0], "buckets": [], "breaks": [], "truncated": False,
+        "next_page_to": None, "live": None, "range": None,
+    }  # fmt: skip
+
+
 def _worst(statuses: Iterable[str]) -> str:
     """Two bases in one; a part without capital says nothing about the other one."""
     found = set(statuses)
@@ -1579,12 +1829,19 @@ def _worst(statuses: Iterable[str]) -> str:
 _WINDOW_FIELDS = tuple(f.name for f in fields(Window) if f.name != "factor")
 _RATES_FIELDS = tuple(f.name for f in fields(Rates) if f.name not in ("defects", "live", "window"))
 _LIVE_FIELDS = tuple(f.name for f in fields(Live))
+_BUCKET_FIELDS = tuple(f.name for f in fields(Bucket) if f.name not in ("start", "end", "factor"))
 
 
 def _plain(obj: object, names: Iterable[str]) -> dict[str, Any]:
     """A dict that shares no list with ``obj``, which may be cached."""
     values = ((n, getattr(obj, n)) for n in names)
     return {n: list(v) if isinstance(v, list) else v for n, v in values}
+
+
+def _render_bucket(b: Bucket, unsealed: Sequence[str], *, mixed: bool) -> dict[str, Any]:
+    i = bisect_left(unsealed, b.start)
+    out = {**_plain(b, _BUCKET_FIELDS), "finalized": i == len(unsealed) or unsealed[i] > b.end}
+    return {**out, "days": None} if mixed else out
 
 
 def _render_rates(rates: Rates, window: str) -> dict[str, Any]:

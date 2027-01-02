@@ -1,8 +1,10 @@
-"""Strategy PnL service on the real ledger: prices, sealing, backfill, isolation from trading, and the two endpoints."""
+"""Strategy PnL service on the real ledger: prices, sealing, backfill, isolation from trading, and the endpoints."""
 
 from __future__ import annotations
 
 import datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from qmt_gateway.constants import E_INTERNAL, STATUS_SUCCEEDED
 from qmt_gateway.core import pnl_service
 from qmt_gateway.core.exchange_calendar import ExchangeCalendar
 from qmt_gateway.core.quotes import LvcEntry
+from qmt_gateway.core.strategy_registry import StrategyRevConfig
 from qmt_gateway.domain.enums import OrderBiz, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import ObsKey, Position, QuoteSnapshot
@@ -503,12 +506,22 @@ def _returns(perf: dict[str, Any]) -> tuple[int | None, ...]:
     return tuple(perf["rates"][f"return_{m}_ppm"] for m in ("today", "month", "year", "total"))
 
 
-def _journal(app: GatewayApp, clock: FakeClock, sid: str, day: str, yuan: int, *, kind: str = "CORP_ACTION") -> None:
+def _journal(
+    app: GatewayApp,
+    clock: FakeClock,
+    sid: str,
+    day: str,
+    yuan: int,
+    *,
+    kind: str = "CORP_ACTION",
+    qty: int = 0,
+    request_id: str | None = None,
+) -> None:
     with UnitOfWork(app.db) as uow:
         uow.execute(
-            "INSERT INTO alloc_journal(account_id, owner, trading_day, kind, cash_delta_e4, actor, ts_us) "
-            "VALUES('acc_stock', ?, ?, ?, ?, 'op', ?)",
-            (sid, day, kind, yuan * YUAN, clock.now_us()),
+            "INSERT INTO alloc_journal(account_id, owner, trading_day, kind, cash_delta_e4, symbol, qty_delta, "
+            "request_id, actor, ts_us) VALUES('acc_stock', ?, ?, ?, ?, ?, ?, ?, 'op', ?)",
+            (sid, day, kind, yuan * YUAN, SYM if qty else None, qty, request_id, clock.now_us()),
         )
 
 
@@ -778,5 +791,299 @@ def test_one_request_sees_one_moment_and_tells_loading_from_failing(
         assert (out["ts_us"], out["closed_date"]) == (first_reading, "20261220")
         assert {g["perf"]["rates"]["live_state"] for n, g in out["groups"].items() if n != "selected"} == {"live"}
         assert app.pnl.overview()["ts_us"] > out["ts_us"]
+    finally:
+        app.db.close()
+
+
+# -------------------------------------------------------------------------------------------------------- history
+
+History = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def _weekdays_open(monkeypatch: pytest.MonkeyPatch, *, unknown: str = "") -> None:
+    def is_open(_self: Any, day: str) -> bool | None:
+        weekday = datetime.date(int(day[:4]), int(day[4:6]), int(day[6:])).weekday()
+        return None if day == unknown else weekday < 5 and day != "20270101"
+
+    monkeypatch.setattr(ExchangeCalendar, "is_open", is_open)
+
+
+def _empty_env(tmp_path: Path, *extra: str) -> tuple[GatewayApp, FakeClock, GatewayService]:
+    """s1, s2 and ``extra`` share acc_stock and own nothing."""
+    app, clock, svc = _make_v2_env(tmp_path)
+    app.pnl._spawn = None
+    config = StrategyRevConfig(
+        kind="unmanaged_sdk", allowed_accounts=("acc_stock",), can_trade=True, cancel_on_disconnect=True,
+        takeover_required=True,
+    )  # fmt: skip
+    for sid in extra:
+        app.strategy_registry.create_strategy(sid, config, request_id=f"cr-{sid}", actor="op", publish=True)
+    _seed_stock_snapshot(app, clock)
+    _enable(svc, "acc_stock", [{"sid": sid, "cash_e4": 0} for sid in ("s1", "s2", *extra)])
+    return app, clock, svc
+
+
+@asynccontextmanager
+async def _history_client(svc: GatewayService) -> AsyncIterator[History]:
+    transport = httpx.ASGITransport(app=create_app(svc, token=WEB_TOKEN))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080") as client:
+
+        async def get(**params: str) -> dict[str, Any]:
+            r = await client.get("/api/v1/strategies/performance/history", params=params, headers=_headers())
+            assert (r.status_code, r.headers["cache-control"]) == (200, "no-store"), r.text
+            body: dict[str, Any] = r.json()
+            return body
+
+        yield get
+
+
+def _fingerprints(page: dict[str, Any]) -> tuple[Any, ...]:
+    return page["coverage"]["ledger_hash"], page["coverage"]["series_rev"]
+
+
+def _page_tuple(page: dict[str, Any]) -> tuple[Any, ...]:
+    return *_fingerprints(page), page["normalized"]["from"], page["normalized"]["to"]
+
+
+async def _look_back(
+    get: History, query: dict[str, str], same: Callable[[dict[str, Any]], tuple[Any, ...]] = _page_tuple
+) -> tuple[dict[str, Any], list[dict[str, Any]], int]:
+    """The client of the contract: a page that does not belong to the first one voids everything fetched so far.
+
+    Returns the first page, all buckets and how often it had to start again.
+    """
+    for restarts in range(3):
+        first = page = await get(**query)
+        buckets: list[dict[str, Any]] = []
+        while same(page) == same(first):
+            buckets = page["buckets"] + buckets
+            if page["next_page_to"] is None:
+                return first, buckets, restarts
+            page = await get(**query, page_to=page["next_page_to"])
+    raise AssertionError("the history kept changing")
+
+
+async def test_history_pages_share_range_and_breaks_and_join_to_the_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _weekdays_open(monkeypatch)
+    app, clock, svc = _empty_env(tmp_path)
+    try:
+        _at(clock, "20270107", "10:00")
+        days = app.pnl.days.between("20200101", "20270106")[0][-1001:]
+        for day, yuan, kind in (
+            (days[0], 100, "ADJUST"), (days[500], -100, "CORP_ACTION"), (days[501], 100, "ADJUST"),
+            (days[-1], 10, "CORP_ACTION"),
+        ):  # fmt: skip
+            _journal(app, clock, "s1", day, yuan, kind=kind)
+        query = {"sid": "s1", "from": "all", "to": "20270107"}
+        async with _history_client(svc) as get:
+            first, buckets, restarts = await _look_back(get, query)
+            assert (len(first["buckets"]), first["truncated"], restarts) == (1000, True, 0)
+            assert first["next_page_to"] == days[0]
+            assert first["breaks"] == [{"day": days[501], "reason": "wiped_out", "before": True, "kind": "segment"}]
+            assert first["page"] == {
+                "from": days[1], "to": days[-1], "nav_base": {"day": days[0], "kind": "inception"},
+            }  # fmt: skip
+            second = await get(**query, page_to=first["next_page_to"])
+            assert [b["key"] for b in second["buckets"]] == [days[0]] and second["next_page_to"] is None
+            assert second["request"] == {"from": "all", "to": "20270107", "page_to": days[0]}
+            for name in ("range", "breaks", "coverage", "normalized", "series_start", "live"):
+                assert second[name] == first[name], name
+            with monkeypatch.context() as unpaged:
+                unpaged.setattr(pnl_service, "PAGE_LIMITS", {"day": 5000})
+                whole = await get(**query)
+            assert buckets == whole["buckets"] and [b["key"] for b in buckets] == days
+
+            # The same interval as in the list, although the list asks up to today and today is not over.
+            listed = _performance(app)
+            window = _perf(listed)["rates"]["window"]
+            assert _perf(listed)["coverage"] == first["coverage"]
+            assert first["range"] == {**window, "key": "custom", "requested_to": "20270106"}
+            assert (window["requested_to"], window["cap_day"]) == ("20270107", "20270106")
+            assert (first["range"]["return_ppm"], first["range"]["reasons"]) == (100_000, ["wiped_out"])
+            last_year = await get(sid="s1")
+            assert last_year["request"]["from"] == "20260106" and last_year["range"]["effective_from"] == "20260105"
+
+            # Today belongs to the answer only when the request reaches it, not because a month was widened.
+            assert first["live"]["day"] == "20270107" and last_year["live"] is not None
+            month = await get(sid="s1", period="month", **{"from": "20261215", "to": "20270105"})
+            assert month["request"] == {"from": "20261215", "to": "20270105", "page_to": None}
+            assert month["normalized"] == {"from": "20261201", "to": "20270106"}
+            assert month["live_state"] == "live" and month["live"] is None
+            assert [(b["key"], b["partial"], b["return_ppm"]) for b in month["buckets"]] == [
+                ("202612", False, 0), ("202701", True, 100_000),
+            ]  # fmt: skip
+            assert month["page"]["to"] == "20270106"
+    finally:
+        app.db.close()
+
+
+async def test_history_pages_fetched_across_the_close_are_told_apart_by_the_normalized_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _weekdays_open(monkeypatch, unknown="20270107")
+    app, clock, svc = _empty_env(tmp_path)
+    try:
+        _journal(app, clock, "s1", "20070103", 100, kind="ADJUST")
+        _journal(app, clock, "s1", "20270106", 10)
+        _at(clock, "20270107", "15:00")
+        query = {"sid": "s1", "period": "month", "from": "all", "to": "20270107"}
+        async with _history_client(svc) as get:
+
+            async def crossing(**params: str) -> dict[str, Any]:
+                page = await get(**params)
+                if not app.pnl._is_closed("20270107"):
+                    clock.advance(61.0)
+                return page
+
+            settled = await get(**{**query, "to": "20261231"})
+            first = await crossing(**query)
+            second = await get(**query, page_to=first["next_page_to"])
+            assert (len(first["buckets"]), first["next_page_to"], len(second["buckets"])) == (240, "20070131", 1)
+            assert (first["buckets"][-1]["return_ppm"], first["range"]["complete"]) == (100_000, True)
+            assert _fingerprints(first) == _fingerprints(second)
+            assert (first["normalized"]["to"], second["normalized"]["to"]) == ("20270106", "20270107")
+            assert (second["range"]["complete"], second["range"]["reasons"]) == (False, ["calendar_unknown"])
+            # The close changed nothing for a range that ends before it.
+            after = await get(**{**query, "to": "20261231"})
+            assert _page_tuple(after) == _page_tuple(settled)
+            assert all(after[name] == settled[name] for name in ("buckets", "range", "breaks"))
+
+            with monkeypatch.context() as unpaged:
+                unpaged.setattr(pnl_service, "PAGE_LIMITS", {"month": 5000})
+                whole = await get(**query)
+            january = whole["buckets"][-1]
+            assert (len(whole["buckets"]), january["return_ppm"], january["pnl_e4"]) == (241, None, None)
+            assert second["buckets"] + first["buckets"] != whole["buckets"]  # what comparing fingerprints alone accepts
+
+            replies = [first]  # the page from before the close, then the service as it is now
+
+            async def replay(**params: str) -> dict[str, Any]:
+                return replies.pop() if replies else await get(**params)
+
+            head, buckets, restarts = await _look_back(replay, query)
+            assert (restarts, buckets, head["range"]) == (1, whole["buckets"], whole["range"])
+            replies = [first]
+            _, stale, restarts = await _look_back(replay, query, _fingerprints)
+            assert restarts == 0 and stale[-1]["return_ppm"] == 100_000
+    finally:
+        app.db.close()
+
+
+async def test_late_transfer_price_between_two_pages_makes_the_client_start_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _weekdays_open(monkeypatch)
+    app, clock, svc = _empty_env(tmp_path, "s3")
+    try:
+        _at(clock, "20270108", "15:05")
+        day = app.pnl.days.between("20200101", "20270108")[0][-1001]
+        # s3 receives 2000 and passes 1000 to s1; s1 buys shares with it and passes them to s2, which sells them.
+        # s3 earns 200 on shares of its own. The transfer of the shares has no price and nobody can tell it.
+        _journal(app, clock, "s3", day, 2000, kind="ADJUST")
+        _journal(app, clock, "s3", day, -1000, kind="TRANSFER", request_id="cash")
+        _journal(app, clock, "s1", day, 1000, kind="TRANSFER", request_id="cash")
+        _journal(app, clock, "s1", day, -1000, qty=100)
+        _journal(app, clock, "s1", day, 0, kind="TRANSFER", qty=-100, request_id="shares")
+        _journal(app, clock, "s2", day, 0, kind="TRANSFER", qty=100, request_id="shares")
+        _journal(app, clock, "s2", day, 1000, qty=-100)
+        _journal(app, clock, "s3", day, 200)
+        app.pnl._asked[(day, SYM)] = clock.mono()
+        query = {"sids": "s3,s1,s2", "from": "all", "to": "20270108"}
+        async with _history_client(svc) as get:
+            calls: list[str | None] = []
+
+            async def repriced(**params: str) -> dict[str, Any]:
+                page = await get(**params)
+                calls.append(params.get("page_to"))
+                if len(calls) == 1:
+                    app.pnl._store_closes([(day, SYM, 10 * YUAN, "BAR1D")])
+                return page
+
+            old = await get(**query)
+            assert (old["series_start"], old["range"]["return_ppm"]) == ({"day": day, "kind": "rebased"}, 0)
+            head, buckets, restarts = await _look_back(repriced, query)
+            assert (restarts, calls) == (1, [None, day, None, day])
+            assert (head["series_start"], head["range"]["return_ppm"]) == ({"day": day, "kind": "inception"}, 100_000)
+            assert head["coverage"]["ledger_hash"] == old["coverage"]["ledger_hash"]
+            assert head["normalized"] == old["normalized"]
+            assert head["coverage"]["series_rev"] != old["coverage"]["series_rev"]
+            assert len(buckets) == 1001 and {b["nav_e6"] for b in buckets} == {1_100_000}
+            with monkeypatch.context() as unpaged:
+                unpaged.setattr(pnl_service, "PAGE_LIMITS", {"day": 5000})
+                assert buckets == (await get(**query))["buckets"]
+    finally:
+        app.db.close()
+
+
+async def test_history_of_two_bases_gives_amounts_only_and_shares_the_series_of_the_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    try:
+        _seed_credit_snapshot(app, clock)
+        _enable(svc, "acc_credit", [{"sid": "s1", "cash_e4": 100_000 * YUAN}])
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.5)
+        app.pnl.on_eod()
+        listed = svc.strategies_performance()
+        built = _count_builds(monkeypatch)
+        async with _history_client(svc) as get:
+            both = await get(sid="s1")
+            assert (both["status"], both["basis"], both["reasons"]) == ("ok", "mixed", ["mixed_basis"])
+            assert (both["basis_available"], both["range"], both["live"]) == (["cash", "credit_limit"], None, None)
+            (bucket,) = both["buckets"]
+            assert {k: v for k, v in bucket.items() if k.endswith("_e4")} == {
+                "pnl_e4": 500 * YUAN, "equity_e4": 110_500 * YUAN, "inflow_e4": 110_000 * YUAN, "outflow_e4": 0,
+            }  # fmt: skip
+            assert all(bucket[k] is None for k in ("return_ppm", "nav_e6", "drawdown_ppm", "max_drawdown_ppm", "days"))
+            assert both["page"] == {"from": MON, "to": MON, "nav_base": None} and both["breaks"] == []
+
+            parts = _perf(listed)["by_basis"]
+            for query in ({"sid": "s1", "basis": "cash"}, {"sid": "s1", "account_id": "acc_stock"}):
+                one = await get(**query)
+                assert (one["basis"], one["coverage"]) == ("cash", parts["cash"]["coverage"]), query
+                assert one["buckets"][0]["return_ppm"] == one["range"]["return_ppm"] == 50_000
+                assert one["buckets"][0]["finalized"] is False  # the account is still on Monday
+            assert both["coverage"]["ledger_count"] == 2
+            assert both["coverage"]["series_rev"] not in [p["coverage"]["series_rev"] for p in parts.values()]
+            assert (await get(group="running"))["target"]["key"] == "running"
+            svc.strategies_performance()
+            assert built == []  # neither the history nor the list had to build a series of its own
+            assert (await get(sids="s1"))["target"]["key"] == "selected" and len(built) == 2
+            svc.strategies_performance(sids=["s1"])
+            assert len(built) == 2
+            built.clear()
+
+            app.pnl._price_version += 1
+            monkeypatch.setattr(pnl_service, "BUILD_BUDGET_MS", 0.0)
+            assert (await get(group="all"))["status"] == "ok" and len(built) == 2  # no budget, no warming
+
+            _at(clock, TUE, "10:00")
+            _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+            _roll(app, clock, "acc_stock", TUE)
+            assert (await get(sid="s1", basis="cash"))["buckets"][0]["finalized"] is True
+
+            _at(clock, TUE, "15:05")  # no close for Tuesday and then none at all: the shares cannot be valued
+            app.pnl._marks.clear()
+            app.pnl._price_version += 1
+            half = await get(sid="s1")
+            assert (half["status"], half["basis"]) == ("unavailable", "mixed")
+            assert half["target"]["excluded"] == [{"sid": "s1", "basis": "cash", "reason": "backfilling"}]
+            assert half["coverage"]["ledger_count"] == 1 and half["buckets"][-1]["equity_e4"] == 100_000 * YUAN
+            none = await get(sid="s1", account_id="acc_stock")
+            assert (none["status"], none["reasons"]) == ("unavailable", ["backfilling"])
+            assert none["coverage"] is none["page"] is none["range"] is none["basis"] is None
+            assert (none["buckets"], none["basis_available"]) == ([], [])
+
+            def fail(*_args: Any, **_kwargs: Any) -> Any:
+                raise ArithmeticError
+
+            monkeypatch.setattr(pnl_service, "make_buckets", fail)
+            broken = await get(sid="s1", basis="credit_limit")
+            assert (broken["status"], broken["reasons"], broken["buckets"]) == ("unavailable", ["internal_error"], [])
     finally:
         app.db.close()

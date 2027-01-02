@@ -22,7 +22,8 @@ from __future__ import annotations
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from calendar import monthrange
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from itertools import accumulate
@@ -193,6 +194,11 @@ def ledger_hash(ledgers: Iterable[Ledger]) -> str:
     return _digest("\n".join(sorted(f"{x.key[0]}\t{x.key[1]}\t{x.basis}" for x in ledgers)))
 
 
+def combined_rev(parts: Iterable[Series]) -> str:
+    """Fingerprint of several series shown together, one per basis."""
+    return _digest("\n".join(sorted(f"{s.basis}\t{s.series_rev}" for s in parts)))
+
+
 # ---------------------------------------------------------------------------------------------------- series
 
 
@@ -210,6 +216,7 @@ class Tally(NamedTuple):
 
 
 _NO_TALLY = Tally()
+_ESTIMATED, _MISMATCHED = Tally._fields.index("estimated"), Tally._fields.index("mismatched")
 
 
 class Segment(NamedTuple):
@@ -934,16 +941,21 @@ def _day_bucket(s: Series, axis_i: int) -> Bucket:
     return b
 
 
+def _ended(s: Series, hi: str) -> bool:
+    """Whether the last session up to ``hi`` is over, as far as the calendar can prove it."""
+    if hi <= s.closed_date:
+        return True
+    rest, known = s.calendar.between(shift_day(s.closed_date, 1), hi)
+    return known and not rest
+
+
 def _long_bucket(s: Series, key: str, lo: str, hi: str) -> Bucket | None:
     """A month or a year: a strict window on the calendar range. None while it has no closed session."""
     cap = min(hi, s.closed_date)
     close = s.calendar.last_on_or_before(cap)
     if close is not None and close < lo:
         return None
-    b = Bucket(key, lo, hi, "bucket")
-    if hi > s.closed_date:
-        rest, known = s.calendar.between(shift_day(s.closed_date, 1), hi)
-        b.ended = known and not rest
+    b = Bucket(key, lo, hi, "bucket", ended=_ended(s, hi))
     b.partial = not b.ended or (s.start_day or "") >= lo
     x = _measure(_View(s), lo, hi, cap, close, strict=True)
     b.reasons, b.flags, b.estimated = x.reasons, x.flags, x.estimated
@@ -969,8 +981,21 @@ def _period_range(period: Period, day: str) -> tuple[str, str]:
     """Calendar month or year around ``day``."""
     if period == "year":
         return day[:4] + "0101", day[:4] + "1231"
-    first = day[:6] + "01"
-    return first, shift_day(shift_day(first, 31)[:6] + "01", -1)
+    return day[:6] + "01", f"{day[:6]}{monthrange(int(day[:4]), int(day[4:6]))[1]}"
+
+
+def _periods(period: Period, day: str, last: str) -> Iterator[tuple[str, str, str]]:
+    """(key, first day, last day) of every calendar month or year from the one around ``day`` up to ``last``."""
+    start, end = _period_range(period, day)
+    while start <= last:
+        yield start[:6] if period == "month" else start[:4], start, end
+        start, end = _period_range(period, shift_day(end, 1))
+
+
+def _flows(s: Series, lo: str, hi: str) -> tuple[int, int]:
+    """External money is booked on its own day, also when that day has no close."""
+    i, j = bisect_left(s.axis, lo), bisect_right(s.axis, hi)
+    return s.inflow_e4[j] - s.inflow_e4[i], s.outflow_e4[j] - s.outflow_e4[i]
 
 
 def make_buckets(series: Series, period: Period, first: str | None, last: str) -> list[Bucket]:
@@ -986,19 +1011,93 @@ def make_buckets(series: Series, period: Period, first: str | None, last: str) -
             lo, hi = bisect_left(s.axis, day), bisect_right(s.axis, last)
             out = [_day_bucket(s, i) for i in range(lo, hi)]
         else:
-            while _period_range(period, day)[0] <= last:
-                start, end = _period_range(period, day)
-                b = _long_bucket(s, day[:6] if period == "month" else day[:4], start, end)
-                if b is not None:
-                    out.append(b)
-                day = shift_day(end, 1)
+            found = (_long_bucket(s, *span) for span in _periods(period, day, last))
+            out = [b for b in found if b is not None]
     for b in out:
-        # External money is booked on its own day, also when that day has no close.
-        lo, hi = bisect_left(s.axis, b.start), bisect_right(s.axis, b.end)
-        b.inflow_e4 = s.inflow_e4[hi] - s.inflow_e4[lo]
-        b.outflow_e4 = s.outflow_e4[hi] - s.outflow_e4[lo]
+        b.inflow_e4, b.outflow_e4 = _flows(s, b.start, b.end)
         if _drop_unsafe(b, _BUCKET_INTS):
             b.reasons = [*b.reasons, "overflow"]
+    return out
+
+
+def merge_buckets(parts: Sequence[Series], period: Period, first: str | None, last: str) -> list[Bucket]:
+    """Amounts of series of different basis together, by the rules of one series over all their ledgers.
+
+    Cash equity and credit limits have no common return, so every ratio stays null. ``parts`` share one calendar and
+    one ``closed_date``.
+    """
+    parts = [s for s in parts if s.axis]
+    if not parts:
+        return []
+    calendar, closed = parts[0].calendar, parts[0].closed_date
+    last = min(last, closed)
+    rebased = [s.axis[0] for s in parts if s.rebased]
+    begin = max(rebased) if rebased else min(s.axis[0] for s in parts)
+    unfunded_before = None if rebased else min(s.unfunded_before or begin for s in parts)
+    axis = sorted({day for s in parts for day in s.axis if day >= begin})
+    closes: dict[str, tuple[int, int]] = {}  # day -> (equity, cumulative pnl), where every part has a value
+    for day in axis:
+        begun = [s for s in parts if s.rebased or s.axis[0] <= day]  # the others are a proven zero on this day
+        points = [s.points[i] for s in begun if (i := s.index.get(day)) is not None]
+        if len(points) == len(begun):
+            closes[day] = sum(p.equity_e4 for p in points), sum(p.cum_pnl_e4 for p in points)
+    days = list(closes)
+
+    def changed(field_i: int, after: str, upto: str) -> bool:
+        """Whether a running total of ``Tally`` moved in any part between two days."""
+        for s in parts:
+            i, j = bisect_right(s.days, after) - 1, bisect_right(s.days, upto) - 1
+            if j >= 0 and s.points[j].tally[field_i] != (s.points[i].tally[field_i] if i >= 0 else 0):
+                return True
+        return False
+
+    def estimated_on(day: str) -> bool:
+        return any(s.points[i].estimated for s in parts if (i := s.index.get(day)) is not None)
+
+    def amount_base(lo: str) -> str | None:
+        """The close that an amount from ``lo`` on counts from; "" is the zero before all capital."""
+        if unfunded_before is not None and lo <= unfunded_before:
+            return ""
+        return days[0] if rebased and days[0] >= lo else calendar.last_on_or_before(shift_day(lo, -1))
+
+    def bucket(key: str, lo: str, hi: str) -> Bucket | None:
+        close = calendar.last_on_or_before(min(hi, closed))
+        if close is not None and close < lo:
+            return None
+        ended = _ended(parts[0], hi)
+        b = Bucket(key, lo, hi, "bucket", partial=not ended or begin >= lo, ended=ended, reasons=["mixed_basis"])
+        inside = days[bisect_left(days, lo) : bisect_right(days, hi)]
+        if inside:
+            b.from_day, b.to_day = inside[0], inside[-1]
+        if period == "day":
+            b.kind = "point" if inside else "gap"
+        flows = [_flows(s, max(lo, begin), hi) for s in parts]
+        b.inflow_e4, b.outflow_e4 = sum(i for i, _ in flows), sum(o for _, o in flows)
+        if close is None or close not in closes:
+            b.reasons.append("calendar_unknown" if close is None else "gap")
+            return b
+        b.equity_e4, pnl = closes[close]
+        b.estimated = estimated_on(close)
+        base = amount_base(lo)
+        if base is None or base == close or (base and base not in closes):
+            b.reasons.append("calendar_unknown" if base is None else "rebased" if base == close else "gap")
+            return b
+        b.pnl_e4 = pnl - (closes[base][1] if base else 0)
+        b.estimated = b.estimated or changed(_ESTIMATED, base, close) or estimated_on(base)
+        if changed(_MISMATCHED, base, close):
+            b.flags.append("flow_pairing_mismatch")
+        return b
+
+    if period == "day":
+        spans: Iterable[tuple[str, str, str]] = ((d, d, d) for d in axis if (first or "") <= d <= last)
+    else:
+        spans = _periods(period, max(first or "", begin), last)
+    out = [b for span in spans if (b := bucket(*span)) is not None]
+    for b in out:
+        if b.estimated:
+            b.flags = _ordered([*b.flags, "price_estimated"])
+        if _drop_unsafe(b, _BUCKET_INTS):
+            b.reasons.append("overflow")
     return out
 
 
@@ -1051,6 +1150,17 @@ def normalize_range(period: Period, first: str | None, last: str, closed_date: s
         first = _period_range(period, first)[0] if first is not None else None
         last = min(_period_range(period, last)[1], closed_date)
     return first, last
+
+
+def nav_base(series: Series, b: Bucket) -> Segment | None:
+    """The segment whose base the NAV of ``b`` counts from. A bucket without a point still belongs to the one before."""
+    s = series
+    if not s.points:
+        return None
+    i = bisect_left(s.days, b.start)
+    if i == len(s.days) or s.days[i] > b.end:
+        i = max(i - 1, 0)
+    return s.segments[s.segment_at[i]]
 
 
 def page_buckets(buckets: Sequence[Bucket], page_to: str | None, limit: int) -> tuple[list[Bucket], str | None]:

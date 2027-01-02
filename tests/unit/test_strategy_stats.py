@@ -33,6 +33,8 @@ from qmt_gateway.core.strategy_stats import (
     make_rates,
     measure_window,
     member_hash,
+    merge_buckets,
+    nav_base,
     normalize_range,
     page_buckets,
     pair_legs,
@@ -278,6 +280,10 @@ def test_losing_everything_ends_the_segment_and_the_next_money_keeps_its_first_d
     assert [asdict(b) for b in list_breaks(s, None, m.today)] == [
         {"day": "20270108", "reason": "wiped_out", "before": True, "kind": "segment"}
     ]
+    m.no_close = {"20270107"}  # a day without a close belongs to the segment before it
+    bases = {k: nav_base(s, b) for k, b in _by_key(m.one(*lost, ("20270108", "fund", 100)), "day").items()}
+    assert [(g.kind if g else None) for g in bases.values()][2:5] == ["inception", "inception", "refunded"]
+    assert nav_base(s, january) == s.segments[0]  # where the month starts, not where it ends
 
     idle_start = measure_window(s, "20270107", m.today)  # the close before it has NAV 0: no division
     assert (idle_start.return_ppm, idle_start.complete, idle_start.from_kind) == (100_000, True, "funding")
@@ -504,6 +510,48 @@ def test_series_that_counts_from_a_replacement_base_only_uses_that_day_as_refere
     r = make_rates(g, [m.now(a, 100), m.now(b2, 100)], measure_window(g, None, m.today))
     assert (r.anchor_kind, r.effective_from) == ("rebased", "20270106")
     assert r.flags == ["price_estimated", "rebased_capital"] and r.since["total"] == "20270106"
+
+
+def test_amounts_of_two_bases_add_up_like_one_series_over_all_ledgers() -> None:
+    rng = random.Random(5)
+    fields = ("key", "kind", "from_day", "to_day", "partial", "ended", "pnl_e4", "equity_e4", "inflow_e4", "outflow_e4")
+    amounts = gaps = rebased = 0
+    for _ in range(300):
+        m = Market("20270212", closed=rng.random() < 0.5)
+        sessions = m.calendar.between("20261221", "20270212")[0]
+        m.px = {d: rng.randint(8, 12) for d in sessions}
+        m.no_close = {d for d in sessions if rng.random() < 0.08}
+        m.unknown = {d for d in sessions if rng.random() < 0.03}
+        m.estimated = {d for d in sessions if rng.random() < 0.05}
+        m.calendar = type(m.calendar)(m._is_open)
+        parts, whole = [], []
+        for sid, basis in (("A", "cash"), ("B", "credit_limit")):
+            events: list[Event] = [(rng.choice(sessions[:12]), "fund", 1000)]
+            events += [(rng.choice(sessions), rng.choice(("fund", "pnl")), rng.randint(1, 50)) for _ in range(4)]
+            events += [(rng.choice(sessions), "shares", 5)] if rng.random() < 0.6 else []
+            rows = m.rows(sid, sorted(events, key=lambda e: e[0]))
+            m.unpriced = {r.jid for r in rows if r.symbol and rng.random() < 0.5}
+            ledgers = [m.book_ledger(sid, rows, basis=b) for b in (basis, "cash")]  # type: ignore[arg-type]
+            if ledgers[0].state == "unknown":
+                break
+            parts.append(m.series(ledgers[0]))
+            whole.append(ledgers[1])
+        if len(parts) < 2:
+            continue
+        union = m.series(*whole)
+        for period in ("day", "month", "year"):
+            first = rng.choice((None, "20270104" if period == "day" else "20270101"))
+            got = merge_buckets(parts, period, first, m.today)  # type: ignore[arg-type]
+            expected = make_buckets(union, period, first, m.today)  # type: ignore[arg-type]
+            assert [[getattr(b, f) for f in fields] for b in got] == [[getattr(b, f) for f in fields] for b in expected]
+            for b, e in zip(got, expected, strict=True):
+                assert b.return_ppm is b.nav_e6 is b.drawdown_ppm is b.max_drawdown_ppm is None
+                assert b.reasons[0] == "mixed_basis" and (b.pnl_e4 is not None or len(b.reasons) > 1)
+                assert b.pnl_e4 is None or b.estimated or not e.estimated
+                amounts += b.pnl_e4 is not None
+                gaps += b.pnl_e4 is None
+        rebased += union.rebased
+    assert amounts > 1000 and gaps > 1000 and rebased > 20
 
 
 def test_late_transfer_price_turning_a_base_into_a_first_day_changes_the_fingerprint() -> None:

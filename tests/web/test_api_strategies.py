@@ -15,7 +15,7 @@ import httpx  # noqa: E402
 
 from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
-from qmt_gateway.constants import E_INTERNAL  # noqa: E402
+from qmt_gateway.constants import E_ACCOUNT_NOT_READY, E_INTERNAL  # noqa: E402
 from qmt_gateway.core import pnl_service  # noqa: E402
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig  # noqa: E402
 from qmt_gateway.errors import GatewayError  # noqa: E402
@@ -1178,5 +1178,76 @@ async def test_performance_refuses_bad_parameters_and_tells_loading_from_failing
                 r = await get()
                 assert (r.status_code, r.json()["error"]["code"]) == (500, E_INTERNAL)
                 assert r.json()["error"]["data"] == {"reason": "pnl_read_failed"}
+    finally:
+        app.db.close()
+
+
+@pytest.mark.trading_days("20261221", "20261222")
+async def test_performance_history_refuses_bad_requests_and_keeps_its_shape_without_a_series(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        web = create_app(svc, token=WEB_TOKEN)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
+
+            async def get(query: str) -> httpx.Response:
+                return await client.get(f"/api/v1/strategies/performance/history?{query}", headers=_headers())
+
+            no_credit = {"field": "basis", "reason": "basis_unavailable", "basis_available": ["cash"]}
+            for query, status, data in (
+                ("", 422, {"field": "target"}),
+                ("sid=s1&group=all", 422, {"field": "target"}),
+                ("sid=s1&sids=", 422, {"field": "target"}),
+                ("sid=nope", 404, None),
+                ("group=selected", 422, {"field": "group"}),
+                ("sids=s1,nope", 422, {"field": "sids", "reason": "unknown", "sids": ["nope"]}),
+                ("sid=s1&period=week", 422, {"field": "period"}),
+                ("sid=s1&basis=mixed", 422, {"field": "basis"}),
+                ("sid=s1&basis=credit_limit", 422, no_credit),
+                ("sid=s_excl&basis=cash", 422, {**no_credit, "basis_available": []}),
+                ("sid=s1&from=2026-12-01", 422, {"field": "from"}),
+                ("sid=s1&from=00010101", 422, {"field": "from"}),
+                ("sid=s1&to=all", 422, {"field": "to"}),
+                ("sid=s1&page_to=20261301", 422, {"field": "page_to"}),
+                ("sid=s1&period=month&from=20261220&to=20261210", 422, {"field": "from"}),  # one month all the same
+                ("group=all&account_id=acc_stock", 422, {"field": "account_id"}),
+                ("sids=s1&account_id=acc_stock", 422, {"field": "account_id"}),
+                ("sid=s1&account_id=acc_credit", 404, {"field": "account_id"}),
+            ):
+                r = await get(query)
+                assert (r.status_code, r.json()["error"]["data"]) == (status, data), query
+
+            nothing = {
+                "basis": None, "coverage": None, "page": None, "series_start": None, "range": None, "live": None,
+                "basis_available": [], "buckets": [], "breaks": [], "truncated": False, "next_page_to": None,
+            }  # fmt: skip
+            for query, outcome, key in (
+                ("sids=&period=month", ("unavailable", ["empty"]), "selected"),
+                ("sids=&period=month&basis=cash", ("unavailable", ["empty"]), "selected"),
+                ("sid=s_excl&period=month", ("not_tracked", ["not_shared"]), "s_excl"),
+            ):
+                body = (await get(query)).json()
+                assert (body["status"], body["reasons"]) == outcome and body["target"]["key"] == key, query
+                assert {k: body[k] for k in nothing} == nothing, query
+                assert body["request"] == {"from": "all", "to": "20261221", "page_to": None}
+                assert body["normalized"] == {"from": None, "to": "20261220"}
+
+            series = (await get("sid=s1&from=20260101&to=99991231")).json()  # far beyond the last session
+            assert set(series) == set(body) and series["normalized"]["to"] == "20261220"
+            assert (series["page"], series["buckets"], series["live"]["day"]) == (None, [], "20261221")
+            assert series["range"]["null_reason"] == "no_capital"
+
+            with monkeypatch.context() as loading:
+                loading.setattr(app.pnl, "_ready", lambda: False)
+                r = await get("sid=s1")
+                assert r.json()["error"]["code"] == E_ACCOUNT_NOT_READY
+                assert r.json()["error"]["data"] == {"reason": "pnl_initializing"}
+            with monkeypatch.context() as failing:
+                failing.setattr(app.pnl, "_ready", lambda: 1 / 0)
+                r = await get("sid=s1")
+                assert (r.status_code, r.json()["error"]["data"]) == (500, {"reason": "pnl_read_failed"})
     finally:
         app.db.close()

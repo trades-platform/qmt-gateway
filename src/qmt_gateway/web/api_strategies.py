@@ -176,6 +176,27 @@ def build_strategies_router(
         )
         return json_response(data, status_code=200, headers=NO_STORE)
 
+    async def get_strategies_performance_history(request: Request) -> Response:
+        q = request.query_params
+        targets = [name for name in ("sid", "group", "sids") if name in q]
+        if len(targets) != 1:
+            raise GatewayError(E_INVALID_PARAM, "give exactly one of sid, group and sids", data={"field": "target"})
+        account_id = q.get("account_id") or None
+        if account_id is not None and targets != ["sid"]:
+            raise GatewayError(E_INVALID_PARAM, "account_id needs a sid", data={"field": "account_id"})
+        data = svc.strategies_performance_history(
+            sid=q.get("sid"),
+            group=q.get("group"),
+            sids=_sids_param(request, svc.strategy_registry.generation.strategies),
+            period=q.get("period", "day"),
+            from_day=q.get("from"),
+            to_day=q.get("to"),
+            page_to=q.get("page_to"),
+            basis=q.get("basis"),
+            account_id=account_id,
+        )
+        return json_response(data, status_code=200, headers=NO_STORE)
+
     async def get_strategy_pnl_daily(request: Request, sid: str) -> Response:
         q = request.query_params
         data = svc.strategy_pnl_daily(
@@ -388,6 +409,12 @@ def build_strategies_router(
     router.add_api_route("/api/v1/strategies/pnl", get_strategies_pnl, methods=["GET"], response_model=None)
     router.add_api_route(
         "/api/v1/strategies/performance", get_strategies_performance, methods=["GET"], response_model=None
+    )
+    router.add_api_route(
+        "/api/v1/strategies/performance/history",
+        get_strategies_performance_history,
+        methods=["GET"],
+        response_model=None,
     )
     router.add_api_route(
         "/api/v1/strategies/{sid}/pnl/daily", get_strategy_pnl_daily, methods=["GET"], response_model=None
