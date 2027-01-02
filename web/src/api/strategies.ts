@@ -841,8 +841,6 @@ export const strategiesApi = {
     strategyRows<StrategyOrderView>(sid, "orders", query, signal),
   trades: (sid: string, query: StrategyRowsQuery = {}, signal?: AbortSignal) =>
     strategyRows<StrategyTradeView>(sid, "trades", query, signal),
-  pnl: (signal?: AbortSignal) =>
-    request<StrategiesPnlResp>("GET", "/strategies/pnl", undefined, signal).then((r) => r.data),
   /** 日期为 YYYYMMDD，省略时取近一年 */
   pnlDaily: (sid: string, range: { from?: string; to?: string; account_id?: string } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams(Object.entries(range).filter(([, v]) => v)).toString();

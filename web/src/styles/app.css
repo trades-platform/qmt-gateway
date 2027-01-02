@@ -3533,6 +3533,229 @@ details.b10-section > summary ~ * {
   margin-top: 6px;
 }
 
+/* ---------- 组合业绩面板 ---------- */
+/* 浮层要伸出面板，并盖住下面的策略列表；.panel 默认 overflow: hidden 会把它裁掉 */
+.panel.perf {
+  container-type: inline-size;
+  flex: none;
+  position: relative;
+  z-index: 2;
+  overflow: visible;
+}
+.perf-head {
+  height: auto;
+  min-height: 40px;
+  flex-wrap: wrap;
+  gap: 0 12px;
+  padding: 0 12px;
+}
+.perf-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 6px 0;
+}
+.perf-figs {
+  display: flex;
+  align-items: stretch;
+}
+/* 三组按 2:3:1 分宽，8 位金额不重叠 */
+.perf-block {
+  flex: 2 1 0;
+  min-width: 0;
+  padding: 8px 12px 10px;
+}
+.perf-block:nth-child(2) {
+  flex-grow: 3;
+}
+.perf-block:nth-child(3) {
+  flex-grow: 1;
+}
+.perf-block + .perf-block {
+  border-left: 1px solid var(--line);
+}
+.perf-cap {
+  margin: 0 0 6px;
+  color: var(--fg2);
+  font-size: 11px;
+  font-weight: 400;
+}
+.perf-dl {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+}
+.perf-dl dt {
+  color: var(--fg2);
+  font-size: 12px;
+}
+.perf-dl dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.perf-val {
+  font: 600 16px/1.4 var(--mono);
+  white-space: nowrap;
+}
+.perf-rate {
+  display: block;
+  font: 600 13px/1.4 var(--mono);
+  white-space: nowrap;
+}
+.perf-sub {
+  min-height: 16px;
+  color: var(--fg2);
+  font-size: 11px;
+}
+.perf-mixed-scroll {
+  overflow-x: auto;
+}
+.perf-mixed :is(th, td):first-child {
+  padding-left: 12px;
+  white-space: nowrap;
+}
+.perf-mixed tr:last-child > td {
+  border-bottom: 0;
+}
+.perf-mixed .sum td {
+  padding-block: 6px;
+}
+.perf-mixed .ledger-sub {
+  min-height: 15px;
+}
+.perf-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--fg2);
+  font-size: 12px;
+}
+.perf-foot .idle-capital {
+  margin-left: auto;
+  color: var(--warn);
+}
+.perf-head .ledger-scope button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+/* 与三组数字等高，状态变化时下面的列表不跳 */
+.perf-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  min-height: 114px;
+  padding: 12px;
+  font-size: 12px;
+}
+
+/* 「口径与覆盖」：以整行（面板底栏或回看工具栏）为定位基准，宽度不会超过所在行 */
+.perf-anchor {
+  position: relative;
+}
+.perf-anchor > .popover-panel {
+  left: 12px;
+  width: min(420px, calc(100% - 24px));
+  min-width: 0;
+  max-height: min(480px, 60vh);
+  overflow-y: auto;
+}
+.perf-anchor > .popover-panel.right {
+  left: auto;
+  right: 0;
+  width: min(420px, 100%);
+}
+.perf-notes {
+  padding: 4px 6px;
+  color: var(--fg);
+  font-size: 12px;
+}
+.perf-notes h4 {
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+.perf-notes ul {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  color: var(--fg2);
+}
+@container (max-width: 860px) {
+  .perf-figs {
+    flex-wrap: wrap;
+  }
+  .perf-figs > .perf-block {
+    flex: 1 1 100%;
+    padding-block: 6px;
+  }
+  .perf-block + .perf-block {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .perf-block.capital,
+  .perf-dl > .dd-now {
+    display: none;
+  }
+  .perf-cap {
+    margin-bottom: 2px;
+  }
+  .perf-dl {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 12px;
+  }
+  .perf-sub {
+    min-height: 0;
+  }
+  .perf-foot .idle-capital {
+    margin-left: 0;
+  }
+  .perf-mixed {
+    min-width: 720px;
+  }
+}
+
+/* ---------- 策略列表：只作用于 <table class="b10-table ledger-table strategy-table"> ---------- */
+.pnl-rate {
+  font-size: 11px;
+}
+.strategy-table .pnl-note {
+  min-width: 9em;
+}
+/* 放不下时整条换行，不在日期的连字符处断开 */
+.strategy-table .pnl-note > span {
+  display: inline-block;
+}
+/* 操作列固定在右侧，任何宽度下启停按钮都可见。背景必须不透明，所以悬停底色要单独同步 */
+.strategy-table > * > tr > :last-child {
+  position: sticky;
+  right: 0;
+  background: var(--panel);
+}
+.strategy-table > tbody > .b10-row-link:hover > :last-child {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+@container (max-width: 1040px) {
+  .strategy-table {
+    min-width: 0;
+  }
+  .strategy-table .col-acct {
+    display: none;
+  }
+}
+@container (max-width: 920px) {
+  .strategy-table > * > tr > :last-child {
+    border-left: 1px solid var(--line);
+  }
+}
+
 /* ---------- 共享账户分账：页签、成员台账与各页签内容 ---------- */
 .alloc-notice {
   display: flex;

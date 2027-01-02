@@ -2,12 +2,13 @@
 
 import { createContext, useContext, type MutableRefObject } from "react";
 
-import type { StrategiesListResp, StrategySummaryView } from "../../api/strategies";
+import type { PerfWindowKey, StrategiesListResp, StrategySummaryView } from "../../api/strategies";
 
+import type { PerfSelection, PerfState } from "./perf";
 import type { PnlState } from "./pnl";
 import type { ConfirmableAction } from "./StrategyDialogs";
 import type { StrategyEntriesState } from "./strategyEntries";
-import type { StrategyFilter } from "./strategyFilter";
+import type { StrategyFilter, StrategyFilterFacts } from "./strategyFilter";
 
 export interface StrategiesState {
   data: StrategiesListResp | null;
@@ -18,7 +19,14 @@ export interface StrategiesState {
   error: string | null;
   /** 最近一次轮询失败：`data` 是旧数据，不能据此判断能否停机 */
   pollFailed: boolean;
+  perf: PerfState;
+  /** 由 `perf` 派生，只含金额 */
   pnl: PnlState;
+  /** 组合业绩面板的选择；进详情再返回时保留。窗口同时作用于列表 */
+  perfGroup: PerfSelection;
+  setPerfGroup: (g: PerfSelection) => void;
+  perfWindow: PerfWindowKey;
+  setPerfWindow: (w: PerfWindowKey) => void;
   entries: StrategyEntriesState;
   refresh: () => void;
 
@@ -30,6 +38,9 @@ export interface StrategiesState {
   /** 列表筛选；进详情再返回时保留 */
   listFilter: StrategyFilter;
   setListFilter: (f: StrategyFilter) => void;
+  filterFacts: StrategyFilterFacts;
+  /** 列表此刻显示的策略，也是「当前筛选」组合的成员 */
+  shown: readonly StrategySummaryView[];
 
   openStopAll: () => void;
   openCreate: () => void;

@@ -9,6 +9,7 @@ import {
   EPOCH_MS_KEYS,
   EPOCH_US_KEYS,
   fmtBp,
+  fmtPpm,
   fmtByKey,
   fmtDate8,
   fmtE4,
@@ -52,6 +53,11 @@ describe("fmtE4 / fmtBp / priceDp / fmtUs / fmtUsFloat", () => {
     ];
     for (const [val, dp, expected] of cases) expect(fmtE4(val, dp)).toBe(expected);
     for (const bad of [1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN]) expect(() => fmtE4(bad)).toThrow();
+  });
+
+  it("fmtPpm 四舍五入到 0.01%，进位与千分位正确，不出现 -0.00%", () => {
+    const cases = [12_345, -12_350, 49, -49, 999_950, 12_345_678_900, null];
+    expect(cases.map(fmtPpm)).toEqual(["1.23%", "-1.24%", "0.00%", "0.00%", "100.00%", "1,234,567.89%", "--"]);
   });
 
   it("fmtBp / priceDp / fmtUs / fmtUsFloat 边界", () => {

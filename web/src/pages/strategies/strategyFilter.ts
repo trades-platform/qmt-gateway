@@ -10,7 +10,8 @@ export type StrategyStatusGroup = "running" | "idle" | "problem";
 export interface StrategyFilter {
   scope: StrategyScope;
   query: string;
-  status: "" | StrategyStatusGroup | "risk_paused";
+  /** `idle_capital`：未运行但账本里还有资金，或算不出有没有 */
+  status: "" | StrategyStatusGroup | "risk_paused" | "idle_capital";
   /** `none`：未指定模式 */
   mode: "" | "live" | "paper" | "observe" | "none";
   /** `none`：未配置托管方式 */
@@ -32,6 +33,16 @@ export interface StrategyFilterMeta {
   hiddenProblems: number;
 }
 
+/** 来自业绩轮询（10s）的名单，由 `filterFactsOf` 生成。 */
+export interface StrategyFilterFacts {
+  /** 网关认为异常的策略 */
+  problems: ReadonlySet<string>;
+  /** 未运行但仍有资金，含算不出权益的 */
+  idleCapital: ReadonlySet<string>;
+}
+
+const NO_FACTS: StrategyFilterFacts = { problems: new Set(), idleCapital: new Set() };
+
 export const UNASSIGNED_ACCOUNT = "__unassigned__";
 
 export const DEFAULT_STRATEGY_FILTER: StrategyFilter = {
@@ -45,13 +56,16 @@ export const DEFAULT_STRATEGY_FILTER: StrategyFilter = {
 
 const BUSY_STATES: readonly string[] = ["RUNNING", "STARTING", "STOPPING", "RESTART_WAIT"];
 
-/** 风控暂停、待重启不算异常，仍归入运行中；已归档的策略没有分组。 */
-export function strategyStatusGroup(s: StrategySummaryView): StrategyStatusGroup | null {
+/**
+ * 风控暂停、待重启不算异常，仍归入运行中；已归档的策略没有分组。
+ * 只在「未运行」时采纳网关的异常判断：列表更新更快，运行中的策略绝不能因为旧数据找不到。
+ */
+export function strategyStatusGroup(s: StrategySummaryView, facts = NO_FACTS): StrategyStatusGroup | null {
   if (s.state === "ARCHIVED") return null;
   const proc = procState(s);
   if (s.state === "INVALID" || proc === "FAILED" || proc === "BACKOFF") return "problem";
   if (BUSY_STATES.includes(proc) || (s.kind !== "managed" && s.connected)) return "running";
-  return "idle";
+  return facts.problems.has(s.sid) ? "problem" : "idle";
 }
 
 function matchesExceptStatus(s: StrategySummaryView, f: StrategyFilter): boolean {
@@ -67,21 +81,31 @@ function matchesExceptStatus(s: StrategySummaryView, f: StrategyFilter): boolean
     .every((word) => text.includes(word));
 }
 
-function matchesStatus(s: StrategySummaryView, status: StrategyFilter["status"]): boolean {
+function matchesStatus(s: StrategySummaryView, status: StrategyFilter["status"], facts: StrategyFilterFacts): boolean {
   if (status === "") return true;
   if (status === "risk_paused") return s.state !== "ARCHIVED" && s.risk_paused;
-  return strategyStatusGroup(s) === status;
+  if (status === "idle_capital") return s.state !== "ARCHIVED" && facts.idleCapital.has(s.sid);
+  return strategyStatusGroup(s, facts) === status;
 }
 
 /** 保持原有顺序，已归档的排在最后。 */
-export function filterStrategies(items: readonly StrategySummaryView[], f: StrategyFilter): StrategySummaryView[] {
-  const hit = items.filter((s) => matchesExceptStatus(s, f) && matchesStatus(s, f.status));
+export function filterStrategies(
+  items: readonly StrategySummaryView[],
+  f: StrategyFilter,
+  facts = NO_FACTS,
+): StrategySummaryView[] {
+  const hit = items.filter((s) => matchesExceptStatus(s, f) && matchesStatus(s, f.status, facts));
   return [...hit.filter((s) => s.state !== "ARCHIVED"), ...hit.filter((s) => s.state === "ARCHIVED")];
 }
 
 /** 范围是视图，不算筛选条件。 */
 export function hasActiveFilter(f: StrategyFilter): boolean {
   return f.query.trim() !== "" || f.status !== "" || f.mode !== "" || f.kind !== "" || f.account !== "";
+}
+
+/** 「当前筛选」只在名单与现成的组合不同时才有意义。 */
+export function offersSelection(f: StrategyFilter): boolean {
+  return hasActiveFilter(f) || f.scope === "archived";
 }
 
 /** 已归档的策略没有运行状态，切过去时清空状态条件。 */
@@ -97,10 +121,11 @@ export function filterMeta(
   items: readonly StrategySummaryView[],
   shown: readonly StrategySummaryView[],
   f: StrategyFilter,
+  facts = NO_FACTS,
 ): StrategyFilterMeta {
   const archived = items.filter((s) => s.state === "ARCHIVED").length;
   const pool = items.filter((s) => matchesExceptStatus(s, f));
-  const count = (status: StrategyFilter["status"]): number => pool.filter((s) => matchesStatus(s, status)).length;
+  const count = (status: StrategyFilter["status"]): number => pool.filter((s) => matchesStatus(s, status, facts)).length;
   const shownSids = new Set(shown.map((s) => s.sid));
   return {
     scope: { active: items.length - archived, archived, all: items.length },
@@ -110,10 +135,11 @@ export function filterMeta(
       idle: count("idle"),
       problem: count("problem"),
       risk_paused: count("risk_paused"),
+      idle_capital: count("idle_capital"),
     },
     modes: new Set(items.map((s) => s.mode ?? "none")),
     kinds: new Set(items.map((s) => s.kind ?? "none")),
     accounts: new Set(items.flatMap((s) => (s.allowed_accounts.length > 0 ? s.allowed_accounts : [UNASSIGNED_ACCOUNT]))),
-    hiddenProblems: items.filter((s) => strategyStatusGroup(s) === "problem" && !shownSids.has(s.sid)).length,
+    hiddenProblems: items.filter((s) => strategyStatusGroup(s, facts) === "problem" && !shownSids.has(s.sid)).length,
   };
 }

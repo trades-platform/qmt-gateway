@@ -4,11 +4,11 @@ import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { allocationsApi, type AccountAllocationsResp, type AllocPositionView } from "../../../api/allocations";
-import { api, setToken } from "../../../api/client";
+import { ApiHttpError, api, setToken } from "../../../api/client";
 import * as strategies from "../../../api/strategies";
 import type {
   PnlDailyRowView,
-  StrategiesPnlResp,
+  StrategiesPerformanceResp,
   StrategyConfigDetailResp,
   StrategyOrderView,
   StrategyPageResp,
@@ -20,6 +20,7 @@ import type {
 import { NAV } from "../../../nav";
 import { ShellContext, type ShellState } from "../../../shell/context";
 import { mountDom, type MountedDom } from "../../../test/dom";
+import { basisPerf, cashPerf, mixedPerf, notTrackedPerf, perfGroup, perfItem, perfRates, perfResp, pnlView } from "../../../test/perf";
 
 import { dailyPoints, monthlyPnl, partialMonthStart, rangeStart, sumPnl, type PnlPoint } from "./pnlSeries";
 import { STRATEGY_TABS } from "./tabs";
@@ -69,42 +70,13 @@ function strategy(sid: string, over: Partial<StrategySummaryView> = {}): Strateg
   };
 }
 
-function pnlResp(over: Partial<StrategyPnlView>): StrategiesPnlResp {
-  const item: StrategyPnlView = {
-    sid: "s1",
-    status: "ok",
-    today_e4: 10_000,
-    month_e4: -20_000,
-    year_e4: 30_000,
-    total_e4: 40_000,
-    reasons: [],
-    missing_symbols: [],
-    ex_rights_symbols: [],
-    estimated: [],
-    since_limited: [],
-    as_of_day: "20261225",
-    since_day: "20251103",
-    equity_e4: 0,
-    basis: "cash",
-    accounts: [{ account_id: "acc_a" }],
-    ...over,
-  };
-  const { today_e4, month_e4, year_e4, total_e4 } = item;
-  return {
-    ts_us: 0,
-    items: [item],
-    totals: {
-      today_e4,
-      month_e4,
-      year_e4,
-      total_e4,
-      today_excluded_sids: [],
-      month_excluded_sids: [],
-      year_excluded_sids: [],
-      total_excluded_sids: [],
-    },
-  };
+function pnlOf(over: Partial<StrategyPnlView>): StrategyPnlView {
+  const amounts = { today_e4: 10_000, month_e4: -20_000, year_e4: 30_000, total_e4: 40_000 };
+  return pnlView("s1", { ...amounts, since_day: "20251103", ...over });
 }
+
+const performanceOf = (over: Partial<StrategyPnlView>, perf = cashPerf()): StrategiesPerformanceResp =>
+  perfResp([perfItem(pnlOf(over), perf)]);
 
 function dailyRow(trading_day: string, pnl_e4: number | null, cum_pnl_e4: number | null): PnlDailyRowView {
   return {
@@ -130,7 +102,7 @@ function dailyResp(
     sid: "s1",
     from: "20261116",
     to: "20261227",
-    summary: pnlResp(summary).items[0]!,
+    summary: pnlOf(summary),
     rows: [
       dailyRow("20261127", 10_000, 10_000),
       dailyRow("20261130", 20_000, 30_000),
@@ -271,7 +243,7 @@ const liveStreams = (): string[] => streams.filter((s) => !s.signal.aborted).map
 
 beforeEach(() => {
   streams = [];
-  vi.spyOn(strategiesApi, "pnl").mockRejectedValue(new Error("no pnl"));
+  vi.spyOn(strategiesApi, "performance").mockRejectedValue(new Error("no performance"));
   vi.spyOn(strategiesApi, "getConfig").mockResolvedValue(configResp({}));
   vi.spyOn(allocationsApi, "get").mockResolvedValue(allocResp(null));
   vi.spyOn(strategiesApi, "entries").mockResolvedValue({ strategies: {} });
@@ -479,16 +451,29 @@ describe("策略列表与详情页路由", () => {
     }
   });
 
-  it("概览顶部显示四项收益、数据日期与口径；不统计的策略只说明原因", async () => {
-    const pnl = vi.spyOn(strategiesApi, "pnl").mockResolvedValue(pnlResp({ basis: "credit_limit" }));
+  it("概览顶部显示四项收益、收益率、最大回撤与口径；混合口径分开写，不统计的策略只说明原因", async () => {
+    const perf = vi.spyOn(strategiesApi, "performance").mockResolvedValue(performanceOf({ basis: "credit_limit" }));
     await open("/strategies/s1", [strategy("s1")]);
-    const tiles = [...dom!.host.querySelectorAll(".b10-alloc-tile")].map((t) => t.textContent);
-    expect(tiles).toEqual(["今日收益+1.00", "本月收益-2.00", "今年收益+3.00", "累计收益+4.00自 2025-11-03 起"]);
-    expect(dom!.host.textContent).toContain("截至 12-25");
+    const tiles = (): (string | null)[] => [...dom!.host.querySelectorAll(".b10-alloc-tile")].map((t) => t.textContent);
+    expect(tiles()).toEqual([
+      "今日收益+1.00+0.28%",
+      "本月收益-2.00+0.50%期间资金规模变化",
+      "今年收益+3.00+6.00%",
+      "累计收益+4.00+8.91%自 2025-11-03 起",
+    ]);
+    expect(dom!.host.textContent).toContain("截至 12-25最大回撤（全部） 3.42%");
     expect(dom!.host.textContent).toContain("未扣融资利息");
     await dom!.unmount();
 
-    pnl.mockResolvedValue(pnlResp({ status: "not_tracked", reasons: ["paper"], basis: null, as_of_day: null }));
+    const mixed = mixedPerf(basisPerf(perfRates()), basisPerf(null, [], ["backfilling"]));
+    perf.mockResolvedValue(performanceOf({ basis: "mixed" }, mixed));
+    await open("/strategies/s1", [strategy("s1")]);
+    expect(tiles()[0]).toBe("今日收益+1.00现金 +0.28%额度 历史收盘价补算中");
+    expect(dom!.host.textContent).toContain("最大回撤（全部） 现金 3.42% · 额度 历史收盘价补算中");
+    await dom!.unmount();
+
+    const paper = { status: "not_tracked", reasons: ["paper"], basis: null, as_of_day: null } as const;
+    perf.mockResolvedValue(performanceOf({ ...paper, reasons: ["paper"] }, notTrackedPerf("paper")));
     await open("/strategies/s1", [strategy("s1", { mode: "paper" })]);
     expect(dom!.host.textContent).toContain("模拟盘暂不统计收益");
     expect(dom!.host.querySelector(".b10-alloc-tile")).toBeNull();
@@ -734,7 +719,7 @@ describe("策略列表与详情页路由", () => {
   });
 
   it("点列表的收益金额直达收益标签，显示曲线、分月、本金进出与口径，可换时间范围", async () => {
-    vi.spyOn(strategiesApi, "pnl").mockResolvedValue(pnlResp({}));
+    vi.spyOn(strategiesApi, "performance").mockResolvedValue(performanceOf({}));
     const flow = { account_id: "acc_a", trading_day: "20261127", ts_us: 1, request_id: "r1", note: null };
     const daily = vi.spyOn(strategiesApi, "pnlDaily").mockResolvedValue(
       dailyResp(
@@ -802,9 +787,9 @@ describe("策略列表与详情页路由", () => {
   });
 
   it("收益单独每 10 秒轮询：晚到的旧响应不覆盖新值，失败保留旧值且不影响列表，未登录不请求", async () => {
-    const pending: { resolve: (r: StrategiesPnlResp) => void; reject: (e: Error) => void }[] = [];
-    const pnl = vi
-      .spyOn(strategiesApi, "pnl")
+    const pending: { resolve: (r: StrategiesPerformanceResp) => void; reject: (e: Error) => void }[] = [];
+    const performance = vi
+      .spyOn(strategiesApi, "performance")
       .mockImplementation(() => new Promise((resolve, reject) => pending.push({ resolve, reject })));
     const later: (() => void)[] = [];
     const setIntervalSpy = vi.spyOn(window, "setInterval").mockImplementation(((fn: () => void, ms: number) => {
@@ -813,25 +798,72 @@ describe("策略列表与详情页路由", () => {
     }) as unknown as typeof window.setInterval);
 
     await open("/strategies", [strategy("s1")]);
-    expect(pnl).toHaveBeenCalledTimes(1);
+    expect(performance).toHaveBeenCalledTimes(1);
     expect(setIntervalSpy.mock.calls.map((c) => c[1])).toEqual(expect.arrayContaining([4000, 10_000]));
     // 收益还没返回时，策略列表已经可用
     expect(scopeText()).toBe("使用中 1");
     later[0]!();
-    await act(async () => pending[1]!.resolve(pnlResp({ today_e4: 20_000 })));
-    await act(async () => pending[0]!.resolve(pnlResp({ today_e4: 10_000 })));
-    const today = (): string | null | undefined => dom!.host.querySelector("tbody td.b10-num")?.textContent;
+    await act(async () => pending[1]!.resolve(performanceOf({ today_e4: 20_000 })));
+    await act(async () => pending[0]!.resolve(performanceOf({ today_e4: 10_000 })));
+    const today = (): string | null | undefined => dom!.host.querySelector("tbody td.b10-num .mono")?.textContent;
     expect(today()).toBe("+2.00");
     later[0]!();
     await act(async () => pending[2]!.reject(new Error("down")));
     expect(today()).toBe("+2.00");
-    expect(dom!.host.textContent).toContain("收益数据可能过期");
+    expect(dom!.host.textContent).toContain("数据停在 10:32:05");
     expect(dom!.host.querySelector(".banner-danger")).toBeNull();
     await dom!.unmount();
 
-    pnl.mockClear();
+    performance.mockClear();
     await open("/strategies", [], { ...SHELL, hasToken: false });
-    expect(pnl).not.toHaveBeenCalled();
+    expect(performance).not.toHaveBeenCalled();
+  });
+
+  it("「当前筛选」按显示的策略汇总：没有策略时不发名单，超限时禁用，名单被拒时去掉名单重取", async () => {
+    const calls = (): (readonly string[] | undefined)[] => performance.mock.calls.map(([q]) => q?.sids);
+    const answer = (sids?: readonly string[]): StrategiesPerformanceResp => {
+      const data = performanceOf({});
+      return { ...data, groups: { ...data.groups, selected: sids ? perfGroup([...sids]) : null } };
+    };
+    const performance = vi.spyOn(strategiesApi, "performance").mockImplementation(async (q) => answer(q?.sids));
+    const many = Array.from({ length: 200 }, (_, i) => strategy(`bulk${i}`, { entry: null }));
+    await open("/strategies", [strategy("s2"), strategy("s1"), ...many]);
+    const search = (text: string): Promise<void> => dom!.change(dom!.find('[aria-label="搜索策略"]'), text);
+    const panel = (): string => dom!.find(".perf").textContent ?? "";
+    const debounced = (): Promise<void> => act(async () => new Promise((r) => setTimeout(r, 320)));
+    expect(panel()).not.toContain("当前筛选");
+
+    // 出现时不自动切过去
+    await search("s");
+    expect(panel()).toContain("当前筛选 2");
+    expect(calls()).toEqual([undefined]);
+    await dom!.click(dom!.button("当前筛选"));
+    await settle();
+    expect(calls().at(-1)).toEqual(["s1", "s2"]);
+    expect(panel()).toContain("按当前 2 个策略回看");
+
+    const before = calls().length;
+    await search("nothing");
+    await debounced();
+    expect(panel()).toContain("当前筛选没有策略");
+    expect(calls()).toHaveLength(before);
+
+    performance.mockImplementation(async (q) => {
+      if (q?.sids) throw new ApiHttpError(422, "E_INVALID_PARAM", "x", { field: "sids", reason: "unknown" }, "");
+      return perfResp([perfItem(pnlOf({ today_e4: 20_000 }))]);
+    });
+    await search("s1");
+    await debounced();
+    expect(calls().slice(before)).toEqual([["s1"], undefined]);
+    expect(panel()).toContain("名单已变化，等待列表刷新");
+    expect(dom!.find(".strategy-table td.b10-num .mono").textContent).toBe("+2.00");
+
+    // 筛选清空后回到「运行中」；名单过长时不截断
+    await search("");
+    expect(dom!.find('[aria-label="组合"] [aria-pressed="true"]').textContent).toContain("运行中");
+    await dom!.change(dom!.find('[aria-label="按模式筛选"]'), "live");
+    expect(dom!.button("当前筛选").disabled).toBe(true);
+    expect(panel()).toContain("最多汇总 200 个策略");
   });
 
   it("概览列出不能启动的原因；配置页显示未知字段并可回滚", async () => {

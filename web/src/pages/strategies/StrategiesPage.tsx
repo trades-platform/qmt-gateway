@@ -1,9 +1,9 @@
 /* 策略列表页：全局状态与操作 + 每个策略一行，点进去是详情页。 */
 
-import { useLayoutEffect, useMemo, useRef, type MouseEvent, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, type MouseEvent, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
-import type { PnlMetric, StrategiesPnlResp, StrategySummaryView } from "../../api/strategies";
+import type { StrategyPerfView, StrategySummaryView } from "../../api/strategies";
 import { useAnnotate } from "../../lib/symbolNames";
 import { Button } from "../../ui/Button";
 import { Spinner } from "../../ui/Spinner";
@@ -19,7 +19,9 @@ import {
   STRATEGY_MODE_OPTIONS,
   strategyRowStatus,
 } from "./helpers";
-import { fmtPnlDay, pnlAmount, pnlText, untrackedText, type PnlState } from "./pnl";
+import { drawdownCell, flagsOf, perfBySid, strategyCell, windowLabel, type PerfCell, type PerfState } from "./perf";
+import { fmtPnlDay, untrackedText } from "./pnl";
+import { PortfolioSummary } from "./PortfolioSummary";
 import { shutdownStatus } from "./shutdown";
 import { ShutdownBadge, ShutdownBanner } from "./ShutdownStatus";
 import { strategyPath, useStrategies } from "./strategiesContext";
@@ -27,79 +29,68 @@ import { StrategyRunActions } from "./StrategyActions";
 import { clearFilters, filterMeta, filterStrategies, hasActiveFilter, withScope } from "./strategyFilter";
 import { StrategyFilterBar, StrategyScopeTabs } from "./StrategyFilterBar";
 
-function PnlCells({ sid, pnl }: { sid: string; pnl: PnlState }): ReactNode {
-  const it = pnl.data?.items.find((x) => x.sid === sid);
-  const untracked = it ? untrackedText(it) : null;
-  const cells = it ? (["today", "total"] as const).map((metric) => ({ metric, ...pnlText(it, metric) })) : [];
-  const annotate = useAnnotate(cells.map((v) => v.title ?? ""));
-  if (!it || untracked) {
-    return (
-      <td colSpan={2} className="b10-num muted" title={untracked?.long}>
-        {untracked?.short ?? (pnl.data ? "—" : pnl.failed ? "加载失败" : "加载中")}
-      </td>
-    );
-  }
-  return cells.map((v) => (
-    <td key={v.metric} className="b10-num" title={v.title && annotate(v.title)}>
-      <Link to={strategyPath(sid, "pnl")} className="pnl-link">
-        <div className={`mono ${v.cls}`}>{v.text}</div>
-        {v.note && (
+function PerfTd({ cell, to }: { cell: PerfCell; to: string }): ReactNode {
+  const annotate = useAnnotate([cell.title ?? ""]);
+  return (
+    <td className="b10-num">
+      <Link to={to} className="pnl-link" title={cell.title && annotate(cell.title)}>
+        {cell.amount && <div className={`mono ${cell.amount.cls}`}>{cell.amount.text}</div>}
+        {cell.lines.map((l, i) => (
+          <div key={i} className={l.plain ? "b10-hint pnl-note" : `mono pnl-rate ${l.cls}`}>
+            <SymbolText>{l.label ? `${l.label} ${l.text}` : l.text}</SymbolText>
+          </div>
+        ))}
+        {cell.notes.length > 0 && (
           <div className="b10-hint pnl-note">
-            <SymbolText>{v.note}</SymbolText>
+            {cell.notes.map((n, i) => (
+              <Fragment key={i}>
+                {i > 0 && " · "}
+                <span className={n.warn ? "tone-warn" : undefined}>
+                  <SymbolText>{n.text}</SymbolText>
+                </span>
+              </Fragment>
+            ))}
           </div>
         )}
       </Link>
     </td>
-  ));
-}
-
-function PnlTotals({
-  pnl,
-  nameOf,
-  partial,
-}: {
-  pnl: PnlState;
-  nameOf: (sid: string) => string;
-  /** 有策略没有显示在列表中；合计始终覆盖全部策略 */
-  partial: boolean;
-}): ReactNode {
-  const annotate = useAnnotate((pnl.data?.items ?? []).map((it) => nameOf(it.sid)));
-  if (!pnl.data) return pnl.failed && <Tag tone="warn">收益加载失败</Tag>;
-  const { items, totals }: StrategiesPnlResp = pnl.data;
-  const tracked = items.filter((it) => it.status !== "not_tracked");
-  if (tracked.length === 0) return null;
-  const total = (metric: PnlMetric, label: string): ReactNode => {
-    const v = pnlAmount(totals[`${metric}_e4`]);
-    const excluded = totals[`${metric}_excluded_sids`];
-    const notes = [
-      tracked.some((it) => it[`${metric}_e4`] !== null && it.estimated.includes(metric)) && "含估算",
-      excluded.length > 0 && `不含 ${excluded.length} 个`,
-    ].filter(Boolean);
-    return (
-      <span title={excluded.length > 0 ? annotate(`暂时算不出收益：${excluded.map(nameOf).join("、")}`) : undefined}>
-        {label} <strong className={`mono ${v.cls}`}>{v.text}</strong>
-        {notes.length > 0 && <span className="muted">（{notes.join("，")}）</span>}
-      </span>
-    );
-  };
-  // 各账户换日时间可能不同，取最早的一天，不夸大数据的新旧
-  const asOf = tracked.flatMap((it) => it.as_of_day ?? []).sort()[0];
-  return (
-    <span className="pnl-totals">
-      {partial && (
-        <span className="muted" title="包含已归档和当前未显示的策略">
-          全部策略
-        </span>
-      )}
-      {total("today", "今日合计")}
-      {total("total", "累计合计")}
-      {asOf && <span className="muted">截至 {fmtPnlDay(asOf, null)}</span>}
-      {pnl.failed && <Tag tone="warn">收益数据可能过期</Tag>}
-    </span>
   );
 }
 
-function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): ReactNode {
+function PerfCells({ sid, it, perf }: { sid: string; it: StrategyPerfView | undefined; perf: PerfState }): ReactNode {
+  const untracked = it ? untrackedText(it.pnl) : null;
+  if (!it || !perf.data || untracked) {
+    return (
+      <td colSpan={3} className="b10-num muted" title={untracked?.long}>
+        {untracked?.short ?? (!perf.data && perf.failed ? "加载失败" : "加载中")}
+      </td>
+    );
+  }
+  const { window, closed_date } = perf.data;
+  const tab = strategyPath(sid, "pnl");
+  return (
+    <>
+      <PerfTd cell={strategyCell(it, "today", closed_date)} to={tab} />
+      <PerfTd
+        cell={strategyCell(it, window === "all" ? "total" : "window", closed_date)}
+        to={`${tab}&range=${window}`}
+      />
+      <PerfTd cell={drawdownCell(it.perf, closed_date)} to={`${tab}&range=${window}`} />
+    </>
+  );
+}
+
+const BASIS_NOTE = { cash: null, credit_limit: "额度口径", mixed: "两种口径" } as const;
+
+function StrategyRow({
+  s,
+  it,
+  perf,
+}: {
+  s: StrategySummaryView;
+  it: StrategyPerfView | undefined;
+  perf: PerfState;
+}): ReactNode {
   const navigate = useNavigate();
   const status = strategyRowStatus(s);
   const name = s.display_name?.trim();
@@ -112,6 +103,12 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
   }
 
   const mode = findSelectOption(STRATEGY_MODE_OPTIONS, s.mode ?? "");
+  const basis = it?.perf.basis ?? it?.pnl.basis;
+  const hosting = [
+    STRATEGY_KIND_SHORT[s.kind ?? ""] ?? "未配置",
+    basis && BASIS_NOTE[basis],
+    it && flagsOf(it.perf).has("legacy_ledger") && "旧实盘账本",
+  ].filter(Boolean);
   // 正常状态合并成一行灰字，只有需要留意的才用标签
   const facts = [
     status.detail,
@@ -138,7 +135,7 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
       <td>
         {s.mode === "live" ? <Tag tone="accent">实盘</Tag> : <div>{mode?.label ?? "未指定"}</div>}
         <div className="ledger-sub" title={s.kind ?? undefined}>
-          {STRATEGY_KIND_SHORT[s.kind ?? ""] ?? "未配置"}
+          {hosting.join(" · ")}
         </div>
       </td>
       <td>
@@ -154,8 +151,8 @@ function StrategyRow({ s, pnl }: { s: StrategySummaryView; pnl: PnlState }): Rea
         </div>
         {facts.length > 0 && <div className="ledger-sub b10-status-detail">{facts.join(" · ")}</div>}
       </td>
-      <PnlCells sid={s.sid} pnl={pnl} />
-      <td className="mono strategy-accounts" title={s.allowed_accounts.join("、") || undefined}>
+      <PerfCells sid={s.sid} it={it} perf={perf} />
+      <td className="mono strategy-accounts col-acct" title={s.allowed_accounts.join("、") || undefined}>
         {s.allowed_accounts.slice(0, 2).map((a) => (
           <div key={a}>{a}</div>
         ))}
@@ -192,7 +189,8 @@ export function StrategiesPage(): ReactNode {
     busySid,
     error,
     pollFailed,
-    pnl,
+    perf,
+    perfWindow,
     refresh,
     selectedRestoreSids,
     toggleRestoreSid,
@@ -200,6 +198,8 @@ export function StrategiesPage(): ReactNode {
     listScroll,
     listFilter,
     setListFilter,
+    filterFacts,
+    shown,
     openStopAll,
     openCreate,
   } = useStrategies();
@@ -212,8 +212,14 @@ export function StrategiesPage(): ReactNode {
   const displayNameBySid = new Map((data?.items ?? []).map((s) => [s.sid, s.display_name ?? null]));
 
   const items = data?.items;
-  const shown = useMemo(() => filterStrategies(items ?? [], listFilter), [items, listFilter]);
-  const meta = useMemo(() => filterMeta(items ?? [], shown, listFilter), [items, shown, listFilter]);
+  const meta = useMemo(
+    () => filterMeta(items ?? [], shown, listFilter, filterFacts),
+    [items, shown, listFilter, filterFacts],
+  );
+  const bySid = useMemo(() => perfBySid(perf.data), [perf.data]);
+  // 切换窗口后，标题和数字要等新结果到了再一起换
+  const shownWindow = perf.data?.window ?? perfWindow;
+  const closedThrough = perf.data?.closed_through;
 
   // 整页在外层容器里滚动，路由切换不会自动恢复位置
   useLayoutEffect(() => {
@@ -261,7 +267,7 @@ export function StrategiesPage(): ReactNode {
     }
     if (hasActiveFilter(listFilter)) {
       const widened = withScope(listFilter, "all");
-      const elsewhere = filterStrategies(data.items, widened).length;
+      const elsewhere = filterStrategies(data.items, widened, filterFacts).length;
       return emptyBox(
         "没有符合条件的策略",
         elsewhere > 0 ? "其他范围中有匹配的策略。" : "请调整关键词或筛选条件。",
@@ -361,15 +367,12 @@ export function StrategiesPage(): ReactNode {
         </div>
       )}
 
+      <PortfolioSummary />
+
       <div className="panel ledger">
         <div className="panel-head ledger-head">
           <span className="title">策略列表</span>
           {meta.scope.all > 0 && <StrategyScopeTabs filter={listFilter} meta={meta} onChange={setListFilter} />}
-          <PnlTotals
-            pnl={pnl}
-            nameOf={(sid) => formatStrategyLabel(sid, displayNameBySid.get(sid))}
-            partial={shown.length < meta.scope.all}
-          />
           <span className="strategy-gen mono" title="策略配置版本">
             gen #{data?.gen_id ?? "-"}
           </span>
@@ -386,7 +389,7 @@ export function StrategiesPage(): ReactNode {
         )}
         <div className="panel-body">
           {shown.length > 0 ? (
-            <table className="b10-table ledger-table">
+            <table className="b10-table ledger-table strategy-table">
               <thead>
                 <tr>
                   <th scope="col">策略名称 / ID</th>
@@ -396,15 +399,22 @@ export function StrategiesPage(): ReactNode {
                     今日收益（元）
                   </th>
                   <th scope="col" className="b10-num">
-                    累计收益（元）
+                    {shownWindow === "all"
+                      ? "累计收益（元）"
+                      : `${windowLabel(shownWindow)}收益，至${closedThrough ? ` ${fmtPnlDay(closedThrough, null)} ` : "最近"}收盘`}
                   </th>
-                  <th scope="col">账户</th>
+                  <th scope="col" className="b10-num">
+                    最大回撤（{windowLabel(shownWindow)}）
+                  </th>
+                  <th scope="col" className="col-acct">
+                    账户
+                  </th>
                   <th scope="col">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {shown.map((s) => (
-                  <StrategyRow key={s.sid} s={s} pnl={pnl} />
+                  <StrategyRow key={s.sid} s={s} it={bySid.get(s.sid)} perf={perf} />
                 ))}
               </tbody>
             </table>
