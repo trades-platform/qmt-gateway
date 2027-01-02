@@ -590,6 +590,7 @@ qgw-strategy state backup <sid> /backup/s1-20261228.db --state-root /var/lib/qgw
   - `GET /api/v1/strategies`、`GET /api/v1/strategies/{sid}/status`
   - `GET /api/v1/strategies/{sid}/preflight?rev=<版本>`：只读的启动前检查，省略 `rev` 时检查「启动」会使用的版本，返回 `{sid, rev, ok, blockers[], warnings[]}`
   - `GET /api/v1/strategies/pnl`、`GET /api/v1/strategies/{sid}/pnl/daily?from=&to=&account_id=`：策略收益（口径见 `doc/shared-account-allocation.md` §11）
+  - `GET /api/v1/strategies/performance?window=&sids=`、`GET /api/v1/strategies/performance/history?sid=|group=|sids=&period=&from=&to=&page_to=&basis=&account_id=`：策略与组合的收益率、回撤，以及按日、月、年回看。口径、参数与错误见 `doc/shared-account-allocation.md` §11.1–§11.2；跨页取数必须按其中的四元组校验
   - `GET /api/v1/strategies/{sid}/orders?trading_day=&active_only=&account_id=&limit=&offset=`、`GET /api/v1/strategies/{sid}/trades?trading_day=&account_id=&limit=&offset=`：只读，最新的在前，返回 `{sid, trading_day, items[], limit, offset, has_more}`。`trading_day` 省略时为今日；但 `active_only=true` 且省略日期时不限日期，以免漏掉以前未了结的挂单。`limit` 默认 200，最大 500，越界返回 `422`
   - `POST /api/v1/strategies/{sid}/start|stop|restart|pause|resume`。没有单独的撤单接口：页面的「暂停并全部撤单」调用 `pause` 并带 `cancel_open=true`，会同时暂停该策略的全部新委托
   - `POST /api/v1/strategies/restore-last-run`、`POST /api/v1/strategies/stop-all`

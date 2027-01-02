@@ -228,6 +228,326 @@ export interface StrategyPnlDailyResp {
   notes: { code: string; text: string }[];
 }
 
+export type PerfBasis = "cash" | "credit_limit";
+export type PerfWindowKey = "all" | "ytd" | "1y" | "90d" | "30d";
+export type PerfMetric = PnlMetric | "window";
+export type PerfStatus = PnlFigures["status"] | "no_capital";
+export type PerfLiveState = "live" | "closed" | "unavailable";
+
+/*
+ * 业绩接口的数字：`*_ppm` 是百万分之一（1% = 10000），`*_e6` 是净值 × 10⁶，`*_e4` 是万分之一元，日期是 YYYYMMDD。
+ * 字段恒出现，算不出或不适用时为 null。`reasons`、`flags` 的取值见 doc/shared-account-allocation.md §11.1。
+ * 不要用日收益率或 `nav_e6` 连乘区间收益率，直接取服务端给出的区间值。
+ */
+
+/** 一条收盘序列覆盖的账本，以及翻页校验用的两个指纹。 */
+export interface PerfCoverage {
+  sids: string[];
+  ledger_count: number;
+  ledger_hash: string;
+  /** 序列没有算出来时为 null */
+  series_rev: string | null;
+}
+
+/** 只含已收盘日的区间统计；收益率、金额、日样本、回撤各有自己的覆盖范围。 */
+export interface PerfWindow {
+  key: PerfWindowKey | "custom";
+  /** null 表示无下界 */
+  requested_from: string | null;
+  requested_to: string;
+  /** 实际参与计算的上界，不晚于 `closed_date` */
+  cap_day: string;
+  expected_to_day: string | null;
+  to_day: string | null;
+  /** `return_ppm` 为 null 的主因 */
+  null_reason: string | null;
+  reasons: string[];
+  flags: string[];
+  estimated: boolean;
+
+  return_ppm: number | null;
+  effective_from: string | null;
+  /** close：从 `effective_from` 收盘起算，不含当日；其余两种含当日 */
+  from_kind: "inception" | "funding" | "close" | null;
+  start_anchored: boolean;
+  end_anchored: boolean;
+  complete: boolean;
+
+  pnl_e4: number | null;
+  pnl_from: string | null;
+  pnl_complete: boolean;
+  inflow_e4: number | null;
+  outflow_e4: number | null;
+
+  days: number;
+  up_days: number;
+  flat_days: number;
+  down_days: number;
+  best_day_ppm: number | null;
+  worst_day_ppm: number | null;
+  missing_days: number;
+  bridged_steps: number;
+  flow_days: number;
+  days_complete: boolean;
+
+  /** 回撤是正数；峰、谷、修复日只对应百分比回撤，不对应 `max_drawdown_e4` */
+  max_drawdown_ppm: number | null;
+  current_drawdown_ppm: number | null;
+  drawdown_from: string | null;
+  drawdown_complete: boolean;
+  dd_peak_day: string | null;
+  dd_trough_day: string | null;
+  dd_recovered_day: string | null;
+  max_drawdown_e4: number | null;
+}
+
+/** 从上一收盘到现在的一步，不计入任何收盘区间。 */
+export interface PerfLive {
+  day: string;
+  kind: "sample" | "idle" | "break";
+  reason: string | null;
+  pnl_e4: number | null;
+  return_ppm: number | null;
+  nav_e6: number | null;
+  drawdown_ppm: number | null;
+  position_ratio_ppm: number | null;
+  estimated: boolean;
+  nav_estimated: boolean;
+  drawdown_estimated: boolean;
+}
+
+export interface PerfRates extends Record<`return_${PnlMetric}_ppm`, number | null> {
+  flags: string[];
+  /** 每个为 null 的指标的主因；没有时为 {} */
+  nulls: Partial<Record<PerfMetric, string>>;
+  estimated: PerfMetric[];
+  /** 有值但没有从应有的起点算起的指标，实际起算日在 `since` */
+  since_limited: PnlMetric[];
+  since: Partial<Record<PnlMetric, string>>;
+  as_of_day: string | null;
+  last_close_day: string | null;
+  live_state: PerfLiveState;
+  live_reason: string | null;
+  anchor_kind: "inception" | "refunded" | "rebased" | "break" | null;
+  effective_from: string | null;
+  last_funded_day: string | null;
+  nav_e6: number | null;
+  nav_estimated: boolean;
+  net_capital_e4: number | null;
+  /** 仅现金口径 */
+  position_ratio_ppm: number | null;
+  live: PerfLive | null;
+  window: PerfWindow;
+}
+
+export interface BasisPerf {
+  status: PerfStatus;
+  reasons: string[];
+  coverage: PerfCoverage;
+  rates: PerfRates | null;
+}
+
+export interface Perf {
+  status: PerfStatus;
+  reasons: string[];
+  basis: PerfBasis | "mixed" | null;
+  /** `basis` 为 mixed 或 null 时为 null */
+  coverage: PerfCoverage | null;
+  /** mixed 时恒为 null，比率在 `by_basis` 里；没有序列时也为 null */
+  rates: PerfRates | null;
+  by_basis: Record<PerfBasis, BasisPerf> | null;
+}
+
+/** 组合的金额：只合计算得出来的成员，未计入的列在 `*_excluded_sids`。 */
+export interface GroupPnl extends PnlAmounts, Record<`${PnlMetric}_excluded_sids`, string[]> {
+  estimated: PnlMetric[];
+  /** 成员的「今日」不一致时为 null，此时 `mixed_as_of_day` 为 true */
+  as_of_day: string | null;
+  mixed_as_of_day: boolean;
+  /** 现金权益和两融买入额度不能相加 */
+  by_basis: Record<
+    PerfBasis,
+    { equity_e4: number | null; mv_e4: number | null; equity_excluded_sids: string[]; mv_excluded_sids: string[] }
+  >;
+}
+
+export interface PerfExcludedView {
+  sid: string;
+  basis: PerfBasis;
+  reason: string;
+}
+
+export interface PerfGroup {
+  sids: string[];
+  untracked_sids: string[];
+  excluded: PerfExcludedView[];
+  member_hash: string;
+  pnl: GroupPnl;
+  perf: Perf;
+}
+
+export interface StrategyPerfView {
+  sid: string;
+  /** null 表示已归档 */
+  status_group: "running" | "idle" | "problem" | null;
+  /** 与 `/strategies/pnl` 的条目相同 */
+  pnl: StrategyPnlView;
+  mv_e4: number | null;
+  perf: Perf;
+}
+
+/** 三个名单互不重叠。启动后流水还没读完时，未运行的策略全部在 `unknown_sids`，金额为 null。 */
+export interface IdleCapitalView {
+  sids: string[];
+  /** 有账本但权益算不出；不能当作没有资金 */
+  unknown_sids: string[];
+  /** 没有账本，不知道有没有资金 */
+  untracked_sids: string[];
+  by_basis: Record<PerfBasis, { equity_e4: number | null; mv_e4: number | null }>;
+}
+
+export type PerfGroupKey = "running" | "active" | "all";
+
+export interface StrategiesPerformanceResp {
+  ts_us: number;
+  gen_id: number;
+  method: string;
+  membership_policy: "current_snapshot";
+  window: PerfWindowKey;
+  today: string;
+  closed_date: string;
+  closed_through: string | null;
+  /** 有序列还没来得及构建（原因 `warming`），按原间隔再取即可 */
+  warming: boolean;
+  items: StrategyPerfView[];
+  /** 请求没有带 `sids` 时 `selected` 为 null */
+  groups: Record<PerfGroupKey, PerfGroup> & { selected: PerfGroup | null };
+  not_running_with_capital: IdleCapitalView;
+}
+
+export type HistoryPeriod = "day" | "month" | "year";
+
+/** 三选一。`sids` 为空数组表示空组合，不会变成全部。 */
+export type HistoryTarget =
+  | { sid: string; group?: never; sids?: never }
+  | { group: PerfGroupKey; sid?: never; sids?: never }
+  | { sids: readonly string[]; sid?: never; group?: never };
+
+export interface HistoryQuery {
+  target: HistoryTarget;
+  period: HistoryPeriod;
+  /** YYYYMMDD，或 "all" 表示无下界。必填：日周期省略时服务端只取最近 366 天，不是全部 */
+  from: string;
+  /** 省略时由服务端取「今天」。翻页必须带上第一页回显的 `request.to`，因为「今天」跨日会变 */
+  to?: string;
+  /** 只裁页，取上一页的 `next_page_to`；其他参数原样不变 */
+  page_to?: string;
+  basis?: PerfBasis;
+  /** 只能与 `sid` 同用 */
+  account_id?: string;
+}
+
+/** 一个自然日、月或年。混合口径时只有金额，比率和 `days` 为 null。 */
+export interface HistoryBucket {
+  /** YYYYMMDD、YYYYMM 或 YYYY */
+  key: string;
+  /** 日周期为 point 或 gap（缺收盘价），月、年为 bucket */
+  kind: "point" | "gap" | "bucket";
+  from_day: string | null;
+  to_day: string | null;
+  partial: boolean;
+  ended: boolean;
+  /** 按请求时刻现算，不受翻页校验保护 */
+  finalized: boolean;
+  estimated: boolean;
+  nav_estimated: boolean;
+  drawdown_estimated: boolean;
+  reasons: string[];
+  flags: string[];
+  pnl_e4: number | null;
+  return_ppm: number | null;
+  effective_from: string | null;
+  from_kind: PerfWindow["from_kind"];
+  /** 期内最大回撤，峰从期初起算；日周期恒为 null */
+  max_drawdown_ppm: number | null;
+  /** 期末距历史高点的回撤，与 `max_drawdown_ppm` 的峰不同 */
+  drawdown_ppm: number | null;
+  nav_e6: number | null;
+  /** 混合口径时是现金权益与两融买入额度之和，不宜展示 */
+  equity_e4: number | null;
+  inflow_e4: number | null;
+  outflow_e4: number | null;
+  days: number | null;
+}
+
+export type HistoryBreak =
+  /** 净值从 1 重新开始。`before` 为 true 时新段含 `day` 当日的收益，否则 `day` 只作基准 */
+  | { kind: "segment"; day: string; reason: string; before: boolean }
+  /** 跨缺价日的一步：净值接续，回撤重置。`span_*` 不属于任何一个日桶 */
+  | {
+      kind: "bridge";
+      day: string;
+      reason: string;
+      from_day: string;
+      missing_days: number;
+      span_pnl_e4: number | null;
+      span_return_ppm: number | null;
+    };
+
+/**
+ * 历史回看的一页。`range`、`breaks`、`coverage` 描述整个请求区间，不是当前页。
+ *
+ * 翻页校验：同一次回看的各页，四元组 `(coverage.ledger_hash, coverage.series_rev, normalized.from, normalized.to)`
+ * 必须逐项相同，null 也参与比较。任一项不同就丢弃已取的全部页，不带 `page_to` 从头重取，不得拼接。
+ * 服务端不保存会话，也不会替客户端发现混页。只比较两个指纹不够：翻页途中跨过 15:01 时，可能只有
+ * `normalized.to` 变化，而旧页的数字已经不对。
+ */
+export interface HistoryResp {
+  ts_us: number;
+  gen_id: number;
+  method: string;
+  status: PerfStatus;
+  reasons: string[];
+  target: {
+    kind: "strategy" | "group";
+    /** sid，或 running / active / all / selected */
+    key: string;
+    account_id: string | null;
+    membership_policy: "current_snapshot";
+    sids: string[];
+    untracked_sids: string[];
+    excluded: PerfExcludedView[];
+    member_hash: string;
+  };
+  basis: PerfBasis | "mixed" | null;
+  basis_available: PerfBasis[];
+  /** 没有序列时（空组合、不统计、全部被排除）为 null，`page`、`series_start`、`range` 同样 */
+  coverage: PerfCoverage | null;
+  period: HistoryPeriod;
+  /** 原始请求，含默认值；无下界时 `from` 是 "all" */
+  request: { from: string; to: string; page_to: string | null };
+  /** 扩到整月、整年并封顶到 `closed_date` 之后的区间；无下界时 `from` 为 null */
+  normalized: { from: string | null; to: string };
+  page: {
+    from: string;
+    to: string;
+    nav_base: { day: string; kind: NonNullable<PerfRates["anchor_kind"]> } | null;
+  } | null;
+  closed_date: string;
+  closed_through: string | null;
+  series_start: { day: string; kind: "inception" | "rebased" } | null;
+  live_state: PerfLiveState;
+  live_reason: string | null;
+  /** 按时间升序 */
+  buckets: HistoryBucket[];
+  breaks: HistoryBreak[];
+  truncated: boolean;
+  /** 下一页（更早）的 `page_to`；没有更早的桶时为 null */
+  next_page_to: string | null;
+  live: PerfLive | null;
+  range: PerfWindow | null;
+}
+
 /** 委托快照；值为空的可选字段不会出现在响应里。 */
 export interface StrategyOrderView {
   order_uid: number;
@@ -532,6 +852,30 @@ export const strategiesApi = {
       undefined,
       signal,
     ).then((r) => r.data);
+  },
+  /** `window` 默认 all。`sids` 省略时不返回 `selected`，空数组得到空组合；至多 200 个，不能重复 */
+  performance: (query: { window?: PerfWindowKey; sids?: readonly string[] } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (query.window) q.set("window", query.window);
+    if (query.sids) q.set("sids", query.sids.join(","));
+    const qs = q.toString();
+    return request<StrategiesPerformanceResp>(
+      "GET",
+      `/strategies/performance${qs ? `?${qs}` : ""}`,
+      undefined,
+      signal,
+    ).then((r) => r.data);
+  },
+  /** 取一页。跨页取数必须校验四元组，规则见 `HistoryResp` */
+  performanceHistory: ({ target, ...rest }: HistoryQuery, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (target.sids) q.set("sids", target.sids.join(","));
+    else if (target.group) q.set("group", target.group);
+    else q.set("sid", target.sid);
+    for (const [k, v] of Object.entries(rest)) if (v) q.set(k, v);
+    return request<HistoryResp>("GET", `/strategies/performance/history?${q.toString()}`, undefined, signal).then(
+      (r) => r.data,
+    );
   },
   preflight: (sid: string, rev: number, signal?: AbortSignal) =>
     request<StrategyPreflightResp>(
