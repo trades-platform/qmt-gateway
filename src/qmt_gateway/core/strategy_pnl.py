@@ -165,6 +165,7 @@ class OwnerBook:
     def __init__(self) -> None:
         self.days: dict[str, DayActivity] = {}
         self.now = Holdings()
+        self.external: list[JournalRow] = []  # every TRANSFER / ADJUST row that moves something, in arrival order
         self._at: dict[str, tuple[Holdings, int]] = {}  # day -> what every row up to it adds up to
 
     def add(self, r: JournalRow) -> PosFlow | None:
@@ -183,6 +184,8 @@ class OwnerBook:
             act.corp_action_symbols.add(r.symbol)
         if r.kind not in EXTERNAL_KINDS:
             return None
+        if r.cash_delta_e4 or r.qty_delta:
+            self.external.append(r)
         act.cash_in_e4 += max(0, r.cash_delta_e4)
         act.cash_out_e4 += max(0, -r.cash_delta_e4)
         if r.symbol is None or r.qty_delta == 0:
