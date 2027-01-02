@@ -16,12 +16,15 @@ import httpx  # noqa: E402
 from qmt_gateway.clock import FakeClock  # noqa: E402
 from qmt_gateway.config import load_config_text  # noqa: E402
 from qmt_gateway.constants import E_INTERNAL  # noqa: E402
+from qmt_gateway.core import pnl_service  # noqa: E402
 from qmt_gateway.core.strategy_registry import AllocConfig, StrategyRevConfig  # noqa: E402
 from qmt_gateway.errors import GatewayError  # noqa: E402
 from qmt_gateway.service import GatewayService  # noqa: E402
 from qmt_gateway.storage.db import UnitOfWork  # noqa: E402
 from qmt_gateway.web.app import create_app  # noqa: E402
 from qmt_gateway.web.views import WORKBENCH_CALLER  # noqa: E402
+from tests.component.test_shared_allocation import _seed_credit_snapshot  # noqa: E402
+from tests.component.test_strategy_pnl_service import SYM, YUAN, _enable, _quote, _scan, _stock_env  # noqa: E402
 from tests.helpers.b_series_kit import seed_owner_ledger  # noqa: E402
 import json
 import os
@@ -666,14 +669,14 @@ def _make_logs_cfg(tmp_path: Path) -> tuple[object, Path]:
     return cfg, log_root
 
 
-def _seed_strategy(svc: GatewayService, sid: str) -> None:
+def _seed_strategy(svc: GatewayService, sid: str, account_id: str = "acc_a") -> None:
     svc.strategy_registry.create_strategy(
         sid,
         StrategyRevConfig(
             kind="managed",
             mode="paper",
             entry="strategies.grid:GridStrategy",
-            allowed_accounts=("acc_a",),
+            allowed_accounts=(account_id,),
             can_trade=False,
         ),
         request_id=f"cr-{sid}",
@@ -1022,3 +1025,158 @@ async def test_exit_plan_then_archive_reclaims_shared_balance(
                 assert archived["ok"] is False and archived["blockers"] == [{"code": "archived"}]
     finally:
         await svc.stop(0.2)
+
+
+@pytest.mark.trading_days("20261221", "20261222")
+async def test_performance_groups_strategies_and_reports_capital_left_in_idle_ones(tmp_path: Path) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    registry = app.strategy_registry
+    try:
+        _seed_credit_snapshot(app, clock)
+        _enable(svc, "acc_credit", [{"sid": "s1", "cash_e4": 100_000 * YUAN}])
+        _seed_credit_snapshot(app, clock, account_id="acc_credit_excl")
+        _enable(svc, "acc_credit_excl", [{"sid": "s_excl", "cash_e4": 1_000 * YUAN}])
+        for sid in ("performance", "broken", "old"):
+            _seed_strategy(svc, sid, "acc_stock")
+        with UnitOfWork(app.db) as uow:
+            uow.execute("UPDATE strategy_configs SET state = 'ARCHIVED' WHERE sid = 'old'")
+            uow.execute(
+                "INSERT INTO strategy_config_revs(sid, rev, kind, config_json, request_id, actor, created_us) "
+                "VALUES('broken', 2, 'managed', '{}', 'bad', 'op', 0)"
+            )
+            uow.execute("UPDATE strategy_configs SET current_rev = 2, effective_rev = 2 WHERE sid = 'broken'")
+        registry.load_from_db()
+        for sid in ("performance", "broken", "old"):  # only connected strategies nobody manages count as running
+            app.takeover.on_session_active(sid, f"sess-{sid}")
+        for sid in ("s1", "s_excl"):
+            app.takeover.on_session_closed(sid, f"sess-{sid}")
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _quote(app, clock, 10.5)
+
+        web = create_app(svc, token=WEB_TOKEN)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
+
+            async def get(query: str = "") -> dict[str, Any]:
+                r = await client.get(f"/api/v1/strategies/performance{query}", headers=_headers())
+                assert (r.status_code, r.headers["cache-control"]) == (200, "no-store"), r.text
+                return r.json()
+
+            body = await get("?window=30d&sids=s1")
+            items = {it["sid"]: it for it in body["items"]}
+            assert {sid: it["status_group"] for sid, it in items.items()} == {
+                "broken": "problem",
+                "old": None,
+                "performance": "idle",
+                "s1": "idle",
+                "s2": "running",  # connected from outside
+                "s_excl": "idle",
+            }
+            groups = body["groups"]
+            assert {name: g["sids"] for name, g in groups.items()} == {
+                "running": ["s2"],
+                "active": ["broken", "performance", "s1", "s2", "s_excl"],
+                "all": sorted(items),
+                "selected": ["s1"],
+            }
+            assert body["window"] == items["s2"]["perf"]["rates"]["window"]["key"] == "30d"
+            assert items["s1"]["perf"]["basis"] == "mixed" and groups["selected"]["perf"] == items["s1"]["perf"]
+            old = (await client.get("/api/v1/strategies/pnl", headers=_headers())).json()
+            assert [it["pnl"] for it in body["items"]] == old["items"]
+            assert body["not_running_with_capital"] == {
+                "sids": ["s1", "s_excl"],
+                "unknown_sids": [],
+                "untracked_sids": ["broken", "performance"],
+                "by_basis": {
+                    "cash": {"equity_e4": 10_500 * YUAN, "mv_e4": 10_500 * YUAN},
+                    "credit_limit": {"equity_e4": 101_000 * YUAN, "mv_e4": 0},
+                },
+            }
+
+            for proc, expected in (
+                ("RUNNING", "running"), ("STARTING", "running"), ("STOPPING", "running"), ("RESTART_WAIT", "running"),
+                ("FAILED", "problem"), ("BACKOFF", "problem"), ("STOPPED", "idle"),
+            ):  # fmt: skip
+                app.spm._rt("performance").state = proc  # type: ignore[assignment]
+                body = await get()
+                assert ("performance" in body["groups"]["running"]["sids"]) is (expected == "running"), proc
+                assert next(it for it in body["items"] if it["sid"] == "performance")["status_group"] == expected, proc
+            r = await client.get("/api/v1/strategies/performance/status", headers=_headers())
+            assert r.status_code == 200 and r.json()["sid"] == "performance"
+
+            del app.quotes.lvc[SYM]  # the shares have no price any more
+            body = await get("?sids=s1")
+            left = body["not_running_with_capital"]
+            assert (left["sids"], left["unknown_sids"]) == (["s_excl"], ["s1"])
+            assert left["by_basis"]["cash"] == {"equity_e4": None, "mv_e4": None}
+            assert left["by_basis"]["credit_limit"]["equity_e4"] == 101_000 * YUAN
+            amounts = body["groups"]["selected"]["pnl"]
+            assert (amounts["today_e4"], amounts["today_excluded_sids"]) == (None, ["s1"])
+    finally:
+        app.strategy_logs.close()
+        app.db.close()
+
+
+@pytest.mark.trading_days("20261221", "20261222")
+async def test_performance_refuses_bad_parameters_and_tells_loading_from_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        app.takeover.on_session_closed("s1", "sess-s1")
+        web = create_app(svc, token=WEB_TOKEN)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
+
+            async def get(**params: str) -> httpx.Response:
+                return await client.get("/api/v1/strategies/performance", params=params, headers=_headers())
+
+            many = ",".join(f"x{i}" for i in range(200))
+            for params, data in (
+                ({"window": "7d"}, {"field": "window"}),
+                ({"window": ""}, {"field": "window"}),
+                ({"sids": "s1,,s2"}, {"field": "sids", "reason": "empty_segment", "sids": []}),
+                ({"sids": "s1,"}, {"field": "sids", "reason": "empty_segment", "sids": []}),
+                ({"sids": "s1,s2,s1"}, {"field": "sids", "reason": "duplicate", "sids": ["s1"]}),
+                ({"sids": "s1,nope"}, {"field": "sids", "reason": "unknown", "sids": ["nope"]}),
+                ({"sids": many}, {"field": "sids", "reason": "unknown", "sids": sorted(many.split(","))}),
+                ({"sids": many + ",s1"}, {"field": "sids", "reason": "too_many", "sids": []}),
+                ({"sids": "x" * 8_001}, {"field": "sids", "reason": "too_long", "sids": []}),
+            ):
+                r = await get(**params)
+                assert (r.status_code, r.json()["error"]["data"]) == (422, data), params
+
+            assert (await get()).json()["groups"]["selected"] is None
+            empty = (await get(sids="")).json()["groups"]["selected"]
+            assert (empty["sids"], empty["perf"]["status"], empty["perf"]["reasons"]) == ([], "unavailable", ["empty"])
+            assert empty["pnl"]["total_e4"] is None and empty["pnl"]["by_basis"]["cash"]["equity_e4"] == 0
+
+            with monkeypatch.context() as slow:
+                slow.setattr(pnl_service, "BUILD_BUDGET_MS", 0.0)
+                app.pnl._price_version += 1
+                assert (await get()).json()["warming"] is True
+
+            value = app.pnl._value_ledger
+            with monkeypatch.context() as broken:
+                broken.setattr(app.pnl, "_value_ledger", lambda key: 1 / 0 if key[1] == "s1" else value(key))
+                body = (await get()).json()
+                status = {it["sid"]: (it["pnl"]["status"], it["perf"]["status"]) for it in body["items"]}
+                assert status["s1"] == ("unavailable", "unavailable") and status["s2"] == ("ok", "no_capital")
+                assert body["not_running_with_capital"]["unknown_sids"] == ["s1"]
+
+            with monkeypatch.context() as loading:
+                loading.setattr(app.pnl, "_ready", lambda: False)
+                r = await get()
+                assert r.status_code == 200
+                for it in r.json()["items"]:
+                    assert it["pnl"]["reasons"] == it["perf"]["reasons"] == ["initializing"]
+                left = r.json()["not_running_with_capital"]
+                assert (left["unknown_sids"], left["by_basis"]["cash"]["equity_e4"]) == (["s1"], None)
+            with monkeypatch.context() as failing:
+                failing.setattr(app.pnl, "_ready", lambda: 1 / 0)
+                r = await get()
+                assert (r.status_code, r.json()["error"]["code"]) == (500, E_INTERNAL)
+                assert r.json()["error"]["data"] == {"reason": "pnl_read_failed"}
+    finally:
+        app.db.close()

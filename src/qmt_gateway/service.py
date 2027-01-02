@@ -542,6 +542,36 @@ class GatewayService:
     def strategies_pnl(self) -> dict[str, Any]:
         return self._app.pnl.overview()
 
+    def _strategy_status_group(self, sid: str) -> str | None:
+        """Problem, running or idle; None once archived. Being paused by risk control does not change the group."""
+        snap = self._app.strategy_registry.generation.strategies[sid]
+        if snap.state == "ARCHIVED":
+            return None
+        proc = self._app.spm.view(sid).state
+        if snap.invalid_reason is not None or proc in ("FAILED", "BACKOFF"):
+            return "problem"
+        cfg = snap.effective_config or snap.current_config
+        managed = cfg is not None and cfg.kind == "managed"
+        if proc in ("RUNNING", "STARTING", "STOPPING", "RESTART_WAIT") or (
+            not managed and self._app.takeover.has_active_session(sid)
+        ):
+            return "running"
+        return "idle"
+
+    def strategies_performance(self, *, window: str = "all", sids: Sequence[str] | None = None) -> dict[str, Any]:
+        """Returns of every strategy and of the current members of each group; ``sids`` must be registered."""
+        status = {sid: self._strategy_status_group(sid) for sid in self._app.strategy_registry.generation.strategies}
+        active = [sid for sid, s in status.items() if s is not None]
+        out = self._app.pnl.performance(
+            window=window,
+            groups={"running": [sid for sid in active if status[sid] == "running"], "active": active, "all": status},
+            selected=sids,
+            not_running=[sid for sid in active if status[sid] != "running"],
+        )
+        for item in out["items"]:
+            item["status_group"] = status[item["sid"]]
+        return out
+
     def strategy_pnl_daily(
         self,
         sid: str,

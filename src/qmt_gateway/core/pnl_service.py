@@ -1093,11 +1093,13 @@ class StrategyPnlService:
         window: str = "all",
         groups: Mapping[str, Iterable[str]],
         selected: Iterable[str] | None = None,
+        not_running: Iterable[str] = (),
     ) -> dict[str, Any]:
         """Returns and drawdowns of every strategy, of each group in ``groups`` and of ``selected``.
 
-        The caller decides who belongs to a group and passes registered strategies only. Runs without awaiting, at one
-        reading of the clock. Whatever fails, is excluded or is still to be built says so itself and hides nothing else.
+        The caller decides who belongs to a group, who is ``not_running`` (reported when capital is left there) and
+        passes registered strategies only. Runs without awaiting, at one reading of the clock. Whatever fails, is
+        excluded or is still to be built says so itself and hides nothing else.
         """
         if window not in WINDOWS:
             raise GatewayError(E_INVALID_PARAM, f"window must be one of {WINDOWS}", data={"field": "window"})
@@ -1140,12 +1142,43 @@ class StrategyPnlService:
                 "warming": req.warming,
                 "items": out_items,
                 "groups": out_groups,
+                "not_running_with_capital": self._capital_left(req, not_running, pnl, ready),
             }
 
     def _market_value(self, req: _Request, sid: str, ready: bool) -> int | None:
         keys = self._keys_of(sid) if ready else []
         values = [v.mv_e4 for k in keys if (v := req.views.get(k)) is not None and v.mv_e4 is not None]
         return safe_js_int(sum(values)) if keys and len(values) == len(keys) else None
+
+    def _views_by_sid(
+        self, req: _Request, sids: Iterable[str], ready: bool
+    ) -> dict[str, list[_LedgerView | None]] | None:
+        return {sid: [req.views.get(k) for k in self._keys_of(sid)] for sid in sids} if ready else None
+
+    def _capital_left(
+        self, req: _Request, members: Iterable[str], pnl: Mapping[str, dict[str, Any]], ready: bool
+    ) -> dict[str, Any]:
+        """Who in ``members`` still holds capital. A ledger without a value, or still loading, is not taken for zero."""
+        sids = sorted(set(members))
+        views = self._views_by_sid(req, sids, ready)
+        funded: list[str] = []
+        unknown: list[str] = []
+        untracked: list[str] = []
+        for sid in sids:
+            own = views[sid] if views is not None else [None]
+            if not own:
+                untracked.append(sid)
+            elif any(v is None or v.equity_e4 is None for v in own):
+                unknown.append(sid)
+            elif any(v is not None and (v.equity_e4 or v.mv_e4) for v in own):
+                funded.append(sid)
+        by_basis = self._group_pnl([pnl[sid] for sid in sids], views)["by_basis"]
+        return {
+            "sids": funded,
+            "unknown_sids": unknown,
+            "untracked_sids": untracked,
+            "by_basis": {b: {n: part[n] for n in ("equity_e4", "mv_e4")} for b, part in by_basis.items()},
+        }
 
     def _group(
         self,
@@ -1160,7 +1193,7 @@ class StrategyPnlService:
         perf, excluded = (
             self._perf(req, window, "group", name, sids) if ready else (_no_perf("initializing"), [])
         )
-        views = {sid: [req.views.get(k) for k in self._keys_of(sid)] for sid in sids} if ready else None
+        views = self._views_by_sid(req, sids, ready)
         return {
             "sids": sids,
             "untracked_sids": [sid for sid, own in views.items() if not own] if views is not None else [],
