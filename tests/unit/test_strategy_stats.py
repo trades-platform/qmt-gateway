@@ -515,17 +515,17 @@ def test_series_that_counts_from_a_replacement_base_only_uses_that_day_as_refere
 def test_amounts_of_two_bases_add_up_like_one_series_over_all_ledgers() -> None:
     rng = random.Random(5)
     fields = ("key", "kind", "from_day", "to_day", "partial", "ended", "pnl_e4", "equity_e4", "inflow_e4", "outflow_e4")
-    amounts = gaps = rebased = 0
+    amounts = gaps = rebased = late = 0
     for _ in range(300):
         m = Market("20270212", closed=rng.random() < 0.5)
         sessions = m.calendar.between("20261221", "20270212")[0]
         m.px = {d: rng.randint(8, 12) for d in sessions}
-        m.no_close = {d for d in sessions if rng.random() < 0.08}
         m.unknown = {d for d in sessions if rng.random() < 0.03}
         m.estimated = {d for d in sessions if rng.random() < 0.05}
         m.calendar = type(m.calendar)(m._is_open)
         parts, whole = [], []
         for sid, basis in (("A", "cash"), ("B", "credit_limit")):
+            m.no_close = {d for d in sessions if rng.random() < 0.08}  # the ledgers hold different stocks
             events: list[Event] = [(rng.choice(sessions[:12]), "fund", 1000)]
             events += [(rng.choice(sessions), rng.choice(("fund", "pnl")), rng.randint(1, 50)) for _ in range(4)]
             events += [(rng.choice(sessions), "shares", 5)] if rng.random() < 0.6 else []
@@ -551,7 +551,27 @@ def test_amounts_of_two_bases_add_up_like_one_series_over_all_ledgers() -> None:
                 amounts += b.pnl_e4 is not None
                 gaps += b.pnl_e4 is None
         rebased += union.rebased
-    assert amounts > 1000 and gaps > 1000 and rebased > 20
+        late += union.rebased and union.start_day != union.axis[0]
+    assert amounts > 1000 and gaps > 1000 and rebased > 20 and late
+
+
+def test_rebased_amounts_of_two_bases_start_at_the_first_common_close() -> None:
+    days = ("20270129", "20270201", "20270202")
+    for missing, start in ((days[:1], days[1]), (days, None)):
+        m = Market(days[-1], unpriced={1})
+        credit = m.ledger("B", (days[0], "shares", 10), basis="credit_limit")
+        m.no_close = set(missing)
+        cash = m.ledger("A", ("20270128", "fund", 500), ("20270128", "trade", 10, 100))
+        parts = [m.series(cash), m.series(credit)]
+        assert [s.axis[0] for s in parts if s.rebased] == [days[0]]
+        got = merge_buckets(parts, "day", None, days[-1])
+        assert [(b.key, b.kind, b.partial) for b in got] == (
+            [(days[1], "point", True), (days[2], "point", False)] if start else []
+        )
+        assert merge_buckets(parts, "day", None, days[0]) == []  # a range that ends before the start
+        for period, key in (("month", "202702"), ("year", "2027")):  # no bucket for January
+            long = merge_buckets(parts, period, None, days[-1])  # type: ignore[arg-type]
+            assert [(b.key, b.from_day, b.partial) for b in long] == ([(key, start, True)] if start else [])
 
 
 def test_late_transfer_price_turning_a_base_into_a_first_day_changes_the_fingerprint() -> None:

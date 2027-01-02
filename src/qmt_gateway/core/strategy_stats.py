@@ -1042,6 +1042,10 @@ def merge_buckets(parts: Sequence[Series], period: Period, first: str | None, la
         if len(points) == len(begun):
             closes[day] = sum(p.equity_e4 for p in points), sum(p.cum_pnl_e4 for p in points)
     days = list(closes)
+    if rebased and not days:
+        return []
+    # Money is booked from ``begin`` on, but a replacement base only starts at the first close common to all parts.
+    start_day = days[0] if rebased else begin
 
     def changed(field_i: int, after: str, upto: str) -> bool:
         """Whether a running total of ``Tally`` moved in any part between two days."""
@@ -1065,7 +1069,7 @@ def merge_buckets(parts: Sequence[Series], period: Period, first: str | None, la
         if close is not None and close < lo:
             return None
         ended = _ended(parts[0], hi)
-        b = Bucket(key, lo, hi, "bucket", partial=not ended or begin >= lo, ended=ended, reasons=["mixed_basis"])
+        b = Bucket(key, lo, hi, "bucket", partial=not ended or start_day >= lo, ended=ended, reasons=["mixed_basis"])
         inside = days[bisect_left(days, lo) : bisect_right(days, hi)]
         if inside:
             b.from_day, b.to_day = inside[0], inside[-1]
@@ -1089,9 +1093,9 @@ def merge_buckets(parts: Sequence[Series], period: Period, first: str | None, la
         return b
 
     if period == "day":
-        spans: Iterable[tuple[str, str, str]] = ((d, d, d) for d in axis if (first or "") <= d <= last)
+        spans: Iterable[tuple[str, str, str]] = ((d, d, d) for d in axis if max(first or "", start_day) <= d <= last)
     else:
-        spans = _periods(period, max(first or "", begin), last)
+        spans = _periods(period, max(first or "", start_day), last)
     out = [b for span in spans if (b := bucket(*span)) is not None]
     for b in out:
         if b.estimated:
