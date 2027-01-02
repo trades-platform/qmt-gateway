@@ -119,6 +119,7 @@ class TradingCalendar:
         self._confirmed_trading_days: set[str] = set()
         # Days definitively confirmed closed by a broker response containing dates strictly after that day
         self._confirmed_closed_days: set[str] = set()
+        self._revision = 0  # goes up with every change of the two sets
         self._next_retry_mono: float = 0.0
         self._refresh_inflight: bool = False
         self._alerted_unknown_days: set[str] = set()
@@ -136,6 +137,11 @@ class TradingCalendar:
         self._spawn = spawn
         if should_enforce is not None:
             self._should_enforce = should_enforce
+
+    @property
+    def revision(self) -> tuple[int, int]:
+        """Changes whenever an answer of ``is_trading_day`` may have changed; for caches built on those answers."""
+        return self._revision, self._exchange.revision if self._exchange is not None else 0
 
     def is_trading_day(self, day: str | None = None) -> bool | None:
         """Synchronous three-state trading-day lookup: True / False / None (unknown)."""
@@ -266,11 +272,15 @@ class TradingCalendar:
             self._note_unknown(d, f"latest broker trading date {max_returned} < {d}")
             return None
 
-        self._confirmed_trading_days.update(parsed)
+        if not parsed <= self._confirmed_trading_days:
+            self._confirmed_trading_days |= parsed
+            self._revision += 1
         if d in parsed:
             return True
         # Broker returned at least one trading date strictly after d, and d is absent -> confirmed holiday/closed.
-        self._confirmed_closed_days.add(d)
+        if d not in self._confirmed_closed_days:
+            self._confirmed_closed_days.add(d)
+            self._revision += 1
         return False
 
     def _note_unknown(self, day: str, reason: str) -> None:

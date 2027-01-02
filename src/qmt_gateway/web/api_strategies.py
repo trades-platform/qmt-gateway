@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Container, Iterable
 from typing import Any
 
 from fastapi import APIRouter
@@ -80,6 +82,8 @@ class _StopAllReq(msgspec.Struct, forbid_unknown_fields=True):
 
 MAX_PAGE_ROWS = 500
 MAX_PAGE_OFFSET = 1_000_000
+MAX_SIDS = 200
+MAX_SIDS_CHARS = 8_000
 
 
 def _bool_param(request: Request, name: str) -> bool:
@@ -87,6 +91,34 @@ def _bool_param(request: Request, name: str) -> bool:
     if raw not in ("true", "false", "1", "0"):
         raise GatewayError(E_INVALID_PARAM, f"{name} must be true or false", data={"field": name})
     return raw in ("true", "1")
+
+
+def _sids_param(request: Request, known: Container[str]) -> list[str] | None:
+    """The strategies listed in ``sids``: None when it is absent, an empty selection when it is blank.
+
+    A bad list is refused as a whole, because totals of a shortened one would look valid.
+    """
+    raw = request.query_params.get("sids")
+    if not raw:
+        return None if raw is None else []
+
+    def refused(reason: str, msg: str, culprits: Iterable[str] = ()) -> GatewayError:
+        return GatewayError(
+            E_INVALID_PARAM, f"sids {msg}", data={"field": "sids", "reason": reason, "sids": sorted(culprits)}
+        )
+
+    if len(raw) > MAX_SIDS_CHARS:
+        raise refused("too_long", f"must not exceed {MAX_SIDS_CHARS} characters")
+    sids = raw.split(",")
+    if "" in sids:
+        raise refused("empty_segment", "must not contain an empty strategy id")
+    if len(sids) > MAX_SIDS:
+        raise refused("too_many", f"must not list more than {MAX_SIDS} strategies")
+    if repeated := [sid for sid, n in Counter(sids).items() if n > 1]:
+        raise refused("duplicate", "must not repeat a strategy", repeated)
+    if unknown := [sid for sid in sids if sid not in known]:
+        raise refused("unknown", "must list existing strategies only", unknown)
+    return sids
 
 
 def _proc_view_dict(pv: Any) -> dict[str, Any]:
@@ -135,6 +167,35 @@ def build_strategies_router(
 
     async def get_strategies_pnl(_request: Request) -> Response:
         return json_response(svc.strategies_pnl(), status_code=200, headers=NO_STORE)
+
+    async def get_strategies_performance(request: Request) -> Response:
+        # No await between reading the members and the result: both belong to one moment.
+        data = svc.strategies_performance(
+            window=request.query_params.get("window", "all"),
+            sids=_sids_param(request, svc.strategy_registry.generation.strategies),
+        )
+        return json_response(data, status_code=200, headers=NO_STORE)
+
+    async def get_strategies_performance_history(request: Request) -> Response:
+        q = request.query_params
+        targets = [name for name in ("sid", "group", "sids") if name in q]
+        if len(targets) != 1:
+            raise GatewayError(E_INVALID_PARAM, "give exactly one of sid, group and sids", data={"field": "target"})
+        account_id = q.get("account_id") or None
+        if account_id is not None and targets != ["sid"]:
+            raise GatewayError(E_INVALID_PARAM, "account_id needs a sid", data={"field": "account_id"})
+        data = svc.strategies_performance_history(
+            sid=q.get("sid"),
+            group=q.get("group"),
+            sids=_sids_param(request, svc.strategy_registry.generation.strategies),
+            period=q.get("period", "day"),
+            from_day=q.get("from"),
+            to_day=q.get("to"),
+            page_to=q.get("page_to"),
+            basis=q.get("basis"),
+            account_id=account_id,
+        )
+        return json_response(data, status_code=200, headers=NO_STORE)
 
     async def get_strategy_pnl_daily(request: Request, sid: str) -> Response:
         q = request.query_params
@@ -344,8 +405,17 @@ def build_strategies_router(
     router.add_api_route("/api/v1/strategies/stop-all", stop_all, methods=["POST"], response_model=None)
     router.add_api_route("/api/v1/cancel-jobs", list_cancel_jobs, methods=["GET"], response_model=None)
 
-    # A strategy may be named "pnl", so never add a bare GET /api/v1/strategies/{sid}.
+    # A strategy may be named "pnl" or "performance", so never add a bare GET /api/v1/strategies/{sid}.
     router.add_api_route("/api/v1/strategies/pnl", get_strategies_pnl, methods=["GET"], response_model=None)
+    router.add_api_route(
+        "/api/v1/strategies/performance", get_strategies_performance, methods=["GET"], response_model=None
+    )
+    router.add_api_route(
+        "/api/v1/strategies/performance/history",
+        get_strategies_performance_history,
+        methods=["GET"],
+        response_model=None,
+    )
     router.add_api_route(
         "/api/v1/strategies/{sid}/pnl/daily", get_strategy_pnl_daily, methods=["GET"], response_model=None
     )

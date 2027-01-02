@@ -186,6 +186,7 @@ class ExchangeCalendar:
         first_sync_wait_s: float = FIRST_SYNC_WAIT_S,
     ) -> None:
         self.on_change: Callable[[], None] = lambda: None
+        self.revision = 0  # goes up whenever an answer of ``is_open`` may have changed
         self._db = db
         self._clock = clock
         self._fetch = fetch
@@ -294,6 +295,7 @@ class ExchangeCalendar:
             return
         oldest = f"{self._clock.now_dt().year - 1}-01"
         self._months = {name: flags for name, flags in (self._months | dict(months)).items() if name >= oldest}
+        self.revision += 1
         log.info("trading calendar updated: %s to %s", min(months), max(months))
         self._save()
         self.on_change()

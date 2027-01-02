@@ -653,7 +653,7 @@ flowchart TB
   - 权益 `E = Σ cash_delta + Σ 持仓股数 × 价格`；累计收益 `C = E − Σ 外部净流入`。
   - `CREDIT` 的 `cash_e4` 是买入额度，融资买入时已扣过本金，因此**不再减 `fin_debt`**。收益未扣融资利息。
   - `TRANSFER`、`ADJUST` 算本金进出，其中持仓按**划转当时的市价**计；`FILL`、`CORP_ACTION` 算收益。
-  - 今日、本月、今年 = `C(现在) − C(上一交易日 / 上月末 / 上年末的最后交易日收盘)`。P1 不提供收益率。
+  - 今日、本月、今年 = `C(现在) − C(上一交易日 / 上月末 / 上年末的最后交易日收盘)`。收益率与回撤见 §11.1。
 - **归属**：流水按其 `trading_day` 计入当天，成交即订单交易日。迟到的成交会改写它自己那天，不会算进次日；非交易日的流水并入下一交易日。`jid_upto` 只用来发现迟到流水。
 - **期初锚点**必须是日历确认的那个交易日。日历未知时返回 `null`，不用更早的一天代替。缺上一交易日收盘价时，今日收益改用行情中的昨收价并标为估算；该价在除权日已调整，不写入 `pnl_marks`。
 - **取价顺序**：新鲜行情 → 券商持仓现价 → 较旧行情 → 最近收盘价；收盘后优先用当日收盘价。任一持仓无价时整项为 `null`，并列出缺价标的，不返回残缺合计。
@@ -663,3 +663,110 @@ flowchart TB
 - **时点**：15:40 日终对账后、备份前写当日收盘价与日终行；其余由每分钟的定时任务补齐。历史交易日与 1d 不复权收盘价向 Agent 查询，**可下单时段内不查 K 线**，避免占用下单线程。
 - **隔离**：统计使用独立事务，不用 `UnitOfWork`（它提交失败会进入 `SAFE_MODE`）。出错时发 `STRATEGY_PNL_FAILED`（每小时至多一条），暂停 1 分钟后重试。
 - **接口状态** `status`：`ok`、`estimated`（含估算）、`partial`（部分指标缺失）、`unavailable`、`not_tracked`（未启用分账、模拟盘或只读）。`reasons` 取值：`no_price`、`backfilling`（等待补价）、`history_gap`（券商没有该历史）、`calendar_unknown`、`initializing`、`internal_error`、`not_shared`、`paper`、`observe`。`ex_rights_symbols` 为疑似除权但尚未录入公司行为的标的。
+
+### 11.1 收益率与回撤（`core/strategy_stats.py`）
+
+单个策略和策略组合用同一套规则，由收盘序列现算，不落库。金额沿用上文。
+
+- **日收益率** `r = P / (B + I)`：`P` 是当日收益，`B` 是上一收盘的权益，`I` 是当日外部流入。流入算日初，流出算日末；这是约定，不是精确的时间加权收益率，`flow_days` 给出受影响的天数。
+- **区间收益率**是净值之比，净值按日链接。客户端不得用 `nav_e6` 或日收益率自行连乘。
+- **年化收益率** `(末净值 / 起点净值) ^ (365 / D) − 1`，只对区间给出，只含已收盘日，盘中不变：
+  - `D`（`annualized_span_days`）是区间收益率实际覆盖的自然日数，从 `effective_from` 到 `to_day`。中途没有资金的日子也计入；`from_kind` 为 `close` 时不含起点当日，其余两种含当日。
+  - `D` 不足 120 天时为 `null`，原因 `short_span`。因此 `30d`、`90d` 区间恒为空。不足一年的值是外推，显示时必须同时给出 `D`。
+  - 收益率为空时年化也为空，`annualized_null_reason` 与 `null_reason` 相同。其他情况不另设限制：起点缩短、末端缺价、估算等沿用同一区间的标记。
+  - 它由净值直接算出，不由 `return_ppm` 折算。`D = 365` 且区间只有一步时，两者可以相差 1 ppm。
+  - 它是历史收益率的折算，不是预期收益，也不是资金加权收益率（IRR）。客户端不得自行折算。
+- **组合**是当前名单按各成员的完整历史回看（`membership_policy = current_snapshot`），名单一变，整条历史随之改变。成员之间的划转按 `(account_id, request_id, 资产)` 配对抵消；两腿对不上时按外部流计，标 `flow_pairing_mismatch`。
+- **缺收盘价**：缺口内没有外部流时，给出跨缺口的累计收益率，但不算作某一天的收益；有外部流时断链，净值从 1 重新开始。回撤不跨任何缺口。
+- **没有资金的日子**不算样本，也不显示 0%。撤空后再注资，净值接续；亏尽后再注资，开新段。
+- **回撤**按每日收盘计算，正数表示幅度。`max_drawdown_ppm` 的峰从区间起点起算；`drawdown_ppm` 是距该段历史高点的回撤，两者可以不同。
+- **口径** `basis`：
+  - `cash`：现金账户。
+  - `credit_limit`：两融账户。权益是「剩余买入额度 + 持仓市值」，不是净资产；融资买入已从额度扣过本金，不再减负债；融资利息不计。因此它是**额度收益率，不是净资产收益率**。
+  - `mixed`：两种账户都有。只给合计金额，不给整体比率，两种口径的比率各自给出。
+- **今日收益率与今日金额可以一个为空、一个有值**：缺上一交易日收盘价时，金额改用行情昨收价估算，`return_today_ppm` 则为 `null`，原因 `gap`。
+- **状态** `status` 比上文多一个 `no_capital`（没有资金，不是故障）。指标为空的原因：列表在 `nulls`，区间在 `null_reason`。`reasons` 在上文之外的取值：
+
+| 类别 | 取值 |
+| --- | --- |
+| 收盘序列 | `gap`（缺收盘点）、`negative_equity`、`zero_base`、`wiped_out`（亏尽）、`rebased`（重新起算）、`no_common_point`（成员没有共同的收盘点） |
+| 区间 | `no_capital`、`no_closed_day`（区间内还没有收盘日）；`short_span`（不足 120 天，不年化）只出现在 `annualized_null_reason`，不影响 `status` |
+| 范围 | `empty`（空组合）、`members_excluded`（有成员缺数被排除）、`mixed_basis`、`mixed_as_of_day` |
+| 运行 | `warming`（还没来得及计算，稍后再取）、`overflow`（超出 JS 安全整数，该字段为 `null`） |
+
+- **标志** `flags`（有值但需要说明）：`price_estimated`、`flow_timing_assumed`（区间内有外部流）、`flow_pairing_mismatch`、`gap_bridged`（含跨缺口的一步）、`suspected_ex_rights`、`not_finalized`（账户尚未日切）、`credit_limit_basis`、`legacy_ledger`（现为模拟盘或只读，仍有实盘旧账本）、`rebased_capital`（`net_capital_e4` 是重新起算的基准）。
+- **起点不完整**：本月、今年、累计有值但没有从应有的起点算起时，列入 `since_limited`，实际起算日在 `since`，状态至少是 `partial`。今日和自然日、月、年不放宽，缺前收就是 `null`；唯一例外是账本在该月、年内重新起算，此时从那天收盘起算并标 `partial`。
+
+### 11.2 业绩接口
+
+两个接口都只读，鉴权与其他策略接口相同，响应带 `Cache-Control: no-store`。`GET /api/v1/strategies/pnl` 与 `/{sid}/pnl/daily` 不变。
+
+单位：`*_ppm` 为百万分之一（1% = 10000），`nav_e6` 为净值 × 10⁶，`*_e4` 为万分之一元，日期为 `YYYYMMDD`。字段恒出现，算不出或不适用时为 `null`，数组和映射可以为空。完整字段见 `web/src/api/strategies.ts` 的 `StrategiesPerformanceResp` 与 `HistoryResp`。
+
+#### `GET /api/v1/strategies/performance`
+
+列表用：一次返回全部策略，以及 `running`、`active`（未归档）、`all`（含已归档）、`selected` 四个组合。四个组合可以重叠，不能相加。
+
+| 参数 | 说明 |
+| --- | --- |
+| `window` | `all`（默认）、`ytd`、`1y`、`90d`、`30d`。只影响 `rates.window`，不影响今日、本月、今年、累计 |
+| `sids` | 逗号分隔，即 `selected` 的成员。不传时 `groups.selected = null`；传空值是空组合（`unavailable`，原因 `empty`），不会变成全部 |
+
+- `sids` 含空段、重复、未知策略，或超过 200 个、8000 个字符时，整个请求返回 `422`，不截断名单。`data.reason` 为 `empty_segment`、`duplicate`、`unknown`、`too_many`、`too_long`，`data.sids` 列出重复或未知的策略。
+- `items[].status_group`：已归档为 `null`；配置无效，或进程为 `FAILED`、`BACKOFF` 时为 `problem`；进程在运行、启动、停止或等待重启，或外部策略已连接时为 `running`；其余为 `idle`。风控暂停不影响分组。
+- `items[].pnl` 与 `/strategies/pnl` 的条目相同。`perf.basis = "mixed"` 时 `perf.rates` 为 `null`，两种口径在 `perf.by_basis`。
+- 年化收益率在 `rates.window` 的 `annualized_return_ppm`、`annualized_span_days`、`annualized_null_reason`，随 `window` 变化。混合口径在 `by_basis` 的两块里各有一份，没有合并值。
+- 区间 `rates.window` 只含已收盘日；今日、本月、今年、累计在盘中含实时一步，即 `rates.live`。收盘到当日日终行生成之前，这四项为 `null`，原因 `gap`，不会拿昨天的值代替。
+- `warming = true` 表示本次计算时间用完，部分策略稍后才有，按原间隔再取即可。
+- `not_running_with_capital` 列出未归档、未运行的策略，三个名单互不重叠：`sids` 仍有资金；`unknown_sids` 有账本但权益算不出；`untracked_sids` 没有账本。后两种都不能当作没有资金。`by_basis` 按口径给出权益和市值，某口径全部算不出时为 `null`，没有账本时为 0。
+- **启动后流水尚未读完时**仍返回 `200`：`perf` 为 `unavailable`，原因 `initializing`；未运行的策略因为还不知道有没有账本，全部列入 `unknown_sids`，`by_basis` 的金额为 `null`，不是 0（没有未运行的策略时才是 0）。读完后恢复正常。读流水失败返回 `500`，`data.reason = "pnl_read_failed"`。
+
+#### `GET /api/v1/strategies/performance/history`
+
+回看用：按日、月、年列出一个策略或组合的收益金额、收益率和回撤。
+
+| 参数 | 说明 |
+| --- | --- |
+| `sid` / `group` / `sids` | 必须恰好给一个。`group` 为 `running`、`active`、`all` |
+| `period` | `day`（默认）、`month`、`year` |
+| `from`、`to` | `YYYYMMDD`；`from=all` 表示无下界。`to` 默认今天；`from` 在日周期默认 `to` 前 366 天，月、年周期默认 `all` |
+| `page_to` | 只用于翻页，见下 |
+| `basis` | `cash` 或 `credit_limit`。两种口径都有而不指定时为 `mixed`，只有金额 |
+| `account_id` | 只能与 `sid` 同用 |
+
+- **区间**：月、年周期先把 `from`、`to` 扩到整月、整年，再把 `to` 封顶到 `closed_date`（最近一个已收盘的自然日，每天 15:01 前进），结果在 `normalized`。`range`（区间统计）、`breaks`（断点）、`coverage` 都描述整个区间，不是当前页。
+- **年化收益率**在 `range` 的同名三个字段，覆盖整个区间，每页相同；桶里没有。
+- **桶** `buckets` 按时间升序，还没有收盘日的月、年不生成。缺收盘价的日子 `kind = "gap"`，只有流入、流出。`partial` 表示该期未结束或序列从该期才开始；`finalized` 表示账户已日切。
+- **断点** `breaks`：`segment` 处净值从 1 重新开始，画图要断开净值线和回撤线；`bridge` 是跨缺价日的一步，只断开回撤线，`span_*` 是这一步的累计值，不属于任何一天。
+- **实时** `live` 只在 `to` 不早于 `as_of_day` 且正在交易时给出。
+- **混合口径**不指定 `basis` 时，比率、`days`、`range`、`live` 为 `null`，`breaks` 为空。桶里的 `equity_e4` 是现金权益与买入额度之和，不宜展示；要看比率，按 `basis_available` 分别再取。
+- **没有可算的序列**（空组合、不统计、全部被排除）时返回 `200`，`coverage`、`page`、`series_start`、`range`、`live`、`basis` 为 `null`，`buckets`、`breaks`、`basis_available` 为空数组。
+
+**翻页**：每页至多 1000 日、240 月或 50 年，先给最新的一页。`truncated = true` 时，以 `page_to = next_page_to` 取更早的一页，其他参数不变；`to` 必须用第一页回显的 `request.to`，因为默认的「今天」跨日会变。
+
+**翻页校验（客户端必须做）**：同一次回看的各页，以下四元组必须逐项相同，`null` 也参与比较：
+
+```
+(coverage.ledger_hash, coverage.series_rev, normalized.from, normalized.to)
+```
+
+任一项不同，就丢弃已取的全部页，不带 `page_to` 从头重取，不得拼接。任何跨页取数的封装都要遵守。服务端不保存会话，不会发现混页。只比较两个指纹不够：翻页途中跨过 15:01 时，可能只有 `normalized.to` 前进一天，而旧页的数字已经不对。`finalized` 和 `live` 按请求时刻现算，不受这项校验保护。
+
+| 指纹 | 何时变化 |
+| --- | --- |
+| `member_hash` | 名单变化 |
+| `ledger_hash` | 实际参与计算的账本变化，例如某成员补齐价格后重新计入 |
+| `series_rev` | 收盘数据、外部流、序列起点或交易日历变化；网关升级改变算法（`method`，现为 `daily_linked_v3`）时也会变 |
+
+**错误**：参数错误为 `422 E_INVALID_PARAM`，`data.field` 指出参数。
+
+| 情况 | 响应 |
+| --- | --- |
+| `sid`、`group`、`sids` 没给或多于一个 | `field = "target"` |
+| `group`、`period`、`basis`、`sids` 取值不对，或日期格式不对 | `field` 为该参数；`sids` 同上一接口 |
+| 范围内没有所选口径的账本 | `field = "basis"`，`reason = "basis_unavailable"`，`basis_available` 列出可用口径 |
+| `from` 晚于 `to` | `field = "from"` |
+| `account_id` 没有与 `sid` 同用 | `field = "account_id"` |
+| 策略不存在，或在该账户上没有账本 | `404 E_NOT_FOUND`；后者 `field = "account_id"` |
+| 流水尚未读完 | `503 E_ACCOUNT_NOT_READY`，`reason = "pnl_initializing"` |
+| 读流水失败 | `500 E_INTERNAL`，`reason = "pnl_read_failed"` |

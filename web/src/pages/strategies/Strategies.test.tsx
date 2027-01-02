@@ -12,7 +12,12 @@ import {
   strategiesApi,
   type ExitPlanResp,
   type StrategiesListResp,
-  type StrategiesPnlResp,
+  type Perf,
+  type PerfGroup,
+  type PerfRates,
+  type PerfWindow,
+  type PerfWindowKey,
+  type StrategiesPerformanceResp,
   type StrategyEntrySchema,
   type StrategyPnlView,
   type StrategySummaryView,
@@ -35,9 +40,22 @@ import {
   validateParamsAgainstSchema,
 } from "./helpers";
 import { mountDom } from "../../test/dom";
+import {
+  basisPerf,
+  cashPerf,
+  mixedPerf,
+  notTrackedPerf,
+  perfGroup,
+  perfItem,
+  perfRates,
+  perfResp,
+  perfWindow,
+  pnlView,
+} from "../../test/perf";
 import { ArchiveStrategyDialog } from "../allocations/ExitDialogs";
 import { ParamsForm } from "./ParamsForm";
-import { pnlAmount, pnlText } from "./pnl";
+import { annualizedCell, closingCell, filterFactsOf, pnlStateOf, strategyCell, type PerfState } from "./perf";
+import { pnlAmount } from "./pnl";
 import { StrategiesPage } from "./StrategiesPage";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
 import {
@@ -135,7 +153,11 @@ const LIST_DATA: StrategiesListResp = {
   items: [SAMPLE_LIVE, SAMPLE_FAILED],
 };
 
+const NO_PERF: PerfState = { data: null, failed: false, rejectedSids: null };
+
 function withStrategies(over: Partial<StrategiesState>, children: ReactNode): JSX.Element {
+  const { data = LIST_DATA, perf = NO_PERF, listFilter = DEFAULT_STRATEGY_FILTER } = over;
+  const filterFacts = filterFactsOf(perf.data);
   const state: StrategiesState = {
     data: LIST_DATA,
     loading: false,
@@ -143,15 +165,22 @@ function withStrategies(over: Partial<StrategiesState>, children: ReactNode): JS
     busySid: null,
     error: null,
     pollFailed: false,
-    pnl: { data: null, failed: false },
+    perf,
+    pnl: pnlStateOf(perf),
+    perfGroup: "running",
+    setPerfGroup: NOOP,
+    perfWindow: perf.data?.window ?? "all",
+    setPerfWindow: NOOP,
     entries: LOADING_ENTRIES,
     refresh: NOOP,
     selectedRestoreSids: new Set(["s_live"]),
     toggleRestoreSid: NOOP,
     restoreSelected: NOOP,
     listScroll: { current: 0 },
-    listFilter: DEFAULT_STRATEGY_FILTER,
+    listFilter,
     setListFilter: NOOP,
+    filterFacts,
+    shown: filterStrategies(data?.items ?? [], listFilter, filterFacts),
     openStopAll: NOOP,
     openCreate: NOOP,
     openConfirm: NOOP,
@@ -347,87 +376,241 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     await dom.unmount();
   });
 
-  const pnlOf = (sid: string, over: Partial<StrategyPnlView> = {}): StrategyPnlView => ({
-    sid,
-    status: "ok",
-    today_e4: 12_305_000,
-    month_e4: 0,
-    year_e4: 0,
-    total_e4: -3_200_000,
-    reasons: [],
-    missing_symbols: [],
-    ex_rights_symbols: [],
-    estimated: [],
-    since_limited: [],
-    as_of_day: "20261225",
-    since_day: "20261201",
-    equity_e4: 0,
-    basis: "cash",
-    accounts: [{ account_id: "acc_a" }],
-    ...over,
-  });
   const NO_FIGURES = { today_e4: null, month_e4: null, year_e4: null, total_e4: null };
 
-  it("收益带正负号并红涨绿跌，估算与缺数说明原因", () => {
+  /** 列表表格和组合面板的文字 */
+  function renderPerf(data: StrategiesPerformanceResp, over: Partial<StrategiesState> = {}) {
+    const el = document.createElement("div");
+    const items = data.items.map((i) => ({ ...SAMPLE_LIVE, sid: i.sid }));
+    const perf = { ...NO_PERF, data };
+    el.innerHTML = renderToStaticMarkup(
+      withStrategies({ data: { ...LIST_DATA, items }, perf, ...over }, <StrategiesPage />),
+    );
+    const texts = (root: ParentNode, selector: string): (string | null)[] =>
+      [...root.querySelectorAll(selector)].map((x) => x.textContent);
+    return {
+      panel: el.querySelector(".perf")!,
+      heads: texts(el, ".strategy-table th"),
+      cells: [...el.querySelectorAll(".strategy-table tbody tr")].map((tr) => texts(tr, "td.b10-num")),
+      figs: texts(el, ".perf-dl > div"),
+      mixed: [...el.querySelectorAll(".perf-mixed tbody tr")].map((tr) => texts(tr, "td")),
+    };
+  }
+
+  it("收益带正负号并红涨绿跌；附注按重要性只留两条，其余在悬停里", () => {
     expect(pnlAmount(12_305_000)).toEqual({ text: "+1,230.50", cls: "tone-up" });
     expect(pnlAmount(-3_200_000)).toEqual({ text: "-320.00", cls: "tone-down" });
     // 不足一分钱时显示为 0，不能是红色的 +0.00
     for (const v of [0, 49, -49]) expect(pnlAmount(v), String(v)).toEqual({ text: "0.00", cls: "" });
 
-    const note = (over: Partial<StrategyPnlView>): string | null => pnlText(pnlOf("s", over), "today").note;
-    expect(note({})).toBeNull();
-    expect(note({ estimated: ["today"] })).toBe("估算");
-    expect(note({ estimated: ["total"] })).toBeNull();
-    expect(note({ ex_rights_symbols: ["600000.SH"], estimated: ["today"] })).toBe("疑似除权未录入");
-    expect(note({ since_limited: ["today"], since_day: "20251231" })).toBe("自 2025-12-31 起");
-    expect(note({ ...NO_FIGURES, reasons: ["no_price"], missing_symbols: ["600000.SH"] })).toBe("缺行情：600000.SH");
-    expect(note({ ...NO_FIGURES, reasons: ["backfilling"] })).toBe("历史收盘价补算中");
-    expect(note({ ...NO_FIGURES, reasons: ["added_later"] })).toContain("added_later");
+    const today = (pnl: Partial<StrategyPnlView>, rates: Partial<PerfRates> = {}): string => {
+      const cell = strategyCell(perfItem(pnlView("s", pnl), cashPerf(perfRates(rates))), "today", "20261224");
+      return [...cell.lines.filter((l) => l.plain), ...cell.notes].map((n) => n.text).join(" · ");
+    };
+    expect(today({})).toBe("");
+    expect(today({ estimated: ["today"] })).toBe("估算");
+    expect(today({ estimated: ["total"] })).toBe("");
+    expect(today({ since_limited: ["today"], since_day: "20251231" })).toBe("自 2025-12-31 起");
+    expect(today({ today_e4: null, reasons: ["added_later"] })).toContain("added_later");
+
+    const busy = pnlView("s", {
+      today_e4: -12_305_000,
+      ex_rights_symbols: ["600000.SH"],
+      since_limited: ["today"],
+      since_day: "20260914",
+      estimated: ["today"],
+    });
+    const cell = strategyCell(perfItem(busy), "today", "20261224");
+    expect(cell.notes.map((n) => n.text)).toEqual(["疑似除权未录入", "自 09-14 起"]);
+    for (const text of ["600000.SH", "估算", "一正一负"]) expect(cell.title).toContain(text);
   });
 
-  it("列表显示今日与累计两列及合计；不统计或算不出的策略说明原因，不计作 0", () => {
+  it("列表和组合面板显示收益；不统计或算不出的策略说明原因，不计作 0", () => {
     const sids = ["s_ok", "s_gap", "s_none", "s_paper", "s_obs"];
-    const data: StrategiesPnlResp = {
-      ts_us: 0,
-      items: [
-        pnlOf("s_ok", { estimated: ["today"] }),
-        pnlOf("s_gap", { ...NO_FIGURES, status: "unavailable", reasons: ["no_price"], missing_symbols: ["600000.SH"] }),
+    const data = perfResp(
+      [
+        perfItem(pnlView("s_ok", { estimated: ["today"] })),
+        perfItem(
+          pnlView("s_gap", { ...NO_FIGURES, status: "unavailable", reasons: ["no_price"], missing_symbols: ["600000.SH"] }),
+          cashPerf(null, ["no_price"]),
+        ),
         ...["not_shared", "paper", "observe"].map((reason, i) =>
-          pnlOf(sids[i + 2]!, { ...NO_FIGURES, status: "not_tracked", reasons: [reason], as_of_day: null }),
+          perfItem(
+            pnlView(sids[i + 2]!, { ...NO_FIGURES, status: "not_tracked", reasons: [reason], as_of_day: null }),
+            notTrackedPerf(reason),
+          ),
         ),
       ],
-      totals: {
-        today_e4: 12_305_000,
-        month_e4: 0,
-        year_e4: 0,
-        total_e4: -3_200_000,
-        today_excluded_sids: ["s_gap"],
-        month_excluded_sids: [],
-        year_excluded_sids: [],
-        total_excluded_sids: ["s_gap"],
-      },
-    };
-    const list = { ...LIST_DATA, items: sids.map((sid) => ({ ...SAMPLE_LIVE, sid })) };
-    const render = (failed: boolean): HTMLElement => {
-      const el = document.createElement("div");
-      el.innerHTML = renderToStaticMarkup(withStrategies({ data: list, pnl: { data, failed } }, <StrategiesPage />));
-      return el;
-    };
-    const el = render(false);
-    const cells = [...el.querySelectorAll("tbody tr")].map((tr) =>
-      [...tr.querySelectorAll("td.b10-num")].map((td) => td.textContent),
+      perfGroup(
+        sids,
+        { untracked_sids: sids.slice(2), excluded: [{ sid: "s_gap", basis: "cash", reason: "no_price" }] },
+        { estimated: ["today"], today_excluded_sids: ["s_gap"] },
+      ),
     );
+    const { panel, cells, figs } = renderPerf(data);
     expect(cells).toEqual([
-      ["+1,230.50估算", "-320.00"],
-      ["—缺行情：600000.SH", "—缺行情：600000.SH"],
+      ["+1,230.50+0.28%估算", "+320.00+8.91%", "3.42%当前 0.36%"],
+      ["—缺行情：600000.SH", "—缺行情：600000.SH", "—缺行情"],
       ["— 未启用分账"],
       ["模拟盘暂不统计"],
       ["—"],
     ]);
-    expect(el.querySelector(".pnl-totals")?.textContent).toBe(
-      "今日合计 +1,230.50（含估算，不含 1 个）累计合计 -320.00（不含 1 个）截至 12-25",
+    expect(figs.slice(0, 2)).toEqual(["今日+15,220.50+0.28%不含 1 个 · 估算", "累计+412,300.00+8.91%自 12-01 起"]);
+    expect(panel.textContent).toContain("按当前 5 个策略回看，1 个缺数未计入，3 个不统计");
+    const stale = renderPerf(data, { perf: { ...NO_PERF, data, failed: true } });
+    expect(stale.panel.textContent).toContain("数据停在 10:32:05");
+    expect(stale.cells).toEqual(cells);
+  });
+
+  it("金额和收益率一个算不出时不影响另一个；今日未就绪时收盘区间照常显示", () => {
+    const nulls = { today: "gap", month: "gap", year: "gap", total: "gap" };
+    const noRates = { return_today_ppm: null, return_month_ppm: null, return_year_ppm: null, return_total_ppm: null };
+    const rates = (over: Partial<PerfRates>): Perf => cashPerf(perfRates({ window: perfWindow({ key: "90d" }), ...over }));
+    const notReady = rates({ ...noRates, nulls, live_state: "unavailable", live_reason: "gap" });
+    const data = perfResp(
+      [
+        perfItem(pnlView("rate_only", { today_e4: null, reasons: ["no_price"], missing_symbols: ["600000.SH"] }), rates({})),
+        perfItem(pnlView("amount_only"), notReady),
+        perfItem(pnlView("no_money", { today_e4: 0 }), rates({ ...noRates, nulls: { today: "no_capital" } })),
+      ],
+      perfGroup(["amount_only"], { perf: notReady }),
+      { window: "90d" },
     );
-    expect(render(true).querySelector(".pnl-totals")?.textContent).toContain("收益数据可能过期");
+    const { panel, cells, figs } = renderPerf(data);
+    expect(cells.map((row) => row[0])).toEqual([
+      "—+0.28%金额缺行情：600000.SH",
+      "+1,230.50收益率缺昨日收盘价",
+      "0.00无资金",
+    ]);
+    expect(cells[1]!.slice(1)).toEqual(["+5.00+1.41%", "3.42%当前 0.36%"]);
+    expect(figs).toEqual([
+      "今日+15,220.50收益率缺昨日收盘价",
+      "累计+412,300.00收益率缺收盘价",
+      "区间收益+5.00+1.41%年化 不足 120 天，现 24 天",
+      "最大回撤3.42%12-03 至 12-10，未修复",
+      "当前回撤0.36%",
+      "净投入5,000,000.00权益 0.00收盘仓位 65.20%",
+    ]);
+    expect(panel.textContent).toContain("今日数据未就绪");
+
+    // 已收盘、只差当日收盘价时，不能说成缺昨日的
+    const waiting = renderPerf({ ...data, closed_date: "20261225" });
+    expect(waiting.cells[1]![0]).toBe("+1,230.50等待当日收盘价");
+  });
+
+  const annualPerf = (over: Partial<PerfWindow>): Perf => {
+    const annual = { annualized_return_ppm: 98_864, annualized_span_days: 358, annualized_null_reason: null };
+    return cashPerf(perfRates({ window: perfWindow({ ...annual, ...over }) }));
+  };
+  const showPerf = (perf: Perf, window: PerfWindowKey = "all") =>
+    renderPerf(perfResp([perfItem(pnlView("s1"), perf)], perfGroup(["s1"], { perf }), { window }));
+  // 亏尽后再注资、末端缺价、含估算：附注有三条，只留得下两条
+  const REFUNDED: Partial<PerfWindow> = {
+    start_anchored: false,
+    end_anchored: false,
+    reasons: ["wiped_out", "gap"],
+    effective_from: "20261130",
+    from_kind: "funding",
+    drawdown_from: "20261130",
+    drawdown_complete: false,
+    annualized_span_days: 349,
+    estimated: true,
+  };
+
+  it("面板的年化照接口显示：实际天数和再注资说明不会被附注上限挤掉；算不出时写各自的原因", () => {
+    const empty = (reason: string, over: Partial<PerfWindow> = {}): Perf =>
+      annualPerf({ annualized_return_ppm: null, annualized_null_reason: reason, ...over });
+    const noCapital = empty("no_capital", { return_ppm: null, null_reason: "no_capital", annualized_span_days: null });
+    const cases: [Perf, string][] = [
+      [annualPerf({}), "+9.89%按 358 天折算"],
+      [
+        annualPerf(REFUNDED),
+        "+9.89%按 349 天折算，未满一年自 11-30 再注资起，不含此前亏尽 · 只到 12-24",
+      ],
+      [annualPerf({ annualized_return_ppm: 0, annualized_span_days: 120 }), "0.00%按 120 天折算，未满一年"],
+      // 舍入到 −100% 不等于亏尽
+      [annualPerf({ annualized_return_ppm: -1_000_000, annualized_span_days: 365 }), "-100.00%按 365 天折算"],
+      [empty("short_span", { annualized_span_days: 24 }), "—不足 120 天，现 24 天"],
+      [empty("overflow"), "—数值过大，无法显示"],
+      [noCapital, "—无资金"],
+    ];
+    for (const [perf, text] of cases) expect(showPerf(perf).figs[2]).toBe(`年化收益率${text}`);
+
+    expect(annualizedCell(annualPerf(REFUNDED)).title).toContain("估算");
+
+    // 其他区间接在同一区间的收益率下面；没有收益率时原因已经写过
+    expect(showPerf(annualPerf({}), "1y").figs[2]).toBe("区间收益+5.00+1.41%年化 +9.89% 358 天");
+    expect(showPerf(noCapital, "1y").figs[2]).not.toContain("年化");
+
+    const both = mixedPerf(basisPerf(annualPerf({}).rates), basisPerf(null, [], ["backfilling"]));
+    const { mixed } = showPerf(both);
+    expect(mixed[0]!.join()).not.toContain("年化");
+    expect(mixed[1]![3]).toBe("+9.89%按 358 天折算");
+    expect(mixed[2]!.slice(1)).toEqual(["历史收盘价补算中"]);
+  });
+
+  it("列表的年化与最大回撤同列，恒为 8 列；没有年化时不占行，原因在悬停里", () => {
+    const yes = showPerf(annualPerf({}));
+    expect([yes.heads.length, yes.heads[5]]).toEqual([8, "最大回撤（全部）年化，至 12-24 收盘"]);
+    expect(yes.cells[0]!.slice(1)).toEqual(["+320.00+8.91%", "3.42%当前 0.36%年化 +9.89% 358 天"]);
+    const no = showPerf(cashPerf());
+    expect([no.heads.length, no.heads[5], no.cells[0]![2]]).toEqual([8, "最大回撤（全部）", "3.42%当前 0.36%"]);
+    expect(closingCell(cashPerf()).title).toContain("年化：区间不足 120 天，现 24 天");
+    const overflow = annualPerf({ annualized_return_ppm: null, annualized_null_reason: "overflow" });
+    expect(closingCell(overflow).title).toContain("年化：数值过大");
+
+    // 回撤和年化共用的起止只写一次；回撤从更晚的一天算起时要写明是回撤
+    const row = (over: Partial<PerfWindow>): string | null => showPerf(annualPerf(over)).cells[0]![2]!;
+    expect(row(REFUNDED)).toBe(
+      "3.42%当前 0.36%年化 +9.89% 349 天，未满一年自 11-30 再注资起，不含此前亏尽 · 只到 12-24",
+    );
+    expect(row({ drawdown_from: "20261208", drawdown_complete: false })).toBe(
+      "3.42%当前 0.36%年化 +9.89% 358 天回撤自 12-08 起",
+    );
+  });
+
+  it("换统计区间时列数不变，第 5 列的标题、金额和收益率一起换", () => {
+    const item = perfItem(pnlView("s1"));
+    const all = renderPerf(perfResp([item]));
+    // 新结果没到之前，标题不能先变
+    const switching = renderPerf(perfResp([item]), { perfWindow: "90d" });
+    const d90 = renderPerf(perfResp([item], undefined, { window: "90d" }));
+    expect([all.heads[4], all.cells[0]![1]]).toEqual(["累计收益（元）", "+320.00+8.91%"]);
+    expect(switching.heads).toEqual(all.heads);
+    expect([d90.heads[4], d90.cells[0]![1]]).toEqual(["近 90 天收益，至 12-24 收盘", "+5.00+1.41%"]);
+    expect([all.heads.length, d90.heads.length]).toEqual([8, 8]);
+    expect(renderPerf(perfResp([item], undefined, { window: "90d", closed_through: null })).heads[4]).toContain("至最近收盘");
+  });
+
+  it("混合口径只取各口径自己的比率：收盘后今日仍有比率，窗口金额不合计，一侧算不出时写原因", () => {
+    const closed = (ppm: number): PerfRates =>
+      perfRates({
+        live_state: "closed",
+        as_of_day: "20261224",
+        return_today_ppm: ppm,
+        window: perfWindow({ key: "90d", return_ppm: ppm * 2 }),
+      });
+    const both = mixedPerf(basisPerf(closed(12_300)), basisPerf(closed(-6_400)));
+    const oneSide = mixedPerf(basisPerf(closed(12_300)), basisPerf(null, [], ["members_excluded"]));
+    const mixedPnl = (sid: string): StrategyPnlView => pnlView(sid, { basis: "mixed" });
+    const data = perfResp(
+      [perfItem(mixedPnl("both"), both), perfItem(mixedPnl("one"), mixedPerf(oneSide.by_basis!.cash, basisPerf(null, [], ["gap"])))],
+      perfGroup(["both", "one"], { perf: both }),
+      { window: "90d" },
+    );
+    const { panel, cells, mixed } = renderPerf(data);
+    expect(cells).toEqual([
+      ["+1,230.50现金 +1.23%额度 -0.64%", "现金 +2.46%额度 -1.28%", "现金 3.42%额度 3.42%"],
+      ["+1,230.50现金 +1.23%额度 缺昨日收盘价", "现金 +2.46%额度 缺收盘价", "现金 3.42%额度 缺收盘价"],
+    ]);
+    expect(mixed[0]).toEqual(["合计", "+15,220.50", "+412,300.00", "两种口径的比率不合并"]);
+    expect(mixed[1]!.slice(0, 4)).toEqual(["现金账户1 个策略", "+1.23%", "+8.91%", "+5.00+2.46%年化 不足 120 天，现 24 天"]);
+    expect(mixed[2]!.slice(0, 2)).toEqual(["两融账户1 个策略，按买入额度", "-0.64%"]);
+    expect(panel.querySelector(".perf-figs")).toBeNull();
+
+    const partial = renderPerf({ ...data, groups: { ...data.groups, running: perfGroup(["one"], { perf: oneSide }) } });
+    expect(partial.mixed[1]![1]).toBe("+1.23%");
+    expect(partial.mixed[2]).toEqual(["两融账户0 个策略，按买入额度", "有策略缺数，未计入"]);
   });
 
   it("行状态用中文区分运行与停止，启停按钮随状态变化", () => {
@@ -512,15 +695,15 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     const f: StrategyFilter = { ...DEFAULT_STRATEGY_FILTER, query: "r", status: "running" };
     const meta = filterMeta(items, filterStrategies(items, f), f);
     expect(meta.scope).toEqual({ active: 6, archived: 1, all: 7 });
-    expect(meta.status).toEqual({ "": 5, running: 3, idle: 0, problem: 2, risk_paused: 1 });
+    expect(meta.status).toEqual({ "": 5, running: 3, idle: 0, problem: 2, risk_paused: 1, idle_capital: 0 });
     expect(meta.hiddenProblems).toBe(2);
     expect(withScope(f, "archived")).toEqual({ ...f, scope: "archived", status: "" });
     expect(clearFilters({ ...f, scope: "all" })).toEqual({ ...DEFAULT_STRATEGY_FILTER, scope: "all" });
   });
 
-  function FilterablePage({ items }: { items: StrategySummaryView[] }): JSX.Element {
+  function FilterablePage({ items, perf = NO_PERF }: { items: StrategySummaryView[]; perf?: PerfState }): JSX.Element {
     const [listFilter, setListFilter] = useState(DEFAULT_STRATEGY_FILTER);
-    return withStrategies({ data: { ...LIST_DATA, items }, listFilter, setListFilter }, <StrategiesPage />);
+    return withStrategies({ data: { ...LIST_DATA, items }, perf, listFilter, setListFilter }, <StrategiesPage />);
   }
 
   it("默认不显示已归档；只命中归档策略的搜索可放宽范围查看，重置时保留范围并把焦点交还搜索框", async () => {
@@ -566,27 +749,71 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     await dom.unmount();
   });
 
-  it("有策略未显示时收益合计注明全部策略；首次加载显示加载中，出错才显示失败", () => {
-    const pnl: StrategiesPnlResp = {
-      ts_us: 0,
-      items: [pnlOf("s_on"), pnlOf("s_old")],
-      totals: {
-        today_e4: 10_000,
-        month_e4: 0,
-        year_e4: 0,
-        total_e4: 20_000,
-        today_excluded_sids: [],
-        month_excluded_sids: [],
-        year_excluded_sids: [],
-        total_excluded_sids: [],
+  it("未运行仍有资金的策略可一键筛出，含异常的；两种口径的金额分开写；运行中的策略不因旧数据被改判", async () => {
+    const items = [
+      healthy("s_on"),
+      inState("STOPPED", { sid: "s_money", risk_paused: false, connected: false }),
+      inState("FAILED", { sid: "s_unknown", risk_paused: false }),
+      inState("STOPPED", { sid: "s_empty", risk_paused: false, connected: false }),
+    ];
+    const problem = { status_group: "problem" as const };
+    const data = perfResp(
+      ["s_on", "s_empty"].map((sid) => perfItem(pnlView(sid), cashPerf(), problem)),
+      undefined,
+      {
+        not_running_with_capital: {
+          sids: ["s_money"],
+          unknown_sids: ["s_unknown"],
+          untracked_sids: [],
+          by_basis: {
+            cash: { equity_e4: 3_200_000_000, mv_e4: 1_824_000_000 },
+            credit_limit: { equity_e4: 10_000_000, mv_e4: 0 },
+          },
+        },
       },
-    };
-    const render = (over: Partial<StrategiesState>): string =>
-      renderToStaticMarkup(withStrategies({ pnl: { data: pnl, failed: false }, ...over }, <StrategiesPage />));
-    const data = { ...LIST_DATA, items: [healthy("s_on"), archived("s_old")] };
-    expect(render({ data })).toMatch(/>全部策略<.*今日合计.*\+1\.00/s);
-    expect(render({ data, listFilter: { ...DEFAULT_STRATEGY_FILTER, scope: "all" } })).not.toContain(">全部策略<");
+    );
+    const perf = { ...NO_PERF, data };
+    const dom = await mountDom(<FilterablePage items={items} perf={perf} />);
+    const rows = (): (string | null)[] => [...dom.host.querySelectorAll(".ledger-name")].map((a) => a.textContent);
+    expect(dom.find(".idle-capital").textContent).toBe(
+      "1 个未运行策略仍有资金：现金账户权益 320,000.00 元（持仓 182,400.00 元），" +
+        "两融额度权益 1,000.00 元（持仓 0.00 元），另有 1 个算不出权益 查看",
+    );
+    await dom.click(dom.button("查看"));
+    expect(rows()).toEqual(["s_money", "s_unknown"]);
+    expect(dom.find('[aria-label="运行状态"] [aria-pressed="true"]').textContent).toBe("未运行有资金 2");
+    await dom.unmount();
 
+    const byStatus = (status: StrategyFilter["status"]): string[] =>
+      filterStrategies(items, { ...DEFAULT_STRATEGY_FILTER, status }, filterFactsOf(data)).map((s) => s.sid);
+    expect(byStatus("running")).toEqual(["s_on"]);
+    expect(byStatus("problem")).toEqual(["s_unknown", "s_empty"]);
+  });
+
+  it("组合为空、不统计或首次加载时说明情况，不显示 0；列表首次加载和出错分别提示", async () => {
+    const item = perfItem(pnlView("s1"));
+    const withRunning = (g: PerfGroup): StrategiesPerformanceResp => {
+      const data = perfResp([item]);
+      return { ...data, groups: { ...data.groups, running: g } };
+    };
+    const setPerfGroup = vi.fn();
+    const empty = { ...NO_PERF, data: withRunning(perfGroup([], { perf: cashPerf(null, ["empty"]) })) };
+    const list = { ...LIST_DATA, items: [healthy("s1")] };
+    const dom = await mountDom(withStrategies({ data: list, perf: empty, setPerfGroup }, <StrategiesPage />));
+    expect(dom.find(".perf").textContent).toContain("没有运行中的策略");
+    expect(dom.host.querySelector(".perf-figs")).toBeNull();
+    await dom.click(dom.button("查看使用中 (1)"));
+    expect(setPerfGroup).toHaveBeenCalledWith("active");
+    await dom.unmount();
+
+    const paper = renderPerf(withRunning(perfGroup(["s1"], { perf: notTrackedPerf("paper") })));
+    expect(paper.panel.textContent).toContain("这些策略都不统计收益：模拟盘暂不统计");
+    expect(paper.figs).toEqual([]);
+
+    const render = (over: Partial<StrategiesState>): string =>
+      renderToStaticMarkup(withStrategies(over, <StrategiesPage />));
+    expect(render({})).toMatch(/今日<\/dt><dd><span class="perf-val muted">加载中/);
+    expect(render({ perf: { ...NO_PERF, failed: true } })).toContain("业绩加载失败，将自动重试");
     expect(render({ data: null })).toContain("正在加载策略列表");
     expect(render({ data: null })).not.toContain("策略列表加载失败");
     expect(render({ data: null, error: "down" })).toContain("策略列表加载失败");

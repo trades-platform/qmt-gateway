@@ -9,6 +9,7 @@ export interface LedgerOption<T extends string> {
   title?: string;
   /** 数量大于 0 时加红点 */
   alert?: boolean;
+  disabled?: boolean;
 }
 
 interface OptionsProps<T extends string> {
@@ -27,11 +28,12 @@ function OptionButtons<T extends string>({
 }: OptionsProps<T> & { className: string }): ReactNode {
   return (
     <div className={className} role="group" aria-label={ariaLabel}>
-      {options.map(({ id, label, count, title, alert }) => (
+      {options.map(({ id, label, count, title, alert, disabled }) => (
         <button
           key={id}
           type="button"
           title={title}
+          disabled={disabled}
           aria-pressed={value === id}
           data-alert={(alert && count > 0) || undefined}
           onClick={() => onChange(id)}

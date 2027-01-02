@@ -57,6 +57,17 @@ export function fmtBp(bp: number | null | undefined): string {
   return `${neg ? "-" : ""}${Math.trunc(a / 100)}.${String(a % 100).padStart(2, "0")}%`;
 }
 
+/** 百万分比 → 百分比字符串：整数运算四舍五入到 0.01%，整数部分千分位，如 12345 → "1.23%"。 */
+export function fmtPpm(v: number | null | undefined): string {
+  if (v === null || v === undefined) return "--";
+  if (!Number.isSafeInteger(v)) throw new Error(`fmtPpm: not a safe integer: ${v}`);
+  const a = Math.abs(v);
+  const r = a % 100;
+  const bp = (a - r) / 100 + (r >= 50 ? 1 : 0);
+  const sign = v < 0 && bp > 0 ? "-" : "";
+  return `${sign}${groupThousands(Math.trunc(bp / 100))}.${String(bp % 100).padStart(2, "0")}%`;
+}
+
 /** 微秒 → 毫秒字符串（3 位小数，不带单位），如 1234 → "1.234"。 */
 export function fmtUs(us: number | null | undefined): string {
   if (us === null || us === undefined) return "--";

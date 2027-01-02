@@ -29,7 +29,11 @@ const STATUSES: readonly { id: StrategyFilter["status"]; label: string; alert?: 
   { id: "idle", label: "未运行" },
   { id: "problem", label: "异常", alert: true },
   { id: "risk_paused", label: "风控已暂停", alert: true },
+  { id: "idle_capital", label: "未运行有资金" },
 ];
+
+/** 平时没有策略命中的状态，数量为 0 时不显示 */
+const OCCASIONAL: ReadonlySet<StrategyFilter["status"]> = new Set(["risk_paused", "idle_capital"]);
 
 const ALL_OPTION: SelectOption = { value: "", label: "全部" };
 
@@ -128,7 +132,7 @@ export function StrategyFilterBar({
           <QuickFilters
             ariaLabel="运行状态"
             options={STATUSES.filter(
-              ({ id }) => id !== "risk_paused" || meta.status.risk_paused > 0 || filter.status === "risk_paused",
+              ({ id }) => !OCCASIONAL.has(id) || meta.status[id] > 0 || filter.status === id,
             ).map((o) => ({ ...o, count: meta.status[o.id] }))}
             value={filter.status}
             onChange={(id) => set({ status: id })}

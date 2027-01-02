@@ -225,6 +225,15 @@ class Health:
     recent_alerts: list[AlertRecord]
 
 
+def _performance_groups(status: Mapping[str, str | None]) -> dict[str, list[str]]:
+    """Members of the built-in groups, from the status group of every strategy."""
+    return {
+        "running": [sid for sid, s in status.items() if s == "running"],
+        "active": [sid for sid, s in status.items() if s is not None],
+        "all": list(status),
+    }
+
+
 def _strategy_page(sid: str, day: str | None, rows: Sequence[Any], *, limit: int, offset: int) -> dict[str, Any]:
     """One page; ``rows`` holds one extra row when there are more."""
     return {
@@ -549,6 +558,75 @@ class GatewayService:
 
     def strategies_pnl(self) -> dict[str, Any]:
         return self._app.pnl.overview()
+
+    def _strategy_status_group(self, sid: str) -> str | None:
+        """Problem, running or idle; None once archived. Being paused by risk control does not change the group."""
+        snap = self._app.strategy_registry.generation.strategies[sid]
+        if snap.state == "ARCHIVED":
+            return None
+        proc = self._app.spm.view(sid).state
+        if snap.invalid_reason is not None or proc in ("FAILED", "BACKOFF"):
+            return "problem"
+        cfg = snap.effective_config or snap.current_config
+        managed = cfg is not None and cfg.kind == "managed"
+        if proc in ("RUNNING", "STARTING", "STOPPING", "RESTART_WAIT") or (
+            not managed and self._app.takeover.has_active_session(sid)
+        ):
+            return "running"
+        return "idle"
+
+    def _strategy_status_groups(self) -> dict[str, str | None]:
+        return {sid: self._strategy_status_group(sid) for sid in self._app.strategy_registry.generation.strategies}
+
+    def strategies_performance(self, *, window: str = "all", sids: Sequence[str] | None = None) -> dict[str, Any]:
+        """Returns of every strategy and of the current members of each group; ``sids`` must be registered."""
+        status = self._strategy_status_groups()
+        groups = _performance_groups(status)
+        out = self._app.pnl.performance(
+            window=window,
+            groups=groups,
+            selected=sids,
+            not_running=[sid for sid in groups["active"] if status[sid] != "running"],
+        )
+        for item in out["items"]:
+            item["status_group"] = status[item["sid"]]
+        return out
+
+    def strategies_performance_history(
+        self,
+        *,
+        sid: str | None = None,
+        group: str | None = None,
+        sids: Sequence[str] | None = None,
+        period: str = "day",
+        from_day: str | None = None,
+        to_day: str | None = None,
+        page_to: str | None = None,
+        basis: str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Look back at one strategy, at the current members of a group, or at the registered strategies ``sids``."""
+        kind: Literal["strategy", "group"] = "group"
+        if sid is not None:
+            kind, key, members = "strategy", sid, [sid]
+        elif group is not None:
+            groups = _performance_groups(self._strategy_status_groups())
+            if group not in groups:
+                raise GatewayError(E_INVALID_PARAM, f"group must be one of {tuple(groups)}", data={"field": "group"})
+            key, members = group, groups[group]
+        else:
+            key, members = "selected", list(sids or ())
+        return self._app.pnl.history(
+            kind=kind,
+            key=key,
+            members=members,
+            period=period,
+            from_day=from_day,
+            to_day=to_day,
+            page_to=page_to,
+            basis=basis,
+            account_id=account_id,
+        )
 
     def strategy_pnl_daily(
         self,

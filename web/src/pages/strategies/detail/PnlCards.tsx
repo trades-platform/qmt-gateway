@@ -1,13 +1,15 @@
-/* 概览顶部的四项收益：今日、本月、今年、累计。 */
+/* 概览顶部的四项收益与最大回撤，和列表共用同一份数据与取值规则。 */
 
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
-import type { PnlMetric, StrategyPnlView } from "../../../api/strategies";
+import type { PnlMetric, StrategyPerfView } from "../../../api/strategies";
 import { useAnnotate } from "../../../lib/symbolNames";
 import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
-import { fmtPnlDay, pnlText, untrackedText } from "../pnl";
+import { annualizedLines, closedText, drawdownCell, strategyCell, windowLabel, type PerfLine } from "../perf";
+import { LineText } from "../PerfFigs";
+import { fmtPnlDay, untrackedText } from "../pnl";
 import { strategyPath, useStrategies } from "../strategiesContext";
 
 const CARDS: readonly [PnlMetric, string][] = [
@@ -17,54 +19,97 @@ const CARDS: readonly [PnlMetric, string][] = [
   ["total", "累计收益"],
 ];
 
-function Card({ it, metric, label }: { it: StrategyPnlView; metric: PnlMetric; label: string }): ReactNode {
-  const v = pnlText(it, metric);
+const lineText = (l: PerfLine): string => (l.label ? `${l.label} ${l.text}` : l.text);
+
+function Card({
+  it,
+  metric,
+  label,
+  closedDate,
+}: {
+  it: StrategyPerfView;
+  metric: PnlMetric;
+  label: string;
+  closedDate: string;
+}): ReactNode {
+  const cell = strategyCell(it, metric, closedDate);
+  const { total_e4, since_day, since_limited, as_of_day } = it.pnl;
   const since =
-    metric === "total" && it.total_e4 !== null && it.since_day && !it.since_limited.includes("total")
-      ? `自 ${fmtPnlDay(it.since_day, it.as_of_day)} 起`
+    metric === "total" && total_e4 !== null && since_day && !since_limited.includes("total")
+      ? `自 ${fmtPnlDay(since_day, as_of_day)} 起`
       : null;
-  const annotate = useAnnotate([v.title ?? ""]);
+  const annotate = useAnnotate([cell.title ?? ""]);
   return (
-    <div className="b10-alloc-tile" title={v.title && annotate(v.title)}>
+    <div className="b10-alloc-tile" title={cell.title && annotate(cell.title)}>
       <span className="b10-alloc-tile-label">{label}</span>
-      <strong className={`b10-alloc-tile-val mono ${v.cls}`}>{v.text}</strong>
+      {cell.amount && <strong className={`b10-alloc-tile-val mono ${cell.amount.cls}`}>{cell.amount.text}</strong>}
+      {cell.lines.map((l, i) => (
+        <span key={i} className={l.plain ? "b10-alloc-tile-sub" : `mono pnl-rate ${l.cls}`}>
+          <SymbolText>{lineText(l)}</SymbolText>
+        </span>
+      ))}
       <span className="b10-alloc-tile-sub">
-        <SymbolText>{[v.note, since].filter(Boolean).join(" · ")}</SymbolText>
+        <SymbolText>{[...new Set([...cell.notes.map((n) => n.text), since])].filter(Boolean).join(" · ")}</SymbolText>
       </span>
     </div>
   );
 }
 
 export function PnlCards({ sid }: { sid: string }): ReactNode {
-  const { pnl } = useStrategies();
-  const it = pnl.data?.items.find((x) => x.sid === sid);
-  const untracked = it ? untrackedText(it) : null;
+  const { perf } = useStrategies();
+  const { data, failed } = perf;
+  const it = data?.items.find((x) => x.sid === sid);
+  const untracked = it ? untrackedText(it.pnl) : null;
   let empty: string | null = untracked?.long ?? null;
-  if (!it) empty = pnl.failed ? "收益加载失败，将自动重试。" : pnl.data ? "暂无收益数据。" : "正在加载收益...";
+  if (!it) empty = failed ? "收益加载失败，将自动重试。" : data ? "暂无收益数据。" : "正在加载收益...";
+  const drawdown = it && data && empty === null ? drawdownCell(it.perf) : null;
+  const annual = it && data && empty === null ? annualizedLines(it.perf) : null;
+  // 有合计时只写合计；算不出时只写原因，混合口径写两种口径
+  const drawdownTexts =
+    drawdown?.amount && drawdown.amount.text !== "—" ? [drawdown.amount.text] : drawdown?.lines.map(lineText);
   return (
     <div className="panel">
-      <div className="panel-head">
+      <div className="panel-head pnl-cards-head">
         <span className="title">收益（元）</span>
-        {it?.as_of_day && <span className="muted">截至 {fmtPnlDay(it.as_of_day, null)}</span>}
-        {it && pnl.failed && <Tag tone="warn">数据可能过期</Tag>}
+        {it?.pnl.as_of_day && <span className="muted">截至 {fmtPnlDay(it.pnl.as_of_day, null)}</span>}
+        {drawdownTexts && (
+          <span title={drawdown?.title}>
+            最大回撤（{windowLabel(data!.window)}） {drawdownTexts.join(" · ")}
+          </span>
+        )}
+        {annual && annual.lines.length > 0 && (
+          <span title={annual.title}>
+            年化收益率（{windowLabel(data!.window)}，{closedText(data!.closed_through)}）{" "}
+            {annual.lines.map((l, i) => (
+              <Fragment key={i}>
+                {i > 0 && " · "}
+                <span className={l.cls}>
+                  <LineText line={l} />
+                </span>
+              </Fragment>
+            ))}
+          </span>
+        )}
+        {it && failed && <Tag tone="warn">数据可能过期</Tag>}
         <span className="spacer" />
         <Link to={strategyPath(sid, "pnl")} replace>
           曲线与明细
         </Link>
       </div>
       <div className="panel-body">
-        {!it || empty !== null ? (
+        {!it || !data || empty !== null ? (
           <div className="muted">{empty}</div>
         ) : (
           <>
             <div className="b10-alloc-tiles">
               {CARDS.map(([metric, label]) => (
-                <Card key={metric} it={it} metric={metric} label={label} />
+                <Card key={metric} it={it} metric={metric} label={label} closedDate={data.closed_date} />
               ))}
             </div>
             <div className="b10-hint">
               按策略分账账本计算，手续费为估算；资金划拨、持仓划拨和人工调整不算收益。
-              {(it.basis === "credit_limit" || it.basis === "mixed") && "两融账户未扣融资利息。"}
+              {(it.pnl.basis === "credit_limit" || it.pnl.basis === "mixed") &&
+                "两融账户按买入额度计算收益率，未扣融资利息。"}
             </div>
           </>
         )}

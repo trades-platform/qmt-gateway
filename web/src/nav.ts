@@ -8,6 +8,7 @@ import { MetricsPage } from "./pages/metrics/MetricsPage";
 import { RestorePage } from "./pages/restore/RestorePage";
 import { StrategyDetailPage } from "./pages/strategies/detail/StrategyDetailPage";
 import { StrategiesLayout } from "./pages/strategies/StrategiesLayout";
+import { PortfolioReturnsPage } from "./pages/strategies/returns/PortfolioReturnsPage";
 import { StrategiesPage } from "./pages/strategies/StrategiesPage";
 import { WorkbenchPage } from "./pages/workbench/WorkbenchPage";
 import { WorkerDetailPage } from "./pages/workers/WorkerDetailPage";
@@ -29,9 +30,10 @@ export const NAV: NavItem[] = [
     label: "策略控制与配置",
     icon: "▶",
     element: createElement(StrategiesLayout),
-    // 不要在这里加固定子路径（如 new）：策略 ID 可以取任意同名
+    // 固定子路径必须以 ~ 开头：策略 ID 只能用字母、数字和 _.-，可以叫 new 或 portfolio，但不可能含 ~
     children: [
       { index: true, element: createElement(StrategiesPage) },
+      { path: "~portfolio", element: createElement(PortfolioReturnsPage) },
       { path: ":sid", element: createElement(StrategyDetailPage) },
     ],
   },

@@ -1,11 +1,12 @@
-/* 策略页外层：4s 列表轮询、10s 收益轮询、共享操作与弹窗。列表页和详情页在其中切换，不会重复轮询。 */
+/* 策略页外层：4s 列表轮询、10s 业绩轮询、共享操作与弹窗。列表页和详情页在其中切换，不会重复轮询。 */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 
 import {
   newRequestId,
   strategiesApi,
+  type PerfWindowKey,
   type StrategiesListResp,
   type StrategyConfigDetailResp,
   type StrategySummaryView,
@@ -15,7 +16,7 @@ import { toast } from "../../ui/Toast";
 
 import { ArchiveStrategyDialog } from "../allocations/ExitDialogs";
 import { formatStrategyError, reconcileRestoreSelection } from "./helpers";
-import { useStrategiesPnl } from "./pnl";
+import { filterFactsOf, pnlStateOf, selectionKey, usePerformance, type PerfSelection } from "./perf";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
 import {
   ConfirmActionDialog,
@@ -27,7 +28,7 @@ import {
   type ConfirmableAction,
 } from "./StrategyDialogs";
 import { shouldReloadEntries, useStrategyEntries } from "./strategyEntries";
-import { DEFAULT_STRATEGY_FILTER, type StrategyFilter } from "./strategyFilter";
+import { DEFAULT_STRATEGY_FILTER, filterStrategies, offersSelection, type StrategyFilter } from "./strategyFilter";
 
 const POLL_MS = 4000;
 
@@ -45,7 +46,9 @@ export function StrategiesLayout(): ReactNode {
   const { health, accounts, hasToken } = useShell();
   const { pathname } = useLocation();
   const [data, setData] = useState<StrategiesListResp | null>(null);
-  const { pnl, reload: reloadPnl } = useStrategiesPnl(hasToken);
+  const [perfGroup, setPerfGroup] = useState<PerfSelection>("running");
+  const [perfWindow, setPerfWindow] = useState<PerfWindowKey>("all");
+  const { perf, reload: reloadPerf, select: selectSids } = usePerformance(hasToken, perfWindow);
   const { state: entries, reload: reloadEntries } = useStrategyEntries();
   const [selectedRestoreSids, setSelectedRestoreSids] = useState<Set<string>>(new Set());
   const [busySid, setBusySid] = useState<string | null>(null);
@@ -57,9 +60,22 @@ export function StrategiesLayout(): ReactNode {
   const knownRestorableSidsRef = useRef<Set<string> | null>(null);
   const listScroll = useRef(0);
   // 不写入 URL 或 localStorage：旧筛选可能藏起正在运行的策略，刷新后恢复默认
-  const [listFilter, setListFilter] = useState<StrategyFilter>(DEFAULT_STRATEGY_FILTER);
+  const [listFilter, setFilter] = useState<StrategyFilter>(DEFAULT_STRATEGY_FILTER);
   const modalReqRef = useRef(0);
   const pollSeqRef = useRef({ issued: 0, applied: 0 });
+
+  const setListFilter = useCallback((f: StrategyFilter) => {
+    setFilter(f);
+    if (!offersSelection(f)) setPerfGroup((g) => (g === "selected" ? "running" : g));
+  }, []);
+  const filterFacts = useMemo(() => filterFactsOf(perf.data), [perf.data]);
+  const shown = useMemo(
+    () => filterStrategies(data?.items ?? [], listFilter, filterFacts),
+    [data, listFilter, filterFacts],
+  );
+  const pnl = useMemo(() => pnlStateOf(perf), [perf]);
+  const selectedKey = perfGroup === "selected" ? selectionKey(shown.map((s) => s.sid)).key : null;
+  useEffect(() => selectSids(selectedKey), [selectSids, selectedKey]);
 
   const openModal = useCallback((next: ActiveModal | null) => {
     modalReqRef.current += 1;
@@ -118,6 +134,7 @@ export function StrategiesLayout(): ReactNode {
     setActionError(null);
     try {
       toast(await action(), "ok");
+      reloadPerf();
       await refresh();
     } catch (err) {
       setActionError(formatStrategyError(err));
@@ -150,12 +167,17 @@ export function StrategiesLayout(): ReactNode {
     busySid,
     error: actionError ?? pollError,
     pollFailed: pollError !== null,
+    perf,
     pnl,
+    perfGroup,
+    setPerfGroup,
+    perfWindow,
+    setPerfWindow,
     entries,
     refresh: () => {
       setActionError(null);
       void refresh();
-      reloadPnl();
+      reloadPerf();
     },
 
     selectedRestoreSids,
@@ -182,6 +204,8 @@ export function StrategiesLayout(): ReactNode {
     listScroll,
     listFilter,
     setListFilter,
+    filterFacts,
+    shown,
 
     openStopAll: () => openModal({ type: "stop_all" }),
     openCreate: () => openConfigModal({ type: "create" }),
@@ -217,7 +241,10 @@ export function StrategiesLayout(): ReactNode {
   };
 
   const close = (): void => openModal(null);
-  const done = (): void => void refresh();
+  const done = (): void => {
+    reloadPerf();
+    void refresh();
+  };
   const availableAccounts = accounts.map((a) => a.account_id);
 
   return (
