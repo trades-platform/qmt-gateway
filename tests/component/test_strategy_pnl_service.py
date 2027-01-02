@@ -11,11 +11,14 @@ import pytest
 
 from qmt_gateway.app import GatewayApp
 from qmt_gateway.clock import FakeClock
-from qmt_gateway.constants import STATUS_SUCCEEDED
+from qmt_gateway.constants import E_INTERNAL, STATUS_SUCCEEDED
+from qmt_gateway.core import pnl_service
+from qmt_gateway.core.exchange_calendar import ExchangeCalendar
 from qmt_gateway.core.quotes import LvcEntry
 from qmt_gateway.domain.enums import OrderBiz, PriceType
 from qmt_gateway.domain.mapping import PlaceOrderCmd
 from qmt_gateway.domain.models import ObsKey, Position, QuoteSnapshot
+from qmt_gateway.errors import GatewayError
 from qmt_gateway.protocol.dto import BrokerOrderDTO, BrokerTradeDTO
 from qmt_gateway.service import GatewayService
 from qmt_gateway.storage.db import UnitOfWork
@@ -479,5 +482,301 @@ async def test_pnl_endpoints(tmp_path: Path) -> None:
             ):
                 assert (await client.get(url, headers=_headers())).status_code == status, url
         assert app.db.conn.total_changes == before
+    finally:
+        app.db.close()
+
+
+# ---------------------------------------------------------------------------------------------------- performance
+
+GROUPS = {"running": ["s1"], "active": ["s1", "s2"], "all": ["s1", "s2", "s_excl"]}
+
+
+def _performance(app: GatewayApp, **kwargs: Any) -> dict[str, Any]:
+    return app.pnl.performance(groups=GROUPS, **kwargs)
+
+
+def _perf(out: dict[str, Any], sid: str = "s1") -> dict[str, Any]:
+    return next(it["perf"] for it in out["items"] if it["sid"] == sid)
+
+
+def _returns(perf: dict[str, Any]) -> tuple[int | None, ...]:
+    return tuple(perf["rates"][f"return_{m}_ppm"] for m in ("today", "month", "year", "total"))
+
+
+def _journal(app: GatewayApp, clock: FakeClock, sid: str, day: str, yuan: int, *, kind: str = "CORP_ACTION") -> None:
+    with UnitOfWork(app.db) as uow:
+        uow.execute(
+            "INSERT INTO alloc_journal(account_id, owner, trading_day, kind, cash_delta_e4, actor, ts_us) "
+            "VALUES('acc_stock', ?, ?, ?, ?, 'op', ?)",
+            (sid, day, kind, yuan * YUAN, clock.now_us()),
+        )
+
+
+def _count_builds(monkeypatch: pytest.MonkeyPatch, clock: FakeClock | None = None, seconds: float = 0.0) -> list[int]:
+    """Number of ledgers in every series built from now on; each build takes ``seconds``."""
+    built: list[int] = []
+    build = pnl_service.build_series
+
+    def counted(ledgers: Any, **kwargs: Any) -> Any:
+        built.append(len(ledgers))
+        if clock is not None:
+            clock.set_mono(clock.mono() + seconds)
+        return build(ledgers, **kwargs)
+
+    monkeypatch.setattr(pnl_service, "build_series", counted)
+    return built
+
+
+def test_returns_go_from_the_first_session_to_a_late_row_like_a_cold_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _quote(app, clock, 10.3)
+        out = _performance(app, selected=["s1"])
+        perf = _perf(out)
+        assert (perf["status"], _returns(perf)) == ("ok", (30_000,) * 4)
+        assert (perf["rates"]["live"]["day"], perf["rates"]["window"]["null_reason"]) == (MON, "no_capital")
+        assert [it["pnl"] for it in out["items"]] == app.pnl.overview()["items"]
+        assert [it["mv_e4"] for it in out["items"]] == [10_300 * YUAN, 0, None]
+        assert out["groups"]["selected"]["perf"] == perf
+        assert (_perf(out, "s2")["status"], _perf(out, "s_excl")["status"]) == ("no_capital", "not_tracked")
+        group = out["groups"]["all"]
+        assert (group["untracked_sids"], group["excluded"], _returns(group["perf"])) == (["s_excl"], [], (30_000,) * 4)
+        assert (group["pnl"]["total_e4"], group["pnl"]["as_of_day"]) == (300 * YUAN, MON)
+        assert group["pnl"]["by_basis"]["cash"]["equity_e4"] == 10_300 * YUAN
+
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.5)
+        assert _perf(_performance(app))["reasons"] == ["backfilling"]  # a closed day is never valued as live
+        app.pnl.on_eod()
+        assert "not_finalized" in _perf(_performance(app))["rates"]["flags"]
+        _at(clock, TUE, "10:00")
+        _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+        _quote(app, clock, 10.5, pre_close=10.5)
+        built = _count_builds(monkeypatch)
+        _roll(app, clock, "acc_stock", TUE)
+        assert "not_finalized" not in _perf(_performance(app))["rates"]["flags"] and built == []
+        _at(clock, TUE, "15:05")
+        _quote(app, clock, 11.0, pre_close=10.5)
+        app.pnl.on_eod()
+        before = _perf(_performance(app))
+        assert _returns(before) == (47_619, 100_000, 100_000, 100_000)
+
+        _journal(app, clock, "s1", MON, -30)  # reported only now
+        late = _performance(app)
+        assert _returns(_perf(late)) == (47_755, 97_000, 97_000, 97_000)
+        assert _perf(late)["coverage"]["series_rev"] != before["coverage"]["series_rev"]
+        cold = pnl_service.StrategyPnlService(
+            app.db, app.strategy_registry, app.cache, app.quotes, app.calendar, app.alerts, clock=clock
+        )
+        cold.days.add_fetched([FRI, MON, TUE])
+        assert cold.performance(groups=GROUPS) == late
+    finally:
+        app.db.close()
+
+
+def test_transfer_between_members_does_not_move_the_group(tmp_path: Path) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        for day, before, after in ((MON, 11.0, 12.0), (TUE, 12.0, 13.0)):
+            _quote(app, clock, before)
+            app.allocation.transfer_position(
+                "acc_stock", symbol=SYM, from_owner="s1", to_owner="s2", sellable_qty=400,
+                request_id=f"tp-{day}", actor="op", has_open_orders=False,
+            )  # fmt: skip
+            _scan(app, clock)
+            _quote(app, clock, after)
+            expected = round((after / (10.0 if day == MON else 12.0) - 1) * 1_000_000)
+            live = _performance(app)
+            group = live["groups"]["active"]["perf"]
+            assert (group["status"], group["rates"]["return_today_ppm"]) == ("ok", expected)
+            assert _perf(live, "s1")["rates"]["return_today_ppm"] != expected
+            _at(clock, day, "15:05")
+            _quote(app, clock, after)
+            app.pnl.on_eod()
+            group = _performance(app)["groups"]["active"]["perf"]
+            assert group["rates"]["return_today_ppm"] == expected  # the close agrees with the live step
+            if day == MON:
+                _at(clock, TUE, "10:00")
+                _seed_stock_snapshot(app, clock, positions=[_position(clock, 1000)])
+                _roll(app, clock, "acc_stock", TUE)
+        assert group["rates"]["window"]["flow_days"] == 1  # only the initial holdings came from outside
+    finally:
+        app.db.close()
+
+
+def test_bases_are_never_mixed_and_a_missing_ledger_only_hides_its_own_basis(tmp_path: Path) -> None:
+    app, clock, svc = _stock_env(tmp_path)
+    try:
+        _seed_credit_snapshot(app, clock)
+        _enable(svc, "acc_credit", [{"sid": "s1", "cash_e4": 100_000 * YUAN}])
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _quote(app, clock, 10.5)
+        out = _performance(app)
+        perf = _perf(out)
+        assert (perf["status"], perf["basis"], perf["reasons"]) == ("ok", "mixed", ["mixed_basis"])
+        assert perf["rates"] is None and perf["coverage"] is None
+        assert {b: _returns(p)[0] for b, p in perf["by_basis"].items()} == {"cash": 50_000, "credit_limit": 0}
+        parts = out["groups"]["all"]["perf"]["by_basis"]
+        assert {b: p["coverage"]["sids"] for b, p in parts.items()} == {"cash": ["s1", "s2"], "credit_limit": ["s1"]}
+        assert "credit_limit_basis" in parts["credit_limit"]["rates"]["flags"]
+        by_basis = out["groups"]["all"]["pnl"]["by_basis"]
+        assert [by_basis[b]["equity_e4"] for b in ("cash", "credit_limit")] == [10_500 * YUAN, 100_000 * YUAN]
+
+        _at(clock, TUE, "10:00")  # Monday's close of the shares was missed
+        _quote(app, clock, 10.5)
+        out = _performance(app)
+        perf = _perf(out)["by_basis"]
+        assert (perf["cash"]["status"], perf["cash"]["reasons"]) == ("unavailable", ["backfilling"])
+        assert perf["credit_limit"]["status"] == "ok"
+        group = out["groups"]["all"]
+        assert group["excluded"] == [{"sid": "s1", "basis": "cash", "reason": "backfilling"}]
+        assert group["perf"]["by_basis"]["cash"]["coverage"]["sids"] == ["s2"]
+        alone = group["perf"]["by_basis"]["credit_limit"]
+        assert (alone["status"], alone["coverage"]) == ("ok", perf["credit_limit"]["coverage"])
+        only = _performance(app, selected=["s1"])["groups"]["selected"]["perf"]["by_basis"]["cash"]
+        assert (only["status"], only["reasons"]) == ("unavailable", ["members_excluded"])
+        assert _performance(app, selected=[])["groups"]["selected"]["perf"]["reasons"] == ["empty"]
+    finally:
+        app.db.close()
+
+
+def test_building_stops_at_the_budget_and_goes_on_with_the_next_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+
+        def poll() -> tuple[int, list[str]]:
+            built.clear()
+            out = _performance(app, selected=["s2"])
+            perfs = {**{n: g["perf"] for n, g in out["groups"].items()}, **{i["sid"]: i["perf"] for i in out["items"]}}
+            waiting = [n for n, p in perfs.items() if p["reasons"] == ["warming"]]
+            assert out["warming"] is bool(waiting)
+            assert all(perfs[n]["rates"] is None and perfs[n]["coverage"]["series_rev"] is None for n in waiting)
+            return len(built), waiting
+
+        built = _count_builds(monkeypatch, clock, seconds=1 / 32)  # 31.25 ms: the second one exceeds 50 ms
+        assert poll() == (2, ["all", "selected", "s1", "s2"])
+        assert poll() == (2, ["s1", "s2"])
+        assert poll() == (2, [])
+        assert poll() == (0, []) and poll() == (0, [])
+
+        monkeypatch.undo()
+        built = _count_builds(monkeypatch, clock, seconds=1.0)  # slower than the budget: still one per request
+        app.pnl._price_version += 1
+        assert [poll()[0] for _ in range(5)] == [1, 1, 1, 1, 0]  # s2 has no rows, so no price concerns it
+    finally:
+        app.db.close()
+
+
+def test_calendar_knowledge_reaches_curves_and_series(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wed = "20261223"
+    known: dict[str, bool] = {MON: True, wed: True}
+    monkeypatch.setattr(ExchangeCalendar, "is_open", lambda _self, day: known.get(day))
+    app, clock, svc = _make_v2_env(tmp_path)
+    try:
+        app.pnl.days.add_fetched([FRI, MON])
+        app.pnl._spawn = None
+        _seed_stock_snapshot(app, clock)
+        _enable(svc, "acc_stock", [{"sid": "s1", "cash_e4": 1_000 * YUAN}, {"sid": "s2", "cash_e4": 0}])
+        _at(clock, wed, "15:05")
+        _journal(app, clock, "s1", wed, 100)
+        before = _perf(_performance(app))  # Tuesday may have been a session, so this is no daily return
+        assert (before["status"], _returns(before)) == ("partial", (None, 100_000, 100_000, 100_000))
+        assert before["rates"]["nulls"]["today"] == "calendar_unknown"
+
+        known[TUE] = False
+        assert app.calendar._exchange is not None
+        app.calendar._exchange.revision += 1
+        after = _perf(_performance(app))
+        assert (after["status"], _returns(after)) == ("ok", (100_000,) * 4)
+        assert after["coverage"]["ledger_hash"] == before["coverage"]["ledger_hash"]
+        assert after["coverage"]["series_rev"] != before["coverage"]["series_rev"]
+    finally:
+        app.db.close()
+
+
+def test_broken_performance_leaves_amounts_and_sealing_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:05")
+        _quote(app, clock, 10.5)
+
+        def half_done(index: Any, _books: Any) -> None:
+            index._taken = None
+            raise KeyError
+
+        with monkeypatch.context() as broken:
+            broken.setattr(pnl_service._TransferIndex, "update", half_done)
+            app.pnl.on_eod()
+            out = _performance(app)
+            assert _perf(out)["reasons"] == ["internal_error"]
+            assert out["items"][0]["pnl"] == _pnl(app) and out["items"][0]["pnl"]["total_e4"] == 500 * YUAN
+            clock.advance(61.0)
+            app.pnl.tick()
+        assert _rows(app) == {MON: (500 * YUAN, "OK", 0)}
+        assert _perf(_performance(app))["status"] == "ok"  # rebuilt from the books
+
+        attempts: list[int] = []
+
+        def fail(ledgers: Any, **_kwargs: Any) -> Any:
+            attempts.append(len(ledgers))
+            raise ArithmeticError
+
+        app.pnl._price_version += 1
+        monkeypatch.setattr(pnl_service, "build_series", fail)
+        for _ in range(2):  # the same input is not computed again on every poll
+            out = _performance(app)
+            assert _perf(out)["reasons"] == ["internal_error"] and _pnl(app)["status"] == "ok"
+        assert attempts == [1, 2, 2, 1]  # three groups and s1
+        assert [a for a in app.alerts.recent(100) if a.code == "STRATEGY_PNL_FAILED"] == []
+    finally:
+        app.db.close()
+
+
+def test_one_request_sees_one_moment_and_tells_loading_from_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, clock, _svc = _stock_env(tmp_path)
+    try:
+        with monkeypatch.context() as loading:
+            loading.setattr(app.pnl, "_ready", lambda: False)
+            out = _performance(app)
+            assert _perf(out)["reasons"] == ["initializing"] and _perf(out)["rates"] is None
+            assert out["groups"]["all"]["pnl"]["by_basis"]["cash"]["equity_e4"] is None
+        with monkeypatch.context() as failing:
+            failing.setattr(app.pnl, "_ready", lambda: 1 / 0)
+            with pytest.raises(GatewayError) as err:
+                _performance(app)
+            assert (err.value.code, err.value.data) == (E_INTERNAL, {"reason": "pnl_read_failed"})
+
+        _quote(app, clock, 10.0)
+        _scan(app, clock)
+        _at(clock, MON, "15:00")
+        clock.advance(58.0)
+        _quote(app, clock, 10.5)
+        first_reading = clock.now_us() + 1_000_000
+        read = clock.now_us
+
+        def ticking() -> int:
+            clock.advance(1.0)  # Monday counts as closed from 15:01:00, the second reading
+            return read()
+
+        monkeypatch.setattr(clock, "now_us", ticking)
+        out = _performance(app)
+        assert (out["ts_us"], out["closed_date"]) == (first_reading, "20261220")
+        assert {g["perf"]["rates"]["live_state"] for n, g in out["groups"].items() if n != "selected"} == {"live"}
+        assert app.pnl.overview()["ts_us"] > out["ts_us"]
     finally:
         app.db.close()

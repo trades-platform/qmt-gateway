@@ -124,3 +124,21 @@ def test_anchor_is_the_exact_trading_day_or_unknown() -> None:
     assert days.prev("20261218") == "20261216"  # the 17th is inside the answered range: a holiday
     assert days.last_on_or_before("20261222") is None  # beyond the answer: never guessed
     assert days.between("20261216", "20261221") == (["20261216", "20261218", "20261221"], True)
+
+
+def test_changed_calendar_drops_every_remembered_range() -> None:
+    known: dict[str, bool] = {"20261228": True, "20261229": False, "20261230": True}
+    revision = [0]
+    days = TradingDays(known.get, lambda: revision[0])
+    assert days.between("20261228", "20261230") == (["20261228", "20261230"], True)
+    known["20261228"], known["20261229"] = False, True  # as many days as before, but not the same ones
+    revision[0] += 1
+    assert days.between("20261228", "20261230") == (["20261229", "20261230"], True)
+    assert days.prev("20261230") == "20261229" and days.version == 1
+
+    assert days.between("20261227", "20261231") == (["20261229", "20261230"], False)
+    assert days.states("20261227", "20261231") == "?011?"
+    days.add_known_open(["20261231"])
+    days.add_fetched(["20261227", "20261228"])
+    assert days.between("20261227", "20261231") == (["20261227", "20261229", "20261230", "20261231"], True)
+    assert days.version == 3

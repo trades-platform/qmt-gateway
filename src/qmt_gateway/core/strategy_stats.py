@@ -150,6 +150,16 @@ class Ledger:
     unknown_reason: str | None = None
 
 
+def ledger_state(
+    first_day: str, curve: Curve | None, *, calendar: TradingDays, closed_date: str
+) -> tuple[LedgerState, str | None]:
+    """State of a ledger whose first row is dated ``first_day``, and ``Ledger.unknown_reason``."""
+    days, known = calendar.between(first_day, closed_date) if first_day <= closed_date else ([], True)
+    if not days:
+        return ("fresh", None) if known else ("unknown", "calendar_unknown")
+    return ("normal" if curve is not None and curve.rows else "unknown"), None
+
+
 def make_ledger(
     key: Key,
     basis: Basis,
@@ -165,14 +175,10 @@ def make_ledger(
     if book is None or first is None:
         return Ledger(key, basis, "zero")
     legs = external_legs(book.external, price)
-    days, known = calendar.between(first, closed_date) if first <= closed_date else ([], True)
-    if not days:
-        if known:
-            return Ledger(key, basis, "fresh", first, legs=legs)
-        return Ledger(key, basis, "unknown", first, legs=legs, unknown_reason="calendar_unknown")
-    if curve is None or not curve.rows:
-        return Ledger(key, basis, "unknown", first, legs=legs)
-    return Ledger(key, basis, "normal", first, curve.rebased_day, curve.rows, legs)
+    state, reason = ledger_state(first, curve, calendar=calendar, closed_date=closed_date)
+    if state != "normal" or curve is None:
+        return Ledger(key, basis, state, first, legs=legs, unknown_reason=reason)
+    return Ledger(key, basis, state, first, curve.rebased_day, curve.rows, legs)
 
 
 def _digest(text: str) -> str:
@@ -389,15 +395,6 @@ class Series:
         return self.days[0] if self.days else None
 
 
-def _calendar_states(calendar: TradingDays, first: str, last: str) -> str:
-    out = []
-    while first <= last:
-        known = calendar.is_trading(first)
-        out.append("?" if known is None else "1" if known else "0")
-        first = shift_day(first, 1)
-    return "".join(out)
-
-
 def build_series(
     ledgers: Sequence[Ledger], *, calendar: TradingDays, closed_date: str, pairing: Pairing | None = None
 ) -> Series:
@@ -453,19 +450,13 @@ def build_series(
     last_i = -1
     with localcontext(_CTX):
         for i, day in enumerate(axis):
-            equity = pnl = mv = 0
-            estimated = False
-            for rows, begins in members:
-                if day < begins:
-                    continue
-                row = rows.get(day)
-                if row is None:
-                    break
-                equity += row.equity_e4
-                pnl += row.cum_pnl_e4
-                mv += row.mv_e4
-                estimated = estimated or row.estimated
-            else:
+            closes = [rows.get(day) for rows, begins in members if begins <= day]
+            known = [row for row in closes if row is not None]
+            if len(known) == len(closes):
+                equity = sum([row.equity_e4 for row in known])
+                pnl = sum([row.cum_pnl_e4 for row in known])
+                mv = sum([row.mv_e4 for row in known])
+                estimated = any([row.estimated for row in known])
                 p = points[-1] if points else None
                 index = len(points)
                 if p is None and rebased:
@@ -476,9 +467,9 @@ def build_series(
                     if p is None:
                         adjacent, unknown = i == 0 and start_proven, not start_proven
                     else:
-                        # With every date known, the previous session is the previous day of the axis.
-                        before = axis[i - 1] if complete else calendar.prev(day)
-                        adjacent, unknown = before == p.day, before is None
+                        # The previous session is the previous day of the axis, if every date in between is known.
+                        unknown = not complete and "?" in calendar.states(axis[i - 1], day)
+                        adjacent = not unknown and axis[i - 1] == p.day
                     span = range(last_i + 1, i + 1)
                     step = _Step(
                         day, equity, pnl, mv, estimated,
@@ -515,7 +506,7 @@ def build_series(
         # A virtual zero makes the first day a step, a replacement base does not; all else can be equal.
         begin,
         # Adjacency, bucket ends and ``ended`` follow from the calendar, up to the end of the current year.
-        _calendar_states(calendar, first_row_day or (axis[0] if axis else closed_date), closed_date[:4] + "1231"),
+        calendar.states(first_row_day or (axis[0] if axis else closed_date), closed_date[:4] + "1231"),
     ]
     return Series(
         basis=ledgers[0].basis,

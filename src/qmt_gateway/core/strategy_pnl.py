@@ -24,8 +24,15 @@ _MAX_DAY_GAP = 40  # longest stretch of calendar days searched for the neighbour
 
 
 def shift_day(day: str, delta: int) -> str:
-    d = datetime.date(int(day[:4]), int(day[4:6]), int(day[6:8])) + datetime.timedelta(days=delta)
-    return d.strftime("%Y%m%d")
+    return _from_ordinal(_ordinal(day) + delta)
+
+
+def _ordinal(day: str) -> int:
+    return datetime.date(int(day[:4]), int(day[4:6]), int(day[6:8])).toordinal()
+
+
+def _from_ordinal(n: int) -> str:
+    return datetime.date.fromordinal(n).strftime("%Y%m%d")
 
 
 class TradingDays:
@@ -33,21 +40,43 @@ class TradingDays:
 
     ``override`` is the gateway calendar: configured days, weekends and what the broker confirmed around today. A
     fetched range adds the past, where a weekday the broker left out is a holiday.
+
+    ``revision`` must change whenever an answer of ``override`` may have changed; without it they never do. ``version``
+    follows every change of knowledge. It is brought up to date by asking a question, so ask first, then read it.
     """
 
-    def __init__(self, override: Callable[[str], bool | None]) -> None:
+    def __init__(
+        self, override: Callable[[str], bool | None], revision: Callable[[], object] = lambda: None
+    ) -> None:
         self._override = override
+        self._revision = revision
+        self._seen = revision()
         self._open: set[str] = set()
         self._lo: str | None = None
         self._hi: str | None = None
-        self._ranges: dict[tuple[str, str], list[str]] = {}
+        # Answers for one run of dates without holes, starting at the ordinal ``_begin``, and ranges cut out of it.
+        self._begin = 0
+        self._dates: list[str] = []
+        self._states = ""
+        self._ranges: dict[tuple[str, str], tuple[list[str], bool]] = {}
         self.version = 0
+
+    def _changed(self) -> None:
+        self.version += 1
+        self._dates, self._states = [], ""
+        self._ranges.clear()
+
+    def _sync(self) -> None:
+        seen = self._revision()
+        if seen != self._seen:
+            self._seen = seen
+            self._changed()
 
     def add_known_open(self, days: Iterable[str]) -> None:
         new = set(days) - self._open
         if new:
             self._open |= new
-            self.version += 1
+            self._changed()
 
     def add_fetched(self, days: Iterable[str]) -> None:
         """Merge one contiguous broker answer; nothing is concluded beyond its first and last day."""
@@ -59,9 +88,10 @@ class TradingDays:
         else:
             self._lo, self._hi = min(self._lo, got[0]), max(self._hi, got[-1])
         self._open |= set(got)
-        self.version += 1
+        self._changed()
 
     def is_trading(self, day: str) -> bool | None:
+        self._sync()
         known = self._override(day)
         if known is not None:
             return known
@@ -87,24 +117,41 @@ class TradingDays:
 
     def between(self, first: str, last: str) -> tuple[list[str], bool]:
         """Known trading days in ``[first, last]`` and whether every date in the range is known."""
-        cached = self._ranges.get((first, last))
-        if cached is not None:
-            return cached, True
-        out: list[str] = []
-        complete = True
-        day = first
-        while day <= last:
-            known = self.is_trading(day)
-            if known:
-                out.append(day)
-            elif known is None:
-                complete = False
-            day = shift_day(day, 1)
-        if complete:
+        self._sync()
+        got = self._ranges.get((first, last))
+        if got is None:
+            span = self._span(first, last)
+            states = self._states[span]
+            open_days = [d for d, state in zip(self._dates[span], states, strict=True) if state == "1"]
             if len(self._ranges) >= 256:
                 self._ranges.clear()
-            self._ranges[(first, last)] = out
-        return out, complete
+            got = self._ranges[(first, last)] = (open_days, "?" not in states)
+        return got
+
+    def states(self, first: str, last: str) -> str:
+        """One character per date of ``[first, last]``: "1" open, "0" closed, "?" unknown."""
+        self._sync()
+        span = self._span(first, last)  # may replace ``_states``
+        return self._states[span]
+
+    def _span(self, first: str, last: str) -> slice:
+        """Where the range lies in the remembered dates, which are extended as needed."""
+        if first > last:
+            return slice(0, 0)
+        lo, hi = _ordinal(first), _ordinal(last) + 1
+        if not self._dates:
+            self._begin = lo
+        end = self._begin + len(self._dates)
+        before = [_from_ordinal(i) for i in range(lo, self._begin)]
+        after = [_from_ordinal(i) for i in range(end, hi)]
+        if before or after:
+            self._states = self._read(before) + self._states + self._read(after)
+            self._dates = before + self._dates + after
+            self._begin -= len(before)
+        return slice(lo - self._begin, hi - self._begin)
+
+    def _read(self, days: list[str]) -> str:
+        return "".join({None: "?", True: "1", False: "0"}[self.is_trading(day)] for day in days)
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +214,7 @@ class OwnerBook:
         self.now = Holdings()
         self.external: list[JournalRow] = []  # every TRANSFER / ADJUST row that moves something, in arrival order
         self._at: dict[str, tuple[Holdings, int]] = {}  # day -> what every row up to it adds up to
+        self._first: tuple[int, str | None] = (0, None)  # (number of days, earliest of them); days are never removed
 
     def add(self, r: JournalRow) -> PosFlow | None:
         """Add one row; returns the position flow it carries, if any."""
@@ -196,7 +244,9 @@ class OwnerBook:
 
     @property
     def first_day(self) -> str | None:
-        return min(self.days, default=None)
+        if self._first[0] != len(self.days):
+            self._first = (len(self.days), min(self.days))
+        return self._first[1]
 
     def _upto(self, day: str) -> tuple[Holdings, int]:
         got = self._at.get(day)

@@ -520,9 +520,11 @@ async def test_trading_calendar_three_state_and_windows() -> None:
     # Call 2: only earlier date -> still unknown
     assert await cal.refresh("20261222") is None
     assert cal.is_trading_day("20261222") is None
+    unknown = cal.revision
 
     # Call 3: includes 20261222 -> confirmed trading day!
     assert await cal.refresh("20261222") is True
+    assert cal.revision != unknown
     assert cal.is_trading_day("20261222") is True
     assert len(calls) == 3
 
@@ -740,14 +742,16 @@ async def test_official_calendar_is_synced_cached_and_refreshed_every_morning(tm
         assert [cal.is_trading_day(d) for d in ("20261001", "20261010", "20261020")] == [False, False, True]
 
         # A short-notice closure arrives with the refresh at 06:00, which reads just the current month.
+        revision = cal.revision
         web.asked.clear()
         web.months["2026-10"] = _official_month("2026-10", closed=["10-22"])
         _beijing(clock, "2026-10-21 05:59")
         await _run_sync(official)
-        assert web.asked == [] and official.is_open("20261022") is True
+        assert web.asked == [] and official.is_open("20261022") is True and cal.revision == revision
         _beijing(clock, "2026-10-21 06:00")
         await _run_sync(official)
         assert web.asked == ["2026-10"] and official.is_open("20261022") is False
+        assert cal.revision != revision
 
         # From November on the next year is looked for daily until it is announced.
         web.months["2027-01"] = {"data": []}
