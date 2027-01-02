@@ -150,6 +150,10 @@ def _to_date(r: Rates) -> list[int | None]:
     return [getattr(r, f"return_{m}_ppm") for m in TO_DATE]
 
 
+def _annualized(x: Window) -> tuple[int | None, int | None, str | None]:
+    return x.annualized_return_ppm, x.annualized_span_days, x.annualized_null_reason
+
+
 def _by_key(s: Series, period: Period, first: str | None = None, last: str = "20991231") -> dict[str, Bucket]:
     return {b.key: b for b in make_buckets(s, period, first, last)}
 
@@ -445,6 +449,131 @@ def test_calendar_knowledge_is_part_of_the_fingerprint() -> None:
     assert s1.series_rev != s2.series_rev
     known.px = {"20270107": 12}  # a price nobody depends on
     assert known.one(*events).series_rev == s2.series_rev
+
+
+# ------------------------------------------------------------------------------------------- annualized return
+
+
+def test_annualized_return_raises_the_nav_ratio_to_365_over_the_calendar_span() -> None:
+    m = Market("20270104")
+    s = m.one(("20251201", "fund", 100), ("20260317", "pnl", 7), ("20261109", "pnl", 6))
+    year = measure_window(s, "20260101", "20261231")
+    assert (year.from_kind, year.effective_from, year.to_day) == ("close", "20251231", "20261231")
+    assert _annualized(year) == (130_000, 365, None) and year.return_ppm == 130_000  # several steps: equal
+    m = Market("20270105")
+    for gain, expected in ((21, 100_000), (-19, -100_000)):
+        s = m.one(("20250106", "fund", 100), ("20260105", "pnl", gain))
+        assert _annualized(measure_window(s, None, m.today)) == (expected, 730, None)
+    m = Market("20281229")  # the leap day counts, the year stays 365 days
+    s = m.one(("20271201", "fund", 100), ("20280301", "pnl", 10))
+    assert _annualized(measure_window(s, "20280101", "20281231")) == (100_288, 364, None)
+
+
+def test_annualized_return_needs_120_days_and_tells_too_short_from_zero() -> None:
+    for today, gain, expected in (
+        ("20261228", 4, (None, 119, "short_span")),
+        ("20261229", 4, (126_704, 120, None)),
+        ("20261228", 0, (None, 119, "short_span")),
+        ("20261229", 0, (0, 120, None)),
+    ):
+        m = Market(today)
+        ledger = m.ledger("s", ("20260901", "fund", 100), ("20261001", "pnl", gain))
+        x = measure_window(m.series(ledger), None, today)
+        assert _annualized(x) == expected, (today, gain)
+        assert x.reasons == [] and rate_status(m.rates(ledger, 100 + gain)) == ("ok", []), (today, gain)
+
+
+def test_named_windows_never_cross_the_annualizing_minimum_from_one_day_to_the_next() -> None:
+    """Two long holidays move the spans most. A minimum inside one of these bands would make the figure flicker."""
+    breaks = [shift_day("20260216", i) for i in range(9)] + [shift_day("20261001", i) for i in range(8)]
+    spans: dict[str, set[int | None]] = {"30d": set(), "90d": set(), "1y": set()}
+    for i in range(361):
+        day = shift_day("20260105", i)
+        for closed in (False, True):
+            m = Market(day, closed=closed, holidays={"20270101", *breaks})
+            s = m.one(("20241202", "fund", 100), ("20250303", "pnl", 5))
+            for key, seen in spans.items():
+                x = measure_window(s, window_start(key, day), day)
+                assert (x.annualized_return_ppm is not None) is (key == "1y"), (day, key)
+                seen.add(x.annualized_span_days)
+    assert {k: (min(v), max(v)) for k, v in spans.items()} == {  # type: ignore[type-var]
+        "30d": (18, 41), "90d": (78, 101), "1y": (353, 367),
+    }  # fmt: skip
+
+
+def test_annualized_return_counts_idle_days_and_ignores_what_lies_between_the_ends() -> None:
+    idle = (("20260105", "fund", 100), ("20260430", "fund", -100), ("20261231", "fund", 100), ("20270108", "pnl", 10))
+    for kw in ({"unknown": {"20260602"}}, {"holidays": {"20270101", "20260602"}}, {}):
+        m = Market("20270108", **kw)  # type: ignore[arg-type]
+        s = m.one(*idle)
+        x = measure_window(s, None, m.today)
+        assert (x.return_ppm, x.days, _annualized(x)) == (100_000, 90, (98_864, 369, None)), kw
+        last_year = measure_window(s, window_start("1y", m.today), m.today)
+        assert (last_year.return_ppm, _annualized(last_year)) == (100_000, (100_000, 365, None)), kw
+
+    sessions = set(Market("x").calendar.between("20260106", "20260629")[0])
+    for name, kw, days in (
+        ("unknown date", {"unknown": {"20260310"}}, 125),
+        ("holiday", {"holidays": {"20270101", "20260310"}}, 126),
+        ("session", {}, 127),
+        ("only two closes", {"no_close": sessions}, 1),
+    ):
+        m = Market("20260630", px={"20260630": 11}, **kw)  # type: ignore[arg-type]
+        x = measure_window(m.one(("20260105", "shares", 10)), None, m.today)
+        assert (x.days, _annualized(x)) == (days, (217_188, 177, None)), name
+
+
+def test_annualized_return_keeps_the_tail_of_a_tiny_nav_and_is_exact_after_a_wipe_out() -> None:
+    first, span = "20170109", 3650
+    m = Market(shift_day(first, span - 1))
+    days = m.calendar.between(first, m.today)[0][:35]
+    events: list[Event] = [(days[0], "fund", 100), (days[0], "pnl", -90)]
+    for day in days[1:]:
+        events += [(day, "fund", 90), (day, "pnl", -90)]
+    s = m.one(*events)
+    x = measure_window(s, None, m.today)
+    assert s.points[-1].nav > 0 and (x.return_ppm, x.factor) == (-1_000_000, 0)  # looks like a wipe-out, is none
+    assert _annualized(x) == (-999_684, span, None)
+
+    m = Market("20280104")
+    s = m.one(("20260105", "fund", 100), ("20260601", "pnl", -100))
+    assert s.points[-1].nav == 0 and _annualized(measure_window(s, None, m.today)) == (-1_000_000, 730, None)
+
+
+def test_annualized_return_follows_a_shortened_start_and_a_stale_end() -> None:
+    m = Market("20260930", px={"20260930": 11}, unpriced={1})
+    s = m.one(("20260105", "shares", 10))
+    for key in ("all", "ytd", "1y"):
+        x = measure_window(s, window_start(key, m.today), m.today)
+        assert (x.start_anchored, x.reasons, _annualized(x)) == (False, ["rebased"], (138_608, 268, None)), key
+    m = Market("20260930", px={"20260929": 11}, no_close={"20260930"})
+    x = measure_window(m.one(("20260105", "shares", 10)), None, m.today)
+    assert (x.end_anchored, x.to_day, _annualized(x)) == (False, "20260929", (138_608, 268, None))
+    m = Market("20270108")  # lost everything, then funded again: only the new segment counts
+    s = m.one(("20250102", "fund", 100), ("20250103", "pnl", -100), ("20260105", "fund", 100), ("20270108", "pnl", 10))
+    for start, anchored in ((None, False), ("20260101", True)):
+        x = measure_window(s, start, m.today)
+        assert (x.from_kind, x.start_anchored, _annualized(x)) == ("funding", anchored, (98_864, 369, None)), start
+
+
+def test_annualized_return_is_empty_with_the_return_and_overflows_on_its_own() -> None:
+    m = Market("20260504")
+    x = measure_window(m.one(("20260105", "fund", 1), ("20260302", "pnl", 9999)), None, m.today)
+    assert (x.return_ppm, x.null_reason, x.reasons) == (9_999_000_000, None, ["overflow"])
+    assert _annualized(x) == (None, 120, "overflow")
+    s = m.one(("20260105", "fund", 100), ("20260302", "fund", -100))
+    assert _annualized(measure_window(s, "20260401", m.today)) == (None, None, "no_capital")
+
+
+def test_annualized_year_uses_the_nav_ratio_even_where_a_single_step_rounds_the_other_way() -> None:
+    """-0.0500005 is a tie: P / D of one step rounds to even, the ratio of the two NAVs is a hair below it."""
+    missed = set(Market("x").calendar.between("20260101", "20261230")[0])
+    for no_close, steps, return_ppm in ((missed, 1, -50_000), (missed - {"20260630"}, 2, -50_001)):
+        m = Market("20261231", px={"20261231": 9}, no_close=no_close)
+        s = m.one(("20251231", "fund", 2_900_000), ("20251231", "trade", 100_001, 1_900_010))
+        x = measure_window(s, "20260101", "20261231")
+        assert (len(s.points) - 1, x.return_ppm) == (steps, return_ppm)
+        assert _annualized(x) == (-50_001, 365, None), steps
 
 
 # ------------------------------------------------------------------------------------------- where a series begins

@@ -525,6 +525,10 @@ def _journal(
         )
 
 
+def _annualized(window: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(window[f"annualized_{name}"] for name in ("return_ppm", "span_days", "null_reason"))
+
+
 def _count_builds(monkeypatch: pytest.MonkeyPatch, clock: FakeClock | None = None, seconds: float = 0.0) -> list[int]:
     """Number of ledgers in every series built from now on; each build takes ``seconds``."""
     built: list[int] = []
@@ -577,6 +581,9 @@ def test_returns_go_from_the_first_session_to_a_late_row_like_a_cold_start(
         app.pnl.on_eod()
         before = _perf(_performance(app))
         assert _returns(before) == (47_619, 100_000, 100_000, 100_000)
+        # Too short to annualize: that is no defect
+        assert (before["status"], before["reasons"]) == ("ok", [])
+        assert _annualized(before["rates"]["window"]) == (None, 2, "short_span")
 
         _journal(app, clock, "s1", MON, -30)  # reported only now
         late = _performance(app)
@@ -902,6 +909,8 @@ async def test_history_pages_share_range_and_breaks_and_join_to_the_whole(
             assert first["range"] == {**window, "key": "custom", "requested_to": "20270106"}
             assert (window["requested_to"], window["cap_day"]) == ("20270107", "20270106")
             assert (first["range"]["return_ppm"], first["range"]["reasons"]) == (100_000, ["wiped_out"])
+            annualized = _annualized(window)
+            assert annualized[0] is not None and annualized == _annualized(first["range"])
             last_year = await get(sid="s1")
             assert last_year["request"]["from"] == "20260106" and last_year["range"]["effective_from"] == "20260105"
 
@@ -915,6 +924,13 @@ async def test_history_pages_share_range_and_breaks_and_join_to_the_whole(
                 ("202612", False, 0), ("202701", True, 100_000),
             ]  # fmt: skip
             assert month["page"]["to"] == "20270106"
+
+            # Annualized figures stand on closes: what happens today only moves the live step.
+            _journal(app, clock, "s1", "20270107", 5, kind="CORP_ACTION")
+            moved = _performance(app, selected=["s1"])
+            assert _perf(moved)["rates"]["live"]["pnl_e4"] == 5 * YUAN != first["live"]["pnl_e4"]
+            assert _annualized(_perf(moved)["rates"]["window"]) == annualized
+            assert _annualized(moved["groups"]["selected"]["perf"]["rates"]["window"]) == annualized
     finally:
         app.db.close()
 
@@ -1043,6 +1059,7 @@ async def test_history_of_two_bases_gives_amounts_only_and_shares_the_series_of_
             assert both["page"] == {"from": MON, "to": MON, "nav_base": None} and both["breaks"] == []
 
             parts = _perf(listed)["by_basis"]
+            assert [_annualized(p["rates"]["window"]) for p in parts.values()] == [(None, 1, "short_span")] * 2
             for query in ({"sid": "s1", "basis": "cash"}, {"sid": "s1", "account_id": "acc_stock"}):
                 one = await get(**query)
                 assert (one["basis"], one["coverage"]) == ("cash", parts["cash"]["coverage"]), query

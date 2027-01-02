@@ -25,6 +25,7 @@ from bisect import bisect_left, bisect_right
 from calendar import monthrange
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from itertools import accumulate
 from typing import Literal, NamedTuple
@@ -32,9 +33,13 @@ from typing import Literal, NamedTuple
 from qmt_gateway.core.credit_snapshot import safe_js_int
 from qmt_gateway.core.strategy_pnl import Curve, DailyRow, JournalRow, OwnerBook, PosFlow, Price, TradingDays, shift_day
 
-METHOD = "daily_linked_v2"  # part of every fingerprint: change it together with any formula
+METHOD = "daily_linked_v3"  # part of every fingerprint: change it together with any formula
 BENIGN_REASONS: frozenset[str] = frozenset({"no_capital", "no_closed_day"})
 CORE_METRICS: tuple[str, ...] = ("today", "month", "year", "total", "window")
+# Changing either of them changes a formula, see METHOD. The minimum must stay out of 78-101 and 353-367: these are the
+# spans of the 90d and 1y windows, which would otherwise have a figure on some days and none on others.
+ANNUALIZE_YEAR_DAYS = 365
+ANNUALIZE_MIN_SPAN_DAYS = 120
 
 Key = tuple[str, str]  # (account_id, sid)
 Basis = Literal["cash", "credit_limit"]
@@ -587,6 +592,11 @@ class Window:
     dd_recovered_day: str | None = None
     max_drawdown_e4: int | None = None
 
+    # Only ``measure_window`` fills these: buckets and to-date figures have no annualized return.
+    annualized_return_ppm: int | None = None
+    annualized_span_days: int | None = None  # calendar days the return covers, idle ones included
+    annualized_null_reason: str | None = None  # "short_span", "overflow" or the ``null_reason`` of the return
+
     factor: Decimal | None = None  # 1 + return before rounding, for compounding checks; never sent out
 
     def _add_reason(self, reason: str) -> None:
@@ -858,7 +868,38 @@ def window_start(key: str, today: str) -> str | None:
 def measure_window(series: Series, w: str | None, u: str) -> Window:
     """Statistics of ``[w, u]`` on closing points only; ``w`` None means no lower bound."""
     cap = min(u, series.closed_date)
-    return _measure(_View(series), w, u, cap, series.calendar.last_on_or_before(cap))
+    out = _measure(_View(series), w, u, cap, series.calendar.last_on_or_before(cap))
+    _annualize(out, series)
+    return out
+
+
+def _annualize(out: Window, s: Series) -> None:
+    """(NAV at the end / NAV at the start) ^ (365 / D) - 1, where D is the calendar span the return really covers.
+
+    Only the two ends count, so neither idle days nor unknown dates in between can change it. It takes the NAVs
+    themselves: ``factor`` has lost the digits of a NAV close to 0, and a single step is ``P / D``, which may round to
+    another millionth.
+    """
+    if out.return_ppm is None:
+        out.annualized_null_reason = out.null_reason
+        return
+    assert out.effective_from is not None and out.to_day is not None
+    span = (date.fromisoformat(out.to_day) - date.fromisoformat(out.effective_from)).days
+    if out.from_kind == "close":
+        base = s.points[s.index[out.effective_from]].nav
+    else:
+        base, span = _ONE, span + 1  # the virtual zero lies before the first day
+    out.annualized_span_days = span
+    if span < ANNUALIZE_MIN_SPAN_DAYS:
+        out.annualized_null_reason = "short_span"
+        return
+    nav = s.points[s.index[out.to_day]].nav
+    with localcontext(_CTX):
+        growth = (nav / base) ** (Decimal(ANNUALIZE_YEAR_DAYS) / Decimal(span)) if nav else _ZERO
+        out.annualized_return_ppm = _millionths(growth - 1)
+    if _drop_unsafe(out, ("annualized_return_ppm",)):
+        out.annualized_null_reason = "overflow"
+        out._add_reason("overflow")
 
 
 # ---------------------------------------------------------------------------------------------------- history

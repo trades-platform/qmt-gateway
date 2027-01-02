@@ -54,6 +54,9 @@ export function perfWindow(over: Partial<PerfWindow> = {}): PerfWindow {
     dd_trough_day: "20261210",
     dd_recovered_day: null,
     max_drawdown_e4: 0,
+    annualized_return_ppm: null,
+    annualized_span_days: 24,
+    annualized_null_reason: "short_span",
     ...over,
   };
 }

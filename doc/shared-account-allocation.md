@@ -670,6 +670,12 @@ flowchart TB
 
 - **日收益率** `r = P / (B + I)`：`P` 是当日收益，`B` 是上一收盘的权益，`I` 是当日外部流入。流入算日初，流出算日末；这是约定，不是精确的时间加权收益率，`flow_days` 给出受影响的天数。
 - **区间收益率**是净值之比，净值按日链接。客户端不得用 `nav_e6` 或日收益率自行连乘。
+- **年化收益率** `(末净值 / 起点净值) ^ (365 / D) − 1`，只对区间给出，只含已收盘日，盘中不变：
+  - `D`（`annualized_span_days`）是区间收益率实际覆盖的自然日数，从 `effective_from` 到 `to_day`。中途没有资金的日子也计入；`from_kind` 为 `close` 时不含起点当日，其余两种含当日。
+  - `D` 不足 120 天时为 `null`，原因 `short_span`。因此 `30d`、`90d` 区间恒为空。不足一年的值是外推，显示时必须同时给出 `D`。
+  - 收益率为空时年化也为空，`annualized_null_reason` 与 `null_reason` 相同。其他情况不另设限制：起点缩短、末端缺价、估算等沿用同一区间的标记。
+  - 它由净值直接算出，不由 `return_ppm` 折算。`D = 365` 且区间只有一步时，两者可以相差 1 ppm。
+  - 它是历史收益率的折算，不是预期收益，也不是资金加权收益率（IRR）。客户端不得自行折算。
 - **组合**是当前名单按各成员的完整历史回看（`membership_policy = current_snapshot`），名单一变，整条历史随之改变。成员之间的划转按 `(account_id, request_id, 资产)` 配对抵消；两腿对不上时按外部流计，标 `flow_pairing_mismatch`。
 - **缺收盘价**：缺口内没有外部流时，给出跨缺口的累计收益率，但不算作某一天的收益；有外部流时断链，净值从 1 重新开始。回撤不跨任何缺口。
 - **没有资金的日子**不算样本，也不显示 0%。撤空后再注资，净值接续；亏尽后再注资，开新段。
@@ -684,7 +690,7 @@ flowchart TB
 | 类别 | 取值 |
 | --- | --- |
 | 收盘序列 | `gap`（缺收盘点）、`negative_equity`、`zero_base`、`wiped_out`（亏尽）、`rebased`（重新起算）、`no_common_point`（成员没有共同的收盘点） |
-| 区间 | `no_capital`、`no_closed_day`（区间内还没有收盘日） |
+| 区间 | `no_capital`、`no_closed_day`（区间内还没有收盘日）；`short_span`（不足 120 天，不年化）只出现在 `annualized_null_reason`，不影响 `status` |
 | 范围 | `empty`（空组合）、`members_excluded`（有成员缺数被排除）、`mixed_basis`、`mixed_as_of_day` |
 | 运行 | `warming`（还没来得及计算，稍后再取）、`overflow`（超出 JS 安全整数，该字段为 `null`） |
 
@@ -709,6 +715,7 @@ flowchart TB
 - `sids` 含空段、重复、未知策略，或超过 200 个、8000 个字符时，整个请求返回 `422`，不截断名单。`data.reason` 为 `empty_segment`、`duplicate`、`unknown`、`too_many`、`too_long`，`data.sids` 列出重复或未知的策略。
 - `items[].status_group`：已归档为 `null`；配置无效，或进程为 `FAILED`、`BACKOFF` 时为 `problem`；进程在运行、启动、停止或等待重启，或外部策略已连接时为 `running`；其余为 `idle`。风控暂停不影响分组。
 - `items[].pnl` 与 `/strategies/pnl` 的条目相同。`perf.basis = "mixed"` 时 `perf.rates` 为 `null`，两种口径在 `perf.by_basis`。
+- 年化收益率在 `rates.window` 的 `annualized_return_ppm`、`annualized_span_days`、`annualized_null_reason`，随 `window` 变化。混合口径在 `by_basis` 的两块里各有一份，没有合并值。
 - 区间 `rates.window` 只含已收盘日；今日、本月、今年、累计在盘中含实时一步，即 `rates.live`。收盘到当日日终行生成之前，这四项为 `null`，原因 `gap`，不会拿昨天的值代替。
 - `warming = true` 表示本次计算时间用完，部分策略稍后才有，按原间隔再取即可。
 - `not_running_with_capital` 列出未归档、未运行的策略，三个名单互不重叠：`sids` 仍有资金；`unknown_sids` 有账本但权益算不出；`untracked_sids` 没有账本。后两种都不能当作没有资金。`by_basis` 按口径给出权益和市值，某口径全部算不出时为 `null`，没有账本时为 0。
@@ -728,6 +735,7 @@ flowchart TB
 | `account_id` | 只能与 `sid` 同用 |
 
 - **区间**：月、年周期先把 `from`、`to` 扩到整月、整年，再把 `to` 封顶到 `closed_date`（最近一个已收盘的自然日，每天 15:01 前进），结果在 `normalized`。`range`（区间统计）、`breaks`（断点）、`coverage` 都描述整个区间，不是当前页。
+- **年化收益率**在 `range` 的同名三个字段，覆盖整个区间，每页相同；桶里没有。
 - **桶** `buckets` 按时间升序，还没有收盘日的月、年不生成。缺收盘价的日子 `kind = "gap"`，只有流入、流出。`partial` 表示该期未结束或序列从该期才开始；`finalized` 表示账户已日切。
 - **断点** `breaks`：`segment` 处净值从 1 重新开始，画图要断开净值线和回撤线；`bridge` 是跨缺价日的一步，只断开回撤线，`span_*` 是这一步的累计值，不属于任何一天。
 - **实时** `live` 只在 `to` 不早于 `as_of_day` 且正在交易时给出。
@@ -748,7 +756,7 @@ flowchart TB
 | --- | --- |
 | `member_hash` | 名单变化 |
 | `ledger_hash` | 实际参与计算的账本变化，例如某成员补齐价格后重新计入 |
-| `series_rev` | 收盘数据、外部流、序列起点或交易日历变化 |
+| `series_rev` | 收盘数据、外部流、序列起点或交易日历变化；网关升级改变算法（`method`，现为 `daily_linked_v3`）时也会变 |
 
 **错误**：参数错误为 `422 E_INVALID_PARAM`，`data.field` 指出参数。
 

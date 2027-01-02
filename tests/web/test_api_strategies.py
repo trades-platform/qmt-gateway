@@ -1239,6 +1239,10 @@ async def test_performance_history_refuses_bad_requests_and_keeps_its_shape_with
             assert set(series) == set(body) and series["normalized"]["to"] == "20261220"
             assert (series["page"], series["buckets"], series["live"]["day"]) == (None, [], "20261221")
             assert series["range"]["null_reason"] == "no_capital"
+            annualized = {k: v for k, v in series["range"].items() if k.startswith("annualized_")}
+            assert annualized == {
+                "annualized_return_ppm": None, "annualized_span_days": None, "annualized_null_reason": "no_capital",
+            }  # fmt: skip
 
             with monkeypatch.context() as loading:
                 loading.setattr(app.pnl, "_ready", lambda: False)

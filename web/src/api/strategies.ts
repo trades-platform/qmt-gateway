@@ -299,6 +299,16 @@ export interface PerfWindow {
   dd_trough_day: string | null;
   dd_recovered_day: string | null;
   max_drawdown_e4: number | null;
+
+  /**
+   * 年化收益率：本区间的收益率按 `annualized_span_days` 个自然日折算到 365 天。只含已收盘日，盘中不变。
+   * 显示时必须同时给出跨度天数。不得在前端用收益率、净值或天数自行折算。
+   */
+  annualized_return_ppm: number | null;
+  /** 收益率实际覆盖的自然日数，含中途没有资金的日子；`return_ppm` 为 null 时是 null */
+  annualized_span_days: number | null;
+  /** 为 null 当且仅当年化有值：short_span（不足 120 天）、overflow，或与 `null_reason` 相同 */
+  annualized_null_reason: string | null;
 }
 
 /** 从上一收盘到现在的一步，不计入任何收盘区间。 */
