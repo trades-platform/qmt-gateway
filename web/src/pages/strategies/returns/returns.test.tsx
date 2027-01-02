@@ -1,12 +1,35 @@
 // @vitest-environment happy-dom
 import { act } from "react";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { createMemoryRouter, Outlet, RouterProvider } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiHttpError } from "../../../api/client";
-import { strategiesApi, type HistoryBreak, type HistoryQuery, type HistoryResp, type PerfLive } from "../../../api/strategies";
+import {
+  strategiesApi,
+  type HistoryBreak,
+  type HistoryQuery,
+  type HistoryResp,
+  type PerfLive,
+  type StrategySummaryView,
+} from "../../../api/strategies";
+import { NAV } from "../../../nav";
+import { ShellContext, type ShellState } from "../../../shell/context";
+import { SideNav } from "../../../shell/SideNav";
 import { mountDom, type MountedDom } from "../../../test/dom";
-import { gapBucket, historyBucket, historyResp, perfWindow } from "../../../test/perf";
+import {
+  basisPerf,
+  cashPerf,
+  gapBucket,
+  historyBucket,
+  historyResp,
+  mixedPerf,
+  perfGroup,
+  perfItem,
+  perfRates,
+  perfResp,
+  perfWindow,
+  pnlView,
+} from "../../../test/perf";
 
 import type { ReturnsChartProps } from "./ReturnsChart";
 import { ReturnsReview } from "./ReturnsReview";
@@ -324,5 +347,181 @@ describe("ReturnsReview", () => {
     expect(router.state.location.search).toBe("");
     expect(dom!.host.querySelector(".banner")).toBeNull();
     expect(text()).toContain("已显示 2 / 2");
+  });
+});
+
+describe("组合页", () => {
+  let dom: MountedDom | null = null;
+
+  afterEach(async () => {
+    await dom?.unmount();
+    dom = null;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const settle = (): Promise<void> => act(async () => new Promise((r) => setTimeout(r, 5)));
+  const text = (selector = ".app-main"): string => dom!.find(selector).textContent ?? "";
+  const link = (label: string): HTMLElement => [...dom!.host.querySelectorAll("a")].find((a) => a.textContent === label)!;
+  const pressed = (label: string): string | null | undefined =>
+    dom!.host.querySelector(`[aria-label="${label}"] [aria-checked="true"]`)?.textContent;
+  /** 仪表带里的一项，含附注 */
+  const fig = (label: string): string | null | undefined =>
+    [...dom!.host.querySelectorAll(".perf-dl > div")].find((d) => d.querySelector("dt")?.textContent === label)?.textContent;
+
+  const window90 = perfWindow({ key: "90d", pnl_e4: 964_000_000, return_ppm: 18_200, dd_recovered_day: "20261221" });
+  const both = mixedPerf(basisPerf(perfRates(), ["a", "b"]), basisPerf(perfRates(), ["b"]));
+
+  async function open(path: string, sids: string[], answer?: (q: HistoryQuery) => HistoryResp) {
+    const strategy = (sid: string) =>
+      ({
+        sid,
+        kind: "managed",
+        mode: "live",
+        state: "ACTIVE",
+        proc_state: "RUNNING",
+        allowed_accounts: [],
+        current_rev: 1,
+        effective_rev: 1,
+      }) as unknown as StrategySummaryView;
+    vi.spyOn(strategiesApi, "list").mockResolvedValue({
+      gen_id: 1,
+      runner_enabled: true,
+      runner_disabled_reason: null,
+      restore_pending: false,
+      safe_to_shutdown: { safe: true, blockers: [] },
+      last_run: { restorable: [], count: 0, auto_restore_gate_ok: true, auto_restore_gate_reasons: [] },
+      items: sids.map(strategy),
+    });
+    vi.spyOn(strategiesApi, "entries").mockResolvedValue({ strategies: {} });
+    vi.spyOn(strategiesApi, "pnlDaily").mockRejectedValue(new Error("no audit"));
+    vi.spyOn(strategiesApi, "performance").mockImplementation(async (q) => {
+      const rated = cashPerf(perfRates({ window: { ...window90, key: q?.window ?? "all" } }));
+      const data = perfResp(
+        sids.map((sid) => perfItem(pnlView(sid), sid === "b" ? both : { ...rated, coverage: { ...rated.coverage!, sids: [sid] } })),
+        perfGroup(sids, { perf: rated }),
+        { window: q?.window ?? "all" },
+      );
+      return { ...data, groups: { ...data.groups, selected: q?.sids ? perfGroup([...q.sids], { perf: rated }) : null } };
+    });
+    const history = vi.spyOn(strategiesApi, "performanceHistory").mockImplementation(async (q) => {
+      if (answer) return answer(q);
+      const buckets = q.period === "month" ? [historyBucket("202611")] : [historyBucket("20261223"), historyBucket("20261224")];
+      return historyResp(buckets, { period: q.period, range: { ...window90, key: "custom" } });
+    });
+    const nav = NAV.find((n) => n.path === "/strategies")!;
+    const shell = { health: null, accounts: [], hasToken: true } as unknown as ShellState;
+    const layout = (
+      <>
+        <SideNav onOpenSettings={() => undefined} />
+        <main className="app-main">
+          <Outlet />
+        </main>
+      </>
+    );
+    const router = createMemoryRouter(
+      [{ path: "/", element: layout, children: [{ path: nav.path, element: nav.element, children: nav.children }] }],
+      { initialEntries: [path] },
+    );
+    dom = await mountDom(
+      <ShellContext.Provider value={shell}>
+        <RouterProvider router={router} />
+      </ShellContext.Provider>,
+    );
+    await settle();
+    return { history, router };
+  }
+
+  it("直接打开网址就是组合页，导航保持高亮；叫 portfolio、performance 的策略仍打开自己的详情", async () => {
+    for (const [path, title] of [
+      ["/strategies/~portfolio", "历史收益"],
+      ["/strategies/%7Eportfolio?group=all", "历史收益"],
+      ["/strategies/portfolio?tab=pnl", "portfolio"],
+      ["/strategies/performance?tab=pnl", "performance"],
+    ] as const) {
+      await open(path, ["portfolio", "performance"]);
+      expect(text("h2"), path).toBe(title);
+      expect(dom!.find(".sidenav-item.active").getAttribute("href"), path).toBe("/strategies");
+      await dom!.unmount();
+    }
+  });
+
+  it("从面板进入时区间收益和最大回撤逐字相同；下钻后退回月表，再退回列表", async () => {
+    const { history, router } = await open("/strategies", ["a", "c"]);
+    await dom!.click(dom!.button("近 90 天"));
+    await settle();
+    const panel = [fig("区间收益"), fig("最大回撤")];
+    expect(panel).toEqual(["区间收益+96,400.00+1.82%", "最大回撤3.42%12-03 至 12-10，12-21 修复"]);
+
+    await dom!.click(link("历史收益"));
+    await settle();
+    expect(router.state.location.pathname + router.state.location.search).toBe(
+      "/strategies/~portfolio?group=running&range=90d",
+    );
+    expect(history.mock.lastCall![0]).toMatchObject({ target: { group: "running" }, period: "day", from: "20260927" });
+    expect([fig("区间收益"), fig("最大回撤")]).toEqual(panel);
+    expect(text()).toContain("按当前名单回看，名单变动后整条历史随之变化");
+
+    await dom!.click(dom!.button("每月"));
+    await settle();
+    await dom!.click(link("2026-11"));
+    await settle();
+    expect(history.mock.lastCall![0]).toMatchObject({ target: { group: "running" }, from: "20261101", to: "20261130" });
+    await act(async () => router.navigate(-1));
+    await settle();
+    expect(pressed("周期")).toBe("每月");
+    await act(async () => router.navigate(-1));
+    await settle();
+    expect(router.state.location.pathname).toBe("/strategies");
+    expect(pressed("统计区间")).toBe("近 90 天");
+  });
+
+  it("「当前筛选」带固定名单进入，不随筛选变化；名单里有已删除的策略时可去掉后查看", async () => {
+    const { router } = await open("/strategies", ["a1", "a2", "c"]);
+    await dom!.change(dom!.find('[aria-label="搜索策略"]'), "a");
+    await dom!.click(dom!.button("当前筛选"));
+    await settle();
+    await dom!.click(link("历史收益"));
+    await settle();
+    expect(router.state.location.search).toBe("?sids=a1,a2&range=all");
+    expect(text("h2")).toBe("所选 2 个策略");
+    expect(pressed("组合")).toBeUndefined();
+
+    await dom!.unmount();
+    vi.restoreAllMocks();
+    const { history } = await open("/strategies/~portfolio?sids=a1,a2&group=all", ["a1", "c"], (q) => {
+      if (q.target.sids?.includes("a2")) {
+        throw new ApiHttpError(422, "E_INVALID_PARAM", "x", { field: "sids", reason: "unknown" }, "");
+      }
+      return historyResp([historyBucket("20261223"), historyBucket("20261224")]);
+    });
+    expect(text()).toContain("名单中有策略已不存在：a2");
+    expect(text()).not.toContain("加载失败");
+    await dom!.click(dom!.button("去掉后查看"));
+    await settle();
+    expect(history.mock.lastCall![0].target).toEqual({ sids: ["a1"] });
+    expect(text("h2")).toBe("所选 1 个策略");
+    expect(text()).toContain("已显示 2 / 2");
+  });
+
+  it("口径控件写明各口径的策略数；换组合时清掉口径和下钻；空组合说明并可改看使用中", async () => {
+    const available = { basis_available: ["cash", "credit_limit"] as const };
+    const { history, router } = await open(
+      "/strategies/~portfolio?sids=a,b&basis=credit_limit&from=20261101&to=20261130",
+      ["a", "b"],
+      (q) =>
+        q.target.sids
+          ? historyResp([historyBucket("20261123")], { basis: q.basis ?? "mixed", basis_available: [...available.basis_available] })
+          : historyResp([], { status: "unavailable", reasons: ["empty"], basis: null, coverage: null, range: null }),
+    );
+    expect([...dom!.find('[aria-label="口径"]').children].map((b) => b.textContent)).toEqual(["现金 2", "两融 1", "合计金额"]);
+    await dom!.click(dom!.button("运行中"));
+    await settle();
+    expect(router.state.location.search).toBe("");
+    expect(history.mock.lastCall![0]).toMatchObject({ target: { group: "running" }, to: undefined });
+    expect(text()).toContain("没有运行中的策略");
+    await dom!.click(dom!.button("查看使用中 (2)"));
+    await settle();
+    expect(history.mock.lastCall![0].target).toEqual({ group: "active" });
   });
 });

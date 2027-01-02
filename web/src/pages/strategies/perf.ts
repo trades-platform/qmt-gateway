@@ -30,6 +30,13 @@ const MAX_SIDS_CHARS = 8000;
 
 export type PerfSelection = PerfGroupKey | "selected";
 
+export const GROUP_LABEL: Record<PerfSelection, string> = {
+  running: "运行中",
+  active: "使用中",
+  selected: "当前筛选",
+  all: "全部",
+};
+
 export const PERF_WINDOWS: readonly { value: PerfWindowKey; label: string }[] = [
   { value: "30d", label: "近 30 天" },
   { value: "90d", label: "近 90 天" },
@@ -139,6 +146,20 @@ export function pnlStateOf({ data, failed }: PerfState): PnlState {
 
 export function perfBySid(data: StrategiesPerformanceResp | null): ReadonlyMap<string, StrategyPerfView> {
   return new Map((data?.items ?? []).map((i) => [i.sid, i]));
+}
+
+/** 各口径实际参与计算的策略数；两种账户都有的策略两边都算。 */
+export function basisCounts(data: StrategiesPerformanceResp, sids: readonly string[]): Record<PerfBasis, number> {
+  const members = new Set(sids);
+  const out = { cash: 0, credit_limit: 0 };
+  for (const { sid, perf } of data.items) {
+    if (!members.has(sid)) continue;
+    for (const b of BASES) {
+      const part = perf.by_basis?.[b] ?? (perf.basis === b ? perf : null);
+      if ((part?.coverage?.sids.length ?? 0) > 0) out[b] += 1;
+    }
+  }
+  return out;
 }
 
 /** 列表筛选要用到、但 4s 列表里没有的事实。 */

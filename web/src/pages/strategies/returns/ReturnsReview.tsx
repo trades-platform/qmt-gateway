@@ -82,8 +82,16 @@ function isBasisGone(err: unknown): boolean {
 
 const isNotReady = (err: unknown): boolean => err instanceof ApiHttpError && err.code === "E_ACCOUNT_NOT_READY";
 
-function LoadState({ history: h }: { history: ReturnsHistory }): ReactNode {
+function LoadState({
+  history: h,
+  explain,
+}: {
+  history: ReturnsHistory;
+  explain: ReturnsReviewProps["explain"];
+}): ReactNode {
   const head = h.pages[0];
+  const own = h.error !== null && explain?.(h.error);
+  if (own) return own;
   if (!head && (h.error === null || isNotReady(h.error))) {
     return (
       <div className="muted" role="status">
@@ -109,7 +117,6 @@ function LoadState({ history: h }: { history: ReturnsHistory }): ReactNode {
 
 /** 没有可看的序列时的说明；有序列时为 null。 */
 function emptyText(r: HistoryResp): string | null {
-  if (r.reasons.includes("empty")) return "没有可汇总的策略。";
   if (r.buckets.length > 0 || r.live) return null;
   if (r.basis === "mixed") return "所选区间还没有收盘日。";
   const code = r.range?.null_reason ?? null;
@@ -127,8 +134,8 @@ function awaitsClose(r: HistoryResp): boolean {
   return r.live_reason === "gap" && w !== null && !w.end_anchored && w.expected_to_day === r.closed_date;
 }
 
-function StatusNotice({ r }: { r: HistoryResp }): ReactNode {
-  const plain = (text: string, link = false): ReactNode => (
+function StatusNotice({ r, empty: noMembers }: { r: HistoryResp; empty: ReactNode }): ReactNode {
+  const plain = (text: ReactNode, link = false): ReactNode => (
     <div className="panel">
       <div className="panel-body sd-pad muted">
         {text} {link && <Link to="/allocations">前往分账页</Link>}
@@ -140,6 +147,7 @@ function StatusNotice({ r }: { r: HistoryResp }): ReactNode {
       ? plain(untrackedText(r)?.long ?? "", r.reasons.includes("not_shared"))
       : plain(`这些策略都不统计收益：${r.reasons.map(reasonCodeText).join("、")}。`);
   }
+  if (r.reasons.includes("empty")) return plain(noMembers);
   const empty = emptyText(r);
   if (empty) return plain(empty);
   if (r.reasons.includes("internal_error")) {
@@ -217,7 +225,11 @@ function Breaks({ breaks, refDay }: { breaks: readonly HistoryBreak[]; refDay: s
   );
 }
 
-function notesOf(r: HistoryResp, legacy: boolean): NotesSource {
+function notesOf(
+  r: HistoryResp,
+  legacy: boolean,
+  untrackedReason: ReturnsReviewProps["untrackedReason"],
+): NotesSource {
   const flags = new Set([...(r.range?.flags ?? []), ...r.buckets.flatMap((b) => b.flags)]);
   if (r.buckets.some((b) => b.ended && !b.finalized)) flags.add("not_finalized");
   if (r.series_start?.kind === "rebased") flags.add("rebased_capital");
@@ -226,7 +238,7 @@ function notesOf(r: HistoryResp, legacy: boolean): NotesSource {
     single: r.target.kind === "strategy",
     included: r.coverage?.sids.length ?? 0,
     excluded: r.target.excluded,
-    untracked: r.target.untracked_sids.map((sid) => ({ sid, reason: null })),
+    untracked: r.target.untracked_sids.map((sid) => ({ sid, reason: untrackedReason?.(sid) ?? null })),
     amounts: [],
     mixed: r.basis === "mixed",
     flags,
@@ -356,6 +368,14 @@ export interface ReturnsReviewProps {
   /** 显示的是策略以前实盘时的账本 */
   legacy?: boolean;
   nameOf: (sid: string) => string;
+  /** 各口径的策略数，写在口径控件上；只有组合才有 */
+  basisCounts?: Record<PerfBasis, number>;
+  /** 不统计的策略的原因 */
+  untrackedReason?: (sid: string) => string | null;
+  /** 页面自己能处理的错误；返回 null 时按一般的加载失败显示 */
+  explain?: (err: unknown) => ReactNode;
+  /** 名单里没有策略时的说明 */
+  empty?: ReactNode;
 }
 
 export function ReturnsReview({
@@ -365,6 +385,10 @@ export function ReturnsReview({
   accounts = [],
   legacy = false,
   nameOf,
+  basisCounts,
+  untrackedReason,
+  explain,
+  empty,
 }: ReturnsReviewProps): ReactNode {
   const { search, params, update } = useReturnsParams();
   const { period, range, drill, basis, account } = params;
@@ -438,7 +462,10 @@ export function ReturnsReview({
         {choices.length > 1 && (
           <Segmented
             ariaLabel="口径"
-            options={BASIS_OPTIONS}
+            options={BASIS_OPTIONS.map(({ value, label }) => ({
+              value,
+              label: basisCounts && value !== "mixed" ? `${label} ${basisCounts[value]}` : label,
+            }))}
             value={ready ? head.basis : (sent ?? "mixed")}
             onChange={(v) => update({ basis: v })}
           />
@@ -456,12 +483,12 @@ export function ReturnsReview({
           />
         )}
         <span className="spacer" />
-        {ready && <PerfNotes align="right" source={notesOf(head, legacy)} nameOf={nameOf} />}
+        {ready && <PerfNotes align="right" source={notesOf(head, legacy, untrackedReason)} nameOf={nameOf} />}
       </div>
-      {!basisGone && !redirecting && <LoadState history={history} />}
+      {!basisGone && !redirecting && <LoadState history={history} explain={explain} />}
       {ready && (
         <>
-          <StatusNotice r={head} />
+          <StatusNotice r={head} empty={empty} />
           <Content key={key} history={history} head={head} params={params} search={search} update={update} />
         </>
       )}

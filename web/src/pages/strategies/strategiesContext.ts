@@ -62,6 +62,9 @@ export function useStrategies(): StrategiesState {
   return ctx;
 }
 
+/** 组合的历史收益。策略 ID 不能含 `~`，所以不会与任何策略的详情页重名。 */
+export const PORTFOLIO_PATH = "/strategies/~portfolio";
+
 export function strategyPath(sid: string, tab?: string): string {
   return `/strategies/${encodeURIComponent(sid)}${tab ? `?tab=${tab}` : ""}`;
 }

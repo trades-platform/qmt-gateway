@@ -7,6 +7,7 @@ import {
   HistogramSeries,
   LineSeries,
   LineStyle,
+  type AutoscaleInfo,
   type BaselineData,
   type IChartApi,
   type LineData,
@@ -114,6 +115,12 @@ function dayRate(chart: IChartApi, c: Palette): (data: Data) => void {
       bottomFillColor2: fill[1],
       lineWidth: 1,
       priceFormat: pct,
+      // 坐标轴总是从 0% 开始，否则一直没回到高点的区间看起来像没有回撤
+      autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+        const info = original();
+        if (!info?.priceRange) return info;
+        return { ...info, priceRange: { minValue: Math.min(info.priceRange.minValue, -0.1), maxValue: 0 } };
+      },
     },
     1,
   );

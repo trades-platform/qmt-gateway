@@ -1,6 +1,7 @@
 /* 组合业绩面板：按运行中、使用中、当前筛选、全部四个组合看收益、回撤和本金。 */
 
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import type {
   BasisPerf,
@@ -23,6 +24,7 @@ import {
   capitalColumn,
   capitalFigure,
   currentDrawdownCell,
+  GROUP_LABEL,
   groupCell,
   liveCaption,
   maxDrawdownCell,
@@ -39,15 +41,9 @@ import {
 import { Block, Fig, noteText } from "./PerfFigs";
 import { groupNotes, PerfNotes } from "./PerfNotes";
 import { reasonCodeText } from "./pnl";
-import { useStrategies } from "./strategiesContext";
+import { PORTFOLIO_PATH, useStrategies } from "./strategiesContext";
 import { DEFAULT_STRATEGY_FILTER, offersSelection } from "./strategyFilter";
 
-const GROUP_LABEL: Record<PerfSelection, string> = {
-  running: "运行中",
-  active: "使用中",
-  selected: "当前筛选",
-  all: "全部",
-};
 const TOO_MANY = "最多汇总 200 个策略，请缩小筛选范围";
 
 const LOADING: PerfCell = { amount: { text: "加载中", cls: "muted" }, lines: [], notes: [] };
@@ -311,6 +307,8 @@ export function PortfolioSummary(): ReactNode {
         }))
     : [];
   const progress = data && warmingProgress(data);
+  // 带上面板此刻显示的区间，进去看到的收益和回撤才与这里一致；名单为空或过长时没有可看的历史
+  const members = selected ? key && `sids=${key}` : `group=${perfGroup}`;
 
   return (
     <section className="panel perf" aria-label="组合业绩">
@@ -326,6 +324,7 @@ export function PortfolioSummary(): ReactNode {
         {data && failed && <Tag tone="warn">数据停在 {fmtEpochUs(data.ts_us, "time")}</Tag>}
         <div className="perf-tools">
           <Segmented ariaLabel="统计区间" options={PERF_WINDOWS} value={perfWindow} onChange={setPerfWindow} />
+          {members && <Link to={`${PORTFOLIO_PATH}?${members}&range=${data?.window ?? perfWindow}`}>历史收益</Link>}
         </div>
       </div>
       {notice ? (
