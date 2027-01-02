@@ -451,7 +451,10 @@ describe("组合页", () => {
     await dom!.click(dom!.button("近 90 天"));
     await settle();
     const panel = [fig("区间收益"), fig("最大回撤")];
-    expect(panel).toEqual(["区间收益+96,400.00+1.82%", "最大回撤3.42%12-03 至 12-10，12-21 修复"]);
+    expect(panel).toEqual([
+      "区间收益+96,400.00+1.82%年化 不足 120 天，现 24 天",
+      "最大回撤3.42%12-03 至 12-10，12-21 修复",
+    ]);
 
     await dom!.click(link("历史收益"));
     await settle();

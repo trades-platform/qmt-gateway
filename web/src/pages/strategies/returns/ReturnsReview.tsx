@@ -20,7 +20,14 @@ import { Select } from "../../../ui/Select";
 import { Spinner } from "../../../ui/Spinner";
 import { SymbolText } from "../../../ui/SymbolLabel";
 import { formatStrategyError } from "../helpers";
-import { currentDrawdownCell, maxDrawdownCell, PERF_WINDOWS, ratioText, windowCell, type PerfCell } from "../perf";
+import {
+  currentDrawdownCell,
+  maxDrawdownCell,
+  PERF_WINDOWS,
+  ratioText,
+  windowCellWithAnnualized,
+  type PerfCell,
+} from "../perf";
 import { Block, Fig } from "../PerfFigs";
 import { PerfNotes, type NotesSource } from "../PerfNotes";
 import { reasonCodeText, untrackedText } from "../pnl";
@@ -178,13 +185,14 @@ function Summary({ r, w }: { r: HistoryResp; w: PerfWindow }): ReactNode {
   const begin = r.series_start?.day ?? null;
   const asked = w.requested_from ?? begin;
   const from = asked !== null && begin !== null && begin > asked ? begin : asked;
+  const span = w.to_day && from ? `${fmtDate8(from)} 至 ${fmtDate8(w.to_day)} 收盘` : "所选范围";
   const share = upShare(w);
   const missing = w.missing_days > 0 ? `，缺 ${w.missing_days} 天` : "";
   return (
     <div className="panel perf">
       <div className="perf-figs ret-summary">
-        <Block caption={w.to_day && from ? `${fmtDate8(from)} 至 ${fmtDate8(w.to_day)} 收盘` : "所选范围"}>
-          <Fig label="区间收益" cell={windowCell(scope)} />
+        <Block caption={r.basis === "credit_limit" ? `${span} · 额度口径` : span}>
+          <Fig label="区间收益" cell={windowCellWithAnnualized(scope)} />
           <Fig label="最大回撤" cell={maxDrawdownCell(scope)} />
           <Fig label="当前回撤" cell={currentDrawdownCell(scope)} />
         </Block>

@@ -2811,6 +2811,18 @@ details.b10-section > summary ~ * {
 .pnl-chart {
   height: clamp(240px, 42vh, 380px);
 }
+/* 概览的面板头内容多，放不下时换行；.panel-head 固定 34px 高会裁掉 */
+.pnl-cards-head {
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  height: auto;
+  min-height: 34px;
+  padding-block: 5px;
+}
+/* 起算日等都接在天数后面，窄屏一行放不下 */
+.pnl-cards-head .perf-remark {
+  white-space: normal;
+}
 .pnl-head {
   height: auto;
   min-height: 34px;
@@ -3604,6 +3616,22 @@ details.b10-section > summary ~ * {
 .perf-rate {
   display: block;
   font: 600 13px/1.4 var(--mono);
+  white-space: nowrap;
+}
+.perf-remark {
+  color: var(--fg2);
+  font:
+    11px/1.4 -apple-system,
+    "Noto Sans CJK SC",
+    sans-serif;
+}
+/* 放不下时天数整段换行，不拆开，也不撑宽列 */
+.perf-wrap {
+  white-space: normal;
+}
+.perf-nowrap,
+.perf-remark {
+  display: inline-block;
   white-space: nowrap;
 }
 .perf-sub {

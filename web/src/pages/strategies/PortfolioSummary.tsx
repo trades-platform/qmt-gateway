@@ -20,6 +20,7 @@ import { Tag } from "../../ui/Tag";
 
 import { formatStrategyLabel } from "./helpers";
 import {
+  annualizedCell,
   BASES,
   capitalColumn,
   capitalFigure,
@@ -33,12 +34,12 @@ import {
   returnLine,
   selectionKey,
   warmingProgress,
-  windowCell,
+  windowCellWithAnnualized,
   windowLabel,
   type PerfCell,
   type PerfSelection,
 } from "./perf";
-import { Block, Fig, noteText } from "./PerfFigs";
+import { Block, Fig, LineText, noteText, rateClass } from "./PerfFigs";
 import { groupNotes, PerfNotes } from "./PerfNotes";
 import { reasonCodeText } from "./pnl";
 import { PORTFOLIO_PATH, useStrategies } from "./strategiesContext";
@@ -61,8 +62,14 @@ function Figures({ g, window, closedDate }: { g: PerfGroup | null; window: PerfW
         <Fig label="今日" cell={g ? groupCell(g, "today", closedDate) : LOADING} />
         <Fig label="累计" cell={g ? groupCell(g, "total", closedDate) : LOADING} />
       </Block>
-      <Block caption={`${windowLabel(window)}${toDay ? `，收盘至 ${fmtDate8(toDay)}` : ""}`}>
-        {window !== "all" && <Fig label="区间收益" cell={g ? windowCell(g.perf) : LOADING} />}
+      <Block
+        caption={`${windowLabel(window)}${toDay ? `，收盘至 ${fmtDate8(toDay)}` : ""}${credit ? " · 额度口径" : ""}`}
+      >
+        {window === "all" ? (
+          <Fig label="年化收益率" cell={g ? annualizedCell(g.perf) : LOADING} />
+        ) : (
+          <Fig label="区间收益" cell={g ? windowCellWithAnnualized(g.perf) : LOADING} />
+        )}
         <Fig label="最大回撤" cell={g ? maxDrawdownCell(g.perf) : LOADING} />
         <Fig label="当前回撤" cell={g ? currentDrawdownCell(g.perf) : LOADING} className="dd-now" />
       </Block>
@@ -82,8 +89,8 @@ function NumTd({ cell }: { cell: PerfCell }): ReactNode {
     <td className="b10-num" title={cell.title}>
       {cell.amount && <div className={`mono ${cell.amount.cls}`}>{cell.amount.text}</div>}
       {cell.lines.map((l, i) => (
-        <div key={i} className={l.plain ? "ledger-sub" : `mono ${cell.amount ? "pnl-rate " : ""}${l.cls}`}>
-          {l.text}
+        <div key={i} className={l.plain ? "ledger-sub" : rateClass(cell.amount ? "mono pnl-rate" : "mono", l)}>
+          <LineText line={l} />
         </div>
       ))}
       {cell.notes.length > 0 && <div className="b10-hint pnl-note">{noteText(cell)}</div>}
@@ -120,14 +127,14 @@ function SideRow({
         </div>
       </td>
       {!capital ? (
-        <td className="b10-num muted" colSpan={showWindow ? 6 : 5}>
+        <td className="b10-num muted" colSpan={6}>
           {reasonCodeText(p.reasons[0] ?? null)}
         </td>
       ) : (
         <>
           <NumTd cell={rate("today")} />
           <NumTd cell={rate("total")} />
-          {showWindow && <NumTd cell={windowCell(p)} />}
+          <NumTd cell={showWindow ? windowCellWithAnnualized(p) : annualizedCell(p)} />
           <NumTd cell={maxDrawdownCell(p)} />
           <NumTd cell={currentDrawdownCell(p)} />
           <NumTd cell={capital} />
@@ -163,11 +170,9 @@ function MixedTable({
             <th scope="col" className="b10-num">
               累计
             </th>
-            {showWindow && (
-              <th scope="col" className="b10-num">
-                区间收益（{windowLabel(window)}）
-              </th>
-            )}
+            <th scope="col" className="b10-num">
+              {showWindow ? `区间收益（${windowLabel(window)}）` : "年化收益率（收盘）"}
+            </th>
             <th scope="col" className="b10-num">
               最大回撤
             </th>
@@ -186,7 +191,7 @@ function MixedTable({
             </td>
             <NumTd cell={groupCell(g, "today", closedDate)} />
             <NumTd cell={groupCell(g, "total", closedDate)} />
-            <td className="b10-num muted" colSpan={showWindow ? 4 : 3}>
+            <td className="b10-num muted" colSpan={4}>
               两种口径的比率不合并
             </td>
           </tr>

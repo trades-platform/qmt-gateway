@@ -15,6 +15,8 @@ import {
   type Perf,
   type PerfGroup,
   type PerfRates,
+  type PerfWindow,
+  type PerfWindowKey,
   type StrategiesPerformanceResp,
   type StrategyEntrySchema,
   type StrategyPnlView,
@@ -52,7 +54,7 @@ import {
 } from "../../test/perf";
 import { ArchiveStrategyDialog } from "../allocations/ExitDialogs";
 import { ParamsForm } from "./ParamsForm";
-import { filterFactsOf, pnlStateOf, strategyCell, type PerfState } from "./perf";
+import { annualizedCell, closingCell, filterFactsOf, pnlStateOf, strategyCell, type PerfState } from "./perf";
 import { pnlAmount } from "./pnl";
 import { StrategiesPage } from "./StrategiesPage";
 import { StrategiesContext, type StrategiesState } from "./strategiesContext";
@@ -484,7 +486,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     expect(figs).toEqual([
       "今日+15,220.50收益率缺昨日收盘价",
       "累计+412,300.00收益率缺收盘价",
-      "区间收益+5.00+1.41%",
+      "区间收益+5.00+1.41%年化 不足 120 天，现 24 天",
       "最大回撤3.42%12-03 至 12-10，未修复",
       "当前回撤0.36%",
       "净投入5,000,000.00权益 0.00收盘仓位 65.20%",
@@ -494,6 +496,77 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
     // 已收盘、只差当日收盘价时，不能说成缺昨日的
     const waiting = renderPerf({ ...data, closed_date: "20261225" });
     expect(waiting.cells[1]![0]).toBe("+1,230.50等待当日收盘价");
+  });
+
+  const annualPerf = (over: Partial<PerfWindow>): Perf => {
+    const annual = { annualized_return_ppm: 98_864, annualized_span_days: 358, annualized_null_reason: null };
+    return cashPerf(perfRates({ window: perfWindow({ ...annual, ...over }) }));
+  };
+  const showPerf = (perf: Perf, window: PerfWindowKey = "all") =>
+    renderPerf(perfResp([perfItem(pnlView("s1"), perf)], perfGroup(["s1"], { perf }), { window }));
+  // 亏尽后再注资、末端缺价、含估算：附注有三条，只留得下两条
+  const REFUNDED: Partial<PerfWindow> = {
+    start_anchored: false,
+    end_anchored: false,
+    reasons: ["wiped_out", "gap"],
+    effective_from: "20261130",
+    from_kind: "funding",
+    drawdown_from: "20261130",
+    drawdown_complete: false,
+    annualized_span_days: 349,
+    estimated: true,
+  };
+
+  it("面板的年化照接口显示：实际天数和再注资说明不会被附注上限挤掉；算不出时写各自的原因", () => {
+    const empty = (reason: string, over: Partial<PerfWindow> = {}): Perf =>
+      annualPerf({ annualized_return_ppm: null, annualized_null_reason: reason, ...over });
+    const noCapital = empty("no_capital", { return_ppm: null, null_reason: "no_capital", annualized_span_days: null });
+    const cases: [Perf, string][] = [
+      [annualPerf({}), "+9.89%按 358 天折算"],
+      [
+        annualPerf(REFUNDED),
+        "+9.89%按 349 天折算，未满一年自 11-30 再注资起，不含此前亏尽 · 只到 12-24",
+      ],
+      [annualPerf({ annualized_return_ppm: 0, annualized_span_days: 120 }), "0.00%按 120 天折算，未满一年"],
+      // 舍入到 −100% 不等于亏尽
+      [annualPerf({ annualized_return_ppm: -1_000_000, annualized_span_days: 365 }), "-100.00%按 365 天折算"],
+      [empty("short_span", { annualized_span_days: 24 }), "—不足 120 天，现 24 天"],
+      [empty("overflow"), "—数值过大，无法显示"],
+      [noCapital, "—无资金"],
+    ];
+    for (const [perf, text] of cases) expect(showPerf(perf).figs[2]).toBe(`年化收益率${text}`);
+
+    expect(annualizedCell(annualPerf(REFUNDED)).title).toContain("估算");
+
+    // 其他区间接在同一区间的收益率下面；没有收益率时原因已经写过
+    expect(showPerf(annualPerf({}), "1y").figs[2]).toBe("区间收益+5.00+1.41%年化 +9.89% 358 天");
+    expect(showPerf(noCapital, "1y").figs[2]).not.toContain("年化");
+
+    const both = mixedPerf(basisPerf(annualPerf({}).rates), basisPerf(null, [], ["backfilling"]));
+    const { mixed } = showPerf(both);
+    expect(mixed[0]!.join()).not.toContain("年化");
+    expect(mixed[1]![3]).toBe("+9.89%按 358 天折算");
+    expect(mixed[2]!.slice(1)).toEqual(["历史收盘价补算中"]);
+  });
+
+  it("列表的年化与最大回撤同列，恒为 8 列；没有年化时不占行，原因在悬停里", () => {
+    const yes = showPerf(annualPerf({}));
+    expect([yes.heads.length, yes.heads[5]]).toEqual([8, "最大回撤（全部）年化，至 12-24 收盘"]);
+    expect(yes.cells[0]!.slice(1)).toEqual(["+320.00+8.91%", "3.42%当前 0.36%年化 +9.89% 358 天"]);
+    const no = showPerf(cashPerf());
+    expect([no.heads.length, no.heads[5], no.cells[0]![2]]).toEqual([8, "最大回撤（全部）", "3.42%当前 0.36%"]);
+    expect(closingCell(cashPerf()).title).toContain("年化：区间不足 120 天，现 24 天");
+    const overflow = annualPerf({ annualized_return_ppm: null, annualized_null_reason: "overflow" });
+    expect(closingCell(overflow).title).toContain("年化：数值过大");
+
+    // 回撤和年化共用的起止只写一次；回撤从更晚的一天算起时要写明是回撤
+    const row = (over: Partial<PerfWindow>): string | null => showPerf(annualPerf(over)).cells[0]![2]!;
+    expect(row(REFUNDED)).toBe(
+      "3.42%当前 0.36%年化 +9.89% 349 天，未满一年自 11-30 再注资起，不含此前亏尽 · 只到 12-24",
+    );
+    expect(row({ drawdown_from: "20261208", drawdown_complete: false })).toBe(
+      "3.42%当前 0.36%年化 +9.89% 358 天回撤自 12-08 起",
+    );
   });
 
   it("换统计区间时列数不变，第 5 列的标题、金额和收益率一起换", () => {
@@ -531,7 +604,7 @@ describe("StrategiesPage、弹窗与 SSE 日志测试 (B10)", () => {
       ["+1,230.50现金 +1.23%额度 缺昨日收盘价", "现金 +2.46%额度 缺收盘价", "现金 3.42%额度 缺收盘价"],
     ]);
     expect(mixed[0]).toEqual(["合计", "+15,220.50", "+412,300.00", "两种口径的比率不合并"]);
-    expect(mixed[1]!.slice(0, 4)).toEqual(["现金账户1 个策略", "+1.23%", "+8.91%", "+5.00+2.46%"]);
+    expect(mixed[1]!.slice(0, 4)).toEqual(["现金账户1 个策略", "+1.23%", "+8.91%", "+5.00+2.46%年化 不足 120 天，现 24 天"]);
     expect(mixed[2]!.slice(0, 2)).toEqual(["两融账户1 个策略，按买入额度", "-0.64%"]);
     expect(panel.querySelector(".perf-figs")).toBeNull();
 

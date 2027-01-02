@@ -18,7 +18,7 @@ import {
   type StrategiesPerformanceResp,
   type StrategyPerfView,
 } from "../../api/strategies";
-import { fmtE4, fmtE8, fmtPpm } from "../../lib/format";
+import { fmtDate8, fmtE4, fmtE8, fmtPpm } from "../../lib/format";
 
 import { fmtPnlDay, pnlAmount, reasonCodeText, reasonText, type PnlState } from "./pnl";
 import type { StrategyFilterFacts } from "./strategyFilter";
@@ -48,6 +48,10 @@ export const PERF_WINDOWS: readonly { value: PerfWindowKey; label: string }[] = 
 export function windowLabel(key: PerfWindow["key"]): string {
   return PERF_WINDOWS.find((w) => w.value === key)?.label ?? key;
 }
+
+/** 「至 12-31 收盘」；日历未知时没有日期。 */
+export const closedText = (day: string | null | undefined): string =>
+  `至${day ? ` ${fmtPnlDay(day, null)} ` : "最近"}收盘`;
 
 /* ---------- 取数 ---------- */
 
@@ -218,6 +222,8 @@ export interface PerfLine {
   label: string | null;
   text: string;
   cls: string;
+  /** 跟在数字后面的灰字 */
+  remark?: string;
   /** 说明文字，不是数字 */
   plain: boolean;
 }
@@ -279,7 +285,12 @@ function windowNotes(w: PerfWindow): PerfNote[] {
   const notes: PerfNote[] = [];
   if (!w.end_anchored && w.to_day) notes.push(endNote(w.to_day));
   if (w.return_ppm !== null && !w.start_anchored && w.effective_from) {
-    notes.push({ rank: 3, text: sinceText(w.effective_from, w.from_kind === "close", w.to_day) });
+    notes.push(
+      w.reasons.includes("wiped_out")
+        ? // 排在最前：不能被两条的上限挤掉
+          { rank: 1, text: `自 ${fmtPnlDay(w.effective_from, w.to_day)} 再注资起，不含此前亏尽` }
+        : { rank: 3, text: sinceText(w.effective_from, w.from_kind === "close", w.to_day) },
+    );
   }
   return notes;
 }
@@ -480,6 +491,104 @@ export function strategyCell(it: StrategyPerfView, metric: PerfMetric, closedDat
     notes.push({ rank: 0, text: ofFigure("金额", src.reason) });
   }
   return { amount: pnlAmount(src.e4), lines, notes, title };
+}
+
+/* ---------- 年化：有没有、是多少都看接口，前端不折算；起止和质量标记与同一窗口的收益率相同 ---------- */
+
+/** 只用在文案里 */
+const ANNUAL_MIN_DAYS = 120;
+/** 「近 1 年」的实际跨度在 353–367 天之间，350 以下才算未满一年 */
+const ANNUAL_PARTIAL_DAYS = 350;
+
+const shortSpanText = (w: PerfWindow): string => `不足 ${ANNUAL_MIN_DAYS} 天，现 ${w.annualized_span_days} 天`;
+
+const partialYear = (w: PerfWindow): string => (w.annualized_span_days! < ANNUAL_PARTIAL_DAYS ? "，未满一年" : "");
+const daysText = (w: PerfWindow): string => `${w.annualized_span_days} 天${partialYear(w)}`;
+const spanText = (w: PerfWindow): string => `按 ${w.annualized_span_days} 天折算${partialYear(w)}`;
+
+/** 年化为空的原因；调用前已排除收益率为空的情况。 */
+const annualizedNullText = (w: PerfWindow): string =>
+  w.annualized_null_reason === "short_span" ? shortSpanText(w) : reasonCodeText(w.annualized_null_reason);
+
+function annualizedTitle(w: PerfWindow, label = ""): string | null {
+  if (w.annualized_null_reason === "short_span") return `${label}年化：区间${shortSpanText(w)}，不折算`;
+  if (w.annualized_return_ppm === null) return `${label}年化：${annualizedNullText(w)}`;
+  if (!w.effective_from) return null;
+  const from = `${fmtDate8(w.effective_from)}${w.from_kind === "close" ? " 收盘" : ""}`;
+  return `${label}年化：${from} 至 ${fmtDate8(w.to_day)} 收盘，${spanText(w)}`;
+}
+
+/** 与同一区间的收益率是同一套标记。 */
+function annualizedNotes(w: PerfWindow): PerfNote[] {
+  const notes = windowNotes(w);
+  if (w.estimated) notes.push({ rank: 4, text: "估算", title: "部分价格不是当日收盘价，年化为估算" });
+  return notes;
+}
+
+/** 单独一格的年化，用在没有区间收益可依附的地方。 */
+export function annualizedCell(p: WindowScope): PerfCell {
+  const w = p.rates?.window;
+  if (!w || w.return_ppm === null) return missingCell(p);
+  if (w.annualized_return_ppm === null) return figureCell("—", annualizedNullText(w));
+  return {
+    amount: ratioText(w.annualized_return_ppm),
+    lines: [plainLine(spanText(w))],
+    ...settleNotes(annualizedNotes(w), [annualizedTitle(w)]),
+  };
+}
+
+/** 年化和天数写在一行。天数一直可见，353 天也不会被当成整年。 */
+function annualizedLine(w: PerfWindow, label: string | null): PerfLine {
+  if (w.annualized_return_ppm === null) return plainLine(annualizedNullText(w), label);
+  return { label, ...ratioText(w.annualized_return_ppm), remark: daysText(w), plain: false };
+}
+
+/** 区间收益，下面接同一区间的年化；没有收益率时原因已经写过，不再重复。 */
+export function windowCellWithAnnualized(p: WindowScope): PerfCell {
+  const cell = windowCell(p);
+  const w = p.rates?.window;
+  if (!w || w.return_ppm === null) return cell;
+  return {
+    ...cell,
+    lines: [...cell.lines, annualizedLine(w, "年化")],
+    title: [cell.title, annualizedTitle(w)].filter(Boolean).join("；") || undefined,
+  };
+}
+
+/** 概览面板头：单一口径一项，混合口径两项；都没有收益率时为空。 */
+export function annualizedLines(perf: Perf): { lines: PerfLine[]; title?: string } {
+  const sides = perf.by_basis
+    ? BASES.map((b) => ({ label: SIDE_LABEL[b] as string | null, r: perf.by_basis![b].rates }))
+    : [{ label: null, r: perf.rates }];
+  const known = sides.flatMap(({ label, r }) => (r && r.window.return_ppm !== null ? [{ label, w: r.window }] : []));
+  const lines = known.map(({ label, w }) => {
+    const line = annualizedLine(w, label);
+    // 面板头没有附注行，起算日和估算接在天数后面
+    return line.plain ? line : { ...line, remark: [line.remark, ...annualizedNotes(w).map((n) => n.text)].join("，") };
+  });
+  const titles = known.flatMap(({ label, w }) => annualizedTitle(w, label ?? "") ?? []);
+  return { lines, title: titles.join("；") || undefined };
+}
+
+export const hasAnnualized = (perf: Perf): boolean => (perf.rates?.window.annualized_return_ppm ?? null) !== null;
+
+/** 列表第 6 列：回撤和年化都只算到收盘。有年化才多一行；混合口径只放在悬停里。 */
+export function closingCell(perf: Perf): PerfCell {
+  const cell = drawdownCell(perf);
+  const w = perf.rates?.window;
+  if (!w || w.annualized_return_ppm === null) {
+    return { ...cell, title: [cell.title, annualizedLines(perf).title].filter(Boolean).join("；") || undefined };
+  }
+  // 终点两者相同，只写一次；回撤的起点可能更晚（不跨缺价日），这时要写明是回撤的
+  const own = drawdownNotes(w).filter((n) => n.rank === 3 && w.drawdown_from !== w.effective_from);
+  return {
+    ...cell,
+    lines: [...cell.lines, annualizedLine(w, "年化")],
+    ...settleNotes(
+      [...annualizedNotes(w), ...own.map((n) => ({ ...n, text: `回撤${n.text}` }))],
+      [drawdownPeriod(w), annualizedTitle(w)],
+    ),
+  };
 }
 
 /** 收益率有值而回撤为空，只会是区间跨了缺价日。 */

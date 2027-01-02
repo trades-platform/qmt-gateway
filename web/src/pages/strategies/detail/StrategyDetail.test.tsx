@@ -457,15 +457,19 @@ describe("策略列表与详情页路由", () => {
       "今年收益+3.00+6.00%",
       "累计收益+4.00+8.91%自 2025-11-03 起",
     ]);
-    expect(dom!.host.textContent).toContain("截至 12-25最大回撤（全部） 3.42%");
+    expect(dom!.host.textContent).toContain(
+      "截至 12-25最大回撤（全部） 3.42%年化收益率（全部，至 12-24 收盘） 不足 120 天，现 24 天",
+    );
     expect(dom!.host.textContent).toContain("未扣融资利息");
     await dom!.unmount();
 
-    const mixed = mixedPerf(basisPerf(perfRates()), basisPerf(null, [], ["backfilling"]));
+    const year = { annualized_return_ppm: 98_864, annualized_span_days: 358, annualized_null_reason: null };
+    const mixed = mixedPerf(basisPerf(perfRates({ window: perfWindow(year) })), basisPerf(null, [], ["backfilling"]));
     perf.mockResolvedValue(performanceOf({ basis: "mixed" }, mixed));
     await open("/strategies/s1", [strategy("s1")]);
     expect(tiles()[0]).toBe("今日收益+1.00现金 +0.28%额度 历史收盘价补算中");
     expect(dom!.host.textContent).toContain("最大回撤（全部） 现金 3.42% · 额度 历史收盘价补算中");
+    expect(dom!.host.textContent).toContain("至 12-24 收盘） 现金 +9.89% 358 天曲线与明细");
     await dom!.unmount();
 
     const paper = { status: "not_tracked", reasons: ["paper"], basis: null, as_of_day: null } as const;

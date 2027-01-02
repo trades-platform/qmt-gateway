@@ -19,8 +19,19 @@ import {
   STRATEGY_MODE_OPTIONS,
   strategyRowStatus,
 } from "./helpers";
-import { drawdownCell, flagsOf, perfBySid, strategyCell, windowLabel, type PerfCell, type PerfState } from "./perf";
-import { fmtPnlDay, untrackedText } from "./pnl";
+import {
+  closedText,
+  closingCell,
+  flagsOf,
+  hasAnnualized,
+  perfBySid,
+  strategyCell,
+  windowLabel,
+  type PerfCell,
+  type PerfState,
+} from "./perf";
+import { untrackedText } from "./pnl";
+import { LineText, rateClass } from "./PerfFigs";
 import { PortfolioSummary } from "./PortfolioSummary";
 import { shutdownStatus } from "./shutdown";
 import { ShutdownBadge, ShutdownBanner } from "./ShutdownStatus";
@@ -36,8 +47,8 @@ function PerfTd({ cell, to }: { cell: PerfCell; to: string }): ReactNode {
       <Link to={to} className="pnl-link" title={cell.title && annotate(cell.title)}>
         {cell.amount && <div className={`mono ${cell.amount.cls}`}>{cell.amount.text}</div>}
         {cell.lines.map((l, i) => (
-          <div key={i} className={l.plain ? "b10-hint pnl-note" : `mono pnl-rate ${l.cls}`}>
-            <SymbolText>{l.label ? `${l.label} ${l.text}` : l.text}</SymbolText>
+          <div key={i} className={l.plain ? "b10-hint pnl-note" : rateClass("mono pnl-rate", l)}>
+            <LineText line={l} />
           </div>
         ))}
         {cell.notes.length > 0 && (
@@ -75,7 +86,7 @@ function PerfCells({ sid, it, perf }: { sid: string; it: StrategyPerfView | unde
         cell={strategyCell(it, window === "all" ? "total" : "window", closed_date)}
         to={`${tab}&range=${window}`}
       />
-      <PerfTd cell={drawdownCell(it.perf)} to={`${tab}&range=${window}`} />
+      <PerfTd cell={closingCell(it.perf)} to={`${tab}&range=${window}`} />
     </>
   );
 }
@@ -219,7 +230,8 @@ export function StrategiesPage(): ReactNode {
   const bySid = useMemo(() => perfBySid(perf.data), [perf.data]);
   // 切换窗口后，标题和数字要等新结果到了再一起换
   const shownWindow = perf.data?.window ?? perfWindow;
-  const closedThrough = perf.data?.closed_through;
+  const closed = closedText(perf.data?.closed_through);
+  const annualized = shown.some((s) => bySid.has(s.sid) && hasAnnualized(bySid.get(s.sid)!.perf));
 
   // 整页在外层容器里滚动，路由切换不会自动恢复位置
   useLayoutEffect(() => {
@@ -399,12 +411,11 @@ export function StrategiesPage(): ReactNode {
                     今日收益（元）
                   </th>
                   <th scope="col" className="b10-num">
-                    {shownWindow === "all"
-                      ? "累计收益（元）"
-                      : `${windowLabel(shownWindow)}收益，至${closedThrough ? ` ${fmtPnlDay(closedThrough, null)} ` : "最近"}收盘`}
+                    {shownWindow === "all" ? "累计收益（元）" : `${windowLabel(shownWindow)}收益，${closed}`}
                   </th>
                   <th scope="col" className="b10-num">
                     最大回撤（{windowLabel(shownWindow)}）
+                    {annualized && <div>年化，{closed}</div>}
                   </th>
                   <th scope="col" className="col-acct">
                     账户

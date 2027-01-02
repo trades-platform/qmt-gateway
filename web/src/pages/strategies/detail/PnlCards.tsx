@@ -1,13 +1,14 @@
 /* 概览顶部的四项收益与最大回撤，和列表共用同一份数据与取值规则。 */
 
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 
 import type { PnlMetric, StrategyPerfView } from "../../../api/strategies";
 import { useAnnotate } from "../../../lib/symbolNames";
 import { SymbolText } from "../../../ui/SymbolLabel";
 import { Tag } from "../../../ui/Tag";
-import { drawdownCell, strategyCell, windowLabel, type PerfLine } from "../perf";
+import { annualizedLines, closedText, drawdownCell, strategyCell, windowLabel, type PerfLine } from "../perf";
+import { LineText } from "../PerfFigs";
 import { fmtPnlDay, untrackedText } from "../pnl";
 import { strategyPath, useStrategies } from "../strategiesContext";
 
@@ -62,17 +63,31 @@ export function PnlCards({ sid }: { sid: string }): ReactNode {
   let empty: string | null = untracked?.long ?? null;
   if (!it) empty = failed ? "收益加载失败，将自动重试。" : data ? "暂无收益数据。" : "正在加载收益...";
   const drawdown = it && data && empty === null ? drawdownCell(it.perf) : null;
+  const annual = it && data && empty === null ? annualizedLines(it.perf) : null;
   // 有合计时只写合计；算不出时只写原因，混合口径写两种口径
   const drawdownTexts =
     drawdown?.amount && drawdown.amount.text !== "—" ? [drawdown.amount.text] : drawdown?.lines.map(lineText);
   return (
     <div className="panel">
-      <div className="panel-head">
+      <div className="panel-head pnl-cards-head">
         <span className="title">收益（元）</span>
         {it?.pnl.as_of_day && <span className="muted">截至 {fmtPnlDay(it.pnl.as_of_day, null)}</span>}
         {drawdownTexts && (
           <span title={drawdown?.title}>
             最大回撤（{windowLabel(data!.window)}） {drawdownTexts.join(" · ")}
+          </span>
+        )}
+        {annual && annual.lines.length > 0 && (
+          <span title={annual.title}>
+            年化收益率（{windowLabel(data!.window)}，{closedText(data!.closed_through)}）{" "}
+            {annual.lines.map((l, i) => (
+              <Fragment key={i}>
+                {i > 0 && " · "}
+                <span className={l.cls}>
+                  <LineText line={l} />
+                </span>
+              </Fragment>
+            ))}
           </span>
         )}
         {it && failed && <Tag tone="warn">数据可能过期</Tag>}
